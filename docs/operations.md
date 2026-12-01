@@ -163,8 +163,14 @@ Exports and imports use a small pool of their own, so they never take the
 connections requests need, nor starve each other: 3 per job slot (an export's
 snapshot reader and writer, or an import's transaction and the reader of its
 upload, plus the job's heartbeat). It connects only while jobs run and closes
-idle connections after a minute. A job that finds the database busy or
-unreachable is retried with backoff, not failed.
+idle connections after a minute.
+
+A job that fails because the database is busy or unreachable is queued again
+and retried later (after 10 s, 40 s, 90 s, …, up to its attempt limit), not
+failed for good. If the database is still down when the job ends, the worker
+keeps trying to record that (after 0.5 s, then doubling up to 30 s) and does so
+as soon as the database is back. It gives up after the job's 5-minute lease, or
+at shutdown; the job is then re-queued when the lease expires.
 
 Guidance:
 

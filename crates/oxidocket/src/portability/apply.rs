@@ -24,7 +24,7 @@ use super::{
     Heartbeat,
     analysis::Analysis,
     codec::{self, At},
-    format::clip,
+    format::{FormatError, clip},
     limits_for,
     plan::{self, Failure, ImportOptions, Upload},
     store,
@@ -169,6 +169,7 @@ pub async fn apply(
 
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(state.portability_db.clone(), import_id);
+    let cause = source.cause();
     let limits = limits_for(&stored.source);
     let mut forward = Forward::new(tx_records);
     let reader =
@@ -202,7 +203,7 @@ pub async fn apply(
     reader
         .await
         .map_err(|e| ApiError::Internal(e.into()))?
-        .map_err(|e| ApiError::conflict(format!("the archive could not be read again: {e}")))?;
+        .map_err(|e| reread_error(&e, cause.lock().ok().and_then(|mut c| c.take())))?;
     writer.finish().await?;
     let regenerated = writer.regenerated;
     let ids = writer.ids;
@@ -297,6 +298,16 @@ pub async fn apply(
     Ok(result)
 }
 
+/// Why the stored upload could not be read again: a database error (busy,
+/// unreachable: [`super::transient`] decides whether to retry) or, if
+/// reading itself worked, an archive that no longer matches its check.
+fn reread_error(format: &FormatError, cause: Option<sqlx::Error>) -> ApiError {
+    cause.map_or_else(
+        || ApiError::conflict(format!("the archive could not be read again: {format}")),
+        ApiError::from,
+    )
+}
+
 /// Keep a failure on the upload (after the rollback) for the dry run to show.
 pub async fn record_failure(state: &AppState, import_id: Uuid, failure: &Failure) {
     let saved = sqlx::query("UPDATE portability_archives SET failure = $2 WHERE id = $1")
@@ -337,6 +348,20 @@ mod tests {
         assert!(!transient.permanent());
         let bad = ApplyError::from(ApiError::invalid("summary", "too long"));
         assert!(bad.permanent());
+    }
+
+    #[test]
+    fn rereading_errors_keep_their_cause() {
+        let format = FormatError::new("chunk read failed");
+        assert!(super::super::transient(&reread_error(
+            &format,
+            Some(sqlx::Error::PoolTimedOut)
+        )));
+        assert!(super::super::transient(&reread_error(
+            &format,
+            Some(sqlx::Error::Io(std::io::Error::other("connection reset")))
+        )));
+        assert!(!super::super::transient(&reread_error(&format, None)));
     }
 
     #[test]

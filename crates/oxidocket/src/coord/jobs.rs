@@ -276,7 +276,7 @@ async fn reap_expired(db: &PgPool) -> sqlx::Result<u64> {
     .rows_affected())
 }
 
-async fn finish(db: &PgPool, job: &Job, outcome: anyhow::Result<Value>) -> sqlx::Result<()> {
+async fn finish(db: &PgPool, job: &Job, outcome: &anyhow::Result<Value>) -> sqlx::Result<()> {
     match outcome {
         Ok(result) => {
             sqlx::query(
@@ -284,7 +284,7 @@ async fn finish(db: &PgPool, job: &Job, outcome: anyhow::Result<Value>) -> sqlx:
                         locked_by = NULL, locked_until = NULL WHERE id = $1",
             )
             .bind(job.id)
-            .bind(result)
+            .bind(result.clone())
             .execute(db)
             .await?;
         }
@@ -340,8 +340,42 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
             job.kind
         )),
     };
-    finish(&state.db, &job, outcome).await?;
+    record_outcome(&state.db, &job, &outcome, &state.shutdown).await?;
     Ok(true)
+}
+
+/// Waits between attempts to record a job's outcome while the database is
+/// unreachable: 0.5 s, doubling up to 30 s.
+fn record_delays() -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(Duration::from_millis(500)), |d| {
+        Some((*d * 2).min(Duration::from_secs(30)))
+    })
+}
+
+/// Record how a job ended. While the database is unreachable the write is
+/// retried ([`record_delays`]), so the job is requeued or finished as soon
+/// as it is back, rather than staying `running` until its lease expires.
+/// It gives up once the lease would have expired anyway (the reaper then
+/// requeues the job) or when the pod shuts down.
+pub async fn record_outcome(
+    db: &PgPool,
+    job: &Job,
+    outcome: &anyhow::Result<Value>,
+    shutdown: &crate::coord::shutdown::Shutdown,
+) -> sqlx::Result<()> {
+    let started = std::time::Instant::now();
+    let mut delays = record_delays();
+    loop {
+        let Err(e) = finish(db, job, outcome).await else {
+            return Ok(());
+        };
+        let delay = delays.next().unwrap_or(Duration::from_secs(30));
+        if started.elapsed() + delay > LEASE || shutdown.is_triggered() {
+            return Err(e);
+        }
+        tracing::warn!(job = %job.id, error = %e, retry_in = ?delay, "could not record the job outcome");
+        tokio::time::sleep(delay).await;
+    }
 }
 
 /// Spawn `n` workers for this pod. Once `state.shutdown` begins, each worker
@@ -388,6 +422,12 @@ pub async fn drain(workers: Vec<JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_backs_off_to_thirty_seconds() {
+        let secs: Vec<f64> = record_delays().take(9).map(|d| d.as_secs_f64()).collect();
+        assert_eq!(secs, [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]);
+    }
 
     #[test]
     fn waiting_counts_are_plural_only_when_more_than_one() {
