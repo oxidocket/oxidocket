@@ -312,7 +312,7 @@ async fn change_password(
     let new_hash = password::hash(req.new_password).await?;
     let keep = current_session_hash(&user, &jar);
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
+    sqlx::query("UPDATE users SET password_hash = $2, must_change_password = false, updated_at = now() WHERE id = $1")
         .bind(user.id)
         .bind(new_hash)
         .execute(&mut *tx)
@@ -425,18 +425,76 @@ async fn list_tokens(
     user: AuthUser,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<TokenInfo>>> {
+    Ok(Json(token_page(&state.db, user.id, &page).await?))
+}
+
+/// A page of a user's active tokens, newest first (also the admin view).
+pub(crate) async fn token_page(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+    page: &PageParams,
+) -> ApiResult<Page<TokenInfo>> {
     let after: Option<Uuid> = page.after()?;
     let rows: Vec<TokenInfo> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TOKEN_COLUMNS} FROM api_tokens
           WHERE user_id = $1 AND revoked_at IS NULL AND ($2::uuid IS NULL OR id < $2)
           ORDER BY id DESC LIMIT $3"
     )))
-    .bind(user.id)
+    .bind(user_id)
     .bind(after)
     .bind(i64::from(page.limit()) + 1)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |t| t.id)))
+    Ok(Page::from_rows(rows, page.limit(), |t| t.id))
+}
+
+/// One of `owner`'s active tokens, locked for revocation: `(name, hash)`.
+/// 404 when it is not theirs, does not exist or is already revoked.
+pub(crate) async fn lock_token(
+    tx: &mut sqlx::PgConnection,
+    owner: Uuid,
+    id: Uuid,
+) -> ApiResult<(String, Vec<u8>)> {
+    sqlx::query_as(
+        "SELECT name, token_hash FROM api_tokens
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("token"))
+}
+
+/// Revoke a token locked with [`lock_token`]: announce it to the owner's
+/// open tabs and audit it (`by`: `session`, `self` or `admin`).
+pub(crate) async fn finish_revoke(
+    tx: &mut sqlx::PgConnection,
+    events: &crate::coord::events::Events,
+    owner: Uuid,
+    actor: Uuid,
+    id: Uuid,
+    name: &str,
+    by: &str,
+) -> ApiResult<()> {
+    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    users::announce_revocation(tx, events, owner, "token.revoked").await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(actor),
+            action: "token.revoke",
+            target_type: "api_token",
+            target_id: id.to_string(),
+            project_id: None,
+            data: json!({ "name": name, "by": by, "user_id": owner }),
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Create a personal access token. The plaintext is in the response only.
@@ -535,37 +593,18 @@ async fn revoke_token(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let target: Option<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT name, token_hash FROM api_tokens
-          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
-    )
-    .bind(id)
-    .bind(user.id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (name, hash) = target.ok_or_else(|| ApiError::not_found("token"))?;
+    let (name, hash) = lock_token(&mut tx, user.id, id).await?;
     if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
         return Err(ApiError::forbidden(
             "an API token can only revoke itself; use a browser session to revoke other tokens",
         ));
     }
-    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
-    audit::record(
-        &mut *tx,
-        audit::Entry {
-            actor_id: Some(user.id),
-            action: "token.revoke",
-            target_type: "api_token",
-            target_id: id.to_string(),
-            project_id: None,
-            data: json!({ "name": name, "by": if user.credential == Credential::Session { "session" } else { "self" } }),
-        },
-    )
-    .await?;
+    let by = if user.credential == Credential::Session {
+        "session"
+    } else {
+        "self"
+    };
+    finish_revoke(&mut tx, &state.events, user.id, user.id, id, &name, by).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

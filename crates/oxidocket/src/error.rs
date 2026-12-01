@@ -36,6 +36,10 @@ pub enum ApiError {
     /// (`X-Oxidocket-User`): another tab switched accounts. Nothing was done.
     #[error("this browser is now signed in as a different user; reload to continue")]
     IdentityChanged,
+    /// The account must change its password (an administrator handed one
+    /// out) before using anything but the change step.
+    #[error("you must change your password before continuing")]
+    PasswordChangeRequired,
     #[error("too many requests")]
     RateLimited,
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
@@ -66,7 +70,7 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::PasswordChangeRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::ConflictOf(..) | Self::IdentityChanged => {
                 StatusCode::CONFLICT
@@ -87,6 +91,7 @@ impl ApiError {
             Self::Conflict(_) => "conflict",
             Self::ConflictOf(kind, _) => kind,
             Self::IdentityChanged => "identity_changed",
+            Self::PasswordChangeRequired => "password_change_required",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
             Self::RateLimited => "rate_limited",

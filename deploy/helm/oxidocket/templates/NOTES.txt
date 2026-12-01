@@ -39,6 +39,11 @@ Open it:
 
 Sign in as "admin" with secrets.bootstrapAdminPassword, then change it and
 remove the value (it is only used while the database has no users).
+{{- else }}
+
+First administrator: unless your Secret has bootstrap-admin-password, nobody
+can sign in yet. Create the account (the password is read from stdin):
+  printf '%s' "$ADMIN_PASSWORD" | kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ include "oxidocket.fullname" . }} -- oxidocket create-admin admin
 {{- end }}
 
 Health:     kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}

@@ -5,6 +5,8 @@
 //! oxidocket migrate   # apply migrations and exit (Kubernetes Job / Helm hook)
 //! oxidocket openapi   # print the OpenAPI document as JSON
 //! oxidocket healthcheck  # exit 0 if the local server answers /healthz (container HEALTHCHECK)
+//! oxidocket create-admin <username>  # create an administrator; the password comes
+//!                                    # from OXIDOCKET_ADMIN_PASSWORD or standard input
 //! ```
 
 use anyhow::Context;
@@ -32,13 +34,81 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         "healthcheck" => healthcheck::probe(config::listen_from_env()?).await,
+        "create-admin" => create_admin(std::env::args().nth(2)).await,
         "serve" => serve().await,
         other => {
             eprintln!(
-                "unknown command {other:?}; expected serve | migrate | openapi | healthcheck"
+                "unknown command {other:?}; expected serve | migrate | openapi | healthcheck | create-admin"
             );
             std::process::exit(2);
         }
+    }
+}
+
+/// The password for `create-admin`: `OXIDOCKET_ADMIN_PASSWORD`, else one line
+/// of standard input. Never a command-line argument, which would end up in
+/// shell history and process listings.
+fn admin_password() -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if let Some(pw) = std::env::var("OXIDOCKET_ADMIN_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())
+    {
+        return Ok(pw);
+    }
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    if interactive {
+        eprint!(
+            "Password for the new administrator (shown as you type; to hide it, pipe it in              or set OXIDOCKET_ADMIN_PASSWORD): "
+        );
+        std::io::stderr().flush()?;
+    }
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line)?;
+    let pw = line.trim_end_matches(['\r', '\n']).to_owned();
+    if pw.is_empty() {
+        anyhow::bail!("no password given on standard input or in OXIDOCKET_ADMIN_PASSWORD");
+    }
+    Ok(pw)
+}
+
+/// `oxidocket create-admin <username>`: create a local administrator, for the
+/// first account or to recover access. Runs migrations first (unless
+/// `OXIDOCKET_SKIP_MIGRATIONS=1`).
+async fn create_admin(username: Option<String>) -> anyhow::Result<()> {
+    let Some(username) = username.filter(|u| !u.trim().is_empty()) else {
+        eprintln!(
+            "usage: oxidocket create-admin <username>\n\
+             The password is read from OXIDOCKET_ADMIN_PASSWORD or standard input, e.g.\n  \
+             printf '%s' \"$PASSWORD\" | oxidocket create-admin admin"
+        );
+        std::process::exit(2);
+    };
+    let config = Config::from_env()?;
+    telemetry::init(config.log_json);
+    let password = admin_password()?;
+    let pool = db::connect(&config)
+        .await
+        .context("connecting to database")?;
+    if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() != Ok("1") {
+        db::migrate(&pool).await.context("running migrations")?;
+    }
+    match bootstrap::create_admin(&pool, &username, &password).await {
+        Ok(_) => {
+            println!(
+                "Created administrator {:?}. Sign in with that username and password.",
+                username.trim()
+            );
+            Ok(())
+        }
+        Err(oxidocket::error::ApiError::Validation(fields)) => {
+            for (field, messages) in fields {
+                eprintln!("{field}: {}", messages.join("; "));
+            }
+            std::process::exit(1);
+        }
+        Err(e) => Err(anyhow::anyhow!("{e}")),
     }
 }
 
@@ -58,6 +128,10 @@ async fn serve() -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+
+    bootstrap::warn_if_setup_required(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let listen = config.listen;
     let worker_count = config.workers;

@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{
     auth::limiter,
+    me::{self, TokenInfo},
     pagination::{CountedPage, Page, PageParams},
 };
 use crate::{
@@ -43,17 +44,70 @@ pub struct UserSearch {
     pub is_admin: Option<bool>,
     /// Administrators only: `local`, `ldap`, `saml` or `oidc`.
     pub auth_source: Option<String>,
+    /// Administrators only: only users who cannot sign in right now because
+    /// of failed attempts (`true`), or only the others (`false`).
+    pub locked: Option<bool>,
 }
 
 const AUTH_SOURCES: [&str; 4] = ["local", "ldap", "saml", "oidc"];
 
-/// Filters shared by the list and its count ($1..$5).
-const USER_FILTER: &str = "($1::text IS NULL
-         OR username ILIKE $1 OR display_name ILIKE $1
-         OR ($2 AND email ILIKE $1))
-    AND ($3::boolean IS NULL OR is_active = $3)
-    AND ($4::boolean IS NULL OR is_admin = $4)
-    AND ($5::text IS NULL OR auth_source = $5)";
+/// Filters shared by the list and its count ($1..$9). Static SQL.
+fn user_filter() -> String {
+    format!(
+        "($1::text IS NULL
+             OR username ILIKE $1 OR display_name ILIKE $1
+             OR ($2 AND email ILIKE $1))
+        AND ($3::boolean IS NULL OR is_active = $3)
+        AND ($4::boolean IS NULL OR is_admin = $4)
+        AND ($5::text IS NULL OR auth_source = $5)
+        AND ($6::boolean IS NULL OR $6 = {})",
+        limiter::locked_condition("users.id", "$7", "$8", "$9")
+    )
+}
+
+/// Bind the nine [`user_filter`] parameters.
+macro_rules! bind_filter {
+    ($q:expr, $f:expr) => {
+        $q.bind(&$f.pattern)
+            .bind($f.admin)
+            .bind($f.is_active)
+            .bind($f.is_admin)
+            .bind(&$f.auth_source)
+            .bind($f.locked)
+            .bind($f.window)
+            .bind($f.per_user)
+            .bind($f.per_account)
+    };
+}
+
+struct FilterArgs {
+    pattern: Option<String>,
+    admin: bool,
+    is_active: Option<bool>,
+    is_admin: Option<bool>,
+    auth_source: Option<String>,
+    locked: Option<bool>,
+    window: i64,
+    per_user: i64,
+    per_account: i64,
+}
+
+/// Administrator extras on users: how they sign in and any lockout.
+async fn with_admin_extras(
+    users: Vec<User>,
+    state: &AppState,
+    viewer: &AuthUser,
+) -> ApiResult<Vec<User>> {
+    let mut users = User::with_sign_in_methods(users, &state.db, viewer).await?;
+    if viewer.is_admin {
+        let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
+        let mut locks = limiter::lockouts(&state.db, &state.config.login_limits, &ids).await?;
+        for u in &mut users {
+            u.lockout = locks.remove(&u.id);
+        }
+    }
+    Ok(users)
+}
 
 /// Escape `%`, `_` and `\` so user input is matched literally by `ILIKE`.
 fn like_pattern(q: &str) -> String {
@@ -93,9 +147,11 @@ async fn list_users(
     if q.as_deref().is_some_and(users::has_nul) {
         return Err(ApiError::invalid("q", "must not contain NUL characters"));
     }
-    if !user.is_admin && (search.is_admin.is_some() || search.auth_source.is_some()) {
+    if !user.is_admin
+        && (search.is_admin.is_some() || search.auth_source.is_some() || search.locked.is_some())
+    {
         return Err(ApiError::forbidden(
-            "filtering by is_admin or auth_source is for administrators",
+            "filtering by is_admin, auth_source or locked is for administrators",
         ));
     }
     let auth_source = search.auth_source.filter(|s| !s.is_empty());
@@ -112,33 +168,41 @@ async fn list_users(
     if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
         return Err(ApiError::invalid("cursor", "malformed cursor"));
     }
-    let pattern = q.as_deref().map(like_pattern);
-    let rows: Vec<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {} FROM users
-          WHERE {USER_FILTER}
-            AND ($6::text IS NULL OR (lower(username), id) > ($6, $7))
-          ORDER BY lower(username), id
-          LIMIT $8",
-        user_columns!()
-    )))
-    .bind(&pattern)
-    .bind(user.is_admin)
-    .bind(search.is_active)
-    .bind(search.is_admin)
-    .bind(&auth_source)
+    let limits = state.config.login_limits;
+    let f = FilterArgs {
+        pattern: q.as_deref().map(like_pattern),
+        admin: user.is_admin,
+        is_active: search.is_active,
+        is_admin: search.is_admin,
+        auth_source,
+        locked: search.locked,
+        window: i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX),
+        per_user: i64::from(limits.per_user),
+        per_account: i64::from(limits.per_account),
+    };
+    let filter = user_filter();
+    let rows: Vec<User> = bind_filter!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM users
+              WHERE {filter}
+                AND ($10::text IS NULL OR (lower(username), id) > ($10, $11))
+              ORDER BY lower(username), id
+              LIMIT $12",
+            user_columns!()
+        ))),
+        f
+    )
     .bind(after.as_ref().map(|a| a.0.clone()))
     .bind(after.as_ref().map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM users WHERE {USER_FILTER}"
-    )))
-    .bind(&pattern)
-    .bind(user.is_admin)
-    .bind(search.is_active)
-    .bind(search.is_admin)
-    .bind(&auth_source)
+    let total: i64 = bind_filter!(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM users WHERE {filter}"
+        ))),
+        f
+    )
     .fetch_one(&state.db)
     .await?;
     let mut page = Page::from_rows(rows, page.limit(), |u| (u.username.to_lowercase(), u.id));
@@ -147,7 +211,7 @@ async fn list_users(
         .into_iter()
         .map(|u| u.visible_to(&user))
         .collect();
-    page.items = User::with_sign_in_methods(page.items, &state.db, &user).await?;
+    page.items = with_admin_extras(page.items, &state, &user).await?;
     Ok(Json(CountedPage::new(page, total)))
 }
 
@@ -163,7 +227,7 @@ async fn get_user(
     Path(key): Path<String>,
 ) -> ApiResult<Json<User>> {
     let found = users::get_by_key(&state.db, &key).await?.visible_to(&user);
-    let mut one = User::with_sign_in_methods(vec![found], &state.db, &user).await?;
+    let mut one = with_admin_extras(vec![found], &state, &user).await?;
     Ok(Json(one.remove(0)))
 }
 
@@ -177,6 +241,9 @@ pub struct CreateUser {
     pub password: Option<String>,
     #[serde(default)]
     pub is_admin: bool,
+    /// Require a password change at the first sign-in. Defaults to `true`
+    /// for generated passwords and `false` for chosen ones.
+    pub must_change_password: Option<bool>,
 }
 
 /// A user plus a password generated for them (returned once, if any).
@@ -219,6 +286,9 @@ async fn create_user(
         display_name: req.display_name,
         password_hash: password.hash,
         is_admin: req.is_admin,
+        must_change_password: req
+            .must_change_password
+            .unwrap_or(password.generated.is_some()),
     }
     .insert(&mut *tx)
     .await?;
@@ -335,6 +405,9 @@ fn admin_entry<'a>(
 pub struct ResetPassword {
     /// Omit to have a strong password generated and returned once.
     pub new_password: Option<String>,
+    /// Require a password change at the next sign-in. Defaults to `true`
+    /// for generated passwords and `false` for chosen ones.
+    pub must_change_password: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -382,12 +455,19 @@ async fn reset_password(
         )));
     }
     let password = users::choose_password(req.new_password).await?;
+    let must_change = req
+        .must_change_password
+        .unwrap_or(password.generated.is_some());
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&password.hash)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET password_hash = $2, must_change_password = $3, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&password.hash)
+    .bind(must_change)
+    .execute(&mut *tx)
+    .await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
     let tokens_revoked = users::revoke_all_tokens(&mut *tx, id).await?;
     users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
@@ -400,6 +480,7 @@ async fn reset_password(
             id,
             json!({
                 "generated": password.generated.is_some(),
+                "must_change_password": must_change,
                 "sessions_revoked": sessions_revoked,
                 "tokens_revoked": tokens_revoked,
                 "login_attempts_cleared": attempts_cleared,
@@ -446,12 +527,109 @@ async fn unlock_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A user's active API tokens, newest first. Admin only.
+#[utoipa::path(
+    get, path = "/admin/users/{id}/tokens", tag = "admin", operation_id = "listUserTokens",
+    params(("id" = Uuid, Path, description = "User id"), PageParams),
+    responses(
+        (status = 200, body = Page<TokenInfo>),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn list_user_tokens(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<Page<TokenInfo>>> {
+    users::get(&state.db, id).await?;
+    Ok(Json(me::token_page(&state.db, id, &page).await?))
+}
+
+/// Revoke one of a user's API tokens. Admin only; audited as `token.revoke`.
+#[utoipa::path(
+    delete, path = "/admin/users/{id}/tokens/{token_id}", tag = "admin", operation_id = "revokeUserToken",
+    params(("id" = Uuid, Path, description = "User id"), ("token_id" = Uuid, Path, description = "Token id")),
+    responses(
+        (status = 204),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn revoke_user_token(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((id, token_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let (name, _) = me::lock_token(&mut tx, id, token_id).await?;
+    me::finish_revoke(
+        &mut tx,
+        &state.events,
+        id,
+        admin.id,
+        token_id,
+        &name,
+        "admin",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A project a user belongs to, with their role in it.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct UserProject {
+    pub id: Uuid,
+    pub key: String,
+    pub name: String,
+    /// `viewer`, `member` or `admin`.
+    pub role: String,
+    pub is_archived: bool,
+}
+
+/// The projects a user is a member of, by key. Admin only.
+#[utoipa::path(
+    get, path = "/admin/users/{id}/projects", tag = "admin", operation_id = "listUserProjects",
+    params(("id" = Uuid, Path, description = "User id"), PageParams),
+    responses(
+        (status = 200, body = Page<UserProject>),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn list_user_projects(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<Uuid>,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<Page<UserProject>>> {
+    users::get(&state.db, id).await?;
+    let after: Option<String> = page.after()?;
+    if after.as_deref().is_some_and(users::has_nul) {
+        return Err(ApiError::invalid("cursor", "malformed cursor"));
+    }
+    let rows: Vec<UserProject> = sqlx::query_as(
+        "SELECT p.id, p.key, p.name, m.role, p.is_archived
+           FROM project_members m JOIN projects p ON p.id = m.project_id
+          WHERE m.user_id = $1 AND ($2::text IS NULL OR p.key > $2)
+          ORDER BY p.key LIMIT $3",
+    )
+    .bind(id)
+    .bind(after)
+    .bind(i64::from(page.limit()) + 1)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, page.limit(), |p| p.key.clone())))
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_users, create_user))
         .routes(routes!(get_user, update_user))
         .routes(routes!(reset_password))
         .routes(routes!(unlock_user))
+        .routes(routes!(list_user_tokens))
+        .routes(routes!(revoke_user_token))
+        .routes(routes!(list_user_projects))
 }
 
 #[cfg(test)]

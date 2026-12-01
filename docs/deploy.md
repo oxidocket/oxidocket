@@ -32,6 +32,7 @@ Open <http://localhost:8080> and sign in as **admin** with the password
 |-----------------------------|-------------------------------------------------------------------------|
 | Use another port            | `OXIDOCKET_PORT=9000 podman compose -f deploy/compose.yaml up -d`       |
 | Set the first admin password| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='…' podman compose … up -d` (first start only) |
+| Create another administrator| `printf '%s' "$PW" \| podman compose -f deploy/compose.yaml exec -T oxidocket oxidocket create-admin <name>` |
 | Add Redis                   | `OXIDOCKET_REDIS_URL=redis://redis:6379 podman compose -f deploy/compose.yaml --profile redis up -d` |
 | See logs                    | `podman compose -f deploy/compose.yaml logs -f oxidocket`               |
 | Stop / delete everything    | `podman compose -f deploy/compose.yaml down` (add `-v` to delete the data) |
@@ -181,6 +182,15 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    | `metrics-token`            | no       | `OXIDOCKET_METRICS_TOKEN`            |
 
    Rename the keys with `secrets.keys.*` if your secret store uses other names.
+
+   Without `bootstrap-admin-password`, nobody can sign in until you create the
+   first administrator. The server logs a warning while no account exists,
+   and the sign-in page says the instance is not set up yet. Create one once
+   the pods are running (see [The first administrator](operations.md#the-first-administrator)):
+
+   ```sh
+   printf '%s' "$ADMIN_PASSWORD" | kubectl -n oxidocket exec -i deploy/oxidocket -- oxidocket create-admin admin
+   ```
 3. **Write a values file**:
 
    ```yaml

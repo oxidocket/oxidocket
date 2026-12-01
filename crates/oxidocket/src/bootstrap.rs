@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{auth::password, coord::lock, error::ApiError};
+use crate::{audit, auth::password, coord::lock, error::ApiError, users::NewUser};
 
 /// Create the initial `admin` user if the instance has no users yet.
 pub async fn ensure_admin(db: &PgPool, password_plain: &str) -> Result<Option<Uuid>, ApiError> {
@@ -27,6 +27,68 @@ pub async fn ensure_admin(db: &PgPool, password_plain: &str) -> Result<Option<Uu
     .await?;
     tracing::info!("created bootstrap administrator 'admin'");
     Ok(Some(id))
+}
+
+/// True until the instance has its first account.
+pub async fn setup_required(db: &PgPool) -> Result<bool, ApiError> {
+    Ok(
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+/// Log how to create the first administrator when there is none, so a first
+/// boot without `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` is not a silent dead end.
+pub async fn warn_if_setup_required(db: &PgPool) -> Result<(), ApiError> {
+    if setup_required(db).await? {
+        tracing::warn!(
+            "no user accounts exist yet, so nobody can sign in. Create the first \
+             administrator with `oxidocket create-admin <username>` (the password is \
+             read from OXIDOCKET_ADMIN_PASSWORD or standard input), or set \
+             OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD and restart"
+        );
+    }
+    Ok(())
+}
+
+/// Create a local administrator (the `oxidocket create-admin` command). Works
+/// at any time, so it also recovers an instance whose administrators are all
+/// locked out. The name and password must pass the usual validation.
+pub async fn create_admin(
+    db: &PgPool,
+    username: &str,
+    password_plain: &str,
+) -> Result<Uuid, ApiError> {
+    let username = username.trim();
+    NewUser::validate(username, None, None, Some(password_plain))?;
+    let password_hash = password::hash(password_plain.to_owned()).await?;
+    let mut tx = db.begin().await?;
+    let user = NewUser {
+        username: username.to_owned(),
+        email: None,
+        display_name: None,
+        password_hash,
+        is_admin: true,
+        must_change_password: false,
+    }
+    .insert(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: None,
+            action: "user.create",
+            target_type: "user",
+            target_id: user.id.to_string(),
+            project_id: None,
+            data: serde_json::json!({ "username": user.username, "is_admin": true, "via": "cli" }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(username = %user.username, "created administrator");
+    Ok(user.id)
 }
 
 /// Hourly cluster-wide cleanup (one pod wins the lock).

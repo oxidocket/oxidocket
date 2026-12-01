@@ -55,12 +55,23 @@
 //! attempts count as failures until [`Attempt::succeeded`]. Rejected ones
 //! leave no row, so a flood cannot grow the table without bound.
 
-use std::{net::IpAddr, time::Duration};
+use std::{collections::HashMap, net::IpAddr, time::Duration};
 
+use axum::{
+    Json,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::{PgExecutor, PgPool};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{config::LoginLimits, error::ApiResult};
+use crate::{
+    config::LoginLimits,
+    error::{ApiResult, Problem},
+};
 
 /// Delay added to the first attempt past the slow-down threshold; doubles
 /// with each further failure.
@@ -241,6 +252,124 @@ impl Attempt {
         }
         Ok(())
     }
+}
+
+/// Why an account cannot sign in right now (administrators only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Lockout {
+    /// When the last of the blocks lifts on its own (failures age out).
+    pub until: DateTime<Utc>,
+    /// `true`: the account-wide ceiling is reached, so no address can sign
+    /// in. `false`: blocked only from the address(es) the failures came from.
+    pub everywhere: bool,
+    /// Failed sign-ins within the window, from all addresses.
+    pub failed_attempts: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct LockoutRow {
+    key: String,
+    by_address_until: Option<DateTime<Utc>>,
+    everywhere_until: Option<DateTime<Utc>>,
+    failed_attempts: i64,
+}
+
+fn window_secs(limits: &LoginLimits) -> i64 {
+    i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// Current lockouts of these accounts; accounts that can sign in are absent.
+///
+/// A block lifts when the failure that tipped it over leaves the window: for
+/// one address that is its `per_user`-th most recent failure, for the whole
+/// account its `per_account`-th most recent.
+pub async fn lockouts(
+    db: &PgPool,
+    limits: &LoginLimits,
+    user_ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, Lockout>> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: Vec<String> = user_ids.iter().map(|id| account_key(*id)).collect();
+    let rows: Vec<LockoutRow> = sqlx::query_as(
+        "WITH a AS (
+             SELECT key, at,
+                    row_number() OVER (PARTITION BY key, ip ORDER BY at DESC) AS rn_address,
+                    row_number() OVER (PARTITION BY key ORDER BY at DESC) AS rn_account,
+                    count(*) OVER (PARTITION BY key) AS total
+               FROM login_attempts
+              WHERE kind = 'login' AND key = ANY($1)
+                AND at >= now() - make_interval(secs => $2))
+         SELECT key,
+                max(at) FILTER (WHERE rn_address = $3) + make_interval(secs => $2) AS by_address_until,
+                max(at) FILTER (WHERE rn_account = $4) + make_interval(secs => $2) AS everywhere_until,
+                max(total) AS failed_attempts
+           FROM a GROUP BY key",
+    )
+    .bind(&keys)
+    .bind(window_secs(limits))
+    .bind(i64::from(limits.per_user))
+    .bind(i64::from(limits.per_account))
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let id = r.key.strip_prefix("user:")?.parse().ok()?;
+            let until = r.by_address_until.max(r.everywhere_until)?;
+            Some((
+                id,
+                Lockout {
+                    until,
+                    everywhere: r.everywhere_until.is_some(),
+                    failed_attempts: r.failed_attempts,
+                },
+            ))
+        })
+        .collect())
+}
+
+/// SQL condition "this user is locked out" for list filters, matching
+/// [`lockouts`]. `id` is the qualified users-id column (`users.id`: a bare
+/// `id` would bind to `login_attempts.id` inside the subqueries); the `$n` arguments name the
+/// bind parameters holding the window (seconds), `per_user` and
+/// `per_account`. The text is static: callers wrap it in `AssertSqlSafe`.
+pub fn locked_condition(id: &str, window: &str, per_user: &str, per_account: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM login_attempts la
+                   WHERE la.kind = 'login' AND la.key = 'user:' || {id}::text
+                     AND la.at >= now() - make_interval(secs => {window})
+                   GROUP BY la.ip HAVING count(*) >= {per_user})
+          OR (SELECT count(*) FROM login_attempts la
+               WHERE la.kind = 'login' AND la.key = 'user:' || {id}::text
+                 AND la.at >= now() - make_interval(secs => {window})) >= {per_account})"
+    )
+}
+
+/// The 429 for a blocked sign-in. It is identical for every account and for
+/// names that match no account, so it reveals nothing about either.
+pub fn too_many_attempts(limits: &LoginLimits) -> Response {
+    let minutes = limits.window.as_secs().div_ceil(60);
+    let body = Problem {
+        kind: "rate_limited".into(),
+        title: "Too Many Requests".into(),
+        status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        detail: Some(format!(
+            "Too many failed sign-in attempts. Wait {minutes} minutes and try again, \
+             or ask an administrator to unlock your account."
+        )),
+        errors: None,
+    };
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::CONTENT_TYPE, "application/problem+json".to_owned()),
+            (header::RETRY_AFTER, limits.window.as_secs().to_string()),
+        ],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// Forget every recorded failure for an account (admin unlock, password

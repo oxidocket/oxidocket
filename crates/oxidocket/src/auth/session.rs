@@ -14,6 +14,8 @@ pub struct SessionUser {
     pub username: String,
     pub display_name: String,
     pub is_admin: bool,
+    /// The account may only change its password until it does.
+    pub must_change_password: bool,
 }
 
 /// Create a session for `user_id` and return the cookie to set.
@@ -61,7 +63,7 @@ pub async fn lookup(db: &PgPool, raw: &str) -> sqlx::Result<Option<SessionUser>>
         "UPDATE sessions s SET last_seen_at = now()
            FROM users u
           WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.is_active
-      RETURNING u.id, u.username, u.display_name, u.is_admin",
+      RETURNING u.id, u.username, u.display_name, u.is_admin, u.must_change_password",
     )
     .bind(token::hash(raw))
     .fetch_optional(db)

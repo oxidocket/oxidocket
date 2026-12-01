@@ -259,7 +259,7 @@ async fn login(
     .await?
     else {
         tracing::warn!(ip = ?client.ip, "login rate limit hit");
-        return Err(ApiError::RateLimited);
+        return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
 
     let usable = found
@@ -333,15 +333,47 @@ async fn logout(
     Ok((jar.add(removal), StatusCode::NO_CONTENT))
 }
 
-/// Whether self-registration is enabled. Public. The policy comes from the
-/// instance settings, else `OXIDOCKET_ALLOW_SIGNUP`.
+/// The sign-up policy plus what a sign-up form needs to explain it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignupSettings {
+    #[serde(flatten)]
+    pub policy: EffectiveSignup,
+    /// The minimum password length, for live feedback in forms.
+    pub password_min_length: usize,
+}
+
+/// Whether self-registration is enabled, and its rules. Public. The policy
+/// comes from the instance settings, else `OXIDOCKET_ALLOW_SIGNUP`.
 #[utoipa::path(
     get, path = "/auth/signup", tag = "auth", operation_id = "getSignupSettings",
     security(()),
-    responses((status = 200, body = EffectiveSignup))
+    responses((status = 200, body = SignupSettings))
 )]
-async fn signup_settings(State(state): State<AppState>) -> ApiResult<Json<EffectiveSignup>> {
-    Ok(Json(signup_policy(&state).await?))
+async fn signup_settings(State(state): State<AppState>) -> ApiResult<Json<SignupSettings>> {
+    Ok(Json(SignupSettings {
+        policy: signup_policy(&state).await?,
+        password_min_length: password::MIN_LENGTH,
+    }))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SetupStatus {
+    /// `true` until the first account exists. Create it with
+    /// `oxidocket create-admin` or `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`.
+    pub setup_required: bool,
+}
+
+/// Whether the instance still needs its first account. Public; says nothing
+/// else about the accounts.
+#[utoipa::path(
+    get, path = "/auth/setup", tag = "auth", operation_id = "getSetupStatus",
+    security(()),
+    responses((status = 200, body = SetupStatus))
+)]
+async fn setup_status(State(state): State<AppState>) -> ApiResult<Json<SetupStatus>> {
+    Ok(Json(SetupStatus {
+        setup_required: crate::bootstrap::setup_required(&state.db).await?,
+    }))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -407,6 +439,7 @@ async fn signup(
         display_name: req.display_name,
         password_hash,
         is_admin: false,
+        must_change_password: false,
     }
     .insert(&mut *tx)
     .await?;
@@ -432,6 +465,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(login))
         .routes(routes!(logout))
         .routes(routes!(signup_settings, signup))
+        .routes(routes!(setup_status))
 }
 
 #[cfg(test)]

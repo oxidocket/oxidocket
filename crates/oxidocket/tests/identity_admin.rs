@@ -1,0 +1,429 @@
+//! Identity, admin journey: sign-up and first-run discovery, lockout
+//! visibility, forced password changes, per-user tokens and projects, and the
+//! `create-admin` bootstrap.
+
+mod common;
+mod identity_support;
+mod work_support;
+
+use common::TestApp;
+use identity_support::{
+    PASSWORD, app_with, as_token, audit_count, login, login_from, session_cookie,
+};
+use oxidocket::bootstrap;
+use serde_json::json;
+use sqlx::PgPool;
+
+// ---------------------------------------------------------------------------
+// Discovery: sign-up policy and first run
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn signup_settings_include_the_password_policy(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let res = app.get("/api/v1/auth/signup").send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["enabled"], false);
+    assert_eq!(
+        res.json["password_min_length"],
+        oxidocket::auth::password::MIN_LENGTH
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn setup_status_says_only_whether_any_account_exists(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let res = app.get("/api/v1/auth/setup").send().await;
+    res.assert_status(200);
+    assert_eq!(res.json, json!({ "setup_required": true }));
+    assert!(bootstrap::setup_required(app.db()).await.unwrap());
+
+    app.user("alice").await;
+    let res = app.get("/api/v1/auth/setup").send().await;
+    assert_eq!(res.json, json!({ "setup_required": false }));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn create_admin_makes_an_administrator_and_refuses_bad_input(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let id = bootstrap::create_admin(app.db(), "root", "long enough pass")
+        .await
+        .unwrap();
+    let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert!(is_admin);
+    login(&app, "root", "long enough pass")
+        .await
+        .assert_status(200);
+    assert_eq!(audit_count(&app, "user.create").await, 1);
+    assert!(!bootstrap::setup_required(app.db()).await.unwrap());
+
+    // Taken name, invalid name and weak password are all refused.
+    for (name, pw) in [
+        ("ROOT", "long enough pass"),
+        ("a@b", "long enough pass"),
+        ("ops", "short"),
+    ] {
+        let err = bootstrap::create_admin(app.db(), name, pw)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty(), "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lockouts
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_see_lockouts_and_can_filter_by_them(pool: PgPool) {
+    let app = app_with(pool, |c| {
+        c.trusted_proxy_hops = 1;
+        c.login_limits.per_user = 2;
+        c.login_limits.per_account = 4;
+    });
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let bob = app.user("bob").await;
+    let url = format!("/api/v1/users/{}", bob.id);
+
+    let res = app.get(&url).token(&root).send().await;
+    assert!(res.json.get("lockout").is_none() || res.json["lockout"].is_null());
+
+    // Locked from one address only.
+    for _ in 0..2 {
+        login_from(&app, "10.0.0.1", "bob", "guess guess!")
+            .await
+            .assert_status(401);
+    }
+    let res = app.get(&url).token(&root).send().await;
+    assert_eq!(res.json["lockout"]["everywhere"], false);
+    assert_eq!(res.json["lockout"]["failed_attempts"], 2);
+    assert!(res.json["lockout"]["until"].is_string());
+    // Non-admins never see it, nor may they filter by it.
+    let res = app.get(&url).token(&alice).send().await;
+    assert!(res.json.get("lockout").is_none());
+    app.get("/api/v1/users?locked=true")
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(403);
+
+    let names = |res: &common::TestResponse| -> Vec<String> {
+        res.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let res = app
+        .get("/api/v1/users?locked=true")
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(names(&res), ["bob"]);
+    assert_eq!(res.json["total"], 1);
+    assert_eq!(res.json["items"][0]["lockout"]["everywhere"], false);
+    let res = app
+        .get("/api/v1/users?locked=false")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(names(&res), ["alice", "root"]);
+
+    // Locked everywhere once the account ceiling is reached.
+    for _ in 0..2 {
+        login_from(&app, "10.0.0.2", "bob", "guess guess!")
+            .await
+            .assert_status(401);
+    }
+    let res = app.get(&url).token(&root).send().await;
+    assert_eq!(res.json["lockout"]["everywhere"], true);
+    assert_eq!(res.json["lockout"]["failed_attempts"], 4);
+
+    // Unlocking clears it.
+    app.post(&format!("/api/v1/users/{}/unlock", bob.id))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+    let res = app.get(&url).token(&root).send().await;
+    assert!(res.json.get("lockout").is_none() || res.json["lockout"].is_null());
+    let res = app
+        .get("/api/v1/users?locked=true")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(names(&res), Vec::<String>::new());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn rate_limited_logins_explain_themselves_without_enumeration(pool: PgPool) {
+    let app = app_with(pool, |c| c.login_limits.per_user = 2);
+    app.user("alice").await;
+    for name in ["alice", "nobody"] {
+        for _ in 0..2 {
+            login(&app, name, "guess guess!").await.assert_status(401);
+        }
+    }
+    let known = login(&app, "alice", PASSWORD).await;
+    let unknown = login(&app, "nobody", PASSWORD).await;
+    known.assert_status(429);
+    unknown.assert_status(429);
+    assert_eq!(known.bytes, unknown.bytes);
+    assert_eq!(known.json["type"], "rate_limited");
+    let detail = known.json["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Too many failed sign-in attempts"),
+        "{detail}"
+    );
+    assert!(detail.contains("15 minutes"), "{detail}");
+    assert!(detail.contains("administrator"), "{detail}");
+}
+
+// ---------------------------------------------------------------------------
+// Must change password at next sign-in
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn generated_passwords_must_be_changed_at_first_sign_in(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "newbie" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["must_change_password"], true);
+    let generated = res.json["generated_password"].as_str().unwrap().to_owned();
+
+    let res = login(&app, "newbie", &generated).await;
+    res.assert_status(200);
+    assert_eq!(res.json["user"]["must_change_password"], true);
+    let cookie = session_cookie(&res);
+
+    // Only the change-password step works until the password is changed.
+    let res = app.get("/api/v1/users").session(&cookie).send().await;
+    res.assert_status(403);
+    assert_eq!(res.json["type"], "password_change_required");
+    app.get("/api/v1/me")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+    app.get("/api/v1/me/preferences")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+    app.post("/api/v1/me/password")
+        .session(&cookie)
+        .json(json!({ "current_password": generated, "new_password": "my own secret" }))
+        .send()
+        .await
+        .assert_status(204);
+    let me = app.get("/api/v1/me").session(&cookie).send().await;
+    assert_eq!(me.json["must_change_password"], false);
+    app.get("/api/v1/users")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+
+    // Other people never see the flag.
+    let alice = app.user("alice").await;
+    let res = app.get("/api/v1/users/newbie").token(&alice).send().await;
+    assert!(res.json.get("must_change_password").is_none());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_choose_whether_a_password_must_be_changed(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bob = app.user("bob").await;
+    let reset = format!("/api/v1/users/{}/reset-password", bob.id);
+    let flag = |app: &TestApp| {
+        let id = bob.id;
+        let db = app.db().clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT must_change_password FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Chosen password: no change required unless asked for.
+    app.post(&reset)
+        .token(&root)
+        .json(json!({ "new_password": "chosen by admin" }))
+        .send()
+        .await
+        .assert_status(200);
+    assert!(!flag(&app).await);
+    app.post(&reset)
+        .token(&root)
+        .json(json!({ "new_password": "chosen by admin", "must_change_password": true }))
+        .send()
+        .await
+        .assert_status(200);
+    assert!(flag(&app).await);
+    // Generated: required by default, but can be waived.
+    app.post(&reset)
+        .token(&root)
+        .json(json!({ "must_change_password": false }))
+        .send()
+        .await
+        .assert_status(200);
+    assert!(!flag(&app).await);
+    app.post(&reset)
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+    assert!(flag(&app).await);
+    // Creating with a chosen password, explicitly flagged.
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "carol", "password": "chosen by admin", "must_change_password": true }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["must_change_password"], true);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn generated_passwords_are_grouped_for_reading_aloud(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "newbie" }))
+        .send()
+        .await;
+    let pw = res.json["generated_password"].as_str().unwrap();
+    let groups: Vec<&str> = pw.split('-').collect();
+    assert_eq!(groups.len(), 6, "{pw}");
+    for g in groups {
+        assert_eq!(g.len(), 5, "{pw}");
+        // Lower-case, no look-alikes (0/o, 1/l/i) and no vowels-only words.
+        assert!(
+            g.chars()
+                .all(|c| "23456789abcdefghjkmnpqrstvwxyz".contains(c)),
+            "{pw}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-user tokens and projects (admin)
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_list_and_revoke_a_users_tokens(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await; // has one token from the harness
+    let bob = app.user("bob").await;
+    let url = format!("/api/v1/admin/users/{}/tokens", alice.id);
+
+    app.get(&url).token(&bob).send().await.assert_status(403);
+    let res = app.get(&url).token(&root).send().await;
+    res.assert_status(200);
+    let items = res.json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].get("token").is_none());
+    let token_id = items[0]["id"].as_str().unwrap().to_owned();
+
+    // A token id under the wrong user is not found.
+    app.delete(&format!("/api/v1/admin/users/{}/tokens/{token_id}", bob.id))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(404);
+    app.delete(&format!("{url}/{token_id}"))
+        .token(&bob)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&format!("{url}/{token_id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+    app.get("/api/v1/me")
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(401);
+    let res = app.get(&url).token(&root).send().await;
+    assert_eq!(res.json["items"], json!([]));
+    let actor: String = sqlx::query_scalar(
+        "SELECT actor_id::text FROM audit_log WHERE action = 'token.revoke' AND target_id = $1",
+    )
+    .bind(&token_id)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(actor, root.id.to_string());
+    app.delete(&format!("{url}/{token_id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(404);
+    let _ = as_token("unused");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_see_a_users_projects(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let bob = app.user("bob").await;
+    work_support::create_project(&app, &alice, "ZED").await;
+    work_support::create_project(&app, &bob, "ABC").await;
+    work_support::add_member(&app, "ABC", &bob, &alice, "viewer").await;
+    let url = format!("/api/v1/admin/users/{}/projects", alice.id);
+
+    app.get(&url).token(&bob).send().await.assert_status(403);
+    let res = app.get(&url).token(&root).send().await;
+    res.assert_status(200);
+    let got: Vec<(String, String)> = res.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["key"].as_str().unwrap().to_owned(),
+                p["role"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ABC".to_owned(), "viewer".to_owned()),
+            ("ZED".to_owned(), "admin".to_owned())
+        ]
+    );
+    assert!(res.json["items"][0]["name"].is_string());
+    assert!(res.json["items"][0]["id"].is_string());
+    app.get(&format!(
+        "/api/v1/admin/users/{}/projects",
+        uuid::Uuid::now_v7()
+    ))
+    .token(&root)
+    .send()
+    .await
+    .assert_status(404);
+}
