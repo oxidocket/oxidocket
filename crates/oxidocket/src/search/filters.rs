@@ -22,9 +22,10 @@ use uuid::Uuid;
 
 use super::{
     error::{SearchError, SearchResult},
+    guard, names,
     oql::{
         OqlError,
-        compile::{self, Ctx},
+        compile::{self, Ctx, NameRef},
     },
 };
 use crate::{
@@ -52,6 +53,9 @@ pub enum FilterVisibility {
 pub struct Validation {
     pub valid: bool,
     pub error: Option<OqlError>,
+    /// The query runs, but may not do what was meant: e.g. it names a status
+    /// none of your projects has (renamed since it was saved?).
+    pub warnings: Vec<OqlError>,
     pub validated_at: DateTime<Utc>,
 }
 
@@ -80,12 +84,21 @@ pub struct SavedFilter {
     pub starred: bool,
     /// How many users who can see it starred it.
     pub stars: i64,
+    /// Whether you may delete it: its owner, a system administrator, or an
+    /// admin of the project it is shared with.
+    pub can_delete: bool,
+    /// How many times it has been run (`GET /filters/{id}/issues`, first pages).
+    pub run_count: i64,
+    pub last_run_at: Option<DateTime<Utc>>,
     pub validation: Validation,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// `lower(name)` as the database computes it: the keyset sort key.
     #[serde(skip)]
     pub sort_name: String,
+    /// The names its query uses, for [`add_name_warnings`].
+    #[serde(skip)]
+    pub names: Vec<NameRef>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -104,6 +117,9 @@ struct Row {
     project_name: Option<String>,
     starred: bool,
     stars: i64,
+    can_delete: bool,
+    run_count: i64,
+    last_run_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     caller: Uuid,
@@ -116,7 +132,10 @@ impl From<Row> for SavedFilter {
             (Some(id), Some(key), Some(name)) => Some(FilterProject { id, key, name }),
             _ => None,
         };
-        let error = validate(&r.oql).err();
+        let (error, warnings, names) = match plan_of(&r.oql) {
+            Ok(plan) => (None, plan.warnings, plan.names),
+            Err(e) => (Some(e), Vec::new(), Vec::new()),
+        };
         Self {
             id: r.id,
             name: r.name,
@@ -133,11 +152,16 @@ impl From<Row> for SavedFilter {
             is_owner: r.owner_id == r.caller,
             starred: r.starred,
             stars: r.stars,
+            can_delete: r.can_delete,
+            run_count: r.run_count,
+            last_run_at: r.last_run_at,
             validation: Validation {
                 valid: error.is_none(),
                 error,
+                warnings,
                 validated_at: Utc::now(),
             },
+            names,
             created_at: r.created_at,
             updated_at: r.updated_at,
             sort_name: r.sort_name,
@@ -178,6 +202,10 @@ macro_rules! select {
                       WHERE st.filter_id = f.id AND ",
             visible_to!("st.user_id"),
             ") AS stars,
+                    (f.owner_id = $1
+                     OR EXISTS (SELECT 1 FROM users me WHERE me.id = $1 AND me.is_admin)
+                     OR (pr.id IS NOT NULL AND project_role_of($1, pr.id) = 'admin')) AS can_delete,
+                    f.run_count, f.last_run_at,
                     f.created_at, f.updated_at,
                     $1::uuid AS caller, lower(f.name) AS sort_name
                FROM saved_filters f
@@ -264,11 +292,40 @@ pub fn cursor_of(f: &SavedFilter) -> (String, Uuid) {
 
 /// Validate OQL independently of who runs it.
 pub fn validate(oql: &str) -> Result<(), OqlError> {
+    plan_of(oql).map(|_| ())
+}
+
+fn plan_of(oql: &str) -> Result<compile::Plan, OqlError> {
     let ctx = Ctx {
         user_id: Uuid::nil(),
         now: Utc::now(),
     };
-    compile::check(oql, &ctx).map(|_| ())
+    compile::check(oql, &ctx).map(|(plan, _)| plan)
+}
+
+/// Add to each filter's validation the names it uses that none of
+/// `caller`'s projects has (see `search::names`), in one query for all.
+pub async fn add_name_warnings(
+    db: &PgPool,
+    caller: Uuid,
+    filters: &mut [SavedFilter],
+) -> ApiResult<()> {
+    let refs: Vec<NameRef> = filters
+        .iter()
+        .flat_map(|f| f.names.iter().cloned())
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut conn = db.acquire().await?;
+    let scope = guard::scope(&mut conn, caller).await?;
+    let found = names::found(&mut conn, &scope.projects, &refs).await?;
+    for f in filters {
+        f.validation
+            .warnings
+            .extend(names::warnings(&f.names, &found));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -513,13 +570,7 @@ pub async fn update(
 /// the filter is shared with.
 pub async fn delete(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<()> {
     let filter = get(db, user.id, id).await?;
-    let project_admin = match (&filter.project, filter.visibility) {
-        (Some(p), FilterVisibility::Project) => {
-            access::role_of(db, user.id, p.id).await? == Some(ProjectRole::Admin)
-        }
-        _ => false,
-    };
-    if !filter.is_owner && !user.is_admin && !project_admin {
+    if !filter.can_delete {
         return Err(ApiError::forbidden(
             "only the filter's owner or an admin of its project can delete it",
         ));
@@ -538,6 +589,17 @@ pub async fn delete(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<()> {
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Count a run of a filter (the first page of `GET /filters/{id}/issues`).
+pub async fn record_run(db: &PgPool, id: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE saved_filters SET run_count = run_count + 1, last_run_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

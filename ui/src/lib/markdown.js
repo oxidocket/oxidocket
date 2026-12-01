@@ -10,6 +10,7 @@
 // Render the output only through components/Markdown.svelte.
 import { Marked } from 'marked';
 import createDOMPurify from 'dompurify';
+import { stripBidi } from './text.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
@@ -33,6 +34,12 @@ const marked = new Marked({
     },
     image({ href, title, text }) {
       if (!isSafeSrc(href)) return escape(text);
+      // Loading a remote image tells its server your IP address and when you
+      // read the issue, so remote images are links unless you allow them.
+      if (!allowRemoteImages && /^https:/i.test(href.trim())) {
+        const host = new URL(href.trim()).host;
+        return `<a href="${escape(href.trim())}">${escape(`Image: ${text || 'untitled'} (${host})`)}</a>`;
+      }
       const t = title ? ` title="${escape(title)}"` : '';
       return `<img src="${escape(href.trim())}" alt="${escape(text)}"${t}>`;
     },
@@ -70,13 +77,98 @@ function purifier() {
   return purify;
 }
 
+// Deep nesting (thousands of `> ` or `- `) would overflow the parser's stack.
+// No real text nests deeper than this, so extra levels are flattened.
+const MAX_DEPTH = 16;
+const MAX_INDENT = 64;
+const MARKER = /^(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*/;
+
+/** Limit each line's leading quote/list markers and indentation, keeping its text. */
+export function capNesting(source) {
+  return source
+    .split('\n')
+    .map((line) => {
+      let ws = /^[ \t]*/.exec(line)[0];
+      let rest = line.slice(ws.length);
+      if (ws.length > MAX_INDENT) ws = ws.slice(0, MAX_INDENT);
+      let kept = '';
+      let depth = 0;
+      let m;
+      while ((m = MARKER.exec(rest))) {
+        if (depth++ < MAX_DEPTH) kept += m[0];
+        rest = rest.slice(m[0].length);
+      }
+      return ws + kept + rest;
+    })
+    .join('\n');
+}
+
+// Emphasis and code-span matching is superlinear in the number of delimiters
+// per paragraph: 50,000 `_a` pairs take seconds. Real text never has more
+// than a few dozen, so beyond this a paragraph shows its delimiters literally.
+const MAX_DELIMITERS = 300;
+const DELIMITER = /[_*~`]/g;
+
+/** Escape the emphasis and code delimiters of paragraphs that have absurdly many. */
+export function defuseEmphasis(source) {
+  const lines = source.split('\n');
+  let fence = null;
+  let start = 0;
+  const flush = (end) => {
+    if (end <= start) return;
+    let count = 0;
+    for (let i = start; i < end; i++) count += (lines[i].match(DELIMITER) ?? []).length;
+    if (count > MAX_DELIMITERS) for (let i = start; i < end; i++) lines[i] = lines[i].replace(DELIMITER, '\\$&');
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    if (fence) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length) {
+        fence = null;
+        start = i + 1;
+      }
+    } else if (marker) {
+      flush(i);
+      fence = marker;
+    } else if (!lines[i].trim()) {
+      flush(i);
+      start = i + 1;
+    }
+  }
+  if (!fence) flush(lines.length);
+  return lines.join('\n');
+}
+
+/** Run a renderer, falling back to the escaped source if it fails. */
+export function renderSafely(source, render) {
+  try {
+    return render(source);
+  } catch (e) {
+    console.warn('Markdown could not be rendered; showing it as text.', e);
+    return `<pre class="markdown-fallback">${escape(source)}</pre>`;
+  }
+}
+
+// Set for the duration of one (synchronous) render.
+let allowRemoteImages = false;
+
 /**
- * Markdown to sanitised HTML.
+ * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
+ * @param {{ remoteImages?: boolean }} [opts] load https images from other sites
  */
-export function renderMarkdown(source) {
+export function renderMarkdown(source, { remoteImages = false } = {}) {
   if (!source) return '';
-  const raw = marked.parse(String(source));
+  allowRemoteImages = remoteImages;
+  try {
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), sanitizeMarkdown);
+  } finally {
+    allowRemoteImages = false;
+  }
+}
+
+function sanitizeMarkdown(source) {
+  const raw = marked.parse(source);
   return purifier().sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: [...ALLOWED_ATTR, 'target', 'rel', 'loading', 'referrerpolicy'],

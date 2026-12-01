@@ -55,6 +55,8 @@
   --sidebar-rail: 60px;
   --topbar-height: 52px;
   --content-max: 1120px;
+  /* The issue side panel (issues/IssuePanel.svelte). */
+  --panel-w: clamp(440px, 44vw, 780px);
   --control-sm: 28px;
   --control-md: 34px;
   --control-lg: 40px;
@@ -99,6 +101,15 @@
 
   --text: #e3ede9;
   --text-muted: #9bafa9;
+  /* Chart series (fixed order; validated against --surface for CVD and contrast). */
+  --viz-1: #338ced;
+  --viz-2: #e76624;
+  --viz-3: #00a888;
+  --viz-4: #d28e05;
+  --viz-5: #e24d8b;
+  --viz-6: #0aac23;
+  --viz-7: #9887ef;
+  --viz-8: #eb6263;
   --text-faint: #7f948e;
 
   --accent: #52cc9b;
@@ -144,6 +155,16 @@
 
   --text: #12201d;
   --text-muted: #4b5d58;
+  /* Chart series (same hues stepped for light; slots 2-5 are under 3:1, so charts
+     always carry a legend and a table view). */
+  --viz-1: #257de0;
+  --viz-2: #f47230;
+  --viz-3: #00b894;
+  --viz-4: #f2a600;
+  --viz-5: #ee7fac;
+  --viz-6: #008a17;
+  --viz-7: #6a4ce2;
+  --viz-8: #ec4647;
   --text-faint: #5f716c;
 
   --accent: #0c7650;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, onUnauthorized, onMaintenance, retryPhrase, setInstanceName, itemsOf } from './api.js';
+import { api, ApiError, onUnauthorized, onBeforeWrite, onIdentityChanged, onMaintenance, retryPhrase, setDisplayedUser, setInstanceName, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -14,6 +14,82 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   onUnauthorized(null);
+  onBeforeWrite(null);
+  setDisplayedUser(null);
+  onIdentityChanged(null);
+});
+
+describe('displayed user', () => {
+  it('names the shown user on writes, never on reads or sign-in/out', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    setDisplayedUser('user-1');
+    await api.patch('/issues/OXI-1', { summary: 'x' });
+    await api.get('/me');
+    await api.post('/auth/logout', undefined, { auth: false });
+    const headers = fetchMock.mock.calls.map(([, init]) => init.headers['X-Oxidocket-User']);
+    expect(headers).toEqual(['user-1', undefined, undefined]);
+  });
+
+  it('sends nothing before anyone is shown', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    await api.post('/projects', { key: 'OXI' });
+    expect(fetchMock.mock.calls[0][1].headers['X-Oxidocket-User']).toBeUndefined();
+  });
+
+  it('reports a 409 identity_changed: the write was refused, the account changed', async () => {
+    fetchMock.mockImplementation(async () => respond(409, { type: 'identity_changed', title: 'Conflict', status: 409 }));
+    const changed = vi.fn();
+    onIdentityChanged(changed);
+    setDisplayedUser('user-1');
+    const err = await api.patch('/issues/OXI-1', { summary: 'x' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.identityChanged).toBe(true);
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats other conflicts as ordinary errors', async () => {
+    fetchMock.mockImplementation(async () => respond(409, { type: 'conflict', title: 'Conflict', status: 409 }));
+    const changed = vi.fn();
+    onIdentityChanged(changed);
+    const err = await api.patch('/issues/OXI-1', { summary: 'x' }).catch((e) => e);
+    expect(err.identityChanged).toBeFalsy();
+    expect(changed).not.toHaveBeenCalled();
+  });
+});
+
+describe('write guard', () => {
+  it('refuses writes, but not reads, while the guard objects', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    let reason = 'Your account changed in another tab.';
+    onBeforeWrite(() => reason);
+    await expect(api.patch('/issues/OXI-1', { summary: 'x' })).rejects.toMatchObject({ status: 0, message: reason, blocked: true });
+    await expect(api.post('/issues/OXI-1/comments', { body: 'x' })).rejects.toBeInstanceOf(ApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await api.get('/me');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    reason = null;
+    await api.patch('/issues/OXI-1', { summary: 'x' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('makes writes wait for a pending check', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    let settle;
+    onBeforeWrite(() => new Promise((res) => (settle = res)));
+    const pending = api.patch('/issues/OXI-1', { summary: 'x' });
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
+    settle(null);
+    await pending;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets sign-in and sign-out through (they establish identity)', async () => {
+    fetchMock.mockResolvedValue(respond(204));
+    onBeforeWrite(() => 'blocked');
+    await api.post('/auth/logout', undefined, { auth: false });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('request', () => {
@@ -205,6 +281,13 @@ describe('response headers and ETags', () => {
     const r = await api.get('/admin/settings', { full: true });
     expect(r.data).toEqual({ version: 3 });
     expect(r.etag).toBe('"3"');
+  });
+
+  it('reports 304 Not Modified as unchanged for a conditional { full: true } read', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 304, headers: { etag: '"3"' } }));
+    const r = await api.get('/boards/b/view', { full: true, headers: { 'If-None-Match': '"3"' } });
+    expect(r).toEqual(expect.objectContaining({ data: null, notModified: true, etag: '"3"' }));
+    expect(fetchMock.mock.calls[0][1].headers['If-None-Match']).toBe('"3"');
   });
 
   it('exposes the ETag of an error response (409 conflicts)', async () => {

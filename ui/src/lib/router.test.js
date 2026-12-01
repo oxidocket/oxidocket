@@ -158,6 +158,15 @@ describe('createRouter', () => {
     expect(win.history.pushState).not.toHaveBeenCalled();
   });
 
+  it('scrolls to the top unless asked not to (query-only updates like filters)', () => {
+    const win = fakeWindow('/');
+    const r = createRouter(routes, { win, onChange: () => {} });
+    r.navigate('/projects');
+    expect(win.scrollTo).toHaveBeenCalledTimes(1);
+    r.navigate('/projects?q=x', { replace: true, scroll: false });
+    expect(win.scrollTo).toHaveBeenCalledTimes(1);
+  });
+
   it('does not push when navigating to the current URL', () => {
     const win = fakeWindow('/projects');
     const r = createRouter(routes, { win, onChange: () => {} });

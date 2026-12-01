@@ -30,6 +30,11 @@ use crate::{error::ApiError, state::AppState};
 pub const SESSION_COOKIE: &str = "oxidocket_session";
 pub const CSRF_HEADER: &str = "x-requested-with";
 pub const CSRF_VALUE: &str = "oxidocket";
+/// The user the web UI is showing, sent on unsafe requests. With a session
+/// credential, a different value means another tab switched accounts in this
+/// browser: the write is refused (409 `identity_changed`) rather than saved
+/// as someone the page does not show. Optional; API tokens ignore it.
+pub const DISPLAYED_USER_HEADER: &str = "x-oxidocket-user";
 
 /// How the current request authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -139,6 +144,12 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
         return Err(ApiError::forbidden(
             "missing X-Requested-With: oxidocket header (CSRF protection)",
         ));
+    }
+    if !is_safe(&parts.method)
+        && let Some(shown) = parts.headers.get(DISPLAYED_USER_HEADER)
+        && shown.to_str().ok().and_then(|v| Uuid::try_parse(v).ok()) != Some(row.id)
+    {
+        return Err(ApiError::IdentityChanged);
     }
     Ok(Some(AuthUser {
         id: row.id,

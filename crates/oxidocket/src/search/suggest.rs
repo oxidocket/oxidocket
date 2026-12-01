@@ -108,12 +108,13 @@ async fn values(
     source: ValueSource,
     prefix: &str,
 ) -> ApiResult<Vec<Suggestion>> {
-    let sql: &'static str = match source {
+    let sql: String = match source {
         ValueSource::Projects => {
             "SELECT p.key AS label, p.name AS detail FROM projects p
               WHERE p.id = ANY($5)
                 AND CASE WHEN p.id = ANY($5) THEN p.key ILIKE $2 OR p.name ILIKE $2 ELSE false END
               ORDER BY (p.key ILIKE $3 OR p.name ILIKE $3) DESC, p.is_archived, p.key LIMIT $4"
+            .to_owned()
         }
         ValueSource::Statuses => {
             "SELECT min(s.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
@@ -122,6 +123,7 @@ async fn values(
                 AND CASE WHEN s.project_id = ANY($5) THEN s.name ILIKE $2 ELSE false END
               GROUP BY lower(s.name)
               ORDER BY bool_or(s.name ILIKE $3) DESC, min(s.position), 1 LIMIT $4"
+            .to_owned()
         }
         ValueSource::Types => {
             "SELECT min(t.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
@@ -130,12 +132,14 @@ async fn values(
                 AND CASE WHEN t.project_id = ANY($5) THEN t.name ILIKE $2 ELSE false END
               GROUP BY lower(t.name)
               ORDER BY bool_or(t.name ILIKE $3) DESC, min(t.position), 1 LIMIT $4"
+            .to_owned()
         }
         ValueSource::Users => {
             "SELECT u.username AS label, u.display_name AS detail FROM users u
               WHERE u.is_active AND (u.username ILIKE $2 OR u.display_name ILIKE $2)
                 AND $1::uuid IS NOT NULL AND cardinality($5::uuid[]) >= 0
               ORDER BY (u.username ILIKE $3 OR u.display_name ILIKE $3) DESC, lower(u.username) LIMIT $4"
+            .to_owned()
         }
         ValueSource::Labels => {
             "SELECT l.v AS label,
@@ -145,6 +149,7 @@ async fn values(
                 AND CASE WHEN i.project_id = ANY($5) THEN l.v ILIKE $2 ELSE false END
               GROUP BY l.v
               ORDER BY bool_or(l.v ILIKE $3) DESC, count(*) DESC, l.v LIMIT $4"
+            .to_owned()
         }
         ValueSource::Issues => {
             "SELECT p.key || '-' || i.number AS label, i.summary AS detail
@@ -153,20 +158,28 @@ async fn values(
                 AND CASE WHEN i.project_id = ANY($5)
                          THEN p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2 ELSE false END
               ORDER BY (p.key || '-' || i.number ILIKE $3) DESC, i.updated_at DESC LIMIT $4"
+            .to_owned()
         }
-        ValueSource::Ext(sql) => sql,
+        // Contributed values: generated here so the visibility guard always
+        // applies (see `oql::ext`).
+        ValueSource::Ext(e) => format!(
+            "SELECT {label} AS label, {detail} AS detail FROM {from}
+              WHERE {project} = ANY($5) AND $1::uuid IS NOT NULL
+                AND CASE WHEN {project} = ANY($5) THEN {label} ILIKE $2 ELSE false END
+              ORDER BY ({label} ILIKE $3) DESC, {order} LIMIT $4",
+            label = e.label,
+            detail = e.detail,
+            from = e.from,
+            project = e.project,
+            order = e.order,
+        ),
     };
-    let query = sqlx::query_as(sqlx::AssertSqlSafe(scope.sql(sql)))
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(scope.sql(&sql)))
         .bind(user_id)
-        .bind(like_pattern(prefix));
-    // Contributed queries take ($1 user, $2 pattern) only.
-    let query = match source {
-        ValueSource::Ext(_) => query,
-        _ => query
-            .bind(prefix_pattern(prefix))
-            .bind(VALUES_LIMIT)
-            .bind(&scope.projects),
-    };
+        .bind(like_pattern(prefix))
+        .bind(prefix_pattern(prefix))
+        .bind(VALUES_LIMIT)
+        .bind(&scope.projects);
     let rows: Vec<Labelled> = query.fetch_all(conn).await.map_err(guard::db_error)?;
     Ok(rows
         .into_iter()

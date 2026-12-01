@@ -7,13 +7,26 @@ import { setTheme, theme, THEME_META } from './theme.svelte.js';
 import { logout } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
+import { contextCommands } from './registry.svelte.js';
+import { issueUi, openCreateIssue } from './issueUi.svelte.js';
+import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
+import { ISSUE_KEYS } from '../lib/issueKeys.js';
 
 /**
  * @typedef {{ id: string, title: string, group: string, icon?: string, keys?: string, global?: boolean,
- *             keywords?: string, hint?: string, run: () => void, palette?: boolean }} Command
+ *             keywords?: string, hint?: string, run: () => void, palette?: boolean, bind?: boolean }} Command
  */
 
 const go = (href) => () => navigate(href);
+
+/** The board of the project in view (the last one used there), else the last board used anywhere. */
+function goToBoard() {
+  const key = issueUi.contextProject;
+  const last = lastBoardAnywhere();
+  if (key) navigate(boardHref(key, lastBoard(key) ?? undefined));
+  else if (last) navigate(boardHref(last.project, last.board));
+  else navigate('/projects');
+}
 
 /** @returns {Command[]} */
 export function baseCommands() {
@@ -25,17 +38,21 @@ export function baseCommands() {
 
     { id: 'go-home', title: 'Go to home', group: 'Navigation', icon: 'home', keys: 'g h', keywords: 'dashboard start', run: go('/') },
     { id: 'go-projects', title: 'Go to projects', group: 'Navigation', icon: 'projects', keys: 'g p', run: go('/projects') },
+    { id: 'go-search', title: 'Go to search', group: 'Navigation', icon: 'search', keys: 'g /', keywords: 'oql query find issues advanced', run: go('/search') },
+    { id: 'go-filters', title: 'Go to filters', group: 'Navigation', icon: 'filter', keys: 'g f', keywords: 'saved searches starred queries', run: go('/filters') },
+    { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', run: goToBoard },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-settings', title: 'Go to settings', group: 'Navigation', icon: 'settings', keys: 'g s', keywords: 'profile account preferences', run: go('/settings') },
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
     { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },
 
+    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', run: () => openCreateIssue() },
     {
       id: 'new-project',
       title: 'Create project',
       group: 'Actions',
       icon: 'plus',
-      keys: 'c p',
+      keys: 'n p',
       keywords: 'new add',
       run: () => {
         navigate('/projects');
@@ -66,7 +83,13 @@ export function baseCommands() {
   ];
 }
 
-/** Commands for the palette: base actions plus one entry per project. */
+/** Base commands plus those the current screens registered (registry.svelte.js). */
+export const allCommands = () => [...baseCommands(), ...contextCommands()];
+
+/** Commands the global keymap binds. */
+export const boundCommands = () => allCommands().filter((c) => c.keys && c.bind !== false);
+
+/** Commands for the palette: base and context actions plus one entry per project. */
 export function paletteCommands(extra = []) {
   const projectCommands = projects.items.map((p) => ({
     id: `project-${p.id}`,
@@ -77,5 +100,5 @@ export function paletteCommands(extra = []) {
     keywords: p.key,
     run: go(`/projects/${encodeURIComponent(p.key)}`),
   }));
-  return [...baseCommands().filter((c) => c.palette !== false), ...projectCommands, ...extra];
+  return [...allCommands().filter((c) => c.palette !== false), ...projectCommands, ...extra];
 }
