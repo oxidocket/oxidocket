@@ -25,28 +25,18 @@ pub enum ProjectRole {
 }
 
 /// The caller's effective role in a project, or `None` if they cannot see it.
+/// The rule lives in one place, the SQL function `project_role_of` (migration
+/// 0301), which queries embedding visibility checks reuse too.
 pub async fn project_role(
     db: &PgPool,
     user: &AuthUser,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    let row: Option<(String, Option<ProjectRole>)> = sqlx::query_as(
-        "SELECT p.visibility, m.role
-           FROM projects p
-      LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
-          WHERE p.id = $1",
-    )
-    .bind(project_id)
-    .bind(user.id)
-    .fetch_optional(db)
-    .await?;
-    let Some((visibility, member_role)) = row else {
-        return Ok(None);
-    };
-    if user.is_admin {
-        return Ok(Some(ProjectRole::Admin));
-    }
-    Ok(member_role.or((visibility == "internal").then_some(ProjectRole::Viewer)))
+    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+        .bind(user.id)
+        .bind(project_id)
+        .fetch_one(db)
+        .await?)
 }
 
 /// Require at least `min` in the project; returns the effective role.
@@ -68,12 +58,9 @@ pub async fn require_project_role(
 /// IDs of every project the caller can see.
 pub async fn visible_project_ids(db: &PgPool, user: &AuthUser) -> ApiResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT p.id FROM projects p
-          WHERE $2 OR p.visibility = 'internal'
-             OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = $1)",
+        "SELECT p.id FROM projects p WHERE project_role_of($1, p.id) IS NOT NULL",
     )
     .bind(user.id)
-    .bind(user.is_admin)
     .fetch_all(db)
     .await?)
 }

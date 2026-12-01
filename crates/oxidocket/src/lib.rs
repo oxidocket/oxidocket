@@ -17,3 +17,4 @@ pub mod sso;
 pub mod state;
 pub mod telemetry;
 pub mod users;
+pub mod work;

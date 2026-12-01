@@ -8,13 +8,21 @@
 //! line in [`v1`].
 
 pub mod auth;
+pub mod body;
+pub mod comments;
+pub mod events;
+pub mod issue_types;
+pub mod issues;
 pub mod jobs;
+pub mod links;
 pub mod me;
 pub mod meta;
 pub mod pagination;
+pub mod projects;
 pub mod serde_util;
 pub mod sso;
 pub mod users;
+pub mod workflows;
 
 use utoipa::{
     Modify, OpenApi,
@@ -66,9 +74,16 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(meta::router())
         .merge(jobs::router())
         .merge(auth::router())
+        .merge(comments::router())
+        .merge(events::router())
+        .merge(issue_types::router())
+        .merge(issues::router())
+        .merge(links::router())
         .merge(me::router())
+        .merge(projects::router())
         .merge(sso::router())
         .merge(users::router())
+        .merge(workflows::router())
     // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)
 }
 

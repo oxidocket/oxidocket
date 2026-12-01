@@ -1,10 +1,106 @@
 <script>
-  import { api } from './lib/api.js';
-  let meta = $state(null);
-  api.get('/meta').then((m) => (meta = m));
+  import AppShell from './shell/AppShell.svelte';
+  import RouteView from './shell/RouteView.svelte';
+  import Toaster from './components/Toaster.svelte';
+  import Logo from './components/Logo.svelte';
+  import Button from './components/Button.svelte';
+  import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
+  import { session, loadSession } from './state/session.svelte.js';
+  import { initTheme } from './state/theme.svelte.js';
+  import { loadProjects, resetProjects } from './state/projects.svelte.js';
+  import { baseCommands } from './state/commands.js';
+  import { createKeymap, isMacPlatform } from './lib/keymap.js';
+  import { safeRedirect } from './lib/router.js';
+  import { crumbsFor, documentTitle } from './shell/crumbs.js';
+
+  const isPublic = $derived(!!nav.route?.public);
+
+  $effect(() => {
+    const stopTheme = initTheme();
+    startRouter();
+    loadSession();
+    return stopTheme;
+  });
+
+  // Auth gating: anonymous users go to sign-in (remembering where they were);
+  // signed-in users never see the sign-in screen.
+  $effect(() => {
+    if (session.status === 'anon' && !isPublic && nav.route) {
+      const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;
+      navigate(`/login${next}`, { replace: true });
+    } else if (session.status === 'authed' && nav.route?.name === 'login') {
+      navigate(safeRedirect(nav.query.next), { replace: true });
+    }
+  });
+
+  $effect(() => {
+    if (session.status === 'authed') loadProjects();
+    else if (session.status === 'anon') resetProjects();
+  });
+
+  $effect(() => {
+    document.title = documentTitle(crumbsFor(nav, page));
+  });
+
+  // Global shortcuts, only for signed-in users. While a modal is open only
+  // global chords (⌘K) work, so `g p` can't navigate behind a dialog.
+  const keymap = createKeymap(baseCommands().filter((c) => c.keys), { isMac: isMacPlatform() });
+  function onKeydown(e) {
+    if (session.status !== 'authed' || isPublic || e.defaultPrevented) return;
+    keymap.handle(e, { onlyGlobal: !!document.querySelector('dialog[open]') });
+  }
 </script>
 
-<main>
-  <h1>OxiDocket</h1>
-  {#if meta}<p>API {meta.api_version} · v{meta.version}</p>{/if}
-</main>
+<svelte:window onkeydown={onKeydown} />
+
+{#if session.status === 'loading'}
+  <div class="splash" aria-busy="true" aria-label="Loading OxiDocket">
+    <Logo size={40} wordmark={false} />
+  </div>
+{:else if session.status === 'unreachable'}
+  <div class="splash">
+    <div class="down">
+      <Logo size={32} />
+      <h1>Can't reach the OxiDocket server</h1>
+      <p>The server didn't respond. Check your connection, or ask your administrator whether OxiDocket is running.</p>
+      <Button variant="primary" icon="refresh" onclick={() => ((session.status = 'loading'), loadSession())}>Try again</Button>
+    </div>
+  </div>
+{:else if isPublic}
+  <RouteView />
+{:else if session.status === 'authed'}
+  <AppShell>
+    <RouteView />
+  </AppShell>
+{/if}
+
+<Toaster />
+
+<style>
+  .splash {
+    display: grid;
+    place-items: center;
+    min-height: 100dvh;
+    padding: var(--space-6);
+  }
+  .splash[aria-busy='true'] :global(.logo) {
+    animation: breathe 1.6s var(--ease-in-out) infinite;
+  }
+  @keyframes breathe {
+    50% {
+      opacity: 0.45;
+    }
+  }
+  .down {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-4);
+    max-width: 440px;
+  }
+  .down h1 {
+    margin-top: var(--space-4);
+  }
+  .down p {
+    color: var(--text-muted);
+  }
+</style>
