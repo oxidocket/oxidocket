@@ -678,6 +678,7 @@ pub async fn create(
         watchers::add_silently(conn, id, assignee).await?;
     }
     let issue = get(&mut *conn, id).await?;
+    crate::notifications::issue_created(conn, actor, &issue).await?;
     let data = json!({ "id": id, "key": issue.key, "actor_id": actor });
     publish_issue(conn, events, project_id, id, "issue.created", data).await?;
     Ok(issue)
@@ -1058,6 +1059,7 @@ pub async fn apply(
     if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
         watchers::add_silently(conn, issue_id, a).await?;
     }
+    crate::notifications::issue_changed(conn, actor, &before, &after, &fields).await?;
     Ok((after, fields))
 }
 

@@ -134,6 +134,17 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     watchers::add_silently(conn, issue_id, actor).await?;
+    let comment = get(&mut *conn, issue_id, id).await?;
+    crate::notifications::comment_written(
+        conn,
+        actor,
+        issue_id,
+        id,
+        None,
+        &body,
+        comment.created_at,
+    )
+    .await?;
     publish_issue(
         conn,
         events,
@@ -184,6 +195,7 @@ pub async fn update(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    let before = get(&mut *conn, issue_id, id).await?.body;
     audit_moderation(
         conn,
         actor,
@@ -200,6 +212,16 @@ pub async fn update(
     .bind(id)
     .bind(&body)
     .execute(&mut *conn)
+    .await?;
+    crate::notifications::comment_written(
+        conn,
+        actor,
+        issue_id,
+        id,
+        Some(&before),
+        &body,
+        chrono::Utc::now(),
+    )
     .await?;
     publish_issue(
         conn,

@@ -1,0 +1,527 @@
+//! Mentions and notifications: who is told what, bursts, visibility, settings,
+//! the inbox API and live delivery.
+
+mod common;
+mod work_support;
+
+use common::{TestApp, TestUser};
+use oxidocket::coord::jobs;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use work_support::{
+    add_member, assert_invalid, create_issue, issue, listen, open, status_id, team,
+};
+
+/// Run queued background jobs (the notification fan-out) until none are left.
+async fn drain(app: &TestApp) {
+    while jobs::run_once(&app.state, "test")
+        .await
+        .expect("test helper")
+    {}
+}
+
+async fn inbox(app: &TestApp, user: &TestUser) -> Vec<Value> {
+    let res = app.get("/api/v1/notifications").token(user).send().await;
+    res.assert_status(200);
+    res.json["items"].as_array().expect("test helper").clone()
+}
+
+fn reasons(n: &Value) -> Vec<String> {
+    n["reasons"]
+        .as_array()
+        .expect("test helper")
+        .iter()
+        .map(|r| r.as_str().expect("test helper").to_owned())
+        .collect()
+}
+
+async fn unread(app: &TestApp, user: &TestUser) -> i64 {
+    app.get("/api/v1/notifications/unread-count")
+        .token(user)
+        .send()
+        .await
+        .json["unread"]
+        .as_i64()
+        .expect("test helper")
+}
+
+async fn comment(app: &TestApp, user: &TestUser, key: &str, body: &str) -> Value {
+    let res = app
+        .post(&format!("/api/v1/issues/{key}/comments"))
+        .token(user)
+        .json(json!({ "body": body }))
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json.clone()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn mentions_reach_people_who_can_see_the_project_only(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    issue(&app, &t.admin, "MEN", "talk").await;
+    drain(&app).await;
+    let c = comment(
+        &app,
+        &t.member,
+        "MEN-1",
+        "@men_viewer and @MEN_OUTSIDER and @men_member and @nobody, look",
+    )
+    .await;
+    // The comment is stored as written: mentions are plain, portable Markdown.
+    assert!(c["body"].as_str().unwrap().contains("@MEN_OUTSIDER"));
+    drain(&app).await;
+
+    let v = inbox(&app, &t.viewer).await;
+    assert_eq!(v.len(), 1);
+    assert_eq!(reasons(&v[0]), ["mentioned"]);
+    assert_eq!(v[0]["issue"]["key"], "MEN-1");
+    assert_eq!(v[0]["actor"]["username"], "men_member");
+    assert_eq!(v[0]["comment_id"], c["id"]);
+    assert!(v[0]["read_at"].is_null());
+    // Outsiders are never told (that would leak the private project), nor is
+    // the author about their own comment.
+    assert_eq!(inbox(&app, &t.outsider).await, Vec::<Value>::new());
+    assert_eq!(inbox(&app, &t.member).await, Vec::<Value>::new());
+    // The reporter watches the issue: told about the comment.
+    let a = inbox(&app, &t.admin).await;
+    assert_eq!(reasons(&a[0]), ["commented"]);
+
+    // Editing a comment notifies only newly mentioned people.
+    let path = format!(
+        "/api/v1/issues/MEN-1/comments/{}",
+        c["id"].as_str().unwrap()
+    );
+    app.patch(&path)
+        .token(&t.member)
+        .json(json!({ "body": "@men_viewer again, and @men_admin" }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 1);
+    assert!(reasons(&inbox(&app, &t.admin).await[0]).contains(&"mentioned".to_owned()));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn mentionable_people_respect_visibility(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "PPL").await;
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let res = app
+        .get("/api/v1/projects/PPL/mentionable?q=ppl")
+        .token(&t.viewer)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(names(&res.json), ["ppl_admin", "ppl_member", "ppl_viewer"]);
+    let res = app
+        .get("/api/v1/projects/PPL/mentionable?usernames=PPL_member,ppl_outsider,ghost")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(names(&res.json), ["ppl_member"]);
+    // Outsiders cannot even learn the project exists; anonymous callers must sign in.
+    app.get("/api/v1/projects/PPL/mentionable")
+        .token(&t.outsider)
+        .send()
+        .await
+        .assert_status(404);
+    app.get("/api/v1/projects/PPL/mentionable")
+        .send()
+        .await
+        .assert_status(401);
+    // Internal projects: everyone signed in can be mentioned.
+    app.patch("/api/v1/projects/PPL")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = app
+        .get("/api/v1/projects/PPL/mentionable?q=outsider")
+        .token(&t.outsider)
+        .send()
+        .await;
+    assert_eq!(names(&res.json), ["ppl_outsider"]);
+    assert_invalid(
+        &app.get("/api/v1/projects/PPL/mentionable?limit=x")
+            .token(&t.viewer)
+            .send()
+            .await,
+        "limit",
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn assignment_changes_and_resolution_notify_watchers_not_the_actor(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "ASG").await;
+    let carol = app.user("carol").await;
+    add_member(&app, "ASG", &t.admin, &carol, "member").await;
+    create_issue(
+        &app,
+        &t.admin,
+        "ASG",
+        json!({ "summary": "x", "description": "cc @carol" }),
+    )
+    .await;
+    drain(&app).await;
+    assert_eq!(reasons(&inbox(&app, &carol).await[0]), ["mentioned"]);
+    assert!(
+        inbox(&app, &t.admin).await.is_empty(),
+        "no self-notifications"
+    );
+
+    // Assigning someone tells them; assigning yourself tells nobody new.
+    app.patch("/api/v1/issues/ASG-1")
+        .token(&t.admin)
+        .json(json!({ "assignee_id": t.member.id }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    let m = inbox(&app, &t.member).await;
+    assert_eq!(m.len(), 1);
+    assert_eq!(reasons(&m[0]), ["assigned"]);
+    assert_eq!(inbox(&app, &t.admin).await, Vec::<Value>::new());
+
+    // The assignee (now a watcher) resolves it: the reporter hears `resolved`.
+    let done = status_id(&app, &t.admin, "ASG", "Done").await;
+    app.patch("/api/v1/issues/ASG-1")
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    let a = inbox(&app, &t.admin).await;
+    assert_eq!(reasons(&a[0]), ["resolved"]);
+    assert!(
+        a[0]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("status"))
+    );
+    // Carol was only mentioned and does not watch: no news about edits.
+    assert_eq!(inbox(&app, &carol).await.len(), 1);
+
+    // Rank-only moves notify nobody.
+    issue(&app, &t.admin, "ASG", "y").await;
+    drain(&app).await;
+    let before = inbox(&app, &t.member).await.len();
+    app.post("/api/v1/issues/ASG-1/rank")
+        .token(&t.admin)
+        .json(json!({ "after": "ASG-2" }))
+        .send()
+        .await
+        .assert_status(200);
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.member).await.len(), before);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn bursts_by_one_actor_fold_into_one_entry(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BUR").await;
+    issue(&app, &t.admin, "BUR", "x").await;
+    for (n, p) in ["low", "high", "highest"].iter().enumerate() {
+        app.patch("/api/v1/issues/BUR-1")
+            .token(&t.member)
+            .json(json!({ "priority": p, "summary": format!("x{n}") }))
+            .send()
+            .await
+            .assert_status(200);
+    }
+    comment(&app, &t.member, "BUR-1", "done tweaking").await;
+    drain(&app).await;
+    let a = inbox(&app, &t.admin).await;
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0]["events"], 4);
+    assert_eq!(reasons(&a[0]), ["commented", "updated"]);
+    assert_eq!(a[0]["fields"], json!(["priority", "summary"]));
+
+    // Another actor starts their own entry; once read, a new event starts afresh.
+    app.patch("/api/v1/issues/BUR-1")
+        .token(&t.viewer)
+        .json(json!({ "summary": "nope" }))
+        .send()
+        .await
+        .assert_status(403);
+    let carol = app.user("carol").await;
+    add_member(&app, "BUR", &t.admin, &carol, "member").await;
+    comment(&app, &carol, "BUR-1", "me too").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.admin).await.len(), 2);
+    app.post("/api/v1/notifications/read")
+        .token(&t.admin)
+        .json(json!({ "all": true }))
+        .send()
+        .await
+        .assert_status(200);
+    comment(&app, &carol, "BUR-1", "and again").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.admin).await.len(), 3);
+    assert_eq!(unread(&app, &t.admin).await, 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unwatching_and_settings_control_what_arrives(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SET").await;
+    issue(&app, &t.admin, "SET", "x").await;
+    // Unwatching stops comment and change notifications for that issue...
+    app.delete(&format!("/api/v1/issues/SET-1/watchers/{}", t.admin.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    comment(&app, &t.member, "SET-1", "hello").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.admin).await, Vec::<Value>::new());
+    // ...but mentions still arrive, unless turned off in settings.
+    comment(&app, &t.member, "SET-1", "@set_admin ping").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.admin).await.len(), 1);
+
+    let res = app
+        .get("/api/v1/notifications/settings")
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(
+        res.json,
+        json!({ "mentioned": true, "assigned": true, "commented": true, "updated": true, "resolved": true })
+    );
+    let off = json!({ "mentioned": false, "assigned": true, "commented": true, "updated": true, "resolved": true });
+    let res = app
+        .put("/api/v1/notifications/settings")
+        .token(&t.viewer)
+        .json(off.clone())
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        app.get("/api/v1/notifications/settings")
+            .token(&t.viewer)
+            .send()
+            .await
+            .json,
+        off
+    );
+    comment(&app, &t.member, "SET-1", "@set_viewer ping").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
+
+    assert_invalid(
+        &app.put("/api/v1/notifications/settings")
+            .token(&t.viewer)
+            .json(json!({ "mentioned": true }))
+            .send()
+            .await,
+        "assigned",
+    );
+    assert_invalid(
+        &app.put("/api/v1/notifications/settings")
+            .token(&t.viewer)
+            .json(json!({ "mentioned": true, "assigned": true, "commented": true, "updated": true, "resolved": true, "email": true }))
+            .send()
+            .await,
+        "email",
+    );
+    app.get("/api/v1/notifications/settings")
+        .send()
+        .await
+        .assert_status(401);
+    let reader = app.user_with_scopes("reader", &["read"]).await;
+    app.put("/api/v1/notifications/settings")
+        .token(&reader)
+        .json(off)
+        .send()
+        .await
+        .assert_status(403);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn losing_access_hides_notifications(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LOS").await;
+    issue(&app, &t.admin, "LOS", "secret").await;
+    comment(&app, &t.member, "LOS-1", "@los_viewer see this").await;
+    drain(&app).await;
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+    let id = inbox(&app, &t.viewer).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    app.delete(&format!("/api/v1/projects/LOS/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.viewer)
+        .json(json!({ "ids": [id] }))
+        .send()
+        .await;
+    assert_eq!(res.json["marked"], 0);
+    // Comments while they cannot see it never reach them.
+    comment(&app, &t.member, "LOS-1", "@los_viewer still there?").await;
+    drain(&app).await;
+
+    add_member(&app, "LOS", &t.admin, &t.viewer, "viewer").await;
+    let back = inbox(&app, &t.viewer).await;
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0]["events"], 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_inbox_api(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "INB").await;
+    for n in 0..3 {
+        issue(&app, &t.admin, "INB", &format!("i{n}")).await;
+        comment(&app, &t.member, &format!("INB-{}", n + 1), "hi").await;
+    }
+    drain(&app).await;
+    app.get("/api/v1/notifications")
+        .send()
+        .await
+        .assert_status(401);
+    let all = inbox(&app, &t.admin).await;
+    let keys: Vec<&str> = all
+        .iter()
+        .map(|n| n["issue"]["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["INB-3", "INB-2", "INB-1"], "newest first");
+
+    let page = app
+        .get("/api/v1/notifications?limit=2")
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(page.json["items"].as_array().unwrap().len(), 2);
+    let cursor = page.json["next_cursor"].as_str().unwrap();
+    let rest = app
+        .get(&format!("/api/v1/notifications?limit=2&cursor={cursor}"))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(rest.json["items"][0]["issue"]["key"], "INB-1");
+
+    // Mark one read; the unread filter and count follow.
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.admin)
+        .json(json!({ "ids": [all[0]["id"]] }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json, json!({ "marked": 1, "unread": 2 }));
+    let unread_only = app
+        .get("/api/v1/notifications?unread=true")
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(unread_only.json["items"].as_array().unwrap().len(), 2);
+    assert!(inbox(&app, &t.admin).await[0]["read_at"].is_string());
+
+    // Someone else cannot mark your notifications.
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.member)
+        .json(json!({ "ids": [all[1]["id"]] }))
+        .send()
+        .await;
+    assert_eq!(res.json["marked"], 0);
+    assert_eq!(unread(&app, &t.admin).await, 2);
+
+    for bad in [
+        json!({}),
+        json!({ "ids": [] }),
+        json!({ "ids": [all[1]["id"]], "all": true }),
+    ] {
+        assert_invalid(
+            &app.post("/api/v1/notifications/read")
+                .token(&t.admin)
+                .json(bad)
+                .send()
+                .await,
+            "ids",
+        );
+    }
+    assert_invalid(
+        &app.get("/api/v1/notifications?unread=maybe")
+            .token(&t.admin)
+            .send()
+            .await,
+        "unread",
+    );
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.admin)
+        .json(json!({ "all": true }))
+        .send()
+        .await;
+    assert_eq!(res.json, json!({ "marked": 2, "unread": 0 }));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn notifications_arrive_live_on_the_user_topic(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "LIV").await;
+    issue(&app, &t.admin, "LIV", "x").await;
+    drain(&app).await;
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("user:{}", t.viewer.id)).await;
+    assert_eq!(sse.next().await.0, "ready");
+    comment(&app, &t.member, "LIV-1", "hey @liv_viewer").await;
+    drain(&app).await;
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "notification.created");
+    assert_eq!(ev["data"]["unread"], 1);
+    app.post("/api/v1/notifications/read")
+        .token(&t.viewer)
+        .json(json!({ "all": true }))
+        .send()
+        .await
+        .assert_status(200);
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "notifications.read");
+    assert_eq!(ev["data"]["unread"], 0);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_fan_out_job_is_idempotent(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "IDE").await;
+    issue(&app, &t.admin, "IDE", "x").await;
+    drain(&app).await;
+    comment(&app, &t.member, "IDE-1", "hi").await;
+    let job_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE kind = $1 AND status = 'queued'")
+            .bind(oxidocket::notifications::JOB)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    let job = jobs::get(app.db(), job_id).await.unwrap().unwrap();
+    // A retry after a crash runs the same job again.
+    oxidocket::notifications::run_job(app.state.clone(), job.clone())
+        .await
+        .unwrap();
+    oxidocket::notifications::run_job(app.state.clone(), job)
+        .await
+        .unwrap();
+    assert_eq!(inbox(&app, &t.admin).await[0]["events"], 1);
+}
