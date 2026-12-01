@@ -120,7 +120,7 @@ async fn update_settings(
         tx.rollback().await?;
         return Ok(Json(admin_view(&state, &before).await?));
     }
-    let stored = settings::save(&mut *tx, &next, admin.id).await?;
+    let stored = settings::save(&mut *tx, &next, &changes, admin.id).await?;
     audit::record(
         &mut *tx,
         admin_entry(

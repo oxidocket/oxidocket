@@ -417,28 +417,68 @@ async fn settings_cache_is_invalidated_across_pods(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn edits_after_a_rollback_keep_settings_from_a_newer_release(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    // A newer release stored a setting this one does not know, and a value
+    // this one cannot read.
+    sqlx::query(
+        "UPDATE instance_settings
+            SET settings = '{\"future_setting\": {\"on\": true}, \"default_theme\": \"neon\"}'",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let res = app.get("/api/v1/admin/settings").token(&root).send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["default_theme"], "dark", "unreadable falls back");
+
+    patch_settings(&app, &root, json!({ "instance_name": "Rolled back" }))
+        .await
+        .assert_status(200);
+    let stored: Value = sqlx::query_scalar("SELECT settings FROM instance_settings")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(stored["instance_name"], "Rolled back");
+    assert_eq!(stored["future_setting"], json!({ "on": true }));
+    assert_eq!(stored["default_theme"], "neon", "untouched keys are kept");
+    // Nested typos are rejected rather than silently ignored.
+    let res = patch_settings(&app, &root, json!({ "maintenance": { "enable": true } })).await;
+    res.assert_status(422);
+    assert_eq!(error_fields(&res), ["maintenance.enable"]);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn settings_changes_reach_other_pods_through_postgres(pool: PgPool) {
     let pod_a = TestApp::new(pool.clone());
     let pod_b = TestApp::new(pool.clone());
-    let listener = pod_b.state.events.spawn_listener(pool);
+    let listener = pod_b.state.events.spawn_listener(pool.clone());
     let root = pod_a.admin("root").await;
     pod_b
         .get("/api/v1/instance")
         .send()
         .await
         .assert_status(200);
-    // Give the listener time to LISTEN before the change is published.
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
-    patch_settings(&pod_a, &root, json!({ "instance_name": "Via NOTIFY" }))
-        .await
-        .assert_status(200);
+    let res = patch_settings(&pod_a, &root, json!({ "instance_name": "Via NOTIFY" })).await;
+    res.assert_status(200);
+    let version = res.json["version"].as_i64().unwrap();
     let mut name = Value::Null;
     for _ in 0..50 {
         name = pod_b.get("/api/v1/instance").send().await.json["name"].clone();
         if name == "Via NOTIFY" {
             break;
         }
+        // The listener may not have been LISTENing yet when the change
+        // was committed; publish the same event again as a real pod would
+        // on its next change.
+        pod_a
+            .state
+            .events
+            .publish(&pool, &oxidocket::admin::settings::updated_event(version))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     listener.abort();

@@ -167,6 +167,13 @@ impl Default for Settings {
 
 /// Deserialize one field, falling back to the default (with a warning) when
 /// it is missing or unreadable.
+/// Keys accepted inside the nested settings objects on PATCH.
+const NESTED: [(&str, &[&str]); 3] = [
+    ("banner", &["message", "severity", "expires_at"]),
+    ("signup", &["mode", "allowed_domains"]),
+    ("maintenance", &["enabled", "message", "expected_end_at"]),
+];
+
 fn field<T: DeserializeOwned>(map: &Map<String, Value>, key: &str, default: T) -> T {
     match map.get(key) {
         None => default,
@@ -213,6 +220,15 @@ impl Settings {
         let mut next = self.clone();
         let mut errs = FieldErrors::default();
         for (key, value) in patch {
+            // Nested objects are lenient when read back but strict when
+            // written: a misspelt key would otherwise be silently ignored.
+            if let (Some((_, allowed)), Some(obj)) =
+                (NESTED.iter().find(|(k, _)| k == key), value.as_object())
+            {
+                for k in obj.keys().filter(|k| !allowed.contains(&k.as_str())) {
+                    errs.add(&format!("{key}.{k}"), ["is not a known setting".to_owned()]);
+                }
+            }
             let n = &mut next;
             let applied = match key.as_str() {
                 "instance_name" => set(&mut n.instance_name, value),
@@ -500,21 +516,29 @@ pub async fn load<'e>(db: impl PgExecutor<'e>, lock: bool) -> sqlx::Result<Store
     ))
 }
 
-/// Write the settings row (the caller audits and publishes in the same transaction).
+/// Write the `changed` settings (the keys of [`Settings::diff`]) into the
+/// row. The document is merged, not replaced, so keys this release does not
+/// understand (written by a newer one) survive an edit made after a
+/// rollback. The caller audits and publishes in the same transaction.
 pub async fn save<'e>(
     db: impl PgExecutor<'e>,
     settings: &Settings,
+    changed: &Map<String, Value>,
     by: Uuid,
 ) -> sqlx::Result<Stored> {
-    let doc = serde_json::to_value(settings).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    let doc: Map<String, Value> = settings
+        .to_map()
+        .into_iter()
+        .filter(|(k, _)| changed.contains_key(k))
+        .collect();
     let row: Row = sqlx::query_as(
         "INSERT INTO instance_settings (id, settings, version, updated_at, updated_by)
          VALUES (true, $1, 1, now(), $2)
-         ON CONFLICT (id) DO UPDATE SET settings = $1, version = instance_settings.version + 1,
-                updated_at = now(), updated_by = $2
+         ON CONFLICT (id) DO UPDATE SET settings = instance_settings.settings || $1,
+                version = instance_settings.version + 1, updated_at = now(), updated_by = $2
          RETURNING settings, version, updated_at, updated_by",
     )
-    .bind(doc)
+    .bind(Value::Object(doc))
     .bind(by)
     .fetch_one(db)
     .await?;
@@ -681,6 +705,16 @@ mod tests {
     #[test]
     fn patches_are_strict_and_validated() {
         assert_eq!(field_errors(patch(&json!({"nope": 1}))), ["nope"]);
+        assert_eq!(
+            field_errors(patch(&json!({"maintenance": {"enable": true}}))),
+            ["maintenance.enable"]
+        );
+        assert_eq!(
+            field_errors(patch(&json!({"banner": {
+                "message": "x", "severity": "info", "expires": "2999-01-01T00:00:00Z"
+            }}))),
+            ["banner.expires"]
+        );
         assert_eq!(
             field_errors(patch(&json!({"default_theme": "neon"}))),
             ["default_theme"]

@@ -124,7 +124,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
 
     out.push(match (f.trusted_proxy_hops, f.forwarded_for_seen) {
         (0, true) => check("trusted_proxy_hops", "Client IPs behind a proxy", Warn,
-            "Requests arrive with X-Forwarded-For but OXIDOCKET_TRUSTED_PROXY_HOPS is 0, so every client appears to come from the proxy and shares one login rate limit. Set it to the number of proxies in front of the pods.", CONFIG_DOCS),
+            "Requests arrive with X-Forwarded-For while OXIDOCKET_TRUSTED_PROXY_HOPS is 0. If a proxy or load balancer really is in front of the pods, every client appears to come from it and shares one login rate limit: set the variable to the number of proxies. Clients can send this header themselves, so never raise it without a proxy, or they could spoof their address.", CONFIG_DOCS),
         (0, false) => check("trusted_proxy_hops", "Client IPs behind a proxy", Ok,
             "No proxy detected; client addresses are taken from the connection.", CONFIG_DOCS),
         (n, true) => check("trusted_proxy_hops", "Client IPs behind a proxy", Ok,
