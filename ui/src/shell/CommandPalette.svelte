@@ -1,0 +1,269 @@
+<script>
+  // ⌘K / Ctrl-K command palette: fuzzy search over actions, navigation,
+  // projects and API operations. ARIA combobox + listbox pattern.
+  import Dialog from '../components/Dialog.svelte';
+  import Icon from '../components/Icon.svelte';
+  import Kbd from '../components/Kbd.svelte';
+  import { highlight } from '../lib/fuzzy.js';
+  import { searchCommands, pushRecent } from '../lib/palette.js';
+  import { operations } from '../lib/openapi.js';
+  import { loadOpenApi } from '../lib/openapiDoc.js';
+  import { paletteCommands } from '../state/commands.js';
+  import { navigate } from '../state/nav.svelte.js';
+  import { ui } from '../state/ui.svelte.js';
+  import { loadProjects } from '../state/projects.svelte.js';
+
+  const RECENTS_KEY = 'oxidocket.palette.recent';
+  let uid = $props.id();
+
+  let query = $state('');
+  let active = $state(0);
+  let recents = $state(readRecents());
+  let apiCommands = $state([]);
+  /** @type {HTMLInputElement} */ let input = $state();
+  /** @type {HTMLElement} */ let listEl = $state();
+
+  function readRecents() {
+    try {
+      return JSON.parse(localStorage.getItem(RECENTS_KEY) ?? '[]');
+    } catch {
+      return [];
+    }
+  }
+
+  const sections = $derived(searchCommands(query, paletteCommands(apiCommands), recents));
+  const flat = $derived(sections.flatMap((s) => s.items));
+
+  $effect(() => {
+    if (!ui.paletteOpen) return;
+    query = '';
+    active = 0;
+    loadProjects();
+    if (!apiCommands.length) {
+      loadOpenApi()
+        .then((doc) => {
+          apiCommands = operations(doc).map((op) => ({
+            id: `api-${op.id}`,
+            title: `${op.method} ${op.apiPath}`,
+            group: 'API',
+            icon: 'api',
+            keywords: `${op.summary} ${op.id} ${op.tag}`,
+            run: () => navigate(`/explorer/${encodeURIComponent(op.id)}`),
+          }));
+        })
+        .catch(() => {});
+    }
+    queueMicrotask(() => input?.focus());
+  });
+
+  $effect(() => {
+    query;
+    active = 0;
+  });
+
+  $effect(() => {
+    if (!listEl) return;
+    listEl.querySelector(`#${CSS.escape(`${uid}-opt-${active}`)}`)?.scrollIntoView({ block: 'nearest' });
+  });
+
+  function run(item) {
+    if (!item) return;
+    ui.paletteOpen = false;
+    recents = pushRecent(recents, item.command.id);
+    try {
+      localStorage.setItem(RECENTS_KEY, JSON.stringify(recents));
+    } catch {
+      /* not persisted */
+    }
+    // Let the dialog close (and restore focus) before the command runs.
+    setTimeout(() => item.command.run(), 0);
+  }
+
+  function onKey(e) {
+    const n = flat.length;
+    if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) active = n ? (active + 1) % n : 0;
+    else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) active = n ? (active - 1 + n) % n : 0;
+    else if (e.key === 'Home' && e.ctrlKey) active = 0;
+    else if (e.key === 'End' && e.ctrlKey) active = n - 1;
+    else if (e.key === 'Enter') run(flat[active]);
+    else return;
+    e.preventDefault();
+  }
+
+</script>
+
+<Dialog bind:open={ui.paletteOpen} title="Command palette" bare class="palette-dialog" size="lg">
+  <div class="palette">
+    <div class="field">
+      <Icon name="search" size={18} />
+      <input
+        bind:this={input}
+        bind:value={query}
+        type="text"
+        role="combobox"
+        aria-expanded="true"
+        aria-controls="{uid}-list"
+        aria-activedescendant={flat.length ? `${uid}-opt-${active}` : undefined}
+        aria-autocomplete="list"
+        aria-label="Search commands, projects and API endpoints"
+        placeholder="Type a command, project or endpoint…"
+        autocomplete="off"
+        spellcheck="false"
+        onkeydown={onKey}
+      />
+      <Kbd keys="escape" subtle />
+    </div>
+
+    <div class="results" id="{uid}-list" role="listbox" aria-label="Results" bind:this={listEl}>
+      {#if !flat.length}
+        <p class="none">No matches for “{query}”. Try fewer letters.</p>
+      {/if}
+      {#each sections as section, si (section.group)}
+        {@const base = sections.slice(0, si).reduce((n, s) => n + s.items.length, 0)}
+        <div role="group" aria-labelledby="{uid}-g-{si}">
+          <div class="group-title" id="{uid}-g-{si}" role="presentation">{section.group}</div>
+          {#each section.items as item, i (item.command.id)}
+            {@const index = base + i}
+            <div
+              id="{uid}-opt-{index}"
+              role="option"
+              tabindex="-1"
+              aria-selected={index === active}
+              class="option"
+              onpointermove={() => (active = index)}
+              onclick={() => run(item)}
+              onkeydown={() => {}}
+            >
+              <span class="opt-icon"><Icon name={item.command.icon ?? 'arrow-right'} size={16} /></span>
+              <span class="title" class:mono={item.command.group === 'API'}>
+                {#each highlight(item.command.title, item.indices) as seg}{#if seg.match}<mark>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+              </span>
+              {#if item.command.hint}<span class="hint" class:mono={item.command.group === 'Projects'}>{item.command.hint}</span>{/if}
+              {#if item.command.keys}<Kbd keys={item.command.keys} subtle />{/if}
+            </div>
+          {/each}
+        </div>
+      {/each}
+    </div>
+
+    <footer>
+      <span><Kbd keys="arrowup" subtle /><Kbd keys="arrowdown" subtle /> to move</span>
+      <span><Kbd keys="enter" subtle /> to run</span>
+      <span class="grow"></span>
+      <span><Kbd keys="?" subtle /> all shortcuts</span>
+    </footer>
+  </div>
+</Dialog>
+
+<style>
+  :global(.palette-dialog) {
+    margin-top: 12vh;
+  }
+  .palette {
+    display: flex;
+    flex-direction: column;
+    max-height: min(70vh, 560px);
+  }
+  .field {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: 0 var(--space-4);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  input {
+    flex: 1;
+    height: 54px;
+    border: 0;
+    background: none;
+    font-size: var(--text-lg);
+    color: var(--text);
+  }
+  input:focus-visible {
+    outline: none;
+  }
+  .results {
+    flex: 1;
+    overflow-y: auto;
+    padding: var(--space-2);
+    overscroll-behavior: contain;
+  }
+  .group-title {
+    padding: var(--space-2) var(--space-2-5) var(--space-1);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    color: var(--text-muted);
+  }
+  .option {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 38px;
+    padding: 0 var(--space-2-5);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    color: var(--text);
+  }
+  .option[aria-selected='true'] {
+    background: var(--surface-3);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .opt-icon {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--text-muted);
+  }
+  .option[aria-selected='true'] .opt-icon {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  mark {
+    background: none;
+    color: var(--accent);
+    font-weight: var(--weight-bold);
+  }
+  .hint {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+  .none {
+    padding: var(--space-8) var(--space-4);
+    text-align: center;
+    color: var(--text-muted);
+  }
+  footer {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-2) var(--space-4);
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+  footer span {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+  .grow {
+    flex: 1;
+  }
+  @media (max-width: 560px) {
+    footer {
+      display: none;
+    }
+  }
+</style>

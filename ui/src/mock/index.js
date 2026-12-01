@@ -1,0 +1,289 @@
+// Dev-only mock of the wave-1 API contracts (CONTRACTS.md), so the UI can be
+// built and demoed before the identity, SSO and work APIs land. Loaded only
+// when `import.meta.env.DEV && VITE_MOCK === '1'` (see main.js).
+//
+// Scenarios: append `?mock=<name>` once (it sticks for the tab):
+//   default | empty (no projects) | no-sso (/auth/providers 404s)
+//   | slow (1.5s latency) | down (server unreachable) | reset (reseed data)
+//
+// Sign in as ada / oxidocket (admin) or any seeded user with the same password.
+
+import { compile } from '../lib/router.js';
+import { BASE } from '../lib/api.js';
+import { schemas, ref } from './schemas.js';
+import { id, load, publicUser, save, userRef } from './db.js';
+
+const SCENARIO_KEY = 'oxidocket.mock.scenario';
+
+class Problem extends Error {
+  constructor(status, title, detail, errors) {
+    super(detail ?? title);
+    this.body = { type: 'about:blank', title, status, detail, ...(errors ? { errors } : {}) };
+  }
+}
+const invalid = (errors) => new Problem(422, 'Validation failed', 'Some fields need attention.', errors);
+const notFound = () => new Problem(404, 'Not Found', 'The resource does not exist or you do not have access to it.');
+
+function scenario() {
+  const url = new URL(location.href);
+  const requested = url.searchParams.get('mock');
+  if (requested) {
+    sessionStorage.setItem(SCENARIO_KEY, requested === 'reset' ? 'default' : requested);
+    if (requested === 'reset') localStorage.removeItem('oxidocket.mock.db.v1');
+    url.searchParams.delete('mock');
+    history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+  return sessionStorage.getItem(SCENARIO_KEY) ?? 'default';
+}
+
+/**
+ * Route table. `body`/`response` name schemas for the generated OpenAPI doc.
+ * @type {Array<{ method: string, path: string, tag: string, op: string, summary: string, public?: boolean,
+ *   body?: string, response?: string, status?: number, query?: string[], handler: (ctx: any) => any }>}
+ */
+const routes = [
+  // ---- auth
+  {
+    method: 'GET', path: '/auth/providers', tag: 'auth', op: 'listAuthProviders', summary: 'Sign-in methods offered on the login screen. Public.', public: true, response: 'AuthProvider[]',
+    handler: ({ mode }) => {
+      if (mode === 'no-sso') throw notFound();
+      return [
+        { id: 'local', kind: 'local', name: 'OxiDocket account' },
+        { id: 'corp-ldap', kind: 'ldap', name: 'Corporate directory' },
+        { id: 'keycloak', kind: 'oidc', name: 'Company SSO', login_url: '/?mock_sso=keycloak' },
+        { id: 'okta-saml', kind: 'saml', name: 'Okta (SAML)', login_url: '/?mock_sso=okta-saml' },
+      ];
+    },
+  },
+  {
+    method: 'POST', path: '/auth/login', tag: 'auth', op: 'login', summary: 'Sign in with a username or email and password. Rate limited.', public: true, body: 'LoginRequest', response: 'LoginResponse',
+    handler: ({ db, body }) => passwordLogin(db, body),
+  },
+  {
+    method: 'POST', path: '/auth/ldap/{id}/login', tag: 'auth', op: 'ldapLogin', summary: 'Sign in against an LDAP directory.', public: true, body: 'LoginRequest', response: 'LoginResponse',
+    handler: ({ db, body }) => passwordLogin(db, body),
+  },
+  {
+    method: 'POST', path: '/auth/logout', tag: 'auth', op: 'logout', summary: 'Sign out and clear the session cookie.', public: true, status: 204,
+    handler: ({ db }) => {
+      db.currentUser = null;
+    },
+  },
+  // ---- me
+  { method: 'GET', path: '/me', tag: 'me', op: 'getMe', summary: 'The signed-in user and their preferences.', response: 'Me', handler: ({ db, user }) => me(db, user) },
+  {
+    method: 'PATCH', path: '/me', tag: 'me', op: 'updateMe', summary: 'Update your display name, email or avatar.', body: 'UpdateMe', response: 'Me',
+    handler: ({ db, user, body }) => {
+      const errors = {};
+      if (body.display_name !== undefined && !String(body.display_name).trim()) errors.display_name = ['Enter a display name.'];
+      if (body.display_name?.length > 100) errors.display_name = ['Use 100 characters or fewer.'];
+      if (body.email !== undefined && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(body.email)) errors.email = ['Enter a valid email address.'];
+      if (Object.keys(errors).length) throw invalid(errors);
+      for (const k of ['display_name', 'email', 'avatar_url']) if (body[k] !== undefined) user[k] = typeof body[k] === 'string' ? body[k].trim() : body[k];
+      return me(db, user);
+    },
+  },
+  { method: 'GET', path: '/me/preferences', tag: 'me', op: 'getPreferences', summary: 'Your UI preferences.', response: 'Preferences', handler: ({ db, user }) => prefs(db, user) },
+  {
+    method: 'PUT', path: '/me/preferences', tag: 'me', op: 'putPreferences', summary: 'Replace your UI preferences.', body: 'Preferences', response: 'Preferences',
+    handler: ({ db, user, body }) => {
+      if (!['dark', 'light', 'system'].includes(body?.theme)) throw invalid({ theme: ['Choose dark, light or system.'] });
+      db.prefs[user.id] = body;
+      return body;
+    },
+  },
+  {
+    method: 'POST', path: '/me/password', tag: 'me', op: 'changePassword', summary: 'Change your password. Signs out your other sessions.', body: 'ChangePassword', status: 204,
+    handler: ({ db, user, body }) => {
+      const errors = {};
+      if (body.current_password !== user.password) errors.current_password = ['That is not your current password.'];
+      if ((body.new_password ?? '').length < 12) errors.new_password = ['Use at least 12 characters.'];
+      if (Object.keys(errors).length) throw invalid(errors);
+      user.password = body.new_password;
+      db.sessions = db.sessions.filter((s) => s.user_id !== user.id || s.current);
+    },
+  },
+  { method: 'GET', path: '/me/tokens', tag: 'tokens', op: 'listTokens', summary: 'Your personal access tokens.', response: 'ApiToken[]', handler: ({ db, user }) => db.tokens.filter((t) => t.user_id === user.id).map(stripOwner) },
+  {
+    method: 'POST', path: '/me/tokens', tag: 'tokens', op: 'createToken', summary: 'Create a personal access token. The plaintext token is returned once.', body: 'NewApiToken', response: 'CreatedApiToken', status: 201,
+    handler: ({ db, user, body }) => {
+      const errors = {};
+      if (!body.name?.trim()) errors.name = ['Give the token a name so you can recognise it later.'];
+      if (!Array.isArray(body.scopes) || !body.scopes.length || body.scopes.some((s) => !['read', 'write', 'admin'].includes(s))) errors.scopes = ['Choose at least one scope.'];
+      if (body.scopes?.includes('admin') && !user.is_admin) errors.scopes = ['Only administrators can create admin tokens.'];
+      if (Object.keys(errors).length) throw invalid(errors);
+      const secret = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'[b % 57]).join('');
+      const token = { id: id(), user_id: user.id, name: body.name.trim(), token_prefix: `odk_${secret.slice(0, 4)}`, scopes: body.scopes, created_at: new Date().toISOString(), last_used_at: null, expires_at: body.expires_at ?? null };
+      db.tokens.push(token);
+      return { ...stripOwner(token), token: `odk_${secret}` };
+    },
+  },
+  {
+    method: 'DELETE', path: '/me/tokens/{id}', tag: 'tokens', op: 'revokeToken', summary: 'Revoke a personal access token.', status: 204,
+    handler: ({ db, user, params }) => {
+      const before = db.tokens.length;
+      db.tokens = db.tokens.filter((t) => !(t.id === params.id && t.user_id === user.id));
+      if (db.tokens.length === before) throw notFound();
+    },
+  },
+  // Provisional: not yet in CONTRACTS.md (proposed to the identity team).
+  { method: 'GET', path: '/me/sessions', tag: 'me', op: 'listSessions', summary: 'Your active sign-in sessions (provisional contract).', response: 'Session[]', handler: ({ db, user }) => db.sessions.filter((s) => s.user_id === user.id).map(stripOwner) },
+  {
+    method: 'DELETE', path: '/me/sessions/{id}', tag: 'me', op: 'revokeSession', summary: 'Sign out one of your sessions (provisional contract).', status: 204,
+    handler: ({ db, user, params }) => {
+      const s = db.sessions.find((x) => x.id === params.id && x.user_id === user.id);
+      if (!s) throw notFound();
+      if (s.current) throw new Problem(409, 'Conflict', 'Use Sign out to end the session you are using.');
+      db.sessions = db.sessions.filter((x) => x !== s);
+    },
+  },
+  // ---- users
+  {
+    method: 'GET', path: '/users', tag: 'users', op: 'listUsers', summary: 'Search users (for assignee pickers).', response: 'UserPage', query: ['q', 'limit', 'cursor'],
+    handler: ({ db, query }) => {
+      const q = (query.q ?? '').toLowerCase();
+      return { items: db.users.filter((u) => !q || `${u.username} ${u.display_name} ${u.email}`.toLowerCase().includes(q)).map(publicUser), next_cursor: null };
+    },
+  },
+  // ---- projects
+  { method: 'GET', path: '/projects', tag: 'projects', op: 'listProjects', summary: 'Projects you can see.', response: 'ProjectPage', query: ['limit', 'cursor'], handler: ({ db }) => ({ items: [...db.projects].sort((a, b) => a.name.localeCompare(b.name)), next_cursor: null }) },
+  {
+    method: 'POST', path: '/projects', tag: 'projects', op: 'createProject', summary: 'Create a project. You become its admin.', body: 'NewProject', response: 'Project', status: 201,
+    handler: ({ db, user, body }) => {
+      const errors = {};
+      const key = (body.key ?? '').trim();
+      if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) errors.key = ['Use 2–10 capital letters or digits, starting with a letter.'];
+      else if (db.projects.some((p) => p.key === key)) errors.key = [`${key} is already used by another project.`];
+      if (!body.name?.trim()) errors.name = ['Enter a project name.'];
+      if (Object.keys(errors).length) throw invalid(errors);
+      const at = new Date().toISOString();
+      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() || null, lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, created_at: at, updated_at: at, my_role: 'admin' };
+      db.projects.push(p);
+      return p;
+    },
+  },
+  { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
+];
+
+function passwordLogin(db, body) {
+  if (db.failedLogins >= 5) {
+    db.failedLogins = 0;
+    throw new Problem(429, 'Too Many Requests', 'Too many sign-in attempts. Wait a minute and try again.');
+  }
+  const name = (body?.username ?? '').toLowerCase();
+  const user = db.users.find((u) => u.username === name || u.email === name);
+  if (!user || user.password !== body?.password || !user.is_active) {
+    db.failedLogins++;
+    throw new Problem(401, 'Unauthorized', 'Incorrect username or password.');
+  }
+  db.failedLogins = 0;
+  db.currentUser = user.id;
+  user.last_login_at = new Date().toISOString();
+  return { user: publicUser(user) };
+}
+
+const prefs = (db, user) => db.prefs[user.id] ?? { theme: 'dark' };
+const me = (db, user) => ({ ...publicUser(user), preferences: prefs(db, user) });
+const stripOwner = ({ user_id: _u, ...rest }) => rest;
+function findProject(db, key) {
+  const p = db.projects.find((x) => x.key === key || x.id === key);
+  if (!p) throw notFound();
+  return p;
+}
+
+function openapi(base) {
+  const paths = { ...(base?.paths ?? {}) };
+  const schemaFor = (name) => (name.endsWith('[]') ? { type: 'array', items: ref(name.slice(0, -2)) } : ref(name));
+  for (const r of routes) {
+    const p = (paths[BASE + r.path] ??= {});
+    const params = [...r.path.matchAll(/\{(\w+)\}/g)].map(([, name]) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
+    for (const q of r.query ?? []) params.push({ name: q, in: 'query', required: false, schema: { type: q === 'limit' ? 'integer' : 'string' } });
+    p[r.method.toLowerCase()] = {
+      tags: [r.tag],
+      summary: r.summary,
+      operationId: r.op,
+      ...(params.length ? { parameters: params } : {}),
+      ...(r.body ? { requestBody: { required: true, content: { 'application/json': { schema: schemaFor(r.body) } } } } : {}),
+      responses: {
+        [r.status ?? 200]: r.response ? { description: 'OK', content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: 'No content' },
+        ...(r.public ? {} : { 401: { description: 'Not signed in', content: { 'application/json': { schema: ref('Problem') } } } }),
+      },
+      ...(r.public ? { security: [{}] } : {}),
+    };
+  }
+  return {
+    ...(base ?? { openapi: '3.1.0', info: { title: 'OxiDocket API', version: '0.1.0' } }),
+    info: { ...(base?.info ?? { title: 'OxiDocket API', version: '0.1.0' }), description: `${base?.info?.description ?? ''}\n\n_Served by the development mock: contract endpoints are simulated._`.trim() },
+    paths,
+    components: { ...(base?.components ?? {}), schemas: { Problem: { type: 'object', properties: { type: { type: 'string' }, title: { type: 'string' }, status: { type: 'integer' }, detail: { type: 'string' }, errors: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } } } } }, ...(base?.components?.schemas ?? {}), ...schemas } },
+  };
+}
+
+const json = (status, body) =>
+  new Response(body === undefined || status === 204 ? null : JSON.stringify(body), {
+    status,
+    headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json' },
+  });
+
+export function installMock() {
+  const mode = scenario();
+  const db = load(mode);
+  const realFetch = window.fetch.bind(window);
+  const matchers = routes.map((r) => ({ r, ...compile(r.path.replace(/\{(\w+)\}/g, ':$1')) }));
+  let baseDoc = null;
+
+  // Simulated SSO round trip: /?mock_sso=<provider> signs in as ada.
+  const sso = new URLSearchParams(location.search).get('mock_sso');
+  if (sso) {
+    db.currentUser = db.users[0].id;
+    save(mode, db);
+    history.replaceState(null, '', '/');
+  }
+
+  window.fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+    if (url.origin !== location.origin || !url.pathname.startsWith(BASE + '/')) return realFetch(input, init);
+    const method = (init.method ?? 'GET').toUpperCase();
+    const path = url.pathname.slice(BASE.length);
+    await new Promise((r) => setTimeout(r, mode === 'slow' ? 1500 : 120 + Math.random() * 180));
+    if (mode === 'down') throw new TypeError('Failed to fetch');
+
+    // Real endpoints (meta, jobs, openapi) pass through to the dev server when it's up.
+    if (path === '/openapi.json') {
+      baseDoc ??= await realFetch(input, init)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      return json(200, openapi(baseDoc));
+    }
+    const hit = matchers.find((m) => m.r.method === method && m.regex.test(path));
+    if (!hit) {
+      const sameMethodPath = matchers.some((m) => m.regex.test(path));
+      if (sameMethodPath) return json(405, { title: 'Method Not Allowed', status: 405 });
+      return realFetch(input, init).catch(() => json(404, { title: 'Not Found', status: 404 }));
+    }
+    if (method !== 'GET' && (init.headers?.['X-Requested-With'] ?? init.headers?.['x-requested-with']) !== 'oxidocket') {
+      return json(403, { title: 'Forbidden', status: 403, detail: 'Missing X-Requested-With header (CSRF protection).' });
+    }
+
+    const user = db.users.find((u) => u.id === db.currentUser);
+    if (!hit.r.public && !user) return json(401, { title: 'Unauthorized', status: 401, detail: 'Sign in to continue.' });
+    const m = hit.regex.exec(path);
+    const params = Object.fromEntries(hit.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+    let body;
+    try {
+      body = init.body ? JSON.parse(init.body) : undefined;
+    } catch {
+      return json(400, { title: 'Bad Request', status: 400, detail: 'The request body is not valid JSON.' });
+    }
+    try {
+      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), mode });
+      save(mode, db);
+      return json(hit.r.status ?? 200, result);
+    } catch (e) {
+      save(mode, db);
+      if (e instanceof Problem) return json(e.body.status, e.body);
+      throw e;
+    }
+  };
+  console.info(`[mock] OxiDocket mock API active (scenario: ${mode}). Sign in as ada / oxidocket.`);
+}

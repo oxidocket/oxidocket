@@ -1,0 +1,13 @@
+// Route table. Each screen is a lazily loaded chunk (route-level code splitting).
+// `public` routes render without the app shell and without a session.
+
+/** @type {import('./lib/router.js').RouteDef[]} */
+export const routes = [
+  { path: '/login', name: 'login', title: 'Sign in', public: true, load: () => import('./routes/Login.svelte') },
+  { path: '/', name: 'home', title: 'Home', load: () => import('./routes/Home.svelte') },
+  { path: '/projects', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },
+  { path: '/projects/:key', name: 'project', title: 'Project', load: () => import('./routes/Project.svelte') },
+  { path: '/settings/:tab?', name: 'settings', title: 'Settings', load: () => import('./routes/Settings.svelte') },
+  { path: '/explorer/:op?', name: 'explorer', title: 'API explorer', load: () => import('./routes/ApiExplorer.svelte') },
+  { path: '*', name: 'notFound', title: 'Not found', load: () => import('./routes/NotFound.svelte') },
+];

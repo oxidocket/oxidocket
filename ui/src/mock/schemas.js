@@ -1,0 +1,77 @@
+// OpenAPI component schemas for the wave-1 contracts (CONTRACTS.md). Used by
+// the mock to describe itself in /openapi.json.
+
+const str = { type: 'string' };
+const uuid = { type: 'string', format: 'uuid' };
+const time = { type: 'string', format: 'date-time' };
+const nullable = (s) => ({ ...s, type: [s.type, 'null'] });
+const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
+const obj = (properties, required = Object.keys(properties)) => ({ type: 'object', required, properties });
+
+export const schemas = {
+  User: obj({
+    id: uuid,
+    username: { ...str, example: 'ada' },
+    email: { type: 'string', format: 'email' },
+    display_name: { ...str, example: 'Ada Lovelace' },
+    avatar_url: nullable({ type: 'string', format: 'uri' }),
+    is_admin: { type: 'boolean' },
+    is_active: { type: 'boolean' },
+    auth_source: { type: 'string', enum: ['local', 'ldap', 'oidc', 'saml'] },
+    created_at: time,
+    last_login_at: nullable(time),
+  }),
+  Me: { allOf: [ref('User'), obj({ preferences: ref('Preferences') })] },
+  UserRef: obj({ id: uuid, username: str, display_name: str, avatar_url: nullable(str) }),
+  Preferences: {
+    type: 'object',
+    required: ['theme'],
+    properties: { theme: { type: 'string', enum: ['dark', 'light', 'system'] } },
+    additionalProperties: true,
+  },
+  LoginRequest: obj({ username: { ...str, example: 'ada' }, password: { ...str, format: 'password', example: 'oxidocket' } }),
+  LoginResponse: obj({ user: ref('User') }),
+  UpdateMe: obj({ display_name: str, email: { type: 'string', format: 'email' }, avatar_url: nullable(str) }, []),
+  ChangePassword: obj({ current_password: { ...str, format: 'password' }, new_password: { ...str, format: 'password', minLength: 12 } }),
+  AuthProvider: obj({ id: str, kind: { type: 'string', enum: ['local', 'ldap', 'oidc', 'saml'] }, name: str, login_url: nullable(str) }, ['id', 'kind', 'name']),
+  ApiToken: obj({
+    id: uuid,
+    name: { ...str, example: 'CI pipeline' },
+    token_prefix: { ...str, example: 'odk_3fA9' },
+    scopes: { type: 'array', items: { type: 'string', enum: ['read', 'write', 'admin'] } },
+    created_at: time,
+    last_used_at: nullable(time),
+    expires_at: nullable(time),
+  }),
+  NewApiToken: obj({ name: { ...str, example: 'CI pipeline' }, scopes: { type: 'array', items: { type: 'string', enum: ['read', 'write', 'admin'] }, example: ['read'] }, expires_at: nullable(time) }, ['name', 'scopes']),
+  CreatedApiToken: { allOf: [ref('ApiToken'), obj({ token: { ...str, description: 'Plaintext token. Shown once.' } })] },
+  Session: obj({ id: str, created_at: time, last_seen_at: time, expires_at: time, user_agent: nullable(str), ip: nullable(str), current: { type: 'boolean' } }),
+  Project: obj({
+    id: uuid,
+    key: { ...str, example: 'OXI' },
+    name: { ...str, example: 'OxiDocket' },
+    description: nullable(str),
+    lead: { oneOf: [ref('UserRef'), { type: 'null' }] },
+    visibility: { type: 'string', enum: ['private', 'internal', 'public'] },
+    color: nullable({ ...str, example: '#3fb889' }),
+    icon: nullable(str),
+    is_archived: { type: 'boolean' },
+    created_at: time,
+    updated_at: time,
+    my_role: nullable({ type: 'string', enum: ['viewer', 'member', 'admin'] }),
+  }),
+  NewProject: obj(
+    {
+      key: { ...str, pattern: '^[A-Z][A-Z0-9]{1,9}$', example: 'OXI' },
+      name: { ...str, example: 'OxiDocket' },
+      description: nullable(str),
+      visibility: { type: 'string', enum: ['private', 'internal', 'public'], default: 'private' },
+      color: nullable(str),
+    },
+    ['key', 'name'],
+  ),
+  ProjectPage: obj({ items: { type: 'array', items: ref('Project') }, next_cursor: nullable(str) }),
+  UserPage: obj({ items: { type: 'array', items: ref('User') }, next_cursor: nullable(str) }),
+};
+
+export { ref };

@@ -1,0 +1,79 @@
+// The single registry of user actions. The command palette lists them, the
+// keymap binds those with `keys`, and the `?` overlay documents them.
+import { navigate } from './nav.svelte.js';
+import { ui, toggleSidebar } from './ui.svelte.js';
+import { setTheme, theme, THEME_META } from './theme.svelte.js';
+import { logout } from './session.svelte.js';
+import { projects } from './projects.svelte.js';
+import { nextTheme } from '../lib/theme.js';
+
+/**
+ * @typedef {{ id: string, title: string, group: string, icon?: string, keys?: string, global?: boolean,
+ *             keywords?: string, hint?: string, run: () => void, palette?: boolean }} Command
+ */
+
+const go = (href) => () => navigate(href);
+
+/** @returns {Command[]} */
+export function baseCommands() {
+  return [
+    { id: 'palette', title: 'Open command palette', group: 'General', icon: 'command', keys: 'mod+k', global: true, palette: false, run: () => (ui.paletteOpen = !ui.paletteOpen) },
+    { id: 'search', title: 'Search', group: 'General', icon: 'search', keys: '/', palette: false, run: () => (ui.paletteOpen = true) },
+    { id: 'help', title: 'Show keyboard shortcuts', group: 'General', icon: 'keyboard', keys: '?', keywords: 'help hotkeys keys', run: () => (ui.helpOpen = true) },
+    { id: 'sidebar', title: 'Toggle sidebar', group: 'General', icon: 'sidebar', keys: '[', run: toggleSidebar },
+
+    { id: 'go-home', title: 'Go to home', group: 'Navigation', icon: 'home', keys: 'g h', keywords: 'dashboard start', run: go('/') },
+    { id: 'go-projects', title: 'Go to projects', group: 'Navigation', icon: 'projects', keys: 'g p', run: go('/projects') },
+    { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
+    { id: 'go-settings', title: 'Go to settings', group: 'Navigation', icon: 'settings', keys: 'g s', keywords: 'profile account preferences', run: go('/settings') },
+    { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
+    { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },
+
+    {
+      id: 'new-project',
+      title: 'Create project',
+      group: 'Actions',
+      icon: 'plus',
+      keys: 'c p',
+      keywords: 'new add',
+      run: () => {
+        navigate('/projects');
+        ui.createProjectPending = true;
+      },
+    },
+    { id: 'new-token', title: 'Create API token', group: 'Actions', icon: 'key', keywords: 'new pat personal access', run: go('/settings/tokens?new=1') },
+    {
+      id: 'theme-cycle',
+      title: 'Cycle theme',
+      group: 'Theme',
+      icon: 'sparkle',
+      keys: 'shift+t',
+      keywords: 'dark light appearance',
+      run: () => setTheme(nextTheme(theme.pref)),
+    },
+    ...Object.entries(THEME_META).map(([pref, m]) => ({
+      id: `theme-${pref}`,
+      title: `Use ${m.label.toLowerCase()} theme`,
+      group: 'Theme',
+      icon: m.icon,
+      keywords: 'appearance colour color mode',
+      hint: theme.pref === pref ? 'Current' : undefined,
+      run: () => setTheme(pref),
+    })),
+    { id: 'sign-out', title: 'Sign out', group: 'Account', icon: 'log-out', keywords: 'logout log out', run: () => logout().then(() => navigate('/login')) },
+  ];
+}
+
+/** Commands for the palette: base actions plus one entry per project. */
+export function paletteCommands(extra = []) {
+  const projectCommands = projects.items.map((p) => ({
+    id: `project-${p.id}`,
+    title: p.name,
+    group: 'Projects',
+    icon: 'projects',
+    hint: p.key,
+    keywords: p.key,
+    run: go(`/projects/${encodeURIComponent(p.key)}`),
+  }));
+  return [...baseCommands().filter((c) => c.palette !== false), ...projectCommands, ...extra];
+}
