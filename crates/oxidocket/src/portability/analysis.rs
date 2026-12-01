@@ -119,6 +119,22 @@ pub struct Analysis {
     pub counts: BTreeMap<String, u64>,
     pub errors: Vec<Finding>,
     pub warnings: Vec<Finding>,
+    /// Saved filters and boards whose OQL names projects that are not in
+    /// the archive (the plan checks what those names mean here).
+    #[serde(default)]
+    pub outside_refs: Vec<OutsideRefs>,
+}
+
+/// Projects named in one query that the archive does not carry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutsideRefs {
+    /// `saved filter` or `board`.
+    pub what: String,
+    pub name: String,
+    pub file: String,
+    pub line: u64,
+    /// Project keys or names, as written in the query.
+    pub projects: Vec<String>,
 }
 
 /// Errors listed before the rest are summarized: one bad reference tends to
@@ -160,6 +176,7 @@ pub struct Analyzer {
     boards: HashMap<Uuid, Uuid>,
     sprints: HashMap<Uuid, Uuid>,
     filters: HashSet<Uuid>,
+    outside_refs: Vec<OutsideRefs>,
 }
 
 impl Analyzer {
@@ -189,6 +206,31 @@ impl Analyzer {
             boards: HashMap::new(),
             sprints: HashMap::new(),
             filters: HashSet::new(),
+            outside_refs: Vec::new(),
+        }
+    }
+
+    /// Note the projects `oql` names that this archive does not carry
+    /// (matched by key or name, ignoring case).
+    fn outside_projects(&mut self, at: At, what: &str, name: &str, oql: &str) {
+        let carried = |r: &str| {
+            self.projects.iter().any(|p| {
+                p.record.key.eq_ignore_ascii_case(r)
+                    || p.record.name.to_lowercase() == r.to_lowercase()
+            })
+        };
+        let projects: Vec<String> = super::oql::project_refs(oql)
+            .into_iter()
+            .filter(|r| !carried(r))
+            .collect();
+        if !projects.is_empty() {
+            self.outside_refs.push(OutsideRefs {
+                what: what.to_owned(),
+                name: super::format::clip(name),
+                file: at.file().to_owned(),
+                line: at.line,
+                projects,
+            });
         }
     }
 
@@ -659,6 +701,9 @@ impl Analyzer {
                         "must be 1 to 80 characters",
                     ));
                 }
+                if let Some(oql) = &b.filter_oql {
+                    self.outside_projects(at, "board", &b.name, oql);
+                }
                 self.boards.insert(b.id, b.project_id);
             }
             Record::BoardColumns(c) => {
@@ -788,6 +833,7 @@ impl Analyzer {
                     ));
                 }
                 self.unique_name(at, Entity::SavedFilters, f.owner_id, &f.name);
+                self.outside_projects(at, "saved filter", &f.name, &f.oql);
                 self.filters.insert(f.id);
             }
             Record::NotificationSettings(n) => {
@@ -884,6 +930,7 @@ impl Analyzer {
             counts: self.counts,
             errors: self.errors,
             warnings: self.warnings,
+            outside_refs: self.outside_refs,
         })
     }
 }

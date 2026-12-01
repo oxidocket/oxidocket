@@ -11,6 +11,8 @@ use crate::{
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    /// Exports and imports only (see `portability::job_pool`).
+    pub portability_db: PgPool,
     pub config: Arc<Config>,
     pub events: Events,
     pub jobs: Arc<JobRegistry>,
@@ -27,6 +29,7 @@ impl AppState {
         crate::search::boards::install();
         let events = Events::default();
         Self {
+            portability_db: crate::portability::job_pool(&db),
             db,
             config: Arc::new(config),
             instance: Arc::new(crate::admin::settings::Instance::new(&events)),

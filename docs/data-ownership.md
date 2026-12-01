@@ -197,6 +197,10 @@ keep the original authors and timestamps.
    - A person to be created whose username is taken here gets the first free
      one of `name-imported`, `name-imported-2`, …; the plan's
      `local_username` shows it.
+   - A saved filter or board whose query names a project the archive does
+     not carry, but this instance has (by key or name), gets an
+     `oql_names_local_project` warning: after the import it will search
+     that local project, which may not be the one its author meant.
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
@@ -234,14 +238,32 @@ history are preserved. If the archive's ids already exist here, the copy gets
 new ids; single issues, comments, links or filters whose ids happen to exist
 here get new ids too (the job result counts them as `ids_regenerated`). That happens, for example, when you copy a project within the same
 instance under a new key. Ids and issue keys inside its history follow, so
-reports on the copy stay right. Uploads you will not apply can be discarded
+reports on the copy stay right.
+
+Text follows too. In issue descriptions and comments, `@name` mentions of a
+person who arrives under another username (a free name such as
+`ada-imported`, or the account you mapped them to) are rewritten to that
+username (`@Ada` too: usernames ignore case). Issue keys of a project
+imported under a new key (`OXI-42` becomes `OXI2-42`) are rewritten in
+descriptions, summaries and comments. Each mention and key is looked up
+once, so renames that chain (`ada` to `ada-imported` while the archive's own
+`ada-imported` becomes `ada-imported-imported`) keep every mention on its
+person. Code (spans and blocks, as the UI renders them, including inside
+list items), link destinations, autolinks and bare URLs are left as written;
+link text follows. Saved filters and board queries follow
+a new key in their `project`, `key` and `parent` conditions. Uploads you will not apply can be discarded
 with `DELETE /imports/{id}`; they also expire like exports.
 
 ## Sizing and limits
 
-Exports, uploads, dry runs and imports all **stream**. A server's memory does
-not grow with the size of the text in an archive: it holds a few megabytes of
-records and the zstd window at a time. The upload check keeps a small index
+Exports, uploads, dry runs and imports all **stream**. Their memory depends on
+the largest records, not on how much text an archive holds: an import keeps
+one batch (500 rows or about 8 MiB of text, whichever comes first) and at most
+16 MiB of decoded records waiting to be written, an export encodes 16 rows or
+about 8 MiB at a time, and both hold the zstd window. Exports and imports
+use a database pool of their own, 3 connections per job slot (see
+[Operations](operations.md#scaling)); a job's connections are closed when it
+ends, so buffers grown for large rows are not kept. The upload check keeps a small index
 entry per issue, comment, link and watcher (to resolve references), so it
 grows with the *number* of records, by roughly 100–200 bytes each. Compression, hashing and JSON run on background
 threads. Exports and imports share a per-server lane
@@ -258,51 +280,43 @@ exception: they are converted in memory, which is why their limit is lower.
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
 | `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
-| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. Each one adds its own memory (the figures below are per job) and up to 3 database connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | 1 | Jira files converted at once per server; further uploads wait. |
 
 Guidance:
 
-- **Memory.** A 512 MiB container was enough for every import measured and for
-  exports of ordinary projects; exports of very large history values need
-  more (see below). Imports are bounded by bytes, not only rows: a batch is
-  written at 500 rows or about 8 MiB of text, whichever comes first, and at
-  most 16 MiB of decoded records wait between the reader and the writer
-  (the row-by-row retry after a failed batch replays only that batch).
-  Exports encode 16 rows or about 8 MiB at a time. Measured with a release
-  build on a laptop with `TOKIO_WORKER_THREADS=2` (peak RSS):
+- **Memory.** A 512 MiB container is enough. Measured on Linux with the
+  release image limited by `podman run --memory=512m` (`TOKIO_WORKER_THREADS=2`):
+  the process peak (`VmHWM`) and what it still held when the job had ended.
 
-  | Project | Archive (compressed / uncompressed) | Export | Import (apply time) |
+  | Project | Archive (compressed / uncompressed) | Export: peak / after | Apply: peak / after (time) |
   |---|---|---|---|
-  | 3,000 issues with ~100 KB descriptions, 3 comments of ~10 KB each | 205 / 378 MB | 118 MB | 330 MB (34 s) |
-  | 10,000 issues with ~20 KB descriptions and ~20 KB comments | 210 / 387 MB | 112 MB | 239 MB (39 s) |
-  | 60 history entries with a ~7 MiB value each | 231 / 419 MB | 842 MB | 139 MB (11 s) |
+  | 5,000 issues, each with a ~20 KB description, a ~20 KB comment and a ~20 KB history value | 157 / 288 MB | 85 / 40 MB | 97 / 73 MB (53 s) |
+  | 600 history values of ~700 KB | 220 / 401 MB | 122 / 43 MB | 99 / 64 MB (28 s) |
+  | 60 history values of ~7 MiB | 231 / 419 MB | 154 / 39 MB | 111 / 42 MB (37 s) |
 
-  - Uploading and dry-running each archive took 1 to 7 seconds; six queued
-    exports of the first project peaked at 120 MB, while another user's
-    `GET /me` stayed at a p99 of 4 ms.
-  - Exports of multi-megabyte history values grow by about the archive's
-    uncompressed size: the macOS allocator keeps the freed memory (only
-    46 MB was live at 474 MB RSS). Give such exports about twice the
-    project's uncompressed size, or more memory.
-  - Before these bounds, the 7 MiB-history import peaked at 1.84 GB and the
-    20 KB one at 375 MB.
-
-  - A project of many small records (200,000 issues, 200,000 comments and
-    200,000 watchers; 21.5 MB compressed) exported at 108 MB and imported
-    at 141 MB.
-  - A 28 MB Jira JSON file peaked at 265 MB while being converted. Allow
-    about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise the Jira limit.
-
-  These figures were measured on macOS; Linux allocators differ, and apply
-  times vary by a factor of two or so between runs on a busy laptop.
+  - Uploading and dry-running each archive peaked at 52 to 60 MB. Nothing came
+    near the limit. Times vary by a factor of 1.5 or so between runs on a
+    shared machine.
+  - The image sets `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1048576`, so
+    blocks of 1 MiB and more are returned to the system when freed. Without
+    it, glibc keeps freed memory: in the same build, the ~7 MiB export peaked
+    at 207 MB and still held 163 MB afterwards, and its apply 198 / 156 MB.
+    Set the same variable when you run the binary outside the image.
+  - macOS (development machines) differs: its allocator keeps freed memory,
+    and the ~7 MiB export peaked at 842 MB there, with 46 MB actually in use.
+  - On macOS, a project of many small records (200,000 issues, 200,000
+    comments and 200,000 watchers; 21.5 MB compressed) exported at 108 MB and
+    imported at 141 MB, and a 28 MB Jira JSON file peaked at 265 MB while
+    being converted. Allow about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise
+    the Jira limit.
 - **Database.** Archives are kept in the database until they expire: plan for
   the compressed size of the exports and uploads kept at once. A project
   archive is typically a third to a half of its text's size.
 - **Time.**
   - Exports run at tens of megabytes per second: 8 seconds for the 200,000
     small issues above.
-  - Imports write in multi-row batches and scale linearly. For N issues,
+  - Imports write in multi-row batches and scale linearly. On macOS, for N issues,
     each with one comment, watcher and history entry: N = 20,000 took 3 s,
     40,000 took 5 s, 100,000 took 8 s and 200,000 took 15 s, at about
     100 MB peak.

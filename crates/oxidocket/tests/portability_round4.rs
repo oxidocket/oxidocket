@@ -371,7 +371,7 @@ async fn queued_jobs_do_not_reveal_other_users_jobs(pool: PgPool) {
         .unwrap();
     assert_eq!(
         waiting_for(&app, &t.admin, &theirs).await,
-        "1 other export/import job(s)"
+        "1 other export/import job"
     );
     let detail = waiting_for(&app, &root, &mine).await;
     assert!(

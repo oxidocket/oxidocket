@@ -144,18 +144,27 @@ go through PostgreSQL, so you scale by adding replicas: set `replicaCount`,
 or enable `autoscaling` (an HPA on CPU, plus memory if you set it).
 
 **Mind the database connection budget.** Each pod opens up to
-`OXIDOCKET_DB_MAX_CONNECTIONS` pooled connections plus one dedicated
-`LISTEN` connection:
+`OXIDOCKET_DB_MAX_CONNECTIONS` pooled connections, one dedicated `LISTEN`
+connection, and up to 3 per export/import slot (`OXIDOCKET_PORTABILITY_JOBS`,
+default 1) while exports or imports run:
 
 ```
-max pods × (dbMaxConnections + 1) + migration job (1) + admin/backup headroom (~5)  ≤  max_connections
+max pods × (dbMaxConnections + 1 + 3 × portabilityJobs) + migration job (1) + admin/backup headroom (~5)  ≤  max_connections
 ```
 
 PostgreSQL's default `max_connections` is 100. With the chart defaults (HPA
-up to 6 pods, 10 connections each) the formula gives 6 × 11 + 1 + 5 = 72,
+up to 6 pods, 10 connections each, 1 job slot) the formula gives
+6 × (10 + 1 + 3) + 1 + 5 = 90,
 which fits. To go beyond that, raise `max_connections` or put PgBouncer in
 transaction mode in front of the database. Note that live updates need
 `LISTEN`, so they need one session-mode connection per pod.
+
+Exports and imports use a small pool of their own, so they never take the
+connections requests need, nor starve each other: 3 per job slot (an export's
+snapshot reader and writer, or an import's transaction and the reader of its
+upload, plus the job's heartbeat). It connects only while jobs run and closes
+idle connections after a minute. A job that finds the database busy or
+unreachable is retried with backoff, not failed.
 
 Guidance:
 
@@ -167,7 +176,12 @@ Guidance:
   you observe, because the HPA computes utilization from them.
 - **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
   concurrent requests and large jobs. The 512 MiB limit leaves headroom for large imports and
-  exports. Adjust it from observed usage (`container_memory_working_set_bytes`).
+  exports at the default of one at a time per pod (`OXIDOCKET_PORTABILITY_JOBS=1`): one
+  heavy export peaked at about 150 MiB. Memory scales with that setting, since each
+  running export or import holds its own batches: three heavy exports at once reached
+  362 MiB. Add about 150 MiB of limit per extra job slot (see
+  [data ownership](data-ownership.md#sizing-and-limits)). Adjust it from observed usage
+  (`container_memory_working_set_bytes`).
 - **Background jobs** run on every pod (`OXIDOCKET_WORKERS` each) and are
   claimed with `SKIP LOCKED`, so more pods means more job throughput. Watch
   `oxidocket_jobs_oldest_queued_age_seconds`.

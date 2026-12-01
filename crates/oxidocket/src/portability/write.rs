@@ -26,7 +26,9 @@ use super::{
         Entity, FilterStarRecord, FormatError, LinkKind, Manifest, Record, SavedFilterRecord,
         ScopeKind, UserRecord, clip, instance_only, scope_error,
     },
+    oql::rekey_oql,
     plan::Resolution,
+    text::{rekey_references, rewrite_mentions},
 };
 use crate::{
     admin::settings::{self, Settings},
@@ -106,109 +108,6 @@ fn remap_value(v: &mut Value, ids: &IdMap, users: &HashMap<Uuid, Uuid>, keys: &[
             .for_each(|i| remap_value(i, ids, users, keys)),
         _ => {}
     }
-}
-
-/// Replace `prefix` + `old` with `prefix` + `new` where `old` stands as a
-/// whole word, `word` deciding which characters belong to words. With
-/// `sentence_dot`, a `.` that is followed by a non-word character ends a
-/// word (a mention at the end of a sentence).
-fn replace_word(
-    text: &str,
-    old: &str,
-    new: &str,
-    prefix: &str,
-    word: fn(char) -> bool,
-    sentence_dot: bool,
-) -> String {
-    let needle = format!("{prefix}{old}");
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(&needle) {
-        let before_ok = rest[..at].chars().next_back().is_none_or(|c| !word(c));
-        let after = &rest[at + needle.len()..];
-        let after_ok = after
-            .chars()
-            .next()
-            .is_none_or(|c| !word(c) || sentence_dot && c == '.' && !after[1..].starts_with(word));
-        result.push_str(&rest[..at]);
-        result.push_str(prefix);
-        result.push_str(if before_ok && after_ok { new } else { old });
-        rest = after;
-    }
-    result.push_str(rest);
-    result
-}
-
-fn username_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
-}
-
-fn rewrite_mentions(text: &str, pairs: &[(String, String)]) -> String {
-    pairs.iter().fold(text.to_owned(), |t, (old, new)| {
-        replace_word(&t, old, new, "@", username_char, true)
-    })
-}
-
-/// Project keys renamed in OQL, read with the search lexer: the values of
-/// `project`, `key` (and its aliases) and `parent` conditions that are a
-/// renamed key or one of its issue keys (`OLD`, `old-12`, `"OLD"`), matched
-/// case-insensitively. Everything else, such as quoted text searched in
-/// other fields, stays as written; so does a query the lexer cannot read.
-fn rekey_oql(oql: &str, renamed: &[(String, String)]) -> String {
-    use crate::search::oql::{
-        fields::{self, Kind},
-        lexer::{self, Tok},
-    };
-    let Ok(tokens) = lexer::tokenize(oql, false) else {
-        return oql.to_owned();
-    };
-    let rekey = |value: &str| {
-        renamed.iter().find_map(|(old, new)| {
-            let rest = value
-                .get(..old.len())
-                .filter(|head| head.eq_ignore_ascii_case(old))
-                .map(|_| &value[old.len()..])?;
-            let issue = rest
-                .strip_prefix('-')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            (rest.is_empty() || issue).then(|| format!("{new}{rest}"))
-        })
-    };
-    let chars: Vec<char> = oql.chars().collect();
-    let (mut out, mut copied, mut keyed) = (String::new(), 0, false);
-    for (n, t) in tokens.iter().enumerate() {
-        if let Tok::Word(w) = &t.tok {
-            let condition = tokens.get(n + 1).is_some_and(|next| {
-                matches!(next.tok, Tok::Cmp(_)) || ["in", "not", "is"].iter().any(|k| next.is_kw(k))
-            });
-            if let Some(field) = fields::find(w).filter(|_| condition) {
-                keyed = matches!(field.kind, Kind::Project | Kind::Key | Kind::Parent);
-                continue;
-            }
-            if ["and", "or", "order"].iter().any(|k| t.is_kw(k)) {
-                keyed = false;
-                continue;
-            }
-        }
-        let replacement = match &t.tok {
-            Tok::Word(w) if keyed => rekey(w),
-            Tok::Str {
-                value,
-                closed: true,
-            } if keyed => rekey(value).map(|v| {
-                let quote = chars[t.start];
-                format!("{quote}{v}{quote}")
-            }),
-            _ => None,
-        };
-        if let Some(r) = replacement {
-            out.extend(&chars[copied..t.start]);
-            out.push_str(&r);
-            copied = t.end;
-        }
-    }
-    out.extend(&chars[copied..]);
-    out
 }
 
 fn user(res: &Resolution, id: Uuid) -> Uuid {
@@ -363,7 +262,7 @@ impl<'a> Writer<'a> {
         match record {
             Record::Issues(i) => self.queue_issue(at, what, &i),
             Record::Comments(c) => {
-                let body = rewrite_mentions(&c.body, &self.mentions);
+                let body = self.rewrite(&c.body);
                 let comment = ImportedComment {
                     id: c.id,
                     issue_id: self.ids.get(c.issue_id),
@@ -451,10 +350,17 @@ impl<'a> Writer<'a> {
         imported.assignee_id = user_opt(self.res, i.assignee_id);
         imported.reporter_id = user_opt(self.res, i.reporter_id);
         imported.parent_id = None;
-        imported.description = rewrite_mentions(&imported.description, &self.mentions);
+        imported.description = self.rewrite(&imported.description);
+        imported.summary = rekey_references(&imported.summary, &self.renamed);
         self.pending
             .issues
             .push((at, what, self.ids.get(i.project_id), imported));
+    }
+
+    /// Imported Markdown with renamed people's mentions and renamed
+    /// projects' issue keys following (code left alone).
+    fn rewrite(&self, text: &str) -> String {
+        rekey_references(&rewrite_mentions(text, &self.mentions), &self.renamed)
     }
 
     /// Records written one by one (few of them).
@@ -1275,47 +1181,5 @@ mod tests {
         assert!(big > 7 << 20 && big < (7 << 20) + 1024, "{big}");
         let nested = history(serde_json::json!({ "a": ["y".repeat(1000)] })).weight();
         assert!(nested > 1000, "{nested}");
-    }
-
-    #[test]
-    fn words_are_replaced_whole_only() {
-        let pairs = [("bob".to_owned(), "bobby".to_owned())];
-        assert_eq!(
-            rewrite_mentions("ask @bob. or @bob, not @bobcat or x@bob", &pairs),
-            "ask @bobby. or @bobby, not @bobcat or x@bob"
-        );
-        assert_eq!(
-            rewrite_mentions("@bob.smith stays", &pairs),
-            "@bob.smith stays"
-        );
-        let renamed = [("OXI".to_owned(), "NEW".to_owned())];
-        assert_eq!(
-            rekey_oql("project = OXI AND key = OXI-4 or OXIDE", &renamed),
-            "project = NEW AND key = NEW-4 or OXIDE"
-        );
-    }
-
-    #[test]
-    fn oql_rekeys_key_values_only_and_ignores_case() {
-        let renamed = [("ALPHA".to_owned(), "BETA".to_owned())];
-        let rekey = |q: &str| rekey_oql(q, &renamed);
-        assert_eq!(
-            rekey(r#"summary ~ "ALPHA-1 ALPHA""#),
-            r#"summary ~ "ALPHA-1 ALPHA""#
-        );
-        assert_eq!(rekey("project = alpha"), "project = BETA");
-        assert_eq!(
-            rekey(r#"project in ("ALPHA", other) and issue = 'alpha-12' or text ~ ALPHA"#),
-            r#"project in ("BETA", other) and issue = 'BETA-12' or text ~ ALPHA"#
-        );
-        assert_eq!(
-            rekey("parent = ALPHA-3 AND key != ALPHA-x ORDER BY key"),
-            "parent = BETA-3 AND key != ALPHA-x ORDER BY key"
-        );
-        assert_eq!(
-            rekey(r#"project = "ALPHA"#),
-            r#"project = "ALPHA"#,
-            "unreadable: kept"
-        );
     }
 }

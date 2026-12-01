@@ -70,20 +70,7 @@ impl From<sqlx::Error> for ApplyError {
 impl ApplyError {
     /// Retrying cannot help: invalid data or a conflict, not an outage.
     pub fn permanent(&self) -> bool {
-        match &self.error {
-            ApiError::Internal(e) => match e.downcast_ref::<sqlx::Error>() {
-                // Connection loss, shutdown, deadlocks, serialization and
-                // resource errors pass; the rest is about the data.
-                Some(sqlx::Error::Database(db)) => !db.code().is_some_and(|c| {
-                    ["08", "40", "53", "57", "58"]
-                        .iter()
-                        .any(|class| c.starts_with(class))
-                }),
-                Some(_) => false,
-                None => !e.is::<std::io::Error>(),
-            },
-            _ => true,
-        }
+        !super::transient(&self.error)
     }
 
     /// A readable message: field errors spelled out, database errors in
@@ -151,7 +138,8 @@ pub async fn apply(
     options: &ImportOptions,
     beat: Option<&Heartbeat>,
 ) -> Result<Value, ApplyError> {
-    let mut tx = state.db.begin().await?;
+    let mut conn = super::job_connection(&state.portability_db).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     let stored = store::lock(&mut tx, import_id)
         .await?
         .filter(|s| s.kind == "upload")
@@ -180,21 +168,19 @@ pub async fn apply(
     }
 
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
-    let source = store::ChunkReader::new(state.db.clone(), import_id);
+    let source = store::ChunkReader::new(state.portability_db.clone(), import_id);
     let limits = limits_for(&stored.source);
     let mut forward = Forward::new(tx_records);
     let reader =
         tokio::task::spawn_blocking(move || codec::read(source, &limits, &mut forward).map(|_| ()));
     let total = analysis.counts.values().sum::<u64>().max(1);
-    let mentions = if stored.source.starts_with("jira") {
-        plan.users
-            .iter()
-            .filter(|u| u.username != u.local_username)
-            .map(|u| (u.username.clone(), u.local_username.clone()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // People who arrive under another username: their @mentions follow.
+    let mentions = plan
+        .users
+        .iter()
+        .filter(|u| u.username != u.local_username)
+        .map(|u| (u.username.clone(), u.local_username.clone()))
+        .collect();
     let mut writer = Writer::new(
         &mut tx,
         &state.events,
@@ -307,6 +293,7 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    super::close_job_connection(conn).await;
     Ok(result)
 }
 
@@ -315,7 +302,7 @@ pub async fn record_failure(state: &AppState, import_id: Uuid, failure: &Failure
     let saved = sqlx::query("UPDATE portability_archives SET failure = $2 WHERE id = $1")
         .bind(import_id)
         .bind(serde_json::to_value(failure).unwrap_or_default())
-        .execute(&state.db)
+        .execute(&state.portability_db)
         .await;
     if let Err(e) = saved {
         tracing::warn!(error = %e, import = %import_id, "could not record the import failure");
@@ -324,7 +311,7 @@ pub async fn record_failure(state: &AppState, import_id: Uuid, failure: &Failure
 
 pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let req: ImportJob = serde_json::from_value(job.payload.clone())?;
-    let beat = Heartbeat::start(state.db.clone(), job.id);
+    let beat = Heartbeat::start(state.portability_db.clone(), job.id);
     match apply(&state, req.import_id, &req.options, Some(&beat)).await {
         Ok(result) => Ok(result),
         Err(e) => {
@@ -350,5 +337,28 @@ mod tests {
         assert!(!transient.permanent());
         let bad = ApplyError::from(ApiError::invalid("summary", "too long"));
         assert!(bad.permanent());
+    }
+
+    #[test]
+    fn an_exhausted_or_unreachable_database_is_retried() {
+        for e in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::other("connection refused")),
+        ] {
+            let what = e.to_string();
+            let error = ApplyError::from(e);
+            assert!(!error.permanent(), "{what}");
+            assert!(
+                super::super::job_error(error.error)
+                    .downcast_ref::<crate::coord::jobs::Permanent>()
+                    .is_none(),
+                "{what}"
+            );
+        }
+        assert!(
+            super::super::job_error(ApiError::invalid("x", "y"))
+                .is::<crate::coord::jobs::Permanent>()
+        );
     }
 }
