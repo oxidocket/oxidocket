@@ -31,6 +31,19 @@ use uuid::Uuid;
 
 use crate::{audit, coord::events::Events, error::ApiResult};
 
+/// Register agile's `work::hooks`: hard WIP limits as an issue-change guard
+/// and the board update on status deletion. Called once by `app::build`
+/// (later calls are no-ops); returns whether this call installed them.
+pub fn install_hooks() -> bool {
+    use std::sync::Arc;
+
+    use crate::work::hooks::{self, Hooks};
+    hooks::install(Hooks {
+        guards: vec![Arc::new(wip::HardWipGuard)],
+        status_deleted: vec![Arc::new(boards::StatusDeletedHook)],
+    })
+}
+
 /// Publish a `board.*` / `sprint.*` event on the project topic (delivered on commit).
 pub async fn publish(
     conn: &mut PgConnection,

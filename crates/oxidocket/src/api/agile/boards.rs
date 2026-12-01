@@ -78,18 +78,22 @@ async fn create_board(
 #[utoipa::path(
     get, path = "/boards/{id}", tag = "boards", operation_id = "getBoard",
     params(("id" = Uuid, Path, description = "Board id")),
-    responses((status = 200, body = Board), (status = 404, body = Problem))
+    responses((status = 200, body = Board, headers(("ETag" = String, description = "The board version, for If-Match"))), (status = 404, body = Problem))
 )]
 async fn get_board(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
-) -> ApiResult<Json<Board>> {
-    Ok(Json(
-        boards::access(&state.db, &user, &id, ProjectRole::Viewer)
-            .await?
-            .board,
-    ))
+) -> ApiResult<Response> {
+    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    with_version(b.board)
+}
+
+/// A board response with `ETag: "<version>"` (send it back as `If-Match`).
+fn with_version(board: Board) -> ApiResult<Response> {
+    let etag =
+        HeaderValue::from_str(&format!("\"{}\"", board.version)).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(([(header::ETAG, etag)], Json(board)).into_response())
 }
 
 /// Update a board's settings (project admins).
@@ -97,19 +101,19 @@ async fn get_board(
     patch, path = "/boards/{id}", tag = "boards", operation_id = "updateBoard",
     params(("id" = Uuid, Path, description = "Board id")),
     request_body = BoardChanges,
-    responses((status = 200, body = Board), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Board, headers(("ETag" = String, description = "The board version, for If-Match"))), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn update_board(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<BoardChanges>,
-) -> ApiResult<Json<Board>> {
+) -> ApiResult<Response> {
     let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let board = boards::update(&mut tx, &state.events, user.id, b.board.id, body).await?;
     tx.commit().await?;
-    Ok(Json(board))
+    with_version(board)
 }
 
 /// Delete a board with its sprints (project admins). Issues are untouched.
@@ -161,7 +165,7 @@ fn if_match(headers: &HeaderMap) -> ApiResult<Option<i32>> {
         ("If-Match" = Option<String>, Header, description = "The board version you edited"),
     ),
     request_body = ColumnLayout,
-    responses((status = 200, body = Board), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Board, headers(("ETag" = String, description = "The board version, for If-Match"))), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn set_board_columns(
     State(state): State<AppState>,
@@ -169,7 +173,7 @@ async fn set_board_columns(
     Path(id): Path<String>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<ColumnLayout>,
-) -> ApiResult<Json<Board>> {
+) -> ApiResult<Response> {
     let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
     let version = if_match(&headers)?;
     let mut tx = state.db.begin().await?;
@@ -183,7 +187,7 @@ async fn set_board_columns(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(board))
+    with_version(board)
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -250,6 +254,15 @@ async fn get_board_view(
 
 /// The next cards of a column (optionally of one lane), in board order,
 /// after a `next_cursor` from the board view or a previous page.
+///
+/// Cursors are keyset positions in board order (board rank, then project
+/// rank, then id), not offsets: a page continues after the last card you
+/// have, so cards moved or added meanwhile are neither skipped nor repeated
+/// unless they move across your position. Cards that move behind it are not
+/// refetched, so keep loaded cards current from realtime events: apply
+/// `board.card_moved` (status, column, lane, rank and changed fields) and
+/// `board.reranked` / `issues.reranked` (`{id, rank}` lists) to the cards you
+/// hold, and refetch the view when an event arrives with `data: null`.
 #[utoipa::path(
     get, path = "/boards/{id}/columns/{column_id}/cards", tag = "boards", operation_id = "listColumnCards",
     params(

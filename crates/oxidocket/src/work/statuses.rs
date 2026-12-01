@@ -477,7 +477,7 @@ pub async fn delete(
             issues::update(conn, events, actor, issue_id, changes.clone(), enforce).await?;
         }
     }
-    crate::agile::boards::status_deleted(conn, events, project_id, id).await?;
+    super::hooks::status_deleted(conn, events, project_id, id).await?;
     sqlx::query("DELETE FROM statuses WHERE project_id = $1 AND id = $2")
         .bind(project_id)
         .bind(id)

@@ -9,8 +9,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    FieldErrors, access, history, lock_project, publish_issue, publish_project, rank, statuses,
-    statuses::StatusCategory, watchers,
+    FieldErrors, access, history, hooks, lock_project, publish_issue, publish_project, rank,
+    statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
     audit,
@@ -602,6 +602,18 @@ pub async fn create(
     };
 
     let id = Uuid::now_v7();
+    let proposed = hooks::ProposedValues {
+        issue_id: id,
+        status_id,
+        type_id,
+        priority: new.priority.unwrap_or(Priority::Medium),
+        assignee_id: new.assignee_id,
+        labels: labels.clone(),
+        parent_id: parent.map(|p| p.0),
+    };
+    // Guards (e.g. hard WIP limits) decide under the project lock taken by
+    // the key allocation above.
+    hooks::check(conn, project_id, None, &proposed, hooks::Guards::On).await?;
     let rank = next_rank(conn, events, project_id).await?;
     insert_record(
         conn,
@@ -627,9 +639,6 @@ pub async fn create(
         },
     )
     .await?;
-    // A new issue entering a column with a hard WIP limit counts too (the
-    // project lock is held, as for key allocation).
-    crate::agile::wip::enforce_hard(conn, project_id, id, Uuid::nil(), status_id).await?;
 
     watchers::add_silently(conn, id, actor).await?;
     if let Some(assignee) = new.assignee_id {
@@ -703,17 +712,32 @@ pub struct IssueChanges {
 pub struct Enforce {
     /// Workflow transitions (off when an admin deletes a status with a replacement).
     pub transitions: bool,
-    /// Hard WIP limits of board columns (`agile::wip`); off only when a
-    /// project admin overrides them on a board move.
-    pub wip: bool,
+    /// Registered [`hooks::IssueChangeGuard`]s (e.g. hard WIP limits); an
+    /// audited admin override may exempt one target.
+    pub guards: hooks::Guards,
 }
 
 impl Default for Enforce {
     fn default() -> Self {
         Self {
             transitions: true,
-            wip: true,
+            guards: hooks::Guards::On,
         }
+    }
+}
+
+impl IssueChanges {
+    /// Whether the change can alter what a guard looks at: the status or a
+    /// field boards filter on.
+    fn touches_guarded_fields(&self) -> bool {
+        self.status_id.is_some()
+            || self.type_id.is_some()
+            || self.priority.is_some()
+            || self.assignee_id.is_some()
+            || self.labels.is_some()
+            || self.add_labels.is_some()
+            || self.remove_labels.is_some()
+            || self.parent.is_some()
     }
 }
 
@@ -896,12 +920,8 @@ pub async fn apply(
 ) -> ApiResult<(Issue, Vec<&'static str>)> {
     // Lock order is always project, then issue: hierarchy changes and moves
     // need the project lock, so take it before the issue row.
-    // Status changes too: hard WIP limits count a column under this lock.
-    if changes.parent.is_some()
-        || changes.type_id.is_some()
-        || changes.rank.is_some()
-        || changes.status_id.is_some()
-    {
+    // So do changes guards look at: they decide under this lock.
+    if changes.rank.is_some() || changes.touches_guarded_fields() {
         let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(issue_id)
             .fetch_optional(&mut *conn)
@@ -918,13 +938,22 @@ pub async fn apply(
         None => None,
     };
     errors.finish()?;
-    if enforce.wip && v.status_id != before.status.id {
-        crate::agile::wip::enforce_hard(
+    let proposed = hooks::ProposedValues {
+        issue_id,
+        status_id: v.status_id,
+        type_id: v.type_id,
+        priority: v.priority,
+        assignee_id: v.assignee_id,
+        labels: v.labels.clone(),
+        parent_id: v.parent_id,
+    };
+    if proposed != hooks::ProposedValues::of(&before) {
+        hooks::check(
             conn,
             before.project_id,
-            issue_id,
-            before.status.id,
-            v.status_id,
+            Some(&before),
+            &proposed,
+            enforce.guards,
         )
         .await?;
     }

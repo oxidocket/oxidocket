@@ -2,19 +2,23 @@
 //!
 //! * **Soft** (the default, like Jira): a move past `max_wip` succeeds; the
 //!   move response carries a warning and the column shows `over`.
-//! * **Hard** (`enforce: "hard"` on a column): every status change into a
-//!   full column is refused, whatever the path (board move, `PATCH
-//!   /issues`, bulk update, status delete with replacement). `work::issues`
-//!   calls [`enforce_hard`] under the project lock, so concurrent changes
-//!   cannot race past the limit. When an issue is on several boards with
-//!   hard limits, all of them apply (the strictest wins). Only a project
-//!   admin's board move with `override: true` may exceed one, and that is
-//!   audited.
+//! * **Hard** (`enforce: "hard"` on a column): any change that would add an
+//!   issue to a full column is refused, whatever the path. [`HardWipGuard`]
+//!   is registered as a `work::hooks::IssueChangeGuard`, so it runs under the
+//!   project lock on create, update, bulk update and status deletion with
+//!   replacement, against the issue's **post-change** values: a status
+//!   change, but also an assignee, label, type, priority or parent change
+//!   that brings the issue into a filtered board's scope. Adding an issue to
+//!   an active sprint of a scrum board is checked too ([`sprint_add`]).
+//!   When several boards have hard limits, all apply (the strictest wins).
+//!   A project admin may override on a board move; the override covers that
+//!   board only and is audited with the columns it exceeded.
 //!
 //! Counting uses each board's structured filter and sprint scope. An OQL
 //! filter cannot be evaluated under the lock, so for hard limits an OQL board
-//! counts every issue of the project in the column (never less strict).
+//! treats every issue as in scope (never less strict).
 
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
@@ -22,13 +26,19 @@ use uuid::Uuid;
 
 use super::{
     boards::{self, Board, BoardKind, Column, WipEnforce},
-    filter::{Scope, bind_scope, scoped},
+    filter::Scope,
     sprints::{self, SprintState},
     view,
 };
-use crate::error::{ApiError, ApiResult};
+use crate::{
+    error::{ApiError, ApiResult},
+    work::{
+        hooks::{Guards, IssueChangeGuard, ProposedValues},
+        issues::Issue,
+    },
+};
 
-/// A column that is full (or would be over its limit after a move).
+/// A column that is full (or that a move took over its limit).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct WipViolation {
     pub board_id: Uuid,
@@ -36,7 +46,8 @@ pub struct WipViolation {
     pub column_id: Uuid,
     pub column: String,
     pub max_wip: i32,
-    /// Cards in the column before the move.
+    /// Cards in the column: before the move when it is refused, after the
+    /// move in a soft-limit warning.
     pub count: i64,
     pub enforce: WipEnforce,
     /// Whether the caller could repeat the move with `override: true`.
@@ -56,8 +67,8 @@ impl WipViolation {
     }
 }
 
-/// The board's card scope for WIP counting: its filter (without OQL, see
-/// the module docs) and, for scrum boards, its active sprints.
+/// The board's card scope for WIP counting: its filter (OQL as given) and,
+/// for scrum boards, its active sprints.
 pub async fn counting_scope(
     conn: &mut PgConnection,
     board: &Board,
@@ -65,49 +76,121 @@ pub async fn counting_scope(
 ) -> ApiResult<Scope> {
     let mut scope = Scope::for_board(board, oql_ids);
     if board.kind == BoardKind::Scrum {
-        scope.sprint_ids = Some(
-            sprints::list(conn, board.id)
-                .await?
-                .into_iter()
-                .filter(|s| s.state == SprintState::Active)
-                .map(|s| s.id)
-                .collect(),
-        );
+        scope.sprint_ids = Some(active_sprints(conn, board.id).await?);
     }
     Ok(scope)
 }
 
-async fn in_scope(conn: &mut PgConnection, scope: &Scope, issue_id: Uuid) -> ApiResult<bool> {
-    let scope = Scope {
-        hide_done_days: None,
-        ..scope.clone()
-    };
-    let n: i64 = bind_scope!(
-        sqlx::query_scalar(scoped!("count(*)", "AND i.id = $13")),
-        scope
-    )
-    .bind(issue_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(n > 0)
+async fn active_sprints(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Vec<Uuid>> {
+    Ok(sprints::list(conn, board_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.state == SprintState::Active)
+        .map(|s| s.id)
+        .collect())
 }
 
-/// Would moving `issue_id` from `from` into `column` exceed its limit?
-pub async fn check_column(
+/// Is the issue (with values `v`) on the board? Its filter is evaluated on
+/// `v`; scrum boards also need it in one of `active` sprints.
+async fn on_board(
+    conn: &mut PgConnection,
+    board: &Board,
+    v: &ProposedValues,
+    active: Option<&[Uuid]>,
+) -> ApiResult<bool> {
+    if !board.filter.clone().unwrap_or_default().matches(v) {
+        return Ok(false);
+    }
+    let Some(active) = active else {
+        return Ok(true);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sprint_issues WHERE issue_id = $1 AND sprint_id = ANY($2))",
+    )
+    .bind(v.issue_id)
+    .bind(active)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Which boards [`over_limits`] looks at.
+#[derive(Debug, Clone, Copy)]
+pub enum Boards {
+    /// Every board with a hard limit on the target status.
+    Hard,
+    /// One board, whatever its enforcement.
+    One(Uuid),
+}
+
+/// Columns whose limit the change `before → after` would exceed (the issue
+/// would newly count there and the column is already full); strictest
+/// (least headroom) first. The caller holds the project lock. `before` is
+/// `None` for a new issue.
+pub async fn over_limits(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    before: Option<&ProposedValues>,
+    after: &ProposedValues,
+    which: Boards,
+) -> ApiResult<Vec<WipViolation>> {
+    let board_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT c.board_id FROM board_column_statuses m
+           JOIN board_columns c ON c.id = m.column_id
+          WHERE m.project_id = $1 AND m.status_id = $2 AND c.max_wip IS NOT NULL
+            AND ($3::uuid IS NULL OR c.board_id = $3)
+            AND ($3::uuid IS NOT NULL OR c.wip_enforce = 'hard')",
+    )
+    .bind(project_id)
+    .bind(after.status_id)
+    .bind(match which {
+        Boards::One(id) => Some(id),
+        Boards::Hard => None,
+    })
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::new();
+    for id in board_ids {
+        let board = boards::get(conn, id).await?;
+        let Some(column) = board.column_of(after.status_id).cloned() else {
+            continue;
+        };
+        let active = match board.kind {
+            BoardKind::Scrum => Some(active_sprints(conn, board.id).await?),
+            BoardKind::Kanban => None,
+        };
+        if !on_board(conn, &board, after, active.as_deref()).await? {
+            continue;
+        }
+        if let Some(b) = before
+            && column.status_ids.contains(&b.status_id)
+            && on_board(conn, &board, b, active.as_deref()).await?
+        {
+            continue; // already counted in this column
+        }
+        if let Some(v) = check(conn, &board, &column, active, after.issue_id).await? {
+            out.push(v);
+        }
+    }
+    out.sort_by_key(|v| i64::from(v.max_wip) - v.count);
+    Ok(out)
+}
+
+/// The column's count without `issue_id`; a violation if it is full.
+async fn check(
     conn: &mut PgConnection,
     board: &Board,
     column: &Column,
-    scope: &Scope,
+    active: Option<Vec<Uuid>>,
     issue_id: Uuid,
-    from: Uuid,
 ) -> ApiResult<Option<WipViolation>> {
     let Some(max) = column.max_wip else {
         return Ok(None);
     };
-    if column.status_ids.contains(&from) {
-        return Ok(None); // already counted there
-    }
-    let (count, _) = view::count(conn, scope, &column.status_ids, Some(issue_id)).await?;
+    let scope = Scope {
+        sprint_ids: active,
+        ..Scope::for_board(board, None)
+    };
+    let (count, _) = view::count(conn, &scope, &column.status_ids, Some(issue_id)).await?;
     Ok((count >= i64::from(max)).then(|| WipViolation {
         board_id: board.id,
         board: board.name.clone(),
@@ -120,60 +203,91 @@ pub async fn check_column(
     }))
 }
 
-/// Hard-limited columns, on any board of the project, that moving `issue_id`
-/// from `from` to `to` would overfill; strictest (least headroom) first.
-/// The caller holds the project lock.
-pub async fn hard_violations(
-    conn: &mut PgConnection,
-    project_id: Uuid,
-    issue_id: Uuid,
-    from: Uuid,
-    to: Uuid,
-) -> ApiResult<Vec<WipViolation>> {
-    let board_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT c.board_id FROM board_column_statuses m
-           JOIN board_columns c ON c.id = m.column_id
-          WHERE m.project_id = $1 AND m.status_id = $2
-            AND c.wip_enforce = 'hard' AND c.max_wip IS NOT NULL",
-    )
-    .bind(project_id)
-    .bind(to)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut out = Vec::new();
-    for id in board_ids {
-        let board = boards::get(conn, id).await?;
-        let Some(column) = board.column_of(to).cloned() else {
-            continue;
-        };
-        let scope = counting_scope(conn, &board, None).await?;
-        if !in_scope(conn, &scope, issue_id).await? {
-            continue;
-        }
-        if let Some(v) = check_column(conn, &board, &column, &scope, issue_id, from).await? {
-            out.push(v);
-        }
-    }
-    out.sort_by_key(|v| i64::from(v.max_wip) - v.count);
-    Ok(out)
+fn refuse(v: &WipViolation) -> ApiError {
+    ApiError::conflict(format!(
+        "{}; a project admin can override it by moving the card on that board",
+        v.message()
+    ))
 }
 
-/// Refuse (409) a status change that would overfill a hard-limited column.
-pub async fn enforce_hard(
-    conn: &mut PgConnection,
-    project_id: Uuid,
-    issue_id: Uuid,
-    from: Uuid,
-    to: Uuid,
-) -> ApiResult<()> {
-    match hard_violations(conn, project_id, issue_id, from, to)
-        .await?
-        .first()
-    {
-        Some(v) => Err(ApiError::conflict(format!(
-            "{}; a project admin can override it by moving the card on that board",
-            v.message()
-        ))),
-        None => Ok(()),
+/// Hard WIP limits as a `work::hooks::IssueChangeGuard`.
+pub struct HardWipGuard;
+
+impl IssueChangeGuard for HardWipGuard {
+    fn check<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        project_id: Uuid,
+        before: Option<&'a Issue>,
+        after: &'a ProposedValues,
+        guards: Guards,
+    ) -> BoxFuture<'a, ApiResult<()>> {
+        Box::pin(async move {
+            let before = before.map(ProposedValues::of);
+            let exempt = match guards {
+                Guards::Override(board) => Some(board),
+                Guards::On => None,
+            };
+            let blocking = over_limits(conn, project_id, before.as_ref(), after, Boards::Hard)
+                .await?
+                .into_iter()
+                .find(|v| Some(v.board_id) != exempt);
+            blocking.map_or(Ok(()), |v| Err(refuse(&v)))
+        })
     }
+}
+
+/// Adding issues to an open sprint: on a scrum board whose sprint is active,
+/// each issue joins the board's columns, so hard limits apply (no override).
+pub async fn sprint_add(
+    conn: &mut PgConnection,
+    board: &Board,
+    sprint_active: bool,
+    issues: &[ProposedValues],
+) -> ApiResult<()> {
+    if board.kind != BoardKind::Scrum || !sprint_active {
+        return Ok(());
+    }
+    let active = active_sprints(conn, board.id).await?;
+    let mut added: Vec<(Uuid, i64)> = Vec::new(); // column id, cards added so far
+    for v in issues {
+        let Some(column) = board.column_of(v.status_id) else {
+            continue;
+        };
+        if column.enforce != WipEnforce::Hard
+            || on_board(conn, board, v, Some(&active)).await?
+            || !board.filter.clone().unwrap_or_default().matches(v)
+        {
+            continue; // soft, already on the board, or outside its filter
+        }
+        let Some(max) = column.max_wip else {
+            continue;
+        };
+        let scope = Scope {
+            sprint_ids: Some(active.clone()),
+            ..Scope::for_board(board, None)
+        };
+        let (count, _) = view::count(conn, &scope, &column.status_ids, Some(v.issue_id)).await?;
+        let pending = added
+            .iter()
+            .find(|(c, _)| *c == column.id)
+            .map_or(0, |x| x.1);
+        if count + pending >= i64::from(max) {
+            return Err(refuse(&WipViolation {
+                board_id: board.id,
+                board: board.name.clone(),
+                column_id: column.id,
+                column: column.name.clone(),
+                max_wip: max,
+                count: count + pending,
+                enforce: WipEnforce::Hard,
+                can_override: false,
+            }));
+        }
+        match added.iter_mut().find(|(c, _)| *c == column.id) {
+            Some(x) => x.1 += 1,
+            None => added.push((column.id, 1)),
+        }
+    }
+    Ok(())
 }

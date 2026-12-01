@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiResult,
-    work::{FieldErrors, issues::Priority},
+    work::{FieldErrors, hooks::ProposedValues, issues::Priority},
 };
 
 const MAX_VALUES: usize = 100;
@@ -98,6 +98,26 @@ impl BoardFilter {
             }
         }
         Ok(())
+    }
+
+    /// Whether an issue with values `v` matches, with the same rules as the
+    /// SQL scope (empty criteria match everything).
+    pub fn matches(&self, v: &ProposedValues) -> bool {
+        fn given<T>(x: Option<&Vec<T>>) -> Option<&Vec<T>> {
+            x.filter(|l| !l.is_empty())
+        }
+        let assignee_ok = match (given(self.assignee_ids.as_ref()), self.unassigned) {
+            (None, false) => true,
+            (ids, unassigned) => v
+                .assignee_id
+                .map_or(unassigned, |a| ids.is_some_and(|ids| ids.contains(&a))),
+        };
+        assignee_ok
+            && given(self.type_ids.as_ref()).is_none_or(|t| t.contains(&v.type_id))
+            && given(self.labels.as_ref()).is_none_or(|l| l.iter().any(|x| v.labels.contains(x)))
+            && given(self.priorities.as_ref()).is_none_or(|p| p.contains(&v.priority))
+            && given(self.parent_ids.as_ref())
+                .is_none_or(|p| v.parent_id.is_some_and(|id| p.contains(&id)))
     }
 
     fn priority_names(&self) -> Option<Vec<String>> {
@@ -253,7 +273,7 @@ macro_rules! agile_scoped {
                AND ($8::uuid[] IS NULL OR i.id = ANY($8))
                AND ($9::uuid[] IS NULL OR si.sprint_id = ANY($9))
                AND ($11::int IS NULL OR s.category <> 'done'
-                    OR i.resolved_at >= now() - make_interval(days => $11))
+                    OR COALESCE(i.resolved_at, i.updated_at) >= now() - make_interval(days => $11))
                AND ($12::bool IS NULL OR (si.sprint_id IS NULL) = $12) ",
             $rest
         )

@@ -618,7 +618,7 @@ pub async fn prepare(
 /// A weak validator for the view: it changes whenever the board's settings,
 /// its sprints, or any card on it (status, rank, sprint, any field via
 /// `updated_at`, additions and removals) changes. `extra` adds request
-/// parameters. Names of users, types and statuses are not covered.
+/// parameters. Lookup names (statuses, types, assignees, parents) count too.
 pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResult<String> {
     let mapped = p.board.mapped_status_ids();
     let (n, digest): (i64, Option<String>) = bind_scope!(
@@ -631,6 +631,26 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
         p.scope
     )
     .bind(&mapped)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Names the lookups show: statuses, types, assignees and parents.
+    let names: Option<String> = sqlx::query_scalar(
+        "SELECT md5(string_agg(x, ',' ORDER BY x)) FROM (
+             SELECT id::text || name || category || color FROM statuses WHERE project_id = $1
+             UNION ALL
+             SELECT id::text || name || icon || color || level::text || position::text
+               FROM issue_types WHERE project_id = $1
+             UNION ALL
+             SELECT u.id::text || u.username || u.display_name || COALESCE(u.avatar_url, '')
+               FROM users u
+              WHERE u.id IN (SELECT assignee_id FROM issues WHERE project_id = $1)
+             UNION ALL
+             SELECT p.id::text || p.summary || p.type_id::text
+               FROM issues p
+              WHERE p.id IN (SELECT parent_id FROM issues WHERE project_id = $1)
+         ) t(x)",
+    )
+    .bind(p.board.project_id)
     .fetch_one(&mut *conn)
     .await?;
     let sprints: Option<String> = sqlx::query_scalar(
@@ -651,6 +671,7 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
         p.board.updated_at.to_rfc3339(),
         n.to_string(),
         digest.unwrap_or_default(),
+        names.unwrap_or_default(),
         sprints.unwrap_or_default(),
         day.unwrap_or_default(),
         p.filter_applied.to_string(),

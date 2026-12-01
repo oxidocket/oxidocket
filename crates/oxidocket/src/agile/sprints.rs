@@ -27,7 +27,10 @@ use crate::{
     auth::authz::ProjectRole,
     coord::events::Events,
     error::{ApiError, ApiResult},
-    work::{FieldErrors, history, issues, lock_project, rank::Placement, statuses::StatusCategory},
+    work::{
+        FieldErrors, history, hooks::ProposedValues, issues, lock_project, rank::Placement,
+        statuses::StatusCategory,
+    },
 };
 
 pub const MAX_ISSUES_PER_CALL: usize = 500;
@@ -585,6 +588,13 @@ pub async fn add_issues_at(
             "the anchor cannot be one of the added issues",
         ));
     }
+    // Joining an active sprint puts the issues on the board: hard WIP applies.
+    let active = get(conn, target.sprint_id).await?.state == SprintState::Active;
+    let mut values = Vec::with_capacity(ids.len());
+    for id in &ids {
+        values.push(ProposedValues::of(&issues::get(&mut *conn, *id).await?));
+    }
+    super::wip::sprint_add(conn, board, active, &values).await?;
     let sprint = add_issues(conn, events, actor, target.sprint_id, &ids).await?;
     if let Some(p) = placement {
         super::moves::place_ranks(conn, events, board, &ids, p).await?;

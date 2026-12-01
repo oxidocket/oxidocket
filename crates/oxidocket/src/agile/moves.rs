@@ -21,6 +21,7 @@ use crate::{
     coord::events::{Event, Events},
     error::{ApiError, ApiResult},
     work::{
+        hooks::{Guards, ProposedValues},
         issue_topic,
         issues::{self, Enforce, IssueChanges, Priority, ProjectRanks, RankPlacement},
         lock_project,
@@ -248,31 +249,64 @@ fn placement_of(p: Placement<Uuid>) -> RankPlacement {
     }
 }
 
-/// Hard limits (any board) the status change would break: `Ok(true)` if
-/// a project admin overrides them, `Ok(false)` if there are none.
+/// The issue's values once `changes` apply.
+fn proposed(before: &ProposedValues, changes: &IssueChanges) -> ProposedValues {
+    let mut v = before.clone();
+    if let Some(s) = changes.status_id {
+        v.status_id = s;
+    }
+    if let Some(a) = changes.assignee_id {
+        v.assignee_id = a;
+    }
+    if let Some(p) = changes.priority {
+        v.priority = p;
+    }
+    if let Some(t) = changes.type_id {
+        v.type_id = t;
+    }
+    if let Some(p) = &changes.parent {
+        v.parent_id = p.as_deref().and_then(|s| Uuid::try_parse(s).ok());
+    }
+    v
+}
+
+/// Hard limits the move would exceed. Limits of this board may be
+/// overridden by a project admin (returned, for the audit); an override
+/// never covers another board's limits.
 async fn check_hard(
     conn: &mut PgConnection,
-    project_id: Uuid,
-    issue_id: Uuid,
-    (from, to): (Uuid, Uuid),
+    board: &Board,
+    (before, after): (&ProposedValues, &ProposedValues),
     role: ProjectRole,
     override_wip: bool,
-) -> Result<bool, MoveError> {
-    if from == to {
-        return Ok(false);
+) -> Result<Vec<WipViolation>, MoveError> {
+    let hard = wip::over_limits(
+        conn,
+        board.project_id,
+        Some(before),
+        after,
+        wip::Boards::Hard,
+    )
+    .await?;
+    let (here, elsewhere): (Vec<_>, Vec<_>) =
+        hard.into_iter().partition(|v| v.board_id == board.id);
+    if let Some(v) = elsewhere.into_iter().next() {
+        return Err(MoveError::Wip(v)); // can_override: false (another board)
     }
-    let hard = wip::hard_violations(conn, project_id, issue_id, from, to).await?;
-    let Some(v) = hard.into_iter().next() else {
-        return Ok(false);
+    let Some(first) = here.first() else {
+        return Ok(Vec::new());
     };
     let can_override = role >= ProjectRole::Admin;
     if !override_wip {
-        return Err(MoveError::Wip(WipViolation { can_override, ..v }));
+        return Err(MoveError::Wip(WipViolation {
+            can_override,
+            ..first.clone()
+        }));
     }
     if !can_override {
         return Err(ApiError::forbidden("only project admins can override WIP limits").into());
     }
-    Ok(true)
+    Ok(here)
 }
 
 /// Column and lane counts after the move, for the cells involved.
@@ -362,21 +396,6 @@ pub async fn move_card(
         &before.key,
     )
     .await?;
-    let overridden = check_hard(
-        conn,
-        project_id,
-        issue_id,
-        (before.status_id, status),
-        role,
-        req.override_wip,
-    )
-    .await?;
-    let wip_warning = if to.enforce == WipEnforce::Soft {
-        wip::check_column(conn, &board, to, &scope, issue_id, before.status_id).await?
-    } else {
-        None
-    };
-
     let placement = anchor(
         conn,
         project_id,
@@ -394,12 +413,42 @@ pub async fn move_card(
     {
         lane_changes(board.swimlanes, lane, &mut changes)?;
     }
+    // WIP limits judge the values after the move (status and lane).
+    let values_before = ProposedValues::of(&issues::get(&mut *conn, issue_id).await?);
+    let values_after = proposed(&values_before, &changes);
+    let overridden = check_hard(
+        conn,
+        &board,
+        (&values_before, &values_after),
+        role,
+        req.override_wip,
+    )
+    .await?;
+    let wip_warning = wip::over_limits(
+        conn,
+        project_id,
+        Some(&values_before),
+        &values_after,
+        wip::Boards::One(board_id),
+    )
+    .await?
+    .into_iter()
+    .find(|v| v.enforce == WipEnforce::Soft)
+    .map(|v| WipViolation {
+        count: v.count + 1, // after the move
+        ..v
+    });
     if board.ordering == Ordering::Project {
         changes.rank = placement.map(placement_of);
     }
-    // Hard limits were checked (or overridden) above, under the same lock.
+    // This board's hard limits were checked (or overridden) above; the guard
+    // still checks every other board, under the same lock.
     let enforce = Enforce {
-        wip: false,
+        guards: if overridden.is_empty() {
+            Guards::On
+        } else {
+            Guards::Override(board_id)
+        },
         ..Enforce::default()
     };
     let (issue, issue_fields) = issues::apply(conn, events, actor, issue_id, changes, enforce)
@@ -441,17 +490,25 @@ pub async fn move_card(
         [(from, lane_before), (Some(to.id), lane_after.clone())],
     )
     .await?;
-    if overridden {
+    if !overridden.is_empty() {
+        let exceeded: Vec<_> = overridden
+            .iter()
+            .map(|v| {
+                json!({ "board_id": v.board_id, "column_id": v.column_id, "column": v.column,
+                        "max_wip": v.max_wip, "count_before": v.count })
+            })
+            .collect();
         audit(
             conn,
             actor,
             "board.wip_override",
             ("board", board_id),
             project_id,
-            json!({ "issue": issue.key, "column_id": to.id, "status_id": status }),
+            json!({ "issue": issue.key, "status_id": status, "exceeded": exceeded }),
         )
         .await?;
     }
+    let overridden = !overridden.is_empty();
 
     let mut fields: Vec<&str> = issue_fields.clone();
     if board_rank_changed && !fields.contains(&"rank") {

@@ -10,6 +10,7 @@
 pub mod access;
 pub mod comments;
 pub mod history;
+pub mod hooks;
 pub mod import;
 pub mod issue_types;
 pub mod issues;

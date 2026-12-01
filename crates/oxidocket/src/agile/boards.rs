@@ -852,9 +852,23 @@ pub async fn delete(
     .await
 }
 
+/// [`status_deleted`] as a `work::hooks::StatusDeletedListener`.
+pub struct StatusDeletedHook;
+
+impl crate::work::hooks::StatusDeletedListener for StatusDeletedHook {
+    fn on_status_deleted<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        events: &'a Events,
+        project_id: Uuid,
+        status_id: Uuid,
+    ) -> futures_util::future::BoxFuture<'a, ApiResult<()>> {
+        Box::pin(status_deleted(conn, events, project_id, status_id))
+    }
+}
+
 /// A workflow status is about to be deleted: every board showing it loses it
 /// from a column. Bump those boards' version and announce `board.updated`.
-/// Called by `work::statuses::delete`.
 pub async fn status_deleted(
     conn: &mut PgConnection,
     events: &Events,

@@ -12,7 +12,8 @@
 //! 3. **Import as a copy** (ids regenerated): map the data with
 //!    [`AgileData::remap`] using the same old → new id function used for
 //!    projects, statuses, types, issues and users (unknown ids map to
-//!    themselves), then [`insert`], then [`remap_history`] for the copied
+//!    themselves), and, under a new project key, [`AgileData::rekey`] for
+//!    OQL filters; then [`insert`], then [`remap_history`] for the copied
 //!    issues, so `sprint` and `status` history values point at the new ids
 //!    (burndown, velocity and CFD replay history by id).
 
@@ -261,6 +262,44 @@ impl AgileData {
     }
 }
 
+/// Replace whole-word occurrences of `old` with `new` (case-insensitive):
+/// `OLD`, `old-12` and `project = OLD` change; `OLDER` and `XOLD` do not.
+fn replace_word(text: &str, old: &str, new: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (lower, needle) = (text.to_ascii_lowercase(), old.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find(&needle) {
+        let start = i + pos;
+        let end = start + needle.len();
+        let before_ok = !text[..start].chars().next_back().is_some_and(word);
+        let after_ok = !text[end..].chars().next().is_some_and(word);
+        out.push_str(&text[i..start]);
+        out.push_str(if before_ok && after_ok {
+            new
+        } else {
+            &text[start..end]
+        });
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+impl AgileData {
+    /// Rewrite a project key inside OQL board filters (when a copy is
+    /// imported under another key): a textual, whole-word replacement, so
+    /// `project = OLD` and issue keys such as `OLD-12` follow. Structured
+    /// filters hold ids and are handled by [`AgileData::remap`].
+    pub fn rekey(&mut self, old_key: &str, new_key: &str) {
+        for b in &mut self.boards {
+            if let Some(q) = &b.filter_oql {
+                b.filter_oql = Some(replace_word(q, old_key, new_key));
+            }
+        }
+    }
+}
+
 fn exists(what: String) -> impl FnOnce(sqlx::Error) -> ApiError {
     move |e| match ApiError::from(e) {
         ApiError::Conflict(_) => ApiError::conflict(format!("{what} already exists")),
@@ -471,6 +510,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn rekeys_whole_words_only() {
+        assert_eq!(
+            replace_word("project = ABC AND key = abc-12 OR x ~ ABCD", "ABC", "XYZ"),
+            "project = XYZ AND key = XYZ-12 OR x ~ ABCD"
+        );
+        assert_eq!(
+            replace_word("summary ~ \"MYABC\"", "ABC", "XYZ"),
+            "summary ~ \"MYABC\""
+        );
+        assert_eq!(replace_word("", "ABC", "XYZ"), "");
+    }
 
     #[test]
     fn remaps_ids_inside_json() {
