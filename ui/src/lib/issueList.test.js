@@ -198,3 +198,56 @@ describe('issue list', () => {
     expect(t.keys()).toEqual(['OXI-2', 'OXI-3']);
   });
 });
+
+describe('issue list over a query the client cannot evaluate (OQL search)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+  const settle = () => vi.advanceTimersByTimeAsync(200);
+
+  function setupQuery() {
+    const server = [3, 1, 2].map((n) => mk(n));
+    const api = fakeApi(server);
+    const store = createIssueStore({ api });
+    let snap = null;
+    const unknown = [];
+    const fetchPage = vi.fn(async (after, limit) => {
+      const start = after ? Number(after) : 0;
+      return { items: server.slice(start, start + limit).map((i) => ({ ...i })), next_cursor: start + limit < server.length ? String(start + limit) : null };
+    });
+    const list = createIssueList({
+      api,
+      store,
+      path: '',
+      filters: emptyFilters(),
+      fetchPage,
+      matches: () => null,
+      onUnknown: (view) => unknown.push(view.key),
+      me: 'me',
+      pageSize: 2,
+      onChange: (s) => (snap = s),
+    });
+    return { list, server, fetchPage, unknown, keys: () => snap.items.map((i) => i.key), snap: () => snap };
+  }
+
+  it('pages through the injected fetch, in the server’s order', async () => {
+    const t = setupQuery();
+    await t.list.load();
+    await t.list.loadMore();
+    expect(t.keys()).toEqual(['OXI-3', 'OXI-1', 'OXI-2']);
+    expect(t.fetchPage.mock.calls.map((c) => c[0])).toEqual([null, '2']);
+  });
+
+  it('updates rows in place and reports changes it cannot place', async () => {
+    const t = setupQuery();
+    await t.list.load();
+    t.server[1].summary = 'Renamed';
+    t.list.handle({ kind: 'issue.updated', data: { id: 'i1', key: 'OXI-1', fields: ['summary'], actor_id: 'ada' } });
+    t.server.push(mk(9));
+    t.list.handle({ kind: 'issue.created', data: { id: 'i9', key: 'OXI-9', actor_id: 'ada' } });
+    await settle();
+    expect(t.keys()).toEqual(['OXI-3', 'OXI-1']);
+    expect(t.snap().items[1].summary).toBe('Renamed');
+    expect(t.snap().highlights.has('i1')).toBe(true);
+    expect(t.unknown).toEqual(['OXI-9']);
+  });
+});
