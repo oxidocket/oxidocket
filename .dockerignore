@@ -1,0 +1,11 @@
+# Build context for deploy/Containerfile (honoured by podman/buildah and docker).
+# Allowlist: only what the image build needs, so secrets, .env files, target/
+# and node_modules never enter the context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!ui/
+crates/**/target/
+ui/node_modules/
+ui/dist/

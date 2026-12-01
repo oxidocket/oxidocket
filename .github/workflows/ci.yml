@@ -1,0 +1,171 @@
+# OxiDocket CI. Third-party actions are pinned by full commit SHA (the tag is
+# in the trailing comment); Dependabot bumps them after a 7-day cooldown.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100"
+  NODE_VERSION: "24"
+  # sqlx::test creates a throwaway database per test with this role.
+  DATABASE_URL: postgres://oxidocket:oxidocket@localhost:5432/oxidocket
+
+jobs:
+  age-gate:
+    name: Dependency age gate (>= 7 days)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ruby scripts/age_gate.rb
+
+  check:
+    name: Quality gate (scripts/check.rb)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: oxidocket
+          POSTGRES_PASSWORD: oxidocket
+          POSTGRES_DB: oxidocket
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxidocket"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: "3.4"
+      - run: ruby scripts/check.rb
+
+  container:
+    name: Container image (podman build + smoke test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: oxidocket
+          POSTGRES_PASSWORD: oxidocket
+          POSTGRES_DB: oxidocket
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oxidocket"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          podman build --format docker -f deploy/Containerfile -t oxidocket:ci \
+            --build-arg VERSION="${GITHUB_REF_NAME}" \
+            --build-arg REVISION="${GITHUB_SHA}" \
+            --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+      - name: Smoke test (read-only, no capabilities, arbitrary UID)
+        run: |
+          podman run -d --name oxidocket --network host --read-only --cap-drop=ALL \
+            --security-opt no-new-privileges --user 54321:54321 \
+            -e OXIDOCKET_DATABASE_URL="$DATABASE_URL" oxidocket:ci
+          for _ in $(seq 1 60); do curl -fsS localhost:8080/readyz && break; sleep 1; done
+          curl -fsS localhost:8080/healthz
+          curl -fsS localhost:8080/readyz
+          curl -fsS localhost:8080/ | grep -qi '<!doctype html>'
+          curl -fsS localhost:8080/api/v1/meta
+          curl -fsS localhost:9090/metrics | grep -q '^oxidocket_db_up 1'
+          podman exec oxidocket /usr/local/bin/oxidocket healthcheck
+      - name: Container logs
+        if: always()
+        run: podman logs oxidocket || true
+      - name: Save image for the publish job
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        run: podman save --format oci-archive -o oxidocket-image.tar oxidocket:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        with:
+          name: oxidocket-image
+          path: oxidocket-image.tar
+          retention-days: 1
+
+  # The only job that can write packages; it never runs for pull requests and
+  # publishes exactly the image that passed the smoke test.
+  publish:
+    name: Publish image to GHCR
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [age-gate, check, container, helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oxidocket-image
+      - name: Push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/oxidocket"
+          tag="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || tag="main"
+          podman load -i oxidocket-image.tar
+          echo "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman tag oxidocket:ci "$image:$tag" "$image:sha-${GITHUB_SHA::12}"
+          podman push "$image:$tag"
+          podman push "$image:sha-${GITHUB_SHA::12}"
+
+  helm:
+    name: Helm chart (lint, schema, kubeconform, rendered manifests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.1
+      - name: Install kubeconform (checksum verified)
+        run: |
+          curl -fsSLo kubeconform.tgz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c -
+          tar -xzf kubeconform.tgz kubeconform && sudo install kubeconform /usr/local/bin/
+      - run: helm lint deploy/helm/oxidocket --set secrets.databaseUrl=postgres://ci
+      - run: ruby deploy/scripts/chart.rb validate
+      - run: ruby deploy/scripts/chart.rb check

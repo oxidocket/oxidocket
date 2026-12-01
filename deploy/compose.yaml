@@ -1,0 +1,73 @@
+# OxiDocket for local evaluation and development: PostgreSQL + OxiDocket
+# (+ optional Redis). Works with `podman compose` and `docker compose`.
+#
+#   podman compose -f deploy/compose.yaml up -d --build      # or: docker compose ...
+#   open http://localhost:8080   (user: admin, password: see below)
+#
+# Optional Redis:   OXIDOCKET_REDIS_URL=redis://redis:6379 podman compose -f deploy/compose.yaml --profile redis up -d
+# Stop:             podman compose -f deploy/compose.yaml down        (add -v to delete the data)
+#
+# Settings you can override from the environment or a deploy/.env file:
+#   OXIDOCKET_PORT (8080), OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD, OXIDOCKET_PUBLIC_URL,
+#   OXIDOCKET_IMAGE (to run a published image instead of building).
+# The port is bound to 127.0.0.1 only. This file is not a production setup:
+# see docs/deploy.md for Kubernetes.
+
+name: oxidocket
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_DB: oxidocket
+      POSTGRES_USER: oxidocket
+      POSTGRES_PASSWORD: oxidocket
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oxidocket -d oxidocket"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  oxidocket:
+    image: ${OXIDOCKET_IMAGE:-localhost/oxidocket:dev}
+    build:
+      context: ..
+      dockerfile: deploy/Containerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      OXIDOCKET_DATABASE_URL: postgres://oxidocket:oxidocket@postgres:5432/oxidocket
+      OXIDOCKET_PUBLIC_URL: ${OXIDOCKET_PUBLIC_URL:-}
+      # Only used while the database has no users. Change it after first login.
+      OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD: ${OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD:-change-me-please}
+      OXIDOCKET_REDIS_URL: ${OXIDOCKET_REDIS_URL:-}
+      OXIDOCKET_LOG_FORMAT: ${OXIDOCKET_LOG_FORMAT:-pretty}
+    ports:
+      - "127.0.0.1:${OXIDOCKET_PORT:-8080}:8080"
+      - "127.0.0.1:${OXIDOCKET_METRICS_PORT:-9090}:9090"
+    # Same hardening as the Kubernetes chart.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  redis:
+    profiles: [redis]
+    image: docker.io/library/redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

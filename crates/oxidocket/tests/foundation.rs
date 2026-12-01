@@ -190,3 +190,70 @@ fn openapi_operations_are_complete_and_unique() {
         }
     }
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn framework_rejections_are_problem_json(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    // Malformed path parameter (not a UUID).
+    let res = app
+        .get("/api/v1/jobs/not-a-uuid")
+        .token(&alice)
+        .send()
+        .await;
+    res.assert_status(400);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    assert_eq!(res.json["type"], "bad_request");
+    // Wrong method on an existing route.
+    let res = app.delete("/api/v1/meta").send().await;
+    res.assert_status(405);
+    assert_eq!(res.json["type"], "method_not_allowed");
+}
+
+/// Regression: the rewrite must see uncompressed bodies even when the
+/// client accepts gzip (browsers and curl always do).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn problem_json_rewrite_works_with_gzip_clients(pool: PgPool) {
+    use std::io::Read;
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    // A non-UUID path id yields axum's plain-text rejection, long enough to compress.
+    let res = app
+        .get("/api/v1/jobs/definitely-not-a-uuid-but-long-enough-to-be-compressed")
+        .token(&alice)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await;
+    res.assert_status(400);
+    let bytes = if res.header("content-encoding") == Some("gzip") {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&res.bytes[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    } else {
+        res.bytes.clone()
+    };
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("problem json");
+    assert_eq!(body["status"], res.status.as_u16());
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("UUID") || detail.contains("parse"),
+        "garbled detail: {detail:?}"
+    );
+}
+
+/// Unstorable text (NUL) from any feature maps to 400, never a 500.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nul_bytes_in_text_are_a_client_error(pool: PgPool) {
+    let err = sqlx::query("SELECT $1::text")
+        .bind("a\0b")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    let api: oxidocket::error::ApiError = err.into();
+    assert!(
+        matches!(api, oxidocket::error::ApiError::BadRequest(_)),
+        "got {api:?}"
+    );
+}
