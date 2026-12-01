@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { criticalChanges, impactVerdict, signInSummary } from './signin.js';
+import { criticalChanges, impactVerdict, linkedNote, signInSummary } from './signin.js';
 
 describe('signInSummary', () => {
   it('describes password, SSO and nothing', () => {
@@ -55,5 +55,14 @@ describe('criticalChanges', () => {
   it('is empty for new providers and harmless edits', () => {
     expect(criticalChanges(null, { kind: 'saml', config: {} })).toEqual([]);
     expect(criticalChanges(saml, { kind: 'saml', config: { ...saml.config } })).toEqual([]);
+  });
+});
+
+describe('linkedNote', () => {
+  it('counts linked users who stop matching', () => {
+    expect(linkedNote(3, ['Issuer URL'])).toBe('3 linked users won’t match if the Issuer URL changes: they would have to be linked again.');
+    expect(linkedNote(1, ['Issuer URL', 'Client ID'])).toMatch(/^1 linked user won’t match if these settings \(Issuer URL, Client ID\) change:/);
+    expect(linkedNote(0, ['Issuer URL'])).toBeNull();
+    expect(linkedNote(2, [])).toBeNull();
   });
 });

@@ -13,4 +13,5 @@ export const ISSUE_KEYS = {
   labels: 'l',
   comment: 'm',
   filter: 'f',
+  editDescription: 'e',
 };

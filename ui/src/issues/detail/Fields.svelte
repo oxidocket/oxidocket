@@ -173,7 +173,7 @@
         aria-describedby={estimateError ? 'estimate-err' : undefined}
         placeholder="None"
         value={issue.estimate ?? ''}
-        style:--chars={Math.max(2, String(issue.estimate ?? 'None').length)}
+        style:--chars={issue.estimate == null ? 5 : Math.max(2, String(issue.estimate).length + 1)}
         disabled={!canEdit}
         onblur={(e) => setEstimate(e.currentTarget)}
         onkeydown={onEstimateKey}

@@ -5,6 +5,7 @@ import { api } from '../lib/api.js';
 import { createIssueStore } from '../lib/issueStore.js';
 import { createPrefetcher, issuePaths } from '../lib/prefetch.js';
 import { toast } from './toasts.svelte.js';
+import { isRetryable } from '../lib/connection.js';
 
 export const issueStore = createIssueStore({ api });
 
@@ -47,10 +48,13 @@ export function errorText(e) {
  * account changed underneath: those have their own notice (one message, not
  * one per failed action).
  * @param {string} prefix e.g. "OXI-1 wasn't updated" ("" for just the reason)
+ * @param {() => void} [retry] offered as "Retry" when trying again may work (offline, server trouble)
  */
-export function failToast(prefix, e) {
+export function failToast(prefix, e, retry) {
   if (e?.maintenance || e?.identityChanged) return;
-  toast.error(prefix ? `${prefix}: ${errorText(e)}` : errorText(e));
+  const text = prefix ? `${prefix}: ${errorText(e)}` : errorText(e);
+  if (retry && isRetryable(e)) toast.error(text, { action: { label: 'Retry', run: retry } });
+  else toast.error(text);
 }
 
 /**
@@ -65,7 +69,7 @@ export async function editIssue(ref, changes, optimistic = {}) {
     return await issueStore.update(ref, changes, optimistic);
   } catch (e) {
     const key = issueStore.get(ref)?.key ?? ref;
-    failToast(`${key} wasn't updated`, e);
+    failToast(`${key} wasn't updated`, e, () => editIssue(ref, changes, optimistic));
     return null;
   }
 }
@@ -85,7 +89,7 @@ export async function bulkEdit(projectKey, keys, changes, optimistic = {}) {
     return true;
   } catch (e) {
     releases.forEach((r) => r());
-    failToast(`No issues were updated`, e);
+    failToast(`No issues were updated`, e, () => bulkEdit(projectKey, keys, changes, optimistic));
     return false;
   }
 }

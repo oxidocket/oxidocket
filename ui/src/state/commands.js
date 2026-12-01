@@ -90,6 +90,17 @@ export const allCommands = () => [...baseCommands(), ...contextCommands()];
 /** Commands the global keymap binds. */
 export const boundCommands = () => allCommands().filter((c) => c.keys && c.bind !== false);
 
+/** A palette entry that opens a project (archived ones too, so they can be found and restored). */
+export const projectCommand = (p) => ({
+  id: `project-${p.id}`,
+  title: p.name,
+  group: 'Projects',
+  icon: 'projects',
+  hint: p.is_archived ? `${p.key} · archived` : p.key,
+  keywords: p.is_archived ? `${p.key} archived` : p.key,
+  run: go(`/projects/${encodeURIComponent(p.key)}`),
+});
+
 /**
  * Settings pages of the project in view (or the last one used), for those who
  * can change them: project admins and instance admins. Others would dead-end.
@@ -110,17 +121,8 @@ function currentProjectCommands() {
 
 /** Commands for the palette: base and context actions, the project in view, plus one entry per project. */
 export function paletteCommands(extra = []) {
-  const projectCommands = projects.items.map((p) => ({
-    id: `project-${p.id}`,
-    title: p.name,
-    group: 'Projects',
-    icon: 'projects',
-    hint: p.key,
-    keywords: p.key,
-    run: go(`/projects/${encodeURIComponent(p.key)}`),
-  }));
   // One entry per id: the palette keys its list by id. The first wins, and
   // screens' own commands (in allCommands) come before the generic ones.
   const seen = new Set();
-  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projectCommands, ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
+  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
 }

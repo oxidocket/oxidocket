@@ -1,4 +1,5 @@
 <script>
+  import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's home: its issues, filterable and sortable through the URL,
   // editable in place, live over SSE. Opening an issue shows it in a side
   // panel (`?issue=KEY-1`) so you keep your place in the list.
@@ -220,7 +221,7 @@
         </EmptyState>
       {:else}
       <EmptyState level={1} icon="search" title="No project called {params.key}">
-        It may have been renamed or archived, or you might not have access.
+        {MISSING_PROJECT}
         {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
       </EmptyState>
       {/if}

@@ -3379,3 +3379,21 @@ async fn boards_and_sprints_round_trip_through_import(pool: PgPool) {
         .await;
     assert_eq!(v.json["sprints"][0]["completed_points"], 3.0);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sprint_goal_may_be_null(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let board = scrum(&app, &t).await;
+    let res = sprint(&app, &t.admin, &board, json!({ "goal": null })).await;
+    res.assert_status(201);
+    assert_eq!(res.json["goal"], "");
+    let res = app
+        .patch(&format!("/api/v1/sprints/{}", id(&res.json)))
+        .token(&t.admin)
+        .json(json!({ "goal": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["goal"], "");
+}

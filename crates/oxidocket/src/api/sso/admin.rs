@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    api::body::{JsonBody, QueryParams},
     audit::{self, Entry},
     auth::AdminUser,
     config::Config,
@@ -63,18 +64,15 @@ pub struct AuthProvider {
 impl AuthProvider {
     fn new(p: &Provider, config: &Config) -> Self {
         let base = &config.public_url;
-        let (callback_url, sp_entity_id, sp_metadata_url) = match &p.config {
-            ProviderConfig::Ldap(_) => (None, None, None),
-            ProviderConfig::Oidc(_) => (Some(p.oidc_redirect_url(config)), None, None),
-            ProviderConfig::Saml(s) => {
-                let urls = p.saml_urls(config, s);
-                (
-                    Some(urls.acs_url),
-                    Some(urls.entity_id),
-                    Some(p.saml_metadata_url(config)),
-                )
-            }
+        let sp_entity = match &p.config {
+            ProviderConfig::Saml(s) => s.sp_entity_id.as_deref(),
+            _ => None,
         };
+        let sso::EndpointUrls {
+            callback_url,
+            sp_entity_id,
+            sp_metadata_url,
+        } = sso::endpoint_urls(config, p.kind, p.id, sp_entity);
         Self {
             id: p.id,
             kind: p.kind,
@@ -98,9 +96,15 @@ impl AuthProvider {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAuthProvider {
+    /// Optional id chosen by the client (any UUID; version 7 recommended), so
+    /// the redirect/ACS URLs can be registered at the IdP before saving (see
+    /// `GET /admin/auth-providers/urls`). 409 if taken.
+    #[serde(default)]
+    pub id: Option<Uuid>,
     pub kind: ProviderKind,
     pub name: String,
-    #[serde(default = "yes")]
+    /// Off unless set: test a provider before offering it on the sign-in page.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub position: i32,
@@ -111,10 +115,6 @@ pub struct CreateAuthProvider {
     /// `client_secret`, SAML `sp_private_key` (PEM).
     #[serde(default)]
     pub secrets: BTreeMap<String, Option<String>>,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// Update an identity provider. `config` replaces the whole configuration;
@@ -136,7 +136,11 @@ pub struct UpdateAuthProvider {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TestResult {
     pub ok: bool,
+    /// What worked, or a short plain-language cause of the failure.
     pub message: String,
+    /// Failures only: the technical error chain, for a "Details" disclosure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Instance-wide login settings.
@@ -157,8 +161,11 @@ pub struct UpdateAuthSettings {
 
 fn validate_name(name: &str) -> Result<String, ApiError> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 100 {
-        return Err(ApiError::invalid("name", "must be 1 to 100 characters"));
+    if name.is_empty() {
+        return Err(ApiError::invalid("name", "is required"));
+    }
+    if name.chars().count() > 100 {
+        return Err(ApiError::invalid("name", "must be at most 100 characters"));
     }
     Ok(name.to_owned())
 }
@@ -281,7 +288,11 @@ fn require_resupplied_secrets(
             .or_default()
             .push(format!(
                 "must be re-entered because {} changed",
-                fields.join(", ")
+                fields
+                    .iter()
+                    .map(|f| sso::setting_label(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
     }
     if let Err(e) = current.secrets(&state.config) {
@@ -343,7 +354,7 @@ async fn list_providers(
 async fn create_provider(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<CreateAuthProvider>,
+    JsonBody(body): JsonBody<CreateAuthProvider>,
 ) -> ApiResult<(StatusCode, Json<AuthProvider>)> {
     let ((name, config), ()) = both(
         both(
@@ -353,7 +364,10 @@ async fn create_provider(
         check_secret_names(body.kind, &body.secrets),
     )?;
     let secrets = merge_secrets(&config, Secrets::new(), body.secrets)?;
-    let id = Uuid::now_v7();
+    let id = match body.id {
+        Some(id) => checked_new_id(&state, id).await?,
+        None => Uuid::now_v7(),
+    };
     let sealed = Provider::seal_secrets(&state.config, id, &secrets)?;
     let names: Vec<&String> = secrets.keys().collect();
 
@@ -392,6 +406,28 @@ async fn create_provider(
     ))
 }
 
+/// A client-chosen id for a new provider. Refused: the nil and max UUIDs,
+/// and the id of a deleted provider whose users are still linked to it
+/// (`<id>:<subject>` external ids), which would silently re-attach them.
+async fn checked_new_id(state: &AppState, id: Uuid) -> ApiResult<Uuid> {
+    if id.is_nil() || id.is_max() {
+        return Err(ApiError::invalid("id", "must not be the nil or max UUID"));
+    }
+    let mut conn = state.db.acquire().await?;
+    let linked = guards::linked_users(&mut conn, id).await?;
+    if linked > 0 {
+        return Err(ApiError::conflict(format!(
+            "{} still linked to a deleted provider with this id. Unlink them first (Users → sign-in), or let the server pick a new id.",
+            if linked == 1 {
+                "1 user is".to_owned()
+            } else {
+                format!("{linked} users are")
+            }
+        )));
+    }
+    Ok(id)
+}
+
 /// Get an identity provider.
 #[utoipa::path(
     get, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "getAuthProvider",
@@ -425,7 +461,7 @@ async fn update_provider(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
-    Json(body): Json<UpdateAuthProvider>,
+    JsonBody(body): JsonBody<UpdateAuthProvider>,
 ) -> ApiResult<Json<AuthProvider>> {
     let current = load(&state, id).await?;
     let ((name, config), ()) = both(
@@ -532,7 +568,8 @@ async fn provider_impact(
 ) -> ApiResult<Json<guards::Impact>> {
     load(&state, id).await?;
     let mut tx = state.db.begin().await?;
-    let impact = guards::provider_impact(&mut tx, id).await?;
+    let mut impact = guards::provider_impact(&mut tx, id).await?;
+    impact.linked_users = Some(guards::linked_users(&mut tx, id).await?);
     tx.rollback().await?;
     Ok(Json(impact))
 }
@@ -616,9 +653,11 @@ async fn test_provider(
 ) -> ApiResult<Json<TestResult>> {
     let p = load(&state, id).await?;
     let Ok(secrets) = p.secrets(&state.config) else {
+        let detail = "stored secrets cannot be decrypted with the current OXIDOCKET_SECRET_KEY";
         return Ok(Json(TestResult {
             ok: false,
-            message: "stored secrets cannot be decrypted (was OXIDOCKET_SECRET_KEY changed?); re-enter them".into(),
+            message: sso::explain_failure("", detail),
+            detail: Some(detail.into()),
         }));
     };
     let outcome = match &p.config {
@@ -638,9 +677,22 @@ async fn test_provider(
         .await
         .map_err(|e| e.to_string()),
     };
+    let target = match &p.config {
+        ProviderConfig::Ldap(c) => c.url.as_str(),
+        ProviderConfig::Oidc(c) => c.issuer_url.as_str(),
+        ProviderConfig::Saml(c) => c.idp_sso_url.as_str(),
+    };
     Ok(Json(match outcome {
-        Ok(message) => TestResult { ok: true, message },
-        Err(message) => TestResult { ok: false, message },
+        Ok(message) => TestResult {
+            ok: true,
+            message,
+            detail: None,
+        },
+        Err(technical) => TestResult {
+            ok: false,
+            message: sso::explain_failure(target, &technical),
+            detail: Some(technical),
+        },
     }))
 }
 
@@ -681,7 +733,7 @@ async fn get_settings(
 async fn update_settings(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<UpdateAuthSettings>,
+    JsonBody(body): JsonBody<UpdateAuthSettings>,
 ) -> ApiResult<Json<AuthSettings>> {
     if let Some(enabled) = body.local_login_enabled {
         let mut tx = state.db.begin().await?;
@@ -730,6 +782,39 @@ async fn update_settings(
     Ok(Json(settings(&state).await?))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UrlsParams {
+    pub kind: ProviderKind,
+    /// The id the provider will be created with.
+    pub id: Uuid,
+    /// SAML: our entity ID, if not the default.
+    pub sp_entity_id: Option<String>,
+}
+
+/// The URLs to register at the identity provider for a provider that is
+/// not saved yet (create it with the same `id`). Nothing is stored.
+#[utoipa::path(
+    get, path = "/admin/auth-providers/urls", tag = TAG, operation_id = "previewAuthProviderUrls",
+    params(UrlsParams),
+    responses(
+        (status = 200, body = sso::EndpointUrls), (status = 401, body = Problem),
+        (status = 403, body = Problem)
+    )
+)]
+async fn preview_urls(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    QueryParams(q): QueryParams<UrlsParams>,
+) -> Json<sso::EndpointUrls> {
+    Json(sso::endpoint_urls(
+        &state.config,
+        q.kind,
+        q.id,
+        q.sp_entity_id.as_deref(),
+    ))
+}
+
 async fn local_login_impact(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     enabled: bool,
@@ -766,7 +851,7 @@ pub struct SettingsImpactParams {
 async fn settings_impact(
     State(state): State<AppState>,
     _admin: AdminUser,
-    Query(q): Query<SettingsImpactParams>,
+    QueryParams(q): QueryParams<SettingsImpactParams>,
 ) -> ApiResult<Json<guards::Impact>> {
     let mut tx = state.db.begin().await?;
     let impact = local_login_impact(&mut tx, q.local_login_enabled).await?;
@@ -781,5 +866,6 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(test_provider))
         .routes(routes!(provider_impact))
         .routes(routes!(settings_impact))
+        .routes(routes!(preview_urls))
         .routes(routes!(get_settings, update_settings))
 }

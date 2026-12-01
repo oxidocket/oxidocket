@@ -3,6 +3,13 @@
 import { projects } from './projects.svelte.js';
 import { toast } from './toasts.svelte.js';
 import { writesPaused, WRITES_PAUSED } from './instance.svelte.js';
+import { nav } from './nav.svelte.js';
+
+// Screens that belong to one project (and set `contextProject`).
+const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue']);
+
+/** The project of the screen you are on, if it belongs to one (never a stale one from earlier). */
+export const currentProject = () => (PROJECT_SCREENS.has(nav.route?.name) ? issueUi.contextProject : '');
 
 const LAST_KEY = 'oxidocket.issues.lastProject';
 
@@ -47,13 +54,14 @@ export function openCreateIssue(defaults = {}) {
     toast.info(WRITES_PAUSED, { claim: true });
     return;
   }
-  const key = defaults.projectKey || issueUi.contextProject;
+  const key = defaults.projectKey || currentProject();
   const refusal = createIssueRefusal(key);
   if (refusal) {
     toast.info(refusal);
     return;
   }
-  issueUi.create = { projectKey: key || issueUi.lastProject || '', ...defaults };
+  // The dialog picks: this project, else the last one you created in (see pickCreateProject).
+  issueUi.create = { ...defaults, projectKey: key || '' };
 }
 
 export function rememberProject(key) {

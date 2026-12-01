@@ -175,7 +175,7 @@ const routes = [
       if (!body.name?.trim()) errors.name = ['Enter a project name.'];
       if (Object.keys(errors).length) throw invalid(errors);
       const at = new Date().toISOString();
-      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() || null, lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, created_at: at, updated_at: at, my_role: 'admin' };
+      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, created_at: at, updated_at: at, my_role: 'admin' };
       db.projects.push(p);
       return p;
     },

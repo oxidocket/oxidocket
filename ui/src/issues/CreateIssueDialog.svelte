@@ -15,6 +15,7 @@
   import PriorityIcon from './PriorityIcon.svelte';
   import { api, ApiError } from '../lib/api.js';
   import { focusFirstInvalid } from '../lib/forms.js';
+  import { pickCreateProject } from '../lib/home.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
   import { confirmAction, confirmState } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -29,6 +30,8 @@
 
   let open = $state(false);
   let projectKey = $state('');
+  /** The project the dialog was opened for (the current screen's), if any. */
+  let requested = '';
   let summary = $state('');
   let description = $state('');
   let typeId = $state(null);
@@ -57,7 +60,8 @@
     issueUi.create = null;
     loadProjects();
     loadPeople();
-    projectKey = req.projectKey || creatable[0]?.key || '';
+    requested = req.projectKey ?? '';
+    projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
     summary = description = '';
     labels = [];
     parent = req.parent ?? '';
@@ -73,7 +77,7 @@
   // Only projects you can create in: fall back to the first one when the
   // requested project (e.g. the one you are viewing) is not among them.
   $effect(() => {
-    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = creatable[0].key;
+    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
   });
 
   // Defaults from the project: first standard type and first status.

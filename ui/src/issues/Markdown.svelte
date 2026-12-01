@@ -131,4 +131,11 @@
     color: var(--text-faint);
     font-style: italic;
   }
+  /* Phones: long code lines wrap rather than scroll sideways. */
+  @media (max-width: 560px) {
+    .markdown :global(pre) {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+  }
 </style>

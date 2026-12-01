@@ -5,7 +5,9 @@
 //! Writes that stay open for everyone (see [`is_exempt`]):
 //! * everything under `/api/v1/auth/` except `POST /auth/signup`: signing
 //!   in and out, so an administrator can always get in to switch it off;
-//! * `PUT /api/v1/me/preferences`: personal UI preferences such as the theme.
+//! * `PUT /api/v1/me/preferences`: personal UI preferences such as the theme;
+//! * reads that use `POST` (long queries), declared by their owners in
+//!   [`crate::search::READ_ONLY_POSTS`].
 //!
 //! The middleware also notes requests that carry `X-Forwarded-For`, which the
 //! doctor uses to spot a missing `OXIDOCKET_TRUSTED_PROXY_HOPS`.
@@ -35,6 +37,7 @@ const DEFAULT_MESSAGE: &str =
 pub fn is_exempt(method: &Method, path: &str) -> bool {
     (path.starts_with("/api/v1/auth/") && path != "/api/v1/auth/signup")
         || (method == Method::PUT && path == "/api/v1/me/preferences")
+        || (method == Method::POST && crate::search::READ_ONLY_POSTS.contains(&path))
 }
 
 /// Seconds until the expected end, clamped to 30 s .. 1 day.
@@ -123,6 +126,8 @@ mod tests {
         assert!(!is_exempt(&Method::POST, "/api/v1/users"));
         assert!(is_exempt(&Method::PUT, "/api/v1/me/preferences"));
         assert!(!is_exempt(&Method::PATCH, "/api/v1/me"));
+        assert!(is_exempt(&Method::POST, "/api/v1/search/issues"));
+        assert!(!is_exempt(&Method::POST, "/api/v1/filters"));
 
         let mut m = Maintenance::default();
         assert_eq!(retry_after(&m), DEFAULT_RETRY_AFTER_SECS);
