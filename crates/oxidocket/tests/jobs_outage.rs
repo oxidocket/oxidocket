@@ -70,7 +70,7 @@ async fn an_outcome_is_recorded_once_the_database_is_back(
         let pool = pool.clone();
         async move {
             let failed: anyhow::Result<serde_json::Value> = Err(anyhow::anyhow!("database down"));
-            jobs::record_outcome(&pool, &job, &failed, &Shutdown::default()).await
+            jobs::record_outcome(&pool, &job, "w", &failed, &Shutdown::default()).await
         }
     });
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -92,5 +92,47 @@ async fn an_outcome_is_recorded_once_the_database_is_back(
         (status.as_str(), locked_by),
         ("queued", None),
         "retried later, lease released"
+    );
+}
+
+/// A late outcome must never land on a run that is no longer this worker's:
+/// once the lease expired and another worker claimed the job, the first
+/// worker's record is dropped, not written over the new run.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_late_outcome_never_overwrites_another_workers_run(pool: PgPool) {
+    let id = jobs::enqueue(&pool, "test.outage", json!({}), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', attempts = 1, locked_by = 'w1',
+                locked_until = now() + interval '300 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = jobs::get(&pool, id).await.unwrap().unwrap();
+    // The lease expired and worker w2 took the job over.
+    sqlx::query("UPDATE jobs SET attempts = 2, locked_by = 'w2' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let done: anyhow::Result<serde_json::Value> = Ok(json!({"from": "w1"}));
+    jobs::record_outcome(&pool, &job, "w1", &done, &Shutdown::default())
+        .await
+        .unwrap();
+
+    let (status, locked_by): (String, Option<String>) =
+        sqlx::query_as("SELECT status, locked_by FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), locked_by.as_deref()),
+        ("running", Some("w2")),
+        "w2's run is untouched"
     );
 }

@@ -276,18 +276,27 @@ async fn reap_expired(db: &PgPool) -> sqlx::Result<u64> {
     .rows_affected())
 }
 
-async fn finish(db: &PgPool, job: &Job, outcome: &anyhow::Result<Value>) -> sqlx::Result<()> {
-    match outcome {
-        Ok(result) => {
-            sqlx::query(
-                "UPDATE jobs SET status = 'succeeded', progress = 1, result = $2, finished_at = now(),
-                        locked_by = NULL, locked_until = NULL WHERE id = $1",
-            )
-            .bind(job.id)
-            .bind(result.clone())
-            .execute(db)
-            .await?;
-        }
+/// Record the outcome of this worker's run. Only the run that still holds
+/// the lease is updated: once it expired and another worker took the job
+/// over, a late outcome is dropped (`Ok(false)`) rather than written over
+/// the new run.
+async fn finish(
+    db: &PgPool,
+    job: &Job,
+    worker: &str,
+    outcome: &anyhow::Result<Value>,
+) -> sqlx::Result<bool> {
+    let updated = match outcome {
+        Ok(result) => sqlx::query(
+            "UPDATE jobs SET status = 'succeeded', progress = 1, result = $2, finished_at = now(),
+                        locked_by = NULL, locked_until = NULL
+                  WHERE id = $1 AND status = 'running' AND locked_by = $3",
+        )
+        .bind(job.id)
+        .bind(result.clone())
+        .bind(worker)
+        .execute(db)
+        .await?,
         Err(err) => {
             let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
             tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
@@ -298,17 +307,18 @@ async fn finish(db: &PgPool, job: &Job, outcome: &anyhow::Result<Value>) -> sqlx
                         last_error = $3, run_at = now() + make_interval(secs => $4),
                         finished_at = CASE WHEN $2 THEN NULL ELSE now() END,
                         locked_by = NULL, locked_until = NULL
-                  WHERE id = $1",
+                  WHERE id = $1 AND status = 'running' AND locked_by = $5",
             )
             .bind(job.id)
             .bind(retry)
             .bind(format!("{err:#}"))
             .bind(backoff)
+            .bind(worker)
             .execute(db)
-            .await?;
+            .await?
         }
-    }
-    Ok(())
+    };
+    Ok(updated.rows_affected() > 0)
 }
 
 /// Claim and run one job if available. Returns whether a job ran.
@@ -340,7 +350,7 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
             job.kind
         )),
     };
-    record_outcome(&state.db, &job, &outcome, &state.shutdown).await?;
+    record_outcome(&state.db, &job, worker, &outcome, &state.shutdown).await?;
     Ok(true)
 }
 
@@ -360,14 +370,20 @@ fn record_delays() -> impl Iterator<Item = Duration> {
 pub async fn record_outcome(
     db: &PgPool,
     job: &Job,
+    worker: &str,
     outcome: &anyhow::Result<Value>,
     shutdown: &crate::coord::shutdown::Shutdown,
 ) -> sqlx::Result<()> {
     let started = std::time::Instant::now();
     let mut delays = record_delays();
     loop {
-        let Err(e) = finish(db, job, outcome).await else {
-            return Ok(());
+        let e = match finish(db, job, worker, outcome).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                tracing::warn!(job = %job.id, worker, "job outcome dropped: another worker owns the job now");
+                return Ok(());
+            }
+            Err(e) => e,
         };
         let delay = delays.next().unwrap_or(Duration::from_secs(30));
         if started.elapsed() + delay > LEASE || shutdown.is_triggered() {
