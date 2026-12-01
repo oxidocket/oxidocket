@@ -117,25 +117,27 @@ go through PostgreSQL, so you scale by adding replicas: set `replicaCount`,
 or enable `autoscaling` (an HPA on CPU, plus memory if you set it).
 
 **Mind the database connection budget.** Each pod opens up to
-`OXIDOCKET_DB_MAX_CONNECTIONS` pooled connections plus one dedicated
-`LISTEN` connection:
+`OXIDOCKET_DB_MAX_CONNECTIONS` pooled connections, one dedicated `LISTEN`
+connection, and up to 3 per export/import slot (`OXIDOCKET_PORTABILITY_JOBS`,
+default 1) while exports or imports run:
 
 ```
-max pods × (dbMaxConnections + 1) + migration job (1) + admin/backup headroom (~5)  ≤  max_connections
+max pods × (dbMaxConnections + 1 + 3 × portabilityJobs) + migration job (1) + admin/backup headroom (~5)  ≤  max_connections
 ```
 
 PostgreSQL's default `max_connections` is 100. With the chart defaults (HPA
-up to 6 pods, 10 connections each) the formula gives 6 × 11 + 1 + 5 = 72,
+up to 6 pods, 10 connections each, 1 job slot) the formula gives
+6 × (10 + 1 + 3) + 1 + 5 = 90,
 which fits. To go beyond that, raise `max_connections` or put PgBouncer in
 transaction mode in front of the database. Note that live updates need
 `LISTEN`, so they need one session-mode connection per pod.
 
-Exports and imports take their connections from that same pool: an export
-uses two (a snapshot reader and a writer), an import one, each closed when
-the job ends. They never add sessions, but while they run, the pool has
-fewer for requests. Keep `dbMaxConnections` at least
-`2 × OXIDOCKET_PORTABILITY_JOBS` plus what requests need (the defaults, 10
-and 1 job, leave 8).
+Exports and imports use a small pool of their own, so they never take the
+connections requests need, nor starve each other: 3 per job slot (an export's
+snapshot reader and writer, or an import's transaction and the reader of its
+upload, plus the job's heartbeat). It connects only while jobs run and closes
+idle connections after a minute. A job that finds the database busy or
+unreachable is retried with backoff, not failed.
 
 Guidance:
 

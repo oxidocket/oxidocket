@@ -168,6 +168,25 @@ pub fn lane_size() -> usize {
         .max(1)
 }
 
+/// Connections each running export or import may hold at once: an export's
+/// snapshot reader and writer, or an import's transaction and the reader of
+/// its stored upload, plus the heartbeat that renews the job's lease.
+pub const CONNECTIONS_PER_JOB: u32 = 3;
+
+/// The pool exports and imports use, apart from the one serving requests:
+/// [`CONNECTIONS_PER_JOB`] per job slot (`OXIDOCKET_PORTABILITY_JOBS`), so
+/// jobs never take connections requests need, nor starve each other. It
+/// connects lazily: a server that runs no export holds no extra sessions.
+pub fn job_pool(db: &PgPool) -> PgPool {
+    let slots = u32::try_from(lane_size()).unwrap_or(u32::MAX);
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(slots.saturating_mul(CONNECTIONS_PER_JOB))
+        .min_connections(0)
+        .acquire_timeout(std::time::Duration::from_secs(30))
+        .idle_timeout(std::time::Duration::from_secs(60))
+        .connect_lazy_with(db.connect_options().as_ref().clone())
+}
+
 /// A pool connection for one export or import that is closed afterwards
 /// instead of returned. Its buffers grow to the job's largest rows (a
 /// multi-megabyte history value, an 8 MiB batch), and back in the pool it
@@ -270,9 +289,33 @@ impl Drop for Heartbeat {
 
 /// Job failures from bad input or conflicts are permanent (no retries).
 pub fn job_error(e: ApiError) -> anyhow::Error {
+    if !transient(&e) {
+        return Permanent(apply::describe(&e)).into();
+    }
     match e {
         ApiError::Internal(err) => err,
-        other => Permanent(apply::describe(&other)).into(),
+        other => anyhow::anyhow!(apply::describe(&other)),
+    }
+}
+
+/// Whether a job that failed with `e` may succeed later, so the queue
+/// retries it with backoff: the database was busy (pool exhausted:
+/// `Overloaded`) or unreachable, the connection was lost, the server is
+/// shutting down, or a deadlock, serialization or resource error. Invalid
+/// data and conflicts are permanent.
+pub fn transient(e: &ApiError) -> bool {
+    match e {
+        ApiError::Overloaded => true,
+        ApiError::Internal(e) => match e.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::Database(db)) => db.code().is_some_and(|c| {
+                ["08", "40", "53", "57", "58"]
+                    .iter()
+                    .any(|class| c.starts_with(class))
+            }),
+            Some(_) => true,
+            None => e.is::<std::io::Error>(),
+        },
+        _ => false,
     }
 }
 
@@ -281,7 +324,7 @@ async fn run_export_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let requester = job
         .created_by
         .ok_or_else(|| Permanent("the requesting user no longer exists".into()))?;
-    let beat = Heartbeat::start(state.db.clone(), job.id);
+    let beat = Heartbeat::start(state.portability_db.clone(), job.id);
     export::run(&state, job.id, requester, &req, &beat)
         .await
         .map_err(job_error)

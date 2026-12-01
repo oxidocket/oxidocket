@@ -413,7 +413,7 @@ pub async fn run(
     beat: &Heartbeat,
 ) -> ApiResult<Value> {
     // Both connections now (see job_connection_pair); the writer starts in pass 2.
-    let (mut read_conn, mut write_conn) = super::job_connection_pair(&state.db).await?;
+    let (mut read_conn, mut write_conn) = super::job_connection_pair(&state.portability_db).await?;
     let mut read = sqlx::Connection::begin(&mut *read_conn).await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *read)

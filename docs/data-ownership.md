@@ -260,9 +260,10 @@ Exports, uploads, dry runs and imports all **stream**. Their memory depends on
 the largest records, not on how much text an archive holds: an import keeps
 one batch (500 rows or about 8 MiB of text, whichever comes first) and at most
 16 MiB of decoded records waiting to be written, an export encodes 16 rows or
-about 8 MiB at a time, and both hold the zstd window. An export takes two of
-the pool's connections and an import one; they are closed when the job ends
-instead of returned, so buffers grown for large rows are not kept. The upload check keeps a small index
+about 8 MiB at a time, and both hold the zstd window. Exports and imports
+use a database pool of their own, 3 connections per job slot (see
+[Operations](operations.md#scaling)); a job's connections are closed when it
+ends, so buffers grown for large rows are not kept. The upload check keeps a small index
 entry per issue, comment, link and watcher (to resolve references), so it
 grows with the *number* of records, by roughly 100–200 bytes each. Compression, hashing and JSON run on background
 threads. Exports and imports share a per-server lane
@@ -279,7 +280,7 @@ exception: they are converted in memory, which is why their limit is lower.
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
 | `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
-| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. Each one adds its own memory (the figures below are per job) and takes one (import) or two (export) of the pool's `OXIDOCKET_DB_MAX_CONNECTIONS` while it runs. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. Each one adds its own memory (the figures below are per job) and up to 3 database connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | 1 | Jira files converted at once per server; further uploads wait. |
 
 Guidance:

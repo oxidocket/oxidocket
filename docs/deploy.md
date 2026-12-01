@@ -209,7 +209,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    autoscaling:
      enabled: true
      minReplicas: 3
-     maxReplicas: 6          # x (dbMaxConnections + 1) must fit max_connections; see operations.md
+     maxReplicas: 6          # x (dbMaxConnections + 1 + 3 x portability jobs) must fit max_connections; see operations.md
    metrics:
      serviceMonitor:
        enabled: true          # needs prometheus-operator

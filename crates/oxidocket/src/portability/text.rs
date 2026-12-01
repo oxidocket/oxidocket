@@ -105,97 +105,241 @@ fn issue_keys(prose: &str, keys: &HashMap<&str, &str>, out: &mut String) {
 }
 
 /// Leading whitespace in columns (a tab advances to the next multiple of 4)
-/// and in bytes.
+/// and in bytes, for a line starting at column 0.
 fn indent(line: &str) -> (usize, usize) {
-    let (mut cols, mut bytes) = (0, 0);
-    for c in line.chars() {
-        match c {
-            ' ' => cols += 1,
-            '\t' => cols += 4 - cols % 4,
-            _ => break,
-        }
-        bytes += 1;
-    }
-    (cols, bytes)
+    let c = Cursor::new(line);
+    (
+        c.indent(),
+        line.len() - line.trim_start_matches([' ', '\t']).len(),
+    )
 }
 
-/// The content column of a list item starting on this line (after its
-/// indent of `cols` columns), if `body` starts with a list marker.
-fn list_item(body: &str, cols: usize) -> Option<usize> {
-    let marker = if body.starts_with(['-', '+', '*']) {
+/// A position in a line, in columns: tabs advance to the next multiple of
+/// 4 and may be consumed in part (`pending` columns of one remain).
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    rest: &'a str,
+    col: usize,
+    pending: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            rest: line,
+            col: 0,
+            pending: 0,
+        }
+    }
+
+    /// Columns of whitespace ahead.
+    fn indent(&self) -> usize {
+        let (mut cols, mut col) = (self.pending, self.col + self.pending);
+        for c in self.rest.chars() {
+            let w = match c {
+                ' ' => 1,
+                '\t' => 4 - col % 4,
+                _ => break,
+            };
+            cols += w;
+            col += w;
+        }
+        cols
+    }
+
+    /// Consume `n` columns of whitespace.
+    fn skip_cols(&mut self, mut n: usize) {
+        let part = n.min(self.pending);
+        self.pending -= part;
+        self.col += part;
+        n -= part;
+        while n > 0 {
+            let w = match self.rest.chars().next() {
+                Some(' ') => 1,
+                Some('\t') => 4 - self.col % 4,
+                _ => return,
+            };
+            self.rest = &self.rest[1..];
+            if w <= n {
+                self.col += w;
+                n -= w;
+            } else {
+                self.col += n;
+                self.pending = w - n;
+                n = 0;
+            }
+        }
+    }
+
+    /// Consume `n` bytes of non-whitespace (markers).
+    fn skip_bytes(&mut self, n: usize) {
+        self.col += self.pending + n;
+        self.pending = 0;
+        self.rest = &self.rest[n..];
+    }
+
+    /// The text after the whitespace ahead.
+    fn body(&self) -> &'a str {
+        self.rest.trim_start_matches([' ', '\t'])
+    }
+
+    fn blank(&self) -> bool {
+        self.rest.trim().is_empty()
+    }
+}
+
+/// Block containers: a blockquote, or a list item with the column its
+/// content starts at (relative to the container around it).
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    Item(usize),
+}
+
+/// Continue `container` on this line: `> ` for a quote, the item's indent
+/// (or a blank line) for a list item.
+fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
+    match container {
+        Container::Quote => {
+            let ind = c.indent();
+            let mut after = *c;
+            after.skip_cols(ind);
+            if ind > 3 || !after.rest.starts_with('>') {
+                return false;
+            }
+            after.skip_bytes(1);
+            if after.indent() > 0 {
+                after.skip_cols(1);
+            }
+            *c = after;
+            true
+        }
+        Container::Item(w) => {
+            if c.blank() {
+                return true;
+            }
+            if c.indent() < w {
+                return false;
+            }
+            c.skip_cols(w);
+            true
+        }
+    }
+}
+
+/// Open a container at `c` if the line starts one there.
+fn opens(c: &mut Cursor<'_>) -> Option<Container> {
+    let ind = c.indent();
+    if ind > 3 {
+        return None;
+    }
+    let mut after = *c;
+    after.skip_cols(ind);
+    if after.rest.starts_with('>') {
+        after.skip_bytes(1);
+        if after.indent() > 0 {
+            after.skip_cols(1);
+        }
+        *c = after;
+        return Some(Container::Quote);
+    }
+    let marker = if after.rest.starts_with(['-', '+', '*']) {
         1
     } else {
-        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
-        (1..=9).contains(&digits).then_some(())?;
-        body[digits..]
-            .starts_with(['.', ')'])
-            .then_some(digits + 1)?
+        let digits = after.rest.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || !after.rest[digits..].starts_with(['.', ')']) {
+            return None;
+        }
+        digits + 1
     };
-    let after = &body[marker..];
-    if after.trim().is_empty() {
-        return Some(cols + marker + 1);
-    }
-    let (space, _) = indent(after);
-    match space {
-        0 => None,
-        // Five or more: the item's text is code, one column in.
-        5.. => Some(cols + marker + 1),
-        n => Some(cols + marker + n),
-    }
+    after.skip_bytes(marker);
+    let space = after.indent();
+    let used = if after.blank() || space > 4 {
+        // An empty item, or text indented five or more (code): one column.
+        1
+    } else if space == 0 {
+        return None;
+    } else {
+        space
+    };
+    after.skip_cols(used.min(space));
+    *c = after;
+    Some(Container::Item(ind + marker + used))
 }
 
-/// Apply `f` to the prose of a Markdown text (see the module docs).
+/// A fenced code block: its character, length and container depth.
+struct Fence {
+    mark: char,
+    len: usize,
+    depth: usize,
+}
+
+fn fence_open(body: &str) -> Option<(char, usize)> {
+    ['`', '~']
+        .into_iter()
+        .map(|c| (c, body.chars().take_while(|x| *x == c).count()))
+        .find(|(_, n)| *n >= 3)
+}
+
+/// Apply `f` to the prose of a Markdown text (see the module docs). Each
+/// line is matched against the open blockquotes and list items first, as
+/// GFM does; whether it is code is then decided inside them.
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prose = String::new();
-    // (fence character, its length, the column the block is relative to)
-    let mut fence: Option<(char, usize, usize)> = None;
-    // The content column of the list item we are in.
-    let mut item: Option<usize> = None;
-    let mut after_blank = true;
-    let mut indented = false;
+    let mut stack: Vec<Container> = Vec::new();
+    let mut fence: Option<Fence> = None;
+    let (mut after_blank, mut indented, mut paragraph) = (true, false, false);
     for line in text.split_inclusive('\n') {
-        let full = line.trim_end_matches(['\n', '\r']);
-        let blank = full.trim().is_empty();
-        let (cols, bytes) = indent(full);
-        let body = &full[bytes..];
-        let fence_run = |c: char| body.chars().take_while(|x| *x == c).count();
-        let code = if let Some((c, n, base)) = fence {
-            if cols <= base + 3 && fence_run(c) >= n && body.trim_matches(c).trim().is_empty() {
-                fence = None;
-            }
-            true
-        } else if blank {
-            indented && after_blank
+        let mut c = Cursor::new(line.trim_end_matches(['\n', '\r']));
+        let matched = stack.iter().take_while(|k| continues(&mut c, **k)).count();
+        let lazy = matched < stack.len() && paragraph && !c.blank();
+        let code = if lazy {
+            // A paragraph continued without its markers: still prose.
+            false
         } else {
-            // Leave the list item when a line after a blank one is indented
-            // less than its content.
-            if item.is_some_and(|w| cols < w) && after_blank {
-                item = None;
+            if matched < stack.len() {
+                stack.truncate(matched);
+                fence = fence.filter(|fc| fc.depth <= matched);
+                indented = false;
             }
-            let base = item.filter(|w| cols >= *w).unwrap_or(0);
-            let rel = cols - base;
-            if rel >= 4 && (after_blank || indented) {
+            if fence.is_none() {
+                while let Some(k) = opens(&mut c) {
+                    stack.push(k);
+                    indented = false;
+                    after_blank = true;
+                }
+            }
+            let rel = c.indent();
+            let body = c.body();
+            if let Some(fc) = &fence {
+                if rel <= 3
+                    && body.chars().take_while(|x| *x == fc.mark).count() >= fc.len
+                    && body.trim_matches(fc.mark).trim().is_empty()
+                {
+                    fence = None;
+                }
+                true
+            } else if c.blank() {
+                false
+            } else if rel >= 4 && (after_blank || indented) {
                 indented = true;
+                true
+            } else if let Some((mark, len)) = fence_open(body).filter(|_| rel <= 3) {
+                fence = Some(Fence {
+                    mark,
+                    len,
+                    depth: stack.len(),
+                });
+                indented = false;
                 true
             } else {
                 indented = false;
-                if let Some((c, n)) = ['`', '~']
-                    .into_iter()
-                    .map(|c| (c, fence_run(c)))
-                    .find(|(_, n)| *n >= 3)
-                {
-                    fence = Some((c, n, base));
-                    true
-                } else {
-                    if let Some(w) = list_item(body, cols) {
-                        item = Some(w);
-                    }
-                    false
-                }
+                false
             }
         };
-        after_blank = blank;
+        after_blank = c.blank();
+        paragraph = !code && !after_blank;
         if code {
             inline(&std::mem::take(&mut prose), &f, &mut out);
             out.push_str(line);
@@ -433,6 +577,36 @@ mod tests {
             both("- item\n\npara\n\n    @ada"),
             "- item\n\npara\n\n    @ada"
         );
+    }
+
+    #[test]
+    fn tabs_and_blockquotes_nest_like_marked_renders_them() {
+        let renames = pairs(&[("ada", "ada-imported")]);
+        let keys = pairs(&[("OXI", "NEW")]);
+        let both = |t: &str| rekey_references(&rewrite_mentions(t, &renames), &keys);
+        let same = |t: &str| assert_eq!(both(t), t, "{t:?} is code");
+        // The validator's cases (code in marked).
+        same("-\tfoo\n\n\t\tcode @ada OXI-19");
+        same("> - a\n>\n>       code @ada OXI-20");
+        // More code in containers.
+        same(">     code @ada");
+        same("> quote\n>\n>     code @ada");
+        same("> ```\n> @ada\n> ```");
+        same("- > ```\n  > @ada\n  > ```");
+        // Prose in containers.
+        assert_eq!(
+            both("-\tfoo\n\n\tpara @ada"),
+            "-\tfoo\n\n\tpara @ada-imported"
+        );
+        assert_eq!(
+            both("> - a\n>\n>   para @ada"),
+            "> - a\n>\n>   para @ada-imported"
+        );
+        assert_eq!(
+            both("> ```\n> @ada\n> ```\nafter @ada OXI-1"),
+            "> ```\n> @ada\n> ```\nafter @ada-imported NEW-1"
+        );
+        assert_eq!(both("> quote\nlazy @ada"), "> quote\nlazy @ada-imported");
     }
 
     #[test]
