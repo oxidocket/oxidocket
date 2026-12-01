@@ -71,6 +71,9 @@ pub struct SavedFilter {
     pub validation: Validation,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `lower(name)` as the database computes it: the keyset sort key.
+    #[serde(skip)]
+    pub sort_name: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -95,6 +98,7 @@ struct Row {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     caller: Uuid,
+    sort_name: String,
 }
 
 impl From<Row> for SavedFilter {
@@ -126,6 +130,7 @@ impl From<Row> for SavedFilter {
             },
             created_at: r.created_at,
             updated_at: r.updated_at,
+            sort_name: r.sort_name,
         }
     }
 }
@@ -142,7 +147,7 @@ macro_rules! select {
                              WHERE st.filter_id = f.id AND st.user_id = $1) AS starred,
                     (SELECT count(*) FROM saved_filter_stars st WHERE st.filter_id = f.id) AS stars,
                     f.valid, f.validation_error, f.validated_at, f.created_at, f.updated_at,
-                    $1::uuid AS caller
+                    $1::uuid AS caller, lower(f.name) AS sort_name
                FROM saved_filters f
                JOIN users o ON o.id = f.owner_id
           LEFT JOIN projects pr ON pr.id = f.project_id AND project_role_of($1, pr.id) IS NOT NULL
@@ -219,7 +224,7 @@ pub async fn list(
 
 /// The keyset cursor of a filter in [`list`] order.
 pub fn cursor_of(f: &SavedFilter) -> (String, Uuid) {
-    (f.name.to_lowercase(), f.id)
+    (f.sort_name.clone(), f.id)
 }
 
 /// Validate OQL independently of who runs it.

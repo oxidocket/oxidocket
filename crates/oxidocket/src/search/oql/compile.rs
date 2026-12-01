@@ -11,7 +11,7 @@
 //! exist, a project you cannot see) simply match nothing, so neither
 //! validation nor errors can reveal what exists.
 
-use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Utc};
 use uuid::Uuid;
 
 use super::{
@@ -543,8 +543,22 @@ impl Compiler<'_> {
         ))
     }
 
-    /// A date or time value.
+    /// A date or time value, within years 1 to 9999 (what the database stores).
     fn time(&self, field: &Field, v: &Value) -> Result<When, OqlError> {
+        let when = self.time_unchecked(field, v)?;
+        let year = match when {
+            When::Day(d) => d.year(),
+            When::Instant(t) => t.year(),
+        };
+        if (1..=9999).contains(&year) {
+            Ok(when)
+        } else {
+            Err(value_error(v, "that date is out of range")
+                .hint("dates must be between the years 1 and 9999"))
+        }
+    }
+
+    fn time_unchecked(&self, field: &Field, v: &Value) -> Result<When, OqlError> {
         let bad = |msg: String| value_error(v, msg);
         if let Some((f, args)) = Self::function(field, v, Returns::Time)? {
             let base = match args.first() {
@@ -847,6 +861,14 @@ mod tests {
         assert!(err("created > yesterday").hint.unwrap().contains("-7d"));
         assert!(err("created > 7d").message.contains("start with"));
         assert!(err("created > startOfWeek(-1x)").message.contains("unit"));
+        for oql in [
+            "created > -9000y",
+            "due < -100000M",
+            "created > startOfYear(-100000y)",
+            "due > +9000y",
+        ] {
+            assert!(err(oql).message.contains("out of range"), "{oql}");
+        }
         assert!(err("assignee = me(1)").message.contains("no arguments"));
         assert!(err("text ~ \"   \"").message.contains("words"));
     }
@@ -927,6 +949,70 @@ mod tests {
         assert_eq!(params[1], Param::Text("%login%".into()));
         let (_, params) = sql_of("summary ~ \"100%_done\"");
         assert_eq!(params[1], Param::Text("%100\\%\\_done%".into()));
+    }
+
+    #[test]
+    fn contributed_fields_compile_with_bound_placeholders() {
+        use super::super::ext::ExtFunction;
+        static SPRINT: Field = Field {
+            name: "sprint",
+            aliases: &[],
+            doc: "",
+            kind: Kind::Ext(&ExtField {
+                by_id: "EXISTS (SELECT 1 FROM sprint_issues si WHERE si.issue_id = i.id AND si.sprint_id = {id})",
+                by_name: "EXISTS (SELECT 1 FROM sprints sp WHERE lower(sp.name) = lower({name}))",
+                empty: "NOT EXISTS (SELECT 1 FROM sprint_issues si WHERE si.issue_id = i.id)",
+                functions: &[ExtFunction {
+                    name: "currentSprint",
+                    doc: "",
+                    sql: "EXISTS (SELECT 1 FROM sprints sp WHERE sp.state = 'active' AND sp.owner = {user})",
+                }],
+                suggest: None,
+            }),
+            nullable: true,
+            sort: &[],
+        };
+        let value = |oql: &str| -> Value {
+            let q = super::super::parser::parse(oql).expect("parse");
+            match q.filter {
+                Some(Expr::Clause(Clause {
+                    operand: Operand::One(v),
+                    ..
+                })) => v,
+                other => panic!("{other:?}"),
+            }
+        };
+        let ctx = ctx();
+        let mut sql = Sql::new(ctx.user_id);
+        let mut c = Compiler {
+            ctx: &ctx,
+            sql: &mut sql,
+        };
+        let by_fn = c
+            .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))
+            .expect("fn");
+        assert!(by_fn.contains("sp.owner = $1::uuid"), "{by_fn}");
+        let by_name = c
+            .predicate(&SPRINT, Op::Eq, &value("x = \"Sprint '1\""))
+            .expect("name");
+        assert!(by_name.contains("lower($2::text)"), "{by_name}");
+        let by_id = c
+            .predicate(&SPRINT, Op::Eq, &value(&format!("x = {}", Uuid::nil())))
+            .expect("id");
+        assert!(by_id.contains("si.sprint_id = $3::uuid"), "{by_id}");
+        assert!(empty_sql(&SPRINT).starts_with("(NOT EXISTS"));
+        let e = c
+            .predicate(&SPRINT, Op::Eq, &value("x = me()"))
+            .unwrap_err();
+        assert!(e.message.contains("cannot be used with `sprint`"), "{e:?}");
+        assert_eq!(
+            sql.params,
+            [
+                Param::Uuid(Uuid::nil()),
+                Param::Text("Sprint '1".into()),
+                Param::Uuid(Uuid::nil())
+            ]
+        );
     }
 
     #[test]

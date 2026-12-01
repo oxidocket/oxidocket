@@ -8,7 +8,6 @@
 #   ruby scripts/search_bench.rb setup                # users and projects
 #   ruby scripts/search_bench.rb seed 10000           # add issues (psql)
 #   ruby scripts/search_bench.rb bench                # measure
-#   ruby scripts/search_bench.rb explain "<oql>"      # EXPLAIN ANALYZE an OQL search
 #
 # Environment: BASE (default http://127.0.0.1:8108), ADMIN_PASSWORD (the
 # bootstrap admin's), DB (psql connection string of the same database).

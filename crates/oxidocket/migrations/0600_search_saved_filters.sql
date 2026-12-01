@@ -34,3 +34,8 @@ CREATE TABLE saved_filter_stars (
     PRIMARY KEY (user_id, filter_id)
 );
 CREATE INDEX saved_filter_stars_filter_idx ON saved_filter_stars (filter_id);
+
+-- Search orders across projects: newest / most recently updated first (with
+-- the id tie-breaker of keyset pagination) can then read just one page.
+CREATE INDEX issues_search_created_idx ON issues (created_at DESC, id);
+CREATE INDEX issues_search_updated_idx ON issues (updated_at DESC, id);

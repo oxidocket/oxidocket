@@ -1084,6 +1084,58 @@ async fn saved_filters_record_their_last_validation(pool: PgPool) {
     assert_eq!(res.json["validation"]["error"], Value::Null);
 }
 
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filters_page_by_name_without_gaps(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let u = app.user("pager").await;
+    let list = [
+        "alpha",
+        "Beta",
+        "ÉCLAIR",
+        "éclair two",
+        "Ärger",
+        "zeta",
+        "Zulu",
+        "ǅemal",
+        "Ωmega",
+        "beta 2",
+        "ALPHA 2",
+    ];
+    for name in list {
+        create_filter(&app, &u, json!({ "name": name, "oql": "" })).await;
+    }
+    let all = names_of(&app, &u, "?limit=200").await;
+    assert_eq!(all.len(), list.len());
+    for limit in [1, 2, 4] {
+        let mut seen = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let res = app
+                .get(&format!("/api/v1/filters?limit={limit}{cursor}"))
+                .token(&u)
+                .send()
+                .await;
+            res.assert_status(200);
+            seen.extend(names(&res.json));
+            match res.json["next_cursor"].as_str() {
+                Some(c) => cursor = format!("&cursor={c}"),
+                None => break,
+            }
+        }
+        assert_eq!(seen, all, "limit {limit}");
+    }
+}
+
+async fn names_of(app: &TestApp, u: &TestUser, query: &str) -> Vec<String> {
+    let res = app
+        .get(&format!("/api/v1/filters{query}"))
+        .token(u)
+        .send()
+        .await;
+    res.assert_status(200);
+    names(&res.json)
+}
+
 // --------------------------------------------------------- indexes at scale
 
 async fn seed(app: &TestApp, count: i32) {

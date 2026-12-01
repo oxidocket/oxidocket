@@ -23,13 +23,39 @@ use crate::{
 /// project is visible to the caller (`$1`), by the one shared definition.
 pub const VISIBLE: &str = "i.project_id IN (SELECT vp.id FROM projects vp WHERE project_role_of($1::uuid, vp.id) IS NOT NULL)";
 
-/// The joins the OQL field table refers to (aliases p, s, t, a, r).
-pub const FROM: &str = "FROM issues i
-    JOIN projects p ON p.id = i.project_id
-    JOIN statuses s ON s.id = i.status_id
-    JOIN issue_types t ON t.id = i.type_id
-    LEFT JOIN users a ON a.id = i.assignee_id
-    LEFT JOIN users r ON r.id = i.reporter_id";
+/// The joins the OQL field table refers to, by alias. Each joins exactly one
+/// row per issue (foreign keys on non-null columns, or a LEFT JOIN), so
+/// leaving out unused ones never changes the result, only the cost.
+const JOINS: &[(&str, &str)] = &[
+    ("p", "JOIN projects p ON p.id = i.project_id"),
+    ("s", "JOIN statuses s ON s.id = i.status_id"),
+    ("t", "JOIN issue_types t ON t.id = i.type_id"),
+    ("a", "LEFT JOIN users a ON a.id = i.assignee_id"),
+    ("r", "LEFT JOIN users r ON r.id = i.reporter_id"),
+];
+
+/// Whether `sql` refers to `alias.` as a whole identifier.
+fn uses_alias(sql: &str, alias: &str) -> bool {
+    let needle = format!("{alias}.");
+    sql.match_indices(&needle).any(|(at, _)| {
+        !sql[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// `FROM issues i` plus the joins that `sql` needs.
+pub fn from_clause(sql: &str) -> String {
+    let mut from = "FROM issues i".to_owned();
+    for (alias, join) in JOINS {
+        if uses_alias(sql, alias) {
+            from.push(' ');
+            from.push_str(join);
+        }
+    }
+    from
+}
 
 /// A query may run at most this long before it is cancelled.
 const STATEMENT_TIMEOUT_MS: i64 = 5_000;
@@ -125,8 +151,9 @@ pub fn statement(plan: &Plan, after: Option<&str>, sql: &mut Sql, limit: u32) ->
     let after = after.unwrap_or("true");
     let order = keyset::order_by(&plan.order);
     let limit = sql.bind(Param::Int(i64::from(limit) + 1));
+    let from = from_clause(&format!("{select} {filter} {after}"));
     format!(
-        "SELECT i.id{comma}{select} {FROM}
+        "SELECT i.id{comma}{select} {from}
           WHERE {VISIBLE}
             AND ({filter})
             AND {after}
@@ -169,5 +196,32 @@ fn timeout_error(e: sqlx::Error) -> ApiError {
             "the query took too long; narrow it down (e.g. by project) and try again",
         );
     }
+    // Class 22 (data exceptions, e.g. a value out of range): defence in
+    // depth, the compiler validates values first.
+    if let sqlx::Error::Database(db) = &e
+        && db.code().is_some_and(|c| c.starts_with("22"))
+    {
+        return ApiError::invalid("oql", "a value in the query is out of range");
+    }
     e.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_only_the_aliases_in_use() {
+        assert_eq!(
+            from_clause("(i.created_at) AS k0 true true"),
+            "FROM issues i"
+        );
+        let from = from_clause("lower(s.name) = $2 AND vp.id AND w.user_id AND (a.display_name)");
+        assert!(
+            from.contains("JOIN statuses s") && from.contains("JOIN users a"),
+            "{from}"
+        );
+        assert!(!from.contains("projects p"), "vp. is not p.: {from}");
+        assert!(!from.contains("users r"), "{from}");
+    }
 }
