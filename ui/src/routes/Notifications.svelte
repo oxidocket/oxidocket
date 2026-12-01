@@ -32,7 +32,8 @@
     });
 
     const groups = $derived(groupByIssue(notifications.items));
-    const issueHref = (n) => `/issues/${encodeURIComponent(n.issue.key)}`;
+    // Comment notifications open at the comment.
+  const issueHref = (n) => `/issues/${encodeURIComponent(n.issue.key)}${n.comment_id ? `#comment-${n.comment_id}` : ''}`;
 
     function open(n) {
       if (!n.read_at) markRead([n.id]);
@@ -94,7 +95,7 @@
           <EmptyState icon="check-circle" title="You're all caught up">Nothing unread.{#snippet actions()}<Button onclick={() => (tab = 'all')}>Show all</Button>{/snippet}</EmptyState>
         {:else}
           <EmptyState icon="bell" title="No notifications yet">
-            You'll hear about mentions, issues assigned to you, and comments and changes on issues you watch. You watch the issues you report or are assigned.
+            You'll hear about mentions, issues assigned to you, and comments and changes on issues you watch. You watch the issues you report, are assigned or comment on.
           </EmptyState>
         {/if}
       {:else}

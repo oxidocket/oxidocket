@@ -17,13 +17,21 @@
   const label = $derived(count ? `Notifications, ${count} unread` : 'Notifications');
 
   // Tell screen-reader users when something new arrives (not on page load).
+  // The text is cleared after a moment, so an identical later message is
+  // announced again.
   let said = $state('');
   let seen = 0;
+  let clear = null;
   $effect(() => {
     const n = notifications.arrived;
-    if (n > seen) said = `New notification. ${count} unread.`;
+    if (n > seen) {
+      said = `New notification. ${notifications.unread} unread.`;
+      clearTimeout(clear);
+      clear = setTimeout(() => (said = ''), 4000);
+    }
     seen = n;
   });
+  $effect(() => () => clearTimeout(clear));
 </script>
 
 <a

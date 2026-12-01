@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeNotification, fieldList, groupByIssue, sortReasons } from './notificationText.js';
+import { describeNotification, eventCount, fieldList, groupByIssue, sortReasons } from './notificationText.js';
 
 const ada = { display_name: 'Ada', username: 'ada' };
 
@@ -25,6 +25,15 @@ describe('describeNotification', () => {
 
   it('copes with a deleted actor', () => {
     expect(describeNotification({ actor: null, reasons: ['commented'], events: 1 }).who).toBe('Someone');
+  });
+});
+
+describe('eventCount', () => {
+  it('names what was folded', () => {
+    expect(eventCount({ events: 20, comments: 20 })).toBe('20 comments');
+    expect(eventCount({ events: 4, comments: 0 })).toBe('4 updates');
+    expect(eventCount({ events: 5 })).toBe('5 updates');
+    expect(eventCount({ events: 5, comments: 2 })).toBe('5 changes');
   });
 });
 

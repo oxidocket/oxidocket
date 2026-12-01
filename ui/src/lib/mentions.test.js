@@ -2,6 +2,8 @@
 import { describe, expect, it } from 'vitest';
 import { insertMention, mentionAtCaret, mentionNames } from './mentions.js';
 import { renderMarkdown } from './markdown.js';
+// The vectors the server parser tests too (src/notifications/mentions.rs).
+import shared from '../../../crates/oxidocket/tests/fixtures/mentions.json';
 
 const ada = { id: '1', username: 'ada', display_name: 'Ada Lovelace' };
 const lookup = (name) => ({ ada }[name]);
@@ -10,6 +12,20 @@ const dom = (md) => {
   t.innerHTML = renderMarkdown(md, { mentions: lookup });
   return t.content;
 };
+
+describe('shared mention vectors', () => {
+  for (const { markdown, mentions } of shared.cases) {
+    it(`agrees with the server on ${JSON.stringify(markdown)}`, () => {
+      expect(mentionNames(markdown)).toEqual(mentions);
+      // And exactly those become chips when everyone resolves.
+      const t = document.createElement('template');
+      t.innerHTML = renderMarkdown(markdown, { mentions: (name) => ({ username: name, display_name: name }) });
+      const chips = [...t.content.querySelectorAll('.mention')].map((c) => c.textContent.slice(1).toLowerCase());
+      expect([...new Set(chips)].sort()).toEqual(mentions);
+      expect(t.content.textContent).not.toContain('\uE000');
+    });
+  }
+});
 
 describe('mentionNames', () => {
   it('finds mentions outside code, like the server', () => {
@@ -31,9 +47,10 @@ describe('rendering mentions', () => {
     expect(d.textContent.trim()).toBe('Thanks @Ada and @ghost!');
   });
 
-  it('never links inside code or links, and stays escaped', () => {
+  it('never links inside code, counts link text, and stays escaped', () => {
     const d = dom('`@ada` [@ada](https://x.test) <b>@ada</b>');
-    expect(d.querySelectorAll('.mention')).toHaveLength(1);
+    expect(d.querySelectorAll('.mention')).toHaveLength(2);
+    expect(d.querySelector('a .mention')).not.toBeNull();
     expect(d.querySelector('b')).toBeNull();
     expect(d.querySelector('code').textContent).toBe('@ada');
   });

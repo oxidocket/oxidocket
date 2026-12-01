@@ -8,7 +8,8 @@
   import Skeleton from '../../components/Skeleton.svelte';
   import Markdown from '../Markdown.svelte';
   import MarkdownEditor from '../MarkdownEditor.svelte';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { nav } from '../../state/nav.svelte.js';
   import { api } from '../../lib/api.js';
   import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
@@ -57,6 +58,27 @@
   const commentCount = $derived((items ?? []).filter((a) => a.kind === 'comment').length);
   const canModerate = (a) => !writesPaused() && (a.actor?.id === session.user?.id || meta.isAdmin);
 
+// A link to `#comment-<id>` (e.g. from a notification) scrolls to that
+// comment and highlights it, showing earlier entries if it is among them.
+let flashed = $state(null);
+let jumpedTo = null;
+$effect(() => {
+  const id = /#comment-([0-9a-f-]{36})$/i.exec(nav.href ?? '')?.[1];
+  if (!id || !items || id === jumpedTo) return;
+  untrack(() => {
+    const idx = matching.findIndex((a) => a.kind === 'comment' && a.id === id);
+    if (idx < 0) return;
+    jumpedTo = id;
+    if (idx < matching.length - limit) limit = matching.length - idx;
+    tick().then(() => {
+      const el = document.getElementById(`comment-${id}`);
+      el?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      el?.focus({ preventScroll: true });
+      flashed = id;
+      setTimeout(() => (flashed = null), 2500);
+    });
+  });
+});
   let loadSeq = 0;
   async function load() {
     const mine = ++loadSeq;
@@ -173,7 +195,7 @@
     <ol>
       {#each visible as a, i (a.kind + a.id)}
         {#if a.kind === 'comment'}
-          <li class="comment" id="comment-{a.id}">
+          <li class="comment" class:flash={flashed === a.id} id="comment-{a.id}" tabindex="-1">
             <Avatar user={a.actor} size={28} />
             <div class="card">
               <div class="meta">
@@ -353,6 +375,15 @@
     display: flex;
     gap: var(--space-3);
     padding: var(--space-2) 0;
+    border-radius: var(--radius-md);
+    transition: background-color var(--dur-3, 400ms) var(--ease-out);
+  }
+  .comment:focus {
+    outline: none;
+  }
+  .comment.flash {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 6px var(--accent-soft);
   }
   .card {
     flex: 1;

@@ -154,6 +154,9 @@
       onblur={() => setTimeout(closeSuggest, 150)}
       oncompositionstart={() => (composing = true)}
       oncompositionend={() => ((composing = false), checkMention())}
+      role={project ? 'combobox' : undefined}
+      aria-expanded={project ? open : undefined}
+      aria-haspopup={project ? 'listbox' : undefined}
       aria-autocomplete={project ? 'list' : undefined}
       aria-controls={open ? listId : undefined}
       aria-activedescendant={open ? `${listId}-${suggest.active}` : undefined}

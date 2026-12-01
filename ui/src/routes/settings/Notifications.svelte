@@ -5,6 +5,8 @@
   import { failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { writesPaused } from '../../state/instance.svelte.js';
+  import { live } from '../../state/live.svelte.js';
+  import { session } from '../../state/session.svelte.js';
 
   const OPTIONS = [
     { id: 'mentioned', label: 'Mentions', desc: 'Someone writes @your-username in a description or comment.' },
@@ -22,6 +24,15 @@
       .get('/notifications/settings')
       .then((s) => (settings = s))
       .catch((e) => failToast(`Couldn't load your notification settings`, e));
+  });
+
+  // Changes made in your other tabs (or by API clients) show up here.
+  $effect(() => {
+    const me = session.user?.id;
+    if (!me) return;
+    return live.subscribe([`user:${me}`], (ev) => {
+      if (ev.kind === 'notification_settings.updated' && ev.data && !saving) settings = ev.data;
+    });
   });
 
   async function set(id, on) {

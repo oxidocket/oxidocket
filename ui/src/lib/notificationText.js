@@ -49,8 +49,15 @@ export function describeNotification(n) {
   // `resolved` already says the status changed.
   const others = rest.filter((r) => !(r === 'updated' && first === 'resolved' && (n.fields ?? []).every((f) => f === 'status')));
   if (others.length) parts.push(`also ${others.map((r) => phrase(r, n)).join(', ')}`);
-  if (n.events > 1) parts.push(`${n.events} updates`);
+  if (n.events > 1) parts.push(eventCount(n));
   return { who, text, more: parts.join(' · ') };
+}
+
+/** "3 comments", "4 updates" (edits only) or "5 changes" (a mix). */
+export function eventCount({ events, comments = 0 }) {
+  if (comments === events) return `${events} comments`;
+  if (comments === 0) return `${events} updates`;
+  return `${events} changes`;
 }
 
 /** Group notifications by issue, keeping the newest-first order of each group's first entry. */

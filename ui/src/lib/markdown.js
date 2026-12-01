@@ -11,7 +11,7 @@
 import { Marked } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
-import { linkMentions } from './mentions.js';
+import { linkMentions, protectEscapes } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
@@ -165,7 +165,7 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
   if (!source) return '';
   allowRemoteImages = remoteImages;
   try {
-    const render = mentions ? (src) => withMentions(sanitizeMarkdown(src), mentions) : sanitizeMarkdown;
+    const render = mentions ? (src) => withMentions(sanitizeMarkdown(protectEscapes(src)), mentions) : sanitizeMarkdown;
     return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render);
   } finally {
     allowRemoteImages = false;
