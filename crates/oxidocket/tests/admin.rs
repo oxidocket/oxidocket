@@ -1142,7 +1142,7 @@ async fn system_overview_reports_inventory_and_detects_optional_tables(pool: PgP
         json!({ "total": 2, "active": 1, "inactive": 1, "admins": 1 })
     );
     assert_eq!(s["counts"]["projects"], 0);
-    assert!(s["counts"]["issues"].is_null(), "no work tracking yet");
+    assert_eq!(s["counts"]["issues"], 0, "work tracking is installed");
     assert!(s["subsystems"]["sso_providers"].is_null(), "no SSO yet");
     assert_eq!(s["subsystems"]["redis_configured"], false);
     assert_eq!(s["jobs"]["total"], 0);
@@ -1150,17 +1150,16 @@ async fn system_overview_reports_inventory_and_detects_optional_tables(pool: PgP
     let text = res.text();
     assert!(!text.contains("postgres://"));
 
-    // Optional tables appear once their features are installed.
+    // Optional tables are detected: absent -> null, present -> counted.
     for sql in [
-        "CREATE TABLE issues (id int)",
-        "INSERT INTO issues VALUES (1), (2)",
+        "ALTER TABLE issues RENAME TO issues_elsewhere",
         "CREATE TABLE auth_providers (id int, enabled boolean)",
         "INSERT INTO auth_providers VALUES (1, true), (2, false)",
     ] {
         sqlx::query(sql).execute(app.db()).await.unwrap();
     }
     let res = get().await;
-    assert_eq!(res.json["counts"]["issues"], 2);
+    assert!(res.json["counts"]["issues"].is_null(), "no issues table");
     assert_eq!(
         res.json["subsystems"]["sso_providers"],
         json!({ "total": 2, "enabled": 1 })

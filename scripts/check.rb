@@ -14,7 +14,11 @@ steps = [
   ["rust tests", "cargo test --locked"],
 ]
 unless fast
-  steps << ["ui install", "npm ci --prefix ui --no-audit --no-fund"] unless Dir.exist?(File.join(ROOT, "ui/node_modules"))
+# Reinstall when node_modules is missing or older than the lockfile.
+lock = File.join(ROOT, "ui/package-lock.json")
+installed = File.join(ROOT, "ui/node_modules/.package-lock.json")
+stale = !File.exist?(installed) || File.mtime(lock) > File.mtime(installed)
+steps << ["ui install", "npm ci --prefix ui --no-audit --no-fund"] if stale
   steps << ["ui tests", "npm test --prefix ui -- --passWithNoTests"]
   steps << ["ui build", "npm run build --prefix ui"]
   steps << ["age gate", "ruby scripts/age_gate.rb"]

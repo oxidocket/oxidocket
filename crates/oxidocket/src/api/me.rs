@@ -326,6 +326,7 @@ async fn change_password(
     .await?
     .rows_affected();
     let tokens_revoked = if req.revoke_tokens {
+        users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
         users::revoke_all_tokens(&mut *tx, user.id).await?
     } else {
         0
@@ -552,6 +553,7 @@ async fn revoke_token(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -580,6 +582,7 @@ async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> Api
     require_session(&user)?;
     let mut tx = state.db.begin().await?;
     let revoked = users::revoke_all_tokens(&mut *tx, user.id).await?;
+    users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
     audit::record(
         &mut *tx,
         audit_self(
@@ -677,6 +680,7 @@ async fn revoke_session(
     .fetch_optional(&mut *tx)
     .await?;
     let was_current = was_current.ok_or_else(|| ApiError::not_found("session"))?;
+    users::announce_revocation(&mut tx, &state.events, user.id, "session.revoked").await?;
     audit::record(
         &mut *tx,
         audit::Entry {

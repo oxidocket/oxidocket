@@ -65,7 +65,10 @@ pub fn build(state: &AppState) -> Router {
     if let Some(dir) = &state.config.ui_dir {
         // SPA: real files are served as-is; any other path gets index.html.
         let index = dir.join("index.html");
-        app = app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+        let ui = Router::new()
+            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            .layer(axum::middleware::from_fn(ui_cache_control));
+        app = app.fallback_service(ui);
     }
 
     let security_headers = ServiceBuilder::new()
@@ -110,6 +113,34 @@ pub fn build(state: &AppState) -> Router {
         state.clone(),
         crate::metrics::track,
     ))
+}
+
+/// Cache policy for the static UI. Vite content-hashes everything under
+/// `assets/`, so those files can be cached forever; documents and unhashed
+/// files (index.html, theme-boot.js, icons) revalidate so deploys apply at
+/// once. An `assets/` miss falls back to index.html and must not be pinned.
+async fn ui_cache_control(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let hashed = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    let is_html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    let ok = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
+    if ok && !res.headers().contains_key(header::CACHE_CONTROL) {
+        let policy = if hashed && !is_html {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    }
+    res
 }
 
 async fn api_not_found() -> ApiError {
