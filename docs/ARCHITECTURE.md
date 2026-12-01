@@ -135,6 +135,11 @@ idempotent because they are retried with backoff.
 so every test gets its own throwaway database. Cover permissions
 (outsider, viewer, member, admin), validation errors and the happy path.
 
+**Test database**: sqlx names per-test databases after the test path, so
+parallel checkouts sharing one Postgres collide. Use a private, per-checkout
+container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
+(`down` removes it).
+
 **Quality gate**: `ruby scripts/check.rb` runs fmt, clippy `-D warnings`
 (pedantic), Rust tests, UI tests and build, and the dependency age gate. It
 must pass before every commit.
