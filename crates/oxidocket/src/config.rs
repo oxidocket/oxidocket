@@ -36,6 +36,19 @@ pub struct Config {
     /// `OXIDOCKET_FORCE_LOCAL_LOGIN=1`: emergency override that re-enables
     /// username/password login even if an administrator disabled it.
     pub force_local_login: bool,
+    /// `OXIDOCKET_ALLOW_SIGNUP` (default false): allow self-registration.
+    pub allow_signup: bool,
+    /// `OXIDOCKET_TRUSTED_PROXY_HOPS` (default 0): how many reverse proxies
+    /// (ingress, load balancer) append to `X-Forwarded-For`. The client IP is
+    /// taken that many entries from the right; 0 ignores the header.
+    pub trusted_proxy_hops: usize,
+    /// Brute-force limits for login and signup.
+    pub login_limits: LoginLimits,
+    /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
+    /// separate listener for Prometheus `/metrics`, never on the public port.
+    pub metrics_listen: Option<SocketAddr>,
+    /// `OXIDOCKET_METRICS_TOKEN`: if set, scrapes must send `Authorization: Bearer <token>`.
+    pub metrics_token: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -51,7 +64,47 @@ impl fmt::Debug for Config {
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
             .field("force_local_login", &self.force_local_login)
+            .field("allow_signup", &self.allow_signup)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("login_limits", &self.login_limits)
+            .field("metrics_listen", &self.metrics_listen)
             .finish_non_exhaustive()
+    }
+}
+
+/// Failed-attempt limits within a sliding window, enforced in Postgres so
+/// they hold across every pod.
+///
+/// The tight per-account limit is scoped to one client address (IPv6: one
+/// /64), so a single anonymous attacker cannot lock a user out from
+/// everywhere. Past `per_user` failures from all addresses, every further
+/// attempt on the account is progressively delayed. At the much higher
+/// `per_account` ceiling the account is locked until the window passes or an
+/// admin unlocks it (see `api::auth::limiter`).
+#[derive(Debug, Clone, Copy)]
+pub struct LoginLimits {
+    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per account from
+    /// one client IP. Also the per-IP signup limit, the authenticated
+    /// password-change limit, and the point where slow-down starts.
+    pub per_user: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_IP` (default 50): failures per client IP.
+    pub per_ip: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (default 100): failures per account
+    /// from all IPs together before it is locked for the rest of the window
+    /// (admins can unlock with `POST /users/{id}/unlock`).
+    pub per_account: u32,
+    /// `OXIDOCKET_LOGIN_WINDOW_MINUTES` (default 15).
+    pub window: Duration,
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        Self {
+            per_user: 10,
+            per_ip: 50,
+            per_account: 100,
+            window: Duration::from_mins(15),
+        }
     }
 }
 
@@ -72,12 +125,42 @@ fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ConfigError>
     }
 }
 
+/// Boolean flags accept `true/false`, `1/0`, `yes/no` and `on/off`.
+fn flag(name: &str, default: bool) -> Result<bool, ConfigError> {
+    match var(name).map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(default),
+        Some(v) => match v.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError(format!("{name}={v:?} is not a boolean"))),
+        },
+    }
+}
+
+/// `OXIDOCKET_LISTEN`, on its own so `oxidocket healthcheck` needs no other config.
+pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
+    parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
+}
+
 impl Config {
+    /// Interpret `OXIDOCKET_METRICS_LISTEN`: `host:port` enables the listener;
+    /// unset, `off`, `false` or `disabled` leaves it off.
+    pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
+        match value.map(str::trim) {
+            None | Some("off" | "false" | "disabled") => Ok(None),
+            Some(v) => v.parse().map(Some).map_err(|_| {
+                ConfigError(format!(
+                    "OXIDOCKET_METRICS_LISTEN={v:?} must be host:port or `off`"
+                ))
+            }),
+        }
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = var("OXIDOCKET_DATABASE_URL")
             .or_else(|| var("DATABASE_URL"))
             .ok_or_else(|| ConfigError("OXIDOCKET_DATABASE_URL is required".into()))?;
-        let listen = parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))?;
+        let listen = listen_from_env()?;
         let public_url = var("OXIDOCKET_PUBLIC_URL")
             .unwrap_or_else(|| format!("http://localhost:{}", listen.port()))
             .trim_end_matches('/')
@@ -97,8 +180,17 @@ impl Config {
                 .map(|v| v.parse())
                 .transpose()
                 .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))?,
-            force_local_login: var("OXIDOCKET_FORCE_LOCAL_LOGIN")
-                .is_some_and(|v| v == "1" || v == "true"),
+            force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
+            allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
+            trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
+            login_limits: LoginLimits {
+                per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
+                per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
+                per_account: parse("OXIDOCKET_LOGIN_MAX_PER_ACCOUNT", 100)?,
+                window: Duration::from_mins(parse("OXIDOCKET_LOGIN_WINDOW_MINUTES", 15u64)?),
+            },
+            metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
+            metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
         })
     }
 
@@ -117,6 +209,11 @@ impl Config {
             bootstrap_admin_password: None,
             secret_key: Some(crate::sso::secrets::SecretKey::from_bytes([7; 32])),
             force_local_login: false,
+            allow_signup: false,
+            trusted_proxy_hops: 0,
+            login_limits: LoginLimits::default(),
+            metrics_listen: None,
+            metrics_token: None,
         }
     }
 

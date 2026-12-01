@@ -1,0 +1,176 @@
+{{- $secret := include "oxidocket.secretName" . -}}
+{{- $keys := .Values.secrets.keys -}}
+{{- if le (int .Values.terminationGracePeriodSeconds) (int .Values.preStopSleepSeconds) }}
+{{- fail "terminationGracePeriodSeconds must be greater than preStopSleepSeconds, or pods are killed before they drain" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "oxidocket.fullname" . }}
+  labels:
+    {{- include "oxidocket.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "oxidocket.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "oxidocket.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not .Values.secrets.existingSecret }}
+        # Roll pods when chart-managed settings change.
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations (not .Values.metrics.token) }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "oxidocket.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: oxidocket
+          image: {{ include "oxidocket.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          env:
+            {{- include "oxidocket.env" . | nindent 12 }}
+            - name: OXIDOCKET_LISTEN
+              value: "0.0.0.0:8080"
+            - name: OXIDOCKET_METRICS_LISTEN
+              value: {{ ternary (printf "0.0.0.0:%v" .Values.metrics.port) "off" .Values.metrics.enabled | quote }}
+            {{- with .Values.config.publicUrl }}
+            - name: OXIDOCKET_PUBLIC_URL
+              value: {{ trimSuffix "/" . | quote }}
+            {{- end }}
+            - name: OXIDOCKET_WORKERS
+              value: {{ .Values.config.workers | quote }}
+            - name: OXIDOCKET_DB_MAX_CONNECTIONS
+              value: {{ .Values.config.dbMaxConnections | quote }}
+            - name: OXIDOCKET_SESSION_TTL_HOURS
+              value: {{ .Values.config.sessionTtlHours | quote }}
+            - name: OXIDOCKET_ALLOW_SIGNUP
+              value: {{ .Values.config.allowSignup | quote }}
+            - name: OXIDOCKET_TRUSTED_PROXY_HOPS
+              value: {{ include "oxidocket.trustedProxyHops" . | quote }}
+            - name: OXIDOCKET_LOGIN_MAX_PER_USER
+              value: {{ .Values.config.loginMaxPerUser | quote }}
+            - name: OXIDOCKET_LOGIN_MAX_PER_IP
+              value: {{ .Values.config.loginMaxPerIp | quote }}
+            - name: OXIDOCKET_LOGIN_WINDOW_MINUTES
+              value: {{ .Values.config.loginWindowMinutes | quote }}
+            {{- if eq (include "oxidocket.migrationsMode" .) "job" }}
+            - name: OXIDOCKET_SKIP_MIGRATIONS
+              value: "1"
+            {{- end }}
+            {{- if .Values.redis.enabled }}
+            - name: OXIDOCKET_REDIS_URL
+              value: {{ printf "redis://%s:6379" (include "oxidocket.redisName" .) | quote }}
+            {{- else }}
+            {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_REDIS_URL" "secret" $secret "key" $keys.redisUrl "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD" "secret" $secret "key" $keys.bootstrapAdminPassword "optional" true) | nindent 12 }}
+            {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_METRICS_TOKEN" "secret" $secret "key" $keys.metricsToken "optional" true) | nindent 12 }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          lifecycle:
+            preStop:
+              # Keep serving while endpoints and load balancers drop this pod;
+              # SIGTERM then drains in-flight requests.
+              {{- if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+              {{- else }}
+              exec:
+                command: ["sleep", "{{ .Values.preStopSleepSeconds }}"]
+              {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            # The root filesystem is read-only; libraries that want scratch space get /tmp.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+      {{- if .Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        {{- range list "topology.kubernetes.io/zone" "kubernetes.io/hostname" }}
+        - topologyKey: {{ . }}
+          maxSkew: {{ $.Values.topologySpread.maxSkew }}
+          whenUnsatisfiable: {{ $.Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "oxidocket.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: server
+          matchLabelKeys: [pod-template-hash]
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

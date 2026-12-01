@@ -16,6 +16,17 @@ pub async fn connect(config: &Config) -> sqlx::Result<PgPool> {
 
 /// Apply pending migrations. Safe to run concurrently from several pods:
 /// sqlx serializes with an advisory lock.
+///
+/// Versions applied by a *newer* release are tolerated, so rolling back one
+/// release does not crash-loop. That is safe because migrations follow
+/// expand/contract (each release's schema works with the previous code).
+/// `MIGRATOR` itself stays strict for tests.
 pub async fn migrate(db: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
-    MIGRATOR.run(db).await
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(db).await
 }
+
+/// Upper bound for health and metrics database probes, so a stuck pool
+/// reports "down" promptly instead of hanging the probe.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);

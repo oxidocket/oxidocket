@@ -1,0 +1,423 @@
+//! User directory (any signed-in user, for pickers) and administration
+//! (admins only): create, update, deactivate, reset passwords, unlock.
+//!
+//! Deactivated users stay visible to everyone, flagged `is_active: false`,
+//! in both the list and `GET /users/{id}`: issue history and assignee fields
+//! still refer to them. Pickers filter with `?is_active=true`.
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::{
+    auth::limiter,
+    pagination::{Page, PageParams},
+};
+use crate::{
+    audit,
+    auth::{AdminUser, AuthUser, session},
+    error::{ApiError, ApiResult, Problem},
+    state::AppState,
+    user_columns,
+    users::{self, NewUser, User, UserChanges},
+};
+
+pub const MAX_QUERY: usize = 200;
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UserSearch {
+    /// Case-insensitive substring of the username or display name; for
+    /// administrators also of the email address.
+    pub q: Option<String>,
+    /// Only active (`true`) or only deactivated (`false`) users.
+    pub is_active: Option<bool>,
+}
+
+/// Escape `%`, `_` and `\` so user input is matched literally by `ILIKE`.
+fn like_pattern(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for c in q.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// List users, ordered by username. Only administrators can search by email,
+/// and other users' email addresses are `null` for non-administrators.
+#[utoipa::path(
+    get, path = "/users", tag = "users", operation_id = "listUsers",
+    params(UserSearch, PageParams),
+    responses((status = 200, body = Page<User>), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn list_users(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(search): Query<UserSearch>,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<Page<User>>> {
+    let q = search
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| q.chars().take(MAX_QUERY).collect::<String>());
+    if q.as_deref().is_some_and(users::has_nul) {
+        return Err(ApiError::invalid("q", "must not contain NUL characters"));
+    }
+    let after: Option<(String, Uuid)> = page.after()?;
+    if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
+        return Err(ApiError::invalid("cursor", "malformed cursor"));
+    }
+    let rows: Vec<User> = sqlx::query_as(concat!(
+        "SELECT ",
+        user_columns!(),
+        " FROM users
+          WHERE ($1::text IS NULL
+                 OR username ILIKE $1 OR display_name ILIKE $1
+                 OR ($2 AND email ILIKE $1))
+            AND ($3::boolean IS NULL OR is_active = $3)
+            AND ($4::text IS NULL OR (lower(username), id) > ($4, $5))
+          ORDER BY lower(username), id
+          LIMIT $6"
+    ))
+    .bind(q.as_deref().map(like_pattern))
+    .bind(user.is_admin)
+    .bind(search.is_active)
+    .bind(after.as_ref().map(|a| a.0.clone()))
+    .bind(after.as_ref().map(|a| a.1))
+    .bind(i64::from(page.limit()) + 1)
+    .fetch_all(&state.db)
+    .await?;
+    let mut page = Page::from_rows(rows, page.limit(), |u| (u.username.to_lowercase(), u.id));
+    page.items = page
+        .items
+        .into_iter()
+        .map(|u| u.visible_to(&user))
+        .collect();
+    Ok(Json(page))
+}
+
+/// Get a user by id or username.
+#[utoipa::path(
+    get, path = "/users/{id}", tag = "users", operation_id = "getUser",
+    params(("id" = String, Path, description = "User id or username")),
+    responses((status = 200, body = User), (status = 401, body = Problem), (status = 404, body = Problem))
+)]
+async fn get_user(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(key): Path<String>,
+) -> ApiResult<Json<User>> {
+    Ok(Json(
+        users::get_by_key(&state.db, &key).await?.visible_to(&user),
+    ))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateUser {
+    pub username: String,
+    pub email: Option<String>,
+    /// Defaults to the username.
+    pub display_name: Option<String>,
+    /// Omit to have a strong password generated and returned once.
+    pub password: Option<String>,
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
+/// A user plus a password generated for them (returned once, if any).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserWithPassword {
+    #[serde(flatten)]
+    pub user: User,
+    /// Present only when the server generated the password. Shown once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_password: Option<String>,
+}
+
+/// Create a local user. Admin only.
+#[utoipa::path(
+    post, path = "/users", tag = "users", operation_id = "createUser",
+    request_body = CreateUser,
+    responses(
+        (status = 201, body = UserWithPassword),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
+    )
+)]
+async fn create_user(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(req): Json<CreateUser>,
+) -> ApiResult<(StatusCode, Json<UserWithPassword>)> {
+    let username = req.username.trim().to_owned();
+    let email = users::normalize_email(req.email);
+    NewUser::validate(
+        &username,
+        email.as_deref(),
+        req.display_name.as_deref(),
+        req.password.as_deref(),
+    )?;
+    let password = users::choose_password(req.password).await?;
+    let mut tx = state.db.begin().await?;
+    let user = NewUser {
+        username,
+        email,
+        display_name: req.display_name,
+        password_hash: password.hash,
+        is_admin: req.is_admin,
+    }
+    .insert(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(
+            &admin,
+            "user.create",
+            user.id,
+            json!({ "username": user.username, "is_admin": user.is_admin }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(UserWithPassword {
+            user,
+            generated_password: password.generated,
+        }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateUser {
+    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub avatar_url: Option<Option<String>>,
+    pub is_admin: Option<bool>,
+    /// `false` deactivates the account and signs out all of its sessions.
+    pub is_active: Option<bool>,
+}
+
+/// Update a user. Admin only. The last active administrator cannot be
+/// demoted or deactivated (409).
+#[utoipa::path(
+    patch, path = "/users/{id}", tag = "users", operation_id = "updateUser",
+    params(("id" = Uuid, Path, description = "User id")),
+    request_body = UpdateUser,
+    responses(
+        (status = 200, body = User),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem, description = "Would leave no active administrator"),
+        (status = 422, body = Problem),
+    )
+)]
+async fn update_user(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUser>,
+) -> ApiResult<Json<User>> {
+    let changes = UserChanges {
+        display_name: req.display_name,
+        email: req.email,
+        avatar_url: req.avatar_url,
+        is_admin: req.is_admin,
+        is_active: req.is_active,
+    }
+    .normalized()?;
+    let mut tx = state.db.begin().await?;
+    // Lock every active admin row first: concurrent demotions serialise here,
+    // so two admins cannot demote each other into an admin-less instance.
+    let admins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let before = users::get(&mut *tx, id).await?;
+    let loses_admin = changes.is_admin == Some(false) || changes.is_active == Some(false);
+    if loses_admin && admins == [id] {
+        return Err(ApiError::conflict(
+            "this is the last active administrator; promote another user first",
+        ));
+    }
+    let after = changes.apply(&mut *tx, id).await?;
+    let mut data = json!({ "changes": changes });
+    if before.is_active && !after.is_active {
+        // Kill every credential: sessions are deleted, tokens revoked (not
+        // merely inert), so reactivation does not resurrect them.
+        data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
+        data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut *tx, id).await?);
+    }
+    if !before.is_active && after.is_active {
+        data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
+    }
+    audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
+    tx.commit().await?;
+    Ok(Json(after))
+}
+
+fn admin_entry<'a>(
+    admin: &AdminUser,
+    action: &'a str,
+    target: Uuid,
+    data: serde_json::Value,
+) -> audit::Entry<'a> {
+    audit::Entry {
+        actor_id: Some(admin.id),
+        action,
+        target_type: "user",
+        target_id: target.to_string(),
+        project_id: None,
+        data,
+    }
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ResetPassword {
+    /// Omit to have a strong password generated and returned once.
+    pub new_password: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ResetPasswordResult {
+    /// Present only when the server generated the password. Shown once.
+    pub generated_password: Option<String>,
+    pub sessions_revoked: u64,
+    pub tokens_revoked: u64,
+}
+
+/// Set a user's password. Admin only. Signs out all of the user's sessions,
+/// revokes all of their API tokens and clears their failed-login lockout.
+/// The body is optional; without `new_password` one is generated.
+#[utoipa::path(
+    post, path = "/users/{id}/reset-password", tag = "users", operation_id = "resetUserPassword",
+    params(("id" = Uuid, Path, description = "User id")),
+    request_body(content = Option<ResetPassword>),
+    responses(
+        (status = 200, body = ResetPasswordResult),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem, description = "SSO account without a local password"),
+        (status = 422, body = Problem),
+    )
+)]
+async fn reset_password(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+    body: Option<Json<ResetPassword>>,
+) -> ApiResult<Json<ResetPasswordResult>> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(p) = &req.new_password {
+        let errs = users::password_errors(p);
+        if !errs.is_empty() {
+            return Err(ApiError::Validation(
+                [("new_password".to_owned(), errs)].into(),
+            ));
+        }
+    }
+    let target = users::get(&state.db, id).await?;
+    if target.auth_source != "local" {
+        return Err(ApiError::conflict(format!(
+            "this account signs in through {} and has no local password",
+            target.auth_source
+        )));
+    }
+    let password = users::choose_password(req.new_password).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(&password.hash)
+        .execute(&mut *tx)
+        .await?;
+    let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
+    let tokens_revoked = users::revoke_all_tokens(&mut *tx, id).await?;
+    let attempts_cleared = limiter::clear_account(&mut *tx, id).await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(
+            &admin,
+            "user.password_reset",
+            id,
+            json!({
+                "generated": password.generated.is_some(),
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+                "login_attempts_cleared": attempts_cleared,
+            }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(ResetPasswordResult {
+        generated_password: password.generated,
+        sessions_revoked,
+        tokens_revoked,
+    }))
+}
+
+/// Clear a user's failed-login lockout. Admin only.
+#[utoipa::path(
+    post, path = "/users/{id}/unlock", tag = "users", operation_id = "unlockUser",
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 204, description = "Failed attempts cleared"),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn unlock_user(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    users::get(&mut *tx, id).await?;
+    let cleared = limiter::clear_account(&mut *tx, id).await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(
+            &admin,
+            "user.unlock",
+            id,
+            json!({ "login_attempts_cleared": cleared }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_users, create_user))
+        .routes(routes!(get_user, update_user))
+        .routes(routes!(reset_password))
+        .routes(routes!(unlock_user))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like_pattern;
+
+    #[test]
+    fn like_patterns_escape_wildcards() {
+        assert_eq!(like_pattern("al"), "%al%");
+        assert_eq!(like_pattern("100%_\\"), "%100\\%\\_\\\\%");
+    }
+}

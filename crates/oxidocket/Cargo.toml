@@ -31,6 +31,7 @@ ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ri
 openidconnect = "4.1"
 openssl = "0.10"
 quick-xml = "0.41"
+prometheus-client = "0.26"
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 samael = "0.0.22"
@@ -38,6 +39,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+subtle = "2.6"
 thiserror = "2.0"
 time = "0.3"
 tokio = { version = "1.54", features = ["full"] }

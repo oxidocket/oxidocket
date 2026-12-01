@@ -7,11 +7,14 @@
 //! `pub fn router() -> OpenApiRouter<AppState>`, then add ONE `.merge(...)`
 //! line in [`v1`].
 
+pub mod auth;
 pub mod jobs;
+pub mod me;
 pub mod meta;
 pub mod pagination;
 pub mod serde_util;
 pub mod sso;
+pub mod users;
 
 use utoipa::{
     Modify, OpenApi,
@@ -62,7 +65,10 @@ fn v1() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(meta::router())
         .merge(jobs::router())
+        .merge(auth::router())
+        .merge(me::router())
         .merge(sso::router())
+        .merge(users::router())
     // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)
 }
 

@@ -80,9 +80,9 @@ struct Row {
     scopes: Vec<String>,
 }
 
-fn bearer(parts: &Parts) -> Option<&str> {
-    parts
-        .headers
+/// The raw `Authorization: Bearer` token of a request, if any.
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)?
         .to_str()
         .ok()?
@@ -95,7 +95,7 @@ fn is_safe(method: &Method) -> bool {
 }
 
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
-    if let Some(raw) = bearer(parts) {
+    if let Some(raw) = bearer(&parts.headers) {
         let hash = token::hash(raw);
         let row: Option<Row> = sqlx::query_as(
             "UPDATE api_tokens t SET last_used_at = now()
