@@ -2,6 +2,7 @@
   // Decide who a person in the archive becomes here: the account the
   // importer found, a new inactive placeholder, or another account. For a
   // person the importer matched (reason "matched"), no choice means that match.
+  import { tick } from 'svelte';
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
   import { api, itemsOf } from '../lib/api.js';
@@ -10,9 +11,11 @@
   /**
    * @type {{ person: { archiveId: string, username: string, name: string, email: string|null, reason: string, message: string,
    *                    localId: string, localUsername: string, localEmail: string|null, matchedBy: string|null, emailDiffers: boolean },
-   *          value: string, onchange: (v: string) => void, compact?: boolean }}
+   *          value: string, account?: { id: string, username: string, display_name: string } | null,
+   *          onchange: (v: string, account?: any) => void, compact?: boolean }}
+   * `account`: the account picked as "another account" earlier (kept with the choices, so no lookup).
    */
-  let { person, value, onchange, compact = false } = $props();
+  let { person, value, account = null, onchange, compact = false } = $props();
 
   const name = $derived(`map-${person.archiveId}`);
   const matched = $derived(person.reason === 'matched');
@@ -22,13 +25,20 @@
   const useMatch = () => onchange(matched ? '' : person.localId);
   let query = $state('');
   let results = $state.raw([]);
-  let picked = $state.raw(null);
+  let justPicked = $state.raw(null);
+  const picked = $derived(justPicked ?? account);
   /** @type {HTMLInputElement} */ let searchInput = $state();
-  // Mapped to another account (chosen earlier, or restored after a reload): show who.
-  $effect(() => {
-    const v = current;
-    if (mode === 'other' && picked?.id !== v) api.get(`/users/${encodeURIComponent(v)}`).then((u) => (picked = u), () => {});
-  });
+  /** @type {HTMLInputElement} */ let otherRadio = $state();
+
+  // A pick from the search: the results go away, so focus moves to the
+  // (now checked) "Another account" choice that names who was picked.
+  function pick(u) {
+    justPicked = u;
+    results = [];
+    query = '';
+    onchange(u.id, u);
+    tick().then(() => otherRadio?.focus());
+  }
   let timer = 0;
 
   function search() {
@@ -70,14 +80,14 @@
   {/if}
   <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>
   <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange('create')} />Create an inactive placeholder for them</label>
-  <label class="opt"><input type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
+  <label class="opt"><input bind:this={otherRadio} type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id, picked) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
   <div class="search">
     <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
     {#if results.length}
       <ul aria-label="Matching accounts">
         {#each results as u (u.id)}
           <li>
-            <button type="button" onclick={() => ((picked = u), (results = []), (query = ''), onchange(u.id))}>
+            <button type="button" onclick={() => pick(u)}>
               <Avatar user={u} size={20} decorative />{u.display_name || u.username} <span class="mono muted">{u.username}</span>{#if u.is_admin}<span class="tag">admin</span>{/if}
             </button>
           </li>

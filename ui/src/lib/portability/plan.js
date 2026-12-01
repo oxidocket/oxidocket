@@ -229,6 +229,13 @@ export function plainMessage(text = '') {
 export const idsText = (preserved) => (preserved ? 'Issue keys kept' : 'Copied with new keys');
 
 /**
+ * A review's choices: new project keys, people mapped (archive id → local
+ * id or "create"), and the accounts picked for them (to show who, also
+ * after a reload, without looking them up; never sent).
+ */
+export const freshChoices = () => ({ keys: {}, mapping: {}, accounts: {} });
+
+/**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:
  * keep); `mapping`: archive user id → local user id or "create" (blank:
  * let the importer decide).
@@ -270,7 +277,7 @@ export function resultRows(result = {}) {
     const detail = created.map((u) => (u.username !== u.archive_username ? `${u.archive_username} → ${u.username} (renamed: ${u.archive_username} is taken here)` : u.username));
     rows.push({ label: 'Accounts created', value: formatCount(created.length), ...(detail.length ? { detail } : {}) });
   }
-  if (result.ids_regenerated != null) {
+  if (result.ids_regenerated) {
     rows.push({ label: 'Ids regenerated', value: formatCount(result.ids_regenerated), ...(result.ids_regenerated ? { hint: 'records whose ids already existed here got new ones' } : {}) });
   }
   return rows;
@@ -285,4 +292,30 @@ export function uploadErrorText(err, kind) {
   if (/\bproject archive\b/i.test(text) && kind !== 'project') return 'This is a project archive. Choose “Project archive” above and upload it again.';
   if (/\binstance archive\b/i.test(text) && kind !== 'instance') return 'This is a whole-instance archive. Choose “Whole instance” above and upload it again.';
   return first ? sentence(text.replace(/: import it with [A-Z]+ \/\S+/, '')) : text;
+}
+
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+
+/** What the start of a file looks like: an OxiDocket archive (zstd), a Jira export (JSON or CSV text), or unknown. */
+function sniff(bytes) {
+  if (ZSTD_MAGIC.every((b, i) => bytes[i] === b)) return 'archive';
+  // Text: no NUL or other control bytes besides tab, newline and return.
+  if (bytes.some((b) => b === 0 || (b < 0x20 && b !== 9 && b !== 10 && b !== 13))) return null;
+  const text = new TextDecoder().decode(bytes).replace(/^\ufeff/, '').trimStart();
+  return text ? 'jira' : null;
+}
+
+/**
+ * Checked before uploading (the first bytes of the file): when it is plainly
+ * the other kind than the one chosen, which option to choose instead. Null
+ * lets the upload go ahead (the server checks properly).
+ * @param {Uint8Array} bytes
+ * @param {string} kind 'project' | 'instance' | 'jira'
+ */
+export function sniffMismatch(bytes, kind) {
+  if (!bytes?.length) return null;
+  const looks = sniff(bytes);
+  if (looks === 'jira' && kind !== 'jira') return 'This looks like a Jira export, not an OxiDocket archive. Choose “Jira project” above and upload it again.';
+  if (looks === 'archive' && kind === 'jira') return 'This is an OxiDocket archive, not a Jira export. Choose “Project archive” or “Whole instance” above and upload it again.';
+  return null;
 }

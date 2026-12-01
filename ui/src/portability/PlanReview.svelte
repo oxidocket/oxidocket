@@ -34,8 +34,11 @@
     clearTimeout(keyTimer);
     keyTimer = setTimeout(onchange, 450);
   }
-  function setMapping(archiveId, v) {
+  // `account`: who was picked as "another account" (kept to show their name).
+  function setMapping(archiveId, v, account = null) {
     choices.mapping = { ...choices.mapping, [archiveId]: v };
+    const { [archiveId]: _, ...others } = choices.accounts ?? {};
+    choices.accounts = account ? { ...others, [archiveId]: { id: account.id, username: account.username, display_name: account.display_name } } : others;
     onchange();
   }
   $effect(() => () => clearTimeout(keyTimer));
@@ -119,7 +122,7 @@
         <h5>To decide on</h5>
         <div class="people-list">
           {#each todo.people as person (person.archiveId)}
-            <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} onchange={(v) => setMapping(person.archiveId, v)} />
+            <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} account={choices.accounts?.[person.archiveId]} onchange={(v, a) => setMapping(person.archiveId, v, a)} />
           {/each}
         </div>
       {/if}
@@ -141,7 +144,7 @@
               <div id="match-{p.archiveId}" hidden={!isOpen(p)}>
                 {#if isOpen(p)}
                   {#if p.reason !== 'matched' || p.emailDiffers}<p class="why">{p.reason === 'matched' ? 'The email addresses differ: choose whether this is the same person.' : plainMessage(p.message)}</p>{/if}
-                  <PersonChoice compact person={{ ...p, reason: 'matched' }} value={choices.mapping[p.archiveId] ?? ''} onchange={(v) => setMapping(p.archiveId, v)} />
+                  <PersonChoice compact person={{ ...p, reason: 'matched' }} value={choices.mapping[p.archiveId] ?? ''} account={choices.accounts?.[p.archiveId]} onchange={(v, a) => setMapping(p.archiveId, v, a)} />
                 {/if}
               </div>
             </li>
