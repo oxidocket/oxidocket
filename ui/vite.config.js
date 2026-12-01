@@ -13,11 +13,9 @@ export default defineConfig({
     proxy: { '/api': { target: api, changeOrigin: false } },
   },
   build: { outDir: 'dist', sourcemap: true },
-  // Component tests (`// @vitest-environment jsdom`) mount Svelte's client
-  // build, so Vitest resolves the `browser` entry points.
-  resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
   test: { environment: 'node' },
-  // Tests use Svelte's browser build (as the app does), so runes and
-  // effects behave as in the browser (the server build never runs effects).
+  // Tests use Svelte's browser build (as the app does), so runes and effects
+  // behave as in the browser and component tests (`// @vitest-environment
+  // jsdom`) can mount; the server build never runs effects.
   resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
 });
