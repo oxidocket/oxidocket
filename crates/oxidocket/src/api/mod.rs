@@ -8,6 +8,7 @@
 //! line in [`v1`].
 
 pub mod admin;
+pub mod agile;
 pub mod auth;
 pub mod body;
 pub mod comments;
@@ -76,6 +77,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(meta::router())
         .merge(jobs::router())
         .merge(admin::router())
+        .merge(agile::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     auth::limiter,
-    pagination::{Page, PageParams},
+    pagination::{CountedPage, Page, PageParams},
 };
 use crate::{
     audit,
@@ -39,7 +39,21 @@ pub struct UserSearch {
     pub q: Option<String>,
     /// Only active (`true`) or only deactivated (`false`) users.
     pub is_active: Option<bool>,
+    /// Administrators only: only administrators (`true`) or only others.
+    pub is_admin: Option<bool>,
+    /// Administrators only: `local`, `ldap`, `saml` or `oidc`.
+    pub auth_source: Option<String>,
 }
+
+const AUTH_SOURCES: [&str; 4] = ["local", "ldap", "saml", "oidc"];
+
+/// Filters shared by the list and its count ($1..$5).
+const USER_FILTER: &str = "($1::text IS NULL
+         OR username ILIKE $1 OR display_name ILIKE $1
+         OR ($2 AND email ILIKE $1))
+    AND ($3::boolean IS NULL OR is_active = $3)
+    AND ($4::boolean IS NULL OR is_admin = $4)
+    AND ($5::text IS NULL OR auth_source = $5)";
 
 /// Escape `%`, `_` and `\` so user input is matched literally by `ILIKE`.
 fn like_pattern(q: &str) -> String {
@@ -57,17 +71,19 @@ fn like_pattern(q: &str) -> String {
 
 /// List users, ordered by username. Only administrators can search by email,
 /// and other users' email addresses are `null` for non-administrators.
+/// `total` counts every match; `is_admin` and `auth_source` filters are for
+/// administrators (the admin console).
 #[utoipa::path(
     get, path = "/users", tag = "users", operation_id = "listUsers",
     params(UserSearch, PageParams),
-    responses((status = 200, body = Page<User>), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = CountedPage<User>), (status = 401, body = Problem), (status = 403, body = Problem, description = "Admin-only filter used by a non-administrator"), (status = 422, body = Problem))
 )]
 async fn list_users(
     State(state): State<AppState>,
     user: AuthUser,
     Query(search): Query<UserSearch>,
     Query(page): Query<PageParams>,
-) -> ApiResult<Json<Page<User>>> {
+) -> ApiResult<Json<CountedPage<User>>> {
     let q = search
         .q
         .as_deref()
@@ -77,29 +93,53 @@ async fn list_users(
     if q.as_deref().is_some_and(users::has_nul) {
         return Err(ApiError::invalid("q", "must not contain NUL characters"));
     }
+    if !user.is_admin && (search.is_admin.is_some() || search.auth_source.is_some()) {
+        return Err(ApiError::forbidden(
+            "filtering by is_admin or auth_source is for administrators",
+        ));
+    }
+    let auth_source = search.auth_source.filter(|s| !s.is_empty());
+    if auth_source
+        .as_deref()
+        .is_some_and(|s| !AUTH_SOURCES.contains(&s))
+    {
+        return Err(ApiError::invalid(
+            "auth_source",
+            format!("must be one of {}", AUTH_SOURCES.join(", ")),
+        ));
+    }
     let after: Option<(String, Uuid)> = page.after()?;
     if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
         return Err(ApiError::invalid("cursor", "malformed cursor"));
     }
-    let rows: Vec<User> = sqlx::query_as(concat!(
-        "SELECT ",
-        user_columns!(),
-        " FROM users
-          WHERE ($1::text IS NULL
-                 OR username ILIKE $1 OR display_name ILIKE $1
-                 OR ($2 AND email ILIKE $1))
-            AND ($3::boolean IS NULL OR is_active = $3)
-            AND ($4::text IS NULL OR (lower(username), id) > ($4, $5))
+    let pattern = q.as_deref().map(like_pattern);
+    let rows: Vec<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM users
+          WHERE {USER_FILTER}
+            AND ($6::text IS NULL OR (lower(username), id) > ($6, $7))
           ORDER BY lower(username), id
-          LIMIT $6"
-    ))
-    .bind(q.as_deref().map(like_pattern))
+          LIMIT $8",
+        user_columns!()
+    )))
+    .bind(&pattern)
     .bind(user.is_admin)
     .bind(search.is_active)
+    .bind(search.is_admin)
+    .bind(&auth_source)
     .bind(after.as_ref().map(|a| a.0.clone()))
     .bind(after.as_ref().map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
+    .await?;
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM users WHERE {USER_FILTER}"
+    )))
+    .bind(&pattern)
+    .bind(user.is_admin)
+    .bind(search.is_active)
+    .bind(search.is_admin)
+    .bind(&auth_source)
+    .fetch_one(&state.db)
     .await?;
     let mut page = Page::from_rows(rows, page.limit(), |u| (u.username.to_lowercase(), u.id));
     page.items = page
@@ -107,7 +147,7 @@ async fn list_users(
         .into_iter()
         .map(|u| u.visible_to(&user))
         .collect();
-    Ok(Json(page))
+    Ok(Json(CountedPage::new(page, total)))
 }
 
 /// Get a user by id or username.
