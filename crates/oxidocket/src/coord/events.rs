@@ -18,7 +18,7 @@ const MAX_PAYLOAD: usize = 7900;
 /// `issue:<uuid>`, `user:<uuid>`; `kind` says what happened, e.g. `issue.updated`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Event {
-    /// Unique per change (UUIDv7, time-ordered). Publish the same change on
+    /// Unique per change (`UUIDv7`, time-ordered). Publish the same change on
     /// several topics with [`Event::on_topic`] so every copy shares the id;
     /// clients dedupe on it instead of on payload contents.
     #[serde(default)]
