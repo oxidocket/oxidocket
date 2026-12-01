@@ -49,7 +49,7 @@ OxiDocket is under active development; nothing is released yet.
 | Search: OQL with autocomplete, saved filters, quick search | ready |
 | Administration: live settings, maintenance mode, audit log, jobs, health checks | ready |
 | Web UI: issues, boards, search, admin console, settings, API explorer | ready |
-| Import and export (projects, whole instance, Jira) | in review |
+| Import and export (projects, whole instance, Jira) | ready |
 
 "Ready" means merged after independent validation; "in review" means built
 and going through validation rounds.
