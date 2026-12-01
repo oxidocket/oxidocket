@@ -54,10 +54,15 @@ in Kubernetes: read-only root filesystem, no capabilities and a non-root user.
    architecture because the bundle is platform independent.
 2. **build**: Rust builds the release binary. A separate layer compiles only
    the dependencies, so it is rebuilt only when `Cargo.toml` or `Cargo.lock`
-   change.
+   change. `BUILD_PACKAGES` adds what SAML needs to compile: `pkg-config`,
+   `libssl-dev`, `libxml2-dev`, `libxmlsec1-dev`, and `libclang-dev`/`clang`
+   for the generated bindings.
 3. **runtime**: a digest-pinned `debian:trixie-slim` image containing the
    binary, the UI (`OXIDOCKET_UI_DIR=/usr/share/oxidocket/ui`) and
-   `ca-certificates`. That is about 115 MB.
+   `RUNTIME_PACKAGES`: `ca-certificates` plus the libraries SAML signature
+   checking links at run time (`libxmlsec1t64`, `libxmlsec1t64-openssl`,
+   `libxml2`, `libssl3t64`). That is about 127 MB (about 115 MB before
+   SAML).
 
 ```sh
 podman build --format docker -f deploy/Containerfile -t oxidocket:dev .
@@ -84,12 +89,16 @@ and uses the chart's probes.
 - It carries the OCI labels `org.opencontainers.image.*`. Set `VERSION`,
   `REVISION` and `CREATED` as build arguments.
 
-**Adding runtime libraries** (for example libxml2/xmlsec for SAML) is a
-one-line change, the `RUNTIME_PACKAGES` build argument:
+**Adding runtime libraries** is a one-line change, the `RUNTIME_PACKAGES`
+build argument (this is how the SAML libraries are added):
 
 ```dockerfile
-ARG RUNTIME_PACKAGES="ca-certificates libxml2 libxmlsec1 libxmlsec1-openssl"
+ARG RUNTIME_PACKAGES="ca-certificates libssl3t64 libxml2 libxmlsec1t64 libxmlsec1t64-openssl"
 ```
+
+The binary links these dynamically, so an image without them does not
+start. A fully static (musl, distroless-static) image is not possible while
+SAML uses libxmlsec1; see [sso.md](sso.md#saml-library-choice-samael--libxmlsec1).
 
 Pass compile-time `-dev` packages through `BUILD_PACKAGES` in the same way.
 You can also set both without editing the file:
@@ -102,6 +111,15 @@ report drift. Review the result and let CI rebuild it. This script is the way
 to update the Containerfile: its `FROM` lines take the image from `ARG`s, which
 Dependabot cannot bump. Dependabot covers only `compose.yaml` and the GitHub
 Actions. Do not adopt a digest younger than 7 days (the dependency age gate).
+
+**Building from source (developers)**: outside the container you need the
+same libraries. On Debian or Ubuntu run
+`sudo apt-get install pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang`.
+On macOS run `brew install libxmlsec1`. The repository's `.cargo/config.toml`
+puts Homebrew's libxml2 ahead of the macOS SDK's older `/usr/lib/libxml2` on
+the link path. Linking both copies crashes at the first SAML signature check,
+so keep that setting. CI installs the Debian packages before
+`scripts/check.rb`.
 
 ## 3. Kubernetes with Helm
 

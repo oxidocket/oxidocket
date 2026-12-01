@@ -264,6 +264,7 @@ async fn update_user(
         // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
         data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut *tx, id).await?);
+        users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     }
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
@@ -348,6 +349,7 @@ async fn reset_password(
         .await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
     let tokens_revoked = users::revoke_all_tokens(&mut *tx, id).await?;
+    users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     let attempts_cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
         &mut *tx,

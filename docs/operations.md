@@ -9,6 +9,7 @@ This guide covers running OxiDocket after it is installed. See
 - [Scaling](#scaling)
 - [Backup and restore](#backup-and-restore)
 - [Upgrading](#upgrading)
+- [Administration](#administration)
 - [Troubleshooting](#troubleshooting)
 
 ## Configuration reference
@@ -252,6 +253,50 @@ refusing to start), so the older pods start normally.
 **Without Helm**: apply the new `deploy/k8s` manifests. In `app` mode, the
 first new pod migrates and the others wait on the advisory lock. With
 Compose: `podman compose -f deploy/compose.yaml up -d --build`.
+
+## Administration
+
+Administrators manage the running instance through `/api/v1/admin/*`
+(admin accounts only; an API token needs the `admin` scope, which
+`POST /me/tokens` grants together with `read` and `write`). Settings edits
+carry optimistic concurrency: send the `ETag` from `GET /admin/settings`
+back as `If-Match`, and a `409` with the current document means someone
+else saved first.
+
+**Instance settings** (`GET/PATCH /admin/settings`) live in the database
+and take effect on every pod within seconds, without a redeploy: instance
+name and logo, the default theme, an announcement banner (Markdown,
+severity, optional expiry), the signup policy (`off`, `open`, or
+`domains` with an allow-list), the default project visibility, a session
+lifetime and maintenance mode. Two of them override environment variables
+when set, and fall back to them when `null`:
+
+| Setting | Overrides |
+|---------|-----------|
+| `signup` | `OXIDOCKET_ALLOW_SIGNUP` |
+| `session_ttl_hours` | `OXIDOCKET_SESSION_TTL_HOURS` (applies to new sessions) |
+
+The domain allow-list matches the email address a user types at signup.
+Addresses are not verified, so treat it as a convenience filter, not proof
+of membership. `GET /instance` is public and gives the login page the
+name, logo, banner, signup availability and maintenance state. Every
+change is in the audit log with a before/after diff.
+
+**Maintenance mode** makes API writes by anyone but an administrator fail
+with `503` and a `Retry-After` header (from `expected_end_at`, else 5
+minutes). Reads keep working, and signing in stays possible so an
+administrator can always switch it off.
+
+**Consoles**: `/admin/audit` (filters, keyset pages) and
+`/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
+with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and
+`DELETE /admin/users/{id}/sessions` to sign someone out everywhere.
+
+**Doctor**: `GET /admin/system/health-checks` runs named checks (HTTPS
+public URL, secret key, proxy hops, number of administrators, bootstrap
+password, stuck or failed jobs, migrations, maintenance mode, signup policy)
+and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
+shows the version, uptime, database, migrations, counts and job queue.
 
 ## Troubleshooting
 

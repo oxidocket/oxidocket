@@ -105,6 +105,23 @@ No Helm? Use the plain manifests: `kubectl apply -k deploy/k8s`. See
 
 ## Development
 
+**Prerequisites:** Rust (see `rust-version` in `Cargo.toml`), Node 24, Ruby
+3.4, PostgreSQL 17, and the C libraries that SAML signature checking uses
+(libxmlsec1 and libxml2, plus libclang for the generated bindings):
+
+```sh
+# Debian / Ubuntu
+sudo apt-get install pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang
+# macOS (Homebrew)
+brew install libxmlsec1      # pulls in Homebrew's libxml2
+```
+
+On macOS, `.cargo/config.toml` puts Homebrew's libxml2 ahead of the SDK's
+older `/usr/lib/libxml2` on the link path. Keep that setting: linking the SDK
+copy next to the one libxmlsec1 uses crashes at the first SAML signature
+check. Release images install the runtime libraries themselves (see
+[docs/deploy.md](docs/deploy.md#2-the-container-image)).
+
 ```sh
 export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
 export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please' OXIDOCKET_LOG_FORMAT=pretty

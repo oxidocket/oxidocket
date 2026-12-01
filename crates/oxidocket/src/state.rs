@@ -16,14 +16,18 @@ pub struct AppState {
     pub jobs: Arc<JobRegistry>,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub shutdown: crate::coord::shutdown::Shutdown,
+    /// Per-pod administration state: the instance-settings cache and more.
+    pub instance: Arc<crate::admin::settings::Instance>,
 }
 
 impl AppState {
     pub fn new(db: PgPool, config: Config) -> Self {
+        let events = Events::default();
         Self {
             db,
             config: Arc::new(config),
-            events: Events::default(),
+            instance: Arc::new(crate::admin::settings::Instance::new(&events)),
+            events,
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),
             shutdown: crate::coord::shutdown::Shutdown::default(),

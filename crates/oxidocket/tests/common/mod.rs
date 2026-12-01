@@ -43,7 +43,12 @@ pub struct TestUser {
 
 impl TestApp {
     pub fn new(pool: PgPool) -> Self {
-        let state = AppState::new(pool, Config::for_tests("postgres://unused"));
+        Self::with_config(pool, Config::for_tests("postgres://unused"))
+    }
+
+    /// Like [`new`](Self::new) with a customised configuration.
+    pub fn with_config(pool: PgPool, config: Config) -> Self {
+        let state = AppState::new(pool, config);
         let router = oxidocket::app::build(&state);
         Self { state, router }
     }

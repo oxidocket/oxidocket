@@ -45,7 +45,8 @@ pub struct Job {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
+/// Columns matching [`Job`], for queries that select jobs.
+pub const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
@@ -107,7 +108,7 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
 }
 
 /// Cancel a job that has not started yet. Returns whether it was cancelled.
-pub async fn cancel(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+pub async fn cancel<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'queued'")
         .bind(id)
         .execute(db)
@@ -139,6 +140,23 @@ async fn claim(db: &PgPool, worker: &str) -> sqlx::Result<Option<Job>> {
     .bind(LEASE.as_secs_f64())
     .fetch_optional(db)
     .await
+}
+
+/// Undo a claim for a job that never started (the attempt is not counted) and
+/// wake workers on other pods so it is picked up without waiting for a poll.
+async fn release(db: &PgPool, job: &Job, worker: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH r AS (UPDATE jobs SET status = 'queued', attempts = attempts - 1,
+                           locked_by = NULL, locked_until = NULL
+                     WHERE id = $1 AND status = 'running' AND locked_by = $2)
+         SELECT pg_notify($3, '')",
+    )
+    .bind(job.id)
+    .bind(worker)
+    .bind(CHANNEL)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Re-queue jobs whose worker died mid-run.
@@ -192,6 +210,13 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
     let Some(job) = claim(&state.db, worker).await? else {
         return Ok(false);
     };
+    // The worker loop checks for shutdown before claiming, but a claim already
+    // under way when SIGTERM arrives can still land. Never *start* a job once
+    // shutdown has begun: hand it back untouched for another pod.
+    if state.shutdown.is_triggered() {
+        release(&state.db, &job, worker).await?;
+        return Ok(false);
+    }
     let outcome = match state.jobs.get(&job.kind) {
         Some(handler) => {
             // Run in its own task so a panicking handler fails the job, not the worker.
