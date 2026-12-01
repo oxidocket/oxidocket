@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { explainUserError, sentence } from './users.js';
+import { explainUserError, lockoutText, ROLE_LABELS, sentence } from './users.js';
+
+describe('lockoutText', () => {
+  const at = () => '3:45 PM';
+  it('says who is blocked and until when', () => {
+    expect(lockoutText({ everywhere: false, failed_attempts: 10, until: 'x' }, at)).toBe(
+      '10 failed sign-ins. Blocked from the address they came from until 3:45 PM; they can still sign in from elsewhere.',
+    );
+    expect(lockoutText({ everywhere: true, failed_attempts: 100, until: 'x' }, at)).toBe(
+      '100 failed sign-ins from many addresses. Nobody can sign in to this account until 3:45 PM.',
+    );
+    expect(lockoutText({ everywhere: false, failed_attempts: 1, until: 'x' }, at)).toMatch(/^1 failed sign-in\./);
+  });
+  it('names project roles', () => {
+    expect(ROLE_LABELS.admin).toBe('Project admin');
+  });
+});
 
 describe('explainUserError', () => {
   it('turns the server guard into a sentence', () => {

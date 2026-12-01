@@ -17,7 +17,8 @@
   import { copyText } from '../../../lib/clipboard.js';
   import { session } from '../../../state/session.svelte.js';
   import { toast } from '../../../state/toasts.svelte.js';
-  import { explainUserError, SOURCE_LABELS } from '../lib/users.js';
+  import { explainUserError, lockoutText, ROLE_LABELS, SOURCE_LABELS } from '../lib/users.js';
+  import { DEFAULT_MIN_LENGTH, passwordPolicy } from '../../../lib/password.js';
   import { signInSummary } from '../lib/signin.js';
   import { plural } from '../lib/text.js';
 
@@ -53,6 +54,13 @@
       .then((u) => wanted === id && ((user = u), (status = 'ready')))
       .catch((e) => wanted === id && !user && (status = e instanceof ApiError && e.status === 404 ? 'missing' : 'error'));
     loadSessions(id);
+    loadTokens(id);
+    loadProjects(id);
+  });
+
+  let minPassword = $state(DEFAULT_MIN_LENGTH);
+  $effect(() => {
+    passwordPolicy().then((p) => (minPassword = p.minLength));
   });
 
   const isSelf = $derived(user && session.user?.id === user.id);
@@ -100,14 +108,23 @@
   /** @type {{ title: string, body: string, label: string, danger?: boolean, run: () => Promise<any> } | null} */
   let confirm = $state(null);
   let confirming = $state(false);
+  /** Where focus goes when the confirmation closes (null: back to its opener). */
+  let returnTo = $state(null);
   async function runConfirm() {
     confirming = true;
+    // For a toggle, land on the control's new state (Deactivate -> Reactivate).
+    returnTo = confirm.focusAfter ?? null;
     try {
       await confirm.run();
     } finally {
       confirming = false;
       confirm = null;
     }
+  }
+  function confirmReturnFocus() {
+    const target = returnTo ? document.querySelector(returnTo) : null;
+    returnTo = null;
+    return target;
   }
 
   function toggleAdmin() {
@@ -140,6 +157,7 @@
       body: `${isSelf ? 'You' : 'They'} will be signed out everywhere and can't sign in until reactivated. Their issues, comments and history stay as they are.`,
       label: 'Deactivate',
       danger: true,
+      focusAfter: '[data-ud="active-toggle"]',
       // Undo reactivates the account; the ended sessions stay ended.
       run: () => patchUser({ is_active: false }, `${name} was deactivated and signed out everywhere`, isSelf ? null : { is_active: true }),
     };
@@ -148,10 +166,42 @@
   async function unlock() {
     try {
       await api.post(`/users/${encodeURIComponent(user.id)}/unlock`);
+      user = { ...user, lockout: undefined };
+      onchanged(user);
       toast.success(`Cleared failed sign-ins for ${name}. They can sign in now.`);
     } catch (e) {
       toast.error(explainUserError(e, 'unlock this account'));
     }
+  }
+
+  // ---- API tokens and projects (read-only views, plus revoking a token)
+  let tokens = $state([]);
+  let tokensStatus = $state('loading');
+  function loadTokens(uid) {
+    tokensStatus = 'loading';
+    api
+      .get(`/admin/users/${encodeURIComponent(uid)}/tokens?limit=50`)
+      .then((r) => uid === id && ((tokens = itemsOf(r)), (tokensStatus = 'ready')))
+      .catch(() => uid === id && (tokensStatus = 'error'));
+  }
+  async function revokeToken(t) {
+    try {
+      await api.delete(`/admin/users/${encodeURIComponent(user.id)}/tokens/${encodeURIComponent(t.id)}`);
+      tokens = tokens.filter((x) => x.id !== t.id);
+      toast.success(`Revoked the token “${t.name}”`);
+    } catch (e) {
+      toast.error(explainUserError(e, 'revoke the token'));
+    }
+  }
+
+  let projects = $state([]);
+  let projectsStatus = $state('loading');
+  function loadProjects(uid) {
+    projectsStatus = 'loading';
+    api
+      .get(`/admin/users/${encodeURIComponent(uid)}/projects?limit=100`)
+      .then((r) => uid === id && ((projects = itemsOf(r)), (projectsStatus = 'ready')))
+      .catch(() => uid === id && (projectsStatus = 'error'));
   }
 
   // ---- sign out everywhere
@@ -164,6 +214,7 @@
     try {
       signedOut = await api.delete(`/admin/users/${encodeURIComponent(user.id)}/sessions?revoke_tokens=${alsoTokens}`);
       sessions = [];
+      if (alsoTokens) tokens = [];
       toast.success(`Signed ${name} out of ${plural(signedOut.sessions_revoked, 'session')}${alsoTokens ? ` and revoked ${plural(signedOut.tokens_revoked, 'API token')}` : ''}.`);
     } catch (e) {
       toast.error(explainUserError(e, 'sign this person out'));
@@ -176,6 +227,9 @@
   // ---- reset password
   let resetOpen = $state(false);
   let resetMode = $state('generate');
+  // Ask them to pick their own at the next sign-in: the default for a
+  // generated password (someone else has seen it), optional for a chosen one.
+  let requireChange = $state(true);
   let newPassword = $state('');
   let resetErrors = $state({});
   let resetting = $state(false);
@@ -183,6 +237,7 @@
   let copied = $state(false);
   function openReset() {
     resetMode = 'generate';
+    requireChange = true;
     newPassword = '';
     resetErrors = {};
     resetResult = null;
@@ -195,8 +250,12 @@
     resetting = true;
     resetErrors = {};
     try {
-      resetResult = await api.post(`/users/${encodeURIComponent(user.id)}/reset-password`, resetMode === 'set' ? { new_password: newPassword } : {});
+      resetResult = await api.post(`/users/${encodeURIComponent(user.id)}/reset-password`, {
+        ...(resetMode === 'set' ? { new_password: newPassword } : {}),
+        must_change_password: requireChange,
+      });
       refreshUser();
+      tokens = [];
       // The form (and its focused button) is gone: focus the one thing to do next.
       if (resetResult.generated_password) tick().then(() => document.querySelector('dialog[open] .adm-secret button')?.focus());
       if (!resetResult.generated_password) {
@@ -216,6 +275,11 @@
       resetting = false;
     }
   }
+
+  // Switching between generate and choose resets the default.
+  $effect(() => {
+    requireChange = resetMode === 'generate';
+  });
 
   // The generated password lives only while the dialog is open.
   $effect(() => {
@@ -293,6 +357,8 @@
       <span class="mono muted">@{user.username}</span>
       {#if user.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
       {#if !user.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{/if}
+      {#if user.lockout}<Lozenge tone="warn">Locked out</Lozenge>{/if}
+      {#if user.must_change_password}<Lozenge tone="info">Must change password</Lozenge>{/if}
       {#if isSelf}<Lozenge tone="info">You</Lozenge>{/if}
     </div>
 
@@ -354,12 +420,15 @@
       <h3 id="ud-access">Access</h3>
       <ul class="acts" role="list">
         <li>
-          <div><strong>Administrator</strong><p>{user.is_admin ? 'Can manage every account, project and server setting.' : 'A regular member. Administrators manage the server.'}</p></div>
+          <div>
+            <strong>{user.is_admin ? 'Administrator' : 'Member'}</strong>
+            <p>{user.is_admin ? 'Can manage every account, project and server setting.' : 'Works in the projects they belong to. Only administrators manage the server.'}</p>
+          </div>
           <Button size="sm" onclick={toggleAdmin}>{user.is_admin ? 'Remove admin' : 'Make admin'}</Button>
         </li>
         <li>
           <div><strong>{user.is_active ? 'Active' : 'Deactivated'}</strong><p>{user.is_active ? 'Can sign in and work.' : "Can't sign in. Their work stays as it is."}</p></div>
-          <Button size="sm" variant={user.is_active ? 'secondary' : 'primary'} onclick={toggleActive}>{user.is_active ? 'Deactivate' : 'Reactivate'}</Button>
+          <Button size="sm" variant={user.is_active ? 'secondary' : 'primary'} onclick={toggleActive} data-ud="active-toggle">{user.is_active ? 'Deactivate' : 'Reactivate'}</Button>
         </li>
       </ul>
     </section>
@@ -381,8 +450,15 @@
           {/if}
         </li>
         <li>
-          <div><strong>Unlock sign-in</strong><p>Clears failed sign-in attempts, for someone locked out after too many wrong passwords.</p></div>
-          <Button size="sm" icon="unlock" onclick={unlock}>Unlock</Button>
+          {#if user.lockout}
+            <div class="locked">
+              <strong>Locked out</strong>
+              <p>{lockoutText(user.lockout, formatDateTime)} Unlocking clears the failed attempts.</p>
+            </div>
+          {:else}
+            <div><strong>Not locked out</strong><p>Too many wrong passwords block sign-in for a while. When that happens you can lift it here.</p></div>
+          {/if}
+          <Button size="sm" icon="unlock" variant={user.lockout ? 'primary' : 'secondary'} disabled={!user.lockout} onclick={unlock}>Unlock</Button>
         </li>
         <li>
           <div><strong>Sign out everywhere</strong><p>Ends every browser session{isSelf ? ', including this one' : ''}. Optionally revokes API tokens too.</p></div>
@@ -416,6 +492,55 @@
       {/if}
     </section>
 
+    <section class="adm-block" aria-labelledby="ud-tokens">
+      <h3 id="ud-tokens">API tokens</h3>
+      {#if tokensStatus === 'loading'}
+        <Skeleton lines={2} />
+      {:else if tokensStatus === 'error'}
+        <p class="muted">Tokens didn't load.</p>
+      {:else if !tokens.length}
+        <p class="muted">No active API tokens.</p>
+      {:else}
+        <ul class="sessions" role="list">
+          {#each tokens as t (t.id)}
+            <li>
+              <Icon name="key" size={16} />
+              <div class="grow">
+                <span>{t.name} <span class="mono muted">{t.token_prefix}…</span></span>
+                <span class="adm-sub">
+                  {t.scopes.at(-1) === 'admin' ? 'Admin' : t.scopes.at(-1) === 'write' ? 'Read and write' : 'Read only'} ·
+                  {t.last_used_at ? `used ${relativeTime(t.last_used_at)}` : 'never used'}{t.expires_at ? ` · expires ${formatDateTime(t.expires_at)}` : ''}
+                </span>
+              </div>
+              <Button size="sm" variant="ghost" onclick={() => revokeToken(t)} aria-label="Revoke token {t.name}">Revoke</Button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
+    <section class="adm-block" aria-labelledby="ud-projects">
+      <h3 id="ud-projects">Projects</h3>
+      {#if projectsStatus === 'loading'}
+        <Skeleton lines={2} />
+      {:else if projectsStatus === 'error'}
+        <p class="muted">Projects didn't load.</p>
+      {:else if !projects.length}
+        <p class="muted">Not a member of any project.</p>
+      {:else}
+        <ul class="projects" role="list">
+          {#each projects as p (p.id)}
+            <li class:adm-dim={p.is_archived}>
+              <a href="/projects/{encodeURIComponent(p.key)}">{p.name}</a>
+              <span class="mono muted">{p.key}</span>
+              {#if p.is_archived}<span class="muted">archived</span>{/if}
+              <span class="role">{ROLE_LABELS[p.role] ?? p.role}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
     {#if features.identities}
       <Identities
         {user}
@@ -435,7 +560,7 @@
   {/if}
 </Drawer>
 
-<Dialog open={!!confirm} onclose={() => (confirm = null)} title={confirm?.title ?? ''} size="sm">
+<Dialog open={!!confirm} onclose={() => (confirm = null)} title={confirm?.title ?? ''} size="sm" returnFocus={confirmReturnFocus}>
   <p class="muted">{confirm?.body}</p>
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirm = null)}>Cancel</Button>
@@ -467,7 +592,7 @@
   {#if resetResult?.generated_password}
     <div class="done">
       <SecretReveal secret={resetResult.generated_password} bind:copied />
-      <p class="muted">Signed out of {plural(resetResult.sessions_revoked, 'session')}; {plural(resetResult.tokens_revoked, 'API token')} revoked.</p>
+      <p class="muted">Signed out of {plural(resetResult.sessions_revoked, 'session')}; {plural(resetResult.tokens_revoked, 'API token')} revoked.{requireChange ? ' They’ll choose their own password when they sign in.' : ''}</p>
     </div>
   {:else}
     <form id="reset-pw" class="reset" onsubmit={resetPassword} novalidate>
@@ -483,8 +608,9 @@
         </label>
       </div>
       {#if resetMode === 'set'}
-        <Input label="New password" type="password" bind:value={newPassword} error={resetErrors.new_password} autocomplete="new-password" hint="At least 12 characters." />
+        <Input label="New password" type="password" bind:value={newPassword} error={resetErrors.new_password} autocomplete="new-password" hint="At least {minPassword} characters." />
       {/if}
+      <label class="check"><input type="checkbox" bind:checked={requireChange} /> Ask them to choose a new password when they next sign in</label>
     </form>
   {/if}
   {#snippet footer()}
@@ -584,6 +710,27 @@
     flex: 1;
     min-width: 0;
     display: grid;
+  }
+  .acts .locked strong {
+    color: var(--warn);
+  }
+  .projects {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: var(--space-2);
+  }
+  .projects li {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .projects .role {
+    margin-left: auto;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
   .links {
     display: flex;

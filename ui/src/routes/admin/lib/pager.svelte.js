@@ -77,6 +77,11 @@ export function createPager(fetcher, { max = Infinity } = {}) {
     update(fn) {
       state.items = state.items.map(fn);
     },
+    /** Show a just-created item first and count it in the total. */
+    prepend(item) {
+      state.items = [item, ...state.items];
+      if (state.total != null) state.total += 1;
+    },
     remove(pred) {
       const before = state.items.length;
       state.items = state.items.filter((x) => !pred(x));

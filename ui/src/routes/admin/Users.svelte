@@ -27,7 +27,7 @@
   // Every filter runs on the server, which also reports the total.
   const SCHEMA = {
     q: { type: 'text' },
-    status: { type: 'enum', values: ['all', 'active', 'inactive'], default: 'all', api: (v) => ['is_active', v === 'active'] },
+    status: { type: 'enum', values: ['all', 'active', 'inactive', 'locked'], default: 'all', api: (v) => (v === 'locked' ? ['locked', true] : ['is_active', v === 'active']) },
     role: { type: 'enum', values: ['all', 'admin', 'member'], default: 'all', api: (v) => ['is_admin', v === 'admin'] },
     source: { type: 'enum', values: ['all', 'local', 'ldap', 'oidc', 'saml'], default: 'all', api: (v) => ['auth_source', v] },
   };
@@ -79,7 +79,7 @@
     pager.update((u) => (u.id === user.id ? { ...u, ...user } : u));
   }
   function onCreated(user) {
-    pager.state.items = [user, ...pager.state.items];
+    pager.prepend(user);
   }
   const close = () => navigate(href(filters));
 </script>
@@ -108,7 +108,7 @@
     />
   </div>
   <div class="narrow">
-    <Select label="Status" hideLabel value={filters.status} onchange={(e) => setFilter({ status: e.currentTarget.value })} options={[{ value: 'all', label: 'Any status' }, { value: 'active', label: 'Active' }, { value: 'inactive', label: 'Deactivated' }]} />
+    <Select label="Status" hideLabel value={filters.status} onchange={(e) => setFilter({ status: e.currentTarget.value })} options={[{ value: 'all', label: 'Any status' }, { value: 'active', label: 'Active' }, { value: 'inactive', label: 'Deactivated' }, { value: 'locked', label: 'Locked out' }]} />
   </div>
   <div class="narrow">
     <Select label="Role" hideLabel value={filters.role} onchange={(e) => setFilter({ role: e.currentTarget.value })} options={[{ value: 'all', label: 'Any role' }, { value: 'admin', label: 'Administrators' }, { value: 'member', label: 'Members' }]} />
@@ -183,6 +183,7 @@
             <td>
               <div class="tags">
                 {#if u.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
+                {#if u.lockout}<span title="{u.lockout.everywhere ? 'Locked out everywhere' : 'Locked out from some addresses'} until {formatDateTime(u.lockout.until)}"><Lozenge tone="warn">Locked</Lozenge></span>{/if}
                 {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if u.sign_in_method === 'none'}<Lozenge tone="warn">Can't sign in</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
               </div>
             </td>
