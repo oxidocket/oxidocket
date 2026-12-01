@@ -17,30 +17,35 @@
   import { fetchPage } from './lib/adminApi.js';
   import { createPager, infinite } from './lib/pager.svelte.js';
   import { SOURCE_LABELS } from './lib/users.js';
+  import { plural } from './lib/text.js';
+  import Icon from '../../components/Icon.svelte';
 
-  /** @type {{ query: Record<string,string>, features: { identities: boolean } }} */
+  /** @type {{ query: Record<string,string>, features: { identities: boolean, userFilters: boolean } }} */
   let { query, features } = $props();
 
   const PATH = '/admin/users';
-  // `role` and `source` aren't API filters yet: they apply to loaded pages.
-  const SCHEMA = {
-    q: { type: 'text' },
-    status: { type: 'enum', values: ['all', 'active', 'inactive'], default: 'all', api: (v) => ['is_active', v === 'active'] },
-    role: { type: 'enum', values: ['all', 'admin', 'member'], default: 'all', api: () => null },
-    source: { type: 'enum', values: ['all', 'local', 'ldap', 'oidc', 'saml'], default: 'all', api: () => null },
-  };
   const PAGE = 50;
   const FILL_PAGES = 10;
 
+  // Role and sign-in filter on the server when it supports them (with a
+  // total); on older servers they apply to the rows loaded so far.
+  const server = $derived(!!features.userFilters);
+  const SCHEMA = $derived({
+    q: { type: 'text' },
+    status: { type: 'enum', values: ['all', 'active', 'inactive'], default: 'all', api: (v) => ['is_active', v === 'active'] },
+    role: { type: 'enum', values: ['all', 'admin', 'member'], default: 'all', api: (v) => (server ? ['is_admin', v === 'admin'] : null) },
+    source: { type: 'enum', values: ['all', 'local', 'ldap', 'oidc', 'saml'], default: 'all', api: (v) => (server ? ['auth_source', v] : null) },
+  });
+
   const filters = $derived(parseFilters(query, SCHEMA));
-  const clientFiltered = $derived(filters.role !== 'all' || filters.source !== 'all');
-  const keep = $derived((u) => (filters.role === 'all' || u.is_admin === (filters.role === 'admin')) && (filters.source === 'all' || u.auth_source === filters.source));
+  const clientFiltered = $derived(!server && (filters.role !== 'all' || filters.source !== 'all'));
+  const keep = $derived((u) => !clientFiltered || ((filters.role === 'all' || u.is_admin === (filters.role === 'admin')) && (filters.source === 'all' || u.auth_source === filters.source)));
 
   const href = (f, extra = {}) => filtersHref(PATH, f, SCHEMA, extra);
   const setFilter = (patch) => navigate(href({ ...filters, ...patch }, { user: query.user }), { replace: true });
 
   // ---- data
-  const pager = createPager((cursor) => fetchPage('/users', apiParams(filters, SCHEMA), { cursor, limit: PAGE }));
+  const pager = createPager((cursor, signal) => fetchPage('/users', apiParams(filters, SCHEMA), { cursor, signal, limit: PAGE }));
   const rows = $derived(pager.state.items.filter(keep));
 
   // Client-side filters can leave a page nearly empty: fetch up to FILL_PAGES
@@ -55,10 +60,11 @@
       filling = false;
     }
   }
-  let apiKey = $derived(`${filters.q}|${filters.status}`);
+  const apiKey = $derived(apiParams(filters, SCHEMA).toString());
   $effect(() => {
     apiKey;
     pager.reset().then(fill);
+    return () => pager.abort();
   });
   // Narrowing by role or sign-in on loaded rows may need more of them.
   $effect(() => {
@@ -67,9 +73,18 @@
     untrack(() => pager.state.status === 'ready' && fill());
   });
 
-  // ---- search box (debounced into the URL)
-  let q = $state(query.q ?? '');
+  // ---- search box (debounced into the URL; follows back/forward too)
+  let q = $state('');
   let timer;
+  $effect(() => {
+    const fromUrl = filters.q;
+    untrack(() => {
+      if (fromUrl !== q.trim()) {
+        clearTimeout(timer);
+        q = fromUrl;
+      }
+    });
+  });
   function onSearch(v) {
     q = v;
     clearTimeout(timer);
@@ -135,9 +150,23 @@
 
 <div class="adm-meta" aria-live="polite">
   <span>
-    {#if pager.state.status === 'loading'}Loading…{:else}{rows.length === 1 ? '1 user' : `${rows.length} users`}{pager.state.cursor ? ' so far' : ''}{/if}
+    {#if pager.state.status === 'loading'}
+      Loading…
+    {:else if clientFiltered}
+      {rows.length} of the {pager.state.items.length} users loaded so far match
+    {:else if pager.state.total != null}
+      {plural(pager.state.total, 'user')}{isFiltered(filters, SCHEMA) ? ' match' : ''}
+    {:else}
+      {plural(rows.length, 'user')}{pager.state.cursor ? ' so far' : ''}
+    {/if}
   </span>
 </div>
+{#if clientFiltered && pager.state.status !== 'loading'}
+  <div class="adm-note info partial" role="note">
+    <Icon name="info" size={16} />
+    <span>This server can't filter by role or sign-in method yet, so these filters only look at loaded users.{pager.state.cursor ? ' Load more to search further.' : ' Every user is loaded.'}</span>
+  </div>
+{/if}
 
 {#if pager.state.status === 'loading'}
   <div class="adm-table-wrap" aria-hidden="true">
@@ -205,9 +234,6 @@
       <Button loading={pager.state.status === 'more'} onclick={() => pager.more().then(fill)}>Load more users</Button>
     </div>
   {/if}
-  {#if clientFiltered}
-    <p class="note muted">Role and sign-in filters apply to the users loaded so far{pager.state.cursor ? '; load more to search further' : ''}.</p>
-  {/if}
 {/if}
 
 <UserDrawer id={openId} initial={openUser} {features} onclose={close} onchanged={onChanged} />
@@ -238,9 +264,8 @@
     padding: var(--space-3);
     border-bottom: 1px solid var(--border);
   }
-  .note {
-    margin-top: var(--space-3);
-    font-size: var(--text-sm);
+  .partial {
+    margin-bottom: var(--space-3);
   }
   @media (max-width: 1100px) {
     .hide-md {

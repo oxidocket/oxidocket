@@ -33,18 +33,26 @@
     api.get('/admin/audit/facets').then((f) => (facets = f)).catch(() => {});
   });
 
-  const pager = createPager((cursor) => fetchPage('/admin/audit', apiParams(filters, AUDIT_FILTERS), { cursor, limit: 50 }));
+  // Scrolling stops at MAX entries: past that, narrowing or exporting serves better.
+  const MAX = 1000;
+  const pager = createPager((cursor, signal) => fetchPage('/admin/audit', apiParams(filters, AUDIT_FILTERS), { cursor, signal, limit: 100 }), { max: MAX });
   const key = $derived(JSON.stringify(filters));
   $effect(() => {
     key;
     expanded = new Set();
     pager.reset();
+    return () => pager.abort();
   });
   const groups = $derived(groupByDay(pager.state.items));
 
   // Text filters commit on Enter or blur, so typing doesn't refetch per key.
-  let actor = $state(query.actor ?? '');
-  let targetId = $state(query.target_id ?? '');
+  // They follow the URL too (back/forward, links from other screens).
+  let actor = $state('');
+  let targetId = $state('');
+  $effect(() => {
+    actor = filters.actor;
+    targetId = filters.target_id;
+  });
   const commitText = () => (actor.trim() !== filters.actor || targetId.trim() !== filters.target_id) && setFilter({ actor: actor.trim(), target_id: targetId.trim() });
   const onEnter = (e) => e.key === 'Enter' && (e.preventDefault(), commitText());
 
@@ -161,7 +169,13 @@
         </ol>
       </section>
     {/each}
-    {#if pager.state.cursor}
+    {#if pager.state.capped}
+      <div class="adm-note info capped" role="status">
+        <Icon name="info" size={16} />
+        <span>Showing the newest {MAX.toLocaleString()} entries{filtered ? ' that match' : ''}. Narrow the filters to look further back, or export to get every entry.</span>
+        <Button size="sm" icon="download" onclick={() => (exportOpen = true)}>Export</Button>
+      </div>
+    {:else if pager.state.cursor}
       <div class="adm-more" {@attach infinite(() => pager.more())}>
         <Button loading={pager.state.status === 'more'} onclick={() => pager.more()}>Load older entries</Button>
       </div>
@@ -305,6 +319,12 @@
   .expand[aria-expanded='true'] {
     background: var(--surface-3);
     color: var(--text);
+  }
+  .capped {
+    align-items: center;
+  }
+  .capped span {
+    flex: 1;
   }
   .end {
     text-align: center;

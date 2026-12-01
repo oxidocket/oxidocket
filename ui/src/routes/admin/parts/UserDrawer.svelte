@@ -1,5 +1,6 @@
 <script>
   // Everything an administrator can do to one account.
+  import { tick, untrack } from 'svelte';
   import Drawer from '../../../components/Drawer.svelte';
   import Dialog from '../../../components/Dialog.svelte';
   import Button from '../../../components/Button.svelte';
@@ -24,6 +25,8 @@
 
   let open = $state(false);
   let user = $state(null);
+  /** Set from the server after an unlink: 'none' means the account can't sign in until a password is set. */
+  let signInMethod = $state(null);
   let status = $state('idle');
   /** Inline explanation of the last refused action (e.g. the last-admin guard). */
   let refusal = $state('');
@@ -31,9 +34,12 @@
   $effect(() => {
     open = !!id;
     if (!id) return;
-    user = initial;
+    // Keyed on the id only: list updates (after our own changes) must not reset the drawer.
+    const first = untrack(() => initial);
+    user = first;
     refusal = '';
-    status = initial ? 'ready' : 'loading';
+    signInMethod = null;
+    status = first ? 'ready' : 'loading';
     const wanted = id;
     api
       .get(`/users/${encodeURIComponent(id)}`)
@@ -46,18 +52,32 @@
   const local = $derived(user?.auth_source === 'local');
   const name = $derived(user ? user.display_name || user.username : '');
 
-  async function patchUser(body, done) {
+  /** PATCH the account; `undo` (the inverse body) adds an Undo button to the toast. */
+  async function patchUser(body, done, undo = null) {
     refusal = '';
+    const id = user.id;
     try {
-      user = await api.patch(`/users/${encodeURIComponent(user.id)}`, body);
-      onchanged(user);
-      toast.success(done);
-      if (isSelf) session.user = { ...session.user, ...user };
+      const updated = await api.patch(`/users/${encodeURIComponent(id)}`, body);
+      if (user?.id === id) user = updated;
+      onchanged(updated);
+      if (isSelf) session.user = { ...session.user, ...updated };
+      toast.success(done, undo ? { action: { label: 'Undo', run: () => revert(id, undo) } } : undefined);
       return true;
     } catch (e) {
       // Shown inline at the top of the drawer, where the action was taken.
       refusal = explainUserError(e, 'change this account');
       return false;
+    }
+  }
+
+  async function revert(id, body) {
+    try {
+      const restored = await api.patch(`/users/${encodeURIComponent(id)}`, body);
+      if (user?.id === id) user = restored;
+      onchanged(restored);
+      toast.success('Undone');
+    } catch (e) {
+      toast.error(explainUserError(e, 'undo that'));
     }
   }
 
@@ -81,7 +101,7 @@
         title: `Make ${name} an administrator?`,
         body: 'Administrators can manage every account, project and server setting, including this one.',
         label: 'Make administrator',
-        run: () => patchUser({ is_admin: true }, `${name} is now an administrator`),
+        run: () => patchUser({ is_admin: true }, `${name} is now an administrator`, { is_admin: false }),
       };
     } else {
       confirm = {
@@ -89,7 +109,8 @@
         body: isSelf ? 'You will lose access to this console as soon as you confirm. Another administrator would have to give it back.' : 'They keep their account and projects, but can no longer administer the server.',
         label: 'Remove administrator',
         danger: true,
-        run: () => patchUser({ is_admin: false }, `${name} is no longer an administrator`),
+        // No undo for yourself: you can't re-promote once you're not an admin.
+        run: () => patchUser({ is_admin: false }, `${name} is no longer an administrator`, isSelf ? null : { is_admin: true }),
       };
     }
   }
@@ -104,7 +125,8 @@
       body: `${isSelf ? 'You' : 'They'} will be signed out everywhere and can't sign in until reactivated. Their issues, comments and history stay as they are.`,
       label: 'Deactivate',
       danger: true,
-      run: () => patchUser({ is_active: false }, `${name} was deactivated and signed out everywhere`),
+      // Undo reactivates the account; the ended sessions stay ended.
+      run: () => patchUser({ is_active: false }, `${name} was deactivated and signed out everywhere`, isSelf ? null : { is_active: true }),
     };
   }
 
@@ -159,6 +181,9 @@
     resetErrors = {};
     try {
       resetResult = await api.post(`/users/${encodeURIComponent(user.id)}/reset-password`, resetMode === 'set' ? { new_password: newPassword } : {});
+      signInMethod = 'password';
+      // The form (and its focused button) is gone: focus the one thing to do next.
+      if (resetResult.generated_password) tick().then(() => document.querySelector('dialog[open] .adm-secret button')?.focus());
       if (!resetResult.generated_password) {
         toast.success(`Password changed. ${name} was signed out of ${plural(resetResult.sessions_revoked, 'session')}.`);
         resetOpen = false;
@@ -176,6 +201,14 @@
       resetting = false;
     }
   }
+
+  // The generated password lives only while the dialog is open.
+  $effect(() => {
+    if (!resetOpen) {
+      resetResult = null;
+      newPassword = '';
+    }
+  });
 
   // ---- profile edit
   let editing = $state(false);
@@ -269,7 +302,8 @@
       {:else}
         <dl class="adm-dl">
           <dt>Email</dt><dd>{user.email ?? '–'}</dd>
-          <dt>Signs in with</dt><dd>{SOURCE_LABELS[user.auth_source] ?? user.auth_source}</dd>
+          <dt>Signs in with</dt>
+          <dd>{signInMethod === 'none' ? 'Nothing yet: no password and no linked provider' : (SOURCE_LABELS[user.auth_source] ?? user.auth_source)}</dd>
           <dt>Joined</dt><dd>{formatDateTime(user.created_at)}</dd>
           <dt>Last signed in</dt><dd title={formatDateTime(user.last_login_at)}>{user.last_login_at ? relativeTime(user.last_login_at) : 'Never'}</dd>
           <dt>ID</dt><dd><button type="button" class="copy-id mono" onclick={() => copyText(user.id, 'User ID copied')} title="Copy">{user.id}</button></dd>
@@ -344,7 +378,13 @@
     </section>
 
     {#if features.identities}
-      <Identities {user} onchanged={(u) => ((user = { ...user, ...u }), onchanged(user))} />
+      <Identities
+        {user}
+        self={!!isSelf}
+        onchanged={(u) => ((user = { ...user, ...u }), onchanged(user))}
+        onsigninmethod={(m) => (signInMethod = m)}
+        onresetpassword={openReset}
+      />
     {/if}
 
     <section class="adm-block" aria-labelledby="ud-history">

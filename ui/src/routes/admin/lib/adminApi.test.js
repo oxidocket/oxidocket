@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { conflictOf, fetchSettings, hasPath, saveSettings, setMaintenance, fetchPage } from './adminApi.js';
+import { conflictOf, fetchSettings, hasParams, hasPath, saveSettings, setMaintenance, fetchPage } from './adminApi.js';
 
 const settings = (version, extra = {}) => ({
   instance_name: 'OxiDocket',
@@ -95,6 +95,15 @@ describe('fetchPage', () => {
     const p = await fetchPage('/admin/jobs', new URLSearchParams({ status: 'failed' }), { cursor: 'c 1', limit: 25 });
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/admin/jobs?status=failed&limit=25&cursor=c+1');
     expect(p).toEqual({ items: [1], next_cursor: 'n', total: 9 });
+  });
+});
+
+describe('hasParams', () => {
+  it('detects query parameters an operation accepts', () => {
+    const doc = { paths: { '/api/v1/users': { get: { parameters: [{ in: 'query', name: 'q' }, { in: 'query', name: 'is_admin' }] } } } };
+    expect(hasParams(doc, '/api/v1/users', ['is_admin'])).toBe(true);
+    expect(hasParams(doc, '/api/v1/users', ['is_admin', 'auth_source'])).toBe(false);
+    expect(hasParams(null, '/api/v1/users', ['q'])).toBe(false);
   });
 });
 

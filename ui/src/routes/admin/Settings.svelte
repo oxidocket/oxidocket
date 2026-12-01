@@ -21,7 +21,9 @@
   import { live } from '../../state/live.svelte.js';
   import { THEME_META } from '../../state/theme.svelte.js';
   import { conflictOf, fetchSettings, saveSettings, setMaintenance } from './lib/adminApi.js';
-  import { conflictRows, fieldErrors, hiddenFieldErrors, isoToLocal, toForm, toPatch } from './lib/settingsForm.js';
+  import { conflictRows, fieldErrors, hiddenFieldErrors, isoToLocal, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
+  import { untrack } from 'svelte';
+  import { setLeaveGuard } from '../../state/nav.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
   let { query } = $props();
@@ -93,26 +95,44 @@
     queueMicrotask(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }));
   });
 
-  // Leaving with unsaved edits asks first.
+  // Leaving with unsaved edits asks first: the browser for reloads and
+  // closing the tab, our own dialog for links, the palette and back/forward.
+  /** @type {string|null} */ let leaving = $state(null);
   $effect(() => {
     if (!dirty) return;
     const warn = (e) => e.preventDefault();
     addEventListener('beforeunload', warn);
-    return () => removeEventListener('beforeunload', warn);
+    const stop = setLeaveGuard((href) => {
+      if (href.split(/[?#]/)[0] === '/admin/settings') return true;
+      leaving = href;
+      return false;
+    });
+    return () => (removeEventListener('beforeunload', warn), stop());
   });
+  function leaveAnyway() {
+    const href = leaving;
+    leaving = null;
+    navigate(href, { force: true });
+  }
 
   async function save(e) {
     e?.preventDefault();
     if (!dirty || saving) return;
+    // Switching maintenance affects everyone: confirm it, as the palette does.
+    const change = maintenanceChange(patch, base);
+    if (change) {
+      maintConfirm = { from: 'form', on: change === 'on' };
+      return;
+    }
     await commit(patch, etag);
   }
 
-  async function commit(body, ifMatch) {
+  async function commit(body, ifMatch, { quiet = false } = {}) {
     saving = true;
     try {
       adopt(await saveSettings(body, ifMatch));
       conflict = null;
-      toast.success('Settings saved. Everyone sees them within seconds.');
+      if (!quiet) toast.success('Settings saved. Everyone sees them within seconds.');
       loadInstance({ force: true });
     } catch (e) {
       const c = conflictOf(e);
@@ -141,37 +161,55 @@
     conflict = null;
     toast.info('Loaded the latest settings. Your unsaved changes were discarded.');
   }
-  // Only the keys you changed are sent, so settings only they changed survive.
-  const overwrite = () => commit(patch, conflict.etag);
+  // Your changes merged field by field onto theirs, so nothing only they changed is lost.
+  const overwrite = () => commit(mergePatch(base, conflict.settings, form), conflict.etag);
 
-  // ---- palette: "Turn on/off maintenance mode"
-  let maintConfirm = $state(false);
+  // ---- maintenance on/off, from the palette or the form: always confirmed
+  /** @type {{ from: 'palette'|'form', on: boolean } | null} */
+  let maintConfirm = $state(null);
   let toggling = $state(false);
   $effect(() => {
     if (query?.maintenance === 'toggle' && status === 'ready') {
-      maintConfirm = true;
+      untrack(() => (maintConfirm = { from: 'palette', on: !base.maintenance.enabled }));
       navigate('/admin/settings#maintenance', { replace: true });
     }
   });
-  async function toggleMaintenance() {
+  const maintDone = (on) => toast.success(on ? 'Maintenance mode is on. Only administrators can make changes.' : 'Maintenance mode is off. Everyone can make changes again.');
+  async function confirmMaintenance() {
+    const { from, on } = maintConfirm;
     toggling = true;
     try {
-      const on = !base.maintenance.enabled;
-      adopt(await setMaintenance(on));
-      toast.success(on ? 'Maintenance mode is on. Only administrators can make changes.' : 'Maintenance mode is off. Everyone can make changes again.');
-      loadInstance({ force: true });
-      maintConfirm = false;
+      if (from === 'form') {
+        await commit(patch, etag, { quiet: true });
+        if (!dirty) maintDone(on);
+      } else {
+        // Only maintenance changes; any unsaved edits stay in the form.
+        const before = base;
+        const r = await setMaintenance(on);
+        const edited = form;
+        base = r.settings;
+        etag = r.etag;
+        form = rebaseForm(edited, before, r.settings);
+        changedElsewhere = false;
+        maintDone(on);
+        loadInstance({ force: true });
+      }
       document.getElementById('maintenance')?.scrollIntoView({ block: 'start' });
     } catch (e) {
       toast.error(e.message);
     } finally {
       toggling = false;
+      maintConfirm = null;
     }
   }
 
   const nowLocal = isoToLocal(new Date().toISOString());
   const eff = $derived(base?.effective);
   const bannerLen = $derived(form?.banner.message.length ?? 0);
+  // Announced only when it changes band (near the limit, at the limit), not per keystroke.
+  const bannerLimitNote = $derived(
+    bannerLen >= MAX_BANNER ? `Message is at the ${MAX_BANNER} character limit.` : bannerLen > MAX_BANNER * 0.9 ? `Message is close to the ${MAX_BANNER} character limit.` : '',
+  );
   const bannerState = $derived(
     !base?.banner ? null : eff?.banner_active ? { tone: 'accent', text: 'Showing now' } : { tone: 'neutral', text: 'Expired, not showing' },
   );
@@ -302,7 +340,8 @@
           </fieldset>
           <div class="msg-field">
             <Textarea label="Message" bind:value={form.banner.message} error={err('banner.message')} rows={3} maxlength={MAX_BANNER} hint="Markdown works: **bold**, _italic_, `code` and [links](https://example.com)." />
-            <span class="count" class:over={bannerLen > MAX_BANNER * 0.9} aria-live="polite">{bannerLen} / {MAX_BANNER}</span>
+            <span class="count" class:over={bannerLen > MAX_BANNER * 0.9} aria-hidden="true">{bannerLen} / {MAX_BANNER}</span>
+            <span class="visually-hidden" aria-live="polite">{bannerLimitNote}</span>
           </div>
           <Input
             type="datetime-local"
@@ -481,15 +520,28 @@
   {/snippet}
 </Dialog>
 
-<Dialog bind:open={maintConfirm} size="sm" title={base?.maintenance.enabled ? 'Turn off maintenance mode?' : 'Turn on maintenance mode?'}>
-  {#if base?.maintenance.enabled}
-    <p class="muted">Everyone can make changes again straight away.</p>
+<Dialog open={!!leaving} onclose={() => (leaving = null)} size="sm" title="Leave without saving?">
+  <p class="muted">You changed {Object.keys(patch).length === 1 ? 'one setting' : `${Object.keys(patch).length} settings`} and haven't saved. Leaving discards {Object.keys(patch).length === 1 ? 'it' : 'them'}.</p>
+  {#snippet footer()}
+    <Button variant="ghost" onclick={() => (leaving = null)}>Keep editing</Button>
+    <Button variant="danger" onclick={leaveAnyway}>Discard and leave</Button>
+  {/snippet}
+</Dialog>
+
+<Dialog open={!!maintConfirm} onclose={() => (maintConfirm = null)} size="sm" title={maintConfirm?.on ? 'Turn on maintenance mode?' : 'Turn off maintenance mode?'}>
+  {#if maintConfirm?.on}
+    <p class="muted">Everyone except administrators will be unable to save changes until you turn it off. They can keep reading and will see {form?.maintenance.message.trim() ? 'your message' : 'a notice'}.</p>
   {:else}
-    <p class="muted">Everyone except administrators will be unable to save changes until you turn it off. They can keep reading{base?.maintenance.message ? ' and will see your message' : ''}.</p>
+    <p class="muted">Everyone can make changes again straight away.</p>
+  {/if}
+  {#if maintConfirm?.from === 'form' && Object.keys(patch).length > 1}
+    <p class="muted also">Your other changes are saved at the same time.</p>
+  {:else if maintConfirm?.from === 'palette' && dirty}
+    <p class="muted also">Only maintenance mode changes now. Your other unsaved edits stay in the form.</p>
   {/if}
   {#snippet footer()}
-    <Button variant="ghost" onclick={() => (maintConfirm = false)}>Cancel</Button>
-    <Button variant={base?.maintenance.enabled ? 'primary' : 'danger'} loading={toggling} onclick={toggleMaintenance}>{base?.maintenance.enabled ? 'Turn off' : 'Turn on'}</Button>
+    <Button variant="ghost" onclick={() => (maintConfirm = null)}>Cancel</Button>
+    <Button variant={maintConfirm?.on ? 'danger' : 'primary'} loading={toggling} onclick={confirmMaintenance}>{maintConfirm?.on ? 'Turn on' : 'Turn off'}</Button>
   {/snippet}
 </Dialog>
 

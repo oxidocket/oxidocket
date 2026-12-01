@@ -1,6 +1,7 @@
 <script>
   // One background job: what it is, what state it's in and why, its payload,
   // result and last error.
+  import { untrack } from 'svelte';
   import Drawer from '../../../components/Drawer.svelte';
   import Button from '../../../components/Button.svelte';
   import Lozenge from '../../../components/Lozenge.svelte';
@@ -22,8 +23,10 @@
   $effect(() => {
     open = !!id;
     if (!id) return;
-    job = initial;
-    status = initial ? 'ready' : 'loading';
+    // Keyed on the id only: the list refreshing underneath must not refetch.
+    const first = untrack(() => initial);
+    job = first;
+    status = first ? 'ready' : 'loading';
     const wanted = id;
     api
       .get(`/admin/jobs/${encodeURIComponent(id)}`)

@@ -1,8 +1,13 @@
 <script>
   // External (SSO) identities linked to an account. Rendered only when the
   // server offers /admin/users/{id}/identities (feature-detected).
+  //
+  // Lock-out guards: you can't link your own account (the server refuses it
+  // too), unlinking is confirmed, and when the account is left with no way to
+  // sign in the drawer says so and offers a password reset.
   import Button from '../../../components/Button.svelte';
   import Dialog from '../../../components/Dialog.svelte';
+  import Icon from '../../../components/Icon.svelte';
   import Input from '../../../components/Input.svelte';
   import Select from '../../../components/Select.svelte';
   import Skeleton from '../../../components/Skeleton.svelte';
@@ -10,12 +15,16 @@
   import { toast } from '../../../state/toasts.svelte.js';
   import { explainUserError, SOURCE_LABELS } from '../lib/users.js';
 
-  /** @type {{ user: any, onchanged: (u: any) => void }} */
-  let { user, onchanged } = $props();
+  /**
+   * @type {{ user: any, self: boolean, onchanged: (u: any) => void,
+   *          onsigninmethod: (method: 'password'|'sso'|'none') => void, onresetpassword: () => void }}
+   */
+  let { user, self, onchanged, onsigninmethod, onresetpassword } = $props();
 
   let items = $state([]);
   let status = $state('loading');
   const base = $derived(`/admin/users/${encodeURIComponent(user.id)}/identities`);
+  const name = $derived(user.display_name || user.username);
 
   function load() {
     api
@@ -25,14 +34,26 @@
   }
   $effect(load);
 
-  async function unlink(i) {
+  // ---- unlink (confirmed)
+  let unlinkTarget = $state(null);
+  let unlinking = $state(false);
+  /** @type {{ sign_in_method: string, message: string } | null} */ let unlinked = $state(null);
+  async function unlink() {
+    unlinking = true;
+    const i = unlinkTarget;
     try {
-      await api.delete(`${base}/${encodeURIComponent(i.provider_id)}`);
+      const res = await api.delete(`${base}/${encodeURIComponent(i.provider_id)}`);
       items = items.filter((x) => x !== i);
+      unlinked = res && typeof res === 'object' ? res : { sign_in_method: 'none', message: '' };
       onchanged({ auth_source: 'local' });
-      toast.success(`Unlinked ${i.provider_name ?? 'the provider'}. Set a password so they can sign in.`);
+      onsigninmethod(unlinked.sign_in_method);
+      if (unlinked.sign_in_method !== 'none') toast.success(`Unlinked ${i.provider_name ?? 'the provider'}.`);
+      unlinkTarget = null;
     } catch (e) {
       toast.error(explainUserError(e, 'unlink this identity'));
+      unlinkTarget = null;
+    } finally {
+      unlinking = false;
     }
   }
 
@@ -42,9 +63,11 @@
   let providerId = $state('');
   let subject = $state('');
   let errors = $state({});
+  let refusal = $state('');
   let linking = $state(false);
   async function openLink() {
     errors = {};
+    refusal = '';
     subject = '';
     linkOpen = true;
     providers = itemsOf(await api.get('/admin/auth-providers').catch(() => []));
@@ -54,15 +77,19 @@
     e.preventDefault();
     linking = true;
     errors = {};
+    refusal = '';
     try {
       const created = await api.post(base, { provider_id: providerId, subject: subject.trim() });
       items = [created];
+      unlinked = null;
       onchanged({ auth_source: created.kind });
+      onsigninmethod('sso');
       linkOpen = false;
-      toast.success(`Linked. ${user.display_name || user.username} now signs in with ${created.provider_name ?? 'that provider'}.`);
+      toast.success(`Linked. ${name} now signs in with ${created.provider_name ?? 'that provider'}.`);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
-      else toast.error(explainUserError(err, 'link this identity'));
+      // 422: field errors or a refused link (e.g. your own account); 409: it would lock out every admin.
+      if (err instanceof ApiError && err.status === 422 && Object.keys(err.fieldErrors).length) errors = err.fieldErrors;
+      else refusal = explainUserError(err, 'link this identity');
     } finally {
       linking = false;
     }
@@ -72,14 +99,23 @@
 <section class="adm-block" aria-labelledby="ud-sso">
   <div class="head">
     <h3 id="ud-sso">Single sign-on</h3>
-    {#if status === 'ready' && !items.length}<Button size="sm" variant="ghost" icon="chain" onclick={openLink}>Link identity</Button>{/if}
+    {#if status === 'ready' && !items.length && !self}<Button size="sm" variant="ghost" icon="chain" onclick={openLink}>Link identity</Button>{/if}
   </div>
+  {#if unlinked?.sign_in_method === 'none'}
+    <div class="adm-note danger" role="alert">
+      <Icon name="alert" size={16} />
+      <div class="nowhere">
+        <span>{name} has no way to sign in now: there's no password on the account. {unlinked.message}</span>
+        <Button size="sm" variant="primary" icon="key" onclick={onresetpassword}>Set a password</Button>
+      </div>
+    </div>
+  {/if}
   {#if status === 'loading'}
     <Skeleton lines={1} />
   {:else if status === 'error'}
     <p class="muted">Linked identities didn't load.</p>
   {:else if !items.length}
-    <p class="muted">No external identity. They sign in with a password.</p>
+    <p class="muted">No external identity.{self ? ' You can’t link your own account; ask another administrator.' : ''}</p>
   {:else}
     <ul role="list">
       {#each items as i (i.provider_id)}
@@ -88,14 +124,25 @@
             <strong>{i.provider_name ?? 'Deleted provider'}</strong> <span class="muted">({SOURCE_LABELS[i.kind] ?? i.kind})</span>
             <span class="adm-sub mono">{i.subject}</span>
           </div>
-          <Button size="sm" variant="ghost" onclick={() => unlink(i)}>Unlink</Button>
+          {#if !self}<Button size="sm" variant="ghost" onclick={() => (unlinkTarget = i)}>Unlink</Button>{/if}
         </li>
       {/each}
     </ul>
   {/if}
 </section>
 
+<Dialog open={!!unlinkTarget} onclose={() => (unlinkTarget = null)} size="sm" title="Unlink {unlinkTarget?.provider_name ?? 'this provider'}?">
+  <p class="muted">
+    {name} won't be able to sign in with {unlinkTarget?.provider_name ?? 'it'} any more. If the account has no password, they'll have no way to sign in until you reset it.
+  </p>
+  {#snippet footer()}
+    <Button variant="ghost" onclick={() => (unlinkTarget = null)}>Cancel</Button>
+    <Button variant="danger" loading={unlinking} onclick={unlink}>Unlink</Button>
+  {/snippet}
+</Dialog>
+
 <Dialog bind:open={linkOpen} title="Link an external identity" description="They'll sign in through the provider from now on. Their password is removed and they're signed out everywhere.">
+  {#if refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>{/if}
   {#if !providers.length}
     <p class="muted">No sign-in providers are configured yet.</p>
   {:else}
@@ -133,6 +180,14 @@
     padding: var(--space-3);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
+  }
+  .nowhere {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+  .adm-note {
+    margin-bottom: var(--space-3);
   }
   .form {
     display: grid;
