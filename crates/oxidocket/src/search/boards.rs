@@ -34,7 +34,9 @@ use super::{
     },
 };
 use crate::{
-    agile::filter::{MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, priority_name, register_oql_evaluator},
+    agile::filter::{
+        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, WipScope, priority_name, register_oql_evaluator,
+    },
     error::{ApiError, ApiResult},
     work::hooks::ProposedValues,
 };
@@ -69,10 +71,10 @@ impl OqlEvaluator for BoardOql {
         conn: &'a mut PgConnection,
         project_id: Uuid,
         oql: &'a str,
-        proposed: Option<&'a ProposedValues>,
+        scope: WipScope<'a>,
     ) -> BoxFuture<'a, ApiResult<Option<Vec<Uuid>>>> {
         Box::pin(async move {
-            matching_for_wip(conn, project_id, oql, proposed)
+            matching_for_wip(conn, project_id, oql, scope)
                 .await
                 .map(Some)
         })
@@ -136,6 +138,7 @@ pub async fn matching(
             &visible,
             scope.restricted,
             None,
+            None,
         ));
         let ids = fetch_ids(&mut tx, text, &sql).await?;
         tx.commit().await?;
@@ -145,14 +148,13 @@ pub async fn matching(
     .map_err(on_field)
 }
 
-/// The board's issues for WIP limits: `project_id`'s issues matching `oql`
-/// for no viewer, read through `conn`. With `proposed`, `[id]` if that issue
-/// with those values matches, else `[]`.
+/// The board's issues for WIP limits: `project_id`'s issues in `scope`
+/// matching `oql` for no viewer, read through `conn`.
 pub async fn matching_for_wip(
     conn: &mut PgConnection,
     project_id: Uuid,
     oql: &str,
-    proposed: Option<&ProposedValues>,
+    scope: WipScope<'_>,
 ) -> ApiResult<Vec<Uuid>> {
     let (plan, mut sql) = compile_unattended(oql)
         .map_err(SearchError::oql)
@@ -167,8 +169,25 @@ pub async fn matching_for_wip(
         ));
     }
     let visible = sql.visible(vec![project_id]);
-    let overlay = proposed.map(|p| overlay(&mut sql, project_id, p));
-    let text = statement(&plan, &mut sql, &visible, false, overlay.as_deref());
+    let (overlay, only) = match scope {
+        WipScope::Proposed(p) => (Some(overlay(&mut sql, project_id, p)), None),
+        WipScope::Issue(id) => (None, Some(format!("i.id = {}", sql.bind(Param::Uuid(id))))),
+        WipScope::Statuses(ids) => (
+            None,
+            Some(format!(
+                "i.status_id = ANY({})",
+                sql.bind(Param::UuidArray(ids.to_vec()))
+            )),
+        ),
+    };
+    let text = statement(
+        &plan,
+        &mut sql,
+        &visible,
+        false,
+        overlay.as_deref(),
+        only.as_deref(),
+    );
     // A savepoint, so the timeout ends with it and the caller's transaction
     // (and its project lock) carries on untouched.
     let mut sp = conn.begin().await?;
@@ -193,8 +212,15 @@ fn statement(
     visible: &str,
     restricted: bool,
     issues: Option<&str>,
+    only: Option<&str>,
 ) -> String {
     let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    // Content conditions stay behind the narrowing (status or id) as well.
+    let visible = match only {
+        Some(only) => format!("{visible} AND {only}"),
+        None => visible.to_owned(),
+    };
+    let visible = visible.as_str();
     let mut from = from_clause(&filter);
     if let Some(table) = issues {
         from = from.replacen("FROM issues i", &format!("FROM ({table}) i"), 1);

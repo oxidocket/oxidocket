@@ -150,6 +150,17 @@ pub fn priority_name(p: Priority) -> &'static str {
 /// `truncated` (the evaluator returns up to one more, in a stable order).
 pub const MAX_OQL_ISSUES: usize = 10_000;
 
+/// Which issues a WIP evaluation of a board's OQL considers.
+#[derive(Debug, Clone, Copy)]
+pub enum WipScope<'a> {
+    /// The issues in these statuses (one column).
+    Statuses(&'a [Uuid]),
+    /// One issue as the database has it now: `[its id]` or `[]`.
+    Issue(Uuid),
+    /// One issue with these proposed values (before they are written).
+    Proposed(&'a ProposedValues),
+}
+
 /// What a board's OQL depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OqlInfo {
@@ -197,15 +208,14 @@ pub trait OqlEvaluator: Send + Sync {
     }
 
     /// The board's issues for WIP limits, independent of any viewer: ids of
-    /// `project_id`'s issues matching `oql`, read through `conn` (which may
-    /// hold the project lock). With `proposed`, only whether that issue, with
-    /// those values, matches: `[its id]` or `[]`.
+    /// `project_id`'s issues in `scope` matching `oql`, read through `conn`
+    /// (which may hold the project lock).
     fn matching_for_wip<'a>(
         &'a self,
         _conn: &'a mut PgConnection,
         _project_id: Uuid,
         _oql: &'a str,
-        _proposed: Option<&'a ProposedValues>,
+        _scope: WipScope<'a>,
     ) -> BoxFuture<'a, ApiResult<Option<Vec<Uuid>>>> {
         Box::pin(async { Ok(None) })
     }
@@ -242,13 +252,10 @@ pub fn inspect_oql(oql: &str) -> ApiResult<OqlInfo> {
 pub async fn wip_oql_ids(
     conn: &mut PgConnection,
     board: &super::boards::Board,
-    proposed: Option<&ProposedValues>,
+    scope: WipScope<'_>,
 ) -> ApiResult<Option<Vec<Uuid>>> {
     match (board.filter_oql.as_deref(), oql_evaluator()) {
-        (Some(oql), Some(e)) => {
-            e.matching_for_wip(conn, board.project_id, oql, proposed)
-                .await
-        }
+        (Some(oql), Some(e)) => e.matching_for_wip(conn, board.project_id, oql, scope).await,
         _ => Ok(None),
     }
 }

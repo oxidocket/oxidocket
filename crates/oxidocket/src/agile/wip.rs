@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::{
     boards::{self, Board, BoardKind, Column, WipEnforce},
-    filter::{self, Scope},
+    filter::{self, Scope, WipScope},
     sprints::{self, SprintState},
     view,
 };
@@ -96,9 +96,9 @@ async fn active_sprints(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Ve
 async fn board_oql_ids(
     conn: &mut PgConnection,
     board: &Board,
-    proposed: Option<&ProposedValues>,
+    scope: WipScope<'_>,
 ) -> ApiResult<Option<Vec<Uuid>>> {
-    filter::wip_oql_ids(conn, board, proposed)
+    filter::wip_oql_ids(conn, board, scope)
         .await
         .map_err(|e| match e {
             ApiError::Validation(_) => ApiError::ConflictOf(
@@ -124,7 +124,7 @@ async fn on_board(
         return Ok(false);
     }
     // An OQL scope is judged on the proposed values, for no viewer.
-    if let Some(ids) = board_oql_ids(conn, board, Some(v)).await?
+    if let Some(ids) = board_oql_ids(conn, board, WipScope::Proposed(v)).await?
         && ids.is_empty()
     {
         return Ok(false);
@@ -222,7 +222,7 @@ async fn check(
     };
     // The cards the limit counts: the board's scope, with an OQL scope
     // evaluated for no viewer (see `filter::OqlEvaluator::matching_for_wip`).
-    let oql = board_oql_ids(conn, board, None).await?;
+    let oql = board_oql_ids(conn, board, WipScope::Statuses(&column.status_ids)).await?;
     let scope = Scope {
         sprint_ids: active,
         ..Scope::for_board(board, oql)
@@ -317,8 +317,20 @@ impl IssueChangeGuard for HardWipGuard {
         ctx: GuardContext<'a>,
     ) -> BoxFuture<'a, ApiResult<GuardState>> {
         Box::pin(async move {
-            let counts = oql_column_counts(conn, ctx.project_id, ctx.after.status_id).await?;
-            Ok(Some(Box::new(counts) as Box<dyn std::any::Any + Send>))
+            // Was the issue already counted in the column it will be in?
+            let mut was = Vec::new();
+            for (board, column) in
+                hard_oql_columns(conn, ctx.project_id, ctx.after.status_id).await?
+            {
+                let counted = match ctx.before {
+                    Some(b) if column.status_ids.contains(&b.status.id) => {
+                        counted_now(conn, &board, b.id).await?
+                    }
+                    _ => false,
+                };
+                was.push((column.id, counted));
+            }
+            Ok(Some(Box::new(was) as Box<dyn std::any::Any + Send>))
         })
     }
 
@@ -329,43 +341,55 @@ impl IssueChangeGuard for HardWipGuard {
         state: GuardState,
     ) -> BoxFuture<'a, ApiResult<()>> {
         Box::pin(async move {
-            let before: Vec<OqlCount> = state
-                .and_then(|s| s.downcast::<Vec<OqlCount>>().ok())
+            let was: Vec<(Uuid, bool)> = state
+                .and_then(|s| s.downcast::<Vec<(Uuid, bool)>>().ok())
                 .map(|b| *b)
                 .unwrap_or_default();
             let exempt = match ctx.guards {
                 Guards::Override(board) => Some(board),
                 Guards::On => None,
             };
-            // The issue as written: its column on each hard OQL board now,
-            // against the same column's count before the change.
-            for now in oql_column_counts(conn, ctx.project_id, ctx.after.status_id).await? {
-                let was = before
-                    .iter()
-                    .find(|b| b.column_id == now.column_id)
-                    .map_or(now.count - 1, |b| b.count);
-                if now.count > i64::from(now.violation.max_wip)
-                    && now.count > was
-                    && Some(now.violation.board_id) != exempt
+            let issue_id = ctx.after.issue_id;
+            for (board, column) in
+                hard_oql_columns(conn, ctx.project_id, ctx.after.status_id).await?
+            {
+                let counted_before = was.iter().any(|(c, w)| *c == column.id && *w);
+                // Only an issue that newly counts in the column can overfill
+                // it; most changes stop at this one-row check.
+                if counted_before
+                    || Some(board.id) == exempt
+                    || !counted_now(conn, &board, issue_id).await?
                 {
+                    continue;
+                }
+                let Some(max) = column.max_wip else { continue };
+                let oql =
+                    board_oql_ids(conn, &board, WipScope::Statuses(&column.status_ids)).await?;
+                let active = match board.kind {
+                    BoardKind::Scrum => Some(active_sprints(conn, board.id).await?),
+                    BoardKind::Kanban => None,
+                };
+                let scope = Scope {
+                    sprint_ids: active,
+                    ..Scope::for_board(&board, oql)
+                };
+                let (count, _) = view::count(conn, &scope, &column.status_ids, None).await?;
+                if count > i64::from(max) {
                     return Err(refuse(&WipViolation {
-                        count: was,
-                        ..now.violation
+                        board_id: board.id,
+                        board: board.name.clone(),
+                        column_id: column.id,
+                        column: column.name.clone(),
+                        max_wip: max,
+                        count: count - 1,
+                        enforce: WipEnforce::Hard,
+                        can_override: false,
                     }));
                 }
             }
             Ok(())
         })
     }
-}
-
-/// A hard-limited column of an OQL board and how many cards it counts.
-#[derive(Debug, Clone)]
-struct OqlCount {
-    column_id: Uuid,
-    count: i64,
-    /// The violation reported if this column overflows.
-    violation: WipViolation,
 }
 
 /// Boards of the project with an OQL scope and a hard limit (on a column
@@ -388,49 +412,46 @@ async fn hard_oql_board_ids(
     .await?)
 }
 
-/// For each hard OQL board, the count of its column holding `status_id`
-/// (all cards, as the database has them now: within the change's
-/// transaction this includes the change once written).
-async fn oql_column_counts(
+/// The hard-limited columns of OQL boards that hold `status_id`.
+async fn hard_oql_columns(
     conn: &mut PgConnection,
     project_id: Uuid,
     status_id: Uuid,
-) -> ApiResult<Vec<OqlCount>> {
+) -> ApiResult<Vec<(Board, Column)>> {
     let mut out = Vec::new();
     for id in hard_oql_board_ids(conn, project_id, Some(status_id)).await? {
         let board = boards::get(conn, id).await?;
-        let Some(column) = board.column_of(status_id).cloned() else {
-            continue;
-        };
-        let (Some(max), WipEnforce::Hard) = (column.max_wip, column.enforce) else {
-            continue;
-        };
-        let active = match board.kind {
-            BoardKind::Scrum => Some(active_sprints(conn, board.id).await?),
-            BoardKind::Kanban => None,
-        };
-        let oql = board_oql_ids(conn, &board, None).await?;
-        let scope = Scope {
-            sprint_ids: active,
-            ..Scope::for_board(&board, oql)
-        };
-        let (count, _) = view::count(conn, &scope, &column.status_ids, None).await?;
-        out.push(OqlCount {
-            column_id: column.id,
-            count,
-            violation: WipViolation {
-                board_id: board.id,
-                board: board.name.clone(),
-                column_id: column.id,
-                column: column.name.clone(),
-                max_wip: max,
-                count,
-                enforce: WipEnforce::Hard,
-                can_override: false,
-            },
-        });
+        if let Some(column) = board.column_of(status_id).cloned()
+            && column.enforce == WipEnforce::Hard
+            && column.max_wip.is_some()
+        {
+            out.push((board, column));
+        }
     }
     Ok(out)
+}
+
+/// Whether the issue, as the database has it now (within a change's
+/// transaction: as written), is on the board: its OQL (for no viewer) and,
+/// on scrum boards, an active sprint. Its column is the caller's business.
+async fn counted_now(conn: &mut PgConnection, board: &Board, issue_id: Uuid) -> ApiResult<bool> {
+    if board_oql_ids(conn, board, WipScope::Issue(issue_id))
+        .await?
+        .is_some_and(|ids| ids.is_empty())
+    {
+        return Ok(false);
+    }
+    if board.kind == BoardKind::Kanban {
+        return Ok(true);
+    }
+    let active = active_sprints(conn, board.id).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sprint_issues WHERE issue_id = $1 AND sprint_id = ANY($2))",
+    )
+    .bind(issue_id)
+    .bind(&active)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// Issues joining a scrum board's active scope (added to an active sprint,
@@ -454,7 +475,7 @@ pub async fn sprint_add(
         if column.enforce != WipEnforce::Hard
             || on_board(conn, board, v, Some(&active)).await?
             || !board.filter.clone().unwrap_or_default().matches(v)
-            || board_oql_ids(conn, board, Some(v))
+            || board_oql_ids(conn, board, WipScope::Proposed(v))
                 .await?
                 .is_some_and(|ids| ids.is_empty())
         {
@@ -463,7 +484,7 @@ pub async fn sprint_add(
         let Some(max) = column.max_wip else {
             continue;
         };
-        let oql = board_oql_ids(conn, board, None).await?;
+        let oql = board_oql_ids(conn, board, WipScope::Statuses(&column.status_ids)).await?;
         let scope = Scope {
             sprint_ids: Some(active.clone()),
             ..Scope::for_board(board, oql)
