@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allPairs, isAllowed, toggleTransition, workflowBody, workflowIssues, sameWorkflow } from './workflow.js';
+import { allPairs, gridMove, isAllowed, toggleTransition, workflowBody, workflowIssues, sameWorkflow } from './workflow.js';
 
 const S = [
   { id: 'todo', name: 'To Do' },
@@ -43,5 +43,23 @@ describe('workflow transitions', () => {
     expect(workflowIssues([S[0], { ...S[2], category: 'done' }], { restricted: true, transitions: [t('todo', 'done')] })).toEqual([]);
     // The first status is where new issues start: it needs no way in.
     expect(workflowIssues(S, { restricted: true, transitions: [t('todo', 'doing'), t('doing', 'done'), t('done', 'doing')] })).toEqual([]);
+  });
+});
+
+describe('matrix keyboard', () => {
+  // 3 statuses: cells (r, c) with r !== c; the diagonal has no checkbox.
+  it('moves with the arrows, skipping the diagonal and stopping at the edges', () => {
+    expect(gridMove(3, [0, 1], 'ArrowRight')).toEqual([0, 2]);
+    expect(gridMove(3, [0, 2], 'ArrowRight')).toEqual([0, 2]);
+    expect(gridMove(3, [1, 0], 'ArrowRight')).toEqual([1, 2]);
+    expect(gridMove(3, [1, 2], 'ArrowLeft')).toEqual([1, 0]);
+    expect(gridMove(3, [0, 1], 'ArrowDown')).toEqual([2, 1]);
+    expect(gridMove(3, [2, 1], 'ArrowUp')).toEqual([0, 1]);
+    expect(gridMove(3, [0, 2], 'ArrowUp')).toEqual([0, 2]);
+  });
+  it('jumps to the ends of a row with Home and End', () => {
+    expect(gridMove(3, [0, 2], 'Home')).toEqual([0, 1]);
+    expect(gridMove(3, [2, 0], 'End')).toEqual([2, 1]);
+    expect(gridMove(3, [1, 0], 'Tab')).toBeNull();
   });
 });

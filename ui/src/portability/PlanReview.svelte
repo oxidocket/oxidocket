@@ -30,14 +30,19 @@
   const errorCount = $derived(plan.errors?.length ?? 0);
 
   let keyTimer = 0;
-  function setKey(archiveKey, v) {
+  // A new key makes a copy: it gets "<name> (copy)" unless named already.
+  function setKey(archiveKey, v, name) {
     choices.keys = { ...choices.keys, [archiveKey]: v };
+    if (v.trim() && !choices.copies?.[archiveKey]?.name) choices.copies = { ...(choices.copies ?? {}), [archiveKey]: { ...(choices.copies?.[archiveKey] ?? {}), name: copyName(name) } };
     clearTimeout(keyTimer);
     keyTimer = setTimeout(onchange, 450);
   }
-  // A copy's name and colour: no new dry run needed (applied after the import).
+  // A copy's name and colour: part of the plan, so checked again (after a
+  // pause while typing, like keys).
   function setCopy(archiveKey, patch) {
     choices.copies = { ...(choices.copies ?? {}), [archiveKey]: { ...(choices.copies?.[archiveKey] ?? {}), ...patch } };
+    clearTimeout(keyTimer);
+    keyTimer = setTimeout(onchange, 450);
   }
   // `account`: who was picked as "another account" (kept to show their name).
   function setMapping(archiveId, v, account = null) {
@@ -107,7 +112,7 @@
                   autocomplete="off"
                   aria-invalid={!!k.error}
                   aria-describedby={k.error ? `key-err-${k.archiveKey}` : undefined}
-                  oninput={(e) => setKey(k.archiveKey, e.currentTarget.value)}
+                  oninput={(e) => setKey(k.archiveKey, e.currentTarget.value, p.name)}
                 />
                 {#if k.error}<p class="field-err" id="key-err-{k.archiveKey}">{k.error}</p>{/if}
                 {#if (choices.keys[k.archiveKey] ?? '').trim()}

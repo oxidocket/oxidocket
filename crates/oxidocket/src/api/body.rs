@@ -78,6 +78,11 @@ fn field_error<E: std::fmt::Display>(e: &serde_path_to_error::Error<E>) -> ApiEr
     {
         return ApiError::invalid(format!("{path}.{name}"), "is required");
     }
+    // `null` where a value is required (optional fields take null, see
+    // `null_as_default`): say so plainly, not "invalid type: null, expected …".
+    if message.starts_with("invalid type: null") {
+        return ApiError::invalid(path, "is required");
+    }
     ApiError::invalid(path, message)
 }
 

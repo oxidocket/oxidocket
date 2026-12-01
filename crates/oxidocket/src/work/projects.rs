@@ -161,6 +161,7 @@ pub struct NewProject {
     pub key: String,
     pub name: String,
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub description: String,
     /// Defaults to the creator.
     pub lead_id: Option<Uuid>,

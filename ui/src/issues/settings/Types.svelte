@@ -17,9 +17,9 @@
 
   const ICONS = ['check-square', 'bookmark', 'bug', 'bolt', 'subtask', 'ticket', 'layers', 'sparkle', 'shield'];
   const LEVELS = [
-    { value: '1', label: 'Parent: groups other issues' },
-    { value: '0', label: 'Standard' },
-    { value: '-1', label: 'Child: a step within another issue' },
+    { value: '1', label: 'Parent: groups other issues (like an epic)' },
+    { value: '0', label: 'Standard (story, task, bug)' },
+    { value: '-1', label: 'Child: a step within another issue (like a sub-task)' },
   ];
   const levelLabel = (l) => LEVELS.find((x) => Number(x.value) === l)?.label ?? `Level ${l}`;
   const base = $derived(`/projects/${encodeURIComponent(meta.key)}/issue-types`);

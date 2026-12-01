@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   // Project settings for project admins: details, members, statuses, the
   // workflow (allowed moves), issue types, and archiving.
   import Button from '../components/Button.svelte';
@@ -52,9 +53,24 @@
   $effect(() => {
     if (meta.project) page.title = meta.project.name;
   });
-  // From the palette (#export): bring that part into view once it renders.
+  // From the palette (#export) or the Projects list (#archive): bring that
+  // part into view once it renders, and take focus to its heading (after the
+  // route has focused the page heading). Once per link, not on reloads.
+  let shownHash = '';
   $effect(() => {
-    if (meta.project && location.hash) queueMicrotask(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }));
+    if (!meta.project || !location.hash || shownHash === location.hash) return;
+    shownHash = location.hash;
+    setTimeout(() => {
+      const part = document.getElementById(location.hash.slice(1));
+      part?.scrollIntoView({ block: 'start' });
+      part?.querySelector('h2')?.focus({ preventScroll: true });
+    }, 60);
+  });
+  // On narrow screens the tabs scroll sideways: keep the current one in view.
+  /** @type {HTMLElement} */ let tabsNav = $state();
+  $effect(() => {
+    void tab;
+    tick().then(() => tabsNav?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
   });
   // Fill the form whenever the project (re)loads.
   $effect(() => {
@@ -105,10 +121,12 @@
   {:else if !meta.isAdmin}
     <div class="panel">
       <EmptyState level={1} icon="lock" title="Only project admins can change settings">
-        Ask an admin of {meta.project.name} to change members, statuses or issue types.
+        Ask an admin of {meta.project.name} to change members, statuses, the workflow or issue types.
         {#snippet actions()}<Button href="/projects/{encodeURIComponent(meta.key)}">Back to {meta.project.name}</Button>{/snippet}
       </EmptyState>
     </div>
+    <!-- Anyone in the project may see the workflow: why a move is refused. -->
+    <div class="readonly"><Workflow {meta} readonly /></div>
   {:else}
     <header class="page-header">
       <div>
@@ -118,7 +136,7 @@
     </header>
 
     <div class="layout">
-      <nav aria-label="Project settings sections">
+      <nav aria-label="Project settings sections" bind:this={tabsNav}>
         <ul role="list">
           {#each TABS as t (t.id)}
             <li>
@@ -152,7 +170,7 @@
           </section>
 
           <section class="panel card" aria-labelledby="export-h" id="export">
-            <h2 id="export-h">Export</h2>
+            <h2 id="export-h" tabindex="-1">Export</h2>
             <p class="lede">Download everything in {meta.project.key} as an archive: issues, comments, history, boards and sprints, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
             <ExportPanel
               storageKey="project-{meta.project.id}"
@@ -162,7 +180,7 @@
           </section>
 
           <section id="archive" class="panel card danger-zone" aria-labelledby="arch-h">
-            <h2 id="arch-h">{meta.project.is_archived ? 'Restore project' : 'Archive project'}</h2>
+            <h2 id="arch-h" tabindex="-1">{meta.project.is_archived ? 'Restore project' : 'Archive project'}</h2>
             {#if meta.project.is_archived}
               <p class="lede">This project is archived: its issues are read-only and it's hidden from the sidebar. Restoring makes it editable again.</p>
               <Button icon="refresh" loading={archiving} onclick={() => setArchived(false)}>Restore project</Button>
@@ -193,6 +211,9 @@
 </Dialog>
 
 <style>
+  .readonly {
+    margin-top: var(--space-6);
+  }
   .layout {
     display: grid;
     grid-template-columns: 200px minmax(0, 1fr);
@@ -276,7 +297,9 @@
     ul {
       grid-auto-flow: column;
       overflow-x: auto;
-      scrollbar-width: none;
+      /* A thin bar shows there is more to scroll to. */
+      scrollbar-width: thin;
+      scroll-padding-inline: var(--space-4);
     }
     nav a {
       white-space: nowrap;

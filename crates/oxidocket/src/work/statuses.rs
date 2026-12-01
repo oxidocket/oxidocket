@@ -53,6 +53,23 @@ pub struct Workflow {
     /// `false`: any status may move to any other and `transitions` is ignored.
     pub restricted: bool,
     pub transitions: Vec<Transition>,
+    /// Changes whenever the flag, the transitions or the set of statuses
+    /// change. Send it as `If-Match` when saving transitions.
+    pub version: String,
+}
+
+/// A short hash of what a transitions edit is based on: the flag, the
+/// statuses (ids) and the allowed moves.
+fn workflow_version(restricted: bool, statuses: &[Status], transitions: &[Transition]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut moves: Vec<_> = transitions
+        .iter()
+        .map(|t| (t.from_status_id, t.to_status_id))
+        .collect();
+    moves.sort_unstable();
+    let ids: Vec<Uuid> = statuses.iter().map(|s| s.id).collect();
+    let seed = serde_json::json!([restricted, ids, moves]).to_string();
+    hex::encode(&Sha256::digest(seed)[..8])
 }
 
 const DEFAULTS: [(&str, StatusCategory, &str); 4] = [
@@ -123,10 +140,13 @@ pub async fn workflow(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<Wo
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
+    let statuses = list(&mut *conn, project_id).await?;
+    let version = workflow_version(restricted, &statuses, &transitions);
     Ok(Workflow {
-        statuses: list(&mut *conn, project_id).await?,
+        statuses,
         restricted,
         transitions,
+        version,
     })
 }
 
@@ -350,18 +370,34 @@ pub async fn reorder(
 pub struct TransitionsUpdate {
     /// `false` allows any status → any status.
     pub restricted: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub transitions: Vec<Transition>,
 }
 
-/// Replace the transitions and the restriction flag.
+/// Replace the transitions and the restriction flag. With `if_match`,
+/// refuse (409) unless the workflow is still at that version.
 pub async fn set_transitions(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
     project_id: Uuid,
     update: TransitionsUpdate,
+    if_match: Option<&str>,
 ) -> ApiResult<Workflow> {
+    // One edit at a time per project, so the version check holds.
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+    if let Some(v) = if_match {
+        let current = workflow(&mut *conn, project_id).await?.version;
+        if current != v {
+            return Err(ApiError::conflict(
+                "the workflow changed since you loaded it (another admin saved it); reload it and try again",
+            ));
+        }
+    }
     let ids: HashSet<Uuid> = list(&mut *conn, project_id)
         .await?
         .into_iter()

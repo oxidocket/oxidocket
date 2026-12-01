@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, checkedKey, copyEdits, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -275,18 +275,14 @@ describe('choices', () => {
 });
 
 describe('copies', () => {
-  const plan = { projects: [{ archive_key: 'OXI', name: 'OxiDocket' }, { archive_key: 'OPS', name: 'Operations' }] };
-  it('names a copy "(copy)" unless told otherwise, and sets a chosen colour', () => {
-    const result = { projects: [{ archive_key: 'OXI', key: 'OXC', id: 'p1' }, { archive_key: 'OPS', key: 'OPS', id: 'p2' }] };
-    expect(copyEdits(freshChoices(), plan, result)).toEqual([{ key: 'OXC', body: { name: 'OxiDocket (copy)' } }]);
-    const chosen = { ...freshChoices(), copies: { OXI: { name: ' Oxi sandbox ', color: '#4f8fd8' } } };
-    expect(copyEdits(chosen, plan, result)).toEqual([{ key: 'OXC', body: { name: 'Oxi sandbox', color: '#4f8fd8' } }]);
-    // Keeping the original name, no colour: nothing to change.
-    expect(copyEdits({ ...freshChoices(), copies: { OXI: { name: 'OxiDocket' } } }, plan, result)).toEqual([]);
+  it('sends the name and colour of a copy with its new key (part of the dry run)', () => {
+    const c = { ...freshChoices(), keys: { OXI: 'oxc', OPS: '' }, copies: { OXI: { name: ' OxiDocket (copy) ', color: '#4f8fd8' }, OPS: { name: 'Ops (copy)' } } };
+    expect(optionsFor(c, 2)).toEqual({ project_keys: { OXI: 'OXC' }, project_details: { OXI: { name: 'OxiDocket (copy)', color: '#4f8fd8' } } });
+    expect(optionsFor({ ...c, copies: { OXI: { name: '  ' } } }, 2)).toEqual({ project_keys: { OXI: 'OXC' } });
   });
-  it('does not need a new dry run for a name or colour', () => {
+  it('re-checks the plan when the name or colour of a copy changes', () => {
     const a = { ...freshChoices(), keys: { OXI: 'OXC' } };
-    expect(checkedKey({ ...a, copies: { OXI: { name: 'x' } }, accounts: { a1: {} } })).toBe(checkedKey(a));
-    expect(checkedKey({ ...a, mapping: { a1: 'create' } })).not.toBe(checkedKey(a));
+    expect(checkedKey({ ...a, copies: { OXI: { name: 'x' } } })).not.toBe(checkedKey(a));
+    expect(checkedKey({ ...a, accounts: { a1: {} } })).toBe(checkedKey(a));
   });
 });

@@ -16,7 +16,7 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, checkedKey, copyEdits, freshChoices, optionsFor, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, checkedKey, freshChoices, optionsFor, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
@@ -205,7 +205,7 @@
     watcher.promise.then(
       async (j) => {
         if (j.status === 'succeeded') {
-          await nameCopies(j.result);
+          loadProjects({ force: true });
           return focusHeading();
         }
         // Failed: back to the review of the same choices, which shows why
@@ -220,18 +220,6 @@
       () => (job = null),
     );
   }
-  // Projects imported under a new key get the name ("… (copy)") and colour
-  // chosen in the review, so the copy is not mistaken for the original.
-  async function nameCopies(result) {
-    if (!plan || !result) return;
-    const edits = copyEdits(choices, plan, result);
-    if (!edits.length) return;
-    const failed = [];
-    for (const e of edits) await api.patch(`/projects/${encodeURIComponent(e.key)}`, e.body).catch(() => failed.push(e.key));
-    loadProjects({ force: true });
-    if (failed.length) toast.error(`Imported, but the name or colour of ${failed.join(', ')} wasn’t changed. Change it in the project’s settings.`);
-  }
-
   // A running apply from the URL (a reload): follow it.
   $effect(() => {
     const id = jobId;

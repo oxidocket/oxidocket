@@ -334,6 +334,7 @@ pub struct NewFilter {
     /// 1-100 characters, unique among your filters.
     pub name: String,
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub description: String,
     /// Must be valid OQL.
     pub oql: String,

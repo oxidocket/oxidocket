@@ -440,6 +440,7 @@ pub struct NewIssue {
     pub summary: String,
     /// Markdown, stored raw: clients must render it sanitized.
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub description: String,
     /// Defaults to the project's first standard (level 0) type.
     pub type_id: Option<Uuid>,
@@ -447,7 +448,8 @@ pub struct NewIssue {
     pub status_id: Option<Uuid>,
     pub priority: Option<Priority>,
     pub assignee_id: Option<Uuid>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub labels: Vec<String>,
     pub due_date: Option<NaiveDate>,
     pub estimate: Option<f64>,

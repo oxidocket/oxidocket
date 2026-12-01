@@ -1,18 +1,22 @@
 <script>
   // Workflow transitions: either any status may move to any other, or only
   // the moves ticked in a from → to matrix (one list per status on narrow
-  // screens). Changes are a draft until saved. Rules in lib/workflow.js.
+  // screens). Admins edit a draft and save it (over the version they saw:
+  // another admin's save in between is a conflict, not overwritten); others
+  // see it read-only, to know why a move is refused. Rules in lib/workflow.js.
+  import { tick } from 'svelte';
   import Button from '../../components/Button.svelte';
   import Icon from '../../components/Icon.svelte';
   import Lozenge from '../../components/Lozenge.svelte';
   import Switch from '../../components/Switch.svelte';
-  import { api } from '../../lib/api.js';
-  import { allPairs, isAllowed, sameWorkflow, toggleTransition, workflowBody, workflowIssues } from '../../lib/workflow.js';
+  import { api, ApiError } from '../../lib/api.js';
+  import { allPairs, gridMove, isAllowed, sameWorkflow, toggleTransition, workflowBody, workflowIssues } from '../../lib/workflow.js';
+  import { guardUnsaved } from '../../state/leaveGuard.js';
   import { failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
-  /** @type {{ meta: any }} */
-  let { meta } = $props();
+  /** @type {{ meta: any, readonly?: boolean }} */
+  let { meta, readonly = false } = $props();
 
   const saved = $derived({ restricted: !!meta.restricted, transitions: meta.transitions ?? [] });
   /** @type {{ restricted: boolean, transitions: any[] } | null} */
@@ -20,8 +24,14 @@
   const view = $derived(draft ?? saved);
   const dirty = $derived(!!draft && !sameWorkflow(draft, saved));
   const notes = $derived(workflowIssues(meta.statuses, view));
-  const locked = $derived(!!meta.project?.is_archived);
+  const locked = $derived(readonly || !!meta.project?.is_archived);
   let busy = $state(false);
+  // Another admin saved while this draft was open.
+  let conflict = $state(false);
+
+  $effect(() => {
+    if (dirty) return guardUnsaved('Your workflow changes are not saved yet.');
+  });
 
   function setAnyToAny(any) {
     // Restricting starts from every move allowed, so nothing is blocked
@@ -34,28 +44,56 @@
   async function save() {
     busy = true;
     try {
-      await api.put(`/projects/${encodeURIComponent(meta.key)}/workflow/transitions`, workflowBody(draft));
+      const headers = meta.workflowVersion ? { 'If-Match': `"${meta.workflowVersion}"` } : undefined;
+      await api.put(`/projects/${encodeURIComponent(meta.key)}/workflow/transitions`, workflowBody(draft), { headers });
       await meta.reloadWorkflow();
       draft = null;
+      conflict = false;
       toast.success('Workflow saved');
     } catch (e) {
-      failToast('', e);
+      if (e instanceof ApiError && e.status === 409) conflict = true;
+      else failToast('', e);
     } finally {
       busy = false;
     }
+  }
+  async function takeTheirs() {
+    await meta.reloadWorkflow();
+    draft = null;
+    conflict = false;
+  }
+
+  // The matrix is one Tab stop; arrows move between its checkboxes.
+  let active = $state([0, 1]);
+  /** @type {HTMLTableElement} */ let table = $state();
+  async function onGridKey(e) {
+    const next = gridMove(meta.statuses.length, active, e.key);
+    if (!next) return;
+    e.preventDefault();
+    active = next;
+    await tick();
+    table?.querySelector(`[data-cell="${next[0]}:${next[1]}"]`)?.focus();
   }
 </script>
 
 <section class="panel card" aria-labelledby="wf-h">
   <h2 id="wf-h">Workflow</h2>
-  <p class="lede">Which status an issue can move to next. Moves that aren’t allowed are refused, on boards and in the issue view alike.</p>
+  <p class="lede">
+    Which status an issue can move to next. Moves that aren’t allowed are refused, on boards and in the issue view alike.
+    {#if readonly}Only project admins can change it.{/if}
+  </p>
 
-  <Switch checked={!view.restricted} disabled={locked || busy} onchange={setAnyToAny}>Any status can move to any other</Switch>
+  {#if readonly}
+    <p class="mode"><Icon name={view.restricted ? 'lock' : 'check-circle'} size={16} />{view.restricted ? 'Only the moves below are allowed.' : 'Any status can move to any other.'}</p>
+  {:else}
+    <Switch checked={!view.restricted} disabled={locked || busy} onchange={setAnyToAny}>Any status can move to any other</Switch>
+  {/if}
 
   {#if view.restricted}
     <div class="matrix-wrap">
-      <table class="matrix">
-        <caption>Allowed moves: from the status in each row to the status in each column.</caption>
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions (arrow keys move between the checkboxes inside) -->
+      <table class="matrix" bind:this={table} onkeydown={readonly ? undefined : onGridKey}>
+        <caption>Allowed moves: from the status in each row to the status in each column.{#if !readonly} Arrow keys move between them.{/if}</caption>
         <thead>
           <tr>
             <th scope="col"><span class="visually-hidden">From</span><span aria-hidden="true">From ↓ · To →</span></th>
@@ -63,15 +101,27 @@
           </tr>
         </thead>
         <tbody>
-          {#each meta.statuses as from (from.id)}
+          {#each meta.statuses as from, r (from.id)}
             <tr>
               <th scope="row"><Lozenge category={from.category} dotColor={from.color}>{from.name}</Lozenge></th>
-              {#each meta.statuses as to (to.id)}
+              {#each meta.statuses as to, c (to.id)}
+                {@const allowed = isAllowed(view.transitions, from.id, to.id)}
                 <td>
                   {#if from.id === to.id}
                     <span class="self" aria-hidden="true">—</span>
+                  {:else if readonly}
+                    <span class="mark" class:yes={allowed}><Icon name={allowed ? 'check' : 'x'} size={14} /><span class="visually-hidden">{from.name} to {to.name}: {allowed ? 'allowed' : 'not allowed'}</span></span>
                   {:else}
-                    <input type="checkbox" aria-label="{from.name} to {to.name}" checked={isAllowed(view.transitions, from.id, to.id)} disabled={locked || busy} onchange={() => toggle(from.id, to.id)} />
+                    <input
+                      type="checkbox"
+                      data-cell="{r}:{c}"
+                      tabindex={active[0] === r && active[1] === c ? 0 : -1}
+                      aria-label="{from.name} to {to.name}"
+                      checked={allowed}
+                      disabled={locked || busy}
+                      onfocus={() => (active = [r, c])}
+                      onchange={() => toggle(from.id, to.id)}
+                    />
                   {/if}
                 </td>
               {/each}
@@ -83,30 +133,46 @@
 
     <div class="by-status">
       {#each meta.statuses as from (from.id)}
-        <fieldset>
-          <legend>From <Lozenge category={from.category} dotColor={from.color}>{from.name}</Lozenge> to</legend>
-          {#each meta.statuses.filter((s) => s.id !== from.id) as to (to.id)}
-            <label class="move">
-              <input type="checkbox" checked={isAllowed(view.transitions, from.id, to.id)} disabled={locked || busy} onchange={() => toggle(from.id, to.id)} />
-              {to.name}
-            </label>
-          {/each}
-        </fieldset>
+        {@const others = meta.statuses.filter((s) => s.id !== from.id)}
+        {#if readonly}
+          <p class="from-list">
+            From <Lozenge category={from.category} dotColor={from.color}>{from.name}</Lozenge> to
+            {others.filter((to) => isAllowed(view.transitions, from.id, to.id)).map((to) => to.name).join(', ') || 'nowhere'}
+          </p>
+        {:else}
+          <fieldset>
+            <legend>From <Lozenge category={from.category} dotColor={from.color}>{from.name}</Lozenge> to</legend>
+            {#each others as to (to.id)}
+              <label class="move">
+                <input type="checkbox" checked={isAllowed(view.transitions, from.id, to.id)} disabled={locked || busy} onchange={() => toggle(from.id, to.id)} />
+                {to.name}
+              </label>
+            {/each}
+          </fieldset>
+        {/if}
       {/each}
     </div>
   {/if}
 
-  {#if notes.length}
+  {#if notes.length && !readonly}
     <ul class="notes">
       {#each notes as n (n)}<li><Icon name="alert" size={14} />{n}</li>{/each}
     </ul>
   {/if}
 
+  {#if conflict}
+    <div class="conflict" role="alert">
+      <Icon name="alert" size={16} />
+      <p>Another admin saved the workflow while you were editing, so yours wasn’t saved. Load theirs to see it (your changes are dropped), then make yours again.</p>
+      <Button size="sm" onclick={takeTheirs}>Load their version</Button>
+    </div>
+  {/if}
+
   {#if !locked}
     <div class="actions">
-      {#if dirty}<span class="unsaved" role="status">Unsaved changes</span>{/if}
-      <Button variant="ghost" disabled={!dirty || busy} onclick={() => (draft = null)}>Reset</Button>
-      <Button variant="primary" loading={busy} disabled={!dirty} onclick={save}>Save workflow</Button>
+      <span class="unsaved" role="status">{dirty ? 'Unsaved changes' : ''}</span>
+      <Button variant="ghost" disabled={!dirty || busy} onclick={() => ((draft = null), (conflict = false))}>Reset</Button>
+      <Button variant="primary" loading={busy} disabled={!dirty || conflict} onclick={save}>Save workflow</Button>
     </div>
   {/if}
 </section>
@@ -119,6 +185,13 @@
   .lede {
     margin: 0;
     color: var(--text-muted);
+  }
+  .mode {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0;
+    font-weight: var(--weight-medium);
   }
   .matrix-wrap {
     overflow-x: auto;
@@ -154,12 +227,23 @@
     height: 16px;
     accent-color: var(--accent-solid);
   }
-  .self {
-    color: var(--text-subtle, var(--text-muted));
+  .self,
+  .mark {
+    color: var(--text-muted);
+  }
+  .mark {
+    display: inline-flex;
+  }
+  .mark.yes {
+    color: var(--accent);
   }
   .by-status {
     display: none;
     gap: var(--space-3);
+  }
+  .from-list {
+    margin: 0;
+    font-size: var(--text-sm);
   }
   fieldset {
     display: grid;
@@ -196,6 +280,21 @@
     display: flex;
     align-items: center;
     gap: var(--space-1-5);
+  }
+  .conflict {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid var(--warn);
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
+    font-size: var(--text-sm);
+  }
+  .conflict p {
+    flex: 1 1 240px;
+    margin: 0;
   }
   .actions {
     display: flex;

@@ -42,3 +42,23 @@ export function workflowIssues(statuses, { restricted, transitions }) {
   });
   return notes;
 }
+
+const STEPS = { ArrowRight: [0, 1], ArrowLeft: [0, -1], ArrowDown: [1, 0], ArrowUp: [-1, 0] };
+
+/**
+ * Keyboard movement in an n × n from → to matrix (the diagonal has no
+ * cell): the next cell for an arrow (skipping the diagonal; staying put at
+ * an edge), Home/End for the ends of the row; null for other keys.
+ * @param {number} n @param {[number, number]} at @param {string} key
+ * @returns {[number, number] | null}
+ */
+export function gridMove(n, [r, c], key) {
+  const cells = (row) => [...Array(n).keys()].filter((col) => col !== row);
+  if (key === 'Home') return [r, cells(r)[0]];
+  if (key === 'End') return [r, cells(r).at(-1)];
+  const step = STEPS[key];
+  if (!step) return null;
+  let [nr, nc] = [r + step[0], c + step[1]];
+  if (nr === nc) [nr, nc] = [nr + step[0], nc + step[1]];
+  return nr >= 0 && nr < n && nc >= 0 && nc < n ? [nr, nc] : [r, c];
+}

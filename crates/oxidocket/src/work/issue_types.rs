@@ -89,10 +89,12 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, project_id: Uuid, id: Uuid) -> Api
 pub struct NewIssueType {
     pub name: String,
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub description: String,
     pub icon: String,
     pub color: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub level: i16,
     /// Defaults to after the last type.
     pub position: Option<i32>,

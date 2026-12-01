@@ -247,6 +247,7 @@ pub struct NewSprint {
     /// Defaults to "Sprint <number>".
     pub name: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub goal: String,
     pub start_date: Option<NaiveDate>,
     pub end_date: Option<NaiveDate>,
