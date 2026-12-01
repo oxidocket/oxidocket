@@ -13,6 +13,13 @@
   const SECTIONS = { profile: Profile, appearance: Appearance, security: Security, tokens: Tokens };
   const tab = $derived(params.tab ?? 'profile');
   const Section = $derived(SECTIONS[tab]);
+
+  // On narrow screens the sections are a scrolling strip: keep the current one in view.
+  /** @type {HTMLElement} */ let strip = $state();
+  $effect(() => {
+    tab;
+    strip?.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  });
 </script>
 
 {#if Section}
@@ -25,7 +32,7 @@
     </header>
     <div class="layout">
       <nav aria-label="Settings sections">
-        <ul role="list">
+        <ul role="list" bind:this={strip}>
           {#each SETTINGS_TABS as t (t.id)}
             <li>
               <a href="/settings/{t.id}" aria-current={tab === t.id ? 'page' : undefined}>
@@ -109,17 +116,26 @@
     border-top: 1px solid var(--border);
   }
   @media (max-width: 900px) {
+    /* minmax(0, …) and min-width: 0, or the tab strip's min-content width
+       widens the whole page instead of scrolling within it. */
     .layout {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-4);
     }
     nav {
       position: static;
+      min-width: 0;
     }
     ul {
       grid-auto-flow: column;
+      justify-content: start;
       overflow-x: auto;
       scrollbar-width: none;
+      scroll-snap-type: x proximity;
+      scroll-padding-inline: var(--space-4);
+    }
+    li {
+      scroll-snap-align: start;
     }
     a {
       white-space: nowrap;
