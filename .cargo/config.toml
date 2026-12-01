@@ -2,3 +2,9 @@
 # using this role (which needs CREATEDB). Override by exporting DATABASE_URL.
 [env]
 DATABASE_URL = { value = "postgres://oxidocket:oxidocket@localhost/oxidocket", force = false }
+
+# SAML (samael + libxmlsec1) on macOS: link Homebrew's libxml2, the one
+# libxmlsec1 is built against, ahead of the SDK's older /usr/lib copy. Mixing
+# the two crashes at runtime. See docs/sso.md.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-L", "native=/opt/homebrew/opt/libxml2/lib", "-L", "native=/usr/local/opt/libxml2/lib"]
