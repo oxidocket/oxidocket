@@ -72,11 +72,17 @@ function fromInput(spec, v) {
   return spec.type === 'number' && /^\d+$/.test(s) ? Number(s) : s;
 }
 
-function collect(specs, values) {
-  const out = {};
+/**
+ * The form's values over `base` (the stored config): keys the form doesn't
+ * know are kept (a newer server may have added them); known keys left empty
+ * are removed so the server applies its default.
+ */
+function collect(specs, values, base = {}) {
+  const out = { ...base };
   for (const spec of specs) {
     const v = fromInput(spec, values[spec.key]);
-    if (v !== undefined) out[spec.key] = v;
+    if (v === undefined) delete out[spec.key];
+    else out[spec.key] = v;
   }
   return out;
 }
@@ -98,15 +104,19 @@ export function providerForm(provider, kind = provider?.kind ?? 'oidc') {
   };
 }
 
-/** The create (POST) or update (PATCH) body for a form. Config is sent whole. */
-export function providerBody(form, { create }) {
+/**
+ * The create (POST) or update (PATCH) body for a form. Config is sent whole
+ * (the server replaces it), built over `base`, the stored config.
+ */
+export function providerBody(form, { create, base = {} }) {
   const position = /^-?\d+$/.test(String(form.position).trim()) ? Number(form.position) : form.position;
+  const { mapping: baseMapping, ...baseConfig } = base ?? {};
   const body = {
     ...(create ? { kind: form.kind } : {}),
     name: form.name.trim(),
     enabled: !!form.enabled,
     position,
-    config: { ...collect(fieldsFor(form.kind), form.config), mapping: collect(MAPPING, form.mapping) },
+    config: { ...collect(fieldsFor(form.kind), form.config, baseConfig), mapping: collect(MAPPING, form.mapping, baseMapping ?? {}) },
   };
   const secrets = {};
   for (const [name, s] of Object.entries(form.secrets)) {

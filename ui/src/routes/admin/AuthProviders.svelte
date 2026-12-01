@@ -20,6 +20,8 @@
   import { toast } from '../../state/toasts.svelte.js';
   import { sentence, SOURCE_LABELS } from './lib/users.js';
   import { plural } from './lib/text.js';
+  import { impactVerdict } from './lib/signin.js';
+  import ImpactNote from './parts/ImpactNote.svelte';
 
   /** @type {{ features: { authProviders: boolean, authSettings?: boolean, providerImpact?: boolean } }} */
   let { features } = $props();
@@ -47,16 +49,16 @@
   $effect(() => {
     if (features.authSettings) api.get('/admin/auth-settings').then((s) => (auth = s)).catch(() => {});
   });
-  // Before password sign-in goes off: how many administrators could still
-  // sign in (through a provider)? The server only checks that a provider is on.
-  /** @type {number|null} */ let ssoAdmins = $state(null);
+  // Before password sign-in goes off, the server's dry run says who would be
+  // locked out; a failed check blocks (impactVerdict), and the server refuses
+  // a change that leaves no administrator a way in (409, shown in the dialog).
+  /** @type {ReturnType<typeof impactVerdict> | null} */ let localVerdict = $state(null);
   async function askLocalOff() {
-    ssoAdmins = null;
+    localVerdict = null;
+    authRefusal = '';
     confirmLocalOff = true;
-    const totals = await Promise.all(
-      ['ldap', 'oidc', 'saml'].map((s) => api.get(`/users?is_admin=true&is_active=true&auth_source=${s}&limit=1`).then((r) => r.total ?? 0).catch(() => 0)),
-    );
-    ssoAdmins = totals.reduce((a, b) => a + b, 0);
+    const impact = await api.get('/admin/auth-settings/impact?local_login_enabled=false').catch((e) => e);
+    localVerdict = impactVerdict(impact);
   }
   async function setLocalLogin(enabled) {
     authBusy = true;
@@ -64,11 +66,12 @@
     try {
       auth = await api.patch('/admin/auth-settings', { local_login_enabled: enabled });
       toast.success(enabled ? 'Password sign-in is on' : 'Password sign-in is off. People sign in through your providers.');
+      confirmLocalOff = false;
     } catch (e) {
       authRefusal = sentence(e.message);
+      if (!confirmLocalOff) toast.error(authRefusal);
     } finally {
       authBusy = false;
-      confirmLocalOff = false;
     }
   }
 
@@ -109,17 +112,12 @@
   }
 
   // ---- turn on/off, delete (with impact)
-  /** @type {{ p: any, action: 'disable'|'delete', impact: any, loading: boolean, refusal: string } | null} */
+  /** @type {{ p: any, action: 'disable'|'delete', verdict: any, refusal: string } | null} */
   let confirm = $state(null);
   async function ask(p, action) {
-    confirm = { p, action, impact: null, loading: true, refusal: '' };
-    if (!features.providerImpact) return void (confirm.loading = false);
-    try {
-      const impact = await api.get(`/admin/auth-providers/${encodeURIComponent(p.id)}/impact`);
-      if (confirm?.p.id === p.id) confirm = { ...confirm, impact, loading: false };
-    } catch {
-      if (confirm?.p.id === p.id) confirm = { ...confirm, loading: false };
-    }
+    confirm = { p, action, verdict: null, refusal: '' };
+    const impact = await api.get(`/admin/auth-providers/${encodeURIComponent(p.id)}/impact`).catch((e) => e);
+    if (confirm?.p.id === p.id) confirm = { ...confirm, verdict: impactVerdict(impact) };
   }
   async function enable(p, enabled) {
     busy = `${p.id}:toggle`;
@@ -205,7 +203,6 @@
             Off: everyone signs in through a provider below.
           {/if}
         </p>
-        {#if authRefusal}<p class="ferr" role="alert">{authRefusal}</p>{/if}
       </div>
       <div class="local-act">
         <Lozenge tone={auth.local_login_enabled || auth.local_login_forced ? 'accent' : 'neutral'}>{auth.local_login_enabled || auth.local_login_forced ? 'On' : 'Off'}</Lozenge>
@@ -266,53 +263,27 @@
 
 <ProviderEditor bind:open={editorOpen} provider={editing} onsaved={saved} />
 
-<Dialog open={!!confirm} onclose={() => (confirm = null)} size="sm" title={confirm?.action === 'delete' ? `Delete ${confirm?.p.name}?` : `Turn off ${confirm?.p.name}?`}>
+<Dialog open={!!confirm} onclose={() => (confirm = null)} size="sm" title={confirm?.action === "delete" ? `Delete ${confirm?.p.name}?` : `Turn off ${confirm?.p.name}?`}>
   {#if confirm}
-    {@const i = confirm.impact}
-    {#if confirm.loading}
-      <Skeleton lines={2} />
-    {:else}
-      {#if i?.locks_out_all_admins}
-        <div class="adm-note danger" role="alert"><Icon name="alert" size={16} /><span>Every administrator signs in only through {confirm.p.name}, so nobody could administer {confirm.action === 'delete' ? 'OxiDocket' : 'it'} afterwards. Give an administrator a password first.</span></div>
-      {:else if i}
-        <p>
-          {#if i.affected_users}
-            <strong>{plural(i.affected_users, 'person', 'people')}</strong>{i.affected_admins ? `, including ${plural(i.affected_admins, 'administrator')},` : ''} {i.affected_users === 1 ? 'signs' : 'sign'} in only through {confirm.p.name} and won't be able to sign in {confirm.action === 'delete' ? 'until you give them a password or link another provider' : 'until you turn it back on'}.
-          {:else}
-            Nobody signs in only through {confirm.p.name}, so no one loses access.
-          {/if}
-        </p>
-      {:else}
-        <p class="muted">People who sign in only through {confirm.p.name} won't be able to sign in {confirm.action === 'delete' ? 'any more' : 'until you turn it back on'}.</p>
-      {/if}
-      {#if confirm.action === 'delete'}<p class="muted">Their accounts and work stay. This can't be undone.</p>{/if}
-      {#if confirm.refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{confirm.refusal}</span></div>{/if}
-    {/if}
+    <ImpactNote verdict={confirm.verdict} until={confirm.action === "delete" ? "until you give them a password or link another provider" : "until you turn it back on"} />
+    {#if confirm.action === "delete" && confirm.verdict}<p class="muted">Their accounts and work stay. This can't be undone.</p>{/if}
+    {#if confirm.refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{confirm.refusal}</span></div>{/if}
   {/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirm = null)}>Cancel</Button>
-    <Button variant="danger" disabled={confirm?.loading || confirm?.impact?.locks_out_all_admins} loading={busy === `${confirm?.p.id}:toggle` || busy === `${confirm?.p.id}:delete`} onclick={confirmed}>
-      {confirm?.action === 'delete' ? 'Delete provider' : 'Turn off'}
+    <Button variant="danger" disabled={!confirm?.verdict || confirm.verdict.blocked} loading={busy === `${confirm?.p.id}:toggle` || busy === `${confirm?.p.id}:delete`} onclick={confirmed}>
+      {confirm?.action === "delete" ? "Delete provider" : "Turn off"}
     </Button>
   {/snippet}
 </Dialog>
 
 <Dialog bind:open={confirmLocalOff} size="sm" title="Turn off password sign-in?">
-  {#if ssoAdmins === null}
-    <Skeleton lines={2} />
-  {:else if ssoAdmins === 0}
-    <div class="adm-note danger" role="alert">
-      <Icon name="alert" size={16} />
-      <span>No administrator signs in through a provider, so nobody could administer OxiDocket afterwards. Link an administrator to a provider first.</span>
-    </div>
-  {:else}
-    <p class="muted">
-      People will only be able to sign in through {enabledCount ? plural(enabledCount, 'enabled provider') : 'a provider, and none is enabled'}. Anyone without a linked identity is locked out until it's back on. {plural(ssoAdmins, 'administrator')} {ssoAdmins === 1 ? 'signs' : 'sign'} in through a provider.
-    </p>
-  {/if}
+  <p class="muted lead">People will only be able to sign in through {enabledCount ? plural(enabledCount, "enabled provider") : "a provider, and none is enabled"}.</p>
+  <ImpactNote verdict={localVerdict} until="until password sign-in is back on" />
+  {#if authRefusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{authRefusal}</span></div>{/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirmLocalOff = false)}>Cancel</Button>
-    <Button variant="danger" loading={authBusy} disabled={!enabledCount || !ssoAdmins} onclick={() => setLocalLogin(false)}>Turn off</Button>
+    <Button variant="danger" loading={authBusy} disabled={!localVerdict || localVerdict.blocked} onclick={() => setLocalLogin(false)}>Turn off</Button>
   {/snippet}
 </Dialog>
 
@@ -336,10 +307,6 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-  }
-  .ferr {
-    color: var(--danger);
-    font-weight: var(--weight-medium);
   }
   .list {
     list-style: none;
@@ -406,6 +373,9 @@
   }
   .refusal {
     margin-top: var(--space-3);
+  }
+  .lead {
+    margin-bottom: var(--space-3);
   }
   @media (max-width: 640px) {
     .url {

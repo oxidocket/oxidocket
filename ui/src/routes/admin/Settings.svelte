@@ -143,7 +143,10 @@
         conflict = null;
         errors = fieldErrors(e.fieldErrors);
         focusFirstInvalid(formEl);
-      } else toast.error(e.message);
+      } else if (e?.status !== 401) {
+        // (A 401 means the session ended: the app takes you to sign-in, no toast needed.)
+        toast.error(e.message);
+      }
     } finally {
       saving = false;
     }
@@ -197,7 +200,7 @@
       }
       document.getElementById('maintenance')?.scrollIntoView({ block: 'start' });
     } catch (e) {
-      toast.error(e.message);
+      if (e?.status !== 401) toast.error(e.message);
     } finally {
       toggling = false;
       maintConfirm = null;

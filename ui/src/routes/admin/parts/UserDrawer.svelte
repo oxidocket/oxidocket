@@ -18,6 +18,7 @@
   import { session } from '../../../state/session.svelte.js';
   import { toast } from '../../../state/toasts.svelte.js';
   import { explainUserError, SOURCE_LABELS } from '../lib/users.js';
+  import { signInSummary } from '../lib/signin.js';
   import { plural } from '../lib/text.js';
 
   /** @type {{ id: string|null, initial?: any, features: { identities: boolean }, onclose: () => void, onchanged: (u: any) => void }} */
@@ -25,9 +26,14 @@
 
   let open = $state(false);
   let user = $state(null);
-  /** Set from the server after an unlink: 'none' means the account can't sign in until a password is set. */
-  let signInMethod = $state(null);
-  let signInMessage = $state('');
+  // How the account can sign in, from the server (admin user views).
+  const ways = $derived(user ? signInSummary(user) : null);
+  /** Refetch after a change to how the account signs in (link, unlink, password). */
+  function refreshUser() {
+    const uid = user?.id;
+    if (!uid) return;
+    api.get(`/users/${encodeURIComponent(uid)}`).then((u) => user?.id === uid && ((user = u), onchanged(u))).catch(() => {});
+  }
   let status = $state('idle');
   /** Inline explanation of the last refused action (e.g. the last-admin guard). */
   let refusal = $state('');
@@ -39,7 +45,6 @@
     const first = untrack(() => initial);
     user = first;
     refusal = '';
-    signInMethod = null;
     lastChange = null;
     status = first ? 'ready' : 'loading';
     const wanted = id;
@@ -191,7 +196,7 @@
     resetErrors = {};
     try {
       resetResult = await api.post(`/users/${encodeURIComponent(user.id)}/reset-password`, resetMode === 'set' ? { new_password: newPassword } : {});
-      signInMethod = 'password';
+      refreshUser();
       // The form (and its focused button) is gone: focus the one thing to do next.
       if (resetResult.generated_password) tick().then(() => document.querySelector('dialog[open] .adm-secret button')?.focus());
       if (!resetResult.generated_password) {
@@ -301,12 +306,17 @@
         <Button size="sm" variant="ghost" onclick={lastChange.run}>Undo</Button>
       </div>
     {/if}
-    {#if signInMethod === 'none'}
+    {#if ways?.state === 'none'}
       <div class="adm-note danger refusal nowhere" role="alert">
         <Icon name="alert" size={16} />
         <div>
-          <span>{name} can't sign in at all now: no password and no linked provider. {signInMessage}</span>
-          <Button size="sm" variant="primary" icon="key" onclick={openReset}>Set a password</Button>
+          {#if local}
+            <span>{name} can't sign in: there's no password on the account and no enabled sign-in provider. Set a password, or link an identity at a provider that's on.</span>
+            <Button size="sm" variant="primary" icon="key" onclick={openReset}>Set a password</Button>
+          {:else}
+            <span>{name} can't sign in: their identity is linked to a provider that's off. Turn the provider back on, or unlink the identity below and then set a password.</span>
+            <Button size="sm" href="/admin/auth">Go to sign-in providers</Button>
+          {/if}
         </div>
       </div>
     {/if}
@@ -329,7 +339,10 @@
         <dl class="adm-dl">
           <dt>Email</dt><dd>{user.email ?? '–'}</dd>
           <dt>Signs in with</dt>
-          <dd>{signInMethod === 'none' ? 'Nothing yet: no password and no linked provider' : (SOURCE_LABELS[user.auth_source] ?? user.auth_source)}</dd>
+          <dd>
+            {ways ? ways.text : (SOURCE_LABELS[user.auth_source] ?? user.auth_source)}
+            {#if ways?.unproven.length}<span class="adm-sub">Not used yet means they haven't signed in through it, so it isn't counted as a way in.</span>{/if}
+          </dd>
           <dt>Joined</dt><dd>{formatDateTime(user.created_at)}</dd>
           <dt>Last signed in</dt><dd title={formatDateTime(user.last_login_at)}>{user.last_login_at ? relativeTime(user.last_login_at) : 'Never'}</dd>
           <dt>ID</dt><dd><button type="button" class="copy-id mono" onclick={() => copyText(user.id, 'User ID copied')} title="Copy">{user.id}</button></dd>
@@ -408,7 +421,7 @@
         {user}
         self={!!isSelf}
         onchanged={(u) => ((user = { ...user, ...u }), onchanged(user))}
-        onsigninmethod={(m, message) => ((signInMethod = m), (signInMessage = message ?? ''))}
+        onsigninmethod={refreshUser}
       />
     {/if}
 

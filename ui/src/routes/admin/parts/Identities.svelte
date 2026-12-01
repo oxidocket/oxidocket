@@ -11,13 +11,14 @@
   import Input from '../../../components/Input.svelte';
   import Select from '../../../components/Select.svelte';
   import Skeleton from '../../../components/Skeleton.svelte';
+  import Lozenge from '../../../components/Lozenge.svelte';
   import { api, ApiError, itemsOf } from '../../../lib/api.js';
   import { toast } from '../../../state/toasts.svelte.js';
   import { explainUserError, SOURCE_LABELS } from '../lib/users.js';
 
   /**
    * @type {{ user: any, self: boolean, onchanged: (u: any) => void,
-   *          onsigninmethod: (method: 'password'|'sso'|'none', message?: string) => void }}
+   *          onsigninmethod: () => void }}
    */
   let { user, self, onchanged, onsigninmethod } = $props();
 
@@ -25,6 +26,15 @@
   let status = $state('loading');
   const base = $derived(`/admin/users/${encodeURIComponent(user.id)}/identities`);
   const name = $derived(user.display_name || user.username);
+
+  // From the account's sign-in methods (server): used, not used yet, or its provider is off.
+  function identityState(i) {
+    const methods = user.sign_in_methods;
+    if (!Array.isArray(methods)) return null;
+    const m = methods.find((x) => x.provider_id === i.provider_id);
+    if (!m) return { tone: 'neutral', label: 'Provider is off' };
+    return m.proven ? { tone: 'accent', label: 'Signed in with it' } : { tone: 'warn', label: 'Not used yet' };
+  }
 
   function load() {
     api
@@ -37,17 +47,16 @@
   // ---- unlink (confirmed)
   let unlinkTarget = $state(null);
   let unlinking = $state(false);
-  /** @type {{ sign_in_method: string, message: string } | null} */ let unlinked = $state(null);
   async function unlink() {
     unlinking = true;
     const i = unlinkTarget;
     try {
       const res = await api.delete(`${base}/${encodeURIComponent(i.provider_id)}`);
       items = items.filter((x) => x !== i);
-      unlinked = res && typeof res === 'object' ? res : { sign_in_method: 'none', message: '' };
       onchanged({ auth_source: 'local' });
-      onsigninmethod(unlinked.sign_in_method, unlinked.message);
-      if (unlinked.sign_in_method !== 'none') toast.success(`Unlinked ${i.provider_name ?? 'the provider'}.`);
+      // The drawer refetches the account and says if it can no longer sign in.
+      onsigninmethod();
+      if (res?.sign_in_method !== 'none') toast.success(`Unlinked ${i.provider_name ?? 'the provider'}.`);
       unlinkTarget = null;
     } catch (e) {
       toast.error(explainUserError(e, 'unlink this identity'));
@@ -81,9 +90,8 @@
     try {
       const created = await api.post(base, { provider_id: providerId, subject: subject.trim() });
       items = [created];
-      unlinked = null;
       onchanged({ auth_source: created.kind });
-      onsigninmethod('sso');
+      onsigninmethod();
       linkOpen = false;
       toast.success(`Linked. ${name} now signs in with ${created.provider_name ?? 'that provider'}.`);
     } catch (err) {
@@ -114,9 +122,11 @@
   {:else}
     <ul role="list">
       {#each items as i (i.provider_id)}
+        {@const st = identityState(i)}
         <li>
           <div>
             <strong>{i.provider_name ?? 'Deleted provider'}</strong> <span class="muted">({SOURCE_LABELS[i.kind] ?? i.kind})</span>
+            {#if st}<Lozenge tone={st.tone}>{st.label}</Lozenge>{/if}
             <span class="adm-sub mono">{i.subject}</span>
           </div>
           {#if !self}<Button size="sm" variant="ghost" onclick={() => (unlinkTarget = i)}>Unlink</Button>{/if}

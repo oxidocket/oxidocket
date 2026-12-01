@@ -183,7 +183,7 @@
             <td>
               <div class="tags">
                 {#if u.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
-                {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
+                {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if u.sign_in_method === 'none'}<Lozenge tone="warn">Can't sign in</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
               </div>
             </td>
             <td class="hide-sm nowrap">{SOURCE_LABELS[u.auth_source] ?? u.auth_source}</td>

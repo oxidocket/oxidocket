@@ -11,6 +11,8 @@
   import { toast } from '../../../state/toasts.svelte.js';
   import { fieldsFor, MAPPING_FIELDS, providerBody, providerForm, SECRET_FOR, SECRET_LABELS } from '../lib/providers.js';
   import { sentence, SOURCE_LABELS } from '../lib/users.js';
+  import { criticalChanges, impactVerdict } from '../lib/signin.js';
+  import ImpactNote from './ImpactNote.svelte';
 
   /** @type {{ open?: boolean, provider?: any, onsaved: (p: any) => void }} */
   let { open = $bindable(false), provider = null, onsaved } = $props();
@@ -34,6 +36,7 @@
     errors = {};
     refusal = '';
     advanced = false;
+    review = null;
   });
 
   function setKind(kind) {
@@ -48,14 +51,34 @@
   const known = $derived(new Set(['name', 'position', ...fieldsFor(form.kind).map((s) => `config.${s.key}`), ...MAPPING_FIELDS.map((s) => `config.mapping.${s.key}`), ...Object.keys(form.secrets).map((k) => `secrets.${k}`)]));
   const other = $derived(Object.entries(errors).filter(([k]) => !known.has(k)));
 
+  // Edits that can lock people out get a review step first: switching the
+  // provider off (same dry run as "Turn off"), or changing what must match
+  // the identity provider (certificate, URLs, client ID…).
+  /** @type {{ disabling: boolean, critical: string[], verdict: any } | null} */
+  let review = $state(null);
+  let formEl = $state();
+
   async function save(e) {
-    e.preventDefault();
-    const formEl = e.currentTarget;
+    e?.preventDefault();
+    const body = providerBody(form, { create, base: provider?.config });
+    if (!create && !review) {
+      const disabling = provider.enabled && !body.enabled;
+      const critical = criticalChanges(provider, body);
+      if (disabling || critical.length) {
+        review = { disabling, critical, verdict: null };
+        const impact = await api.get(`/admin/auth-providers/${encodeURIComponent(provider.id)}/impact`).catch((err) => err);
+        if (review) review = { ...review, verdict: impactVerdict(impact) };
+        return;
+      }
+    }
+    await commitSave(body);
+  }
+
+  async function commitSave(body) {
     busy = true;
     errors = {};
     refusal = '';
     try {
-      const body = providerBody(form, { create });
       const saved = create ? await api.post('/admin/auth-providers', body) : await api.patch(`/admin/auth-providers/${encodeURIComponent(provider.id)}`, body);
       onsaved(saved);
       open = false;
@@ -66,12 +89,19 @@
         if (Object.keys(errors).some((k) => k.startsWith('config.') && fieldsFor(form.kind).find((s) => `config.${s.key}` === k)?.advanced)) advanced = true;
         // e.g. "must be re-entered because client_id changed": show the secret's input.
         for (const name of Object.keys(form.secrets)) if (errors[`secrets.${name}`] && form.secrets[name].mode !== 'replace') form.secrets[name].mode = 'replace';
+        review = null;
         focusFirstInvalid(formEl);
-      } else refusal = sentence(err.message);
+      } else {
+        refusal = sentence(err.message);
+        review = null;
+      }
     } finally {
       busy = false;
     }
   }
+  // A disabling edit the dry run blocks can't be confirmed; a certificate or
+  // URL change can (it doesn't remove a way in, it needs the IdP to match).
+  const reviewBlocked = $derived(!review?.verdict || (review.disabling && review.verdict.blocked));
 
   const secretName = $derived(SECRET_FOR[form.kind]);
 </script>
@@ -89,7 +119,23 @@
 {/snippet}
 
 <Dialog bind:open size="lg" title={create ? 'Add a sign-in provider' : `Edit ${provider?.name}`} description={create ? 'People will see it as a button (or, for LDAP, a choice) on the sign-in page.' : undefined}>
-  <form id="provider-form" class="form" onsubmit={save} {@attach submitOnModEnter} novalidate>
+  {#if review}
+    <section class="review" aria-labelledby="h-review">
+      <h3 id="h-review">{review.disabling ? `Turn off ${provider.name}?` : 'This change affects sign-in'}</h3>
+      {#if review.critical.length}
+        <div class="adm-note warn" role="note">
+          <Icon name="alert" size={16} />
+          <span>
+            You changed: {review.critical.join(', ')}. Sign-ins through {provider.name} fail until your identity provider uses the same values, so update both
+            sides together.
+          </span>
+        </div>
+      {/if}
+      <ImpactNote verdict={review.verdict} until={review.disabling ? 'until you turn it back on' : 'if the identity provider doesn’t match'} />
+      {#if refusal}<div class="adm-note danger" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>{/if}
+    </section>
+  {/if}
+  <form id="provider-form" class="form" bind:this={formEl} onsubmit={save} {@attach submitOnModEnter} novalidate hidden={!!review}>
     {#if refusal}<div class="adm-note danger" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>{/if}
     {#if other.length}
       <div class="adm-note danger" role="alert">
@@ -152,8 +198,15 @@
     </section>
   </form>
   {#snippet footer()}
-    <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
-    <Button variant="primary" type="submit" form="provider-form" loading={busy}>{create ? 'Add provider' : 'Save provider'}</Button>
+    {#if review}
+      <Button variant="ghost" onclick={() => (review = null)}>Back to editing</Button>
+      <Button variant="danger" loading={busy} disabled={reviewBlocked} onclick={() => commitSave(providerBody(form, { create, base: provider?.config }))}>
+        {review.disabling ? 'Turn off and save' : 'Save anyway'}
+      </Button>
+    {:else}
+      <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
+      <Button variant="primary" type="submit" form="provider-form" loading={busy}>{create ? 'Add provider' : 'Save provider'}</Button>
+    {/if}
   {/snippet}
 </Dialog>
 
@@ -161,6 +214,13 @@
   .form {
     display: grid;
     gap: var(--space-4);
+  }
+  .form[hidden] {
+    display: none;
+  }
+  .review {
+    display: grid;
+    gap: var(--space-3);
   }
   .two {
     display: grid;

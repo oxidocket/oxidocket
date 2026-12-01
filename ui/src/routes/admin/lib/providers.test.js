@@ -60,6 +60,18 @@ describe('providerForm / providerBody', () => {
     expect(body.config.mapping).toEqual({ admin_groups: [], auto_create: true });
   });
 
+  it('keeps config keys the form doesn’t know, and drops known ones that were cleared', () => {
+    const stored = { ...oidc, config: { ...oidc.config, future_option: { a: 1 }, mapping: { ...oidc.config.mapping, future_map: 'x', email: 'mail' } } };
+    const f = providerForm(stored);
+    f.mapping.email = '';
+    f.config.client_id = 'web';
+    const { config } = providerBody(f, { create: false, base: stored.config });
+    expect(config.future_option).toEqual({ a: 1 });
+    expect(config.mapping.future_map).toBe('x');
+    expect(config.mapping).not.toHaveProperty('email');
+    expect(config.client_id).toBe('web');
+  });
+
   it('knows each kind’s fields and secret', () => {
     expect(fieldsFor('saml').map((f) => f.key)).toContain('idp_certificate');
     expect(SECRET_FOR).toEqual({ ldap: 'bind_password', oidc: 'client_secret', saml: 'sp_private_key' });

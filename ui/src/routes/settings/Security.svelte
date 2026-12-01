@@ -11,7 +11,7 @@
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
-  import { writesPaused } from '../../state/instance.svelte.js';
+  import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
   const MIN = 12;
   const managed = $derived(session.user?.auth_source && session.user.auth_source !== 'local');
@@ -148,7 +148,7 @@
             </div>
           </div>
           {#if !s.current}
-            <Button size="sm" loading={revoking === s.id} onclick={() => revoke(s)}>Sign out</Button>
+            <Button size="sm" loading={revoking === s.id} disabled={writesPaused()} title={writesPaused() ? WRITES_PAUSED : undefined} onclick={() => revoke(s)}>Sign out</Button>
           {/if}
         </li>
       {/each}
