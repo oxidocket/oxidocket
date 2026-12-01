@@ -89,16 +89,18 @@ export const allCommands = () => [...baseCommands(), ...contextCommands()];
 /** Commands the global keymap binds. */
 export const boundCommands = () => allCommands().filter((c) => c.keys && c.bind !== false);
 
+/** A palette entry that opens a project (archived ones too, so they can be found and restored). */
+export const projectCommand = (p) => ({
+  id: `project-${p.id}`,
+  title: p.name,
+  group: 'Projects',
+  icon: 'projects',
+  hint: p.is_archived ? `${p.key} · archived` : p.key,
+  keywords: p.is_archived ? `${p.key} archived` : p.key,
+  run: go(`/projects/${encodeURIComponent(p.key)}`),
+});
+
 /** Commands for the palette: base and context actions plus one entry per project. */
 export function paletteCommands(extra = []) {
-  const projectCommands = projects.items.map((p) => ({
-    id: `project-${p.id}`,
-    title: p.name,
-    group: 'Projects',
-    icon: 'projects',
-    hint: p.key,
-    keywords: p.key,
-    run: go(`/projects/${encodeURIComponent(p.key)}`),
-  }));
-  return [...allCommands().filter((c) => c.palette !== false), ...projectCommands, ...extra];
+  return [...allCommands().filter((c) => c.palette !== false), ...projects.items.map(projectCommand), ...extra];
 }

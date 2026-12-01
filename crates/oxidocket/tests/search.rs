@@ -2632,3 +2632,24 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
         .await;
     assert_ne!(quick.json["issues"].as_array().expect("hits").len(), 0);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn filter_description_may_be_null(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Mine", "oql": "assignee = me()", "description": null }),
+    )
+    .await;
+    assert_eq!(f["description"], "");
+    let res = app
+        .patch(&format!("/api/v1/filters/{}", f["id"].as_str().unwrap()))
+        .token(&t.member)
+        .json(json!({ "description": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "");
+}

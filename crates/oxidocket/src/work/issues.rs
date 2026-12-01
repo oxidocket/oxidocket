@@ -439,7 +439,7 @@ pub(super) async fn check_hierarchy(
 pub struct NewIssue {
     pub summary: String,
     /// Markdown, stored raw: clients must render it sanitized.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     pub description: String,
     /// Defaults to the project's first standard (level 0) type.
     pub type_id: Option<Uuid>,
@@ -704,7 +704,7 @@ pub struct IssueChanges {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub summary: Option<String>,
     /// Markdown, stored raw: clients must render it sanitized.
-    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub type_id: Option<Uuid>,

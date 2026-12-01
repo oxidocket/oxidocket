@@ -160,7 +160,7 @@ pub struct NewProject {
     /// 2-10 characters: an uppercase letter, then uppercase letters or digits.
     pub key: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     pub description: String,
     /// Defaults to the creator.
     pub lead_id: Option<Uuid>,
@@ -302,7 +302,7 @@ pub async fn create(
 pub struct ProjectPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<Uuid>)]

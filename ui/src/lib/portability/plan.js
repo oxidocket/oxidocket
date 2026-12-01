@@ -230,10 +230,38 @@ export const idsText = (preserved) => (preserved ? 'Issue keys kept' : 'Copied w
 
 /**
  * A review's choices: new project keys, people mapped (archive id → local
- * id or "create"), and the accounts picked for them (to show who, also
- * after a reload, without looking them up; never sent).
+ * id or "create"), the accounts picked for them (to show who, also after a
+ * reload, without looking them up; never sent), and the name and colour of
+ * projects imported as copies (archive key → {name, color}; set after the
+ * import).
  */
-export const freshChoices = () => ({ keys: {}, mapping: {}, accounts: {} });
+export const freshChoices = () => ({ keys: {}, mapping: {}, accounts: {}, copies: {} });
+
+/** What a dry run depends on: choices with the same key need no new one. */
+export const checkedKey = ({ keys = {}, mapping = {} }) => JSON.stringify({ keys, mapping });
+
+export const copyName = (name) => `${name} (copy)`;
+
+/**
+ * After an import, the changes for projects imported under a new key (a
+ * copy): its name ("… (copy)" unless chosen) and colour, so it is not
+ * mistaken for the original. `{key, body}` for `PATCH /projects/{key}`.
+ */
+export function copyEdits(choices, plan, result) {
+  const names = new Map((plan.projects ?? []).map((p) => [p.archive_key, p.name]));
+  return (result.projects ?? [])
+    .filter((p) => p.key && p.key !== p.archive_key)
+    .map((p) => {
+      const original = names.get(p.archive_key) ?? '';
+      const c = choices.copies?.[p.archive_key] ?? {};
+      const name = (c.name ?? copyName(original)).trim();
+      const body = {};
+      if (name && name !== original) body.name = name;
+      if (c.color) body.color = c.color;
+      return { key: p.key, body };
+    })
+    .filter((e) => Object.keys(e.body).length);
+}
 
 /**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:

@@ -18,4 +18,18 @@ export function visibilityOf(v) {
   return { label: v ?? 'Unknown', short: v ?? 'Unknown', icon: 'globe' };
 }
 
+/** Project colours: swatches across the hue wheel at similar chroma, so none dominates. */
+export const PROJECT_COLORS = ['#3fb889', '#4f8fd8', '#9a6fe0', '#d9594f', '#d9894a', '#d4b13f', '#3fb2c4', '#c86fae'];
+
+/** Why a project key shows nothing. Keys never change, and archived projects still open. */
+export const MISSING_PROJECT = 'Check the key in the address, or ask a project admin for access.';
+
 export const ROLE_LABEL = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
+
+/** The body for `POST /projects`: trimmed, with empty optional text left out. */
+export function newProjectBody({ name, key, description = '', visibility, color }) {
+  const body = { name: name.trim(), key: key.trim(), visibility, color };
+  const text = description.trim();
+  if (text) body.description = text;
+  return Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));
+}

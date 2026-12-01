@@ -6,7 +6,9 @@
 //!   middleware; unparsable JSON is a 400 without serde's line/column noise.
 //! * `QueryParams<T>`: like `axum::extract::Query`.
 //!
-//! Also `non_null`, for PATCH fields that may be omitted but not set to null.
+//! Also `non_null`, for PATCH fields that may be omitted but not set to null,
+//! and `null_as_default` / `null_clears` for optional text (descriptions,
+//! goals), where clients may send `null` for "none".
 
 use axum::{
     extract::{FromRequest, FromRequestParts, Request, rejection::JsonRejection},
@@ -99,6 +101,27 @@ where
         .ok_or_else(|| serde::de::Error::custom("must not be null"))
 }
 
+/// For optional fields on create: absent or `null` is the default (e.g. an
+/// empty description). Use with `#[serde(default)]`.
+pub fn null_as_default<'de, T, D>(de: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
+/// For optional fields on PATCH: absent is `None` (unchanged), a value is
+/// `Some`, and `null` clears it (`Some` of the default, e.g. empty text).
+/// Use with `#[serde(default)]`.
+pub fn null_clears<'de, T, D>(de: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(de)?.unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
@@ -146,6 +169,26 @@ mod tests {
         assert_eq!(ok.name.as_deref(), Some("x"));
         let absent: Body = serde_json::from_str("{}").unwrap();
         assert!(absent.name.is_none());
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Text {
+        #[serde(default, deserialize_with = "null_as_default")]
+        created: String,
+        #[serde(default, deserialize_with = "null_clears")]
+        patched: Option<String>,
+    }
+
+    #[test]
+    fn null_means_empty_for_optional_text() {
+        let t: Text = serde_json::from_str(r#"{"created": null, "patched": null}"#).unwrap();
+        assert_eq!(t.created, "");
+        assert_eq!(t.patched.as_deref(), Some(""), "null clears");
+        let t: Text = serde_json::from_str("{}").unwrap();
+        assert_eq!(t.created, "");
+        assert!(t.patched.is_none(), "absent leaves it unchanged");
+        let t: Text = serde_json::from_str(r#"{"created": "a", "patched": "b"}"#).unwrap();
+        assert_eq!((t.created.as_str(), t.patched.as_deref()), ("a", Some("b")));
     }
 
     #[test]

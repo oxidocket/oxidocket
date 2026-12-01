@@ -7,8 +7,9 @@
   import Badge from '../components/Badge.svelte';
   import Icon from '../components/Icon.svelte';
   import PersonChoice from './PersonChoice.svelte';
+  import ColorSwatches from '../components/ColorSwatches.svelte';
   import { formatCount, formatDateTime } from '../lib/format.js';
-  import { countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, userSummary } from '../lib/portability/plan.js';
+  import { copyName, countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, userSummary } from '../lib/portability/plan.js';
 
   /**
    * @type {{ plan: any, base?: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
@@ -33,6 +34,10 @@
     choices.keys = { ...choices.keys, [archiveKey]: v };
     clearTimeout(keyTimer);
     keyTimer = setTimeout(onchange, 450);
+  }
+  // A copy's name and colour: no new dry run needed (applied after the import).
+  function setCopy(archiveKey, patch) {
+    choices.copies = { ...(choices.copies ?? {}), [archiveKey]: { ...(choices.copies?.[archiveKey] ?? {}), ...patch } };
   }
   // `account`: who was picked as "another account" (kept to show their name).
   function setMapping(archiveId, v, account = null) {
@@ -105,6 +110,14 @@
                   oninput={(e) => setKey(k.archiveKey, e.currentTarget.value)}
                 />
                 {#if k.error}<p class="field-err" id="key-err-{k.archiveKey}">{k.error}</p>{/if}
+                {#if (choices.keys[k.archiveKey] ?? '').trim()}
+                  <!-- A copy: a name and colour that tell it apart from the original (set after the import). -->
+                  <div class="copy">
+                    <label for="copy-name-{k.archiveKey}">Name for the copy</label>
+                    <input id="copy-name-{k.archiveKey}" class="copy-name" maxlength="80" value={choices.copies?.[k.archiveKey]?.name ?? copyName(p.name)} oninput={(e) => setCopy(k.archiveKey, { name: e.currentTarget.value })} />
+                    <ColorSwatches name="copy-color-{k.archiveKey}" legend="Colour for the copy (optional)" columns={8} value={choices.copies?.[k.archiveKey]?.color ?? ''} onchange={(c) => setCopy(k.archiveKey, { color: c })} />
+                  </div>
+                {/if}
               </td>
               <td class="num">{formatCount(p.issues)}</td>
               <td>{idsText(p.ids_preserved)}</td>
@@ -457,6 +470,22 @@
     border-radius: var(--radius-full);
     background: var(--warn-soft);
     color: var(--warn);
+  }
+  .copy {
+    display: grid;
+    gap: var(--space-1-5);
+    margin-top: var(--space-2);
+    font-size: var(--text-sm);
+  }
+  .copy-name {
+    width: min(100%, 260px);
+    height: var(--control-sm);
+    padding: 0 var(--space-2);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
   }
   .hint {
     margin: 0 0 var(--space-2);

@@ -1,4 +1,5 @@
 <script>
+  import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's boards: `/projects/KEY/boards` opens the last board you
   // used (or the first); `/projects/KEY/boards/ID/:tab` shows one board's
   // Board, Backlog (scrum), Reports and Settings (admins). Issues open in
@@ -162,7 +163,7 @@
     <Skeleton lines={6} />
   {:else if meta.status === 'missing'}
     <EmptyState level={1} icon="search" title="No project called {params.key}">
-      It may have been renamed or archived, or you might not have access.
+      {MISSING_PROJECT}
       {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
     </EmptyState>
   {:else if meta.status === 'error'}

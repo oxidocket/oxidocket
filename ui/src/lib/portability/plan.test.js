@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, checkedKey, copyEdits, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -269,7 +269,24 @@ describe('file sniffing', () => {
 describe('choices', () => {
   it('keep the picked accounts (for showing who), without sending them', () => {
     const c = { ...freshChoices(), mapping: { a1: 'u9' }, accounts: { a1: { id: 'u9', username: 'grace', display_name: 'Grace' } } };
-    expect(freshChoices()).toEqual({ keys: {}, mapping: {}, accounts: {} });
+    expect(freshChoices()).toEqual({ keys: {}, mapping: {}, accounts: {}, copies: {} });
     expect(optionsFor(c, 1)).toEqual({ user_mapping: { a1: 'u9' } });
+  });
+});
+
+describe('copies', () => {
+  const plan = { projects: [{ archive_key: 'OXI', name: 'OxiDocket' }, { archive_key: 'OPS', name: 'Operations' }] };
+  it('names a copy "(copy)" unless told otherwise, and sets a chosen colour', () => {
+    const result = { projects: [{ archive_key: 'OXI', key: 'OXC', id: 'p1' }, { archive_key: 'OPS', key: 'OPS', id: 'p2' }] };
+    expect(copyEdits(freshChoices(), plan, result)).toEqual([{ key: 'OXC', body: { name: 'OxiDocket (copy)' } }]);
+    const chosen = { ...freshChoices(), copies: { OXI: { name: ' Oxi sandbox ', color: '#4f8fd8' } } };
+    expect(copyEdits(chosen, plan, result)).toEqual([{ key: 'OXC', body: { name: 'Oxi sandbox', color: '#4f8fd8' } }]);
+    // Keeping the original name, no colour: nothing to change.
+    expect(copyEdits({ ...freshChoices(), copies: { OXI: { name: 'OxiDocket' } } }, plan, result)).toEqual([]);
+  });
+  it('does not need a new dry run for a name or colour', () => {
+    const a = { ...freshChoices(), keys: { OXI: 'OXC' } };
+    expect(checkedKey({ ...a, copies: { OXI: { name: 'x' } }, accounts: { a1: {} } })).toBe(checkedKey(a));
+    expect(checkedKey({ ...a, mapping: { a1: 'create' } })).not.toBe(checkedKey(a));
   });
 });

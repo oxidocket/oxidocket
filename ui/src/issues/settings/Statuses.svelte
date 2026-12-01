@@ -1,6 +1,7 @@
 <script>
   // Workflow statuses: create, rename, recolour, recategorise, reorder, and
   // delete (moving issues to a replacement).
+  import { tick } from 'svelte';
   import Button from '../../components/Button.svelte';
   import IconButton from '../../components/IconButton.svelte';
   import Input from '../../components/Input.svelte';
@@ -75,12 +76,20 @@
     }
   }
 
-  function move(i, delta) {
+  // The buttons are disabled while saving and the list re-sorts, so focus
+  // returns to the moved status's button afterwards (the other direction
+  // when it reached the end).
+  async function move(i, delta) {
     const ids = meta.statuses.map((s) => s.id);
     const j = i + delta;
     if (j < 0 || j >= ids.length) return;
+    const id = ids[i];
     [ids[i], ids[j]] = [ids[j], ids[i]];
-    run(() => api.put(`${base}/order`, { status_ids: ids }));
+    await run(() => api.put(`${base}/order`, { status_ids: ids }));
+    await tick();
+    const button = (dir) => document.querySelector(`[data-move="${id}:${dir}"]`);
+    const same = button(delta < 0 ? 'up' : 'down');
+    (same && !same.disabled ? same : button(delta < 0 ? 'down' : 'up'))?.focus();
   }
 
   async function confirmDelete(replacement) {
@@ -114,8 +123,8 @@
           </form>
         {:else}
           <span class="order">
-            <IconButton icon="arrow-up" size="sm" label="Move {s.name} up" disabled={i === 0 || busy} onclick={() => move(i, -1)} />
-            <IconButton icon="arrow-down" size="sm" label="Move {s.name} down" disabled={i === meta.statuses.length - 1 || busy} onclick={() => move(i, 1)} />
+            <IconButton data-move="{s.id}:up" icon="arrow-up" size="sm" label="Move {s.name} up" disabled={i === 0 || busy} onclick={() => move(i, -1)} />
+            <IconButton data-move="{s.id}:down" icon="arrow-down" size="sm" label="Move {s.name} down" disabled={i === meta.statuses.length - 1 || busy} onclick={() => move(i, 1)} />
           </span>
           <Lozenge category={s.category} dotColor={s.color}>{s.name}</Lozenge>
           <span class="cat">{CATEGORIES.find((c) => c.id === s.category)?.label}</span>

@@ -488,3 +488,78 @@ async fn read_only_tokens_cannot_change_projects(pool: PgPool) {
         .await
         .assert_status(403);
 }
+
+/// Optional text (descriptions) may be sent as `null`: on create it means
+/// empty, on update it clears the text. (The web UI used to be refused with
+/// "invalid type: null" when a project was created without a description.)
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn optional_text_accepts_null_on_create_and_update(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let res = app
+        .post("/api/v1/projects")
+        .token(&alice)
+        .json(json!({ "key": "NUL", "name": "Nulls", "description": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "description": "Some text" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "Some text");
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "", "null clears it");
+    // A required field still refuses null.
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "name": null }))
+        .send()
+        .await;
+    assert_invalid(&res, "name");
+
+    // Issues and issue types: the same rule.
+    let res = app
+        .post("/api/v1/projects/NUL/issues")
+        .token(&alice)
+        .json(json!({ "summary": "No description", "description": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let key = res.json["key"].as_str().unwrap().to_owned();
+    let res = app
+        .patch(&format!("/api/v1/issues/{key}"))
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "");
+    let res = app
+        .post("/api/v1/projects/NUL/issue-types")
+        .token(&alice)
+        .json(json!({ "name": "Spike", "description": null, "icon": "bolt", "color": "#4f8fd8" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let type_id = res.json["id"].as_str().unwrap().to_owned();
+    app.patch(&format!("/api/v1/projects/NUL/issue-types/{type_id}"))
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await
+        .assert_status(200);
+}

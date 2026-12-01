@@ -6,7 +6,8 @@
   import Select from '../../components/Select.svelte';
   import { ApiError } from '../../lib/api.js';
   import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
-  import { VISIBILITY } from '../../lib/projects.js';
+  import { PROJECT_COLORS, VISIBILITY, newProjectBody } from '../../lib/projects.js';
+  import ColorSwatches from '../../components/ColorSwatches.svelte';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -14,8 +15,7 @@
   /** @type {{ open?: boolean }} */
   let { open = $bindable(false) } = $props();
 
-  // Swatches span the hue wheel at similar chroma so none dominates.
-  const COLORS = ['#3fb889', '#4f8fd8', '#9a6fe0', '#d9594f', '#d9894a', '#d4b13f', '#3fb2c4', '#c86fae'];
+  const COLORS = PROJECT_COLORS;
 
   let name = $state('');
   let key = $state('');
@@ -53,7 +53,7 @@
     busy = true;
     errors = {};
     try {
-      const p = await createProject({ name: name.trim(), key: key.trim(), description: description.trim() || null, visibility, color });
+      const p = await createProject(newProjectBody({ name, key, description, visibility, color }));
       open = false;
       toast.success(`Created ${p.name}`);
       navigate(`/projects/${encodeURIComponent(p.key)}`);
@@ -95,16 +95,7 @@
         error={errors.visibility}
         options={Object.entries(VISIBILITY).map(([value, v]) => ({ value, label: v.label }))}
       />
-      <fieldset class="colors">
-        <legend>Colour</legend>
-        <div class="swatches">
-          {#each COLORS as c (c)}
-            <label class="swatch" style:--c={c}>
-              <input type="radio" name="color" value={c} bind:group={color} aria-label="Colour {c}" />
-            </label>
-          {/each}
-        </div>
-      </fieldset>
+      <ColorSwatches bind:value={color} name="color" legend="Colour" />
     </div>
   </form>
   {#snippet footer()}
@@ -127,51 +118,6 @@
     grid-template-columns: 1fr auto;
     gap: var(--space-4);
     align-items: start;
-  }
-  fieldset {
-    margin: 0;
-    padding: 0;
-    border: 0;
-    min-width: 0;
-  }
-  legend {
-    padding: 0;
-    margin-bottom: var(--space-1-5);
-    font-weight: var(--weight-medium);
-    font-size: var(--text-sm);
-  }
-  .swatches {
-    display: grid;
-    grid-template-columns: repeat(4, 24px);
-    gap: 6px;
-  }
-  .swatch {
-    position: relative;
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: var(--c);
-    cursor: pointer;
-    transition: transform var(--dur-1) var(--ease-out);
-  }
-  .swatch:hover {
-    transform: scale(1.08);
-  }
-  .swatch input {
-    position: absolute;
-    inset: 0;
-    margin: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .swatch:has(input:checked) {
-    box-shadow:
-      0 0 0 2px var(--overlay),
-      0 0 0 4px var(--c);
-  }
-  .swatch:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 4px;
   }
   @media (max-width: 560px) {
     .row {

@@ -333,7 +333,7 @@ pub async fn add_name_warnings(
 pub struct NewFilter {
     /// 1-100 characters, unique among your filters.
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
     pub description: String,
     /// Must be valid OQL.
     pub oql: String,
@@ -349,7 +349,7 @@ pub struct NewFilter {
 pub struct FilterPatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub oql: Option<String>,

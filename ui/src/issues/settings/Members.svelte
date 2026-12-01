@@ -111,7 +111,7 @@ async function remove(m) {
       <li>
         <Avatar user={m.user} size={30} />
         <span class="who">
-          <strong>{m.user.display_name || m.user.username}{#if m.user.id === session.user?.id}<span class="you">you</span>{/if}</strong>
+          <strong>{m.user.display_name || m.user.username}{#if m.user.id === session.user?.id} <span class="you"><span class="visually-hidden">(</span>you<span class="visually-hidden">)</span></span>{/if}</strong>
           <span class="mono">{m.user.username}</span>
         </span>
         <PickButton variant="button" label="Role of {m.user.display_name || m.user.username}" items={roleItems} value={m.role} disabled={busy} onselect={(r) => setRole(m, r)}>
@@ -157,7 +157,7 @@ async function remove(m) {
     font-size: var(--text-xs);
   }
   .you {
-    margin-left: var(--space-2);
+    margin-left: var(--space-1);
     padding: 0 var(--space-1-5);
     border-radius: var(--radius-xs);
     background: var(--accent-soft);

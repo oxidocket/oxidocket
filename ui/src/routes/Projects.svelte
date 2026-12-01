@@ -119,7 +119,10 @@
                       <a href="/projects/{encodeURIComponent(p.key)}">{p.name}</a>
                       {#if p.description}<span class="desc">{p.description}</span>{/if}
                     </div>
-                    {#if p.is_archived}<Badge>Archived</Badge>{/if}
+                    {#if p.is_archived}
+                      <Badge>Archived</Badge>
+                      {#if p.my_role === 'admin'}<a class="restore" href="/projects/{encodeURIComponent(p.key)}/settings#archive">Restore…<span class="visually-hidden"> {p.name}</span></a>{/if}
+                    {/if}
                   </div>
                 </td>
                 <td class="c-key"><span class="mono">{p.key}</span></td>
@@ -211,6 +214,10 @@
   }
   tbody tr:has(a:focus-visible) {
     background: var(--surface-2);
+  }
+  .restore {
+    font-size: var(--text-xs);
+    white-space: nowrap;
   }
   .archived {
     opacity: 0.7;

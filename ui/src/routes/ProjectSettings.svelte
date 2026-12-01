@@ -1,6 +1,6 @@
 <script>
-  // Project settings for project admins: details, members, statuses, issue
-  // types, and archiving.
+  // Project settings for project admins: details, members, statuses, the
+  // workflow (allowed moves), issue types, and archiving.
   import Button from '../components/Button.svelte';
   import EmptyState from '../components/EmptyState.svelte';
   import Icon from '../components/Icon.svelte';
@@ -14,8 +14,9 @@
   import { writesPaused } from '../state/instance.svelte.js';
   import Statuses from '../issues/settings/Statuses.svelte';
   import Types from '../issues/settings/Types.svelte';
+  import Workflow from '../issues/settings/Workflow.svelte';
   import { api, ApiError } from '../lib/api.js';
-  import { VISIBILITY } from '../lib/projects.js';
+  import { MISSING_PROJECT, VISIBILITY } from '../lib/projects.js';
   import { page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
@@ -31,6 +32,7 @@
     { id: 'general', label: 'Details', icon: 'projects' },
     { id: 'members', label: 'Members', icon: 'users' },
     { id: 'statuses', label: 'Statuses', icon: 'layers' },
+    { id: 'workflow', label: 'Workflow', icon: 'arrow-right' },
     { id: 'types', label: 'Issue types', icon: 'ticket' },
   ];
   const meta = $derived(projectMeta(params.key));
@@ -99,7 +101,7 @@
     <div style="height:24px"></div>
     <Skeleton lines={6} />
   {:else if meta.status !== 'ready'}
-    <div class="panel"><EmptyState level={1} icon="search" title="No project called {params.key}">It may have been renamed, or you might not have access.</EmptyState></div>
+    <div class="panel"><EmptyState level={1} icon="search" title="No project called {params.key}">{MISSING_PROJECT}</EmptyState></div>
   {:else if !meta.isAdmin}
     <div class="panel">
       <EmptyState level={1} icon="lock" title="Only project admins can change settings">
@@ -159,7 +161,7 @@
             />
           </section>
 
-          <section class="panel card danger-zone" aria-labelledby="arch-h">
+          <section id="archive" class="panel card danger-zone" aria-labelledby="arch-h">
             <h2 id="arch-h">{meta.project.is_archived ? 'Restore project' : 'Archive project'}</h2>
             {#if meta.project.is_archived}
               <p class="lede">This project is archived: its issues are read-only and it's hidden from the sidebar. Restoring makes it editable again.</p>
@@ -173,6 +175,8 @@
           <Members {meta} />
         {:else if tab === 'statuses'}
           <Statuses {meta} />
+        {:else if tab === 'workflow'}
+          <Workflow {meta} />
         {:else}
           <Types {meta} />
         {/if}
