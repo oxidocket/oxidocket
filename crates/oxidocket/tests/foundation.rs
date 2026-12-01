@@ -209,3 +209,36 @@ async fn framework_rejections_are_problem_json(pool: PgPool) {
     res.assert_status(405);
     assert_eq!(res.json["type"], "method_not_allowed");
 }
+
+/// Regression: the rewrite must see uncompressed bodies even when the
+/// client accepts gzip (browsers and curl always do).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn problem_json_rewrite_works_with_gzip_clients(pool: PgPool) {
+    use std::io::Read;
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    // A non-UUID path id yields axum's plain-text rejection, long enough to compress.
+    let res = app
+        .get("/api/v1/jobs/definitely-not-a-uuid-but-long-enough-to-be-compressed")
+        .token(&alice)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await;
+    res.assert_status(400);
+    let bytes = if res.header("content-encoding") == Some("gzip") {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&res.bytes[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    } else {
+        res.bytes.clone()
+    };
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("problem json");
+    assert_eq!(body["status"], res.status.as_u16());
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("UUID") || detail.contains("parse"),
+        "garbled detail: {detail:?}"
+    );
+}
