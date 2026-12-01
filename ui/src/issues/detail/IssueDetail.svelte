@@ -20,7 +20,7 @@
   import SubIssues from './SubIssues.svelte';
   import Links from './Links.svelte';
   import Timeline from './Timeline.svelte';
-  import { untrack } from 'svelte';
+  import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
   import { clearBasedDraft, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
@@ -35,6 +35,7 @@
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import { recordView } from '../../search/recent.js';
 
   /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
   let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
@@ -55,6 +56,7 @@
   let editingSummary = $state(false);
   let summaryDraft = $state('');
   let editingDesc = $state(false);
+  /** @type {HTMLElement} */ let root = $state();
   let descDraft = $state('');
   let savingDesc = $state(false);
   /** The version the description edit started from (for the stale-edit check). */
@@ -98,6 +100,7 @@
         issue = i;
         status = 'ready';
         onready?.();
+        recordView(i.key);
       })
       .catch((e) => {
         if (key !== issueKey) return;
@@ -229,6 +232,7 @@
       { id: 'issue-assign-me', title: 'Assign to me', group, keys: ISSUE_KEYS.assignMe, icon: 'user', palette: !!canEdit, run: () => canEdit && fields?.assignToMe() },
       { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', palette: !!canEdit, run: () => timeline?.focusComposer() },
       { id: 'issue-copy-link', title: `Copy link to ${untrack(() => liveKey)}`, group, icon: 'link', run: copyLink },
+      { id: 'issue-edit-description', title: 'Edit description', group, keys: ISSUE_KEYS.editDescription, icon: 'pencil', palette: !!canEdit, run: () => canEdit && !editingDesc && startDesc() },
     ]);
   });
 
@@ -265,7 +269,15 @@ function startDesc() {
   descDraft = draft?.text ?? descBaseText;
   conflict = null;
   showTheirs = false;
-  editingDesc = true;
+  // Mount the editor now (it focuses itself), so keys typed next go into it.
+  flushSync(() => (editingDesc = true));
+}
+
+/** Click on the description to edit it; links, buttons and selecting text work as usual. */
+function onDescClick(e) {
+  if (!canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
+  if (window.getSelection()?.toString()) return;
+  startDesc();
 }
 
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
@@ -309,7 +321,7 @@ async function saveDesc(text, retried = false) {
       conflict = { by: conflict?.by ?? null };
       showTheirs = true;
     } else {
-      failToast(`${issue.key} wasn't updated`, e);
+      failToast(`${issue.key} wasn't updated`, e, () => saveDesc(text));
     }
   } finally {
     savingDesc = false;
@@ -322,6 +334,8 @@ function keepMine() {
   descBaseText = issue.description ?? '';
   conflict = null;
   showTheirs = false;
+  // Back to the text (the banner and its buttons are gone), ready for ⌘↵.
+  tick().then(() => root?.querySelector('.desc textarea')?.focus());
 }
 
   function takeTheirs() {
@@ -355,7 +369,7 @@ function keepMine() {
   };
 </script>
 
-<article class="detail is-{mode}" aria-labelledby={headingId}>
+<article class="detail is-{mode}" aria-labelledby={headingId} bind:this={root}>
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announce}</div>
 
   {#if status === 'loading' && !issue}
@@ -385,7 +399,7 @@ function keepMine() {
   {:else if issue}
     <header class="top">
       <nav class="trail" aria-label="Issue location">
-        {#if meta.project}
+        {#if meta.project && mode === 'panel'}
           <a href="/projects/{encodeURIComponent(meta.project.key)}" class="proj"><ProjectSwatch project={meta.project} size={18} />{meta.project.name}</a>
           <Icon name="chevron-right" size={14} />
         {/if}
@@ -393,7 +407,7 @@ function keepMine() {
           <a href="/issues/{encodeURIComponent(issue.parent.key)}" class="mono">{issue.parent.key}</a>
           <Icon name="chevron-right" size={14} />
         {/if}
-        <span class="keyline"><TypeIcon type={issue.type} size={15} /><span class="mono key">{issue.key}</span></span>
+        {#if mode === 'panel' || issue.parent}<span class="keyline"><TypeIcon type={issue.type} size={15} /><span class="mono key">{issue.key}</span></span>{/if}
       </nav>
       <div class="tools">
         <IconButton icon="link" label="Copy link" size="sm" onclick={copyLink} />
@@ -447,7 +461,8 @@ function keepMine() {
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
-            <div class="desc-view">
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the keyboard way is the Edit button and `e`) -->
+            <div class="desc-view" class:editable={canEdit && !!issue.description} onclick={onDescClick}>
               <Markdown source={issue.description} empty={canEdit ? '' : 'No description.'} />
               {#if canEdit}
                 {#if issue.description}
@@ -632,6 +647,8 @@ function keepMine() {
   }
   .main {
     display: grid;
+    /* One column that never grows past the page: long code and links scroll or wrap inside it. */
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-8);
     min-width: 0;
     align-content: start;
@@ -641,6 +658,14 @@ function keepMine() {
   }
   .desc-view {
     position: relative;
+  }
+  .desc-view.editable {
+    cursor: text;
+    border-radius: var(--radius-sm);
+  }
+  .desc-view.editable:hover {
+    background: var(--surface-2);
+    box-shadow: 0 0 0 var(--space-2) var(--surface-2);
   }
   .desc-view :global(.desc-edit) {
     position: absolute;

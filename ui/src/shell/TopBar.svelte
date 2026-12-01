@@ -9,6 +9,7 @@
   import { session, logout } from '../state/session.svelte.js';
   import { theme, setTheme, THEME_META } from '../state/theme.svelte.js';
   import { crumbsFor } from './crumbs.js';
+  import ConnectionStatus from './ConnectionStatus.svelte';
 
   const crumbs = $derived(crumbsFor(nav, page));
 
@@ -58,6 +59,7 @@
         <span class="tb-icon" title=""><Icon name={THEME_META[theme.pref].icon} size={18} /></span>
       {/snippet}
     </Menu>
+    <ConnectionStatus />
     <IconButton icon="keyboard" label="Keyboard shortcuts" shortcut="?" onclick={() => (ui.helpOpen = true)} class="hide-sm" />
     <Menu items={userItems} label="Account" width={248} triggerClass="tb-trigger avatar-trigger">
       {#snippet trigger()}
@@ -111,12 +113,17 @@
   .crumbs li {
     display: flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--space-1-5);
     min-width: 0;
     white-space: nowrap;
   }
   .crumbs li + li {
-    margin-left: var(--space-1);
+    margin-left: var(--space-1-5);
+  }
+  /* Only the current page gives way (ellipsis); the way back keeps its width
+     instead of sliding under the next separator. */
+  .crumbs li:not(:last-child) {
+    flex: none;
   }
   .crumbs :global(.sep) {
     color: var(--text-faint);

@@ -129,11 +129,20 @@ async function readBody(res) {
   return type.includes('json') ? res.json() : res.text();
 }
 
+let reachability = null;
+/** Register a handler told whether each request reached the server (offline notice). */
+export function onReachability(handler) {
+  reachability = handler;
+}
+
 async function doFetch(path, init) {
   try {
-    return await fetch(BASE + path, init);
+    const res = await fetch(BASE + path, init);
+    reachability?.(true);
+    return res;
   } catch (e) {
     if (e?.name === 'AbortError') throw e;
+    reachability?.(false);
     throw new ApiError(0, { title: 'Network error', detail: 'Could not reach the server. Check your connection and try again.' });
   }
 }

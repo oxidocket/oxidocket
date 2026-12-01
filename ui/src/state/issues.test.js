@@ -23,6 +23,19 @@ describe('failToast', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
+  it('offers Retry when trying again may work, and runs it', () => {
+    const spy = vi.spyOn(toast, 'error').mockImplementation(() => 0);
+    const retry = vi.fn();
+    failToast("OXI-1 wasn't updated", { status: 0, message: 'Could not reach the server.' }, retry);
+    const [, opts] = spy.mock.calls[0];
+    expect(opts.action.label).toBe('Retry');
+    opts.action.run();
+    expect(retry).toHaveBeenCalled();
+    // A refusal would fail the same way again: no Retry.
+    failToast("OXI-1 wasn't updated", { status: 422, fieldErrors: { summary: ['is too long'] } }, retry);
+    expect(spy.mock.calls[1]).toHaveLength(1);
+  });
+
   it('capitalises server fragments', () => {
     expect(errorText({ message: 'a project must keep at least one admin' })).toBe('A project must keep at least one admin');
   });
