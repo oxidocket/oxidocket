@@ -239,8 +239,8 @@ OxiDocket does not implement it. Options evaluated (November 2026):
 | Option | Age / adoption | Verdict |
 |--------|----------------|---------|
 | **`samael` 0.0.22** + `xmlsec` feature | since 2020, ≈1M downloads; verification is done by **libxmlsec1**, the reference XML-DSig implementation also used by python3-saml/xmlsec and many SPs | **chosen** |
-| `saml-rs`, `risaml`, `saml` (pure Rust) | first published June–Nov 2026, weeks of history, forks of each other | too young for a security boundary |
-| `bergshamra` / `xml-sec` (pure-Rust XML-DSig) | Feb / Nov 2026; `xml-sec` fails the 7-day age gate | promising, revisit later |
+| `saml-rs`, `risaml` (a fork of saml-rs), `saml` (pure Rust) | first published 2026-06-14, 2026-09-24 and 2026-05-28 respectively; months of history | too young for a security boundary |
+| `bergshamra` / `xml-sec` (pure-Rust XML-DSig) | first published 2026-02-22 / 2026; the current `xml-sec` 0.7.0 (2026-11-26) fails the 7-day age gate | promising, revisit later |
 
 How we use samael safely:
 
@@ -259,8 +259,10 @@ memory-safety CVEs over the years, and they need system packages to build
 and run:
 
 * **Debian/Ubuntu build:** `pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang`
-* **Debian runtime (slim):** `libxmlsec1t64-openssl libxml2 libssl3t64` (trixie names). This adds ≈5 MB.
-  Verified: samael builds and runs in `rust:1-slim-trixie` (arm64).
+* **Debian runtime (slim):** `libxmlsec1t64-openssl libxml2 libssl3t64` (trixie names).
+  Verified: the crate builds in `rust:1-slim-trixie` (arm64, libxmlsec1 1.2.41) and
+  the SAML unit tests (valid, unsigned, tampered, foreign key, SHA-1, wrapping,
+  audience, destination, time) pass there as well as on macOS (libxmlsec1 1.3.13).
 * **macOS:** `brew install libxmlsec1`. `.cargo/config.toml` puts
   Homebrew's libxml2 first on the macOS link path. Without that, the binary
   links the SDK's older `/usr/lib/libxml2` next to the Homebrew one that
@@ -269,6 +271,10 @@ and run:
   choice; use a slim glibc base such as `debian:trixie-slim` or
   `gcr.io/distroless/cc` plus the libraries above.
 
+Advisory check (OSV/RustSec, 2026-11-30): no advisories for `samael`, `libxml`,
+`openidconnect`, `ldap3` or `chacha20poly1305`. libxml2/libxmlsec1 themselves
+are patched through the base image; rebuild images regularly.
+
 We judge this the most secure option available today: a mature, widely
 deployed verifier behind a narrow, well-tested interface. Swapping in a
 pure-Rust verifier later only touches `sso::saml::verify_response`.
@@ -276,13 +282,27 @@ pure-Rust verifier later only touches `sso::saml::verify_response`.
 ## Local development and live verification
 
 ```sh
-ruby scripts/sso_dev.rb up      # OpenLDAP (11389 StartTLS, 11636 LDAPS) + Keycloak (127.0.0.1:18180)
-# run OxiDocket on http://localhost:8104 with OXIDOCKET_SECRET_KEY set, then:
-OXIDOCKET_ADMIN_TOKEN=odk_… ruby scripts/sso_dev.rb configure   # creates/updates 4 providers
+ruby scripts/sso_dev.rb up                  # OpenLDAP (11389 StartTLS, 11636 LDAPS) + Keycloak (127.0.0.1:18180)
+eval "$(ruby scripts/sso_dev.rb serve)"     # in a second terminal: OxiDocket on :8104 (DB oxidocket_sso)
+OXIDOCKET_ADMIN_TOKEN=$(ruby scripts/sso_dev.rb token) ruby scripts/sso_dev.rb configure
 eval "$(ruby scripts/sso_dev.rb env)"
-cargo test --test sso_live -- --include-ignored                 # live LDAP + OIDC discovery
+cargo test --test sso_live -- --include-ignored   # live LDAP (StartTLS, LDAPS, CA check) + OIDC discovery
 ruby scripts/sso_dev.rb down
 ```
+
+Browser check (Chromium and WebKit, both done for this release). Open
+`http://localhost:8104/api/v1/auth/<kind>/<provider id>/login?return_to=/api/v1/admin/auth-settings`
+in a fresh browser profile and sign in at Keycloak:
+
+| Flow | Account | Expected |
+|------|---------|----------|
+| OIDC | carol / carol-pw | lands on `/api/v1/admin/auth-settings` with 200 JSON (carol provisioned, admin via `oxi-admins`) |
+| SAML | dave / dave-pw | lands there with 403 (signed in, not admin); after adding dave to `oxi-admins` in Keycloak, 200 |
+| SAML after an OIDC login as carol (same Keycloak session) | — | `/login?sso_error=email_conflict` (carol already belongs to the OIDC provider) |
+
+LDAP is checked with curl:
+`curl -i -H 'content-type: application/json' -d '{"username":"alice","password":"alice-pw"}' http://localhost:8104/api/v1/auth/ldap/<id>/login`
+returns 200, `Set-Cookie: oxidocket_session=…`, and `is_admin: true`.
 
 Keycloak runs on `127.0.0.1` and OxiDocket on `localhost`. These are
 different sites, so a browser test really exercises the cross-site POST

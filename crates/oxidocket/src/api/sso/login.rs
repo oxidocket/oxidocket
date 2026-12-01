@@ -221,6 +221,10 @@ async fn ldap_login(
         return Err(ApiError::not_found("identity provider"));
     };
     let login = body.username.trim().to_lowercase();
+    // Reject junk before it reaches the directory or the audit log.
+    if login.is_empty() || login.len() > ldap::MAX_USERNAME {
+        return Err(ApiError::Unauthenticated);
+    }
     if recent_failures(&state, &login).await? >= MAX_FAILURES {
         return Err(ApiError::RateLimited);
     }

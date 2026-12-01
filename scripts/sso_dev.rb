@@ -5,7 +5,9 @@
 # OpenLDAP (plain, StartTLS and LDAPS) and Keycloak (OIDC + SAML).
 #
 #   ruby scripts/sso_dev.rb up          # start + configure both IdPs
-#   ruby scripts/sso_dev.rb configure   # create the providers in OxiDocket
+#   ruby scripts/sso_dev.rb serve       # print the env to run OxiDocket for this setup
+#   ruby scripts/sso_dev.rb token       # mint an admin API token (dev DB, via psql)
+#   ruby scripts/sso_dev.rb configure   # create/update the providers in OxiDocket
 #   ruby scripts/sso_dev.rb env         # print env vars for the live tests
 #   ruby scripts/sso_dev.rb status
 #   ruby scripts/sso_dev.rb down        # remove the containers
@@ -337,9 +339,41 @@ def configure_oxidocket
   end
 end
 
+DEV_DB = "postgres://oxidocket:oxidocket@localhost/oxidocket_sso"
+
+def print_serve
+  FileUtils.mkdir_p(DIR)
+  key_file = File.join(DIR, "secret.key")
+  File.write(key_file, [Random.urandom(32)].pack("m0")) unless File.exist?(key_file)
+  puts <<~SH
+    # createdb -h localhost -U oxidocket oxidocket_sso   (once)
+    export OXIDOCKET_DATABASE_URL=#{DEV_DB}
+    export OXIDOCKET_LISTEN=127.0.0.1:#{URI(APP_URL).port}
+    export OXIDOCKET_PUBLIC_URL=#{APP_URL}
+    export OXIDOCKET_SECRET_KEY=$(cat #{key_file})
+    export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please-123'
+    export OXIDOCKET_LOG_FORMAT=pretty
+    cargo run -- serve
+  SH
+end
+
+# Dev only: there is no token endpoint on this branch yet, so insert a
+# personal access token for the bootstrap admin directly (hash-only, as the
+# server stores it).
+def mint_token
+  db = ENV.fetch("OXIDOCKET_DATABASE_URL", DEV_DB)
+  raw = "odk_#{[Random.urandom(32)].pack('m0').tr('+/', '-_').delete('=')}"
+  hash = OpenSSL::Digest::SHA256.hexdigest(raw)
+  sql = "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix) " \
+        "SELECT gen_random_uuid(), id, 'sso-dev', decode('#{hash}', 'hex'), '#{raw[0, 8]}' " \
+        "FROM users WHERE username = 'admin'"
+  out = IO.popen(["psql", "-qAt", db, "-c", sql], err: %i[child out], &:read)
+  abort("psql failed: #{out}") unless $?.success?
+  puts raw
+end
+
 def print_env
   puts <<~ENV
-    export SSO_LIVE=1
     export SSO_LDAP_URL=ldap://localhost:#{LDAP_PORT}
     export SSO_LDAPS_URL=ldaps://localhost:#{LDAPS_PORT}
     export SSO_LDAP_CA=#{File.join(DIR, 'certs', 'ca.crt')}
@@ -356,6 +390,8 @@ when "up"
   puts "\nUp. Next: start OxiDocket on #{APP_URL}, then `ruby scripts/sso_dev.rb configure`."
 when "configure" then configure_oxidocket
 when "env" then print_env
+when "serve" then print_serve
+when "token" then mint_token
 when "status" then sh("podman", "ps", "-a", "--filter", "name=#{PREFIX}")
 when "down"
   [LDAP_NAME, KC_NAME].each { |n| sh("podman", "rm", "-f", n, allow_fail: true) }

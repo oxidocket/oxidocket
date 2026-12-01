@@ -1,5 +1,5 @@
-//! Live identity-provider tests. Skipped unless `SSO_LIVE=1`; start the
-//! servers first:
+//! Live identity-provider tests, `#[ignore]`d by default. Start the servers
+//! and run them explicitly:
 //!
 //! ```sh
 //! ruby scripts/sso_dev.rb up
@@ -77,19 +77,19 @@ async fn check_directory(config: &LdapConfig) {
 }
 
 #[tokio::test]
-#[ignore = "needs live IdPs: SSO_LIVE=1 (scripts/sso_dev.rb)"]
+#[ignore = "needs live IdPs: ruby scripts/sso_dev.rb up"]
 async fn ldap_starttls_login_groups_and_injection() {
     check_directory(&ldap_config(&env("SSO_LDAP_URL"), true)).await;
 }
 
 #[tokio::test]
-#[ignore = "needs live IdPs: SSO_LIVE=1 (scripts/sso_dev.rb)"]
+#[ignore = "needs live IdPs: ruby scripts/sso_dev.rb up"]
 async fn ldaps_login_groups_and_injection() {
     check_directory(&ldap_config(&env("SSO_LDAPS_URL"), false)).await;
 }
 
 #[tokio::test]
-#[ignore = "needs live IdPs: SSO_LIVE=1 (scripts/sso_dev.rb)"]
+#[ignore = "needs live IdPs: ruby scripts/sso_dev.rb up"]
 async fn ldap_tls_rejects_an_untrusted_server_certificate() {
     let mut config = ldap_config(&env("SSO_LDAPS_URL"), false);
     config.ca_certificate = None; // system roots do not include the dev CA
@@ -100,7 +100,7 @@ async fn ldap_tls_rejects_an_untrusted_server_certificate() {
 }
 
 #[tokio::test]
-#[ignore = "needs live IdPs: SSO_LIVE=1 (scripts/sso_dev.rb)"]
+#[ignore = "needs live IdPs: ruby scripts/sso_dev.rb up"]
 async fn oidc_discovery_and_authorization_url() {
     let config: OidcConfig = serde_json::from_value(json!({
         "issuer_url": env("SSO_OIDC_ISSUER"), "client_id": "oxidocket",

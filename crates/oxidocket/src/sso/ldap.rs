@@ -21,7 +21,8 @@ use utoipa::ToSchema;
 use super::{Errors, ExternalIdentity, Mapping, dedup};
 
 pub const BIND_PASSWORD: &str = "bind_password";
-const MAX_USERNAME: usize = 256;
+/// Longest login name accepted (longer input is rejected before any I/O).
+pub const MAX_USERNAME: usize = 256;
 const MAX_PASSWORD: usize = 1024;
 
 /// LDAP provider settings.

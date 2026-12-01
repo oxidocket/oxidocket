@@ -120,6 +120,9 @@ pub async fn resolve_user(
                     && ident.email_verified
                     && existing.auth_source == "local" =>
             {
+                if !existing.is_active {
+                    return Ok(Err(LoginError::Inactive));
+                }
                 sqlx::query(
                     "UPDATE users SET auth_source = $2, external_id = $3, updated_at = now() WHERE id = $1",
                 )

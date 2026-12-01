@@ -426,6 +426,21 @@ async fn ldap_login_rejects_empty_passwords_and_rate_limits(pool: PgPool) {
         .send()
         .await
         .assert_status(429);
+    // Oversized usernames are refused without touching the audit log.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    app.post(&url)
+        .json(json!({ "username": "x".repeat(5000), "password": "pw" }))
+        .send()
+        .await
+        .assert_status(401);
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(before, after);
     // Other usernames are unaffected (the directory is unreachable: 500).
     app.post(&url)
         .json(json!({ "username": "bob", "password": "" }))
