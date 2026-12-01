@@ -21,7 +21,7 @@
   import { live } from '../../state/live.svelte.js';
   import { THEME_META } from '../../state/theme.svelte.js';
   import { conflictOf, fetchSettings, saveSettings, setMaintenance } from './lib/adminApi.js';
-  import { conflictRows, fieldErrors, hiddenFieldErrors, isoToLocal, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
+  import { conflictRows, currentErrors, fieldErrors, hiddenFieldErrors, isoToLocal, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
   import { untrack } from 'svelte';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
@@ -40,8 +40,8 @@
     { id: 'domains', label: 'Some email domains', body: 'Only addresses at the domains you list.' },
   ];
   const VISIBILITY = [
-    { id: 'private', label: 'Private', body: 'Only project members can see it.' },
-    { id: 'internal', label: 'Internal', body: 'Everyone signed in can see it.' },
+    { id: 'private', label: 'Members only', body: 'Only project members can see it.' },
+    { id: 'internal', label: 'Everyone signed in', body: 'Anyone with an account here can see it.' },
   ];
 
   let base = $state.raw(null);
@@ -75,9 +75,12 @@
 
   const patch = $derived(form && base ? toPatch(form, base) : {});
   const dirty = $derived(Object.keys(patch).length > 0);
-  const err = (path) => errors.byField[path];
+  // The form as the server rejected it: an error clears once its field changes.
+  let rejected = $state.raw(null);
+  const shownErrors = $derived(form ? currentErrors(errors.byField, rejected, form) : errors.byField);
+  const err = (path) => shownErrors[path];
   // Errors with no visible field to sit on (unknown keys, hidden sections) go in a summary.
-  const unplaced = $derived(form ? [...errors.other, ...hiddenFieldErrors(errors.byField, form)] : errors.other);
+  const unplaced = $derived(form ? [...errors.other, ...hiddenFieldErrors(shownErrors, form)] : errors.other);
 
   // Someone else saved meanwhile: refresh silently, or flag it if we have edits.
   $effect(() =>
@@ -142,6 +145,7 @@
       } else if (e instanceof ApiError && e.status === 422) {
         conflict = null;
         errors = fieldErrors(e.fieldErrors);
+        rejected = $state.snapshot(form);
         focusFirstInvalid(formEl);
       } else if (e?.status !== 401) {
         // (A 401 means the session ended: the app takes you to sign-in, no toast needed.)
@@ -282,7 +286,7 @@
     <section class="panel sec" id="branding" aria-labelledby="h-branding">
       <div class="sec-head">
         <h3 id="h-branding">Name and look</h3>
-        <p>How this OxiDocket introduces itself on the sign-in page, in the sidebar and in browser tabs.</p>
+        <p>How this instance introduces itself on the sign-in page, in the sidebar and in browser tabs.</p>
       </div>
       <div class="two">
         <div class="stack">
@@ -466,7 +470,7 @@
       </label>
       {@render fieldError('maintenance.enabled')}
       <div class="two maint-fields">
-        <Textarea label="Message for users" bind:value={form.maintenance.message} error={err('maintenance.message')} rows={2} optional maxlength={1000} placeholder="We're upgrading OxiDocket. Changes are paused; you can keep reading." />
+        <Textarea label="Message for users" bind:value={form.maintenance.message} error={err('maintenance.message')} rows={2} optional maxlength={1000} placeholder={`We're upgrading ${base?.instance_name || 'the site'}. Changes are paused; you can keep reading.`} />
         <Input
           type="datetime-local"
           label="Expected end"

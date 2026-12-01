@@ -133,6 +133,35 @@ export function fieldErrors(errors = {}) {
   return { byField, other };
 }
 
+/** The form value behind an error path (`banner.expires_at` -> the "Hide after" input). */
+function fieldValue(f, path) {
+  const map = {
+    'banner.message': f.banner.message,
+    'banner.severity': f.banner.severity,
+    'banner.expires_at': f.banner.expires,
+    'signup.mode': [f.signup_source, f.signup.mode],
+    'signup.allowed_domains': f.signup.domains,
+    session_ttl_hours: [f.ttl_source, f.session_ttl_hours],
+    'maintenance.enabled': f.maintenance.enabled,
+    'maintenance.message': f.maintenance.message,
+    'maintenance.expected_end_at': f.maintenance.end,
+  };
+  return JSON.stringify(path in map ? map[path] : f[path]);
+}
+
+/** A section switched off makes its fields' errors moot (nothing of it is saved). */
+const switchedOff = (path, f) => (path.startsWith('banner.') && !f.banner_on) || (path.startsWith('maintenance.') && path !== 'maintenance.enabled' && !f.maintenance.enabled);
+
+/**
+ * The errors that still apply: a field's error goes away as soon as its
+ * value differs from the one the server rejected (`atSave`), or its section
+ * is switched off.
+ */
+export function currentErrors(byField, atSave, now) {
+  if (!atSave) return byField;
+  return Object.fromEntries(Object.entries(byField).filter(([path]) => !switchedOff(path, now) && fieldValue(atSave, path) === fieldValue(now, path)));
+}
+
 /** Is a field on screen for this form state? (Nested fields hide with their section.) */
 function shown(path, f) {
   if (path.startsWith('banner.')) return f.banner_on;
@@ -152,6 +181,9 @@ const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const clip = (s, n = 60) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
+/** Project visibility as the project dialogs say it. */
+export const VISIBILITY_LABELS = { private: 'Members only', internal: 'Everyone signed in' };
+
 const quoted = (s) => (s ? `“${clip(s)}”` : '');
 const SIGNUP_MODES = { off: 'Off', open: 'Open to anyone', domains: 'Some email domains' };
 
@@ -161,8 +193,9 @@ export function describeValue(key, v) {
     case 'logo_url':
       return v || 'None';
     case 'default_theme':
-    case 'default_project_visibility':
       return cap(v);
+    case 'default_project_visibility':
+      return VISIBILITY_LABELS[v] ?? cap(v);
     case 'banner':
       return v ? `${cap(v.severity)}: ${quoted(v.message)}${v.expires_at ? ` until ${when(v.expires_at)}` : ''}` : 'No banner';
     case 'signup':
@@ -215,6 +248,22 @@ export function describeField(path, v) {
     default:
       return String(v ?? '');
   }
+}
+
+/** A known setting or nested field (`signup.mode`) by name, or null. */
+export function settingLabel(path) {
+  return (path.includes('.') ? NESTED_LABELS[path] : KEY_LABELS[path]) ?? null;
+}
+
+/**
+ * A known setting or nested field described in words, or null when unknown.
+ * A nested field whose setting is unset reads as that setting ('No banner').
+ */
+export function describeSetting(path, v, parentSet = true) {
+  const [key, field] = path.split('.');
+  if (!KEYS.includes(key) || (field && !NESTED[key]?.includes(field))) return null;
+  if (!field) return describeValue(key, v) || 'Not set';
+  return parentSet ? describeField(path, v) : describeValue(key, null);
 }
 
 /**

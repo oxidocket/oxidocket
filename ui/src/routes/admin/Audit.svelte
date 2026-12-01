@@ -2,6 +2,7 @@
   // The audit log as a timeline: filters in the URL, keyset paging as you
   // scroll, a human summary per entry with the raw record one click away, and
   // exports with exactly the same filters.
+  import { tick } from 'svelte';
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';
   import Select from '../../components/Select.svelte';
@@ -16,7 +17,7 @@
   import { filtersHref, isFiltered, parseFilters, apiParams } from './lib/filters.js';
   import { fetchPage } from './lib/adminApi.js';
   import { createPager, infinite } from './lib/pager.svelte.js';
-  import { actionOptions, actorName, AUDIT_FILTERS, exportHref } from './lib/audit.js';
+  import { actionOptions, actorName, AUDIT_FILTERS, exportHref, targetLabel, targetTitle } from './lib/audit.js';
   import { groupByDay } from './lib/text.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -26,6 +27,14 @@
   const filters = $derived(parseFilters(query, AUDIT_FILTERS));
   const filtered = $derived(isFiltered(filters, AUDIT_FILTERS));
   const setFilter = (patch) => navigate(filtersHref(PATH, { ...filters, ...patch }, AUDIT_FILTERS), { replace: true });
+  // Filtering from an entry replaces the list (and the clicked chip with it):
+  // keep keyboard focus on the filter field that now holds the value.
+  let filterBar = $state(null);
+  async function filterFrom(patch, field) {
+    setFilter(patch);
+    await tick();
+    filterBar?.querySelector(`[data-filter="${field}"] :is(input, select)`)?.focus();
+  }
   const clearAll = () => ((actor = ''), (targetId = ''), navigate(PATH, { replace: true }));
 
   let facets = $state({ actions: [], target_types: [] });
@@ -76,7 +85,6 @@
   // The local calendar date (date inputs and the filters are local days, not UTC).
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const targetLabel = (e) => (e.target_type === 'instance' ? 'Instance settings' : `${e.target_type} ${e.target_id.length > 12 ? e.target_id.slice(0, 8) + '…' : e.target_id}`);
 </script>
 
 <div class="adm-head">
@@ -89,11 +97,11 @@
   </div>
 </div>
 
-<div class="adm-filters" role="search" aria-label="Filter the audit log">
-  <div class="grow">
+<div class="adm-filters" role="search" aria-label="Filter the audit log" bind:this={filterBar}>
+  <div class="grow" data-filter="actor">
     <Input label="Who" bind:value={actor} placeholder="Username or user ID" leadingIcon="user" onkeydown={onEnter} onblur={commitText} spellcheck="false" autocapitalize="none" />
   </div>
-  <div class="mid">
+  <div class="mid" data-filter="action">
     <Select label="Action" value={filters.action} onchange={(e) => setFilter({ action: e.currentTarget.value })} options={actionOptions(facets.actions, filters.action)} />
   </div>
   <div class="narrow">
@@ -104,7 +112,7 @@
       options={[{ value: '', label: 'Anything' }, ...facets.target_types.map((t) => ({ value: t.value, label: `${t.value} (${t.count})` })), ...(filters.target_type && !facets.target_types.some((t) => t.value === filters.target_type) ? [{ value: filters.target_type, label: filters.target_type }] : [])]}
     />
   </div>
-  <div class="narrow">
+  <div class="narrow" data-filter="target">
     <Input label="Target ID" bind:value={targetId} placeholder="Exact ID" onkeydown={onEnter} onblur={commitText} spellcheck="false" class="mono-input" />
   </div>
   <div class="date">
@@ -145,14 +153,13 @@
             <li class="entry" class:open>
               <time datetime={e.at} title={formatDateTime(e.at)}>{time(e.at)}</time>
               <span class="who">
-                {#if e.actor}<Avatar user={e.actor} size={24} decorative />{:else}<span class="anon" aria-hidden="true"><Icon name="user" size={14} /></span>{/if}
+                {#if e.actor}<button type="button" class="who-btn" onclick={() => ((actor = e.actor.username), filterFrom({ actor: e.actor.username }, 'actor'))} aria-label="Show everything {actorName(e)} did" title="Show everything {actorName(e)} did"><Avatar user={e.actor} size={24} decorative /></button>{:else}<span class="anon" aria-hidden="true"><Icon name="user" size={14} /></span>{/if}
               </span>
               <div class="what">
                 <p class="summary">{e.summary}</p>
                 <div class="meta">
-                  <button type="button" class="chip mono" onclick={() => setFilter({ action: e.action })} title="Show only {e.action}">{e.action}</button>
-                  <button type="button" class="chip" onclick={() => ((targetId = e.target_id), setFilter({ target_type: e.target_type, target_id: e.target_id }))} title="Show everything about this {e.target_type}">{targetLabel(e)}</button>
-                  {#if e.actor}<button type="button" class="chip" onclick={() => ((actor = e.actor.username), setFilter({ actor: e.actor.username }))} title="Show everything {actorName(e)} did">by {actorName(e)}</button>{/if}
+                  <button type="button" class="chip mono" onclick={() => filterFrom({ action: e.action }, 'action')} title="Show only {e.action}">{e.action}</button>
+                  <button type="button" class="chip" onclick={() => ((targetId = e.target_id), filterFrom({ target_type: e.target_type, target_id: e.target_id }, 'target'))} title={targetTitle(e)}>{targetLabel(e)}</button>
                   {#if e.data?.ip}<span class="ip mono">{e.data.ip}</span>{/if}
                 </div>
                 {#if open}
@@ -262,6 +269,18 @@
   }
   .who {
     padding-top: 1px;
+  }
+  .who-btn {
+    display: block;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    cursor: pointer;
+  }
+  .who-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .anon {
     display: grid;

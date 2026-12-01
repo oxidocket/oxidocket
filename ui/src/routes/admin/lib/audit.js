@@ -41,6 +41,70 @@ export function exportHref(filters, format) {
   return `${BASE}/admin/audit/export?${p}`;
 }
 
+const TYPE_NAMES = {
+  board: 'Board',
+  sprint: 'Sprint',
+  saved_filter: 'Filter',
+  api_token: 'API token',
+  auth_provider: 'Sign-in provider',
+  issue: 'Issue',
+  comment: 'Comment on',
+  issue_type: 'Issue type',
+  workflow: 'Status',
+  session: 'Session',
+  job: 'Job',
+  import: 'Import',
+  export: 'Export',
+};
+
+// Kinds the server resolves names for (mirrors TARGET_NAMES in audit.rs, plus people).
+const NAMED = new Set(['user', 'project', 'board', 'sprint', 'saved_filter', 'api_token', 'auth_provider', 'issue', 'comment', 'issue_type', 'workflow']);
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// "API token" keeps its capitals mid-sentence; other kinds go lower case.
+const midSentence = (kind) => (/^[A-Z]{2}/.test(kind) ? kind : kind.charAt(0).toLowerCase() + kind.slice(1));
+
+// One-of-a-kind targets: [chip, as a sentence's object].
+const SINGLETONS = { instance: ['Instance settings', 'the instance settings'], audit_log: ['Audit log', 'the audit log'] };
+
+/** A target type as a noun mid-sentence ("status", "API token", "account"). */
+function noun(type) {
+  const own = { user: 'account', project: 'project', comment: 'comment' }[type];
+  return own ?? midSentence(TYPE_NAMES[type] ?? type.replace(/_/g, ' '));
+}
+
+/** “name”, with quotes inside turned single (as the server's sentences do). */
+const quoted = (name) => `“${String(name).replace(/“/g, '‘').replace(/”/g, '’')}”`;
+
+/**
+ * The target chip's text: the name at the time (prefixed with its kind,
+ * except for people and projects, whose names say what they are) and its
+ * name now if renamed since; without a name, its kind and the end of its id
+ * (a UUIDv7 starts with its creation time, so the end tells items apart).
+ */
+export function targetLabel(e) {
+  if (SINGLETONS[e.target_type]) return SINGLETONS[e.target_type][0];
+  // Workflow edits target the project (its id), not one status.
+  if (e.action === 'workflow.updated') return e.project_key ? `Workflow of ${e.project_key}` : 'Workflow';
+  const kind = TYPE_NAMES[e.target_type];
+  if (e.target_name) {
+    const name = kind && e.target_type !== 'project' ? `${kind}: ${e.target_name}` : e.target_name;
+    return e.target_current_name ? `${name} (now ${quoted(e.target_current_name)})` : name;
+  }
+  const what = kind ?? e.target_type.replace(/_/g, ' ');
+  if (!UUID.test(e.target_id)) return e.target_type === 'user' ? 'Unknown account' : `${what} ${e.target_id}`;
+  const id = e.target_id.slice(-8);
+  // Only named kinds lose their name by being deleted; the rest never have one.
+  return NAMED.has(e.target_type) ? `Deleted ${midSentence(what)} ${id}` : `${what} ${id}`;
+}
+
+/** The target chip's tooltip: what clicking it filters by, with the full id. */
+export function targetTitle(e) {
+  if (SINGLETONS[e.target_type]) return `Show everything about ${SINGLETONS[e.target_type][1]}`;
+  const id = UUID.test(e.target_id) ? ` (id ${e.target_id})` : '';
+  return `Show everything about this ${noun(e.target_type)}${id}`;
+}
+
 /** The actor's name for display: a user, or who acted when no user did. */
 export function actorName(entry) {
   if (entry.actor) return entry.actor.display_name || entry.actor.username;

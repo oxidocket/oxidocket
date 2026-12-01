@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, plainText, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -59,21 +59,25 @@ describe('plan review', () => {
     expect(groups[0].title).toBe('Review before applying');
   });
 
-  it('shows the settings diff as before and after, nested keys flattened', () => {
-    const rows = settingsRows({
-      instance_name: { before: 'OxiDocket', after: 'Acme Tracker' },
-      signup: { before: null, after: { mode: 'open', allowed_domains: [] } },
-      session_ttl_hours: { before: 24, after: 2000 },
-      banner: { before: null, after: { text: 'Welcome', severity: 'info' } },
-    });
-    expect(rows).toEqual([
-      { key: 'banner.severity', label: 'Banner › severity', before: 'none', after: 'info', risky: true },
-      { key: 'banner.text', label: 'Banner › text', before: 'none', after: 'Welcome', risky: true },
-      { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
-      { key: 'session_ttl_hours', label: 'Session ttl hours', before: '24', after: '2000', risky: true },
-      { key: 'signup.mode', label: 'Signup › mode', before: 'none', after: 'open', risky: true },
-    ]);
+it('shows the settings diff in words, nested settings one field at a time', () => {
+  const rows = settingsRows({
+    instance_name: { before: 'OxiDocket', after: 'Acme Tracker' },
+    signup: { before: { mode: 'open', allowed_domains: [] }, after: { mode: 'off', allowed_domains: [] } },
+    session_ttl_hours: { before: 24, after: 2000 },
+    banner: { before: null, after: { message: '**Welcome**', severity: 'info' } },
+    default_project_visibility: { before: 'private', after: 'internal' },
+    future_thing: { before: null, after: { a_b: 1 } },
   });
+  expect(rows).toEqual([
+    { key: 'banner.message', label: 'Banner message', before: 'No banner', after: '“Welcome”', risky: true },
+    { key: 'banner.severity', label: 'Banner severity', before: 'No banner', after: 'Info', risky: true },
+    { key: 'default_project_visibility', label: 'New project visibility', before: 'Members only', after: 'Everyone signed in', risky: false },
+    { key: 'future_thing.a_b', label: 'Future thing › a b', before: 'none', after: '1', risky: false },
+    { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
+    { key: 'session_ttl_hours', label: 'Session length', before: '24 hours', after: '2000 hours', risky: true },
+    { key: 'signup.mode', label: 'Who can sign up', before: 'Open to anyone', after: 'Off', risky: true },
+  ]);
+});
 
   it('sums up what happens to people', () => {
     const s = userSummary([
@@ -229,6 +233,13 @@ describe('plain language', () => {
   it('turns API instructions into what to do in the review', () => {
     expect(plainMessage('users.ndjson (root): matches the administrator account root by username: confirm with user_mapping (map it to that account, or "create" a placeholder instead), since the import would attribute work to an administrator')).toBe('Matches the administrator account root by username: choose whether this is the same person, since the import would attribute work to an administrator.');
     expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
+    // Markdown from a banner reads as plain text; notes end as sentences.
+    expect(plainMessage('the archived settings show an info banner to every user: “Hello **all**, see `docs`”')).toBe('The archived settings show an info banner to every user: “Hello all, see docs”.');
+    expect(plainText('Hello **all**')).toBe('Hello all');
+    expect(plainText('__Bold__ start and **two words** end')).toBe('Bold start and two words end');
+    // Underscores inside names are not markup.
+    expect(plainText('see snake__case__name and a_b_c')).toBe('see snake__case__name and a_b_c');
+    expect(plainText('a lone ** stays')).toBe('a lone ** stays');
     expect(plainMessage('project OXI: the key OXI is already in use here; choose a new key (option project_key or project_keys)')).toBe('Project OXI: the key OXI is already in use here; choose a new key.');
   });
   it('words the username-only and email checks without option names', () => {

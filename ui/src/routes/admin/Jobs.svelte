@@ -15,7 +15,7 @@
   import { apiParams, filtersHref, isFiltered, parseFilters } from './lib/filters.js';
   import { fetchPage } from './lib/adminApi.js';
   import { createPager, infinite, poll } from './lib/pager.svelte.js';
-  import { canCancel, canRetry, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './lib/jobs.js';
+  import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './lib/jobs.js';
   import { formatCount, formatDuration } from './lib/text.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -76,7 +76,7 @@
     try {
       const updated = await api.post(`/admin/jobs/${encodeURIComponent(job.id)}/${action}`);
       pager.update((j) => (j.id === updated.id ? updated : j));
-      toast.success(action === 'retry' ? `Queued ${job.kind} to run again` : `Cancelled ${job.kind}`);
+      toast.success(action === 'retry' ? `Queued “${jobKind(job)}” to run again` : `Cancelled “${jobKind(job)}”`);
       loadStats();
       return updated;
     } catch (e) {
@@ -116,7 +116,7 @@
 {#if unhandled.length}
   <div class="adm-note warn unhandled" role="note">
     <Icon name="alert" size={16} />
-    <span>This server version can't run {unhandled.map((k) => k.kind).join(', ')}. Those jobs wait until a server that can picks them up, or until you cancel them.</span>
+    <span>This server version can't run {unhandled.map((k) => jobKind(k)).join(', ')}. Those jobs wait until a server that can picks them up, or until you cancel them.</span>
   </div>
 {/if}
 
@@ -128,7 +128,7 @@
     {/each}
   </div>
   <div class="kind">
-    <Select label="Kind" hideLabel value={filters.kind} onchange={(e) => setFilter({ kind: e.currentTarget.value })} options={[{ value: '', label: 'Every kind' }, ...kinds.map((k) => ({ value: k.kind, label: `${k.kind} (${k.total})` })), ...(filters.kind && !kinds.some((k) => k.kind === filters.kind) ? [{ value: filters.kind, label: filters.kind }] : [])]} />
+    <Select label="Kind" hideLabel value={filters.kind} onchange={(e) => setFilter({ kind: e.currentTarget.value })} options={[{ value: '', label: 'Every kind' }, ...kinds.map((k) => ({ value: k.kind, label: `${jobKind(k)} (${k.total})` })), ...(filters.kind && !kinds.some((k) => k.kind === filters.kind) ? [{ value: filters.kind, label: filters.kind }] : [])]} />
   </div>
 </div>
 
@@ -157,8 +157,7 @@
         <tr>
           <th scope="col">Job</th>
           <th scope="col">Status</th>
-          <th scope="col">Progress</th>
-          <th scope="col" class="num hide-sm">Attempts</th>
+          <th scope="col" class="hide-md">Progress</th>
           <th scope="col" class="hide-sm">Created</th>
           <th scope="col" class="actions"><span class="visually-hidden">Actions</span></th>
         </tr>
@@ -166,29 +165,32 @@
       <tbody>
         {#each pager.state.items as j (j.id)}
           {@const pct = progressPercent(j)}
+          {@const st = jobState(j, clock)}
           <tr class:selected={openId === j.id}>
-            <td>
-              <a class="adm-rowlink mono" href={href(filters, { job: j.id })}>{j.kind}</a>
-              <span class="adm-sub">{j.creator ? `by ${j.creator.display_name || j.creator.username} · ` : ''}<span class="mono">{j.id.slice(0, 8)}</span></span>
+            <td class="kind">
+              <a class="adm-rowlink" href={href(filters, { job: j.id })}>{jobKind(j)}</a>
+              <span class="adm-sub">
+                {j.creator ? `by ${j.creator.display_name || j.creator.username}` : 'System'}{j.attempts > 1 || j.status === 'failed' ? `, attempt ${j.attempts} of ${j.max_attempts}` : ''}
+              </span>
             </td>
-            <td><Lozenge tone={STATUS_META[j.status]?.tone ?? 'neutral'}>{STATUS_META[j.status]?.label ?? j.status}</Lozenge></td>
-            <td class="prog-cell">
+            <td>
+              <Lozenge tone={st.tone}>{st.label}</Lozenge>
+              {#if st.note}<span class="adm-sub">{st.note}</span>{/if}
+            </td>
+            <td class="prog-cell hide-md">
               {#if pct != null}
-                <div class="prog" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100" aria-label="{j.kind} progress">
+                <div class="prog" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100" aria-label="{jobKind(j)} progress">
                   <span class="bar {j.status}" style:width="{pct}%"></span>
                 </div>
                 <span class="pct">{pct}%</span>
-              {:else if j.status === 'queued' && new Date(j.run_at) > new Date()}
-                <span class="muted">Retries {relativeTime(j.run_at)}</span>
               {:else}
                 <span class="muted">–</span>
               {/if}
             </td>
-            <td class="num hide-sm" class:bad={j.status === 'failed'}>{j.attempts}/{j.max_attempts}</td>
             <td class="hide-sm nowrap" title={formatDateTime(j.created_at)}>{relativeTime(j.created_at)}</td>
             <td class="actions">
-              {#if canRetry(j)}<Button size="sm" icon="refresh" loading={busy === `${j.id}:retry`} onclick={() => act(j, 'retry')} aria-label="Retry {j.kind}">Retry</Button>{/if}
-              {#if canCancel(j)}<Button size="sm" variant="ghost" loading={busy === `${j.id}:cancel`} onclick={() => act(j, 'cancel')} aria-label="Cancel {j.kind}">Cancel</Button>{/if}
+              {#if canRetry(j)}<Button size="sm" icon="refresh" loading={busy === `${j.id}:retry`} onclick={() => act(j, 'retry')} aria-label="Retry {jobKind(j)}">Retry</Button>{/if}
+              {#if canCancel(j)}<Button size="sm" variant="ghost" loading={busy === `${j.id}:cancel`} onclick={() => act(j, 'cancel')} aria-label="Cancel {jobKind(j)}">Cancel</Button>{/if}
             </td>
           </tr>
         {/each}
@@ -319,6 +321,14 @@
     }
     .health > div:nth-child(n + 3) {
       border-top: 1px solid var(--border);
+    }
+  }
+  .kind {
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 1140px) {
+    .hide-md {
+      display: none;
     }
   }
   @media (max-width: 640px) {

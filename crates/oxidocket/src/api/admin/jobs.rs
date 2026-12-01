@@ -54,14 +54,62 @@ pub struct AdminJob {
     pub handler_registered: bool,
     /// What the state means and what an administrator can do.
     pub hint: String,
+    /// Whether `POST …/cancel` would succeed: queued, and not housekeeping.
+    pub cancellable: bool,
+    /// The kind in words ("Export"); the kind itself when it has none.
+    pub kind_label: String,
+}
+
+/// Job kinds in words: the one vocabulary for the jobs console and the
+/// audit log. Unknown kinds are shown as they are.
+pub fn kind_label(kind: &str) -> &str {
+    match kind {
+        "portability.export" => "Export",
+        "portability.import" => "Import",
+        crate::portability::CLEANUP_JOB => "Clean up expired archives",
+        "export.project" => "Project export",
+        other => other,
+    }
+}
+
+/// What a housekeeping job does. The server schedules these itself; they
+/// can't be cancelled (cancelling would leave expired data behind).
+fn housekeeping(kind: &str) -> Option<&'static str> {
+    (kind == crate::portability::CLEANUP_JOB)
+        .then_some("deletes expired export and import archives")
 }
 
 fn row_sql(where_clause: &str) -> String {
     format!("SELECT {JOB_COLUMNS}, run_at, locked_by, locked_until FROM jobs {where_clause}")
 }
 
+/// "in 30 s", "in 3 min", "in 2 h", "in 3 days" (the UI's wording).
+fn in_words(d: chrono::TimeDelta) -> String {
+    let s = d.num_seconds().max(0);
+    let round = |n: i64, unit: i64| (n + unit / 2) / unit;
+    let m = round(s, 60);
+    let h = round(m, 60);
+    if s < 60 {
+        format!("in {s} s")
+    } else if m < 60 {
+        format!("in {m} min")
+    } else if h < 48 {
+        format!("in {h} h")
+    } else {
+        format!("in {} days", round(h, 24))
+    }
+}
+
 fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     let j = &r.job;
+    if let (Some(what), "queued") = (housekeeping(&j.kind), j.status.as_str()) {
+        let when = if r.run_at > now {
+            "runs on its own schedule"
+        } else {
+            "runs as soon as a worker is free"
+        };
+        return format!("Housekeeping: {what}. It {when} and can't be cancelled.");
+    }
     if !registered {
         match j.status.as_str() {
             "queued" => {
@@ -81,13 +129,13 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     }
     match j.status.as_str() {
         "queued" if r.run_at > now && j.attempts > 0 => format!(
-            "Attempt {} of {} failed; waiting for the retry backoff until {}.",
+            "Attempt {} of {} failed; next attempt {}.",
             j.attempts,
             j.max_attempts,
-            r.run_at.to_rfc3339()
+            in_words(r.run_at - now)
         ),
         "queued" if r.run_at > now => {
-            format!("Scheduled to run at {}.", r.run_at.to_rfc3339())
+            format!("Scheduled to run {}.", in_words(r.run_at - now))
         }
         "queued" => "Waiting for a free worker. You can cancel it.".into(),
         "running" if r.locked_until.is_some_and(|t| t < now) => {
@@ -123,6 +171,8 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
             let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
             AdminJob {
                 hint: hint(&r, registered, now),
+                cancellable: r.job.status == "queued" && housekeeping(&r.job.kind).is_none(),
+                kind_label: kind_label(&r.job.kind).to_owned(),
                 creator: r.job.created_by.and_then(|id| refs.get(&id).cloned()),
                 handler_registered: registered,
                 run_at: r.run_at,
@@ -314,7 +364,7 @@ async fn retry_job(
     responses(
         (status = 200, body = AdminJob),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-        (status = 409, body = Problem, description = "The job is not queued"),
+        (status = 409, body = Problem, description = "The job is not queued, or is housekeeping"),
     )
 )]
 async fn cancel_job(
@@ -323,6 +373,15 @@ async fn cancel_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     let mut tx = state.db.begin().await?;
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(what) = kind.as_deref().and_then(housekeeping) {
+        return Err(ApiError::conflict(format!(
+            "this is a housekeeping job that {what}; it can't be cancelled"
+        )));
+    }
     if !jobs::cancel(&mut *tx, id).await? {
         let status = status_of(&state, id).await?;
         let why = if status == "running" {
@@ -348,6 +407,8 @@ async fn cancel_job(
 #[derive(Debug, Default, Serialize, ToSchema)]
 pub struct KindStats {
     pub kind: String,
+    /// The kind in words, as on each job.
+    pub kind_label: String,
     /// Count per status (every status present, possibly 0).
     pub by_status: BTreeMap<String, i64>,
     pub total: i64,
@@ -385,6 +446,7 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
         *by_status.entry(status.clone()).or_default() += n;
         let k = by_kind.entry(kind.clone()).or_insert_with(|| KindStats {
             handler_registered: state.jobs.kinds().any(|r| *r == kind),
+            kind_label: kind_label(&kind).to_owned(),
             kind,
             by_status: zeroed(),
             total: 0,
@@ -429,4 +491,20 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_job))
         .routes(routes!(retry_job))
         .routes(routes!(cancel_job))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::in_words;
+
+    #[test]
+    fn waits_read_as_relative_times() {
+        assert_eq!(in_words(TimeDelta::seconds(30)), "in 30 s");
+        assert_eq!(in_words(TimeDelta::seconds(170)), "in 3 min");
+        assert_eq!(in_words(TimeDelta::hours(24)), "in 24 h");
+        assert_eq!(in_words(TimeDelta::days(3)), "in 3 days");
+        assert_eq!(in_words(TimeDelta::seconds(-5)), "in 0 s");
+    }
 }

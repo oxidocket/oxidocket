@@ -21,18 +21,18 @@
 
 <div class="data">
   <header>
-    <h1 tabindex="-1">Import &amp; export</h1>
+    <h2 class="title">Import &amp; export</h2>
     <p class="lede">Your data is yours: export it in an open format, and bring archives or Jira projects in. Imports run a dry run first, so you see exactly what will happen before anything is written.</p>
   </header>
 
   <section class="card" aria-labelledby="import-h" id="import">
-    <h2 id="import-h"><Icon name="download" size={18} />Import</h2>
+    <h3 id="import-h"><Icon name="download" size={18} />Import</h3>
     <ImportWizard {importId} jobId={query.job ?? null} {go} />
   </section>
 
   {#if !importId}
     <section class="card" aria-labelledby="export-h" id="export">
-      <h2 id="export-h"><Icon name="server" size={18} />Export the whole instance</h2>
+      <h3 id="export-h"><Icon name="server" size={18} />Export the whole instance</h3>
       <p class="lede">Every user, project, issue and saved filter, the instance settings and the sign-in providers (without their secrets). A logical backup you can restore here or on another server. To export one project, use the Export section of its settings.</p>
       <ExportPanel
         storageKey="instance"
@@ -49,12 +49,9 @@
     display: grid;
     gap: var(--space-5);
   }
-  h1 {
+  .title {
     margin: 0;
     font-size: var(--text-2xl);
-  }
-  h1:focus {
-    outline: none;
   }
   .lede {
     margin: var(--space-1) 0 0;
@@ -69,7 +66,7 @@
     border-radius: var(--radius-lg);
     background: var(--surface);
   }
-  .card h2 {
+  .card h3 {
     display: flex;
     align-items: center;
     gap: var(--space-2);

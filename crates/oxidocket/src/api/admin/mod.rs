@@ -11,6 +11,7 @@
 //! * Every change is audited in the same transaction.
 
 mod audit;
+mod audit_text;
 mod jobs;
 mod sessions;
 mod settings;

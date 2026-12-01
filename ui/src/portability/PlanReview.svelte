@@ -93,7 +93,7 @@
 
   {#if todo.keys.length}
     <section aria-labelledby="pr-projects">
-      <h4 id="pr-projects">Projects</h4>
+      <h5 id="pr-projects">Projects</h5>
       <table class="projects">
         <thead><tr><th scope="col">In the archive</th><th scope="col">Imported as</th><th scope="col" class="num">Issues</th><th scope="col">Issue keys</th></tr></thead>
         <tbody>
@@ -135,9 +135,9 @@
 
   {#if todo.people.length || todo.matched.length}
     <section aria-labelledby="pr-people">
-      <h4 id="pr-people">People</h4>
+      <h5 id="pr-people">People</h5>
       {#if todo.people.length}
-        <h5>To decide on</h5>
+        <h6>To decide on</h6>
         <div class="people-list">
           {#each todo.people as person (person.archiveId)}
             <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} account={choices.accounts?.[person.archiveId]} onchange={(v, a) => setMapping(person.archiveId, v, a)} />
@@ -145,7 +145,7 @@
         </div>
       {/if}
       {#if todo.matched.length}
-        <h5>Matched to accounts here ({formatCount(todo.matched.length)})</h5>
+        <h6>Matched to accounts here ({formatCount(todo.matched.length)})</h6>
         <p class="hint">Their work is attributed to these accounts. Open one to choose differently.</p>
         <ul class="matched">
           {#each shownMatched as p (p.archiveId)}
@@ -177,10 +177,10 @@
 
   {#if errs.length}
     <section aria-labelledby="pr-errors">
-      <h4 id="pr-errors">Problems</h4>
+      <h5 id="pr-errors">Problems</h5>
       {#each errs as g (g.file ?? '')}
         <div class="group">
-          <h5 class="mono">{g.file ?? 'General'}</h5>
+          <h6 class="mono">{g.file ?? 'General'}</h6>
           <ul class="findings">
             {#each g.items as f, i (i)}
               <li class="finding error">
@@ -200,10 +200,10 @@
 
   {#if warns.length}
     <section aria-labelledby="pr-warnings">
-      <h4 id="pr-warnings">Notes</h4>
+      <h5 id="pr-warnings">Notes</h5>
       {#each warns as g (g.level)}
         <div class="group {g.level}">
-          <h5>{#if g.level === 'high'}<Icon name="shield" size={14} />{/if}{g.title}</h5>
+          <h6>{#if g.level === 'high'}<Icon name="shield" size={14} />{/if}{g.title}</h6>
           <ul class="findings">
             {#each g.items as f, i (i)}
               <li class="finding {g.level}">
@@ -219,7 +219,7 @@
 
   {#if settings.length}
     <section aria-labelledby="pr-settings">
-      <h4 id="pr-settings">Instance settings this import changes</h4>
+      <h5 id="pr-settings">Instance settings this import changes</h5>
       <table class="settings">
         <thead><tr><th scope="col">Setting</th><th scope="col">Now</th><th scope="col">After the import</th></tr></thead>
         <tbody>
@@ -236,7 +236,7 @@
   {/if}
 
   <section aria-labelledby="pr-contents">
-    <h4 id="pr-contents">What it brings</h4>
+    <h5 id="pr-contents">What it brings</h5>
     <dl class="counts">
       {#each countRows(plan.counts) as c (c.key)}
         <div><dt>{c.label}</dt><dd>{formatCount(c.count)}</dd></div>
@@ -301,11 +301,11 @@
     flex: none;
     margin-top: 1px;
   }
-  h4 {
+  h5 {
     margin: 0 0 var(--space-2);
     font-size: var(--text-md);
   }
-  h5 {
+  h6 {
     display: flex;
     align-items: center;
     gap: var(--space-1);
@@ -316,7 +316,7 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
-  .group.high h5 {
+  .group.high h6 {
     color: var(--danger);
   }
   table {

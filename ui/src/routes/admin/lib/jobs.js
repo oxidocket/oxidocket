@@ -12,7 +12,37 @@ export const STATUS_META = {
 
 /** What an administrator may do to a job in this state (mirrors the API's 409 rules). */
 export const canRetry = (job) => job?.status === 'failed' || job?.status === 'cancelled';
-export const canCancel = (job) => job?.status === 'queued';
+/** The server says (`cancellable`: queued and not housekeeping); older servers: queued. */
+export const canCancel = (job) => (typeof job?.cancellable === 'boolean' ? job.cancellable : job?.status === 'queued');
+
+/** A job (or kind stats row) in words: the server's `kind_label`, else the kind. */
+export const jobKind = (j) => j?.kind_label || j?.kind || '';
+
+/** "in 24 h", "in 5 min", "in 30 s". */
+function soon(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `in ${s} s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `in ${m} min`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `in ${h} h` : `in ${Math.round(h / 24)} days`;
+}
+
+/**
+ * How a job's state reads: a queued job not due yet is "Scheduled" (first
+ * run) or "Retrying" (backing off after a failed attempt), with when.
+ * @returns {{ label: string, tone: string, note: string }}
+ */
+export function jobState(job, now = Date.now()) {
+  const due = Date.parse(job?.run_at ?? '');
+  if (job?.status === 'queued' && due > now) {
+    return job.attempts > 0
+      ? { label: 'Retrying', tone: 'warn', note: `Next attempt ${soon(due - now)}` }
+      : { label: 'Scheduled', tone: 'neutral', note: `Next run ${soon(due - now)}` };
+  }
+  const meta = STATUS_META[job?.status] ?? { label: job?.status ?? '', tone: 'neutral' };
+  return { label: meta.label, tone: meta.tone, note: '' };
+}
 
 /** Progress as a whole percentage, or null when it says nothing (queued, or 0 while not running). */
 export function progressPercent(job) {

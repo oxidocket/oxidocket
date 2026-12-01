@@ -1,6 +1,7 @@
 <script>
   // A colour choice as a row of swatches (radio buttons: arrow keys move
   // between them). `value` is a colour from `colors`, or '' for none chosen.
+  import { colorLabel } from '../lib/colors.js';
   import { PROJECT_COLORS } from '../lib/projects.js';
 
   /** @type {{ value?: string, name: string, legend: string, hideLegend?: boolean, colors?: string[], columns?: number, onchange?: (c: string) => void }} */
@@ -12,7 +13,7 @@
   <div class="swatches" style:--columns={columns}>
     {#each colors as c (c)}
       <label class="swatch" style:--c={c}>
-        <input type="radio" {name} value={c} bind:group={value} aria-label="Colour {c}" onchange={() => onchange?.(c)} />
+        <input type="radio" {name} value={c} bind:group={value} aria-label={colorLabel(c)} onchange={() => onchange?.(c)} />
       </label>
     {/each}
   </div>

@@ -1,11 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { canCancel, canRetry, JOB_FILTERS, progressPercent } from './jobs.js';
+import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, progressPercent } from './jobs.js';
 import { apiParams, parseFilters } from './filters.js';
 
 describe('job actions', () => {
   it('offers retry only for failed or cancelled jobs and cancel only for queued ones', () => {
     expect(['queued', 'running', 'failed', 'succeeded', 'cancelled'].filter((s) => canRetry({ status: s }))).toEqual(['failed', 'cancelled']);
     expect(['queued', 'running', 'failed', 'succeeded', 'cancelled'].filter((s) => canCancel({ status: s }))).toEqual(['queued']);
+  });
+});
+
+describe('jobKind', () => {
+  it('uses the server’s words for the kind, else the kind itself', () => {
+    expect(jobKind({ kind: 'portability.cleanup', kind_label: 'Clean up expired archives' })).toBe('Clean up expired archives');
+    expect(jobKind({ kind: 'ldap.sync' })).toBe('ldap.sync');
+  });
+});
+
+describe('jobState', () => {
+  const now = Date.parse('2026-12-01T10:00:00Z');
+  const later = '2026-12-02T10:00:00Z';
+  it('calls a queued job waiting for its first run "Scheduled"', () => {
+    expect(jobState({ status: 'queued', attempts: 0, run_at: later }, now)).toEqual({ label: 'Scheduled', tone: 'neutral', note: 'Next run in 24 h' });
+  });
+  it('tells a retry backoff apart', () => {
+    expect(jobState({ status: 'queued', attempts: 1, run_at: '2026-12-01T10:05:00Z' }, now)).toEqual({ label: 'Retrying', tone: 'warn', note: 'Next attempt in 5 min' });
+  });
+  it('keeps other states', () => {
+    expect(jobState({ status: 'queued', attempts: 0, run_at: '2026-12-01T09:00:00Z' }, now)).toEqual({ label: 'Queued', tone: 'neutral', note: '' });
+    expect(jobState({ status: 'failed' }, now).label).toBe('Failed');
+  });
+});
+
+describe('canCancel', () => {
+  it('follows the server when it says (housekeeping jobs can’t be cancelled)', () => {
+    expect(canCancel({ status: 'queued', cancellable: false })).toBe(false);
+    expect(canCancel({ status: 'queued', cancellable: true })).toBe(true);
+    expect(canCancel({ status: 'running', cancellable: undefined })).toBe(false);
   });
 });
 

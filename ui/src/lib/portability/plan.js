@@ -5,6 +5,7 @@
 // Pure functions, tested in plan.test.js.
 
 import { formatCount } from '../format.js';
+import { describeSetting, settingLabel } from '../../routes/admin/lib/settingsForm.js';
 
 const ORDER = [
   'projects',
@@ -115,8 +116,13 @@ export function settingsRows(changes = {}) {
       return;
     }
     const key = path.join('.');
-    if (show(before) === show(after)) return; // e.g. unset vs an empty list
-    rows.push({ key, label: [humanize(path[0]), ...path.slice(1).map((p) => p.replaceAll('_', ' '))].join(' › '), before: show(before), after: show(after), risky: RISKY_SETTINGS.test(key) });
+    const parent = path.length > 1 ? changes[path[0]] : null;
+    // In the admin settings' words where known ('Who can sign up: Open to anyone').
+    const say = (v, side) => plainText(describeSetting(key, v, !parent || parent[side] != null) ?? show(v));
+    const [was, will] = [say(before, 'before'), say(after, 'after')];
+    if (was === will) return; // e.g. unset vs an empty list
+    const label = settingLabel(key) ?? [humanize(path[0]), ...path.slice(1).map((p) => p.replaceAll('_', ' '))].join(' › ');
+    rows.push({ key, label, before: was, after: will, risky: RISKY_SETTINGS.test(key) });
   };
   for (const [k, { before, after }] of Object.entries(changes)) walk([k], before, after);
   return rows.sort((a, b) => a.key.localeCompare(b.key));
@@ -216,13 +222,24 @@ const sentence = (t) => {
 /** A server finding in plain words: what to do in the review, not which API option to send. */
 export function plainMessage(text = '') {
   return sentence(
-    text
+    plainText(text)
       .replace(/^users\.ndjson \([^)]*\): /, '')
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
       .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
       .replace(/ \(or pass "retry": true\)/, ''),
   );
+}
+
+/**
+ * Markdown (banner text) as plain words: bold and code markup dropped.
+ * `__` only counts at word edges, so snake__case__names stay intact.
+ */
+export function plainText(text = '') {
+  return String(text)
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1')
+    .replace(/(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1');
 }
 
 /** What happens to a project's issue keys and ids. */

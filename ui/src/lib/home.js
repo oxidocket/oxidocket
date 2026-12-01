@@ -23,7 +23,7 @@ export function setupSteps({ hasProjects, prefs, tokenCount, defaultTheme = 'dar
     ...(hasProjects ? [] : [{ id: 'project', title: 'Create your first project', body: 'Projects hold issues, boards and sprints. Give it a short key like OXI. If your team already has one, ask an admin to add you.', done: false }]),
     { id: 'shortcuts', title: 'Learn three shortcuts', body: 'Press ⌘K or Ctrl-K for anything, g then p for projects, and ? for the rest.', done: !!prefs.seen_shortcuts },
     { id: 'theme', title: 'Make it yours', body: 'Dark is the default. Light and system themes are one click away.', done: !!prefs.picked_theme || (!!prefs.theme && prefs.theme !== defaultTheme) },
-    { id: 'token', title: 'Script it with the API', body: 'Everything in OxiDocket is an API call. Create a token to automate your workflow.', done: !!tokenCount },
+    { id: 'token', title: 'Script it with the API', body: 'Everything here is an API call. Create a token to automate your workflow.', done: !!tokenCount },
   ];
 }
 

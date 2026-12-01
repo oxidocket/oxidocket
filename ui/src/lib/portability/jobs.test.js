@@ -1,5 +1,60 @@
 import { describe, expect, it, vi } from 'vitest';
-import { jobView, watchJob } from './jobs.js';
+import { forgetExports, jobView, recallExport, rememberExport, watchJob } from './jobs.js';
+
+describe('remembered exports', () => {
+  const store = () => {
+    const m = new Map();
+    return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m };
+  };
+  const now = Date.parse('2026-12-01T10:00:00Z');
+
+  it('keeps the latest export per user and key across visits', () => {
+    const s = store();
+    rememberExport(s, 'u1', 'instance', { job_id: 'j1', download_url: '/d/j1' });
+    expect(recallExport(s, 'u1', 'instance', now)).toEqual({ job_id: 'j1', download_url: '/d/j1' });
+    expect(recallExport(s, 'u2', 'instance', now)).toBeNull();
+  });
+
+  it('forgets an export once its archive has expired', () => {
+    const s = store();
+    rememberExport(s, 'u1', 'instance', { job_id: 'j1', download_url: '/d/j1', expires_at: '2026-12-01T09:00:00Z' });
+    expect(recallExport(s, 'u1', 'instance', now)).toBeNull();
+    expect(s.m.size).toBe(0);
+  });
+
+  it('forgets every export of a user who signs out (shared computers)', () => {
+    const s = store();
+    Object.defineProperty(s, 'length', { get: () => s.m.size });
+    s.key = (i) => [...s.m.keys()][i] ?? null;
+    rememberExport(s, 'u1', 'instance', { job_id: 'a' });
+    rememberExport(s, 'u1', 'project-p', { job_id: 'b' });
+    rememberExport(s, 'u2', 'instance', { job_id: 'c' });
+    s.m.set('other', 'x');
+    forgetExports(s, 'u1');
+    expect([...s.m.keys()].sort()).toEqual(['other', 'oxidocket.export.u2.instance']);
+    expect(() => forgetExports(null, 'u1')).not.toThrow();
+  });
+
+  it('forgets on request and survives blocked storage', () => {
+    const s = store();
+    rememberExport(s, 'u1', 'p', { job_id: 'j' });
+    rememberExport(s, 'u1', 'p', null);
+    expect(recallExport(s, 'u1', 'p', now)).toBeNull();
+    const blocked = {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('blocked');
+      },
+      removeItem() {},
+    };
+    expect(() => rememberExport(blocked, 'u1', 'p', { job_id: 'j' })).not.toThrow();
+    expect(recallExport(blocked, 'u1', 'p', now)).toBeNull();
+    expect(recallExport(null, 'u1', 'p', now)).toBeNull();
+    expect(() => rememberExport(null, 'u1', 'p', { job_id: 'j' })).not.toThrow();
+  });
+});
 
 describe('job progress', () => {
   it('describes each state in words, with a percentage while running', () => {

@@ -6,6 +6,7 @@
   import Tokens from './settings/Tokens.svelte';
   import NotFound from './NotFound.svelte';
   import { SETTINGS_TABS } from '../shell/crumbs.js';
+  import { instance } from '../state/instance.svelte.js';
 
   /** @type {{ params: { tab?: string }, query: Record<string,string> }} */
   let { params, query } = $props();
@@ -20,7 +21,7 @@
     <header class="page-header">
       <div>
         <h1>Settings</h1>
-        <p>Your profile, how OxiDocket looks, and how you sign in.</p>
+        <p>Your profile, how {instance.name} looks, and how you sign in.</p>
       </div>
     </header>
     <div class="layout">

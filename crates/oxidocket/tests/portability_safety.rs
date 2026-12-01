@@ -232,6 +232,27 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
             "{code} in {plan}"
         );
     }
+    let banner = plan["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "banner")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        banner.contains("an info banner") && banner.contains("“Hello **all**”"),
+        "{banner}"
+    );
+    assert!(!banner.contains('{'), "no raw JSON: {banner}");
+    // Notes are for people: no API field names or "(s)" plurals.
+    for w in plan["warnings"].as_array().unwrap() {
+        let m = w["message"].as_str().unwrap();
+        for jargon in ["(s)", "is_admin", "local-login switch"] {
+            assert!(!m.contains(jargon), "{jargon} in {m}");
+        }
+    }
     assert_eq!(
         plan["settings_changes"]["instance_name"]["after"], "Acme",
         "{plan}"
