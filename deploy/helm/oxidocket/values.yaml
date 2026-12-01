@@ -28,10 +28,24 @@ config:
   logLevel: ""
   # -- Background job workers per pod.
   workers: 4
-  # -- Database connections per pod. Keep maxReplicas x this below Postgres max_connections.
-  dbMaxConnections: 20
+  # -- Database pool size per pod (app default 20). Keep (maxReplicas x this) + maxReplicas
+  # below PostgreSQL max_connections (default 100); see docs/operations.md.
+  dbMaxConnections: 10
   # -- Session lifetime in hours (default 14 days).
   sessionTtlHours: 336
+  # -- Allow self-registration (otherwise admins create accounts).
+  allowSignup: false
+  # -- Reverse proxies in front of the pods that append to X-Forwarded-For
+  # (the client IP is read that many entries from the right). null = auto:
+  # 1 when ingress.enabled, else 0. Add one per extra hop (e.g. a cloud LB in
+  # front of the ingress controller). Too low and every client shares the
+  # proxy's IP, so the per-IP login limit locks everyone out; too high and
+  # clients can spoof their IP.
+  trustedProxyHops: null
+  # -- Failed logins allowed per username, per client IP, within the window.
+  loginMaxPerUser: 10
+  loginMaxPerIp: 50
+  loginWindowMinutes: 15
 
 # -- Extra environment variables for the app and migration containers.
 extraEnv: []

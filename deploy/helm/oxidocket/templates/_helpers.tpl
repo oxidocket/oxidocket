@@ -61,6 +61,15 @@ app.kubernetes.io/part-of: oxidocket
 {{- printf "%s-migrate-%d" (include "oxidocket.fullname" .) .Release.Revision | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{/* Explicit config.trustedProxyHops wins; otherwise 1 behind the chart's Ingress, else 0. */}}
+{{- define "oxidocket.trustedProxyHops" -}}
+{{- if kindIs "invalid" .Values.config.trustedProxyHops -}}
+{{- ternary 1 0 .Values.ingress.enabled -}}
+{{- else -}}
+{{- .Values.config.trustedProxyHops -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "oxidocket.secretName" -}}
 {{- default (include "oxidocket.fullname" .) .Values.secrets.existingSecret -}}
 {{- end -}}

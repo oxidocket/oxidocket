@@ -85,6 +85,16 @@ spec:
               value: {{ .Values.config.dbMaxConnections | quote }}
             - name: OXIDOCKET_SESSION_TTL_HOURS
               value: {{ .Values.config.sessionTtlHours | quote }}
+            - name: OXIDOCKET_ALLOW_SIGNUP
+              value: {{ .Values.config.allowSignup | quote }}
+            - name: OXIDOCKET_TRUSTED_PROXY_HOPS
+              value: {{ include "oxidocket.trustedProxyHops" . | quote }}
+            - name: OXIDOCKET_LOGIN_MAX_PER_USER
+              value: {{ .Values.config.loginMaxPerUser | quote }}
+            - name: OXIDOCKET_LOGIN_MAX_PER_IP
+              value: {{ .Values.config.loginMaxPerIp | quote }}
+            - name: OXIDOCKET_LOGIN_WINDOW_MINUTES
+              value: {{ .Values.config.loginWindowMinutes | quote }}
             {{- if eq (include "oxidocket.migrationsMode" .) "job" }}
             - name: OXIDOCKET_SKIP_MIGRATIONS
               value: "1"

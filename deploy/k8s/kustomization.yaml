@@ -23,9 +23,26 @@ images:
     # digest: sha256:...
 
 patches:
-  # The externally visible URL (SSO callbacks, links, Secure cookies).
-  - target: {kind: Deployment, name: oxidocket}
-    patch: |-
-      - op: add
-        path: /spec/template/spec/containers/0/env/-
-        value: {name: OXIDOCKET_PUBLIC_URL, value: "https://oxidocket.example.com"}
+  # Environment overrides (merged by variable name).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: oxidocket
+      spec:
+        template:
+          spec:
+            containers:
+              - name: oxidocket
+                env:
+                  # The externally visible URL (SSO callbacks, links, Secure cookies).
+                  - name: OXIDOCKET_PUBLIC_URL
+                    value: https://oxidocket.example.com
+                  # Reverse-proxy hops in front of the pods: your Ingress
+                  # controller = 1, plus one per extra load balancer that
+                  # appends X-Forwarded-For; 0 only if clients reach the
+                  # Service directly. Too low and every client shares the
+                  # proxy's IP, so the per-IP login limit locks everyone out.
+                  - name: OXIDOCKET_TRUSTED_PROXY_HOPS
+                    value: "1"
+

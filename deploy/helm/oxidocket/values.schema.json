@@ -62,7 +62,12 @@
         "logLevel": {"type": "string"},
         "workers": {"$ref": "#/definitions/posInt"},
         "dbMaxConnections": {"$ref": "#/definitions/posInt"},
-        "sessionTtlHours": {"$ref": "#/definitions/posInt"}
+        "sessionTtlHours": {"$ref": "#/definitions/posInt"},
+        "allowSignup": {"type": "boolean"},
+        "trustedProxyHops": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
+        "loginMaxPerUser": {"$ref": "#/definitions/posInt"},
+        "loginMaxPerIp": {"$ref": "#/definitions/posInt"},
+        "loginWindowMinutes": {"$ref": "#/definitions/posInt"}
       }
     },
     "extraEnv": {

@@ -14,6 +14,12 @@ OxiDocket {{ .Chart.AppVersion }} is deployed as "{{ include "oxidocket.fullname
   NOTE: secrets.existingSecret is set, so secrets.* values, metrics.token and
   redis.url are ignored. Put those keys in Secret "{{ .Values.secrets.existingSecret }}".
 {{- end }}
+{{- if and (not .Values.ingress.enabled) (eq (include "oxidocket.trustedProxyHops" .) "0") }}
+
+  NOTE: config.trustedProxyHops resolved to 0 (no chart Ingress). If users
+  reach OxiDocket through any reverse proxy or Ingress you manage, set it to
+  the number of proxy hops, or the per-IP login limit will treat all users as one IP.
+{{- end }}
 {{- if not .Values.config.publicUrl }}
 
   NOTE: config.publicUrl is empty. Set it to the external https:// URL so

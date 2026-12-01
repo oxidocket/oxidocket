@@ -34,6 +34,7 @@ MUST_FAIL = {
   "root user" => ["podSecurityContext.runAsNonRoot=false", "secrets.databaseUrl=postgres://x"],
   "non-postgres database URL" => ["secrets.databaseUrl=mysql://x"],
   "metrics on the app port" => ["metrics.port=8080", "secrets.databaseUrl=postgres://x"],
+  "negative proxy hops" => ["config.trustedProxyHops=-1", "secrets.databaseUrl=postgres://x"],
   "short secret key" => ["secrets.secretKey=short", "secrets.databaseUrl=postgres://x"],
   "no database configured" => [],
 }.freeze
@@ -74,6 +75,9 @@ def validate
   end
   run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION, RENDERED)
   puts "ok   deploy/k8s/oxidocket.yaml: kubeconform"
+  run!("kubeconform", "-strict", "-summary", "-kubernetes-version", KUBE_VERSION,
+       input: run!("kubectl", "kustomize", File.join(ROOT, "deploy/k8s")))
+  puts "ok   kubectl kustomize deploy/k8s: kubeconform"
 
   MUST_FAIL.each do |what, sets|
     args = sets.flat_map { |v| ["--set", v] }

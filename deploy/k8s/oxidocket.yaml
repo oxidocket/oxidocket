@@ -195,9 +195,19 @@ spec:
             - name: OXIDOCKET_WORKERS
               value: "4"
             - name: OXIDOCKET_DB_MAX_CONNECTIONS
-              value: "20"
+              value: "10"
             - name: OXIDOCKET_SESSION_TTL_HOURS
               value: "336"
+            - name: OXIDOCKET_ALLOW_SIGNUP
+              value: "false"
+            - name: OXIDOCKET_TRUSTED_PROXY_HOPS
+              value: "0"
+            - name: OXIDOCKET_LOGIN_MAX_PER_USER
+              value: "10"
+            - name: OXIDOCKET_LOGIN_MAX_PER_IP
+              value: "50"
+            - name: OXIDOCKET_LOGIN_WINDOW_MINUTES
+              value: "15"
             - name: OXIDOCKET_REDIS_URL
               valueFrom:
                 secretKeyRef:
