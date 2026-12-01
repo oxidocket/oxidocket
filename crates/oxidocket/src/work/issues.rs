@@ -1217,7 +1217,8 @@ macro_rules! list_sql {
     };
 }
 
-fn like_pattern(q: &str) -> String {
+/// An ILIKE pattern matching `q` anywhere (wildcards escaped).
+pub(crate) fn like_pattern(q: &str) -> String {
     let escaped = q
         .replace('\\', "\\\\")
         .replace('%', "\\%")
