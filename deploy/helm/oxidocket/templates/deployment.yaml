@@ -1,5 +1,8 @@
 {{- $secret := include "oxidocket.secretName" . -}}
 {{- $keys := .Values.secrets.keys -}}
+{{- if le (int .Values.terminationGracePeriodSeconds) (int .Values.preStopSleepSeconds) }}
+{{- fail "terminationGracePeriodSeconds must be greater than preStopSleepSeconds, or pods are killed before they drain" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,7 +37,7 @@ spec:
         # Roll pods when chart-managed settings change.
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- end }}
-        {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations }}
+        {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations (not .Values.metrics.token) }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.metrics.port | quote }}
         prometheus.io/path: /metrics

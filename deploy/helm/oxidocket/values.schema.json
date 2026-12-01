@@ -10,12 +10,16 @@
     "port": {"type": "integer", "minimum": 1, "maximum": 65535},
     "nonNegInt": {"type": "integer", "minimum": 0},
     "posInt": {"type": "integer", "minimum": 1},
+    "quantities": {
+      "type": "object",
+      "additionalProperties": {"type": ["string", "number"], "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|M|G|T|Ki|Mi|Gi|Ti)?$"}
+    },
     "resources": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "requests": {"type": "object"},
-        "limits": {"type": "object"},
+        "requests": {"$ref": "#/definitions/quantities"},
+        "limits": {"$ref": "#/definitions/quantities"},
         "claims": {"type": "array"}
       }
     },
@@ -92,7 +96,7 @@
           }
         },
         "databaseUrl": {"type": "string", "pattern": "^((postgres|postgresql)://.+)?$"},
-        "secretKey": {"type": "string", "description": "Empty, or at least 32 characters", "pattern": "^(.{32,})?$"},
+        "secretKey": {"type": "string", "description": "Empty, or 32 random bytes base64-encoded (openssl rand -base64 32)", "pattern": "^([A-Za-z0-9+/]{43}=)?$"},
         "bootstrapAdminPassword": {"type": "string"}
       }
     },
@@ -108,6 +112,7 @@
             "backoffLimit": {"$ref": "#/definitions/nonNegInt"},
             "activeDeadlineSeconds": {"$ref": "#/definitions/posInt"},
             "ttlSecondsAfterFinished": {"$ref": "#/definitions/nonNegInt"},
+            "podAnnotations": {"$ref": "#/definitions/stringMap"},
             "resources": {"$ref": "#/definitions/resources"}
           }
         }
@@ -174,7 +179,10 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"},
-        "maxUnavailable": {"type": ["integer", "string"]}
+        "maxUnavailable": {
+          "description": "At least 1 (or a non-zero percentage); 0 would block node drains",
+          "oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^([1-9][0-9]?|100)%$"}]
+        }
       }
     },
     "topologySpread": {
@@ -207,10 +215,13 @@
     "securityContext": {
       "type": "object",
       "properties": {
-        "allowPrivilegeEscalation": {"type": "boolean"},
-        "readOnlyRootFilesystem": {"type": "boolean"},
-        "privileged": {"type": "boolean"},
-        "capabilities": {"type": "object"}
+        "allowPrivilegeEscalation": {"const": false},
+        "readOnlyRootFilesystem": {"const": true, "description": "OxiDocket writes nothing to disk; /tmp is an emptyDir"},
+        "privileged": {"const": false},
+        "capabilities": {
+          "type": "object",
+          "properties": {"add": {"type": "array", "maxItems": 0}, "drop": {"type": "array"}}
+        }
       }
     },
     "serviceAccount": {
@@ -235,7 +246,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "port": {"allOf": [{"$ref": "#/definitions/port"}, {"not": {"const": 8080}}]},
-        "token": {"type": "string"},
+        "token": {"type": "string", "description": "Empty, or at least 16 characters", "pattern": "^(.{16,})?$"},
         "podAnnotations": {"type": "boolean"},
         "serviceMonitor": {
           "type": "object",

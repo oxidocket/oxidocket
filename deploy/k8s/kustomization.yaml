@@ -3,7 +3,7 @@
 #   kubectl create namespace oxidocket
 #   kubectl -n oxidocket create secret generic oxidocket \
 #     --from-literal=database-url='postgres://USER:PASS@HOST:5432/oxidocket' \
-#     --from-literal=secret-key="$(openssl rand -hex 32)" \
+#     --from-literal=secret-key="$(openssl rand -base64 32)" \
 #     --from-literal=bootstrap-admin-password='change-me-please'
 #   kubectl apply -k deploy/k8s -n oxidocket
 #
@@ -35,9 +35,11 @@ patches:
             containers:
               - name: oxidocket
                 env:
-                  # The externally visible URL (SSO callbacks, links, Secure cookies).
+                  # CHANGE ME: the URL users open. SSO callbacks and links use it,
+                  # and an https:// URL turns on Secure session cookies, so it
+                  # must match exactly what browsers see.
                   - name: OXIDOCKET_PUBLIC_URL
-                    value: https://oxidocket.example.com
+                    value: https://CHANGE-ME.example.com
                   # Reverse-proxy hops in front of the pods: your Ingress
                   # controller = 1, plus one per extra load balancer that
                   # appends X-Forwarded-For; 0 only if clients reach the

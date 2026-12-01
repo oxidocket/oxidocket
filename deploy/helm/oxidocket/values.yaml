@@ -69,7 +69,9 @@ secrets:
     metricsToken: metrics-token
   # -- Used only when existingSecret is empty: postgres://user:pass@host:5432/db
   databaseUrl: ""
-  # -- OXIDOCKET_SECRET_KEY. Empty generates a random key that is kept across upgrades.
+  # -- OXIDOCKET_SECRET_KEY: 32 random bytes, base64 (`openssl rand -base64 32`).
+  # Encrypts stored SSO credentials. Empty generates one that is kept across
+  # upgrades. Never change it once in use: stored secrets become unreadable.
   secretKey: ""
   # -- Creates an `admin` account on first start when the database has no users.
   bootstrapAdminPassword: ""
@@ -83,6 +85,9 @@ migrations:
   job:
     backoffLimit: 3
     activeDeadlineSeconds: 900
+    # -- Extra annotations for the migration pod (merged over podAnnotations),
+    # e.g. sidecar.istio.io/inject: "false" so the Job can complete.
+    podAnnotations: {}
     ttlSecondsAfterFinished: 86400
     resources:
       requests: {cpu: 50m, memory: 64Mi}
@@ -136,9 +141,10 @@ topologySpread:
   maxSkew: 1
   whenUnsatisfiable: ScheduleAnyway
 
-# -- Seconds Kubernetes waits after SIGTERM. Must exceed preStopSleepSeconds
-# plus the time in-flight requests need to finish (the request timeout is 60s).
-terminationGracePeriodSeconds: 75
+# -- Seconds Kubernetes waits after SIGTERM before SIGKILL. Must exceed
+# preStopSleepSeconds plus HTTP drain (requests time out after 60s); job
+# workers stop claiming at SIGTERM and drain in parallel.
+terminationGracePeriodSeconds: 90
 # -- Keep serving while load balancers notice the pod is going away.
 preStopSleepSeconds: 10
 
@@ -194,6 +200,7 @@ metrics:
   # -- Optional bearer token required for scrapes (stored in the Secret as metrics-token).
   token: ""
   # -- Adds prometheus.io/* scrape annotations to the pods.
+  # Skipped when metrics.token is set (annotation-based scrapers cannot send it).
   podAnnotations: true
   serviceMonitor:
     # -- Create a prometheus-operator ServiceMonitor.

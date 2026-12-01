@@ -24,7 +24,13 @@ WORKDIR /src/ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY ui/ ./
-RUN npm run build
+# Source maps are left out of the image unless --build-arg UI_SOURCEMAPS=true.
+ARG UI_SOURCEMAPS=false
+RUN npm run build \
+ && if [ "${UI_SOURCEMAPS}" != "true" ]; then \
+      find dist -name '*.map' -delete \
+      && find dist \( -name '*.js' -o -name '*.css' \) -exec sed -i '/^\/[/*]# sourceMappingURL=/d' {} +; \
+    fi
 
 # ------------------------------------------------------------- build ------
 FROM ${RUST_IMAGE} AS build

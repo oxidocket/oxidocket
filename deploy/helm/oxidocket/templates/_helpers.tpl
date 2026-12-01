@@ -74,12 +74,6 @@ app.kubernetes.io/part-of: oxidocket
 {{- default (include "oxidocket.fullname" .) .Values.secrets.existingSecret -}}
 {{- end -}}
 
-{{/* The chart-managed Secret must exist before the pre-install migration
-     hook runs, so in that case it is itself a (lower-weight) hook. */}}
-{{- define "oxidocket.secretIsHook" -}}
-{{- if and (not .Values.secrets.existingSecret) (eq (include "oxidocket.migrationsMode" .) "job") -}}true{{- end -}}
-{{- end -}}
-
 {{- define "oxidocket.postgresqlName" -}}
 {{- printf "%s-postgresql" (include "oxidocket.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -88,16 +82,33 @@ app.kubernetes.io/part-of: oxidocket
 {{- printf "%s-redis" (include "oxidocket.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/* A previously generated value from the live Secret, else a new random one.
-     Usage: include "oxidocket.persistedRandom" (list $ "key" 48) */}}
-{{- define "oxidocket.persistedRandom" -}}
+{{/* A value previously stored in the live Secret, or "" (always "" under
+     `helm template`). Usage: include "oxidocket.storedValue" (list $ "secret-name" "key") */}}
+{{- define "oxidocket.storedValue" -}}
 {{- $root := index . 0 -}}
-{{- $key := index . 1 -}}
-{{- $existing := lookup "v1" "Secret" $root.Release.Namespace (include "oxidocket.fullname" $root) -}}
-{{- if and $existing (hasKey $existing.data $key) -}}
-{{- index $existing.data $key | b64dec -}}
-{{- else -}}
-{{- randAlphaNum (index . 2) -}}
+{{- $existing := lookup "v1" "Secret" $root.Release.Namespace (index . 1) -}}
+{{- if and $existing $existing.data (hasKey $existing.data (index . 2)) -}}
+{{- index $existing.data (index . 2) | b64dec -}}
+{{- end -}}
+{{- end -}}
+
+{{/* OXIDOCKET_SECRET_KEY must be 32 random bytes, base64 (44 chars). Chart
+     0.1.0 generated 64 alphanumerics, which the server rejects; stop the
+     upgrade before pods crash-loop. */}}
+{{- define "oxidocket.secretKeyFormat" -}}^[A-Za-z0-9+/]{43}=$
+{{- end -}}
+
+{{- define "oxidocket.checkStoredSecretKey" -}}
+{{- if or .Values.secrets.existingSecret (not .Values.secrets.secretKey) -}}
+{{- $secret := include "oxidocket.secretName" . -}}
+{{- $stored := include "oxidocket.storedValue" (list . $secret .Values.secrets.keys.secretKey) -}}
+{{- if and $stored (not (regexMatch (include "oxidocket.secretKeyFormat" .) $stored)) -}}
+{{- $fix := "re-run with  --set secrets.secretKey=\"$(openssl rand -base64 32)\"" -}}
+{{- if .Values.secrets.existingSecret -}}
+{{- $fix = printf "store a new value under key %q in Secret %q, generated with  openssl rand -base64 32" .Values.secrets.keys.secretKey $secret -}}
+{{- end -}}
+{{- fail (printf "\n\nSecret %q holds an invalid OXIDOCKET_SECRET_KEY: it must be 32 random bytes, base64-encoded (44 characters).\nChart 0.1.0 generated an incompatible value that the server never accepted, so nothing is encrypted with it.\nTo fix: %s\nSee docs/operations.md (OXIDOCKET_SECRET_KEY).\n" $secret $fix) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

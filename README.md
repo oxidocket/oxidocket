@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Open-source, API-first project management, built in Rust.</strong><br>
-  Issues, workflows, boards, sprints and search, with a fast keyboard-first UI.
+  Issues, workflows, boards, sprints and search, in active development.
 </p>
 
 <p align="center">
@@ -21,11 +21,11 @@
 - **Everything is API.** Every feature is a documented `/api/v1` endpoint,
   described by the OpenAPI document at `/api/v1/openapi.json`. The web UI
   uses the same public API, with no private back doors.
-- **Fast, joyful UI.** It is keyboard-first, with a command palette
-  (`Ctrl/⌘-K`) and live updates. It is dark by default (light attracts
-  bugs), with a light theme one click away.
-- **You own your data.** Projects or the whole instance export to a
-  documented archive and import back losslessly.
+- **Fast, joyful UI.** It is keyboard-first with live updates, dark by
+  default (light attracts bugs), with a light theme one click away. A
+  command palette (`Ctrl/⌘-K`) is *in progress*.
+- **You own your data** *(in progress)*. Projects or the whole instance will
+  export to a documented archive and import back losslessly.
 - **Easy to run.** It is one small, stateless container (UI, API and workers)
   plus PostgreSQL. It scales horizontally on Kubernetes, with a Helm chart,
   probes, Prometheus metrics and rolling upgrades with pre-upgrade migrations
@@ -34,6 +34,20 @@
   Passwords are hashed with Argon2id, only token hashes are stored, a strict
   CSP applies, and privileged changes are audit-logged. Sign-in is designed
   for local accounts, LDAP, OIDC and SAML.
+
+## Status
+
+OxiDocket is under active development; nothing is released yet.
+
+| Area | Status |
+|------|--------|
+| Platform: API framework, background jobs, deployment (image, Helm, Compose, metrics) | ready |
+| Local accounts, API tokens, issues and workflows | in progress |
+| LDAP, OIDC and SAML sign-in | in progress |
+| Boards, sprints and backlog | in progress |
+| Search and saved filters | in progress |
+| Import and export | in progress |
+| Command palette | in progress |
 
 ## Quick start
 
@@ -57,16 +71,18 @@ helm install oxidocket deploy/helm/oxidocket -n oxidocket --create-namespace \
 kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 ```
 
-The chart pulls `ghcr.io/oxidocket/oxidocket`, which CI publishes from `main`
-and release tags. To use your own build, see
-[docs/deploy.md](docs/deploy.md#the-image).
+> **The image is not published yet.** The chart defaults to
+> `ghcr.io/oxidocket/oxidocket`, which CI will publish from `main` and from
+> release tags. Until then, build and push your own image and pass
+> `--set image.repository=… --set image.tag=…`; see
+> [docs/deploy.md](docs/deploy.md#the-image).
 
 For production, point the chart at your own PostgreSQL 17 through a Secret,
 and enable the Ingress and autoscaling:
 
 ```sh
 kubectl -n oxidocket create secret generic oxidocket-secrets \
-  --from-literal=database-url='postgres://…' --from-literal=secret-key="$(openssl rand -hex 32)"
+  --from-literal=database-url='postgres://…' --from-literal=secret-key="$(openssl rand -base64 32)"
 helm upgrade --install oxidocket deploy/helm/oxidocket -n oxidocket \
   --set secrets.existingSecret=oxidocket-secrets \
   --set config.publicUrl=https://oxidocket.example.com \
@@ -103,4 +119,4 @@ changes.
 
 ## License
 
-[AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.html)
+[AGPL-3.0-or-later](LICENSE)

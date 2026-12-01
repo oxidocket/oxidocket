@@ -131,10 +131,10 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 > no backups, no replication and no tuning. The same goes for
 > `redis.enabled`.
 >
-> `helm uninstall` keeps the database volume but deletes the generated
-> password, so a later reinstall cannot log in to the old data. To start
-> fresh, also run `kubectl -n oxidocket delete pvc -l app.kubernetes.io/instance=oxidocket`.
-> To keep the data, set `postgresql.password` explicitly from the start.
+> `helm uninstall` keeps both the database volume and the chart Secret that
+> holds its generated password, so a reinstall picks up the old data. To
+> start fresh, also run
+> `kubectl -n oxidocket delete pvc,secret -l app.kubernetes.io/instance=oxidocket`.
 
 ### Production
 
@@ -147,7 +147,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    ```sh
    kubectl -n oxidocket create secret generic oxidocket-secrets \
      --from-literal=database-url='postgres://oxidocket:…@db.internal:5432/oxidocket?sslmode=require' \
-     --from-literal=secret-key="$(openssl rand -hex 32)" \
+     --from-literal=secret-key="$(openssl rand -base64 32)" \
      --from-literal=bootstrap-admin-password='…'          # optional, first start only
    ```
 
@@ -209,7 +209,7 @@ production, evaluation and an external database with a chart-managed Secret.
 |----------|-------|
 | Deployment | Has N replicas, or an HPA. Probes: startup and liveness on `/healthz`, readiness on `/readyz`, which checks the database. Rolling updates use `maxUnavailable: 0`. The `preStop` sleep plus `terminationGracePeriodSeconds` drains pods gracefully. Pods spread across zones and nodes. The pod runs as a non-root UID with a read-only root filesystem, all capabilities dropped, the `RuntimeDefault` seccomp profile and no service account token. |
 | Migration Job | A `pre-install`/`pre-upgrade` hook that runs `oxidocket migrate`. App pods then start with `OXIDOCKET_SKIP_MIGRATIONS=1`. A failed Job is kept for `kubectl logs`; a successful one is deleted. |
-| Secret | Only created without `existingSecret`. If you leave `secret-key` empty, the chart generates one and keeps it across upgrades. |
+| Secret | Only created without `existingSecret`. It is always a pre-install/pre-upgrade hook (see below). If you leave `secret-key` empty, the chart generates 32 random bytes (base64) and keeps them across upgrades. |
 | Service | Has two: `http` (port 80) for the app, and a separate `-metrics` Service on 9090 that the Ingress never exposes. |
 | Ingress | Optional. |
 | HorizontalPodAutoscaler | Optional. Scales on CPU, and optionally on memory. |
@@ -225,10 +225,14 @@ pods are serialized by a PostgreSQL advisory lock. The chart forces `app`
 mode when the bundled PostgreSQL is enabled, because hooks run before the
 chart's own database exists.
 
-**Hook Secret.** Without `existingSecret`, the chart-managed Secret must
-exist before the migration hook runs, so it is itself a hook resource.
-`helm uninstall` therefore leaves it behind, along with the generated
-`secret-key`. Delete it by hand if you really want it gone:
+**The chart Secret is always a Helm hook.** Without `existingSecret`, the
+chart-managed Secret must exist before the migration hook runs. It is a
+`pre-install`/`pre-upgrade` hook in every mode, so switching
+`migrations.mode`, `postgresql.enabled` or `existingSecret` never moves it
+between hook and release ownership; a move like that would delete it or
+make it collide on upgrade. `helm uninstall` therefore leaves it behind,
+together with the generated `secret-key`, and a reinstall reuses it. Delete
+it by hand if you really want it gone:
 `kubectl delete secret <release>-oxidocket`.
 
 **GitOps and `helm template`.** Generated values (`secret-key`, the bundled
@@ -252,7 +256,7 @@ Ingress and no HPA. Customise them with kustomize:
 kubectl create namespace oxidocket
 kubectl -n oxidocket create secret generic oxidocket \
   --from-literal=database-url='postgres://…' \
-  --from-literal=secret-key="$(openssl rand -hex 32)"
+  --from-literal=secret-key="$(openssl rand -base64 32)"
 # edit deploy/k8s/kustomization.yaml: image tag, OXIDOCKET_PUBLIC_URL, OXIDOCKET_TRUSTED_PROXY_HOPS, namespace
 kubectl apply -k deploy/k8s -n oxidocket
 ```

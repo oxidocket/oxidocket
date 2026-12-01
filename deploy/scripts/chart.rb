@@ -36,6 +36,17 @@ MUST_FAIL = {
   "metrics on the app port" => ["metrics.port=8080", "secrets.databaseUrl=postgres://x"],
   "negative proxy hops" => ["config.trustedProxyHops=-1", "secrets.databaseUrl=postgres://x"],
   "short secret key" => ["secrets.secretKey=short", "secrets.databaseUrl=postgres://x"],
+  "hex secret key (48 bytes once base64-decoded)" =>
+    ["secrets.secretKey=#{'ab' * 32}", "secrets.databaseUrl=postgres://x"],
+  "privileged container" => ["securityContext.privileged=true", "secrets.databaseUrl=postgres://x"],
+  "added capabilities" => ["securityContext.capabilities.add[0]=NET_ADMIN", "secrets.databaseUrl=postgres://x"],
+  "writable root filesystem" => ["securityContext.readOnlyRootFilesystem=false", "secrets.databaseUrl=postgres://x"],
+  "PDB that blocks drains" => ["podDisruptionBudget.maxUnavailable=0", "secrets.databaseUrl=postgres://x"],
+  "HPA min > max" => ["autoscaling.enabled=true", "autoscaling.minReplicas=5", "autoscaling.maxReplicas=2",
+                      "secrets.databaseUrl=postgres://x"],
+  "grace period <= preStop sleep" => ["terminationGracePeriodSeconds=5", "preStopSleepSeconds=10",
+                                      "secrets.databaseUrl=postgres://x"],
+  "ingress without hosts" => ["ingress.enabled=true", "ingress.hosts=null", "secrets.databaseUrl=postgres://x"],
   "no database configured" => [],
 }.freeze
 

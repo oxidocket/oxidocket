@@ -26,6 +26,10 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- with merge (deepCopy .Values.migrations.job.podAnnotations) .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       restartPolicy: Never
       # Hooks run before the chart's ServiceAccount exists, so only a

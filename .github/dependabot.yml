@@ -19,3 +19,14 @@ updates:
     schedule: {interval: weekly}
     cooldown: {default-days: 7}
     open-pull-requests-limit: 5
+
+  # Base images in deploy/Containerfile and deploy/compose.yaml (digest pins).
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}

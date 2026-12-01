@@ -37,7 +37,8 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_SKIP_MIGRATIONS` | unset | `1` skips migrations at startup. Set it when a separate `oxidocket migrate` step runs them, as the Helm migration Job does. |
-| `OXIDOCKET_SECRET_KEY` | unset | Instance secret key. The Helm chart and the docs provision it (at least 32 characters, random), but the current server does not read it yet. It is reserved for features that encrypt stored credentials. Keep it stable and back it up with the database. **Secret.** |
+| `OXIDOCKET_SECRET_KEY` | unset | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`; any other format stops the server at startup. It encrypts stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and SSO providers cannot be saved until it is set. The chart generates one if you leave it empty. **Never change it once in use**: the stored credentials become unreadable and must be re-entered. Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it, which is safe because nothing could have been encrypted with it. **Secret.** (Read by the SSO feature.) |
+| `OXIDOCKET_FORCE_LOCAL_LOGIN` | unset | Set to `1` or `true` as an emergency override: it turns username/password login back on even if an administrator disabled it, for example when the identity provider is down. Remove it afterwards. Chart: add it through `extraEnv`. (Read by the SSO feature.) |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
 The startup log line prints the effective configuration with secrets redacted.
@@ -59,14 +60,17 @@ Shutdown sequence on Kubernetes:
 2. The `preStop` sleep (`preStopSleepSeconds`, 10 s) keeps it serving while
    kube-proxy and the load balancers catch up.
 3. On SIGTERM, the server stops accepting connections and drains in-flight
-   requests.
-4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (75 s, which
-   covers the 10 s sleep plus the 60 s request timeout).
+   requests, which time out after 60 s at most. At the same moment the job
+   workers stop claiming new jobs, and the jobs already running are allowed to
+   finish in parallel. Once HTTP has drained, the server waits up to another
+   30 s for those jobs.
+4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (90 s:
+   the 10 s sleep, up to 60 s of HTTP drain and a margin for jobs).
 
-Long-lived live-update streams (SSE) are cut at that point at the latest.
-Browsers reconnect an `EventSource` stream automatically, and the reconnect
-lands on another pod. Background jobs that are interrupted are
-retried after their lease expires, so job handlers are idempotent.
+A job that is still running at SIGKILL is not lost. It is re-queued when its
+lease expires and retried, which is why job handlers must be idempotent.
+Live-update streams (SSE) end at shutdown. Browsers reconnect an
+`EventSource` stream automatically, and the reconnect lands on another pod.
 
 ## Metrics
 
@@ -142,8 +146,8 @@ Guidance:
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
-`OXIDOCKET_SECRET_KEY`: once features that encrypt stored credentials use
-that key, it will be needed to read them. Use two complementary kinds of
+`OXIDOCKET_SECRET_KEY`: stored SSO credentials are encrypted with it and
+cannot be read without it. Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -230,9 +234,17 @@ OxiDocket follows semantic versioning. Read the release notes before a
 **Rollback.** Because migrations run before the rollout, old and new pods
 briefly share the new schema. This model requires each release's migrations
 to stay compatible with the previous release's code (expand/contract), and
-release notes call out any exception. Under that rule,
-`helm rollback oxidocket <revision>` is safe for one version back. Migrations are never rolled back automatically. To go back
-further, restore the backup taken in step 1.
+release notes call out any exception. Migrations are never rolled back.
+Instead, `oxidocket serve` and `oxidocket migrate` tolerate migrations
+applied by a newer release (they skip unknown versions rather than
+refusing to start), so the older pods start normally.
+
+- `helm rollback oxidocket <revision>` to the **immediately previous**
+  release is supported, provided the newer release's notes do not flag a
+  contract (destructive) migration.
+- Going back **more than one release**, or across a flagged migration, is
+  not supported: the old code may not understand the schema. Restore the
+  backup from step 1 instead.
 
 **Without Helm**: apply the new `deploy/k8s` manifests. In `app` mode, the
 first new pod migrates and the others wait on the advisory lock. With

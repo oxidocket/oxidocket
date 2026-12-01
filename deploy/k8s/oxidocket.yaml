@@ -154,7 +154,7 @@ spec:
     spec:
       serviceAccountName: oxidocket
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 75
+      terminationGracePeriodSeconds: 90
       securityContext:
         fsGroup: 10001
         runAsGroup: 10001

@@ -72,9 +72,6 @@ jobs:
     name: Container image (podman build + smoke test)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
     services:
       postgres:
         image: docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -101,7 +98,7 @@ jobs:
           podman run -d --name oxidocket --network host --read-only --cap-drop=ALL \
             --security-opt no-new-privileges --user 54321:54321 \
             -e OXIDOCKET_DATABASE_URL="$DATABASE_URL" oxidocket:ci
-          for i in $(seq 1 60); do curl -fsS localhost:8080/readyz && break; sleep 1; done
+          for _ in $(seq 1 60); do curl -fsS localhost:8080/readyz && break; sleep 1; done
           curl -fsS localhost:8080/healthz
           curl -fsS localhost:8080/readyz
           curl -fsS localhost:8080/ | grep -qi '<!doctype html>'
@@ -111,14 +108,39 @@ jobs:
       - name: Container logs
         if: always()
         run: podman logs oxidocket || true
-      - name: Push to GHCR
+      - name: Save image for the publish job
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        run: podman save --format oci-archive -o oxidocket-image.tar oxidocket:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        with:
+          name: oxidocket-image
+          path: oxidocket-image.tar
+          retention-days: 1
+
+  # The only job that can write packages; it never runs for pull requests and
+  # publishes exactly the image that passed the smoke test.
+  publish:
+    name: Publish image to GHCR
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [age-gate, check, container, helm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oxidocket-image
+      - name: Push
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/oxidocket"
           tag="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || tag="main"
+          podman load -i oxidocket-image.tar
           echo "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           podman tag oxidocket:ci "$image:$tag" "$image:sha-${GITHUB_SHA::12}"
           podman push "$image:$tag"
