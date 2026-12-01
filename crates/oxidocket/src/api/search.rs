@@ -1,0 +1,397 @@
+//! Search API: OQL issue search, validation and autocomplete, the global
+//! quick search, and saved filters. See `docs/oql.md`.
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use crate::{
+    api::{
+        body::{JsonBody, QueryParams},
+        pagination::{Page, PageParams},
+    },
+    auth::AuthUser,
+    error::{ApiError, ApiResult, Problem},
+    search::{
+        filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
+        issues::{self, Request},
+        oql::{OqlError, compile::Ctx},
+        quick::{self, QuickResults},
+        suggest::{self, Suggestions},
+    },
+    state::AppState,
+    work::issues::Issue,
+};
+
+fn ctx(user: &AuthUser) -> Ctx {
+    Ctx {
+        user_id: user.id,
+        now: Utc::now(),
+    }
+}
+
+/// `include` values: only `description` exists.
+fn include_description<'a>(include: impl IntoIterator<Item = &'a str>) -> ApiResult<bool> {
+    let mut description = false;
+    for i in include {
+        match i.trim() {
+            "description" => description = true,
+            "" => {}
+            other => {
+                return Err(ApiError::invalid(
+                    "include",
+                    format!("unknown include {other:?}; the only one is \"description\""),
+                ));
+            }
+        }
+    }
+    Ok(description)
+}
+
+async fn run(
+    state: &AppState,
+    user: &AuthUser,
+    oql: &str,
+    page: &PageParams,
+    description: bool,
+) -> ApiResult<Json<Page<Issue>>> {
+    let req = Request {
+        oql,
+        page,
+        include_description: description,
+    };
+    Ok(Json(issues::search(&state.db, &ctx(user), &req).await?))
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct SearchRequest {
+    /// The OQL query; empty matches every issue you can see.
+    #[serde(default)]
+    oql: String,
+    /// Page size, 1..=200 (default 50).
+    limit: Option<u32>,
+    /// `next_cursor` of the previous page (same query).
+    cursor: Option<String>,
+    /// Extra fields: `["description"]`.
+    #[serde(default)]
+    include: Vec<String>,
+}
+
+/// Search issues with OQL. Results are always limited to projects you can see.
+#[utoipa::path(
+    post, path = "/search/issues", tag = "search", operation_id = "searchIssues",
+    request_body = SearchRequest,
+    responses((status = 200, body = Page<Issue>), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn search_issues(
+    State(state): State<AppState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<SearchRequest>,
+) -> ApiResult<Json<Page<Issue>>> {
+    let description = include_description(body.include.iter().map(String::as_str))?;
+    let page = PageParams {
+        limit: body.limit,
+        cursor: body.cursor,
+    };
+    run(&state, &user, &body.oql, &page, description).await
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SearchQuery {
+    /// The OQL query.
+    #[serde(default)]
+    oql: String,
+    /// Comma-separated extra fields: `description`.
+    include: Option<String>,
+}
+
+/// Search issues with OQL (the same as `POST /search/issues`, for clients
+/// that can only make GET requests, such as read-only tokens).
+#[utoipa::path(
+    get, path = "/search/issues", tag = "search", operation_id = "searchIssuesGet",
+    params(SearchQuery, PageParams),
+    responses((status = 200, body = Page<Issue>), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn search_issues_get(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<SearchQuery>,
+    QueryParams(page): QueryParams<PageParams>,
+) -> ApiResult<Json<Page<Issue>>> {
+    let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
+    run(&state, &user, &q.oql, &page, description).await
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ValidateQuery {
+    #[serde(default)]
+    oql: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct ValidateResponse {
+    valid: bool,
+    /// Where and what the problem is, with a hint for fixing it.
+    error: Option<OqlError>,
+}
+
+/// Check an OQL query without running it.
+#[utoipa::path(
+    get, path = "/search/validate", tag = "search", operation_id = "validateOql",
+    params(ValidateQuery),
+    responses((status = 200, body = ValidateResponse), (status = 401, body = Problem))
+)]
+async fn validate(
+    _user: AuthUser,
+    QueryParams(q): QueryParams<ValidateQuery>,
+) -> Json<ValidateResponse> {
+    let error = filters::validate(&q.oql).err();
+    Json(ValidateResponse {
+        valid: error.is_none(),
+        error,
+    })
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SuggestQuery {
+    #[serde(default)]
+    oql: String,
+    /// Cursor position in characters (default: the end).
+    cursor_pos: Option<usize>,
+}
+
+/// Autocomplete: what may be typed at the cursor (fields, operators, values).
+#[utoipa::path(
+    get, path = "/search/suggest", tag = "search", operation_id = "suggestOql",
+    params(SuggestQuery),
+    responses((status = 200, body = Suggestions), (status = 401, body = Problem))
+)]
+async fn suggest_oql(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<SuggestQuery>,
+) -> ApiResult<Json<Suggestions>> {
+    let cursor = q.cursor_pos.unwrap_or(usize::MAX);
+    Ok(Json(
+        suggest::suggest(&state.db, user.id, &q.oql, cursor).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct QuickQuery {
+    /// What to look for: an issue key, a number, words, or a project.
+    #[serde(default)]
+    q: String,
+    /// Results per group, 1..=50 (default 10).
+    limit: Option<u32>,
+}
+
+/// Quick search for the command palette: issues and projects, best first.
+#[utoipa::path(
+    get, path = "/search", tag = "search", operation_id = "quickSearch",
+    params(QuickQuery),
+    responses((status = 200, body = QuickResults), (status = 401, body = Problem))
+)]
+async fn quick_search(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<QuickQuery>,
+) -> ApiResult<Json<QuickResults>> {
+    let limit = q.limit.unwrap_or(10).clamp(1, 50);
+    Ok(Json(quick::search(&state.db, user.id, &q.q, limit).await?))
+}
+
+// ------------------------------------------------------------------ filters
+
+fn filter_id(id: &str) -> ApiResult<Uuid> {
+    Uuid::try_parse(id).map_err(|_| ApiError::not_found("filter"))
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FilterQuery {
+    /// `all` (default), `mine`, `starred` or `shared`.
+    scope: Option<Scope>,
+    /// Text in the name or description.
+    q: Option<String>,
+}
+
+/// Saved filters you can see, by name.
+#[utoipa::path(
+    get, path = "/filters", tag = "filters", operation_id = "listFilters",
+    params(FilterQuery, PageParams),
+    responses((status = 200, body = Page<SavedFilter>), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn list_filters(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<FilterQuery>,
+    QueryParams(page): QueryParams<PageParams>,
+) -> ApiResult<Json<Page<SavedFilter>>> {
+    let rows = filters::list(
+        &state.db,
+        user.id,
+        q.scope.unwrap_or_default(),
+        q.q.as_deref(),
+        page.after()?,
+        page.limit(),
+    )
+    .await?;
+    Ok(Json(Page::from_rows(
+        rows,
+        page.limit(),
+        filters::cursor_of,
+    )))
+}
+
+/// Save a filter. It must be valid OQL; you are its owner.
+#[utoipa::path(
+    post, path = "/filters", tag = "filters", operation_id = "createFilter",
+    request_body = NewFilter,
+    responses((status = 201, body = SavedFilter), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn create_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<NewFilter>,
+) -> ApiResult<(StatusCode, Json<SavedFilter>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(filters::create(&state.db, &user, body).await?),
+    ))
+}
+
+/// Get a saved filter.
+#[utoipa::path(
+    get, path = "/filters/{id}", tag = "filters", operation_id = "getFilter",
+    params(("id" = Uuid, Path, description = "Filter id")),
+    responses((status = 200, body = SavedFilter), (status = 404, body = Problem))
+)]
+async fn get_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SavedFilter>> {
+    Ok(Json(
+        filters::get(&state.db, user.id, filter_id(&id)?).await?,
+    ))
+}
+
+/// Change a saved filter (owner only).
+#[utoipa::path(
+    patch, path = "/filters/{id}", tag = "filters", operation_id = "updateFilter",
+    params(("id" = Uuid, Path, description = "Filter id")),
+    request_body = FilterPatch,
+    responses((status = 200, body = SavedFilter), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn update_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody<FilterPatch>,
+) -> ApiResult<Json<SavedFilter>> {
+    Ok(Json(
+        filters::update(&state.db, &user, filter_id(&id)?, body).await?,
+    ))
+}
+
+/// Delete a saved filter (its owner, or a system administrator).
+#[utoipa::path(
+    delete, path = "/filters/{id}", tag = "filters", operation_id = "deleteFilter",
+    params(("id" = Uuid, Path, description = "Filter id")),
+    responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem))
+)]
+async fn delete_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    filters::delete(&state.db, &user, filter_id(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Star a filter (add it to your favourites).
+#[utoipa::path(
+    put, path = "/filters/{id}/star", tag = "filters", operation_id = "starFilter",
+    params(("id" = Uuid, Path, description = "Filter id")),
+    responses((status = 200, body = SavedFilter), (status = 404, body = Problem))
+)]
+async fn star_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SavedFilter>> {
+    Ok(Json(
+        filters::set_star(&state.db, &user, filter_id(&id)?, true).await?,
+    ))
+}
+
+/// Remove your star from a filter.
+#[utoipa::path(
+    delete, path = "/filters/{id}/star", tag = "filters", operation_id = "unstarFilter",
+    params(("id" = Uuid, Path, description = "Filter id")),
+    responses((status = 204), (status = 404, body = Problem))
+)]
+async fn unstar_filter(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    filters::set_star(&state.db, &user, filter_id(&id)?, false).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FilterIssuesQuery {
+    /// Comma-separated extra fields: `description`.
+    include: Option<String>,
+}
+
+/// Run a saved filter as you: your access, and `me()` is you. Also records
+/// whether the filter's OQL is still valid.
+#[utoipa::path(
+    get, path = "/filters/{id}/issues", tag = "filters", operation_id = "listFilterIssues",
+    params(("id" = Uuid, Path, description = "Filter id"), FilterIssuesQuery, PageParams),
+    responses((status = 200, body = Page<Issue>), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn filter_issues(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    QueryParams(q): QueryParams<FilterIssuesQuery>,
+    QueryParams(page): QueryParams<PageParams>,
+) -> ApiResult<Json<Page<Issue>>> {
+    let filter = filters::get(&state.db, user.id, filter_id(&id)?).await?;
+    let validity = filters::validate(&filter.oql);
+    filters::record_validation(&state.db, filter.id, &validity).await?;
+    if let Err(e) = validity {
+        return Err(issues::invalid(&e));
+    }
+    let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
+    run(&state, &user, &filter.oql, &page, description).await
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(search_issues, search_issues_get))
+        .routes(routes!(validate))
+        .routes(routes!(suggest_oql))
+        .routes(routes!(quick_search))
+        .routes(routes!(list_filters, create_filter))
+        .routes(routes!(get_filter, update_filter, delete_filter))
+        .routes(routes!(star_filter, unstar_filter))
+        .routes(routes!(filter_issues))
+}

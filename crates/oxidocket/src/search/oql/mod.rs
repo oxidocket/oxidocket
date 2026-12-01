@@ -20,11 +20,11 @@ pub mod suggest;
 #[cfg(test)]
 mod fuzz;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 /// A problem with a query, pointing at the offending text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct OqlError {
     pub message: String,
     /// 0-based offset of the problem, in characters (Unicode scalar values).

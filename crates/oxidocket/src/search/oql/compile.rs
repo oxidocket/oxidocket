@@ -182,7 +182,7 @@ fn join(terms: Vec<String>, op: &str) -> String {
 }
 
 fn not(pred: &str) -> String {
-    format!("NOT {pred}")
+    format!("(NOT {pred})")
 }
 
 /// A predicate on a nullable column that is false (not NULL) when it is NULL.
@@ -855,12 +855,12 @@ mod tests {
     fn negation_is_two_valued() {
         let (sql, _) = sql_of("assignee != alice");
         assert!(
-            sql.starts_with("NOT (i.assignee_id IS NOT NULL AND"),
+            sql.starts_with("(NOT (i.assignee_id IS NOT NULL AND"),
             "{sql}"
         );
         let (sql, _) = sql_of("label NOT IN (a, b)");
         assert!(
-            sql.starts_with("NOT (i.labels @> ARRAY[$2::text] OR"),
+            sql.starts_with("(NOT (i.labels @> ARRAY[$2::text] OR"),
             "{sql}"
         );
     }
