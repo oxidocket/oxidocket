@@ -34,8 +34,9 @@ RUN npm run build \
 
 # ------------------------------------------------------------- build ------
 FROM ${RUST_IMAGE} AS build
-# Extra -dev packages needed to *compile* (e.g. "libxml2-dev libxmlsec1-dev pkg-config").
-ARG BUILD_PACKAGES=""
+# Extra packages needed to *compile*. SAML (samael) links libxmlsec1/libxml2
+# and generates its bindings with bindgen (libclang).
+ARG BUILD_PACKAGES="pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang"
 RUN if [ -n "${BUILD_PACKAGES}" ]; then \
       apt-get update && apt-get install -y --no-install-recommends ${BUILD_PACKAGES} \
       && rm -rf /var/lib/apt/lists/*; \
@@ -62,9 +63,9 @@ RUN touch crates/oxidocket/src/main.rs crates/oxidocket/src/lib.rs \
 # ----------------------------------------------------------- runtime ------
 FROM ${RUNTIME_IMAGE} AS runtime
 
-# Runtime shared libraries: add packages to this ONE line, e.g. for SAML:
-#   ARG RUNTIME_PACKAGES="ca-certificates libxml2 libxmlsec1 libxmlsec1-openssl"
-ARG RUNTIME_PACKAGES="ca-certificates"
+# Runtime shared libraries: add packages to this ONE line. SAML needs
+# libxmlsec1 (OpenSSL backend) and libxml2.
+ARG RUNTIME_PACKAGES="ca-certificates libssl3t64 libxml2 libxmlsec1t64 libxmlsec1t64-openssl"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ${RUNTIME_PACKAGES} \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/* \

@@ -1,0 +1,432 @@
+//! Background jobs console: list, inspect, retry, cancel, and queue stats.
+
+use std::collections::BTreeMap;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::{CountedPage, admin_entry};
+use crate::{
+    api::pagination::{Page, PageParams},
+    audit,
+    auth::AdminUser,
+    coord::jobs::{self, JOB_COLUMNS, Job},
+    error::{ApiError, ApiResult, Problem},
+    state::AppState,
+    users::{self, UserRef},
+};
+
+pub const STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
+const MAX_KIND: usize = 100;
+/// Filter shared by the job list and its count.
+const FILTER: &str = "($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR kind = $2)";
+
+#[derive(Debug, sqlx::FromRow)]
+struct Row {
+    #[sqlx(flatten)]
+    job: Job,
+    run_at: DateTime<Utc>,
+    locked_by: Option<String>,
+    locked_until: Option<DateTime<Utc>>,
+}
+
+/// A job as the console shows it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminJob {
+    #[serde(flatten)]
+    pub job: Job,
+    /// When the job becomes (or became) runnable; later than `created_at`
+    /// while it waits out a retry backoff.
+    pub run_at: DateTime<Utc>,
+    /// Worker (`<pod>#<n>`) running it.
+    pub locked_by: Option<String>,
+    pub locked_until: Option<DateTime<Utc>>,
+    pub creator: Option<UserRef>,
+    /// Whether this pod has a handler for the job's kind.
+    pub handler_registered: bool,
+    /// What the state means and what an administrator can do.
+    pub hint: String,
+}
+
+fn row_sql(where_clause: &str) -> String {
+    format!("SELECT {JOB_COLUMNS}, run_at, locked_by, locked_until FROM jobs {where_clause}")
+}
+
+fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
+    let j = &r.job;
+    if !registered {
+        match j.status.as_str() {
+            "queued" => {
+                return format!(
+                    "No handler for {:?} in this release, so it will fail. Deploy a release that provides it, or cancel the job.",
+                    j.kind
+                );
+            }
+            "running" => {
+                return format!(
+                    "No handler for {:?} in this release; this attempt will fail. Once a release provides it, retry the job.",
+                    j.kind
+                );
+            }
+            _ => {}
+        }
+    }
+    match j.status.as_str() {
+        "queued" if r.run_at > now && j.attempts > 0 => format!(
+            "Attempt {} of {} failed; waiting for the retry backoff until {}.",
+            j.attempts,
+            j.max_attempts,
+            r.run_at.to_rfc3339()
+        ),
+        "queued" if r.run_at > now => {
+            format!("Scheduled to run at {}.", r.run_at.to_rfc3339())
+        }
+        "queued" => "Waiting for a free worker. You can cancel it.".into(),
+        "running" if r.locked_until.is_some_and(|t| t < now) => {
+            "Its worker stopped responding; the job will be re-queued shortly.".into()
+        }
+        "running" => format!(
+            "Running on {} (attempt {} of {}). Running jobs cannot be cancelled.",
+            r.locked_by.as_deref().unwrap_or("a worker"),
+            j.attempts,
+            j.max_attempts
+        ),
+        "succeeded" => "Finished successfully.".into(),
+        "failed" => format!(
+            "Failed after {} attempt(s){}. Retry re-queues it with fresh attempts.",
+            j.attempts,
+            j.last_error
+                .as_deref()
+                .map(|e| format!(": {}", e.chars().take(200).collect::<String>()))
+                .unwrap_or_default()
+        ),
+        "cancelled" => "Cancelled before it ran. Retry re-queues it.".into(),
+        other => format!("Status {other}."),
+    }
+}
+
+async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
+    let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
+    let refs = users::refs_by_ids(&state.db, &ids).await?;
+    let now = Utc::now();
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
+            AdminJob {
+                hint: hint(&r, registered, now),
+                creator: r.job.created_by.and_then(|id| refs.get(&id).cloned()),
+                handler_registered: registered,
+                run_at: r.run_at,
+                locked_by: r.locked_by,
+                locked_until: r.locked_until,
+                job: r.job,
+            }
+        })
+        .collect())
+}
+
+async fn load(state: &AppState, id: Uuid) -> ApiResult<AdminJob> {
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(row_sql("WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("job"))?;
+    Ok(to_admin(state, vec![row]).await?.remove(0))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct JobFilter {
+    /// `queued`, `running`, `succeeded`, `failed` or `cancelled`.
+    pub status: Option<String>,
+    /// Exact job kind, e.g. `export.project`.
+    pub kind: Option<String>,
+}
+
+impl JobFilter {
+    fn validated(self) -> ApiResult<(Option<String>, Option<String>)> {
+        let status = self.status.filter(|s| !s.is_empty());
+        if let Some(s) = &status
+            && !STATUSES.contains(&s.as_str())
+        {
+            return Err(ApiError::invalid(
+                "status",
+                format!("must be one of {}", STATUSES.join(", ")),
+            ));
+        }
+        let kind = self.kind.filter(|k| !k.is_empty());
+        if kind
+            .as_ref()
+            .is_some_and(|k| k.len() > MAX_KIND || k.chars().any(char::is_control))
+        {
+            return Err(ApiError::invalid(
+                "kind",
+                format!("must be at most {MAX_KIND} characters, without control characters"),
+            ));
+        }
+        Ok((status, kind))
+    }
+}
+
+/// List background jobs, newest first, with a hint for each.
+#[utoipa::path(
+    get, path = "/admin/jobs", tag = "admin", operation_id = "listJobs",
+    params(JobFilter, PageParams),
+    responses(
+        (status = 200, body = CountedPage<AdminJob>),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
+    )
+)]
+async fn list_jobs(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(filter): Query<JobFilter>,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<CountedPage<AdminJob>>> {
+    let (status, kind) = filter.validated()?;
+    let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(row_sql(&format!(
+        "WHERE {FILTER}
+           AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+         ORDER BY created_at DESC, id DESC LIMIT $5"
+    ))))
+    .bind(&status)
+    .bind(&kind)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(i64::from(page.limit()) + 1)
+    .fetch_all(&state.db)
+    .await?;
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM jobs WHERE {FILTER}"
+    )))
+    .bind(&status)
+    .bind(&kind)
+    .fetch_one(&state.db)
+    .await?;
+    let rows = Page::from_rows(rows, page.limit(), |r| (r.job.created_at, r.job.id));
+    let items = to_admin(&state, rows.items).await?;
+    Ok(Json(CountedPage::new(
+        Page {
+            items,
+            next_cursor: rows.next_cursor,
+        },
+        total,
+    )))
+}
+
+/// One job with its console details.
+#[utoipa::path(
+    get, path = "/admin/jobs/{id}", tag = "admin", operation_id = "getAdminJob",
+    params(("id" = Uuid, Path, description = "Job id")),
+    responses(
+        (status = 200, body = AdminJob),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn get_job(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminJob>> {
+    Ok(Json(load(&state, id).await?))
+}
+
+async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
+    sqlx::query_scalar("SELECT status FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("job"))
+}
+
+/// Re-queue a failed or cancelled job with a fresh set of attempts.
+#[utoipa::path(
+    post, path = "/admin/jobs/{id}/retry", tag = "admin", operation_id = "retryJob",
+    params(("id" = Uuid, Path, description = "Job id")),
+    responses(
+        (status = 200, body = AdminJob),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem, description = "The job is not failed or cancelled"),
+    )
+)]
+async fn retry_job(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminJob>> {
+    let mut tx = state.db.begin().await?;
+    // Attempts restart at 0 (`finish` retries only while attempts < max).
+    // The old error is cleared from the job and kept in the audit log.
+    let previous: Option<(String, String, Option<String>, i32)> = sqlx::query_as(
+        "UPDATE jobs j SET status = 'queued', attempts = 0, progress = 0, run_at = now(),
+                finished_at = NULL, locked_by = NULL, locked_until = NULL, last_error = NULL
+           FROM (SELECT id, status, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
+          WHERE j.id = old.id AND old.status IN ('failed', 'cancelled')
+      RETURNING old.status, j.kind, old.last_error, old.attempts",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((previous, kind, last_error, attempts)) = previous else {
+        let status = status_of(&state, id).await?;
+        return Err(ApiError::conflict(format!(
+            "job is {status}; only failed or cancelled jobs can be retried"
+        )));
+    };
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(jobs::CHANNEL)
+        .execute(&mut *tx)
+        .await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(
+            &admin,
+            "job.retry",
+            "job",
+            &id,
+            json!({
+                "kind": kind,
+                "previous_status": previous,
+                "previous_attempts": attempts,
+                "previous_error": last_error,
+            }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(load(&state, id).await?))
+}
+
+/// Cancel a queued job. Running jobs cannot be stopped (409).
+#[utoipa::path(
+    post, path = "/admin/jobs/{id}/cancel", tag = "admin", operation_id = "cancelAdminJob",
+    params(("id" = Uuid, Path, description = "Job id")),
+    responses(
+        (status = 200, body = AdminJob),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem, description = "The job is not queued"),
+    )
+)]
+async fn cancel_job(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<AdminJob>> {
+    let mut tx = state.db.begin().await?;
+    if !jobs::cancel(&mut *tx, id).await? {
+        let status = status_of(&state, id).await?;
+        let why = if status == "running" {
+            "job is running; it will finish its current attempt and cannot be cancelled".to_owned()
+        } else {
+            format!("job is {status}; only queued jobs can be cancelled")
+        };
+        return Err(ApiError::conflict(why));
+    }
+    let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(&admin, "job.cancel", "job", &id, json!({ "kind": kind })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(load(&state, id).await?))
+}
+
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct KindStats {
+    pub kind: String,
+    /// Count per status (every status present, possibly 0).
+    pub by_status: BTreeMap<String, i64>,
+    pub total: i64,
+    pub handler_registered: bool,
+}
+
+/// Queue health at a glance.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobStats {
+    /// Count per status across all kinds (every status present).
+    pub by_status: BTreeMap<String, i64>,
+    /// Per kind, sorted by kind.
+    pub by_kind: Vec<KindStats>,
+    pub total: i64,
+    /// Seconds the oldest runnable queued job has waited (0 if none).
+    pub oldest_queued_age_seconds: f64,
+    /// Running jobs whose worker lease expired (they will be re-queued).
+    pub expired_leases: i64,
+    pub failed_last_24h: i64,
+}
+
+fn zeroed() -> BTreeMap<String, i64> {
+    STATUSES.iter().map(|s| ((*s).to_owned(), 0)).collect()
+}
+
+pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT kind, status, count(*) FROM jobs GROUP BY kind, status ORDER BY kind",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut by_status = zeroed();
+    let mut by_kind: BTreeMap<String, KindStats> = BTreeMap::new();
+    for (kind, status, n) in rows {
+        *by_status.entry(status.clone()).or_default() += n;
+        let k = by_kind.entry(kind.clone()).or_insert_with(|| KindStats {
+            handler_registered: state.jobs.kinds().any(|r| *r == kind),
+            kind,
+            by_status: zeroed(),
+            total: 0,
+        });
+        *k.by_status.entry(status).or_default() += n;
+        k.total += n;
+    }
+    let (_, _, oldest) = crate::metrics::queue_depth(&state.db).await?;
+    let (expired_leases, failed_last_24h): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status = 'running' AND locked_until < now()),
+                count(*) FILTER (WHERE status = 'failed' AND finished_at > now() - interval '24 hours')
+           FROM jobs WHERE status IN ('running', 'failed')",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    Ok(JobStats {
+        total: by_status.values().sum(),
+        by_status,
+        by_kind: by_kind.into_values().collect(),
+        oldest_queued_age_seconds: oldest,
+        expired_leases,
+        failed_last_24h,
+    })
+}
+
+/// Job counts by status and kind, the oldest queued job's age, and more.
+#[utoipa::path(
+    get, path = "/admin/jobs/stats", tag = "admin", operation_id = "getJobStats",
+    responses(
+        (status = 200, body = JobStats),
+        (status = 401, body = Problem), (status = 403, body = Problem),
+    )
+)]
+async fn job_stats(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Json<JobStats>> {
+    Ok(Json(stats(&state).await?))
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_jobs))
+        .routes(routes!(job_stats))
+        .routes(routes!(get_job))
+        .routes(routes!(retry_job))
+        .routes(routes!(cancel_job))
+}

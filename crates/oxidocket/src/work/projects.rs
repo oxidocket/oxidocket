@@ -164,14 +164,10 @@ pub struct NewProject {
     pub description: String,
     /// Defaults to the creator.
     pub lead_id: Option<Uuid>,
-    #[serde(default = "default_visibility")]
-    pub visibility: Visibility,
+    /// Defaults to the instance setting `default_project_visibility`.
+    pub visibility: Option<Visibility>,
     pub color: Option<String>,
     pub icon: Option<String>,
-}
-
-fn default_visibility() -> Visibility {
-    Visibility::Private
 }
 
 pub fn valid_key(key: &str) -> bool {
@@ -260,7 +256,7 @@ pub async fn create(
     .bind(&name)
     .bind(new.description.trim())
     .bind(lead)
-    .bind(new.visibility)
+    .bind(new.visibility.unwrap_or(Visibility::Private))
     .bind(&new.color)
     .bind(&new.icon)
     .bind(actor.user_id)

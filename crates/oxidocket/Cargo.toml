@@ -14,19 +14,32 @@ workspace = true
 name = "oxidocket"
 path = "src/main.rs"
 
+[features]
+# Test helpers (e.g. a signing SAML IdP) for integration tests.
+testing = []
+
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["macros", "multipart"] }
 axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64 = "0.23"
+chacha20poly1305 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1.4"
 form_urlencoded = "1.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+hmac = "0.13"
+idna = "1.1"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+openidconnect = "4.1"
+openssl = "0.10"
 prometheus-client = "0.26"
+quick-xml = "0.41"
 rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+samael = "0.0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_path_to_error = "0.1"
@@ -42,6 +55,7 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "cors", "fs", "compression-gzip", "compression-br", "request-id", "timeout", "set-header", "limit", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
 utoipa = { version = "6.0", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-axum = "0.3"
 uuid = { version = "1.26", features = ["v7", "serde"] }
@@ -49,5 +63,6 @@ zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 flate2 = "1"
+oxidocket = { path = ".", features = ["testing"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

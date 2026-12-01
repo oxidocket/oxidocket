@@ -228,7 +228,7 @@ impl Metrics {
     }
 }
 
-async fn queue_depth(db: &PgPool) -> sqlx::Result<(i64, i64, f64)> {
+pub(crate) async fn queue_depth(db: &PgPool) -> sqlx::Result<(i64, i64, f64)> {
     sqlx::query_as(
         "SELECT count(*) FILTER (WHERE status = 'queued'),
                 count(*) FILTER (WHERE status = 'running'),
