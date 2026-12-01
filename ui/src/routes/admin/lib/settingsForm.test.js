@@ -126,6 +126,16 @@ describe('fieldErrors', () => {
     expect(other).toEqual([{ path: 'mystery.key', label: 'mystery.key', messages: ['is not a known setting'] }]);
   });
 
+  it('collapses one-per-entry domain messages into a single sentence', () => {
+    const tail = '(use acme.com or *.acme.com; IP addresses are not allowed)';
+    const { byField } = fieldErrors({
+      'signup.allowed_domains': [`"10.0.0.1" is not a domain name ${tail}`, `"bad domain" is not a domain name ${tail}`, 'must list at most 100 domains'],
+    });
+    expect(byField['signup.allowed_domains']).toEqual([`"10.0.0.1" and "bad domain" are not domain names ${tail}`, 'must list at most 100 domains']);
+    const one = fieldErrors({ 'signup.allowed_domains': [`"x" is not a domain name ${tail}`] }).byField['signup.allowed_domains'];
+    expect(one).toEqual([`"x" is not a domain name ${tail}`]);
+  });
+
   it('shows each message once, even when a bare key and its field say the same', () => {
     const { byField } = fieldErrors({ signup: ['must list at least one domain'], 'signup.mode': ['must list at least one domain'], 'signup.allowed_domains': ['bad', 'bad'] });
     expect(byField['signup.mode']).toEqual(['must list at least one domain']);

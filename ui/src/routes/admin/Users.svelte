@@ -126,7 +126,7 @@
     {#if pager.state.status === 'loading'}
       Loading…
     {:else if pager.state.total != null}
-      {plural(pager.state.total, 'user')}{isFiltered(filters, SCHEMA) ? ' match' : ''}{pager.state.cursor ? `, showing ${rows.length}` : ''}
+      {plural(pager.state.total, 'user')}{isFiltered(filters, SCHEMA) ? (pager.state.total === 1 ? ' matches' : ' match') : ''}{pager.state.cursor ? `, showing ${rows.length}` : ''}
     {:else}
       {plural(rows.length, 'user')}{pager.state.cursor ? ' so far' : ''}
     {/if}

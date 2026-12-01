@@ -88,8 +88,12 @@
       toast.success(`Linked. ${name} now signs in with ${created.provider_name ?? 'that provider'}.`);
     } catch (err) {
       // 422: field errors or a refused link (e.g. your own account); 409: it would lock out every admin.
-      if (err instanceof ApiError && err.status === 422 && Object.keys(err.fieldErrors).length) errors = err.fieldErrors;
-      else refusal = explainUserError(err, 'link this identity');
+      // Field errors on the two fields show there; anything else (or a refusal) above the form.
+      const fe = err instanceof ApiError ? err.fieldErrors : {};
+      errors = { provider_id: fe.provider_id, subject: fe.subject };
+      const rest = Object.entries(fe).filter(([k]) => k !== 'provider_id' && k !== 'subject');
+      if (rest.length) refusal = rest.map(([k, m]) => `${k}: ${m.join(' ')}`).join(' ');
+      else if (!fe.provider_id && !fe.subject) refusal = explainUserError(err, 'link this identity');
     } finally {
       linking = false;
     }

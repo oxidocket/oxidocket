@@ -81,16 +81,17 @@
   }
   const lastTest = (p) => {
     const t = tests[p.id];
-    // A result from before the last edit no longer says anything.
-    return t && t.at >= p.updated_at ? t : null;
+    // A result for an older version of the provider no longer says anything.
+    return t && t.version === p.updated_at ? t : null;
   };
   async function test(p) {
     busy = `${p.id}:test`;
+    const stamp = { at: new Date().toISOString(), version: p.updated_at };
     try {
       const r = await api.post(`/admin/auth-providers/${encodeURIComponent(p.id)}/test`);
-      remember(p.id, { ok: r.ok, message: r.message, at: new Date().toISOString() });
+      remember(p.id, { ok: r.ok, message: r.message, ...stamp });
     } catch (e) {
-      remember(p.id, { ok: false, message: e.message, at: new Date().toISOString() });
+      remember(p.id, { ok: false, message: e.message, ...stamp });
     } finally {
       busy = '';
     }

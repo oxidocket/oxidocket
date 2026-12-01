@@ -109,6 +109,17 @@ export function toPatch(form, base) {
   return Object.fromEntries(KEYS.filter((k) => !same(mine[k], was[k])).map((k) => [k, mine[k]]));
 }
 
+const NOT_A_DOMAIN = /^(".*") is not a domain name (\(.*\))$/;
+
+/** The server reports each bad domain separately, with the same guidance: say it once. */
+function collapseDomains(messages) {
+  const bad = messages.map((m) => NOT_A_DOMAIN.exec(m)).filter(Boolean);
+  if (bad.length < 2) return messages;
+  const names = bad.map((m) => m[1]);
+  const list = `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+  return [`${list} are not domain names ${bad[0][2]}`, ...messages.filter((m) => !NOT_A_DOMAIN.test(m))];
+}
+
 /** Validation errors (`path -> messages`) placed on form fields; anything else goes in a summary. */
 export function fieldErrors(errors = {}) {
   const byField = {};
@@ -118,6 +129,7 @@ export function fieldErrors(errors = {}) {
     if (field in FIELD_LABELS) byField[field] = [...new Set([...(byField[field] ?? []), ...messages])];
     else other.push({ path, label: FIELD_LABELS[path] ?? path, messages });
   }
+  if (byField['signup.allowed_domains']) byField['signup.allowed_domains'] = collapseDomains(byField['signup.allowed_domains']);
   return { byField, other };
 }
 

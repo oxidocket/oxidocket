@@ -28,7 +28,8 @@
   $effect(() => {
     if (session.status === 'anon' && !isPublic && nav.route) {
       const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;
-      navigate(`/login${next}`, { replace: true });
+      // Forced: an ended session must reach sign-in even past an unsaved-edits guard.
+      navigate(`/login${next}`, { replace: true, force: true });
     } else if (session.status === 'authed' && nav.route?.name === 'login') {
       navigate(safeRedirect(nav.query.next), { replace: true });
     }

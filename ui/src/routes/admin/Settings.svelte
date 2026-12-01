@@ -103,7 +103,8 @@
     const warn = (e) => e.preventDefault();
     addEventListener('beforeunload', warn);
     const stop = setLeaveGuard((href) => {
-      if (href.split(/[?#]/)[0] === '/admin/settings') return true;
+      const to = href.split(/[?#]/)[0];
+      if (to === '/admin/settings' || to === '/login') return true;
       leaving = href;
       return false;
     });

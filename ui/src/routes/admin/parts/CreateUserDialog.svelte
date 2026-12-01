@@ -25,7 +25,12 @@
   let copied = $state(false);
 
   $effect(() => {
-    if (!open) return;
+    // The generated password lives only while the dialog is open.
+    if (!open) {
+      created = null;
+      password = '';
+      return;
+    }
     username = displayName = email = password = '';
     isAdmin = false;
     mode = 'generate';
