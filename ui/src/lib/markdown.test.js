@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { capNesting, renderMarkdown, renderSafely } from './markdown.js';
+import { capNesting, defuseEmphasis, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
@@ -139,6 +139,36 @@ describe('hostile structure', () => {
       expect(out).toContain('deep'.slice(0, 2));
       expect(Date.now() - started).toBeLessThan(2000);
     }
+  });
+
+  it.each([
+    ['_a runs', '_a'.repeat(50000)],
+    ['*a runs', '*a'.repeat(50000)],
+    ['**a runs', '**a'.repeat(33000)],
+    ['~~a runs', '~~a'.repeat(33000)],
+    ['brackets', '['.repeat(100000)],
+    ['backticks', '`a'.repeat(50000)],
+    ['angle brackets', '<a'.repeat(50000)],
+    ['link openers', '[a]('.repeat(25000)],
+  ])('renders %s within the frame budget', (_, md) => {
+    renderMarkdown('warm up *the* parser');
+    const started = performance.now();
+    const out = renderMarkdown(md);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(out.length).toBeGreaterThan(0);
+  });
+
+  it('escapes delimiters only in paragraphs that have absurdly many, never in code', () => {
+    const heavy = '_a'.repeat(400);
+    const escaped = '\\_a'.repeat(400);
+    expect(defuseEmphasis(heavy)).toBe(escaped);
+    expect(defuseEmphasis(`normal _one_\n\n${heavy}`)).toBe(`normal _one_\n\n${escaped}`);
+    const fenced = ['```', heavy, '```'].join('\n');
+    expect(defuseEmphasis(fenced)).toBe(fenced);
+  });
+
+  it('still renders ordinary emphasis', () => {
+    expect(renderMarkdown('some _emphasis_ and **strong** text')).toContain('<em>emphasis</em>');
   });
 
   it('caps nesting markers and indentation but keeps the text', () => {

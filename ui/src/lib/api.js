@@ -17,6 +17,19 @@ export class ApiError extends Error {
 }
 
 let unauthorized = null;
+let beforeWrite = null;
+
+/**
+ * Register a check run before every write (anything but GET). Returning a
+ * message refuses the write: e.g. while another tab has switched accounts,
+ * nothing is sent as the wrong person. Calls with `auth: false` (sign-in,
+ * sign-out) always go through.
+ * The check may return a promise: the write then waits for it.
+ * @param {(() => string|null|Promise<string|null>) | null} check
+ */
+export function onBeforeWrite(check) {
+  beforeWrite = check;
+}
 /** Register a handler for 401s on authenticated calls (session expired). */
 export function onUnauthorized(handler) {
   unauthorized = handler;
@@ -65,6 +78,8 @@ async function doFetch(path, init) {
  *   `auth: false` marks calls where a 401 is an expected answer (login).
  */
 async function request(method, path, body, opts = {}) {
+  const refusal = method !== 'GET' && opts.auth !== false ? await beforeWrite?.() : null;
+  if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
   const res = await doFetch(path, buildInit(method, body, undefined, opts));
   const data = await readBody(res);
   if (!res.ok) {

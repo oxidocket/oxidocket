@@ -3,7 +3,7 @@
 import { api } from '../lib/api.js';
 import { toast } from './toasts.svelte.js';
 import { confirmAction } from './confirm.svelte.js';
-import { errorText } from './issues.svelte.js';
+import { errorText, failToast } from './issues.svelte.js';
 
 export const people = $state({ /** @type {any[]} */ users: [], loaded: false });
 
@@ -77,7 +77,7 @@ export async function ensureAssignable(meta, userId) {
     await meta.reloadMembers();
     return true;
   } catch (e) {
-    toast.error(`${name} wasn't added to ${project}: ${errorText(e)}`);
+    failToast(`${name} wasn't added to ${project}`, e);
     return false;
   }
 }

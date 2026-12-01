@@ -33,6 +33,16 @@ export function errorText(e) {
 }
 
 /**
+ * Report a failed write. Silent when maintenance mode refused it: that has its
+ * own notice (one message, not one per failed action).
+ * @param {string} prefix e.g. "OXI-1 wasn't updated" ("" for just the reason)
+ */
+export function failToast(prefix, e) {
+  if (e?.maintenance) return;
+  toast.error(prefix ? `${prefix}: ${errorText(e)}` : errorText(e));
+}
+
+/**
  * Optimistically edit an issue. Returns the updated issue, or null after a
  * rollback (the toast has already explained why).
  * @param {string} ref issue key or id
@@ -44,7 +54,7 @@ export async function editIssue(ref, changes, optimistic = {}) {
     return await issueStore.update(ref, changes, optimistic);
   } catch (e) {
     const key = issueStore.get(ref)?.key ?? ref;
-    toast.error(`${key} wasn't updated: ${errorText(e)}`);
+    failToast(`${key} wasn't updated`, e);
     return null;
   }
 }
@@ -64,7 +74,7 @@ export async function bulkEdit(projectKey, keys, changes, optimistic = {}) {
     return true;
   } catch (e) {
     releases.forEach((r) => r());
-    toast.error(`No issues were updated: ${errorText(e)}`);
+    failToast(`No issues were updated`, e);
     return false;
   }
 }

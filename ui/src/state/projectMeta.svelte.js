@@ -6,6 +6,7 @@ import { api } from '../lib/api.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { loadProjects } from './projects.svelte.js';
+import { writesPaused } from './writes.svelte.js';
 
 const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
 
@@ -21,27 +22,27 @@ class ProjectMeta {
   status = $state('idle');
   error = $state('');
 
-// Getters, not $derived: instances are cached across screens, and a
-// $derived would belong to whichever component first created the instance
-// (going inert, and retaining that screen, once it unmounts).
-get role() {
-  return this.project?.my_role ?? null;
-}
-/** Members and admins edit issues; nobody edits an archived project. */
-get canEdit() {
-  return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member;
-}
-get isAdmin() {
-  return this.role === 'admin';
-}
-/** Assignees must be active members or admins of the project. */
-get assignable() {
-  const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
-  // Instance admins edit every project without being members.
-  const me = session.user;
-  if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
-  return users;
-}
+  // Getters, not $derived: instances are cached across screens, and a
+  // $derived would belong to whichever component first created the instance
+  // (going inert, and retaining that screen, once it unmounts).
+  get role() {
+    return this.project?.my_role ?? null;
+  }
+  /** Members and admins edit issues; nobody edits an archived project, or while writes are paused. */
+  get canEdit() {
+    return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !writesPaused();
+  }
+  get isAdmin() {
+    return this.role === 'admin';
+  }
+  /** Assignees must be active members or admins of the project. */
+  get assignable() {
+    const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
+    // Instance admins edit every project without being members.
+    const me = session.user;
+    if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
+    return users;
+  }
 
   #loading = null;
   #followers = 0;

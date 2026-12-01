@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, onUnauthorized, itemsOf } from './api.js';
+import { api, ApiError, onUnauthorized, onBeforeWrite, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -14,6 +14,42 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   onUnauthorized(null);
+  onBeforeWrite(null);
+});
+
+describe('write guard', () => {
+  it('refuses writes, but not reads, while the guard objects', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    let reason = 'Your account changed in another tab.';
+    onBeforeWrite(() => reason);
+    await expect(api.patch('/issues/OXI-1', { summary: 'x' })).rejects.toMatchObject({ status: 0, message: reason, blocked: true });
+    await expect(api.post('/issues/OXI-1/comments', { body: 'x' })).rejects.toBeInstanceOf(ApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await api.get('/me');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    reason = null;
+    await api.patch('/issues/OXI-1', { summary: 'x' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('makes writes wait for a pending check', async () => {
+    fetchMock.mockImplementation(async () => respond(200, { ok: true }));
+    let settle;
+    onBeforeWrite(() => new Promise((res) => (settle = res)));
+    const pending = api.patch('/issues/OXI-1', { summary: 'x' });
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
+    settle(null);
+    await pending;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets sign-in and sign-out through (they establish identity)', async () => {
+    fetchMock.mockResolvedValue(respond(204));
+    onBeforeWrite(() => 'blocked');
+    await api.post('/auth/logout', undefined, { auth: false });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('request', () => {

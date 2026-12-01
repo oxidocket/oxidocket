@@ -21,7 +21,7 @@
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { assigneeItems, ensureAssignable, loadPeople } from '../state/people.svelte.js';
-  import { issueStore, priorityOf, errorText } from '../state/issues.svelte.js';
+  import { issueStore, priorityOf, errorText, failToast } from '../state/issues.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
   import { statusItems, typeItems, priorityItems, labelItems, validLabel } from './pickerItems.js';
@@ -128,7 +128,7 @@
       if (err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;
         focusFirstInvalid(form);
-      } else toast.error(`The issue wasn't created: ${errorText(err)}`);
+      } else failToast(`The issue wasn't created`, err);
     } finally {
       busy = false;
     }

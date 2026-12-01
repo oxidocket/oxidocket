@@ -33,6 +33,16 @@
     }
   }
 
+  // Another tab signed in as someone else: this tab would now act as them.
+  // Say so and reload as that person (writes are blocked meanwhile).
+  const switched = $derived(session.status === 'authed' ? session.switchedTo : null);
+  const switchedName = $derived(switched ? switched.display_name || switched.username : '');
+  $effect(() => {
+    if (!switched) return;
+    const t = setTimeout(() => location.reload(), 4000);
+    return () => clearTimeout(t);
+  });
+
   function elsewhere() {
     const next = nav.href;
     endSession();
@@ -52,6 +62,12 @@
   {#snippet footer()}
     <Button variant="ghost" onclick={elsewhere}>{local ? 'Use another account' : 'Continue to sign-in'}</Button>
     {#if local}<Button variant="primary" type="submit" form="reauth" loading={busy} disabled={!password}>Sign in</Button>{/if}
+  {/snippet}
+</Dialog>
+
+<Dialog open={!!switched} dismissible={false} title="You're now signed in as {switchedName}" description="Another tab in this browser signed in with a different account. This page reloads as {switchedName} so nothing is done under the wrong name.">
+  {#snippet footer()}
+    <Button variant="primary" onclick={() => location.reload()}>Reload now</Button>
   {/snippet}
 </Dialog>
 

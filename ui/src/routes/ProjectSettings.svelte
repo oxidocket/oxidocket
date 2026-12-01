@@ -17,7 +17,7 @@
   import { page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
-  import { errorText } from '../state/issues.svelte.js';
+  import { errorText, failToast } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
 
   /** @type {{ params: { key: string, tab?: string } }} */
@@ -62,7 +62,7 @@
       toast.success('Saved');
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
-      else toast.error(errorText(err));
+      else failToast('', err);
     } finally {
       saving = false;
     }
@@ -78,7 +78,7 @@
       confirmArchive = false;
       toast.success(archived ? `Archived ${meta.project.name}` : `Restored ${meta.project.name}`);
     } catch (err) {
-      toast.error(errorText(err));
+      failToast('', err);
     } finally {
       archiving = false;
     }

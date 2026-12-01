@@ -15,6 +15,8 @@
   import Markdown from '../Markdown.svelte';
   import MarkdownEditor from '../MarkdownEditor.svelte';
   import Fields from './Fields.svelte';
+  import PausedNote from '../PausedNote.svelte';
+  import { writesPaused } from '../../state/writes.svelte.js';
   import SubIssues from './SubIssues.svelte';
   import Links from './Links.svelte';
   import Timeline from './Timeline.svelte';
@@ -25,7 +27,7 @@
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS } from '../../lib/issueKeys.js';
-  import { editIssue, errorText, issueStore } from '../../state/issues.svelte.js';
+  import { editIssue, errorText, failToast, issueStore } from '../../state/issues.svelte.js';
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
@@ -313,7 +315,7 @@ async function saveDesc(text, retried = false) {
       conflict = { by: conflict?.by ?? null };
       showTheirs = true;
     } else {
-      toast.error(`${issue.key} wasn't updated: ${errorText(e)}`);
+      failToast(`${issue.key} wasn't updated`, e);
     }
   } finally {
     savingDesc = false;
@@ -347,7 +349,7 @@ function keepMine() {
       if (mode === 'panel') onclose?.();
       else navigate(`/projects/${encodeURIComponent(projectKey)}`);
     } catch (e) {
-      toast.error(`${issue.key} wasn't deleted: ${errorText(e)}`);
+      failToast(`${issue.key} wasn't deleted`, e);
     } finally {
       deleting = false;
     }
@@ -472,7 +474,9 @@ function keepMine() {
       <aside class="side" aria-label="Fields">
         {#if meta.status === 'ready'}
           <Fields bind:this={fields} {issue} {meta} {flashed} {watchersRev} />
-          {#if !canEdit && meta.project}
+          {#if writesPaused()}
+            <div class="readonly"><PausedNote /></div>
+          {:else if !canEdit && meta.project}
             <p class="readonly">
               <Icon name="eye" size={14} />{meta.project.is_archived ? 'This project is archived, so its issues are read-only.' : 'You can view this issue but not change it.'}
             </p>

@@ -9,7 +9,7 @@
   import ColorField from './ColorField.svelte';
   import ReplaceDialog from './ReplaceDialog.svelte';
   import { api, ApiError } from '../../lib/api.js';
-  import { errorText } from '../../state/issues.svelte.js';
+  import { errorText, failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
   /** @type {{ meta: any }} */
@@ -44,7 +44,7 @@
       return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 422 && onFieldErrors) onFieldErrors(e.fieldErrors);
-      else toast.error(errorText(e));
+      else failToast('', e);
       return false;
     } finally {
       busy = false;

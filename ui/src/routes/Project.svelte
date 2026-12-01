@@ -13,6 +13,8 @@
   import Kbd from '../components/Kbd.svelte';
   import Icon from '../components/Icon.svelte';
   import FilterBar from '../issues/list/FilterBar.svelte';
+  import PausedNote from '../issues/PausedNote.svelte';
+  import { writesPaused } from '../state/writes.svelte.js';
   import IssueTable from '../issues/list/IssueTable.svelte';
   import BulkBar from '../issues/list/BulkBar.svelte';
   import IssueDetail from '../issues/detail/IssueDetail.svelte';
@@ -248,7 +250,9 @@
           <span class="live {liveState.status}" role="img" aria-label={liveLabel} {@attach tooltip(liveLabel)}></span>
         </div>
         {#if project.description}<p class="desc">{project.description}</p>{/if}
-        {#if !meta.canEdit}
+        {#if writesPaused()}
+          <PausedNote />
+        {:else if !meta.canEdit}
           <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: issues here are read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
         {/if}
       </div>

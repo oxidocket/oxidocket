@@ -1,5 +1,7 @@
 // The signed-in user and their preferences.
-import { api, ApiError, onUnauthorized } from '../lib/api.js';
+import { api, ApiError, onBeforeWrite, onUnauthorized } from '../lib/api.js';
+import { setDraftOwner } from '../lib/drafts.js';
+import { createSessionSync } from '../lib/sessionSync.js';
 import { adoptTheme, onThemePersist } from './theme.svelte.js';
 import { toast } from './toasts.svelte.js';
 
@@ -9,10 +11,18 @@ export const session = $state({
   /** @type {Record<string, any>} */ prefs: {},
   /** True when a signed-in session expired underneath the user. */
   expired: false,
+  /** Another tab signed in as someone else: who the server now says we are. */
+  /** @type {any} */ switchedTo: null,
 });
+
+const sync = typeof window === 'undefined' ? null : createSessionSync();
+/** While we re-check who we are (another tab signed in or out), writes wait for it. */
+let verifying = null;
 
 function adopt(me) {
   const { preferences, ...user } = me;
+  // Drafts belong to one person: a different user in this tab clears them.
+  setDraftOwner(user.id);
   session.user = user;
   session.prefs = preferences ?? {};
   session.status = 'authed';
@@ -27,8 +37,11 @@ export function loadSession() {
     try {
       adopt(await api.get('/me', { auth: false }));
     } catch (e) {
+      // Signed in already: the session ended underneath us. Ask for the
+      // password in place (shell/ReauthDialog) rather than leaving the page.
+      if (session.status === 'authed' && e instanceof ApiError && e.status === 401) session.expired = true;
       // 404: the server answered but has no /me (identity API not deployed); offer sign-in.
-      session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
+      else session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
     }
   })().finally(() => (sessionLoad = null));
   return sessionLoad;
@@ -42,7 +55,8 @@ export function loadSession() {
 export async function login(username, password, ldapProvider = null) {
   const path = ldapProvider ? `/auth/ldap/${encodeURIComponent(ldapProvider)}/login` : '/auth/login';
   await api.post(path, { username, password }, { auth: false });
-  adopt(await api.get('/me'));
+  adopt(await api.get('/me', { auth: false }));
+  sync?.announce('signin', session.user.id);
 }
 
 export async function logout() {
@@ -52,6 +66,8 @@ export async function logout() {
     session.status = 'anon';
     session.user = null;
     session.prefs = {};
+    setDraftOwner(null);
+    sync?.announce('signout');
   }
 }
 
@@ -110,4 +126,36 @@ export function endSession() {
   session.user = null;
   session.prefs = {};
   session.expired = true;
+  // Someone else may sign in next in this tab: drafts go.
+  setDraftOwner(null);
+}
+
+/**
+ * Who does the server say we are? Called when another tab signs in or out
+ * and when this tab comes back into view. Writes wait until it answers; if
+ * the account changed, they stay blocked and the page reloads as the new user.
+ */
+export function verifyIdentity() {
+  if (session.status !== 'authed') return Promise.resolve();
+  verifying ??= (async () => {
+    try {
+      const me = await api.get('/me', { auth: false });
+      if (me.id !== session.user?.id) session.switchedTo = me;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) session.expired = true;
+    }
+  })().finally(() => (verifying = null));
+  return verifying;
+}
+
+const switchedMessage = () =>
+  session.switchedTo
+    ? `This tab is no longer signed in as ${session.user?.display_name || session.user?.username}. Reload to continue as ${session.switchedTo.display_name || session.switchedTo.username}.`
+    : null;
+// Never write as someone other than the person this tab shows.
+onBeforeWrite(() => (verifying ? verifying.then(switchedMessage) : switchedMessage()));
+
+if (typeof window !== 'undefined') {
+  sync?.listen(() => verifyIdentity());
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && verifyIdentity());
 }

@@ -1,4 +1,5 @@
 <script>
+  import { untrack } from 'svelte';
   import AppShell from './shell/AppShell.svelte';
   import RouteView from './shell/RouteView.svelte';
   import Toaster from './components/Toaster.svelte';
@@ -15,12 +16,16 @@
 
   const isPublic = $derived(!!nav.route?.public);
 
-  $effect(() => {
-    const stopTheme = initTheme();
-    startRouter();
-    loadSession();
-    return stopTheme;
-  });
+  // Once, at start. (These read reactive state; tracked, every navigation
+  // re-ran them, refetching /me and treating a 401 as a fresh sign-out.)
+  $effect(() =>
+    untrack(() => {
+      const stopTheme = initTheme();
+      startRouter();
+      loadSession();
+      return stopTheme;
+    }),
+  );
 
   // Auth gating: anonymous users go to sign-in (remembering where they were);
   // signed-in users never see the sign-in screen.

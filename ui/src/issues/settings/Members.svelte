@@ -7,7 +7,7 @@
   import PickButton from '../PickButton.svelte';
   import { api } from '../../lib/api.js';
   import { ROLE_LABEL } from '../../lib/projects.js';
-  import { errorText } from '../../state/issues.svelte.js';
+  import { errorText, failToast } from '../../state/issues.svelte.js';
   import { loadPeople, people } from '../../state/people.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -46,7 +46,7 @@
       if (success) toast.success(success);
       return true;
     } catch (e) {
-      toast.error(errorText(e));
+      failToast('', e);
       return false;
     } finally {
       busy = false;

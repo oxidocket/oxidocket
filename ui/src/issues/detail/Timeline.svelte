@@ -13,7 +13,7 @@
   import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
-  import { errorText } from '../../state/issues.svelte.js';
+  import { errorText, failToast } from '../../state/issues.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
@@ -81,7 +81,7 @@
       clearDraft(key, 'comment');
       items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
     } catch (e) {
-      toast.error(`Your comment wasn't posted: ${errorText(e)}`);
+      failToast(`Your comment wasn't posted`, e);
     } finally {
       posting = false;
     }
@@ -109,7 +109,7 @@
       items = before;
       editing = a.id;
       editText = text;
-      toast.error(`Your edit wasn't saved: ${errorText(e)}`);
+      failToast(`Your edit wasn't saved`, e);
     } finally {
       saving = false;
     }
@@ -123,7 +123,7 @@
       toast.info('Comment deleted');
     } catch (e) {
       items = before;
-      toast.error(`The comment wasn't deleted: ${errorText(e)}`);
+      failToast(`The comment wasn't deleted`, e);
     }
   }
 

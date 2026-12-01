@@ -9,7 +9,7 @@
   import { api } from '../../lib/api.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
   import { stripBidi } from '../../lib/text.js';
-  import { LINK_KINDS, errorText } from '../../state/issues.svelte.js';
+  import { LINK_KINDS, errorText, failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { openIssue } from '../jump.js';
 
@@ -61,7 +61,7 @@
       links = await api.get(path);
       adding = false;
     } catch (e) {
-      toast.error(`Couldn't link ${target}: ${errorText(e)}`);
+      failToast(`Couldn't link ${target}`, e);
     }
   }
 
@@ -72,7 +72,7 @@
       await api.delete(`${path}/${link.id}`);
     } catch (e) {
       links = before;
-      toast.error(`Couldn't remove the link: ${errorText(e)}`);
+      failToast(`Couldn't remove the link`, e);
     }
   }
 

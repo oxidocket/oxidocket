@@ -103,6 +103,42 @@ export function capNesting(source) {
     .join('\n');
 }
 
+// Emphasis and code-span matching is superlinear in the number of delimiters
+// per paragraph: 50,000 `_a` pairs take seconds. Real text never has more
+// than a few dozen, so beyond this a paragraph shows its delimiters literally.
+const MAX_DELIMITERS = 300;
+const DELIMITER = /[_*~`]/g;
+
+/** Escape the emphasis and code delimiters of paragraphs that have absurdly many. */
+export function defuseEmphasis(source) {
+  const lines = source.split('\n');
+  let fence = null;
+  let start = 0;
+  const flush = (end) => {
+    if (end <= start) return;
+    let count = 0;
+    for (let i = start; i < end; i++) count += (lines[i].match(DELIMITER) ?? []).length;
+    if (count > MAX_DELIMITERS) for (let i = start; i < end; i++) lines[i] = lines[i].replace(DELIMITER, '\\$&');
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    if (fence) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length) {
+        fence = null;
+        start = i + 1;
+      }
+    } else if (marker) {
+      flush(i);
+      fence = marker;
+    } else if (!lines[i].trim()) {
+      flush(i);
+      start = i + 1;
+    }
+  }
+  if (!fence) flush(lines.length);
+  return lines.join('\n');
+}
+
 /** Run a renderer, falling back to the escaped source if it fails. */
 export function renderSafely(source, render) {
   try {
@@ -125,7 +161,7 @@ export function renderMarkdown(source, { remoteImages = false } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
   try {
-    return renderSafely(stripBidi(capNesting(String(source))), sanitizeMarkdown);
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), sanitizeMarkdown);
   } finally {
     allowRemoteImages = false;
   }

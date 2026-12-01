@@ -7,7 +7,7 @@
   import { tooltip } from '../../lib/tooltip.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
-  import { errorText } from '../../state/issues.svelte.js';
+  import { errorText, failToast } from '../../state/issues.svelte.js';
 
   /** @type {{ issue: any, meta: any, rev?: number }} */
   let { issue, meta, rev = 0 } = $props();
@@ -35,7 +35,7 @@
       else await api.post(path, {});
     } catch (e) {
       watchers = before;
-      toast.error(`Couldn't change watching: ${errorText(e)}`);
+      failToast(`Couldn't change watching`, e);
     } finally {
       busy = false;
     }
@@ -46,7 +46,7 @@
     try {
       watchers = await api.post(path, { user_id: userId }).then(() => api.get(path));
     } catch (e) {
-      toast.error(`Couldn't add the watcher: ${errorText(e)}`);
+      failToast(`Couldn't add the watcher`, e);
     }
   }
 
