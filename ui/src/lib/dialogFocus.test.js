@@ -33,6 +33,23 @@ describe('dialogFocusTarget', () => {
     expect(label(dialogFocusTarget(p))).toBe('Cancel');
   });
 
+  it('a destructive form with only choices starts on the safe button (Enter must not submit it)', () => {
+    // "Reset password": radios inside a form whose danger button submits it.
+    const reset = panel(
+      '<form id="reset-pw"><label><input type="radio" name="mode" value="generate" checked> Generate</label><label><input type="radio" name="mode" value="set"> Set one</label></form>',
+      '<button class="btn ghost" type="button">Cancel</button><button class="btn danger" type="submit" form="reset-pw">Reset password</button>',
+    );
+    expect(label(dialogFocusTarget(reset))).toBe('Cancel');
+    // "Sign Mia out everywhere?" with an option checkbox.
+    const signOut = panel('<label><input type="checkbox" name="tokens"> Also revoke API tokens</label>', '<button class="btn ghost">Cancel</button><button class="btn danger">Sign out everywhere</button>');
+    expect(label(dialogFocusTarget(signOut))).toBe('Cancel');
+  });
+
+  it('a destructive dialog with text to type focuses the text field', () => {
+    const p = panel('<input type="checkbox" name="x"><input type="text" name="confirm">', '<button class="btn ghost">Cancel</button><button class="btn danger">Delete project</button>');
+    expect(label(dialogFocusTarget(p))).toBe('confirm');
+  });
+
   it('falls back to any focusable content, then the panel itself', () => {
     expect(label(dialogFocusTarget(panel('<a href="/x">Read more</a>')))).toBe('Read more');
     const bare = panel('<p>Nothing to do</p>');
@@ -45,5 +62,7 @@ describe('primaryAction', () => {
     expect(label(primaryAction(panel('', '<button class="btn ghost">Cancel</button><button class="btn primary">Save filter</button>')))).toBe('Save filter');
     expect(primaryAction(panel('', '<button class="btn primary" disabled>Save</button>'))).toBeNull();
     expect(label(primaryAction(panel('', '<button type="submit" class="btn">Go</button>')))).toBe('Go');
+    // A destructive submit is never "the primary action" Enter may trigger.
+    expect(primaryAction(panel('', '<button type="submit" class="btn danger">Reset password</button>'))).toBeNull();
   });
 });

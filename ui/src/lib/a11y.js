@@ -1,20 +1,23 @@
 // Accessibility helpers for client-side navigation and dialogs.
 
 const FIELD = 'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"]';
+// Fields you type into (not choices like radios and checkboxes).
+const TEXT_FIELD =
+  'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="range"]):not([type="color"]):not([type="file"]):not([disabled]), textarea:not([disabled]), [contenteditable="true"]';
 const FOCUSABLE = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"]), ' + FIELD;
 const inHeader = (el, panel) => el.closest('header') && panel.contains(el.closest('header'));
 
 /** The enabled primary action of a dialog: `.btn.primary` or a submit button. */
 export function primaryAction(panel) {
   const candidates = [...panel.querySelectorAll('button.btn.primary, button[type="submit"], button[data-primary]')];
-  return candidates.find((b) => !b.disabled && !inHeader(b, panel)) ?? null;
+  return candidates.find((b) => !b.disabled && !b.classList.contains('danger') && !inHeader(b, panel)) ?? null;
 }
 
 /**
  * Where focus goes when a dialog opens: `[data-autofocus]` (or `autofocus`),
- * else the first form field, else the primary action. For a destructive
- * confirmation with nothing to fill in, the safe button (Enter must not
- * delete). Never the × in the header: Enter there dismisses the dialog and
+ * else the first form field, else the primary action. A dialog with a danger
+ * action focuses a text field if it has one, else the safe button: never a
+ * radio or checkbox, where Enter submits the form and its danger action. Never the × in the header: Enter there dismisses the dialog and
  * typing goes nowhere. Falls back to the panel itself.
  * @param {HTMLElement} panel
  * @returns {HTMLElement}
@@ -22,12 +25,20 @@ export function primaryAction(panel) {
 export function dialogFocusTarget(panel) {
   const marked = panel.querySelector('[data-autofocus], [autofocus]');
   if (marked) return marked;
-  const field = [...panel.querySelectorAll(FIELD)].find((el) => !inHeader(el, panel));
-  if (field) return field;
-  if (panel.querySelector('button.btn.danger:not([disabled])')) {
-    const safe = [...panel.querySelectorAll('footer button:not([disabled])')].find((b) => !b.classList.contains('danger'));
+  const visible = (sel) => [...panel.querySelectorAll(sel)].filter((el) => !inHeader(el, panel));
+  // A destructive dialog: focus something to type into, or the safe button.
+  // Never a radio or checkbox, whose Enter submits the form (and its danger
+  // action) as surely as a button would.
+  if (panel.querySelector('button.danger:not([disabled])')) {
+    const text = visible(TEXT_FIELD)[0];
+    if (text) return text;
+    const safe = visible('footer button:not([disabled])').find((b) => !b.classList.contains('danger'));
     if (safe) return safe;
+    if (!panel.hasAttribute('tabindex')) panel.setAttribute('tabindex', '-1');
+    return panel;
   }
+  const field = visible(FIELD)[0];
+  if (field) return field;
   const primary = primaryAction(panel);
   if (primary) return primary;
   const any = [...panel.querySelectorAll(FOCUSABLE)].find((el) => !inHeader(el, panel));
