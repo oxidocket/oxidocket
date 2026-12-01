@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { describeAgent, hueFor, initials, relativeTime, safeColor } from './format.js';
+import { describeAgent, hueFor, initials, isSafeUrl, relativeTime, safeColor } from './format.js';
+
+describe('isSafeUrl', () => {
+  it('accepts https and same-origin paths', () => {
+    expect(isSafeUrl('https://example.com/a.png')).toBe(true);
+    expect(isSafeUrl('/avatars/1.png')).toBe(true);
+  });
+  it.each(['http://example.com', 'javascript:alert(1)', 'data:image/png;base64,AA', '//evil.test/x', '/\\evil.test', 'avatar.png', '', null])(
+    'rejects %s by default',
+    (u) => expect(isSafeUrl(u)).toBe(false),
+  );
+  it('can allow plain http (e.g. a local SSO provider)', () => {
+    expect(isSafeUrl('http://localhost:8080/sso', { allowHttp: true })).toBe(true);
+    expect(isSafeUrl('javascript:alert(1)', { allowHttp: true })).toBe(false);
+  });
+});
 
 describe('safeColor', () => {
   it('accepts hex colours and rejects anything else', () => {
@@ -16,6 +31,11 @@ describe('initials', () => {
     expect(initials('Linus')).toBe('L');
     expect(initials('  ')).toBe('?');
     expect(initials('émile zola')).toBe('ÉZ');
+  });
+  it('uses letters only, never markup or punctuation', () => {
+    expect(initials('<b>bold</b>')).toBe('BB');
+    expect(initials('"quotes" & co')).toBe('QC');
+    expect(initials('42 🚀')).toBe('?');
   });
 });
 

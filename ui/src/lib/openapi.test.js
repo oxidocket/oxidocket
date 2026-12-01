@@ -92,7 +92,7 @@ describe('exampleFor', () => {
   it('builds a plausible example and stops at recursion', () => {
     const ex = exampleFor(doc, { $ref: '#/components/schemas/NewProject' });
     expect(ex.key).toBe('OXI');
-    expect(ex.name).toBe('string');
+    expect(ex.name).toBe('Sample project');
     expect(ex.visibility).toBe('private');
     expect(ex.lead_id).toMatch(/^[0-9a-f-]{36}$/);
     expect(ex.tags).toEqual(['string']);
@@ -102,6 +102,31 @@ describe('exampleFor', () => {
     expect(ex.flag).toBe(true);
     expect(ex.choice).toBe(0);
   });
+  it('generates realistic values from property names when there is no example', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        key: { type: 'string', pattern: '^[A-Z][A-Z0-9]{1,9}$' },
+        color: { type: ['string', 'null'] },
+        description: { type: ['string', 'null'] },
+        email: { type: 'string' },
+      },
+    };
+    const keys = new Set();
+    for (let i = 0; i < 20; i++) {
+      const ex = exampleFor(doc, schema);
+      expect(ex.key).toMatch(/^[A-Z][A-Z0-9]{1,9}$/);
+      expect(ex.color).toMatch(/^#[0-9a-f]{6}$/);
+      expect(ex.description).toMatch(/^[A-Z].* .*\.$/);
+      expect(ex.email).toMatch(/@example\.com$/);
+      keys.add(ex.key);
+    }
+    expect(keys.size).toBeGreaterThan(1); // random, so repeated tries don't collide
+  });
+  it('prefers the schema example over generated values', () => {
+    expect(exampleFor(doc, { type: 'object', properties: { key: { type: 'string', example: 'OXI' } } })).toEqual({ key: 'OXI' });
+  });
+
   it('handles allOf by merging', () => {
     const ex = exampleFor(doc, { allOf: [{ properties: { a: { type: 'string' } } }, { properties: { b: { type: 'boolean' } } }] });
     expect(ex).toEqual({ a: 'string', b: false });

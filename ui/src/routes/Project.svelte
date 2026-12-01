@@ -7,6 +7,7 @@
   import Skeleton from '../components/Skeleton.svelte';
   import ProjectSwatch from '../components/ProjectSwatch.svelte';
   import { api, ApiError } from '../lib/api.js';
+  import { page } from '../state/nav.svelte.js';
   import { formatDate, relativeTime } from '../lib/format.js';
   import { visibilityOf } from '../lib/projects.js';
 
@@ -26,6 +27,7 @@
       .get(`/projects/${encodeURIComponent(key)}`, { signal: ctrl.signal })
       .then((p) => {
         project = p;
+        page.title = p.name;
         status = 'ready';
       })
       .catch((e) => {
@@ -46,13 +48,13 @@
     </div>
   {:else if status === 'missing'}
     <div class="panel">
-      <EmptyState icon="search" title="No project called {params.key}">
+      <EmptyState level={1} icon="search" title="No project called {params.key}">
         It may have been renamed or archived, or you might not have access.
         {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
       </EmptyState>
     </div>
   {:else if status === 'error'}
-    <div class="panel"><EmptyState icon="alert" title="This project didn't load">{error}</EmptyState></div>
+    <div class="panel"><EmptyState level={1} icon="alert" title="This project didn’t load">{error}</EmptyState></div>
   {:else if project}
     <header class="head">
       <ProjectSwatch {project} size={48} />

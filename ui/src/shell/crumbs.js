@@ -8,12 +8,12 @@ export const SETTINGS_TABS = [
 ];
 
 /** @returns {Array<{ label: string, href?: string, mono?: boolean }>} */
-export function crumbsFor(nav) {
+export function crumbsFor(nav, page = {}) {
   const name = nav.route?.name;
   const { key, tab, op } = nav.params ?? {};
   switch (name) {
     case 'project':
-      return [{ label: 'Projects', href: '/projects' }, { label: key ?? '', mono: true }];
+      return [{ label: 'Projects', href: '/projects' }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
     case 'settings':
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
     case 'explorer':

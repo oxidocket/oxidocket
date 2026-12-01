@@ -50,7 +50,7 @@
           <p>{doneCount} of {steps.length} done</p>
         </div>
         <div class="meter" role="progressbar" aria-label="Setup progress" aria-valuemin="0" aria-valuemax={steps.length} aria-valuenow={doneCount}>
-          {#each steps as s}<span class:on={s.done}></span>{/each}
+          {#each steps as _, i}<span class:on={i < doneCount}></span>{/each}
         </div>
         <Button variant="ghost" size="sm" onclick={() => savePrefs({ onboarding_dismissed: true })}>Hide</Button>
       </div>
@@ -71,6 +71,8 @@
     </section>
   {/if}
 
+  <!-- With no projects the setup checklist already offers "Create project"; one call to action is enough. -->
+  {#if projects.status !== 'ready' || recent.length || !showSetup}
   <section class="recent" aria-labelledby="recent-title">
     <div class="section-head">
       <h2 id="recent-title">Recently updated projects</h2>
@@ -106,6 +108,7 @@
       </div>
     {/if}
   </section>
+  {/if}
 
   <section class="tips" aria-label="Tips">
     <button class="tip panel" type="button" onclick={() => (ui.paletteOpen = true)}>

@@ -2,13 +2,29 @@
   // Loads the current route's chunk and keeps the previous screen (with its
   // own params) visible until the next one is ready. A slim progress bar
   // appears only for slow loads.
+  import { tick } from 'svelte';
   import { nav } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import { focusPageHeading } from '../lib/a11y.js';
 
   /** @type {{ C: any, name: string, params: any, query: any } | null} */
   let view = $state.raw(null);
   let loading = $state(false);
   let token = 0;
+
+  // Client-side navigation is silent to assistive tech unless we act: move
+  // focus to the new page's h1 and announce its title. Query-only changes
+  // (filters, ?new=1) keep focus where it is.
+  let announcement = $state('');
+  let lastPath = null;
+  async function arrive(path, isPublic) {
+    if (path === lastPath) return;
+    lastPath = path;
+    await tick();
+    if (!isPublic && !document.querySelector('dialog[open]')) focusPageHeading(document.getElementById('main'));
+    // Let App update document.title first, then announce it.
+    setTimeout(() => (announcement = document.title), 50);
+  }
 
   $effect(() => {
     const { route, params, query } = nav;
@@ -18,7 +34,9 @@
     route
       .load()
       .then((m) => {
-        if (mine === token) view = { C: m.default, name: route.name, params, query };
+        if (mine !== token) return;
+        view = { C: m.default, name: route.name, params, query };
+        arrive(nav.path, !!route.public);
       })
       .catch(() => {
         if (mine === token) toast.error('This screen failed to load. Reload the page to get the latest version.');
@@ -31,6 +49,7 @@
 </script>
 
 {#if loading}<div class="progress" role="progressbar" aria-label="Loading"></div>{/if}
+<div class="visually-hidden" aria-live="polite" aria-atomic="true">{announcement}</div>
 {#if view}
   {#key view.name}
     <view.C params={view.params} query={view.query} />

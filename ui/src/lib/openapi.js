@@ -62,12 +62,36 @@ const STRING_FORMATS = {
   uri: () => 'https://example.com',
 };
 
-/** A plausible example value for a schema. Recursion through refs yields `{}`. */
-export function exampleFor(doc, schema, seen = new Set()) {
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
+const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+// Realistic strings by property name, so a generated body is valid as sent
+// (a fresh project key, a real hex colour) rather than "string".
+const BY_NAME = {
+  key: () => `EX${pick([...LETTERS])}${pick([...LETTERS])}${pick([...LETTERS])}`,
+  color: () => pick(["#3fb889", "#4f8fd8", "#9a6fe0", "#d9594f", "#d9894a", "#d4b13f"]),
+  name: () => "Sample project",
+  title: () => "Investigate the flaky sign-in test",
+  summary: () => "Investigate the flaky sign-in test",
+  description: () => "Created from the API explorer to try things out.",
+  display_name: () => "Ada Lovelace",
+  username: () => "ada",
+  email: () => "ada@example.com",
+  password: () => "correct horse battery staple",
+  current_password: () => "correct horse battery staple",
+  new_password: () => "a longer passphrase for 2027",
+  avatar_url: () => "https://example.com/avatar.png",
+};
+
+/**
+ * A plausible example value for a schema. Uses the schema example when there
+ * is one, then the property name, then the format. Recursion yields `{}`.
+ */
+export function exampleFor(doc, schema, seen = new Set(), name = undefined) {
   if (!schema) return undefined;
   if (schema.$ref) {
     if (seen.has(schema.$ref)) return {};
-    return exampleFor(doc, resolve(doc, schema), new Set(seen).add(schema.$ref));
+    return exampleFor(doc, resolve(doc, schema), new Set(seen).add(schema.$ref), name);
   }
   if (schema.example !== undefined) return schema.example;
   if (schema.default !== undefined) return schema.default;
@@ -75,19 +99,19 @@ export function exampleFor(doc, schema, seen = new Set()) {
   if (schema.const !== undefined) return schema.const;
   const variants = schema.oneOf ?? schema.anyOf;
   if (variants) {
-    const pick = variants.find((v) => firstType(resolve(doc, v)?.type) !== 'null') ?? variants[0];
-    return exampleFor(doc, pick, seen);
+    const choice = variants.find((v) => firstType(resolve(doc, v)?.type) !== 'null') ?? variants[0];
+    return exampleFor(doc, choice, seen, name);
   }
   if (schema.allOf) return Object.assign({}, ...schema.allOf.map((s) => exampleFor(doc, s, seen)));
 
   const type = firstType(schema.type) ?? (schema.properties ? 'object' : undefined);
   switch (type) {
     case 'object':
-      return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([k, v]) => [k, exampleFor(doc, v, seen)]));
+      return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([k, v]) => [k, exampleFor(doc, v, seen, k)]));
     case 'array':
       return schema.items ? [exampleFor(doc, schema.items, seen)] : [];
     case 'string':
-      return STRING_FORMATS[schema.format]?.() ?? 'string';
+      return BY_NAME[name]?.() ?? STRING_FORMATS[schema.format]?.() ?? 'string';
     case 'integer':
     case 'number':
       return schema.minimum ?? 0;

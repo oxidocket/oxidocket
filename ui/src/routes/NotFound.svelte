@@ -7,7 +7,7 @@
 
 <div class="page">
   <div class="panel">
-    <EmptyState icon="ticket" title="Nothing on the docket at this address">
+    <EmptyState level={1} icon="ticket" title="Nothing on the docket at this address">
       <span class="mono">{nav.path}</span> isn't a page in OxiDocket. Check the link, or search for what you need.
       {#snippet actions()}
         <Button variant="primary" icon="search" onclick={() => (ui.paletteOpen = true)}>Search</Button>

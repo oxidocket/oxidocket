@@ -85,7 +85,6 @@ h3 {
 
 p {
   margin: 0;
-  text-wrap: pretty;
 }
 
 a {
@@ -135,6 +134,12 @@ samp {
 input[type='search']::-webkit-search-cancel-button {
   -webkit-appearance: none;
   appearance: none;
+}
+
+/* Headings receive focus programmatically after navigation; no ring needed. */
+h1[tabindex='-1']:focus,
+main[tabindex='-1']:focus {
+  outline: none;
 }
 
 ::placeholder {

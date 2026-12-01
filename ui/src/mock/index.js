@@ -10,8 +10,9 @@
 
 import { compile } from '../lib/router.js';
 import { BASE } from '../lib/api.js';
+import { reasonPhrase } from '../lib/http.js';
 import { schemas, ref } from './schemas.js';
-import { id, load, publicUser, save, userRef } from './db.js';
+import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
 const SCENARIO_KEY = 'oxidocket.mock.scenario';
 
@@ -29,7 +30,7 @@ function scenario() {
   const requested = url.searchParams.get('mock');
   if (requested) {
     sessionStorage.setItem(SCENARIO_KEY, requested === 'reset' ? 'default' : requested);
-    if (requested === 'reset') localStorage.removeItem('oxidocket.mock.db.v1');
+    if (requested === 'reset') resetDb();
     url.searchParams.delete('mock');
     history.replaceState(null, '', url.pathname + url.search + url.hash);
   }
@@ -206,7 +207,7 @@ function openapi(base) {
       ...(params.length ? { parameters: params } : {}),
       ...(r.body ? { requestBody: { required: true, content: { 'application/json': { schema: schemaFor(r.body) } } } } : {}),
       responses: {
-        [r.status ?? 200]: r.response ? { description: 'OK', content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: 'No content' },
+        [r.status ?? 200]: r.response ? { description: reasonPhrase(r.status ?? 200), content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: reasonPhrase(r.status ?? 200) },
         ...(r.public ? {} : { 401: { description: 'Not signed in', content: { 'application/json': { schema: ref('Problem') } } } }),
       },
       ...(r.public ? { security: [{}] } : {}),

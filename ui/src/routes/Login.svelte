@@ -4,6 +4,7 @@
   import Input from '../components/Input.svelte';
   import Icon from '../components/Icon.svelte';
   import { api, ApiError } from '../lib/api.js';
+  import { isSafeUrl } from '../lib/format.js';
   import { login, session } from '../state/session.svelte.js';
 
   /** @type {Array<{ id: string, kind: string, name: string, login_url?: string }>} */
@@ -15,8 +16,6 @@
   let error = $state('');
   let showPassword = $state(false);
 
-  // Only follow provider URLs that are relative or http(s); never javascript: etc.
-  const safeUrl = (u) => typeof u === 'string' && (/^\/(?!\/)/.test(u) || /^https?:\/\//i.test(u));
 
   // GET /auth/providers is optional: if the server doesn't offer it (404) or it
   // fails, we fall back to the local username and password form.
@@ -27,7 +26,7 @@
       .catch(() => (providers = []));
   });
 
-  const redirects = $derived(providers.filter((p) => (p.kind === 'oidc' || p.kind === 'saml') && safeUrl(p.login_url)));
+  const redirects = $derived(providers.filter((p) => (p.kind === 'oidc' || p.kind === 'saml') && isSafeUrl(p.login_url, { allowHttp: true })));
   const ldap = $derived(providers.filter((p) => p.kind === 'ldap'));
   const hasLocal = $derived(!providers.length || providers.some((p) => p.kind === 'local'));
   const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'OxiDocket account' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);

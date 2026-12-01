@@ -1,10 +1,11 @@
 // Small presentation helpers shared across screens.
 
+/** First letters of the first and last words. Letters only, so names full of markup or emoji stay clean. */
 export function initials(name = '') {
-  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
-  if (!parts.length) return '?';
-  const first = [...parts[0]][0] ?? '';
-  const last = parts.length > 1 ? ([...parts[parts.length - 1]][0] ?? '') : '';
+  const words = name.match(/\p{L}+/gu) ?? [];
+  if (!words.length) return '?';
+  const first = words[0][0];
+  const last = words.length > 1 ? words[words.length - 1][0] : '';
   return (first + last).toUpperCase();
 }
 
@@ -47,6 +48,17 @@ export function formatDateTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/**
+ * A URL we're willing to load or link to: https, or a same-origin path. Never
+ * javascript:, data: or protocol-relative (`//host`). `allowHttp` admits plain
+ * http for things like a local SSO provider.
+ */
+export function isSafeUrl(u, { allowHttp = false } = {}) {
+  if (typeof u !== 'string') return false;
+  if (/^\/(?![/\\])/.test(u)) return true;
+  return (allowHttp ? /^https?:\/\/[^/\\]/i : /^https:\/\/[^/\\]/i).test(u);
 }
 
 /** A project colour from the API, only if it is a plain hex colour; else a stable hue. */

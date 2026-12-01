@@ -18,6 +18,7 @@ BRAND = __dir__
 PUBLIC = File.expand_path("../../ui/public", __dir__)
 ASSETS = File.expand_path("../../ui/src/assets", __dir__)
 MARK = File.join(BRAND, "oxidocket-mark.svg")
+FAVICON = File.join(BRAND, "oxidocket-favicon.svg") # small-size variant
 CANVAS_DARK = "#0d1615"
 TEXT = { "dark" => "#e3ede9", "light" => "#12201d" }.freeze # text colour for a dark / light background
 
@@ -88,10 +89,12 @@ end
 
 def build_icons
   FileUtils.mkdir_p(PUBLIC)
-  FileUtils.cp(MARK, File.join(PUBLIC, "favicon.svg"))
+  FileUtils.cp(FAVICON, File.join(PUBLIC, "favicon.svg"))
   FileUtils.mkdir_p(ASSETS)
   FileUtils.cp(MARK, File.join(ASSETS, "oxidocket-mark.svg")) # imported by Logo.svelte
-  run("rsvg-convert", "-w", "32", "-h", "32", MARK, "-o", File.join(PUBLIC, "favicon-32.png"))
+  [16, 32].each do |px|
+    run("rsvg-convert", "-w", px.to_s, "-h", px.to_s, FAVICON, "-o", File.join(PUBLIC, "favicon-#{px}.png"))
+  end
   # Home-screen icons get an opaque canvas with safe-zone padding (iOS fills
   # transparency with black; Android masks to a circle).
   { "apple-touch-icon.png" => [180, 0.72], "icon-192.png" => [192, 0.72], "icon-512.png" => [512, 0.72],

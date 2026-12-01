@@ -10,6 +10,7 @@
   import JsonView from './explorer/JsonView.svelte';
   import TryIt from './explorer/TryIt.svelte';
   import { BASE } from '../lib/api.js';
+  import { reasonPhrase } from '../lib/http.js';
   import { filterList } from '../lib/fuzzy.js';
   import { exampleFor, groupByTag, operations, refName } from '../lib/openapi.js';
   import { loadOpenApi } from '../lib/openapiDoc.js';
@@ -23,6 +24,16 @@
   let error = $state('');
   let filter = $state('');
   let tab = $state('docs');
+
+  // Wide screens show the reference and try-it side by side instead of tabs.
+  let wide = $state(false);
+  $effect(() => {
+    const mq = matchMedia('(min-width: 1500px)');
+    const sync = () => (wide = mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  });
 
   function load(force = false) {
     status = 'loading';
@@ -64,7 +75,7 @@
 <div class="explorer">
   <aside class="index" aria-label="Endpoints">
     <div class="index-head">
-      <Input bind:value={filter} label="Filter endpoints" hideLabel placeholder="Filter endpoints" type="search" onkeydown={onFilterKey} />
+      <Input leadingIcon="search" bind:value={filter} label="Filter endpoints" hideLabel placeholder="Filter endpoints" type="search" onkeydown={onFilterKey} />
     </div>
     <div class="index-list">
       {#if status === 'loading'}
@@ -94,7 +105,7 @@
   <div class="detail">
     {#if status === 'error'}
       <div class="panel">
-        <EmptyState icon="alert" title="The API description didn't load">
+        <EmptyState level={1} icon="alert" title="The API description didn’t load">
           {error}
           {#snippet actions()}<Button icon="refresh" onclick={() => load(true)}>Try again</Button>{/snippet}
         </EmptyState>
@@ -119,60 +130,70 @@
         </div>
       </header>
 
-      <Tabs label="Endpoint" tabs={[{ id: 'docs', label: 'Reference' }, { id: 'try', label: 'Try it' }]} bind:value={tab}>
-        {#snippet panel(id)}
-          {#if id === 'docs'}
-            <div class="ref">
-              {#if selected.description}<p>{selected.description}</p>{/if}
-              {#if selected.parameters.length}
-                <section>
-                  <h2>Parameters</h2>
-                  <ul class="params" role="list">
-                    {#each selected.parameters as p (p.in + p.name)}
-                      <li>
-                        <code class="pname">{p.name}</code>
-                        <span class="pin">{p.in}</span>
-                        <span class="ptype mono">{p.schema?.type ?? ''}{p.schema?.format ? ` (${p.schema.format})` : ''}</span>
-                        {#if p.required}<span class="req">required</span>{/if}
-                        {#if p.description}<p class="muted">{p.description}</p>{/if}
-                      </li>
-                    {/each}
-                  </ul>
-                </section>
-              {/if}
-              {#if selected.requestBody}
-                {@const s = schemaOf(selected.requestBody.content)}
-                <section>
-                  <h2>Request body {#if s?.$ref}<code class="sref">{refName(s.$ref)}</code>{/if}</h2>
-                  <div class="two">
-                    <div class="panel pad"><SchemaView {doc} schema={s} /></div>
-                    <JsonView value={exampleFor(doc, s)} label="Example request body" />
-                  </div>
-                </section>
-              {/if}
-              <section>
-                <h2>Responses</h2>
-                {#each responses as [code, r] (code)}
-                  {@const s = schemaOf(r.content)}
-                  <details class="resp" open={code.startsWith('2')}>
-                    <summary>
-                      <Lozenge tone={statusTone(code)} dot={false}>{code}</Lozenge>
-                      <span>{r.description || ''}</span>
-                      {#if s}<code class="sref">{s.$ref ? refName(s.$ref) : s.type === 'array' && s.items?.$ref ? `${refName(s.items.$ref)}[]` : (s.type ?? '')}</code>{/if}
-                    </summary>
-                    {#if s}<div class="panel pad"><SchemaView {doc} schema={s} /></div>{/if}
-                  </details>
+      {#snippet reference()}
+        <div class="ref">
+          {#if selected.description}<p>{selected.description}</p>{/if}
+          {#if selected.parameters.length}
+            <section>
+              <h2>Parameters</h2>
+              <ul class="params" role="list">
+                {#each selected.parameters as p (p.in + p.name)}
+                  <li>
+                    <code class="pname">{p.name}</code>
+                    <span class="pin">{p.in}</span>
+                    <span class="ptype mono">{p.schema?.type ?? ''}{p.schema?.format ? ` (${p.schema.format})` : ''}</span>
+                    {#if p.required}<span class="req">required</span>{/if}
+                    {#if p.description}<p class="muted">{p.description}</p>{/if}
+                  </li>
                 {/each}
-              </section>
-            </div>
-          {:else}
-            <TryIt {doc} op={selected} />
+              </ul>
+            </section>
           {/if}
-        {/snippet}
-      </Tabs>
+          {#if selected.requestBody}
+            {@const s = schemaOf(selected.requestBody.content)}
+            <section>
+              <h2>Request body {#if s?.$ref}<code class="sref">{refName(s.$ref)}</code>{/if}</h2>
+              <div class="two">
+                <div class="panel pad"><SchemaView {doc} schema={s} /></div>
+                <JsonView value={exampleFor(doc, s)} label="Example request body" />
+              </div>
+            </section>
+          {/if}
+          <section>
+            <h2>Responses</h2>
+            {#each responses as [code, r] (code)}
+              {@const s = schemaOf(r.content)}
+              <details class="resp" open={code.startsWith('2')}>
+                <summary>
+                  <Lozenge tone={statusTone(code)} dot={false}>{code}</Lozenge>
+                  <span>{r.description || reasonPhrase(code)}</span>
+                  {#if s}<code class="sref">{s.$ref ? refName(s.$ref) : s.type === 'array' && s.items?.$ref ? `${refName(s.items.$ref)}[]` : (s.type ?? '')}</code>{/if}
+                </summary>
+                {#if s}<div class="panel pad"><SchemaView {doc} schema={s} /></div>{/if}
+              </details>
+            {/each}
+          </section>
+        </div>
+      {/snippet}
+
+      {#if wide}
+        <div class="split">
+          <div class="col">{@render reference()}</div>
+          <section class="col try-col" aria-labelledby="try-title">
+            <h2 id="try-title" class="col-title">Try it</h2>
+            <TryIt {doc} op={selected} />
+          </section>
+        </div>
+      {:else}
+        <Tabs label="Endpoint" tabs={[{ id: 'docs', label: 'Reference' }, { id: 'try', label: 'Try it' }]} bind:value={tab}>
+          {#snippet panel(id)}
+            {#if id === 'docs'}{@render reference()}{:else}<TryIt {doc} op={selected} />{/if}
+          {/snippet}
+        </Tabs>
+      {/if}
     {:else if params.op}
       <div class="panel">
-        <EmptyState icon="search" title="No endpoint called {params.op}">
+        <EmptyState level={1} icon="search" title="No endpoint called {params.op}">
           It may not exist on this server yet.
           {#snippet actions()}<Button href="/explorer">Browse all endpoints</Button>{/snippet}
         </EmptyState>
@@ -279,6 +300,30 @@
     min-width: 0;
     max-width: 980px;
     padding: var(--space-8);
+  }
+  .detail:has(.split) {
+    max-width: 1500px;
+  }
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: var(--space-8);
+    align-items: start;
+  }
+  .split .two {
+    grid-template-columns: 1fr;
+  }
+  .try-col {
+    position: sticky;
+    top: calc(var(--topbar-height) + var(--space-6));
+    padding: var(--space-5);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+  .col-title {
+    font-size: var(--text-md);
+    margin-bottom: var(--space-4);
   }
   .op-head {
     margin-bottom: var(--space-5);
@@ -412,10 +457,18 @@
     font-size: var(--text-2xl);
     font-weight: var(--weight-bold);
   }
+  /* Every value sits in the same box, bottom-aligned, so mono and display
+     figures share a baseline row. */
+  .stats strong {
+    display: flex;
+    align-items: flex-end;
+    height: calc(var(--text-2xl) * 1.2);
+    line-height: 1.2;
+  }
   .stats strong.mono {
     font-family: var(--font-mono);
     font-size: var(--text-xl);
-    line-height: 1.6;
+    padding-bottom: 0.12em;
   }
   .stats span {
     color: var(--text-muted);

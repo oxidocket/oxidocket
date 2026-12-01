@@ -62,7 +62,7 @@ export const schemas = {
   }),
   NewProject: obj(
     {
-      key: { ...str, pattern: '^[A-Z][A-Z0-9]{1,9}$', example: 'OXI' },
+      key: { ...str, pattern: '^[A-Z][A-Z0-9]{1,9}$' },
       name: { ...str, example: 'OxiDocket' },
       description: nullable(str),
       visibility: { type: 'string', enum: ['private', 'internal'], default: 'private' },

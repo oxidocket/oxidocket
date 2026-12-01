@@ -39,7 +39,7 @@
 <nav class="sidebar" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
   <div class="head">
     <a href="/" class="brand" aria-label="OxiDocket home">
-      <Logo size={collapsed ? 26 : 26} wordmark={!collapsed} label="OxiDocket" />
+      <Logo size={26} wordmark={!collapsed} label="OxiDocket" />
     </a>
     {#if !collapsed}
       <IconButton icon="sidebar" label="Collapse sidebar" shortcut="[" size="sm" onclick={toggleSidebar} class="collapse" />
@@ -149,6 +149,7 @@
     margin: 0;
     padding: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1px;
   }
   .nav-item {
@@ -197,6 +198,7 @@
     text-overflow: ellipsis;
   }
   .key {
+    flex-shrink: 0;
     font-size: 11px;
     color: var(--text-muted);
   }

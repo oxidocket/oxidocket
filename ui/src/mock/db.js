@@ -1,5 +1,7 @@
 // In-memory mock data, persisted to localStorage so reloads keep state.
-const KEY = 'oxidocket.mock.db.v1';
+const KEY = 'oxidocket.mock.db';
+// Bump when the seed data or its shape changes; stale saved data is discarded.
+const SEED_VERSION = 2;
 
 const now = Date.now();
 const ago = (days, hours = 0) => new Date(now - days * 864e5 - hours * 36e5).toISOString();
@@ -85,7 +87,7 @@ function seed(scenario) {
 export function load(scenario) {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? 'null');
-    if (saved && saved.scenario === scenario) return saved.db;
+    if (saved?.version === SEED_VERSION && saved.scenario === scenario) return saved.db;
   } catch {
     /* corrupt: reseed */
   }
@@ -94,10 +96,14 @@ export function load(scenario) {
 
 export function save(scenario, db) {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ scenario, db }));
+    localStorage.setItem(KEY, JSON.stringify({ version: SEED_VERSION, scenario, db }));
   } catch {
     /* ignore */
   }
+}
+
+export function resetDb() {
+  localStorage.removeItem(KEY);
 }
 
 export const publicUser = ({ password: _p, ...u }) => u;

@@ -5,7 +5,7 @@
   import Lozenge from '../../components/Lozenge.svelte';
   import { api, ApiError } from '../../lib/api.js';
   import { focusFirstInvalid } from '../../lib/forms.js';
-  import { formatDate } from '../../lib/format.js';
+  import { formatDate, isSafeUrl } from '../../lib/format.js';
   import { session, updateUser } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
@@ -23,8 +23,13 @@
   async function submit(e) {
     e.preventDefault();
     const formEl = e.currentTarget;
-    busy = true;
     errors = {};
+    const avatar = form.avatar_url.trim();
+    if (avatar && !isSafeUrl(avatar)) {
+      errors = { avatar_url: ['Use an https:// address.'] };
+      return focusFirstInvalid(formEl);
+    }
+    busy = true;
     try {
       const body = {};
       for (const k of Object.keys(form)) if (form[k] !== saved[k]) body[k] = k === 'avatar_url' && !form[k] ? null : form[k].trim();

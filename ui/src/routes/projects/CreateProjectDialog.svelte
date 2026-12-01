@@ -5,7 +5,7 @@
   import Textarea from '../../components/Textarea.svelte';
   import Select from '../../components/Select.svelte';
   import { ApiError } from '../../lib/api.js';
-  import { focusFirstInvalid } from '../../lib/forms.js';
+  import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
   import { VISIBILITY } from '../../lib/projects.js';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -70,7 +70,7 @@
 </script>
 
 <Dialog bind:open title="Create project" description="Projects group issues, boards and sprints. You'll be its admin.">
-  <form id="create-project" class="form" onsubmit={submit} novalidate>
+  <form id="create-project" class="form" onsubmit={submit} {@attach submitOnModEnter} novalidate>
     <Input label="Name" bind:value={name} error={errors.name} placeholder="e.g. Payments" required autofocus maxlength={80} />
     <Input
       label="Key"

@@ -4,13 +4,13 @@
   import Kbd from '../components/Kbd.svelte';
   import Menu from '../components/Menu.svelte';
   import Avatar from '../components/Avatar.svelte';
-  import { nav, navigate } from '../state/nav.svelte.js';
+  import { nav, navigate, page } from '../state/nav.svelte.js';
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
   import { session, logout } from '../state/session.svelte.js';
   import { theme, setTheme, THEME_META } from '../state/theme.svelte.js';
   import { crumbsFor } from './crumbs.js';
 
-  const crumbs = $derived(crumbsFor(nav));
+  const crumbs = $derived(crumbsFor(nav, page));
 
   const themeItems = $derived([
     { heading: 'Theme' },

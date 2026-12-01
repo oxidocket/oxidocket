@@ -10,7 +10,15 @@ export const nav = $state({
   /** @type {any} */ route: null,
 });
 
-const router = createRouter(routes, { onChange: (loc) => Object.assign(nav, loc) });
+/** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
+export const page = $state({ title: '' });
+
+const router = createRouter(routes, {
+  onChange: (loc) => {
+    if (loc.path !== nav.path) page.title = '';
+    Object.assign(nav, loc);
+  },
+});
 
 /** @param {string} href @param {{ replace?: boolean }} [opts] */
 export const navigate = (href, opts) => router.navigate(href, opts);

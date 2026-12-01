@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   import Button from '../../components/Button.svelte';
   import IconButton from '../../components/IconButton.svelte';
   import Input from '../../components/Input.svelte';
@@ -10,7 +11,7 @@
   import EmptyState from '../../components/EmptyState.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import { api, ApiError, itemsOf } from '../../lib/api.js';
-  import { focusFirstInvalid } from '../../lib/forms.js';
+  import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, relativeTime } from '../../lib/format.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -87,6 +88,9 @@
       const expires_at = expiry === 'never' ? null : new Date(Date.now() + Number(expiry) * 864e5).toISOString();
       const { token, ...meta } = await api.post('/me/tokens', { name: name.trim(), scopes, expires_at });
       secret = token;
+      // The form (and the focused submit button) just disappeared: put focus
+      // on the one thing to do next.
+      tick().then(() => document.querySelector('dialog[open] .secret button')?.focus());
       tokens = [meta, ...tokens];
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
@@ -180,7 +184,7 @@
       <pre class="snippet">curl -H "Authorization: Bearer $OXIDOCKET_TOKEN" {origin}/api/v1/me</pre>
     </div>
   {:else}
-    <form id="create-token" class="form" onsubmit={create} novalidate>
+    <form id="create-token" class="form" onsubmit={create} {@attach submitOnModEnter} novalidate>
       <Input label="Name" bind:value={name} error={errors.name} placeholder="e.g. CI pipeline" maxlength={100} autofocus />
       <fieldset>
         <legend>Access</legend>

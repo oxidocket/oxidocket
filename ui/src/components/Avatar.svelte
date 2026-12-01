@@ -1,5 +1,5 @@
 <script>
-  import { initials, hueFor } from '../lib/format.js';
+  import { initials, hueFor, isSafeUrl } from '../lib/format.js';
 
   /** @type {{ user?: { id?: string, username?: string, display_name?: string, avatar_url?: string|null } | null,
    *           size?: number, decorative?: boolean }} */
@@ -7,7 +7,7 @@
 
   const name = $derived(user?.display_name || user?.username || 'Unknown');
   let broken = $state(false);
-  const src = $derived(!broken && user?.avatar_url ? user.avatar_url : null);
+  const src = $derived(!broken && isSafeUrl(user?.avatar_url) ? user.avatar_url : null);
 </script>
 
 <span

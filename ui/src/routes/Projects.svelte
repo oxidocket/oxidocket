@@ -76,8 +76,7 @@
   {:else}
     <div class="toolbar">
       <div class="search">
-        <Icon name="search" size={16} />
-        <Input bind:value={filter} label="Filter projects" hideLabel placeholder="Filter by name, key or lead" type="search" onkeydown={(e) => e.key === 'Escape' && filter && (e.stopPropagation(), (filter = ''))} />
+        <Input leadingIcon="search" bind:value={filter} label="Filter projects" hideLabel placeholder="Filter by name, key or lead" type="search" onkeydown={(e) => e.key === 'Escape' && filter && (e.stopPropagation(), (filter = ''))} />
       </div>
       {#if archivedCount}
         <label class="toggle"><input type="checkbox" bind:checked={showArchived} /> Show archived ({archivedCount})</label>
@@ -160,18 +159,6 @@
   .search {
     position: relative;
     width: min(340px, 100%);
-  }
-  .search > :global(.icon) {
-    position: absolute;
-    left: 10px;
-    top: 50%;
-    translate: 0 -50%;
-    color: var(--text-muted);
-    pointer-events: none;
-    z-index: 1;
-  }
-  .search :global(input.control) {
-    padding-left: 32px;
   }
   .toggle {
     display: inline-flex;

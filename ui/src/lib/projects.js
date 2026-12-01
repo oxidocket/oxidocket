@@ -6,6 +6,16 @@ export const VISIBILITY = {
   internal: { label: 'Everyone signed in', short: 'Signed-in users', icon: 'user' },
 };
 
-export const visibilityOf = (v) => VISIBILITY[v] ?? { label: v ?? 'Unknown', short: v ?? 'Unknown', icon: 'globe' };
+const warned = new Set();
+
+/** Display info for a visibility value. Unknown values (contract drift) warn once in development. */
+export function visibilityOf(v) {
+  if (VISIBILITY[v]) return VISIBILITY[v];
+  if (import.meta.env?.DEV && !warned.has(v)) {
+    warned.add(v);
+    console.warn(`Unknown project visibility "${v}"; update VISIBILITY in lib/projects.js.`);
+  }
+  return { label: v ?? 'Unknown', short: v ?? 'Unknown', icon: 'globe' };
+}
 
 export const ROLE_LABEL = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
