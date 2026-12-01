@@ -40,5 +40,6 @@ utoipa-axum = "0.3"
 uuid = { version = "1.26", features = ["v7", "serde"] }
 
 [dev-dependencies]
+flate2 = "1"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

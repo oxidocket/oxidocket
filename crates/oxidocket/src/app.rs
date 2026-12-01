@@ -93,6 +93,8 @@ pub fn build(state: &AppState) -> Router {
             .layer(PropagateRequestIdLayer::new(REQUEST_ID))
             .layer(security_headers)
             .layer(CompressionLayer::new())
+            // Inside compression, so it reads (and replaces) uncompressed bodies.
+            .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
                 Duration::from_secs(60),
