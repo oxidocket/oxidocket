@@ -13,6 +13,8 @@
   import { ui } from '../state/ui.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
+  import { paletteSearch } from '../search/palette.svelte.js';
+  import { looksLikeEndpoint, paletteOrder } from '../lib/oql/quick.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
@@ -34,10 +36,19 @@
 
   // Typing an issue key (OXI-42, or just 42 inside a project) offers it first.
   const jump = $derived(issueJumpCommand(query));
-  const sections = $derived([
-    ...(jump ? [{ group: 'Issue', items: [{ command: jump, indices: [] }] }] : []),
-    ...searchCommands(query, paletteCommands(apiCommands), recents),
-  ]);
+  // Search adds starred filters as commands, and issues and projects found by quick search.
+  const found = $derived(paletteSearch.sections(query, jump ? jump.id.replace(/^jump-/, '') : null));
+  const apiFirst = $derived(!query.trim() || looksLikeEndpoint(query));
+  const sections = $derived(
+    paletteOrder({
+      jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
+      // Endpoints rank with the commands when the query names one (or is empty),
+      // otherwise after the issues found.
+      commands: searchCommands(query, paletteCommands([...(apiFirst ? apiCommands : []), ...found.commands]), recents),
+      api: apiFirst ? [] : searchCommands(query, apiCommands, []).map((s) => ({ ...s, group: 'API endpoints' })),
+      quick: found.sections,
+    }),
+  );
   const flat = $derived(sections.flatMap((s) => s.items));
 
   $effect(() => {
@@ -45,6 +56,7 @@
     query = '';
     active = 0;
     loadProjects();
+    paletteSearch.opened();
     if (!apiCommands.length) {
       loadOpenApi()
         .then((doc) => {
@@ -65,7 +77,7 @@
   });
 
   $effect(() => {
-    query;
+    paletteSearch.request(query);
     active = 0;
   });
 
@@ -88,6 +100,7 @@
   }
 
   function onKey(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     const n = flat.length;
     if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) active = n ? (active + 1) % n : 0;
     else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) active = n ? (active - 1 + n) % n : 0;
@@ -113,8 +126,8 @@
         aria-controls="{uid}-list"
         aria-activedescendant={flat.length ? `${uid}-opt-${active}` : undefined}
         aria-autocomplete="list"
-        aria-label="Search commands, projects and API endpoints"
-        placeholder="Type a command, project or endpoint…"
+        aria-label="Search issues, commands, projects and API endpoints"
+        placeholder="Search issues, or type a command…"
         autocomplete="off"
         spellcheck="false"
         onkeydown={onKey}

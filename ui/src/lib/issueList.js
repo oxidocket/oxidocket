@@ -28,7 +28,15 @@ export function defaultMapEvent(ev) {
  * @param {{ api: any, store: any, path: string, filters: import('./issueFilters.js').Filters, me?: string,
  *           pageSize?: number, flushMs?: number, highlightMs?: number, bulkThreshold?: number,
  *           mapEvent?: (ev: any) => any, onChange?: (s: any) => void, onActivity?: (a: { issue: any, actorId: string, kind: string, fields: string[] }) => void,
+ *           fetchPage?: (cursor: string|null, limit: number) => Promise<{ items: any[], next_cursor?: string|null }>,
+ *           matches?: (issue: any, ctx: { me?: string, present: boolean }) => boolean|null, onUnknown?: (issue: any) => void,
  *           timers?: { setTimeout: Function, clearTimeout: Function } }} opts
+ *
+ * A list over a query the client cannot evaluate (OQL search) injects
+ * `fetchPage`, a `matches` that returns null ("can't tell") and `onUnknown`:
+ * changed rows then update in place, and changes to issues not in the list
+ * go to `onUnknown({ id, key, kind, fields })` without being fetched (nor re-running the
+ * query on a burst of them).
  */
 export function createIssueList(opts) {
   const {
@@ -45,6 +53,9 @@ export function createIssueList(opts) {
     onChange = () => {},
     onActivity = () => {},
     timers = globalThis,
+    fetchPage: fetchQuery,
+    matches = (issue, ctx) => matchesFilters(issue, filters, ctx),
+    onUnknown,
   } = opts;
   const compare = compareIssues(filters.order);
 
@@ -74,6 +85,7 @@ export function createIssueList(opts) {
   });
 
   async function fetchPage(after, limit = pageSize) {
+    if (fetchQuery) return fetchQuery(after ?? null, limit);
     return api.get(`${path}${apiQuery(filters, { limit, cursor: after })}`);
   }
 
@@ -134,9 +146,12 @@ export function createIssueList(opts) {
   function place(view, { actorId, kind, fields }) {
     const present = items.some((x) => x.id === view.id);
     const mineEdit = !!me && actorId === me;
-    const match = matchesFilters(view, filters, { me, present });
+    const match = matches(view, { me, present });
+    if (match === null && !present) return onUnknown?.(view);
     let list = items.filter((x) => x.id !== view.id);
-    if (match) {
+    if (match === null) {
+      list = items.map((x) => (x.id === view.id ? view : x)); // keep its place
+    } else if (match) {
       outOfFilter.delete(view.id);
       if (present || inWindow(view)) list = insertSorted(list, view);
     } else if (present && (mineEdit || store.isPending(view.id))) {
@@ -162,8 +177,14 @@ export function createIssueList(opts) {
 
   async function flush() {
     flushTimer = null;
-    const batch = [...queue.values()];
+    let batch = [...queue.values()];
     queue.clear();
+    if (onUnknown) {
+      // Issues the list does not hold: report, don't fetch.
+      const held = new Set(items.map((x) => x.id));
+      for (const info of batch) if (!held.has(info.id)) onUnknown({ id: info.id, key: info.key, kind: info.kind, fields: info.fields });
+      batch = batch.filter((info) => held.has(info.id));
+    }
     if (!batch.length || destroyed) return;
     if (batch.length > bulkThreshold) return load({ keep: items.length });
     await Promise.all(

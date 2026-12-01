@@ -25,7 +25,8 @@
   /**
    * @type {{ items: any[], meta: any, highlights: Map<string, any>, outOfFilter: Set<string>,
    *          selected?: Set<string>, activeId?: string|null, openKey?: string|null, hasMore?: boolean, loadingMore?: boolean,
-   *          onloadmore?: () => void, onopen: (key: string) => void, label: string }}
+   *          onloadmore?: () => void, onopen: (key: string) => void, label: string, selectable?: boolean }}
+   * `selectable: false` for lists with nothing to do with a selection (search across projects).
    */
   let {
     items,
@@ -40,6 +41,7 @@
     onloadmore,
     onopen,
     label,
+    selectable = true,
   } = $props();
 
   /** @type {HTMLElement} */ let grid = $state();
@@ -139,6 +141,7 @@
   }
 
   export function toggleSelect(i = active, { range = false } = {}) {
+    if (!selectable) return;
     const issue = items[i];
     if (!issue) return;
     engaged = true;
@@ -157,6 +160,7 @@
 
   /** Shift+X: select every row from the last one you selected to the cursor. */
   export function extendSelect() {
+    if (!selectable) return;
     const issue = items[active];
     if (!issue) return;
     engaged = true;
@@ -169,6 +173,7 @@
 
   /** Select every loaded issue, or clear if they all are. */
   export function selectAll() {
+    if (!selectable) return;
     selected = items.length && items.every((i) => selected.has(i.id)) ? new Set() : new Set(items.map((i) => i.id));
   }
 
@@ -246,7 +251,7 @@
   aria-label={label}
   aria-rowcount={hasMore ? -1 : items.length + 1}
   aria-colcount="8"
-  aria-multiselectable="true"
+  aria-multiselectable={selectable}
   aria-activedescendant={engaged && activeIssue && active >= start && active < end ? `row-${activeIssue.id}` : undefined}
   onkeydown={onGridKey}
 >
@@ -278,13 +283,13 @@
           role="row"
           tabindex="-1"
           aria-rowindex={i + 2}
-          aria-selected={selected.has(issue.id)}
+          aria-selected={selectable ? selected.has(issue.id) : undefined}
           title={outOfFilter.has(issue.id) ? 'No longer matches the filters; it leaves the list when you refresh.' : undefined}
           onclick={(e) => onRowClick(e, i, issue)}
           onkeydown={() => {}}
         >
           <span role="gridcell" class="c-select">
-            <input type="checkbox" tabindex="-1" checked={selected.has(issue.id)} aria-label="Select {issue.key}" onclick={(e) => (e.stopPropagation(), setActive(i), toggleSelect(i, { range: e.shiftKey }))} />
+            {#if selectable}<input type="checkbox" tabindex="-1" checked={selected.has(issue.id)} aria-label="Select {issue.key}" onclick={(e) => (e.stopPropagation(), setActive(i), toggleSelect(i, { range: e.shiftKey }))} />{/if}
           </span>
           <span role="gridcell" class="c-type"><TypeIcon type={issue.type} size={16} /></span>
           <span role="gridcell" class="c-key"><a href="/issues/{encodeURIComponent(issue.key)}" tabindex="-1" class="mono">{issue.key}</a></span>

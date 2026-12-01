@@ -5,8 +5,8 @@
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
   import Select from '../components/Select.svelte';
-  import Textarea from '../components/Textarea.svelte';
   import ColumnEditor from './ColumnEditor.svelte';
+  import { OqlEditor, oqlFieldProps } from '../search/index.js';
   import { api } from '../lib/api.js';
   import { boardHref } from './links.js';
   import { confirmAction } from '../state/confirm.svelte.js';
@@ -42,6 +42,8 @@
   let form = $state(formOf(board));
   let busy = $state(false);
   let errors = $state.raw({});
+  /** The last failed save, for the query editor to place OQL problems. */
+  let saveError = $state.raw(null);
   let columnsDirty = $state(false);
 
   const scrum = $derived(board.kind === 'scrum');
@@ -77,6 +79,7 @@
     e.preventDefault();
     busy = true;
     errors = {};
+    saveError = null;
     try {
       const b = await api.patch(`/boards/${board.id}`, changes());
       saved = formOf(b);
@@ -85,6 +88,7 @@
       onchanged();
     } catch (err) {
       errors = err.fieldErrors ?? {};
+      saveError = err;
       if (!err.fieldErrors) toast.error(`The settings weren't saved: ${errorText(err)}`);
     } finally {
       busy = false;
@@ -178,7 +182,7 @@
         {#if err('filter')}<p class="error">{err('filter')}</p>{/if}
       </div>
     {:else if form.scope === 'oql'}
-      <Textarea label="Query" bind:value={form.oql} rows={3} class="mono" placeholder={'type = Bug AND labels in (ui, api) AND assignee = currentUser()'} error={err('filter_oql')} hint="The same query language as search. Cards outside the query leave the board." />
+      <OqlEditor label="Query" bind:value={form.oql} placeholder="type = Bug AND label IN (ui, api)" {...oqlFieldProps(saveError, 'filter_oql')} hint="The same query language as search. Cards outside the query leave the board." />
     {/if}
 
     <div class="actions">

@@ -50,7 +50,7 @@ export function createKeymap(bindings, { isMac = false, timeout = 1000, now = ()
 
   /** Handle a keydown. Returns the binding that ran, or null. */
   function handle(e, { onlyGlobal = false } = {}) {
-    if (e.isComposing || MODIFIERS.has(e.key)) return null;
+    if (e.isComposing || e.keyCode === 229 || MODIFIERS.has(e.key)) return null;
     const restricted = onlyGlobal || isEditable(e.target);
     const t = now();
     if (t - last > timeout) buffer = [];

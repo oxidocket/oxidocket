@@ -38,6 +38,8 @@ export function baseCommands() {
 
     { id: 'go-home', title: 'Go to home', group: 'Navigation', icon: 'home', keys: 'g h', keywords: 'dashboard start', run: go('/') },
     { id: 'go-projects', title: 'Go to projects', group: 'Navigation', icon: 'projects', keys: 'g p', run: go('/projects') },
+    { id: 'go-search', title: 'Go to search', group: 'Navigation', icon: 'search', keys: 'g /', keywords: 'oql query find issues advanced', run: go('/search') },
+    { id: 'go-filters', title: 'Go to filters', group: 'Navigation', icon: 'filter', keys: 'g f', keywords: 'saved searches starred queries', run: go('/filters') },
     { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', run: goToBoard },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-settings', title: 'Go to settings', group: 'Navigation', icon: 'settings', keys: 'g s', keywords: 'profile account preferences', run: go('/settings') },

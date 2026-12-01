@@ -10,6 +10,7 @@ pub mod filters;
 pub mod guard;
 pub mod issues;
 pub mod keyset;
+pub mod names;
 pub mod oql;
 pub mod quick;
 pub mod suggest;

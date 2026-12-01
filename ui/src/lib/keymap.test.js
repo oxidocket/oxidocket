@@ -127,6 +127,8 @@ describe('createKeymap', () => {
   it('skips IME composition', () => {
     const s = setup();
     s.km.handle(key('?', { isComposing: true }));
+    // Some browsers report the key that ends a composition as keyCode 229 only.
+    s.km.handle(key('?', { keyCode: 229 }));
     expect(s.help).not.toHaveBeenCalled();
   });
 });

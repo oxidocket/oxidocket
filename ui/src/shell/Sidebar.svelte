@@ -19,6 +19,8 @@
   const primary = [
     { href: '/', label: 'Home', icon: 'home' },
     { href: '/projects', label: 'Projects', icon: 'projects' },
+    { href: '/search', label: 'Search', icon: 'search' },
+    { href: '/filters', label: 'Filters', icon: 'filter' },
     { href: '/explorer', label: 'API explorer', icon: 'api' },
   ];
 
