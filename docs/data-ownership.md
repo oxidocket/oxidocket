@@ -111,7 +111,7 @@ the original authors and timestamps.
    | `action`              | Meaning |
    |-----------------------|---------|
    | `match`               | An existing account is used. `matched_by` is `id`, `external_id` (same SSO identity), `username` or `email` (in that order), or `override`. |
-   | `create_placeholder`  | A new **inactive** account with no password is created, keeping the person's name on their issues and comments. An administrator can activate it (`PATCH /users/{id}`) and set a password, or the person signs in through SSO. |
+   | `create_placeholder`  | A new **inactive** account with no password is created, keeping the person's name on their issues and comments. An administrator can activate it (`PATCH /users/{id}` with `is_active: true`) and set a password (`POST /users/{id}/reset-password`). |
    | `create_account`      | Full-instance archives: the account is restored as it was (admin flag, active state, preferences, and the password if the archive has hashes). |
 
    `errors` lists what blocks the import (for example a project key that is
@@ -184,17 +184,30 @@ OxiDocket imports a Jira project from either of Jira's export formats:
   structured comments, links and status history:
 
   ```sh
+  # Jira Cloud (enhanced search; repeat with &nextPageToken=<token from the
+  # previous page> until a page has no nextPageToken):
   curl -s -u you@example.com:$JIRA_API_TOKEN \
-    "https://your-site.atlassian.net/rest/api/2/search?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100&startAt=0" \
+    "https://your-site.atlassian.net/rest/api/2/search/jql?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100" \
+    > abc-0.json
+  # Jira Server / Data Center (repeat with startAt=100, 200, ...):
+  curl -s -u you:$PASSWORD \
+    "https://jira.example.com/rest/api/2/search?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100&startAt=0" \
     > abc-0.json
   ```
 
   Use API version **2**, which returns wiki markup (version 3 returns Atlassian
   Document Format, which is not supported). For more than one page, save each
   page and combine them into a JSON array: `jq -s . abc-*.json > abc.json`.
+  Emails are only present when Jira's privacy settings expose them to you.
+  People without one are matched by name or created as placeholders.
 - **CSV:** *Filters → Export → Export Excel CSV (all fields)*. CSV exports
   have no email addresses, so people are matched by name (or mapped by hand
-  in the plan), and there is no change history.
+  in the plan), and there is no change history. Column names and date formats
+  vary with Jira's version and language settings. The importer expects the
+  English headers (`Issue key`, `Summary`, `Issue Type`, `Status`, `Created`,
+  `Labels`, `Comment`, …) and dates like `23/May/24 2:47 PM` (read as UTC).
+  The importer was tested with a hand-written sample, not with a real Jira
+  export, so prefer JSON where you can.
 
 Then upload it like any import:
 

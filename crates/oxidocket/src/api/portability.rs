@@ -183,15 +183,14 @@ async fn download_export(
             ApiError::not_found("export")
         });
     };
-    match stored.project_id {
-        Some(project) => {
-            authz::require_project_role(&state.db, &user, project, ProjectRole::Admin).await?;
-        }
-        None => {
-            if !user.is_admin {
-                return Err(ApiError::not_found("export"));
-            }
-        }
+    // Downloading needs what exporting needed: project admin, or for
+    // instance archives an admin (and, for tokens, the admin scope).
+    if let Some(project) = stored.project_id {
+        authz::require_project_role(&state.db, &user, project, ProjectRole::Admin).await?;
+    } else if !user.is_admin {
+        return Err(ApiError::not_found("export"));
+    } else if !user.has_scope("admin") {
+        return Err(ApiError::forbidden("this token lacks the admin scope"));
     }
     audit::record(
         &state.db,

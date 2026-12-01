@@ -548,6 +548,22 @@ pub fn integrity_errors(ds: &Dataset) -> Vec<String> {
     dup("comment", ds.comments.iter().map(|c| c.id).collect());
     dup("link", ds.links.iter().map(|l| l.id).collect());
 
+    // Names are unique per project regardless of case (as the database
+    // enforces): catch it in the dry run rather than at apply.
+    let mut names = HashSet::new();
+    let types = ds
+        .issue_types
+        .iter()
+        .map(|t| ("issue type", t.project_id, &t.name));
+    let statuses = ds
+        .statuses
+        .iter()
+        .map(|s| ("status", s.project_id, &s.name));
+    for (what, project, name) in types.chain(statuses) {
+        if !names.insert((what, project, name.trim().to_lowercase())) {
+            errors.push(format!("two {what}s of a project are named {name:?}"));
+        }
+    }
     let users: HashSet<Uuid> = ds.users.iter().map(|u| u.id).collect();
     let projects: HashSet<Uuid> = ds.projects.iter().map(|p| p.id).collect();
     let types: HashMap<Uuid, Uuid> = ds
@@ -659,4 +675,39 @@ pub fn integrity_errors(ds: &Dataset) -> Vec<String> {
         errors.push(format!("... and {} more problems", total - 50));
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::{portability::format::StatusRecord, work::statuses::StatusCategory};
+
+    fn status(project: Uuid, name: &str) -> StatusRecord {
+        StatusRecord {
+            id: Uuid::now_v7(),
+            project_id: project,
+            name: name.into(),
+            category: StatusCategory::Todo,
+            color: "#000000".into(),
+            position: 0,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn integrity_catches_dangling_references_and_duplicate_names() {
+        let project = Uuid::now_v7();
+        let ds = Dataset {
+            statuses: vec![status(project, "Done"), status(project, "done ")],
+            ..Dataset::default()
+        };
+        let errors = integrity_errors(&ds);
+        assert!(errors.iter().any(|e| e.contains("named")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("not in projects.ndjson")),
+            "{errors:?}"
+        );
+    }
 }

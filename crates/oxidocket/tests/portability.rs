@@ -865,7 +865,12 @@ async fn an_import_killed_midway_leaves_nothing_behind(pool: PgPool) {
         tokio::spawn(
             async move { apply::apply(&state, id, &ImportOptions::default(), None).await },
         );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let pid: i32 = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the import never reached the watchers insert"
+        );
         let waiting: Option<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
                 AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO issue_watchers%'",
@@ -989,6 +994,40 @@ async fn exports_are_limited_to_project_admins_and_instance_admins(pool: PgPool)
     .unwrap();
     assert!(users.contains("oxi_member@example.com"));
     assert!(!users.contains("argon2"));
+    // Instance archives need the admin scope to download, like to export.
+    let job = app
+        .post("/api/v1/admin/export")
+        .token(&root)
+        .send()
+        .await
+        .json["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_jobs(&app).await;
+    let raw = oxidocket::auth::token::generate(oxidocket::auth::token::API_TOKEN_PREFIX);
+    sqlx::query(
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes)
+     VALUES ($1, $2, 'read', $3, $4, '{read}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(root.id)
+    .bind(oxidocket::auth::token::hash(&raw))
+    .bind(&raw[..8])
+    .execute(app.db())
+    .await
+    .unwrap();
+    let root_read = TestUser {
+        token: raw,
+        ..root.clone()
+    };
+    let url = format!("/api/v1/exports/{job}/download");
+    app.get(&url)
+        .token(&root_read)
+        .send()
+        .await
+        .assert_status(403);
+    app.get(&url).token(&root).send().await.assert_status(200);
 
     // Downloads belong to the requester only.
     let res = app

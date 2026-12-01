@@ -143,10 +143,32 @@ pub async fn apply(
         "user_map": user_map,
         "users_created": res.creates.len(),
     });
+    record(&mut tx, &state.events, &stored, ds, &res, &ids, plan.scope).await?;
+    sqlx::query("UPDATE portability_archives SET applied_at = now(), result = $2 WHERE id = $1")
+        .bind(import_id)
+        .bind(&result)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Audit the import (naming every account it created) and announce the
+/// new projects, inside the import transaction.
+async fn record(
+    conn: &mut PgConnection,
+    events: &Events,
+    stored: &store::StoredArchive,
+    ds: &Dataset,
+    res: &Resolution,
+    ids: &IdMap,
+    scope: ScopeKind,
+) -> ApiResult<()> {
+    let import_id = stored.id;
     for p in &ds.projects {
         let id = ids.get(p.id);
         audit::record(
-            &mut *tx,
+            &mut *conn,
             audit::Entry {
                 actor_id: Some(stored.created_by),
                 action: "project.import",
@@ -158,8 +180,8 @@ pub async fn apply(
         )
         .await?;
         publish_project(
-            &mut tx,
-            &state.events,
+            conn,
+            events,
             id,
             "project.created",
             json!({ "id": id, "key": res.keys[&p.id] }),
@@ -167,24 +189,28 @@ pub async fn apply(
         .await?;
     }
     audit::record(
-        &mut *tx,
+        &mut *conn,
         audit::Entry {
             actor_id: Some(stored.created_by),
             action: "import.apply",
             target_type: "import",
             target_id: import_id.to_string(),
             project_id: None,
-            data: json!({ "scope": plan.scope.as_str(), "source": stored.source, "counts": ds.counts(), "users_created": res.creates.len() }),
+            data: json!({
+                "scope": scope.as_str(),
+                "source": stored.source,
+                "counts": ds.counts(),
+                // Imports can create accounts (and administrators): name them.
+                "users_created": res.creates.iter().map(|(u, id)| json!({
+                    "id": id,
+                    "username": u.username,
+                    "is_admin": scope == ScopeKind::Instance && u.account.as_ref().is_some_and(|a| a.is_admin),
+                })).collect::<Vec<_>>(),
+            }),
         },
     )
     .await?;
-    sqlx::query("UPDATE portability_archives SET applied_at = now(), result = $2 WHERE id = $1")
-        .bind(import_id)
-        .bind(&result)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(result)
+    Ok(())
 }
 
 /// Old id -> new id for records whose ids are regenerated.
