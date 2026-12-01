@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -248,7 +248,11 @@ fn reference_error(e: sqlx::Error) -> ApiError {
 const MAX_LABELS: usize = 30;
 
 /// Trim, validate and de-duplicate labels (order preserved).
-fn normalize_labels(errors: &mut FieldErrors, field: &str, labels: &[String]) -> Vec<String> {
+pub(super) fn normalize_labels(
+    errors: &mut FieldErrors,
+    field: &str,
+    labels: &[String],
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for label in labels {
         let l = label.trim();
@@ -270,13 +274,13 @@ fn normalize_labels(errors: &mut FieldErrors, field: &str, labels: &[String]) ->
     out
 }
 
-fn check_estimate(errors: &mut FieldErrors, estimate: Option<f64>) {
+pub(super) fn check_estimate(errors: &mut FieldErrors, estimate: Option<f64>) {
     if estimate.is_some_and(|e| !e.is_finite() || !(0.0..=100_000.0).contains(&e)) {
         errors.add("estimate", "must be between 0 and 100000");
     }
 }
 
-fn check_description(errors: &mut FieldErrors, description: &str) {
+pub(super) fn check_description(errors: &mut FieldErrors, description: &str) {
     errors.no_nul("description", description);
     if description.chars().count() > 100_000 {
         errors.add("description", "must be at most 100000 characters");
@@ -325,7 +329,7 @@ pub async fn resolve_in_project(
 }
 
 /// Resolve a parent reference (key or id) inside the project, with its type level.
-async fn resolve_parent(
+pub(super) async fn resolve_parent(
     conn: &mut PgConnection,
     project_id: Uuid,
     ident: &str,
@@ -341,7 +345,7 @@ async fn resolve_parent(
     .await?)
 }
 
-async fn type_level(
+pub(super) async fn type_level(
     conn: &mut PgConnection,
     project_id: Uuid,
     type_id: Uuid,
@@ -358,7 +362,7 @@ async fn type_level(
 /// Hierarchy rules: the parent's type level must exceed the issue's, every
 /// child's must be below it, and an issue cannot be its own ancestor.
 /// Callers hold the project lock so concurrent changes cannot race.
-async fn check_hierarchy(
+pub(super) async fn check_hierarchy(
     conn: &mut PgConnection,
     errors: &mut FieldErrors,
     issue_id: Option<Uuid>,
@@ -975,10 +979,112 @@ pub async fn bulk_update(
 
 // ------------------------------------------------------------------ ranking
 
-#[derive(Debug, Clone, Copy)]
-pub enum Placement {
-    Before(Uuid),
-    After(Uuid),
+pub type Placement = rank::Placement<Uuid>;
+
+/// A project's issues as a [`rank::RankStore`]. Use inside a transaction that
+/// holds the project lock.
+pub struct ProjectRanks<'c> {
+    pub conn: &'c mut PgConnection,
+    pub project_id: Uuid,
+}
+
+impl rank::RankStore for ProjectRanks<'_> {
+    type Id = Uuid;
+
+    async fn rank_of(&mut self, id: Uuid) -> ApiResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
+                .bind(id)
+                .bind(self.project_id)
+                .fetch_optional(&mut *self.conn)
+                .await?,
+        )
+    }
+
+    async fn below(
+        &mut self,
+        rank: &str,
+        exclude: Uuid,
+        limit: usize,
+    ) -> ApiResult<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3
+              ORDER BY rank DESC LIMIT $4",
+        )
+        .bind(self.project_id)
+        .bind(rank)
+        .bind(exclude)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *self.conn)
+        .await?)
+    }
+
+    async fn above(
+        &mut self,
+        rank: &str,
+        exclude: Uuid,
+        limit: usize,
+    ) -> ApiResult<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3
+              ORDER BY rank LIMIT $4",
+        )
+        .bind(self.project_id)
+        .bind(rank)
+        .bind(exclude)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *self.conn)
+        .await?)
+    }
+
+    async fn write(&mut self, ranks: &[(Uuid, String)]) -> ApiResult<()> {
+        let (ids, values): (Vec<Uuid>, Vec<String>) = ranks.iter().cloned().unzip();
+        // Respacing may move a value from one row to its neighbour.
+        if ranks.len() > 1 {
+            sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
+                .execute(&mut *self.conn)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE issues i SET rank = x.rank
+               FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
+              WHERE i.id = x.id AND i.project_id = $3",
+        )
+        .bind(&ids)
+        .bind(&values)
+        .bind(self.project_id)
+        .execute(&mut *self.conn)
+        .await?;
+        if ranks.len() > 1 {
+            sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
+                .execute(&mut *self.conn)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Announce ranks of issues other than `moved` that changed (a respaced
+/// window, or a full rebalance), so clients patch them without refetching.
+async fn publish_reranked(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+    moved: Option<Uuid>,
+    changes: &[(Uuid, String)],
+) -> ApiResult<()> {
+    let others: Vec<Value> = changes
+        .iter()
+        .filter(|(id, _)| Some(*id) != moved)
+        .map(|(id, rank)| json!({ "id": id, "rank": rank }))
+        .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    // Large lists exceed the NOTIFY payload and arrive with `data: null`:
+    // clients then refetch the list.
+    let data = json!({ "project_id": project_id, "ranks": others });
+    publish_project(conn, events, project_id, "issues.reranked", data).await
 }
 
 /// The rank for a new last issue of the project (caller holds the project lock).
@@ -1001,9 +1107,9 @@ pub(super) async fn next_rank(
     Err(anyhow::anyhow!("no rank available after rebalancing").into())
 }
 
-/// Give the project's issues evenly spaced ranks, keeping their order, and
-/// publish one `issues.reranked` event (clients refetch ranks). The caller
-/// holds the project lock.
+/// Give all of the project's issues evenly spaced ranks, keeping their order.
+/// Only needed when the end of the rank space is reached (about a billion
+/// appends); moves respace locally instead. The caller holds the project lock.
 pub async fn rebalance(
     conn: &mut PgConnection,
     events: &Events,
@@ -1015,33 +1121,17 @@ pub async fn rebalance(
             .fetch_all(&mut *conn)
             .await?;
     let ranks = rank::spread(ids.len());
-    sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query(
-        "UPDATE issues i SET rank = x.rank
-           FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
-          WHERE i.id = x.id",
-    )
-    .bind(&ids)
-    .bind(&ranks)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
-        .execute(&mut *conn)
-        .await?;
-    publish_project(
-        conn,
-        events,
+    let changes: Vec<(Uuid, String)> = ids.into_iter().zip(ranks).collect();
+    let mut store = ProjectRanks {
+        conn: &mut *conn,
         project_id,
-        "issues.reranked",
-        json!({ "project_id": project_id }),
-    )
-    .await
+    };
+    rank::RankStore::write(&mut store, &changes).await?;
+    publish_reranked(conn, events, project_id, None, &changes).await
 }
 
-/// Set `issue_id`'s rank next to its anchor, rebalancing the project when the
-/// gap is exhausted. The caller holds the project lock. Returns the new rank.
+/// Set `issue_id`'s rank next to its anchor (respacing nearby issues when the
+/// gap is full). The caller holds the project lock. Returns the new rank.
 async fn place(
     conn: &mut PgConnection,
     events: &Events,
@@ -1049,58 +1139,34 @@ async fn place(
     issue_id: Uuid,
     placement: Placement,
 ) -> ApiResult<String> {
-    let (field, anchor, neighbour) = match placement {
-        Placement::Before(a) => (
-            "before",
-            a,
-            "SELECT max(rank) FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3",
-        ),
-        Placement::After(a) => (
-            "after",
-            a,
-            "SELECT min(rank) FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3",
-        ),
+    let field = match placement {
+        Placement::Before(_) => "before",
+        Placement::After(_) => "after",
     };
-    if anchor == issue_id {
-        return Err(ApiError::invalid(
-            field,
-            "cannot rank an issue relative to itself",
-        ));
-    }
-    for _ in 0..2 {
-        let anchor_rank: String =
-            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
-                .bind(anchor)
-                .bind(project_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
-        let other: Option<String> = sqlx::query_scalar(neighbour)
-            .bind(project_id)
-            .bind(&anchor_rank)
-            .bind(issue_id)
-            .fetch_one(&mut *conn)
-            .await?;
-        let (lo, hi) = match placement {
-            Placement::Before(_) => (other.as_deref(), Some(anchor_rank.as_str())),
-            Placement::After(_) => (Some(anchor_rank.as_str()), other.as_deref()),
-        };
-        if let Some(r) = rank::between(lo, hi) {
-            sqlx::query("UPDATE issues SET rank = $2 WHERE id = $1")
-                .bind(issue_id)
-                .bind(&r)
-                .execute(&mut *conn)
-                .await?;
-            return Ok(r);
-        }
-        rebalance(conn, events, project_id).await?;
-    }
-    Err(anyhow::anyhow!("no rank available after rebalancing").into())
+    let mut store = ProjectRanks {
+        conn: &mut *conn,
+        project_id,
+    };
+    let changes = rank::place(&mut store, issue_id, placement)
+        .await
+        .map_err(|e| match e {
+            ApiError::NotFound(_) => ApiError::invalid(field, "no such issue in this project"),
+            ApiError::BadRequest(_) => {
+                ApiError::invalid(field, "cannot rank an issue relative to itself")
+            }
+            other => other,
+        })?;
+    publish_reranked(conn, events, project_id, Some(issue_id), &changes).await?;
+    changes
+        .into_iter()
+        .find(|(id, _)| *id == issue_id)
+        .map(|(_, r)| r)
+        .ok_or_else(|| anyhow::anyhow!("moved issue missing from rank changes").into())
 }
 
 /// Move an issue immediately before or after another issue of the same
-/// project and publish `issue.ranked`. Only the moved issue's rank changes
-/// (unless the project needs a rebalance, announced as `issues.reranked`).
+/// project and publish `issue.ranked` (plus `issues.reranked` listing any
+/// neighbours that were respaced).
 pub async fn rank(
     conn: &mut PgConnection,
     events: &Events,
@@ -1196,7 +1262,7 @@ impl Order {
 }
 
 macro_rules! list_sql {
-    ($cursor:literal, $order:literal) => {
+    ($q:literal, $cursor:literal, $order:literal) => {
         select!(
             "WHERE i.project_id = $1
                AND ($2::uuid[] IS NULL OR i.status_id = ANY($2))
@@ -1205,10 +1271,9 @@ macro_rules! list_sql {
                AND (($5::uuid[] IS NULL AND NOT $6)
                     OR i.assignee_id = ANY($5) OR ($6 AND i.assignee_id IS NULL))
                AND ($7::text[] IS NULL OR i.labels && $7)
-               AND ($8::text IS NULL OR i.summary ILIKE $8 OR i.description ILIKE $8
-                    OR i.number = $9)
                AND ($10::uuid IS NULL OR i.parent_id = $10)
                AND ",
+            $q,
             $cursor,
             " ORDER BY ",
             $order,
@@ -1255,24 +1320,36 @@ pub async fn list<'e>(
     });
     let invalid_cursor = || ApiError::invalid("cursor", "malformed cursor");
     let (after_value, after_id) = after.unzip();
-    let sql = match order {
-        Order::Rank => {
-            if after_value.as_deref().is_some_and(|v| !rank::is_valid(v)) {
-                return Err(invalid_cursor());
+    if order == Order::Rank && after_value.as_deref().is_some_and(|v| !rank::is_valid(v)) {
+        return Err(invalid_cursor());
+    }
+    // The text search clause is only present when searching, so the planner
+    // can use the trigram indexes (an `$8 IS NULL OR ...` form defeats them).
+    macro_rules! ordered {
+        ($q:literal) => {
+            match order {
+                Order::Rank => list_sql!(
+                    $q,
+                    "($11::text IS NULL OR (i.rank, i.id) > ($11, $12::uuid))",
+                    "i.rank, i.id"
+                ),
+                Order::Created => list_sql!(
+                    $q,
+                    "($11::text IS NULL OR (i.created_at, i.id) < ($11::timestamptz, $12::uuid))",
+                    "i.created_at DESC, i.id DESC"
+                ),
+                Order::Updated => list_sql!(
+                    $q,
+                    "($11::text IS NULL OR (i.updated_at, i.id) < ($11::timestamptz, $12::uuid))",
+                    "i.updated_at DESC, i.id DESC"
+                ),
             }
-            list_sql!(
-                "($11::text IS NULL OR (i.rank, i.id) > ($11, $12::uuid))",
-                "i.rank, i.id"
-            )
-        }
-        Order::Created => list_sql!(
-            "($11::text IS NULL OR (i.created_at, i.id) < ($11::timestamptz, $12::uuid))",
-            "i.created_at DESC, i.id DESC"
-        ),
-        Order::Updated => list_sql!(
-            "($11::text IS NULL OR (i.updated_at, i.id) < ($11::timestamptz, $12::uuid))",
-            "i.updated_at DESC, i.id DESC"
-        ),
+        };
+    }
+    let sql = if q.is_some() {
+        ordered!("(i.summary ILIKE $8 OR i.description ILIKE $8 OR i.number = $9) AND ")
+    } else {
+        ordered!("")
     };
     if order != Order::Rank
         && after_value

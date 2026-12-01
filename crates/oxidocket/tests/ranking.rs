@@ -53,7 +53,7 @@ async fn alternating_moves_into_one_gap_stay_bounded(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn exhausted_gaps_rebalance_the_project_once(pool: PgPool) {
+async fn full_gaps_respace_only_the_neighbours(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "REB").await;
@@ -89,6 +89,16 @@ async fn exhausted_gaps_rebalance_the_project_once(pool: PgPool) {
         tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
     {
         if ev.topic == format!("project:{}", t.id()) {
+            if ev.kind == "issues.reranked" {
+                // Only the respaced neighbours are listed, with their new ranks.
+                let ranks = ev.data["ranks"].as_array().unwrap();
+                assert_eq!(ranks.len(), 2, "{}", ev.data);
+                assert!(
+                    ranks
+                        .iter()
+                        .all(|r| rank::is_valid(r["rank"].as_str().unwrap()))
+                );
+            }
             kinds.push(ev.kind);
         }
     }

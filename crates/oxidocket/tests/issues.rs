@@ -994,6 +994,12 @@ async fn lists_leave_out_descriptions_unless_asked(pool: PgPool) {
         .send()
         .await;
     assert_eq!(one.json["description"], "long text");
+    let res = app
+        .get("/api/v1/projects/SLM/issues?include=description,comments")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_invalid(&res, "include");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
