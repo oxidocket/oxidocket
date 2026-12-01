@@ -38,6 +38,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
+| `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, e.g. your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalised to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
 | `OXIDOCKET_SKIP_MIGRATIONS` | unset | `1` skips migrations at startup. Set it when a separate `oxidocket migrate` step runs them, as the Helm migration Job does. |
 | `OXIDOCKET_SECRET_KEY` | unset | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`; any other format stops the server at startup. It encrypts stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and SSO providers cannot be saved until it is set. The chart generates one if you leave it empty. **Never change it once in use**: the stored credentials become unreadable and must be re-entered. Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it, which is safe because nothing could have been encrypted with it. **Secret.** (Read by the SSO feature.) |
 | `OXIDOCKET_FORCE_LOCAL_LOGIN` | unset | Set to `1` or `true` as an emergency override: it turns username/password login back on even if an administrator disabled it, for example when the identity provider is down. Remove it afterwards. Chart: add it through `extraEnv`. (Read by the SSO feature.) |
@@ -284,8 +285,12 @@ change is in the audit log with a before/after diff.
 
 **Maintenance mode** makes API writes by anyone but an administrator fail
 with `503` and a `Retry-After` header (from `expected_end_at`, else 5
-minutes). Reads keep working, and signing in stays possible so an
-administrator can always switch it off.
+minutes); the problem `detail` is your message followed by "Try again in
+about N minutes." Reads keep working. These writes stay open for everyone:
+
+- everything under `/api/v1/auth/` except `POST /auth/signup` (signing in
+  and out, so an administrator can always get in to switch it off);
+- `PUT /api/v1/me/preferences` (personal UI preferences such as the theme).
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`

@@ -49,6 +49,10 @@ pub struct Config {
     pub metrics_listen: Option<SocketAddr>,
     /// `OXIDOCKET_METRICS_TOKEN`: if set, scrapes must send `Authorization: Bearer <token>`.
     pub metrics_token: Option<String>,
+    /// `OXIDOCKET_DOCS_URL`: base URL of the documentation for this release
+    /// (ends with `/`). Clients join relative doc paths such as
+    /// `operations.md#upgrading` onto it. Unset: no doc links.
+    pub docs_url: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -68,6 +72,7 @@ impl fmt::Debug for Config {
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("login_limits", &self.login_limits)
             .field("metrics_listen", &self.metrics_listen)
+            .field("docs_url", &self.docs_url)
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +150,27 @@ pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
 impl Config {
     /// Interpret `OXIDOCKET_METRICS_LISTEN`: `host:port` enables the listener;
     /// unset, `off`, `false` or `disabled` leaves it off.
+    /// Interpret `OXIDOCKET_DOCS_URL`: an `http(s)://` URL, normalised to end
+    /// with `/` so relative paths join onto it.
+    pub fn docs_url_from(value: Option<&str>) -> Result<Option<String>, ConfigError> {
+        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let ok = (v.starts_with("https://") || v.starts_with("http://"))
+            && v.len() > "https://".len()
+            && !v.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !ok {
+            return Err(ConfigError(format!(
+                "OXIDOCKET_DOCS_URL={v:?} must be an http(s):// URL"
+            )));
+        }
+        Ok(Some(if v.ends_with('/') {
+            v.to_owned()
+        } else {
+            format!("{v}/")
+        }))
+    }
+
     pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
         match value.map(str::trim) {
             None | Some("off" | "false" | "disabled") => Ok(None),
@@ -191,6 +217,7 @@ impl Config {
             },
             metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
             metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
+            docs_url: Self::docs_url_from(var("OXIDOCKET_DOCS_URL").as_deref())?,
         })
     }
 
@@ -214,6 +241,7 @@ impl Config {
             login_limits: LoginLimits::default(),
             metrics_listen: None,
             metrics_token: None,
+            docs_url: None,
         }
     }
 
