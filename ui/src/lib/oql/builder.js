@@ -7,8 +7,12 @@ import { quoteIfNeeded, tokenize } from './tokens.js';
 /** Fields the builder offers, in the order they are written. */
 export const BASIC_FIELDS = ['project', 'type', 'status', 'priority', 'assignee', 'label'];
 export const BASIC_ORDERS = ['created', 'updated', 'priority', 'due', 'rank', 'key'];
+// Markers in a field's values that no real value can equal (values never
+// contain NUL): "nobody" (written `IS EMPTY`) and the function `me()`.
 /** "Nobody", in a list of assignees (written `assignee IS EMPTY`). */
-export const NOBODY = 'EMPTY';
+export const NOBODY = '\u0000nobody';
+/** The function `me()` (a value `"me()"` is just text). */
+export const ME = '\u0000me';
 
 /** @typedef {{ project: string[], type: string[], status: string[], priority: string[], assignee: string[], label: string[], text: string, order: { field: string, dir: 'ASC'|'DESC' } | null }} Basic */
 
@@ -17,7 +21,7 @@ export function emptyBasic() {
   return { project: [], type: [], status: [], priority: [], assignee: [], label: [], text: '', order: null };
 }
 
-const value = (v) => (v === 'me()' ? v : quoteIfNeeded(v));
+const value = (v) => (v === ME ? 'me()' : quoteIfNeeded(v));
 const quoted = (v) => `"${v.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 
 function clause(field, values) {
@@ -51,7 +55,7 @@ export function fromOql(oql) {
     const t = toks[i];
     if (!t) return null;
     if (t.type === 'string') return (i++, unquote(t));
-    if (t.type === 'function' && t.text.toLowerCase() === 'me' && peek(1)?.text === '(' && peek(2)?.text === ')') return ((i += 3), 'me()');
+    if (t.type === 'function' && t.text.toLowerCase() === 'me' && peek(1)?.text === '(' && peek(2)?.text === ')') return ((i += 3), ME);
     if (t.type === 'value' || t.type === 'number') return (i++, t.text);
     return null;
   }

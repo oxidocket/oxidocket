@@ -14,7 +14,7 @@
   import { loadProjects } from '../state/projects.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
   import { paletteSearch } from '../search/palette.svelte.js';
-  import { paletteOrder } from '../lib/oql/quick.js';
+  import { looksLikeEndpoint, paletteOrder } from '../lib/oql/quick.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
@@ -38,10 +38,14 @@
   const jump = $derived(issueJumpCommand(query));
   // Search adds starred filters as commands, and issues and projects found by quick search.
   const found = $derived(paletteSearch.sections(query, jump ? jump.id.replace(/^jump-/, '') : null));
+  const apiFirst = $derived(!query.trim() || looksLikeEndpoint(query));
   const sections = $derived(
     paletteOrder({
       jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
-      commands: searchCommands(query, paletteCommands([...apiCommands, ...found.commands]), recents),
+      // Endpoints rank with the commands when the query names one (or is empty),
+      // otherwise after the issues found.
+      commands: searchCommands(query, paletteCommands([...(apiFirst ? apiCommands : []), ...found.commands]), recents),
+      api: apiFirst ? [] : searchCommands(query, apiCommands, []).map((s) => ({ ...s, group: 'API endpoints' })),
       quick: found.sections,
     }),
   );
@@ -96,6 +100,7 @@
   }
 
   function onKey(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     const n = flat.length;
     if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) active = n ? (active + 1) % n : 0;
     else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) active = n ? (active - 1 + n) % n : 0;

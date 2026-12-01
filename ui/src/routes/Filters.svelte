@@ -24,11 +24,9 @@
     { id: 'mine', label: 'Mine' },
     { id: 'shared', label: 'Shared with me' },
   ];
-  let tab = $state(TABS.some((t) => t.id === params.tab) ? params.tab : 'starred');
-  $effect(() => {
-    const t = tab;
-    if (t !== (params.tab ?? 'starred')) navigate(`/filters/${t}`, { replace: true, scroll: false });
-  });
+  // The URL is the tab: switching pushes history, so Back returns to the last tab.
+  const tab = $derived(TABS.some((t) => t.id === params.tab) ? params.tab : 'starred');
+  const setTab = (t) => t !== tab && navigate(`/filters/${t}`, { scroll: false });
 
   let items = $state.raw([]);
   let next = $state(null);
@@ -87,7 +85,7 @@
     <Button variant="primary" icon="search" href={searchHref({})}>New search</Button>
   </header>
 
-  <Tabs tabs={TABS} bind:value={tab} label="Filters">
+  <Tabs tabs={TABS} bind:value={() => tab, setTab} label="Filters">
     {#snippet panel()}
       <div class="toolbar">
         <label class="find">
@@ -107,7 +105,7 @@
         {#if query}
           <EmptyState icon="search" title="No filters match “{query}”">Try another word.</EmptyState>
         {:else if tab === 'starred'}
-          <EmptyState icon="star" title="Nothing starred yet">Star a filter to keep it here and in the command palette.{#snippet actions()}<Button onclick={() => (tab = 'shared')}>See shared filters</Button>{/snippet}</EmptyState>
+          <EmptyState icon="star" title="Nothing starred yet">Star a filter to keep it here and in the command palette.{#snippet actions()}<Button onclick={() => setTab('shared')}>See shared filters</Button>{/snippet}</EmptyState>
         {:else if tab === 'mine'}
           <EmptyState icon="filter" title="You have no filters">Run a search, then choose “Save as filter”.{#snippet actions()}<Button variant="primary" href={searchHref({})}>Start a search</Button>{/snippet}</EmptyState>
         {:else}
@@ -116,6 +114,7 @@
       {:else}
         <ul class="list" role="list">
           {#each items as f (f.id)}
+            {@const warned = f.validation.valid && f.validation.warnings?.length > 0}
             <li class="row" class:invalid={!f.validation.valid}>
               <button type="button" class="star" class:on={f.starred} aria-pressed={f.starred} aria-label={f.starred ? `Unstar ${f.name}` : `Star ${f.name}`} onclick={() => star(f)}>
                 <Icon name={f.starred ? 'star-filled' : 'star'} size={18} />
@@ -126,6 +125,10 @@
                 <code class="oql">{f.oql}</code>
                 {#if !f.validation.valid}
                   <p class="why"><Icon name="alert" size={14} /><span>Doesn’t run. <Prose text={f.validation.error?.message} capital />{#if f.validation.error?.hint}. <Prose text={f.validation.error.hint} capital />{/if}</span></p>
+                {:else}
+                  {#each f.validation.warnings ?? [] as w, wi (wi)}
+                    <p class="why caution"><Icon name="info" size={14} /><span><Prose text={w.message} capital />{#if w.hint}. <Prose text={w.hint} capital />{/if}</span></p>
+                  {/each}
                 {/if}
               </div>
               <div class="facts">
@@ -133,8 +136,8 @@
                 {#if !f.is_owner && f.owner}<span>by {f.owner.display_name || f.owner.username}</span>{/if}
                 <span {@attach tooltip(f.last_run_at ? `Last run ${relativeTime(f.last_run_at)}` : '')}>{runsText(f)}</span>
                 <span>{f.stars} {f.stars === 1 ? 'star' : 'stars'}</span>
-                <span class="check" class:bad={!f.validation.valid} {@attach tooltip(`Checked ${relativeTime(f.validation.validated_at)}`)}>
-                  <Icon name={f.validation.valid ? 'check-circle' : 'alert'} size={14} />{f.validation.valid ? 'Valid' : 'Invalid'}
+                <span class="check" class:bad={!f.validation.valid} class:caution={warned} {@attach tooltip(`Checked ${relativeTime(f.validation.validated_at)}`)}>
+                  <Icon name={f.validation.valid && !warned ? 'check-circle' : 'alert'} size={14} />{!f.validation.valid ? 'Invalid' : warned ? 'Check names' : 'Valid'}
                 </span>
               </div>
               <Menu
@@ -285,6 +288,13 @@
   }
   .check.bad {
     color: var(--danger);
+  }
+  .check.caution,
+  .why.caution {
+    color: var(--warn);
+  }
+  .why.caution > span {
+    color: var(--text-muted);
   }
   .more {
     display: flex;

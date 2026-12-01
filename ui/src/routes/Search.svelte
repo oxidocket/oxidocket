@@ -363,6 +363,7 @@
         onloadmore={() => list?.loadMore()}
         onopen={openIssue}
         label="Search results"
+        selectable={false}
       />
     {/if}
   </div>

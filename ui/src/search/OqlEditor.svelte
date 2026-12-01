@@ -191,28 +191,46 @@
     else if (bottom > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = bottom - listEl.clientHeight;
   });
 
-  async function setText(text, at) {
-    value = text;
-    cursor = at;
+  /**
+   * Apply an edit as if typed, so Ctrl/⌘-Z undoes it (and the typing before
+   * it stays undoable). Assigning the value would wipe the undo history, so
+   * that is only the fallback where `insertText` is unavailable.
+   * @param {import('../lib/oql/edit.js').Edit} edit
+   */
+  async function applyEdit(edit) {
+    let applied = false;
+    if (input) {
+      input.focus();
+      input.setSelectionRange(edit.start, edit.end);
+      try {
+        applied = document.execCommand('insertText', false, edit.insert) && input.value === edit.text;
+      } catch {
+        applied = false;
+      }
+    }
+    if (!applied) value = edit.text;
+    cursor = edit.cursor;
     await tick();
     input?.focus();
-    input?.setSelectionRange(at, at);
+    input?.setSelectionRange(edit.cursor, edit.cursor);
   }
 
   async function accept(item) {
     if (!sugg || !item) return;
     const next = applySuggestion(sugg.text, sugg.result, item);
-    await setText(next.text, next.cursor);
+    await applyEdit(next);
     open = true;
     requestSuggestions({ now: true });
   }
 
   async function applyCorrection() {
     const next = problem && applyFix(value, problem);
-    if (next) await setText(next.text, next.cursor);
+    if (next) await applyEdit(next);
   }
 
   function onKey(e) {
+    // Keys that finish an IME composition belong to the IME.
+    if (e.isComposing || e.keyCode === 229) return;
     const mod = e.metaKey || e.ctrlKey;
     if (showList) {
       const n = items.length;

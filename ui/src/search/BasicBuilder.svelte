@@ -6,7 +6,7 @@
   import Menu from '../components/Menu.svelte';
   import PickButton from '../issues/PickButton.svelte';
   import { api } from '../lib/api.js';
-  import { BASIC_FIELDS, BASIC_ORDERS, NOBODY, emptyBasic } from '../lib/oql/builder.js';
+  import { BASIC_FIELDS, BASIC_ORDERS, ME, NOBODY, emptyBasic } from '../lib/oql/builder.js';
   import { patiently } from '../lib/oql/retry.js';
 
   /** @type {{ value: import('../lib/oql/builder.js').Basic, onchange: (b: any) => void, onrun?: () => void }} */
@@ -25,7 +25,7 @@
       const res = await patiently(() => api.get(`/search/suggest?oql=${encodeURIComponent(oql)}`));
       const items = res.suggestions
         .filter((s) => s.kind === 'value' || (field === 'assignee' && s.kind === 'function' && s.label === 'me()'))
-        .map((s) => ({ id: s.kind === 'function' ? 'me()' : s.label, label: s.kind === 'function' ? 'Me' : s.label, hint: s.detail ?? undefined }));
+        .map((s) => ({ id: s.kind === 'function' ? ME : s.label, label: s.kind === 'function' ? 'Me' : s.label, hint: s.detail ?? undefined }));
       if (field === 'assignee' && !typed) items.push({ id: NOBODY, label: 'Nobody', hint: 'Unassigned' });
       options = { ...options, [field]: items };
     } catch {
@@ -34,7 +34,7 @@
   }
 
   const set = (field, v) => onchange({ ...value, [field]: v });
-  const named = (field, v) => options[field]?.find((o) => o.id === v)?.label ?? (v === NOBODY ? 'Nobody' : v === 'me()' ? 'Me' : v);
+  const named = (field, v) => options[field]?.find((o) => o.id === v)?.label ?? (v === NOBODY ? 'Nobody' : v === ME ? 'Me' : v);
   const summary = (field) => {
     const vs = value[field];
     if (!vs.length) return LABEL[field];
@@ -66,7 +66,7 @@
       placeholder="Words in the summary, description or comments"
       oninput={onText}
       onkeydown={(e) => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
           clearTimeout(timer);
           onchange({ ...value, text: e.currentTarget.value });
           onrun?.();

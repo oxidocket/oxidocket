@@ -11,6 +11,7 @@
   import { addColumn, columnErrors, isDirty, layoutOf, mapStatus, moveColumn, removeColumn, toPayload, unmapped, updateColumn, validate } from '../lib/board/columns.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
+  import Prose from '../search/Prose.svelte';
   import { toast } from '../state/toasts.svelte.js';
   import { live } from '../state/live.svelte.js';
   import { session } from '../state/session.svelte.js';
@@ -132,7 +133,7 @@
     </div>
   {/if}
   {#if errors.columns}<p class="error" role="alert">{errors.columns[0]}</p>{/if}
-  {#if refused}<p class="refused" role="alert"><Icon name="alert" size={14} />{refused.charAt(0).toUpperCase() + refused.slice(1)}</p>{/if}
+  {#if refused}<p class="refused" role="alert"><Icon name="alert" size={14} /><span><Prose text={refused} capital /></span></p>{/if}
 
   <ol class="columns">
     {#each layout as c, i (c.key)}

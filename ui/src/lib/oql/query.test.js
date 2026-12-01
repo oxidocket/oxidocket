@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { draftFor, parseSearchState, searchHref, searchQuery } from './url.js';
-import { emptyBasic, fromOql, toOql } from './builder.js';
+import { ME, NOBODY, emptyBasic, fromOql, toOql } from './builder.js';
 import { searchTopics } from './topics.js';
 
 describe('live topics for search', () => {
@@ -64,21 +64,29 @@ describe('basic builder', () => {
         ...emptyBasic(),
         project: ['OXI'],
         status: ['In Progress', 'Done'],
-        assignee: ['me()', 'bob'],
+        assignee: [ME, 'bob'],
         label: ['ui'],
         text: 'login "fails"',
         order: { field: 'updated', dir: 'DESC' },
       }),
     ).toBe('project = OXI AND status IN ("In Progress", Done) AND assignee IN (me(), bob) AND label = ui AND text ~ "login \\"fails\\"" ORDER BY updated DESC');
-    expect(toOql({ ...emptyBasic(), assignee: ['EMPTY'] })).toBe('assignee IS EMPTY');
-    expect(toOql({ ...emptyBasic(), assignee: ['bob', 'EMPTY'] })).toBe('(assignee = bob OR assignee IS EMPTY)');
+    expect(toOql({ ...emptyBasic(), assignee: [NOBODY] })).toBe('assignee IS EMPTY');
+    expect(toOql({ ...emptyBasic(), assignee: ['bob', NOBODY] })).toBe('(assignee = bob OR assignee IS EMPTY)');
+  });
+
+  it('keeps values that look like its own markers as plain values', () => {
+    // A user literally named `me()`, a label `EMPTY`: quoted, never the function or "nobody".
+    expect(fromOql('assignee = "me()" AND label = "EMPTY"')).toEqual({ ...emptyBasic(), assignee: ['me()'], label: ['EMPTY'] });
+    expect(toOql({ ...emptyBasic(), assignee: ['me()'], label: ['EMPTY'] })).toBe('assignee = "me()" AND label = "EMPTY"');
+    expect(fromOql('assignee IN (me(), "me()")')).toEqual({ ...emptyBasic(), assignee: [ME, 'me()'] });
+    for (const m of [{ ...emptyBasic(), assignee: [ME, 'me()', NOBODY] }, { ...emptyBasic(), label: ['EMPTY'] }]) expect(fromOql(toOql(m))).toEqual(m);
   });
 
   it('reads back the OQL it writes', () => {
     const models = [
       { ...emptyBasic(), project: ['OXI', 'WEB'], type: ['Bug'], priority: ['high', 'highest'], order: { field: 'priority', dir: 'ASC' } },
-      { ...emptyBasic(), assignee: ['bob', 'EMPTY'], text: 'a "b"' },
-      { ...emptyBasic(), assignee: ['EMPTY'], status: ['To Do'] },
+      { ...emptyBasic(), assignee: ['bob', NOBODY], text: 'a "b"' },
+      { ...emptyBasic(), assignee: [NOBODY], status: ['To Do'] },
     ];
     for (const m of models) expect(fromOql(toOql(m))).toEqual(m);
   });

@@ -15,6 +15,7 @@ describe('prose', () => {
       { code: false, t: ' in the list' },
     ]);
     expect(prose('a ` b')).toEqual([{ code: false, t: 'a ` b' }]);
+    expect(prose('a ` b', { capital: true })).toEqual([{ code: false, t: 'A ` b' }]);
     expect(prose(null)).toEqual([]);
   });
 });
@@ -127,19 +128,25 @@ describe('tokenize', () => {
 describe('applySuggestion', () => {
   const suggest = (start, end) => ({ replace: { start, end } });
   it('replaces the server’s range and leaves the cursor after a space', () => {
-    expect(applySuggestion('sta', suggest(0, 3), { insert: 'status', kind: 'field' })).toEqual({ text: 'status ', cursor: 7 });
-    expect(applySuggestion('status = ', suggest(9, 9), { insert: '"In Progress"', kind: 'value' })).toEqual({ text: 'status = "In Progress" ', cursor: 23 });
+    expect(applySuggestion('sta', suggest(0, 3), { insert: 'status', kind: 'field' })).toMatchObject({ text: 'status ', cursor: 7 });
+    expect(applySuggestion('status = ', suggest(9, 9), { insert: '"In Progress"', kind: 'value' })).toMatchObject({ text: 'status = "In Progress" ', cursor: 23 });
   });
   it('keeps what follows and does not double spaces', () => {
-    expect(applySuggestion('stat = x', suggest(0, 4), { insert: 'status', kind: 'field' })).toEqual({ text: 'status = x', cursor: 6 });
-    expect(applySuggestion('assignee IN (bo)', suggest(13, 15), { insert: 'bob', kind: 'value' })).toEqual({ text: 'assignee IN (bob)', cursor: 16 });
+    expect(applySuggestion('stat = x', suggest(0, 4), { insert: 'status', kind: 'field' })).toMatchObject({ text: 'status = x', cursor: 6 });
+    expect(applySuggestion('assignee IN (bo)', suggest(13, 15), { insert: 'bob', kind: 'value' })).toMatchObject({ text: 'assignee IN (bob)', cursor: 16 });
   });
+  it('says which range it replaced, so the editor can insert it as an undoable edit', () => {
+    expect(applySuggestion('stat = x', suggest(0, 4), { insert: 'status', kind: 'field' })).toEqual({ text: 'status = x', cursor: 6, start: 0, end: 4, insert: 'status' });
+    expect(applySuggestion('label I', suggest(6, 7), { insert: 'IN', kind: 'operator' })).toEqual({ text: 'label IN (', cursor: 10, start: 6, end: 7, insert: 'IN (' });
+    expect(applyFix('a = 1 AND stauts = 2', { message: 'x', position: 10, length: 6, hint: 'did you mean `status`?' })).toEqual({ text: 'a = 1 AND status = 2', cursor: 16, start: 10, end: 16, insert: 'status' });
+  });
+
   it('opens a list after IN and works in character offsets', () => {
-    expect(applySuggestion('label I', suggest(6, 7), { insert: 'IN', kind: 'operator' })).toEqual({ text: 'label IN (', cursor: 10 });
+    expect(applySuggestion('label I', suggest(6, 7), { insert: 'IN', kind: 'operator' })).toMatchObject({ text: 'label IN (', cursor: 10 });
     // The emoji counts as one character for the server.
     const text = 'summary ~ "🐛" AND sta';
     const n = [...text].length;
-    expect(applySuggestion(text, suggest(n - 3, n), { insert: 'status', kind: 'field' })).toEqual({ text: 'summary ~ "🐛" AND status ', cursor: text.length + 4 });
+    expect(applySuggestion(text, suggest(n - 3, n), { insert: 'status', kind: 'field' })).toMatchObject({ text: 'summary ~ "🐛" AND status ', cursor: text.length + 4 });
   });
 });
 
@@ -151,9 +158,9 @@ describe('did you mean', () => {
     expect(didYouMean(err(0, 6, null))).toBe(null);
   });
   it('replaces the exact span, quoting where needed', () => {
-    expect(applyFix('stauts = Done', err(0, 6, 'did you mean `status`?'))).toEqual({ text: 'status = Done', cursor: 6 });
-    expect(applyFix('status = Progres', err(9, 7, 'did you mean `In Progress`?'))).toEqual({ text: 'status = "In Progress"', cursor: 22 });
-    expect(applyFix('status = "Progres"', err(9, 9, 'did you mean `In Progress`?'))).toEqual({ text: 'status = "In Progress"', cursor: 22 });
+    expect(applyFix('stauts = Done', err(0, 6, 'did you mean `status`?'))).toMatchObject({ text: 'status = Done', cursor: 6 });
+    expect(applyFix('status = Progres', err(9, 7, 'did you mean `In Progress`?'))).toMatchObject({ text: 'status = "In Progress"', cursor: 22 });
+    expect(applyFix('status = "Progres"', err(9, 9, 'did you mean `In Progress`?'))).toMatchObject({ text: 'status = "In Progress"', cursor: 22 });
     expect(applyFix('"🐛" ~ x AND stauts = 1', err(12, 6, 'did you mean `status`?')).text).toBe('"🐛" ~ x AND status = 1');
     expect(applyFix('x', err(0, 1, 'nothing'))).toBe(null);
   });

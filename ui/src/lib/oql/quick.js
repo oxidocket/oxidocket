@@ -32,14 +32,23 @@ export function quickSections(results, query, { actions, jumpKey = null, known =
   return [
     ...(issues.length ? [{ group: 'Matching issues', items: issues }] : []),
     ...(projects.length ? [{ group: 'Matching projects', items: projects }] : []),
-    { group: 'Search everywhere', items: [item({ id: 'quick-open-search', title: `Search all issues for “${query.trim()}”`, subtitle: oql, icon: 'search', run: () => actions.search(oql) })] },
+    { group: EVERYWHERE, items: [item({ id: 'quick-open-search', title: `Search all issues for “${query.trim()}”`, subtitle: oql, icon: 'search', run: () => actions.search(oql) })] },
   ];
 }
 
+const EVERYWHERE = 'Search everywhere';
+
+/** Does the palette query look like an API endpoint (`GET …`, `post`, `/issues`)? */
+export const looksLikeEndpoint = (q) => /^\s*(\/|(get|post|put|patch|delete)\b)/i.test(q);
+
 /**
  * The palette's sections: the typed issue key, then commands (so Enter keeps
- * running the best command while results arrive), then search results.
+ * running the best command while results arrive), then issues and projects
+ * found, then API endpoints (unless the query names one: they are among the
+ * commands then), and the full search last.
  */
-export function paletteOrder({ jump, commands, quick }) {
-  return [...(jump ? [jump] : []), ...commands, ...quick];
+export function paletteOrder({ jump, commands, quick, api = [] }) {
+  const found = quick.filter((s) => s.group !== EVERYWHERE);
+  const everywhere = quick.filter((s) => s.group === EVERYWHERE);
+  return [...(jump ? [jump] : []), ...commands, ...found, ...api, ...everywhere];
 }

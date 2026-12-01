@@ -1,11 +1,12 @@
 <script>
   // "?" next to the editor: the fields, functions and a few examples, read
   // from /search/suggest so they match this server (contributed fields such
-  // as `sprint` included), plus the OQL reference when docs are configured.
+  // as `sprint` included), plus a link to this server's documentation when
+  // one is configured (`docs_url`: the index of the docs for this version; the
+  // page layout under it is the host's, so we link the index, not a guess).
   import Icon from '../components/Icon.svelte';
   import IconButton from '../components/IconButton.svelte';
   import { api } from '../lib/api.js';
-  import { docsUrl } from '../routes/admin/lib/doctor.js';
   import { place, viewport } from '../lib/position.js';
   import Prose from './Prose.svelte';
 
@@ -41,7 +42,8 @@
     fields = f.filter((s) => s.kind === 'field');
     const seen = new Set();
     functions = probes.flat().filter((s) => s.kind === 'function' && !seen.has(s.label) && seen.add(s.label));
-    docs = docsUrl('oql.md', meta?.docs_url);
+    const root = meta?.docs_url;
+    docs = typeof root === 'string' && /^https?:\/\/[^/\\]/.test(root) ? root : null;
   }
 
   function toggle() {
@@ -124,7 +126,7 @@
       </div>
     </div>
     {#if docs}
-      <footer><a href={docs} target="_blank" rel="noopener noreferrer">Full OQL reference <Icon name="external" size={14} /></a></footer>
+      <footer><a href={docs} target="_blank" rel="noopener noreferrer">Documentation, including the full query language <Icon name="external" size={14} /></a></footer>
     {/if}
   </div>
 {/if}

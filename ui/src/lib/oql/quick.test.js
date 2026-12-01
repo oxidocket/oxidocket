@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { paletteOrder, quickSections, textQuery } from './quick.js';
+import { looksLikeEndpoint, paletteOrder, quickSections, textQuery } from './quick.js';
 
 const issue = (key, summary) => ({ issue: { id: `id-${key}`, key, summary, status: { name: 'To Do' } }, matched: 'summary', score: 1 });
 const results = {
@@ -52,6 +52,17 @@ describe('palette order', () => {
     const order = paletteOrder({ jump: sec('Issue'), commands: [sec('Results')], quick: [sec('Matching issues'), sec('Search everywhere')] });
     expect(order.map((s) => s.group)).toEqual(['Issue', 'Results', 'Matching issues', 'Search everywhere']);
     expect(paletteOrder({ jump: null, commands: [], quick: [] })).toEqual([]);
+  });
+
+  it('puts matching issues above API endpoints, and the full search last', () => {
+    const sec = (group) => ({ group, items: [{ command: { id: group }, indices: [] }] });
+    const order = paletteOrder({ jump: null, commands: [sec('Results')], api: [sec('API endpoints')], quick: [sec('Matching issues'), sec('Matching projects'), sec('Search everywhere')] });
+    expect(order.map((s) => s.group)).toEqual(['Results', 'Matching issues', 'Matching projects', 'API endpoints', 'Search everywhere']);
+  });
+
+  it('recognises a query for an endpoint', () => {
+    for (const q of ['GET /issues', 'post', '/search', ' delete /filters']) expect(looksLikeEndpoint(q), q).toBe(true);
+    for (const q of ['login', 'gettext bug', 'OXI-4', '']) expect(looksLikeEndpoint(q), q).toBe(false);
   });
 
   it('leaves out projects the palette already lists', () => {
