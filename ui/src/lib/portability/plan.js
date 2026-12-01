@@ -63,7 +63,7 @@ export function locate(f) {
 // Errors the review itself can fix: a new project key, or mapping a person.
 // (An invalid user, e.g. a placeholder whose username is taken here, is
 // fixed by mapping them to an existing account.)
-const FIX = { key_taken: 'key', matches_admin: 'mapping', needs_review: 'mapping', invalid_user: 'mapping' };
+const FIX = { key_taken: 'key', invalid_key: 'key', matches_admin: 'mapping', needs_review: 'mapping', invalid_user: 'mapping' };
 
 /**
  * Errors by file (general ones first), in line order, each with what fixes
@@ -145,11 +145,15 @@ export function userSummary(users = []) {
  */
 export function decisions(plan, mapping = {}) {
   const errors = plan.errors ?? [];
-  const taken = new Set(errors.filter((e) => e.code === 'key_taken').map((e) => e.record));
+  const keyError = (p) => errors.find((e) => FIX[e.code] === 'key' && (e.record === p.archive_key || e.record === p.key));
+  const keyText = (p, e) => (e.code === 'key_taken' ? `${p.key} is taken here: choose a new key for the copy.` : `“${p.key}” is not a valid key: 2 to 10 characters, an uppercase letter first, then uppercase letters or digits.`);
   const review = new Map(errors.filter((e) => FIX[e.code] === 'mapping').map((e) => [e.record, e]));
   const why = (u) => review.get(u.username);
   return {
-    keys: (plan.projects ?? []).map((p) => ({ archiveKey: p.archive_key, key: p.key, taken: taken.has(p.key) || taken.has(p.archive_key) })),
+    keys: (plan.projects ?? []).map((p) => {
+      const e = keyError(p);
+      return { archiveKey: p.archive_key, key: p.key, error: e ? keyText(p, e) : null };
+    }),
     people: (plan.users ?? [])
       .filter((u) => why(u) || mapping[u.archive_id])
       .map((u) => ({
@@ -200,9 +204,29 @@ export function resultRows(result = {}) {
   const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
   if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
   for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
-  if (result.users_created != null) rows.push({ label: 'Accounts created', value: formatCount(result.users_created) });
+  const created = result.users_created;
+  if (Array.isArray(created)) {
+    // Each: the archived username and the one it got here (a free one when it was taken).
+    const detail = created.map((u) => {
+      const from = u.archive_username ?? u.requested ?? u.username;
+      return u.username && from !== u.username ? `${from} → ${u.username} (renamed: ${from} is taken here)` : (u.username ?? from);
+    });
+    rows.push({ label: 'Accounts created', value: formatCount(created.length), ...(detail.length ? { detail } : {}) });
+  } else if (created != null) rows.push({ label: 'Accounts created', value: formatCount(created) });
   if (result.ids_regenerated != null) {
     rows.push({ label: 'Ids regenerated', value: formatCount(result.ids_regenerated), ...(result.ids_regenerated ? { hint: 'records whose ids already existed here got new ones' } : {}) });
   }
   return rows;
+}
+
+/** Why an upload was refused, as an instruction (the wrong kind of archive points to the right choice). */
+export function uploadErrorText(err, kind) {
+  if (err?.status === 413) return 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.';
+  const first = err?.fieldErrors ? Object.values(err.fieldErrors).flat()[0] : null;
+  const text = first ?? err?.problem?.detail ?? err?.message ?? 'The upload failed.';
+  if (/^this is a project archive/i.test(text) && kind !== 'project') return 'This is a project archive. Choose “Project archive” above and upload it again.';
+  if (/^this is an instance archive/i.test(text) && kind !== 'instance') return 'This is a whole-instance archive. Choose “Whole instance” above and upload it again.';
+  if (!first) return text;
+  const sentence = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
 }

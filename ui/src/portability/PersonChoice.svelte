@@ -16,6 +16,12 @@
   let query = $state('');
   let results = $state.raw([]);
   let picked = $state.raw(null);
+  /** @type {HTMLInputElement} */ let searchInput = $state();
+  // Mapped to another account (chosen earlier, or restored after a reload): show who.
+  $effect(() => {
+    const v = value;
+    if (mode === 'other' && picked?.id !== v) api.get(`/users/${encodeURIComponent(v)}`).then((u) => (picked = u), () => {});
+  });
   let timer = 0;
 
   function search() {
@@ -46,9 +52,9 @@
   <p class="why">{why}</p>
   <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={() => onchange(person.localId)} />Use the existing account <strong>{person.localUsername}</strong></label>
   <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange('create')} />Create an inactive placeholder for them</label>
-  <label class="opt"><input type="radio" {name} checked={mode === 'other'} onchange={() => picked && onchange(picked.id)} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
+  <label class="opt"><input type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
   <div class="search">
-    <input type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
+    <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
     {#if results.length}
       <ul role="listbox" aria-label="Accounts">
         {#each results as u (u.id)}

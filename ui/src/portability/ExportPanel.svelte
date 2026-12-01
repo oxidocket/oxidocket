@@ -2,6 +2,7 @@
   // Export to an archive: start the job, follow it (it may wait for another
   // export or import), then offer the download. The running job is
   // remembered for this tab, so leaving and coming back picks it up again.
+  import { untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import JobProgress from './JobProgress.svelte';
@@ -55,16 +56,20 @@
     );
   }
 
-  // Pick up an export started earlier in this tab.
+  // Pick up an export started earlier in this tab (once per key; following
+  // it must not re-run this as the job updates).
   $effect(() => {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(KEY) ?? 'null');
-      if (saved?.job_id) follow(saved.job_id, saved.download_url);
-    } catch {
-      /* nothing saved */
-    }
-    return () => watcher?.stop();
+    const key = KEY;
+    untrack(() => {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        if (saved?.job_id) follow(saved.job_id, saved.download_url);
+      } catch {
+        /* nothing saved */
+      }
+    });
   });
+  $effect(() => () => watcher?.stop());
 
   async function run() {
     starting = true;

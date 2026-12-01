@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, countRows, decisions, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, countRows, decisions, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -102,7 +102,7 @@ describe('plan review', () => {
       errors: [finding('key_taken', { record: 'OXI', field: 'key' }), finding('matches_admin', { file: 'users.ndjson', record: 'root' }), finding('needs_review', { file: 'users.ndjson', record: 'kim' })],
     };
     expect(decisions(plan)).toEqual({
-      keys: [{ archiveKey: 'OXI', key: 'OXI', taken: true }, { archiveKey: 'OPS', key: 'OPS', taken: false }],
+      keys: [{ archiveKey: 'OXI', key: 'OXI', error: 'OXI is taken here: choose a new key for the copy.' }, { archiveKey: 'OPS', key: 'OPS', error: null }],
       people: [
         { archiveId: 'a1', username: 'root', name: 'Root', reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root' },
         { archiveId: 'a2', username: 'kim', name: 'Kim', reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim' },
@@ -155,5 +155,34 @@ describe('plan review', () => {
       { label: 'Accounts created', value: '2' },
       { label: 'Ids regenerated', value: '70', hint: 'records whose ids already existed here got new ones' },
     ]);
+  });
+});
+
+describe('upload errors', () => {
+  const e = (status, fields, detail = 'validation failed') => ({ status, fieldErrors: fields, problem: { detail }, message: detail });
+  it('points to the right kind when the archive is the other kind', () => {
+    expect(uploadErrorText(e(422, { archive: ['this is a project archive: import it with POST /projects/import'] }), 'instance')).toBe('This is a project archive. Choose “Project archive” above and upload it again.');
+    expect(uploadErrorText(e(422, { archive: ['this is an instance archive: import it with POST /admin/import'] }), 'project')).toBe('This is a whole-instance archive. Choose “Whole instance” above and upload it again.');
+  });
+  it('says what is wrong with the file, as a sentence', () => {
+    expect(uploadErrorText(e(422, { archive: ['the archive is not a valid .tar.zst file: Unknown frame descriptor'] }), 'project')).toBe('The archive is not a valid .tar.zst file: Unknown frame descriptor.');
+    expect(uploadErrorText(e(413, null, 'too large'), 'project')).toMatch(/larger than this server accepts/);
+    expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
+  });
+});
+
+describe('result accounts', () => {
+  it('names accounts created, and says when one got a different username', () => {
+    const rows = resultRows({ users_created: [{ archive_username: 'ada', username: 'ada-2' }, { archive_username: 'bob', username: 'bob' }] });
+    expect(rows).toContainEqual({ label: 'Accounts created', value: '2', detail: ['ada → ada-2 (renamed: ada is taken here)', 'bob'] });
+    expect(resultRows({ users_created: 3 })).toContainEqual({ label: 'Accounts created', value: '3' });
+  });
+});
+
+describe('key errors', () => {
+  it('explains an invalid key next to its input, not in the problem list', () => {
+    const plan = { projects: [{ archive_key: 'OXI', key: 'a b' }], errors: [finding('invalid_key', { record: 'OXI', field: 'key' })] };
+    expect(decisions(plan).keys[0].error).toBe('“a b” is not a valid key: 2 to 10 characters, an uppercase letter first, then uppercase letters or digits.');
+    expect(groupErrors(plan.errors, { except: ['key'] })).toEqual([]);
   });
 });

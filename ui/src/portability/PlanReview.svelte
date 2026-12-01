@@ -76,7 +76,7 @@
         <tbody>
           {#each todo.keys as k, i (k.archiveKey)}
             {@const p = plan.projects[i]}
-            <tr class:taken={k.taken}>
+            <tr class:taken={!!k.error}>
               <th scope="row"><span class="mono">{k.archiveKey}</span> <span class="muted">{p.name}</span></th>
               <td>
                 <label class="visually-hidden" for="key-{k.archiveKey}">New key for {k.archiveKey}</label>
@@ -87,11 +87,11 @@
                   placeholder={k.key}
                   maxlength="10"
                   autocomplete="off"
-                  aria-invalid={k.taken}
-                  aria-describedby={k.taken ? `key-err-${k.archiveKey}` : undefined}
+                  aria-invalid={!!k.error}
+                  aria-describedby={k.error ? `key-err-${k.archiveKey}` : undefined}
                   oninput={(e) => setKey(k.archiveKey, e.currentTarget.value)}
                 />
-                {#if k.taken}<p class="field-err" id="key-err-{k.archiveKey}">{k.key} is taken here: choose a new key for the copy.</p>{/if}
+                {#if k.error}<p class="field-err" id="key-err-{k.archiveKey}">{k.error}</p>{/if}
               </td>
               <td class="num">{formatCount(p.issues)}</td>
               <td>{p.ids_preserved ? 'Kept' : 'New (a copy)'}</td>

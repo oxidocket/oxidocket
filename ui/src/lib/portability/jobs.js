@@ -6,8 +6,10 @@ import { progressPercent } from '../../routes/admin/lib/jobs.js';
 
 const DONE = new Set(['succeeded', 'failed', 'cancelled']);
 
-// "portability.export 0192… (40% done)" → "an export (40% done)".
+// "portability.export 0192… (40% done)" → "an export (40% done)". Any other
+// form is display text from the server, shown as it is.
 function waitingText(raw) {
+  if (!/^portability\./.test(raw)) return `Queued: ${raw}`;
   const parts = raw.split(/,\s*(?=portability\.)/).map((p) => p.replace(/^portability\.(export|import)\S*\s+\S+/, (_, k) => (k === 'export' ? 'an export' : 'an import')));
   const first = parts[0].match(/^(an \w+)\s*(\(.*\))?$/);
   return first && parts.length === 1 ? `Waiting for ${first[1]} to finish${first[2] ? ` ${first[2]}` : ''}` : `Waiting for other exports or imports to finish (${parts.join(', ')})`;

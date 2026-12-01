@@ -16,7 +16,7 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, optionsFor, resultRows } from '../lib/portability/plan.js';
+  import { applyState, optionsFor, resultRows, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
@@ -45,6 +45,11 @@
   let checking = $state(false);
   let optionError = $state('');
   let choices = $state({ keys: {}, mapping: {} });
+  // The choices the shown plan was checked with: Import waits until the
+  // current ones have been dry-run (a key still being typed is not checked).
+  const EMPTY = JSON.stringify({ keys: {}, mapping: {} });
+  let checked = $state(EMPTY);
+  const unchecked = $derived(JSON.stringify(choices) !== checked);
   let job = $state(null);
   let applying = $state(false);
   let applyError = $state('');
@@ -55,7 +60,8 @@
   const step = $derived(job?.status === 'succeeded' ? 'done' : job ? 'applying' : importId ? 'review' : 'upload');
   // After the route moves focus to the page heading (a path change), take it
   // to this step's heading: that is where the reader continues.
-  const focusHeading = () => tick().then(() => setTimeout(() => heading?.focus(), 0));
+  // (The route focuses its h1 after its own tick and announces 50 ms later.)
+  const focusHeading = () => tick().then(() => setTimeout(() => heading?.focus(), 60));
 
   // ---------------------------------------------------------------- upload
 
@@ -76,10 +82,11 @@
       const p = await api.upload(path, form, { onProgress: (f) => (fraction = f), signal: uploadCtrl.signal });
       plan = p;
       choices = { keys: {}, mapping: {} };
+      checked = EMPTY;
       go(`/admin/data/${p.id}`);
       focusHeading();
     } catch (e) {
-      if (e?.name !== 'AbortError') uploadError = e?.status === 413 ? 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.' : errorText(e);
+      if (e?.name !== 'AbortError') uploadError = uploadErrorText(e, kind);
     } finally {
       uploading = false;
     }
@@ -87,14 +94,39 @@
 
   // ---------------------------------------------------------------- review
 
-  // An upload from the URL (a reload, or a link): its plan as uploaded.
+  // The reviewer's choices are kept for this tab, per upload, so a reload
+  // shows the same review.
+  const choicesKey = (id) => `oxidocket.import.${id}`;
+  $effect(() => {
+    const id = plan?.id;
+    const c = $state.snapshot(choices);
+    try {
+      if (id) sessionStorage.setItem(choicesKey(id), JSON.stringify(c));
+    } catch {
+      /* not kept */
+    }
+  });
+
+  // An upload from the URL (a reload, or a link): its plan, with the
+  // choices made earlier in this tab dry-run again.
   $effect(() => {
     const id = importId;
     if (!id) return void ((plan = null), (job = null));
-    if (plan?.id === id) return;
+    if (untrack(() => plan?.id) === id) return;
     loadError = null;
     api.get(`/imports/${encodeURIComponent(id)}`).then(
-      (p) => (plan = p),
+      (p) => {
+        let saved = null;
+        try {
+          saved = JSON.parse(sessionStorage.getItem(choicesKey(id)) ?? 'null');
+        } catch {
+          /* none */
+        }
+        choices = saved ?? { keys: {}, mapping: {} };
+        checked = EMPTY;
+        plan = p;
+        if (saved && (Object.keys(saved.keys).length || Object.keys(saved.mapping).length)) replan();
+      },
       (e) => (loadError = e),
     );
   });
@@ -104,11 +136,12 @@
   async function replan() {
     if (!plan) return;
     const seq = ++replanSeq;
+    const sent = JSON.stringify(choices);
     checking = true;
     optionError = '';
     try {
       const p = await api.post(`/imports/${plan.id}/plan`, optionsFor(choices, plan.projects.length));
-      if (seq === replanSeq) plan = p;
+      if (seq === replanSeq) ((plan = p), (checked = sent));
     } catch (e) {
       if (seq === replanSeq) optionError = errorText(e);
     } finally {
@@ -253,11 +286,11 @@
       {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <div class="actions sticky">
         <Button variant="ghost" icon="trash" onclick={discard} disabled={applying}>Discard upload</Button>
-        <span class="grow muted">{gate?.reason}</span>
+        <span class="grow muted">{checking || unchecked ? 'Checking your changes…' : gate?.reason}</span>
         {#if gate?.retry}
-          <Button variant="primary" icon="refresh" loading={applying} onclick={() => apply(true)}>Retry as is</Button>
+          <Button variant="primary" icon="refresh" loading={applying} disabled={checking || unchecked} onclick={() => apply(true)}>Retry as is</Button>
         {:else}
-          <Button variant="primary" icon="download" loading={applying} disabled={!gate?.can || checking} onclick={() => apply(false)}>Import</Button>
+          <Button variant="primary" icon="download" loading={applying} disabled={!gate?.can || checking || unchecked} onclick={() => apply(false)}>Import</Button>
         {/if}
       </div>
     {/if}
@@ -269,7 +302,7 @@
     <h3 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h3>
     <dl class="result">
       {#each resultRows(result) as r (r.label)}
-        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}</dd></div>
+        <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail}<ul class="names">{#each r.detail as d (d)}<li>{d}</li>{/each}</ul>{/if}</dd></div>
       {/each}
     </dl>
     {#if result.warnings?.length}
@@ -463,5 +496,10 @@
     .bar span {
       transition: none;
     }
+  }
+  .names {
+    margin: 0.25rem 0 0;
+    padding-left: 1.1rem;
+    font-size: 0.875rem;
   }
 </style>
