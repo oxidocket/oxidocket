@@ -20,8 +20,18 @@
   // New toasts start their own countdown; existing countdowns are untouched.
   $effect(() => {
     for (const t of toasts.items) {
-      if (timers.has(t.id)) continue;
-      const tm = { left: t.duration, started: 0, handle: 0 };
+      const known = timers.get(t.id);
+      if (known) {
+        // Shown again (a duplicate): give it its full time from now.
+        if (known.renew !== t.renew) {
+          known.renew = t.renew;
+          clearTimeout(known.handle);
+          known.left = t.duration;
+          if (!paused) start(t.id, known);
+        }
+        continue;
+      }
+      const tm = { left: t.duration, started: 0, handle: 0, renew: t.renew };
       timers.set(t.id, tm);
       if (!paused) start(t.id, tm);
     }

@@ -8,6 +8,7 @@
 //! line in [`v1`].
 
 pub mod admin;
+pub mod agile;
 pub mod auth;
 pub mod body;
 pub mod comments;
@@ -21,6 +22,7 @@ pub mod meta;
 pub mod pagination;
 pub mod portability;
 pub mod projects;
+pub mod search;
 pub mod serde_util;
 pub mod sso;
 pub mod users;
@@ -76,6 +78,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(meta::router())
         .merge(jobs::router())
         .merge(admin::router())
+        .merge(agile::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())
@@ -85,6 +88,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(me::router())
         .merge(portability::router())
         .merge(projects::router())
+        .merge(search::router())
         .merge(sso::router())
         .merge(users::router())
         .merge(workflows::router())

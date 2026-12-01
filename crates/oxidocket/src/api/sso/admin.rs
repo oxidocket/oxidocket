@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -497,7 +497,7 @@ async fn update_provider(
 async fn refuse_admin_lockout(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
-) -> ApiResult<guards::ProviderImpact> {
+) -> ApiResult<guards::Impact> {
     let impact = guards::provider_impact(tx, id).await?;
     if impact.locks_out_all_admins {
         return Err(ApiError::conflict(
@@ -516,7 +516,7 @@ async fn refuse_admin_lockout(
     get, path = "/admin/auth-providers/{id}/impact", tag = TAG, operation_id = "getAuthProviderImpact",
     params(("id" = Uuid, Path, description = "Provider id")),
     responses(
-        (status = 200, body = guards::ProviderImpact), (status = 401, body = Problem),
+        (status = 200, body = guards::Impact), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 404, body = Problem)
     )
 )]
@@ -524,7 +524,7 @@ async fn provider_impact(
     State(state): State<AppState>,
     _admin: AdminUser,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<guards::ProviderImpact>> {
+) -> ApiResult<Json<guards::Impact>> {
     load(&state, id).await?;
     let mut tx = state.db.begin().await?;
     let impact = guards::provider_impact(&mut tx, id).await?;
@@ -661,8 +661,9 @@ async fn get_settings(
 }
 
 /// Update instance-wide login settings. Disabling local login requires at
-/// least one enabled identity provider (`OXIDOCKET_FORCE_LOCAL_LOGIN=1`
-/// re-enables it in an emergency).
+/// least one enabled identity provider and an administrator who can still
+/// sign in through a proven SSO identity (see `.../impact`);
+/// `OXIDOCKET_FORCE_LOCAL_LOGIN=1` re-enables it in an emergency.
 #[utoipa::path(
     patch, path = "/admin/auth-settings", tag = TAG, operation_id = "updateAuthSettings",
     request_body = UpdateAuthSettings,
@@ -675,6 +676,16 @@ async fn update_settings(
 ) -> ApiResult<Json<AuthSettings>> {
     if let Some(enabled) = body.local_login_enabled {
         let mut tx = state.db.begin().await?;
+        if !enabled {
+            let impact = local_login_impact(&mut tx, false).await?;
+            if impact.locks_out_all_admins {
+                return Err(ApiError::conflict(
+                    "no administrator could sign in without local login: an administrator needs a \
+                     linked identity on an enabled provider that has been used to sign in at least \
+                     once",
+                ));
+            }
+        }
         sqlx::query(
             "UPDATE auth_settings SET local_login_enabled = $1, updated_at = now() WHERE singleton",
         )
@@ -710,11 +721,55 @@ async fn update_settings(
     Ok(Json(settings(&state).await?))
 }
 
+async fn local_login_impact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    enabled: bool,
+) -> ApiResult<guards::Impact> {
+    Ok(guards::impact(
+        tx,
+        guards::Assume {
+            local_login: Some(enabled),
+            ..guards::Assume::default()
+        },
+    )
+    .await?)
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SettingsImpactParams {
+    /// The local-login setting to evaluate.
+    pub local_login_enabled: bool,
+}
+
+/// What changing the local-login switch would do (dry run): how many active
+/// users would lose their only way in, and whether it is refused because no
+/// administrator could sign in afterwards.
+#[utoipa::path(
+    get, path = "/admin/auth-settings/impact", tag = TAG, operation_id = "getAuthSettingsImpact",
+    params(SettingsImpactParams),
+    responses(
+        (status = 200, body = guards::Impact), (status = 401, body = Problem),
+        (status = 403, body = Problem)
+    )
+)]
+async fn settings_impact(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(q): Query<SettingsImpactParams>,
+) -> ApiResult<Json<guards::Impact>> {
+    let mut tx = state.db.begin().await?;
+    let impact = local_login_impact(&mut tx, q.local_login_enabled).await?;
+    tx.rollback().await?;
+    Ok(Json(impact))
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_providers, create_provider))
         .routes(routes!(get_provider, update_provider, delete_provider))
         .routes(routes!(test_provider))
         .routes(routes!(provider_impact))
+        .routes(routes!(settings_impact))
         .routes(routes!(get_settings, update_settings))
 }

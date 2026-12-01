@@ -17,6 +17,8 @@
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import PausedNote from '../../components/PausedNote.svelte';
+  import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
   let { query } = $props();
@@ -137,6 +139,7 @@
     <Button variant="primary" icon="plus" onclick={openCreate}>Create token</Button>
   </div>
 
+  <PausedNote />
   {#if status === 'loading'}
     <div class="list">{#each { length: 2 } as _}<div class="row"><Skeleton width="36px" height="36px" radius="10px" /><div class="grow"><Skeleton width="30%" /><div style="height:6px"></div><Skeleton width="55%" /></div></div>{/each}</div>
   {:else if status === 'error'}
@@ -165,7 +168,7 @@
               <span>{t.expires_at ? `${expired(t) ? 'Expired' : 'Expires'} ${formatDate(t.expires_at)}` : 'No expiry'}</span>
             </div>
           </div>
-          <Button size="sm" variant="ghost" icon="trash" onclick={() => (revokeTarget = t)} aria-label="Revoke {t.name}">Revoke</Button>
+          <Button size="sm" variant="ghost" icon="trash" disabled={writesPaused()} title={writesPaused() ? WRITES_PAUSED : undefined} onclick={() => (revokeTarget = t)} aria-label="Revoke {t.name}">Revoke</Button>
         </li>
       {/each}
     </ul>
@@ -203,8 +206,9 @@
     {#if secret}
       <Button variant="primary" onclick={() => (createOpen = false)}>{copied ? 'Done' : "I've saved it"}</Button>
     {:else}
+      <PausedNote />
       <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
-      <Button variant="primary" type="submit" form="create-token" loading={busy}>Create token</Button>
+      <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
     {/if}
   {/snippet}
 </Dialog>

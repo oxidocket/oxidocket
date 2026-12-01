@@ -1,0 +1,29 @@
+//! Search: the OxiDocket Query Language ([`oql`]), issue search with keyset
+//! pagination over any sort order ([`issues`], [`keyset`]), autocomplete
+//! ([`suggest`]), global quick search ([`quick`]) and saved filters
+//! ([`filters`]). Every query is restricted to the projects the caller can
+//! see through `project_role_of`, resolved before any matching (see [`guard`]).
+
+pub mod error;
+pub mod filters;
+pub mod guard;
+pub mod issues;
+pub mod keyset;
+pub mod oql;
+pub mod quick;
+pub mod suggest;
+
+/// An ILIKE pattern matching text that starts with `q` (wildcards escaped).
+pub fn prefix_pattern(q: &str) -> String {
+    let anywhere = crate::work::issues::like_pattern(q);
+    format!("{}%", &anywhere[1..anywhere.len() - 1])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prefix_patterns_escape_wildcards() {
+        assert_eq!(super::prefix_pattern("a%b_"), "a\\%b\\_%");
+        assert_eq!(super::prefix_pattern(""), "%");
+    }
+}

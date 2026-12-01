@@ -166,7 +166,7 @@ async fn link_identity(
         ));
     }
     let updated = sqlx::query(
-        "UPDATE users SET auth_source = $2, external_id = $3, password_hash = NULL,
+        "UPDATE users SET auth_source = $2, external_id = $3, password_hash = NULL, sso_proven_at = NULL,
                 updated_at = now()
           WHERE id = $1 AND auth_source = 'local'",
     )
@@ -254,7 +254,8 @@ async fn unlink_identity(
     )
     .await?;
     let subject: Option<String> = sqlx::query_scalar(
-        "UPDATE users u SET auth_source = 'local', external_id = NULL, updated_at = now()
+        "UPDATE users u SET auth_source = 'local', external_id = NULL, sso_proven_at = NULL,
+                updated_at = now()
            FROM (SELECT id, external_id FROM users WHERE id = $1 FOR UPDATE) old
           WHERE u.id = old.id AND u.auth_source <> 'local'
             AND starts_with(old.external_id, $2 || ':')

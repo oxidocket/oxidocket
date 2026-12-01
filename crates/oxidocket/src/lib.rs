@@ -3,6 +3,7 @@
 //! See `docs/ARCHITECTURE.md` for the big picture.
 
 pub mod admin;
+pub mod agile;
 pub mod api;
 pub mod app;
 pub mod audit;
@@ -15,6 +16,7 @@ pub mod error;
 pub mod healthcheck;
 pub mod metrics;
 pub mod portability;
+pub mod search;
 pub mod sso;
 pub mod state;
 pub mod telemetry;

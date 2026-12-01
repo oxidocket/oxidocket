@@ -1,0 +1,56 @@
+// Public instance information (GET /instance): name, logo, banner and
+// maintenance state. The login page and the shell brand themselves from it;
+// signed-in screens follow `settings.updated` on the `instance` SSE topic
+// (see shell/InstanceNotices.svelte) and refetch.
+import { api, onMaintenance, setInstanceName } from '../lib/api.js';
+import { toast } from './toasts.svelte.js';
+import { session } from './session.svelte.js';
+
+export const DEFAULT_NAME = 'OxiDocket';
+
+export const instance = $state({
+  /** @type {'idle'|'loading'|'ready'|'error'} */ status: 'idle',
+  name: DEFAULT_NAME,
+  /** @type {string|null} */ logo_url: null,
+  /** @type {{ message: string, severity: 'info'|'warning'|'critical', expires_at?: string|null } | null} */ banner: null,
+  maintenance: { enabled: false, message: /** @type {string|null} */ (null), expected_end_at: /** @type {string|null} */ (null) },
+  signup: { enabled: false, mode: 'off', allowed_domains: /** @type {string[]} */ ([]) },
+  default_theme: 'dark',
+  default_project_visibility: 'private',
+});
+
+/** Take a GET /instance body. */
+export function adoptInstance(info) {
+  if (!info || typeof info !== 'object') return;
+  Object.assign(instance, info, { name: info.name || DEFAULT_NAME, status: 'ready' });
+  setInstanceName(instance.name);
+}
+
+/**
+ * Maintenance mode is on and this user can't make changes: screens disable
+ * their save actions (with `WRITES_PAUSED` as the explanation).
+ */
+export const writesPaused = () => !!instance.maintenance?.enabled && !session.user?.is_admin;
+export const WRITES_PAUSED = 'Changes are paused for maintenance. You can save again once it ends.';
+
+let inflight = null;
+/** Load once; `force` refetches (after a change event or a maintenance 503). */
+export function loadInstance({ force = false } = {}) {
+  if (inflight) return inflight;
+  if (instance.status === 'ready' && !force) return Promise.resolve();
+  if (instance.status !== 'ready') instance.status = 'loading';
+  inflight = api
+    .get('/instance', { auth: false })
+    .then(adoptInstance)
+    // Branding is decoration: on failure keep the defaults (or the last values).
+    .catch(() => instance.status !== 'ready' && (instance.status = 'error'))
+    .finally(() => (inflight = null));
+  return inflight;
+}
+
+// A write refused by maintenance mode: say so once (the claim absorbs the
+// screen's own error toast for the same message), and refresh the notice.
+onMaintenance((err) => {
+  toast.info(err.message, { duration: 9000, claim: true });
+  loadInstance({ force: true });
+});
