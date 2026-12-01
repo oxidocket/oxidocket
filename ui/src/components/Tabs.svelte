@@ -45,7 +45,7 @@
     {/each}
     <span class="indicator" style:transform="translateX({indicator.left}px)" style:width="{indicator.width}px"></span>
   </div>
-  <div class="panel" role="tabpanel" id="{uid}-panel-{value}" aria-labelledby="{uid}-tab-{value}" tabindex="0">
+  <div class="tab-panel" role="tabpanel" id="{uid}-panel-{value}" aria-labelledby="{uid}-tab-{value}" tabindex="0">
     {@render panel(value)}
   </div>
 </div>
@@ -99,10 +99,10 @@
       transform var(--dur-3) var(--ease-out),
       width var(--dur-3) var(--ease-out);
   }
-  .panel {
+  .tab-panel {
     padding-top: var(--space-4);
   }
-  .panel:focus-visible {
+  .tab-panel:focus-visible {
     outline-offset: 4px;
   }
 </style>

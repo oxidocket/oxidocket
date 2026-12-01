@@ -10,6 +10,7 @@
   import EmptyState from '../../components/EmptyState.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import { api, ApiError, itemsOf } from '../../lib/api.js';
+  import { focusFirstInvalid } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, relativeTime } from '../../lib/format.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -79,6 +80,7 @@
 
   async function create(e) {
     e.preventDefault();
+    const formEl = e.currentTarget;
     busy = true;
     errors = {};
     try {
@@ -87,7 +89,10 @@
       secret = token;
       tokens = [meta, ...tokens];
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
+      if (err instanceof ApiError && err.status === 422) {
+        errors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      }
       else toast.error(err.message);
     } finally {
       busy = false;
@@ -171,8 +176,8 @@
         <code aria-label="New token">{secret}</code>
         <IconButton icon={copied ? 'check' : 'copy'} label={copied ? 'Copied' : 'Copy token'} variant="secondary" onclick={copySecret} />
       </div>
-      <p class="muted try">Try it:</p>
-      <pre class="snippet">curl -H "Authorization: Bearer {secret.slice(0, 8)}…" {origin}/api/v1/me</pre>
+      <p class="muted try">Save it as <code>OXIDOCKET_TOKEN</code>, then try:</p>
+      <pre class="snippet">curl -H "Authorization: Bearer $OXIDOCKET_TOKEN" {origin}/api/v1/me</pre>
     </div>
   {:else}
     <form id="create-token" class="form" onsubmit={create} novalidate>
@@ -362,7 +367,8 @@
     border-radius: var(--radius-sm);
     background: var(--surface-2);
     font-size: var(--text-xs);
-    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     color: var(--text-muted);
   }
   @media (max-width: 640px) {

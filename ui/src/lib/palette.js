@@ -8,7 +8,7 @@ const RECENT_BOOST = 4;
 
 /**
  * @param {string} query
- * @param {Array<{ id: string, title: string, group: string, keywords?: string, hint?: string }>} commands
+ * @param {Array<{ id: string, title: string, group: string, keywords?: string, hint?: string, weight?: number }>} commands
  * @param {string[]} recents most recent first
  * @returns {Array<{ group: string, items: Array<{ command: any, indices: number[] }> }>}
  */
@@ -30,7 +30,7 @@ export function searchCommands(query, commands, recents) {
   const ranked = rank(query, commands, (c) => c.title, (c) => [c.keywords, c.hint].filter(Boolean).join(' '));
   const recency = new Map(recents.map((id, i) => [id, RECENT_BOOST * (1 - i / MAX_RECENTS)]));
   const items = ranked
-    .map((r) => ({ ...r, score: r.score + (recency.get(r.item.id) ?? 0) }))
+    .map((r) => ({ ...r, score: r.score + (r.item.weight ?? 0) + (recency.get(r.item.id) ?? 0) }))
     .sort((a, b) => b.score - a.score || a.order - b.order)
     .slice(0, MAX_RESULTS)
     .map((r) => ({ command: r.item, indices: r.indices }));

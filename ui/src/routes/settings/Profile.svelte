@@ -4,6 +4,7 @@
   import Avatar from '../../components/Avatar.svelte';
   import Lozenge from '../../components/Lozenge.svelte';
   import { api, ApiError } from '../../lib/api.js';
+  import { focusFirstInvalid } from '../../lib/forms.js';
   import { formatDate } from '../../lib/format.js';
   import { session, updateUser } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -21,6 +22,7 @@
 
   async function submit(e) {
     e.preventDefault();
+    const formEl = e.currentTarget;
     busy = true;
     errors = {};
     try {
@@ -32,7 +34,10 @@
       saved = initial();
       toast.success('Profile saved');
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
+      if (err instanceof ApiError && err.status === 422) {
+        errors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      }
       else toast.error(err.message);
     } finally {
       busy = false;

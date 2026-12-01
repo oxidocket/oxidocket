@@ -47,6 +47,7 @@
             title: `${op.method} ${op.apiPath}`,
             group: 'API',
             icon: 'api',
+            weight: -3,
             keywords: `${op.summary} ${op.id} ${op.tag}`,
             run: () => navigate(`/explorer/${encodeURIComponent(op.id)}`),
           }));

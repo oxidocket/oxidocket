@@ -44,7 +44,7 @@
 
   // Global shortcuts, only for signed-in users. While a modal is open only
   // global chords (⌘K) work, so `g p` can't navigate behind a dialog.
-  const keymap = createKeymap(baseCommands(), { isMac: isMacPlatform() });
+  const keymap = createKeymap(baseCommands().filter((c) => c.keys), { isMac: isMacPlatform() });
   function onKeydown(e) {
     if (session.status !== 'authed' || isPublic || e.defaultPrevented) return;
     keymap.handle(e, { onlyGlobal: !!document.querySelector('dialog[open]') });

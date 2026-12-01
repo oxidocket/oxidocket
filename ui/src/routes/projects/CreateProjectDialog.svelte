@@ -5,6 +5,7 @@
   import Textarea from '../../components/Textarea.svelte';
   import Select from '../../components/Select.svelte';
   import { ApiError } from '../../lib/api.js';
+  import { focusFirstInvalid } from '../../lib/forms.js';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -47,6 +48,7 @@
 
   async function submit(e) {
     e.preventDefault();
+    const formEl = e.currentTarget;
     busy = true;
     errors = {};
     try {
@@ -55,7 +57,10 @@
       toast.success(`Created ${p.name}`);
       navigate(`/projects/${encodeURIComponent(p.key)}`);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
+      if (err instanceof ApiError && err.status === 422) {
+        errors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      }
       else toast.error(err.message);
     } finally {
       busy = false;

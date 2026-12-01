@@ -297,10 +297,10 @@
       width: min(var(--sidebar-width), 84vw);
       translate: -100% 0;
       transition: translate var(--dur-3) var(--ease-out);
-      box-shadow: var(--shadow-3);
     }
     .sidebar.open {
       translate: 0 0;
+      box-shadow: var(--shadow-3);
     }
     .sidebar :global(.collapse) {
       display: none;

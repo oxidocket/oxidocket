@@ -6,6 +6,7 @@
   import EmptyState from '../../components/EmptyState.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import { api, ApiError, itemsOf } from '../../lib/api.js';
+  import { focusFirstInvalid } from '../../lib/forms.js';
   import { describeAgent, formatDateTime, relativeTime } from '../../lib/format.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -29,11 +30,12 @@
 
   async function changePassword(e) {
     e.preventDefault();
+    const formEl = e.currentTarget;
     errors = {};
     if (next.length < MIN) errors.new_password = [`Use at least ${MIN} characters.`];
     if (confirm !== next) errors.confirm = ['The passwords don’t match.'];
     if (!current) errors.current_password = ['Enter your current password.'];
-    if (Object.keys(errors).length) return;
+    if (Object.keys(errors).length) return focusFirstInvalid(formEl);
     busy = true;
     try {
       await api.post('/me/password', { current_password: current, new_password: next });
@@ -41,7 +43,10 @@
       toast.success('Password changed. Your other sessions were signed out.');
       loadSessions();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
+      if (err instanceof ApiError && err.status === 422) {
+        errors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      }
       else toast.error(err.message);
     } finally {
       busy = false;

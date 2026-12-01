@@ -20,11 +20,34 @@
     mq.addEventListener('change', sync);
     return () => mq.removeEventListener('change', sync);
   });
+
+  // Opening the drawer moves focus into it; closing returns focus to the opener.
+  /** @type {HTMLElement} */ let side = $state();
+  let opener = null;
+  $effect(() => {
+    if (!mobile) return;
+    if (ui.mobileNavOpen) {
+      opener = document.activeElement;
+      queueMicrotask(() => side?.querySelector('a')?.focus());
+    } else if (opener?.isConnected) {
+      opener.focus();
+      opener = null;
+    }
+  });
+
+  function onKeydown(e) {
+    if (e.key === 'Escape' && mobile && ui.mobileNavOpen) {
+      e.preventDefault();
+      ui.mobileNavOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <a class="skip" href="#main" data-native>Skip to content</a>
 <div class="shell" class:collapsed={ui.sidebarCollapsed}>
-  <div class="side" inert={mobile && !ui.mobileNavOpen}>
+  <div class="side" bind:this={side} inert={mobile && !ui.mobileNavOpen}>
     <Sidebar />
   </div>
   {#if mobile && ui.mobileNavOpen}
@@ -75,7 +98,7 @@
   .scrim {
     position: fixed;
     inset: 0;
-    z-index: calc(var(--z-sidebar) - 1);
+    z-index: calc(var(--z-topbar) + 1);
     border: 0;
     background: var(--scrim);
     animation: fade var(--dur-2) var(--ease-out);
@@ -91,7 +114,7 @@
     }
     .side {
       position: fixed;
-      z-index: var(--z-sidebar);
+      z-index: calc(var(--z-topbar) + 2);
     }
   }
 </style>

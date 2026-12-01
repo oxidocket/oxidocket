@@ -10,7 +10,7 @@
   import JsonView from './explorer/JsonView.svelte';
   import TryIt from './explorer/TryIt.svelte';
   import { BASE } from '../lib/api.js';
-  import { rank } from '../lib/fuzzy.js';
+  import { filterList } from '../lib/fuzzy.js';
   import { exampleFor, groupByTag, operations, refName } from '../lib/openapi.js';
   import { loadOpenApi } from '../lib/openapiDoc.js';
   import { navigate } from '../state/nav.svelte.js';
@@ -39,7 +39,7 @@
   $effect(() => load());
 
   const ops = $derived(doc ? operations(doc) : []);
-  const filtered = $derived(filter.trim() ? rank(filter, ops, (o) => `${o.method} ${o.apiPath}`, (o) => `${o.summary} ${o.id} ${o.tag}`).map((r) => r.item) : ops);
+  const filtered = $derived(filterList(filter, ops, (o) => `${o.method} ${o.apiPath} ${o.id}`, (o) => `${o.summary} ${o.tag}`));
   const groups = $derived(doc ? groupByTag(doc, filtered) : []);
   const selected = $derived(ops.find((o) => o.id === params.op) ?? null);
   const responses = $derived(selected ? Object.entries(selected.responses) : []);
@@ -51,6 +51,10 @@
 
   function onFilterKey(e) {
     if (e.key === 'Enter' && filtered[0]) navigate(`/explorer/${encodeURIComponent(filtered[0].id)}`);
+    else if (e.key === 'Escape' && filter) {
+      e.stopPropagation();
+      filter = '';
+    }
   }
 
   const schemaOf = (content) => content?.['application/json']?.schema ?? content?.['application/problem+json']?.schema;

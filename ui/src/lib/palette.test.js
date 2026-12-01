@@ -41,6 +41,12 @@ describe('searchCommands', () => {
     expect(withRecent.indexOf('project-2')).toBeLessThan(withoutRecent.indexOf('project-2'));
   });
 
+  it('applies per-command weights so app actions beat raw endpoints', () => {
+    const withApi = [...cmds, { id: 'api-1', title: 'GET /me/tokens', group: 'API', weight: -3 }];
+    const ids = searchCommands('tok', withApi, [])[0].items.map((i) => i.command.id);
+    expect(ids.indexOf('new-token')).toBeLessThan(ids.indexOf('api-1'));
+  });
+
   it('returns no sections when nothing matches', () => {
     expect(searchCommands('zzzz', cmds, [])).toEqual([]);
   });

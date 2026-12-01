@@ -78,6 +78,7 @@
     }
   }
 
+  const REASONS = { 200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No Content', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 409: 'Conflict', 422: 'Unprocessable Content', 429: 'Too Many Requests', 500: 'Internal Server Error', 503: 'Service Unavailable' };
   const tone = (s) => (s >= 200 && s < 300 ? 'accent' : s >= 500 || s === 0 ? 'danger' : s >= 400 ? 'warn' : 'info');
 </script>
 
@@ -119,7 +120,7 @@
   {#if response}
     <div class="response" aria-live="polite">
       <div class="status">
-        <Lozenge tone={tone(response.status)}>{response.status || 'Error'} {response.statusText}</Lozenge>
+        <Lozenge tone={tone(response.status)}>{response.status || 'Error'} {response.statusText || REASONS[response.status] || ''}</Lozenge>
         <span class="muted">{response.ms} ms</span>
         {#if response.text}<span class="muted">{new Blob([response.text]).size.toLocaleString()} bytes</span>{/if}
         <span class="grow"></span>

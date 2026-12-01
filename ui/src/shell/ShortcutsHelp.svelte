@@ -21,7 +21,7 @@
   });
 </script>
 
-<Dialog bind:open={ui.helpOpen} title="Keyboard shortcuts" description="Shortcuts work anywhere except while typing in a field. ⌘K and Ctrl-K always work." size="lg">
+<Dialog bind:open={ui.helpOpen} title="Keyboard shortcuts" description="Shortcuts work anywhere except while typing in a field. The command palette shortcut works everywhere." size="lg">
   <div class="grid">
     {#each groups as [group, cmds] (group)}
       <section>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { score, rank, highlight } from './fuzzy.js';
+import { score, rank, highlight, filterList } from './fuzzy.js';
 
 describe('score', () => {
   it('returns null when the query is not a subsequence', () => {
@@ -64,6 +64,24 @@ describe('rank', () => {
 
   it('preserves input order for an empty query', () => {
     expect(rank('', items, (i) => i.title).map((x) => x.item)).toEqual(items);
+  });
+});
+
+describe('filterList', () => {
+  const projects = [
+    { name: 'Platform', key: 'PLAT', desc: 'Kubernetes and CI' },
+    { name: 'Payments', key: 'PAY', desc: 'Checkout and billing' },
+    { name: 'Security', key: 'SEC', desc: 'Audits, pentest findings and hardening' },
+  ];
+  const run = (q) => filterList(q, projects, (p) => `${p.name} ${p.key}`, (p) => p.desc).map((p) => p.key);
+
+  it('fuzzy-matches the primary text but only substring-matches the rest', () => {
+    expect(run('pla')).toEqual(['PLAT']);
+    expect(run('pa')).toEqual(['PAY', 'PLAT']);
+    expect(run('billing')).toEqual(['PAY']);
+  });
+  it('returns everything for an empty query', () => {
+    expect(run(' ')).toEqual(['PLAT', 'PAY', 'SEC']);
   });
 });
 

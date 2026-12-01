@@ -8,7 +8,7 @@
   import Skeleton from '../components/Skeleton.svelte';
   import ProjectSwatch from '../components/ProjectSwatch.svelte';
   import CreateProjectDialog from './projects/CreateProjectDialog.svelte';
-  import { rank } from '../lib/fuzzy.js';
+  import { filterList } from '../lib/fuzzy.js';
   import { relativeTime } from '../lib/format.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
@@ -37,7 +37,7 @@
   const visible = $derived.by(() => {
     const pool = projects.items.filter((p) => showArchived || !p.is_archived);
     if (!filter.trim()) return pool;
-    return rank(filter, pool, (p) => p.name, (p) => `${p.key} ${p.description ?? ''} ${p.lead?.display_name ?? ''}`).map((r) => r.item);
+    return filterList(filter, pool, (p) => `${p.name} ${p.key}`, (p) => `${p.description ?? ''} ${p.lead?.display_name ?? ''}`);
   });
 
   function onRowClick(e, p) {
@@ -76,12 +76,12 @@
     <div class="toolbar">
       <div class="search">
         <Icon name="search" size={16} />
-        <Input bind:value={filter} label="Filter projects" hideLabel placeholder="Filter by name, key or lead" type="search" />
+        <Input bind:value={filter} label="Filter projects" hideLabel placeholder="Filter by name, key or lead" type="search" onkeydown={(e) => e.key === 'Escape' && filter && (e.stopPropagation(), (filter = ''))} />
       </div>
       {#if archivedCount}
         <label class="toggle"><input type="checkbox" bind:checked={showArchived} /> Show archived ({archivedCount})</label>
       {/if}
-      <span class="count" aria-live="polite">{visible.length} {visible.length === 1 ? 'project' : 'projects'}</span>
+      <span class="count" aria-live="polite">{#if projects.status === 'ready'}{visible.length} {visible.length === 1 ? 'project' : 'projects'}{/if}</span>
     </div>
 
     <div class="panel table-wrap">
@@ -169,7 +169,7 @@
     pointer-events: none;
     z-index: 1;
   }
-  .search :global(input) {
+  .search :global(input.control) {
     padding-left: 32px;
   }
   .toggle {

@@ -93,6 +93,26 @@ export function rank(query, items, primary, secondary) {
   return out.sort((a, b) => b.score - a.score || a.order - b.order);
 }
 
+/**
+ * Filter a visible list: fuzzy on the primary text (names, keys), plain
+ * substring on secondary text (descriptions), where fuzzy matching is noise.
+ * Fuzzy hits come first, best first; substring-only hits keep input order.
+ * @template T
+ * @param {string} query
+ * @param {T[]} items
+ * @param {(item: T) => string} primary
+ * @param {(item: T) => string} [secondary]
+ * @returns {T[]}
+ */
+export function filterList(query, items, primary, secondary) {
+  const q = query.trim().toLowerCase();
+  if (!q) return items;
+  const fuzzy = rank(q, items, primary).map((r) => r.item);
+  const hit = new Set(fuzzy);
+  const rest = items.filter((it) => !hit.has(it) && (secondary?.(it) ?? '').toLowerCase().includes(q));
+  return [...fuzzy, ...rest];
+}
+
 /** Split text into runs for rendering highlighted matches. */
 export function highlight(text, indices) {
   const set = new Set(indices);

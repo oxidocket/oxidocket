@@ -24,7 +24,8 @@ export async function loadSession() {
   try {
     adopt(await api.get('/me', { auth: false }));
   } catch (e) {
-    session.status = e instanceof ApiError && (e.status === 401 || e.status === 403) ? 'anon' : 'unreachable';
+    // 404: the server answered but has no /me (identity API not deployed); offer sign-in.
+    session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
   }
 }
 
@@ -49,16 +50,36 @@ export async function logout() {
   }
 }
 
-/** Merge into the user's free-form preferences and save them (PUT replaces the whole object). */
-export async function savePrefs(patch) {
-  const previous = session.prefs;
-  session.prefs = { ...previous, ...patch };
-  if (session.status !== 'authed') return;
-  try {
-    session.prefs = (await api.put('/me/preferences', session.prefs)) ?? session.prefs;
-  } catch (e) {
-    toast.error(`Preferences weren't saved: ${e.message}`);
+// PUT replaces the whole object, so saves are serialised: one request in
+// flight, and changes made meanwhile go out in a single follow-up PUT. Local
+// state is the source of truth; responses never overwrite newer local edits.
+let saving = null;
+let dirty = false;
+
+async function flushPrefs() {
+  if (saving) {
+    dirty = true;
+    return saving;
   }
+  saving = (async () => {
+    do {
+      dirty = false;
+      try {
+        await api.put('/me/preferences', $state.snapshot(session.prefs));
+      } catch (e) {
+        toast.error(`Preferences weren't saved: ${e.message}`);
+        dirty = false;
+      }
+    } while (dirty && session.status === 'authed');
+  })().finally(() => (saving = null));
+  return saving;
+}
+
+/** Merge into the user's free-form preferences and save them. */
+export function savePrefs(patch) {
+  session.prefs = { ...session.prefs, ...patch };
+  if (session.status !== 'authed') return Promise.resolve();
+  return flushPrefs();
 }
 
 export function updateUser(me) {

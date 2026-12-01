@@ -231,7 +231,7 @@
   .pw {
     position: relative;
   }
-  .pw :global(input) {
+  .pw :global(input.control) {
     padding-right: 40px;
   }
   .reveal {
