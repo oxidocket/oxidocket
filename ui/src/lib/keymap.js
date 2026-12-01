@@ -84,6 +84,21 @@ export function createKeymap(bindings, { isMac = false, timeout = 1000, now = ()
   return { handle, bindings };
 }
 
+/**
+ * Bindings that can never fire because a shorter one is a prefix of them
+ * (`c` swallows `c p`), or that are bound twice. Returns `[shorter, longer]` pairs.
+ * @param {Array<{ keys: string }>} bindings
+ */
+export function findPrefixConflicts(bindings) {
+  const norm = bindings.map((b) => ({ b, seq: parseBinding(b.keys).map((c) => `${c.mod}${c.shift}${c.alt}:${c.key}`) }));
+  const out = [];
+  for (const x of norm)
+    for (const y of norm)
+      if (x !== y && x.seq.length <= y.seq.length && x.seq.every((k, i) => k === y.seq[i]) && (x.seq.length < y.seq.length || norm.indexOf(x) < norm.indexOf(y)))
+        out.push([x.b.keys, y.b.keys]);
+  return out;
+}
+
 const LABELS = { escape: 'Esc', enter: '↵', arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→', ' ': 'Space' };
 
 /** Display labels: one array of key caps per step of the sequence. */

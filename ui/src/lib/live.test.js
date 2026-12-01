@@ -35,8 +35,8 @@ function fakeServer() {
       send(event, data) {
         controller.enqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       },
-      event(topic, kind, data) {
-        this.send(kind, { topic, kind, data });
+      event(topic, kind, data, id) {
+        this.send(kind, { id, topic, kind, data });
       },
       end() {
         controller.close();
@@ -92,7 +92,7 @@ describe('createLive', () => {
     c.event('issue:i1', 'issue.updated', { id: 'i1', fields: ['status'] });
     await flush();
     expect(live.status).toBe('live');
-    expect(a).toHaveBeenCalledWith({ topic: 'project:p1', kind: 'issue.updated', data: { id: 'i1', fields: ['status'] } });
+    expect(a).toHaveBeenCalledWith(expect.objectContaining({ id: null, topic: 'project:p1', kind: 'issue.updated', data: { id: 'i1', fields: ['status'] } }));
     expect(a).toHaveBeenCalledTimes(1);
     expect(b).toHaveBeenCalledTimes(1);
   });
@@ -103,10 +103,26 @@ describe('createLive', () => {
     await flush();
     const c = srv.last();
     c.send('ready', {});
-    c.event('issue:i1', 'comment.created', { id: 'c1' });
-    c.event('project:p1', 'comment.created', { id: 'c1' });
+    c.event('issue:i1', 'comment.created', { id: 'c1' }, 'ev-1');
+    c.event('project:p1', 'comment.created', { id: 'c1' }, 'ev-1');
     await flush();
     expect(h).toHaveBeenCalledTimes(1);
+    expect(h.mock.calls[0][0].id).toBe('ev-1');
+  });
+
+  it('delivers two identical changes in a row: they are different events', async () => {
+    const h = vi.fn();
+    live.subscribe(['project:p1'], h);
+    await flush();
+    const c = srv.last();
+    c.send('ready', {});
+    const change = { id: 'i1', key: 'OXI-1', fields: ['priority'], actor_id: 'ada' };
+    c.event('project:p1', 'issue.updated', change, 'ev-1');
+    c.event('project:p1', 'issue.updated', change, 'ev-2');
+    c.event('project:p1', 'issue.updated', change);
+    c.event('project:p1', 'issue.updated', change);
+    await flush();
+    expect(h).toHaveBeenCalledTimes(4);
   });
 
   it('switches topics without a gap: the old stream closes only when the new one is ready', async () => {
@@ -201,6 +217,34 @@ describe('createLive', () => {
     expect(srv.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('after a revoke, resyncs everyone once a topic change brings it back', async () => {
+    const list = vi.fn();
+    live.subscribe(['project:p1'], list);
+    const stopDetail = live.subscribe(['issue:i1'], () => {});
+    await flush();
+    srv.last().send('ready', {});
+    srv.last().send('revoked', { reason: 'issue deleted' });
+    await flush();
+    stopDetail(); // the detail view drops the deleted issue's topic
+    await flush();
+    expect(srv.last().topics).toBe('project:p1');
+    srv.last().send('ready', {});
+    await flush();
+    expect(live.status).toBe('live');
+    expect(list).toHaveBeenCalledWith({ kind: 'resync' });
+  });
+
+  it('stops instead of retrying when a topic is refused at connect', async () => {
+    const h = vi.fn();
+    srv.fetch.nextStatus = 404;
+    live.subscribe(['issue:gone'], h);
+    await flush();
+    expect(live.status).toBe('revoked');
+    expect(h).toHaveBeenCalledWith({ kind: 'revoked', data: { status: 404 } });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(srv.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('stops and reports a 401 as a lost session', async () => {
     const onUnauthorized = vi.fn();
     live.close();
@@ -211,6 +255,21 @@ describe('createLive', () => {
     expect(onUnauthorized).toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60000);
     expect(srv.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes after signing in again, and resyncs', async () => {
+    const h = vi.fn();
+    srv.fetch.nextStatus = 401;
+    live.subscribe(['project:p1'], h);
+    await flush();
+    expect(live.status).toBe('revoked');
+    live.resume();
+    await flush();
+    expect(srv.fetch).toHaveBeenCalledTimes(2);
+    srv.last().send('ready', {});
+    await flush();
+    expect(live.status).toBe('live');
+    expect(h).toHaveBeenCalledWith({ kind: 'resync' });
   });
 
   it('closes the stream when nobody listens', async () => {

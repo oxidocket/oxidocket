@@ -515,19 +515,11 @@ pub async fn move_card(
         fields.push("rank");
     }
     if !fields.is_empty() {
-        if !issue_fields.is_empty() {
-            let data = issues::updated_data(&issue, &issue_fields);
-            events
-                .publish(
-                    &mut *conn,
-                    &Event::new(issue_topic(issue_id), "issue.updated", data),
-                )
-                .await?;
-        }
-        publish(
-            conn,
-            events,
-            project_id,
+        // One event, re-addressed: the project and the issue both hear the
+        // board move (same id, kind and data), so a client following both
+        // topics handles it once.
+        let moved = Event::new(
+            crate::work::project_topic(project_id),
             "board.card_moved",
             json!({
                 "board_id": board_id,
@@ -548,8 +540,11 @@ pub async fn move_card(
                 "wip_overridden": overridden,
                 "wip_over": wip_warning.is_some(),
             }),
-        )
-        .await?;
+        );
+        events.publish(&mut *conn, &moved).await?;
+        events
+            .publish(&mut *conn, &moved.on_topic(issue_topic(issue_id)))
+            .await?;
     }
     Ok(Moved {
         card: after,

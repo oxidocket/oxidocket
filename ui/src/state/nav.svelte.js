@@ -11,17 +11,17 @@ export const nav = $state({
 });
 
 /** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
-export const page = $state({ title: '' });
+export const page = $state({ title: '', /** the project a screen belongs to, by name */ project: '' });
 
 const router = createRouter(routes, {
   onChange: (loc) => {
-    if (loc.path !== nav.path) page.title = '';
+    if (loc.path !== nav.path) page.title = page.project = '';
     Object.assign(nav, loc);
   },
   guard: (href) => leaveGuard?.(href) ?? true,
 });
 
-/** @param {string} href @param {{ replace?: boolean }} [opts] */
+/** @param {string} href @param {{ replace?: boolean, scroll?: boolean }} [opts] */
 export const navigate = (href, opts) => router.navigate(href, opts);
 export const startRouter = () => router.start();
 

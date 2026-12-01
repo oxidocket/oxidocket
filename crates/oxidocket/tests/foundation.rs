@@ -105,6 +105,80 @@ async fn sessions_authenticate_and_unsafe_methods_require_csrf_header(pool: PgPo
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn session_writes_from_a_page_showing_another_user_are_refused(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let bob = app.user("bob").await;
+    // The browser's cookie now belongs to Bob, but a stale tab still shows Alice.
+    let cookie = app.session(&bob).await;
+    let job = |owner| {
+        let db = app.db().clone();
+        async move {
+            jobs::enqueue(&db, "noop", json!({}), Some(owner))
+                .await
+                .unwrap()
+        }
+    };
+    let header = oxidocket::auth::DISPLAYED_USER_HEADER;
+
+    let stale = job(bob.id).await;
+    let res = app
+        .post(&format!("/api/v1/jobs/{stale}/cancel"))
+        .session(&cookie)
+        .header(header, &alice.id.to_string())
+        .send()
+        .await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "identity_changed");
+    assert!(
+        res.header("content-type")
+            .is_some_and(|t| t.starts_with("application/problem+json"))
+    );
+    // Nothing happened: the job is still pending and can be cancelled properly.
+    let res = app
+        .post(&format!("/api/v1/jobs/{stale}/cancel"))
+        .session(&cookie)
+        .header(header, &bob.id.to_string())
+        .send()
+        .await;
+    res.assert_status(200);
+
+    // Without the header (other clients), writes go through as before.
+    let plain = job(bob.id).await;
+    app.post(&format!("/api/v1/jobs/{plain}/cancel"))
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+
+    // Reads are never refused, whatever the page shows.
+    app.get(&format!("/api/v1/jobs/{plain}"))
+        .session(&cookie)
+        .header(header, &alice.id.to_string())
+        .send()
+        .await
+        .assert_status(200);
+
+    // API tokens name their user themselves: the header doesn't apply.
+    let by_token = job(bob.id).await;
+    app.post(&format!("/api/v1/jobs/{by_token}/cancel"))
+        .token(&bob)
+        .header(header, &alice.id.to_string())
+        .send()
+        .await
+        .assert_status(200);
+
+    // A value that isn't a user id is a mismatch too.
+    let garbage = job(bob.id).await;
+    app.post(&format!("/api/v1/jobs/{garbage}/cancel"))
+        .session(&cookie)
+        .header(header, "not-a-uuid")
+        .send()
+        .await
+        .assert_status(409);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn read_only_tokens_cannot_mutate(pool: PgPool) {
     let app = TestApp::new(pool);
     let reader = app.user_with_scopes("reader", &["read"]).await;

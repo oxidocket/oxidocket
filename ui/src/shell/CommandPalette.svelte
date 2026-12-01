@@ -12,6 +12,7 @@
   import { navigate } from '../state/nav.svelte.js';
   import { ui } from '../state/ui.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
+  import { issueJumpCommand } from '../issues/jump.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
@@ -31,7 +32,12 @@
     }
   }
 
-  const sections = $derived(searchCommands(query, paletteCommands(apiCommands), recents));
+  // Typing an issue key (OXI-42, or just 42 inside a project) offers it first.
+  const jump = $derived(issueJumpCommand(query));
+  const sections = $derived([
+    ...(jump ? [{ group: 'Issue', items: [{ command: jump, indices: [] }] }] : []),
+    ...searchCommands(query, paletteCommands(apiCommands), recents),
+  ]);
   const flat = $derived(sections.flatMap((s) => s.items));
 
   $effect(() => {
@@ -71,7 +77,7 @@
   function run(item) {
     if (!item) return;
     ui.paletteOpen = false;
-    recents = pushRecent(recents, item.command.id);
+    if (!item.command.transient) recents = pushRecent(recents, item.command.id);
     try {
       localStorage.setItem(RECENTS_KEY, JSON.stringify(recents));
     } catch {

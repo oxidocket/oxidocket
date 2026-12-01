@@ -1,0 +1,160 @@
+// Everything about a project that issue screens need besides the issues:
+// the project itself, its statuses and transitions, issue types and members.
+// One instance per project key, shared and kept fresh over SSE while any
+// screen follows it.
+import { api } from '../lib/api.js';
+import { live } from './live.svelte.js';
+import { session } from './session.svelte.js';
+import { loadProjects } from './projects.svelte.js';
+import { writesPaused } from './instance.svelte.js';
+
+const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
+
+class ProjectMeta {
+  key = '';
+  project = $state.raw(null);
+  statuses = $state.raw([]);
+  transitions = $state.raw([]);
+  restricted = $state(false);
+  types = $state.raw([]);
+  members = $state.raw([]);
+  /** @type {'idle'|'loading'|'ready'|'missing'|'error'} */
+  status = $state('idle');
+  error = $state('');
+
+  // Getters, not $derived: instances are cached across screens, and a
+  // $derived would belong to whichever component first created the instance
+  // (going inert, and retaining that screen, once it unmounts).
+  get role() {
+    return this.project?.my_role ?? null;
+  }
+  /** Members and admins edit issues; nobody edits an archived project, or while writes are paused. */
+  get canEdit() {
+    return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !writesPaused();
+  }
+  /** Allowed to contribute (members, admins; not archived), even while writes are paused. */
+  get canContribute() {
+    return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member;
+  }
+  get isAdmin() {
+    return this.role === 'admin';
+  }
+  /** Assignees must be active members or admins of the project. */
+  get assignable() {
+    const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
+    // Instance admins edit every project without being members.
+    const me = session.user;
+    if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
+    return users;
+  }
+
+  #loading = null;
+  #followers = 0;
+  #unsubscribe = null;
+
+  constructor(key) {
+    this.key = key;
+  }
+
+  load({ force = false } = {}) {
+    if (this.#loading) return this.#loading;
+    if (this.status === 'ready' && !force) return Promise.resolve();
+    if (this.status !== 'ready') this.status = 'loading';
+    const k = encodeURIComponent(this.key);
+    this.#loading = Promise.all([
+      api.get(`/projects/${k}`),
+      api.get(`/projects/${k}/workflow`),
+      api.get(`/projects/${k}/issue-types`),
+      api.get(`/projects/${k}/members`),
+    ])
+      .then(([project, workflow, types, members]) => {
+        this.project = project;
+        this.#adoptWorkflow(workflow);
+        this.types = types;
+        this.members = members;
+        this.status = 'ready';
+        this.error = '';
+        this.ensureSubscribed();
+      })
+      .catch((e) => {
+        // Signed out underneath us: keep showing what we have while the user
+        // signs in again (shell/ReauthDialog); a resync reloads afterwards.
+        if (e?.status === 401 && this.status === 'ready') return;
+        this.status = e?.status === 404 ? 'missing' : 'error';
+        // Gone or no longer visible: the sidebar should forget it too.
+        if (e?.status === 404) loadProjects({ force: true });
+        this.error = e?.message ?? '';
+      })
+      .finally(() => (this.#loading = null));
+    return this.#loading;
+  }
+
+  #adoptWorkflow(w) {
+    this.statuses = [...w.statuses].sort((a, b) => a.position - b.position);
+    this.transitions = w.transitions;
+    this.restricted = w.restricted;
+  }
+
+  async reloadWorkflow() {
+    this.#adoptWorkflow(await api.get(`/projects/${encodeURIComponent(this.key)}/workflow`));
+  }
+  async reloadTypes() {
+    this.types = await api.get(`/projects/${encodeURIComponent(this.key)}/issue-types`);
+  }
+  async reloadMembers() {
+    this.members = await api.get(`/projects/${encodeURIComponent(this.key)}/members`);
+  }
+  async reloadProject() {
+    this.project = await api.get(`/projects/${encodeURIComponent(this.key)}`);
+  }
+
+  /** Statuses an issue in `fromId` may move to (itself included). */
+  targets(fromId) {
+    if (!this.restricted) return this.statuses;
+    const ok = new Set(this.transitions.filter((t) => t.from_status_id === fromId).map((t) => t.to_status_id));
+    return this.statuses.filter((s) => s.id === fromId || ok.has(s.id));
+  }
+
+  /** A user reference by id: a member, or yourself. */
+  user(id) {
+    if (!id) return null;
+    if (session.user?.id === id) return session.user;
+    return this.members.find((m) => m.user.id === id)?.user ?? null;
+  }
+
+  /** Keep this project's settings fresh while at least one screen follows it. */
+  follow() {
+    if (this.#followers++ === 0 && this.project) this.#subscribe();
+    return () => {
+      if (--this.#followers === 0) {
+        this.#unsubscribe?.();
+        this.#unsubscribe = null;
+      }
+    };
+  }
+
+  #subscribe() {
+    this.#unsubscribe = live.subscribe([`project:${this.project.id}`], (ev) => {
+      const kind = ev.kind;
+      if (kind === 'resync' || kind === 'revoked') this.load({ force: true });
+      else if (kind.startsWith('status.') || kind === 'workflow.updated') this.reloadWorkflow().catch(() => {});
+      else if (kind.startsWith('member.')) this.reloadMembers().then(() => this.reloadProject()).catch(() => {});
+      else if (kind.startsWith('issue_type.') || kind.startsWith('type.')) this.reloadTypes().catch(() => {});
+      else if (kind === 'project.updated') this.reloadProject().catch(() => {});
+    });
+  }
+
+  /** Call once `project` is known (after load) if follow() came first. */
+  ensureSubscribed() {
+    if (this.#followers > 0 && !this.#unsubscribe && this.project) this.#subscribe();
+  }
+}
+
+const cache = new Map();
+
+/** The shared metadata for a project key (case-insensitive). Call `.load()`. */
+export function projectMeta(key) {
+  const k = String(key).toUpperCase();
+  if (!cache.has(k)) cache.set(k, new ProjectMeta(k));
+  return cache.get(k);
+}

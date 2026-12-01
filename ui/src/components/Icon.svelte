@@ -1,8 +1,9 @@
 <script>
   import { icons } from './icons.js';
 
-  /** @type {{ name: keyof typeof icons, size?: number, label?: string, class?: string }} */
-  let { name, size = 18, label, class: cls = '' } = $props();
+  /** `fallback` is drawn when `name` is unknown (names that come from the API, like issue-type icons). */
+  /** @type {{ name: keyof typeof icons | string, fallback?: string, size?: number, label?: string, class?: string }} */
+  let { name, fallback = 'dot', size = 18, label, class: cls = '' } = $props();
 </script>
 
 <svg
@@ -20,7 +21,7 @@
   aria-hidden={label ? undefined : 'true'}
   focusable="false"
 >
-  {@html icons[name] ?? ''}
+  {@html Object.hasOwn(icons, name) ? icons[name] : (icons[fallback] ?? '')}
 </svg>
 
 <style>

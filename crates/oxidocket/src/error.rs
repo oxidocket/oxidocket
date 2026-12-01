@@ -29,6 +29,10 @@ pub enum ApiError {
     /// Field-level validation failures: field name -> messages.
     #[error("validation failed")]
     Validation(BTreeMap<String, Vec<String>>),
+    /// The session belongs to someone other than the user the client shows
+    /// (`X-Oxidocket-User`): another tab switched accounts. Nothing was done.
+    #[error("this browser is now signed in as a different user; reload to continue")]
+    IdentityChanged,
     #[error("too many requests")]
     RateLimited,
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
@@ -61,7 +65,7 @@ impl ApiError {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::IdentityChanged => StatusCode::CONFLICT,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -76,6 +80,7 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::IdentityChanged => "identity_changed",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
             Self::RateLimited => "rate_limited",
