@@ -1,6 +1,8 @@
 <script>
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';
+  import NewPassword from '../../components/NewPassword.svelte';
+  import { DEFAULT_MIN_LENGTH, newPasswordErrors, passwordPolicy } from '../../lib/password.js';
   import Icon from '../../components/Icon.svelte';
   import Lozenge from '../../components/Lozenge.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
@@ -13,7 +15,11 @@
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
-  const MIN = 12;
+  // The server's minimum (until it answers, the usual default).
+  let MIN = $state(DEFAULT_MIN_LENGTH);
+  $effect(() => {
+    passwordPolicy().then((p) => (MIN = p.minLength));
+  });
   const managed = $derived(session.user?.auth_source && session.user.auth_source !== 'local');
 
   // ---- password
@@ -24,19 +30,10 @@
   let errors = $state({});
   let busy = $state(false);
 
-  const strength = $derived.by(() => {
-    if (!next) return 0;
-    const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^\w\s]/, /\s/].filter((r) => r.test(next)).length;
-    return Math.min(4, (next.length >= MIN ? 2 : next.length >= 8 ? 1 : 0) + (next.length >= 20 ? 1 : 0) + (classes >= 3 ? 1 : 0));
-  });
-  const STRENGTH = ['', 'Too short', 'Okay', 'Strong', 'Excellent'];
-
   async function changePassword(e) {
     e.preventDefault();
     const formEl = e.currentTarget;
-    errors = {};
-    if (next.length < MIN) errors.new_password = [`Use at least ${MIN} characters.`];
-    if (confirm !== next) errors.confirm = ['The passwords don’t match.'];
+    errors = newPasswordErrors(next, confirm, MIN);
     if (!current) errors.current_password = ['Enter your current password.'];
     if (Object.keys(errors).length) return focusFirstInvalid(formEl);
     busy = true;
@@ -98,16 +95,7 @@
       <input type="text" name="username" autocomplete="username" value={session.user?.username ?? ''} hidden readonly />
       <div class="grid">
         <Input label="Current password" type="password" bind:value={current} error={errors.current_password} autocomplete="current-password" class="span" />
-        <div>
-          <Input label="New password" type="password" bind:value={next} error={errors.new_password} autocomplete="new-password" hint="At least {MIN} characters. A passphrase works well." />
-          {#if next}
-            <div class="strength" data-level={strength} aria-live="polite">
-              <div class="bars" aria-hidden="true">{#each { length: 4 } as _, i}<span class:on={i < strength}></span>{/each}</div>
-              <span>{STRENGTH[strength] || 'Too short'}</span>
-            </div>
-          {/if}
-        </div>
-        <Input label="Confirm new password" type="password" bind:value={confirm} error={errors.confirm} autocomplete="new-password" />
+        <div class="span"><NewPassword bind:value={next} bind:confirm min={MIN} {errors} /></div>
         <label class="check span"><input type="checkbox" bind:checked={revokeTokens} /> Also revoke all my API tokens</label>
       </div>
       <div class="actions">
@@ -178,35 +166,6 @@
   }
   .check input {
     accent-color: var(--accent-solid);
-  }
-  .strength {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-  .bars {
-    display: flex;
-    gap: 3px;
-  }
-  .bars span {
-    width: 22px;
-    height: 4px;
-    border-radius: 2px;
-    background: var(--surface-3);
-    transition: background-color var(--dur-2) var(--ease-out);
-  }
-  [data-level='1'] .on {
-    background: var(--danger);
-  }
-  [data-level='2'] .on {
-    background: var(--warn);
-  }
-  [data-level='3'] .on,
-  [data-level='4'] .on {
-    background: var(--accent);
   }
   .list {
     list-style: none;
