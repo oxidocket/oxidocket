@@ -24,7 +24,7 @@ use super::{
 use crate::{
     coord::events::Events,
     error::{ApiError, ApiResult},
-    work::{FieldErrors, history, issues, lock_project, statuses::StatusCategory},
+    work::{FieldErrors, history, issues, lock_project, rank::Placement, statuses::StatusCategory},
 };
 
 pub const MAX_ISSUES_PER_CALL: usize = 500;
@@ -532,6 +532,38 @@ pub async fn add_issues(
     let n = set_membership(conn, actor, issue_ids, Some(&sprint)).await?;
     scope_event(conn, events, &sprint, "sprint.issues_added", n).await?;
     get(conn, sprint_id).await
+}
+
+/// Resolve `idents` in the board's project and add them to the sprint,
+/// optionally ranking them (in order) before or after another issue, all in
+/// the caller's transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_issues_at(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    board: &Board,
+    sprint_id: Uuid,
+    idents: &[String],
+    before: Option<&str>,
+    after: Option<&str>,
+) -> ApiResult<Sprint> {
+    lock_project(conn, board.project_id).await?;
+    let ids = resolve_issues(conn, board.project_id, idents).await?;
+    let placement = super::moves::anchor(conn, board.project_id, None, before, after).await?;
+    if let Some(Placement::Before(a) | Placement::After(a)) = placement
+        && ids.contains(&a)
+    {
+        return Err(ApiError::invalid(
+            "issues",
+            "the anchor cannot be one of the added issues",
+        ));
+    }
+    let sprint = add_issues(conn, events, actor, sprint_id, &ids).await?;
+    if let Some(p) = placement {
+        super::moves::place_ranks(conn, events, board, &ids, p).await?;
+    }
+    Ok(sprint)
 }
 
 /// Remove issues from an open sprint (back to the backlog).

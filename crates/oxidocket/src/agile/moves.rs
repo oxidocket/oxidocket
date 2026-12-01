@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -98,7 +98,7 @@ pub struct Moved {
 type MakePlacement = fn(Uuid) -> Placement<Uuid>;
 
 /// One of `before`/`after` (or neither), resolved in the project.
-async fn anchor(
+pub async fn anchor(
     conn: &mut PgConnection,
     project_id: Uuid,
     item: Option<Uuid>,
@@ -227,19 +227,20 @@ async fn card(
         .next())
 }
 
-/// Move a card. Runs in the caller's transaction: on any error nothing
+/// Move a card. `oql_ids` is the board's evaluated OQL scope
+/// ([`super::filter::oql_ids`], resolved before the transaction). Runs in the caller's transaction: on any error nothing
 /// changes. Publishes exactly one `board.card_moved` on the project topic
 /// (plus `board.reranked` / `issues.reranked` when neighbours were respaced)
 /// and `issue.updated` on the issue's own topic.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn move_card(
-    db: &PgPool,
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
     role: ProjectRole,
     board_id: Uuid,
     project_key: &str,
+    oql_ids: Option<Vec<Uuid>>,
     req: MoveCard,
 ) -> Result<Moved, MoveError> {
     let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM boards WHERE id = $1")
@@ -249,7 +250,7 @@ pub async fn move_card(
         .ok_or_else(|| ApiError::not_found("board"))?;
     lock_project(conn, project_id).await?;
     let board = super::boards::get(conn, board_id).await?;
-    let (mut scope, _) = Scope::of_board(db, actor, &board).await?;
+    let mut scope = Scope::for_board(&board, oql_ids);
     scope.sprint_ids = view::sprint_scope(conn, &board, req.sprint)
         .await?
         .map(|s| s.iter().map(|s| s.id).collect());

@@ -176,16 +176,31 @@ pub struct Scope {
     pub backlog: Option<bool>,
 }
 
+/// Issues matching a board's OQL scope: `(None, true)` without OQL,
+/// `(None, false)` when OQL cannot be evaluated (no search engine).
+/// Call it before taking locks: the evaluator uses its own connection.
+pub async fn oql_ids(
+    db: &PgPool,
+    user_id: Uuid,
+    board: &super::boards::Board,
+) -> ApiResult<(Option<Vec<Uuid>>, bool)> {
+    let Some(oql) = board.filter_oql.as_deref() else {
+        return Ok((None, true));
+    };
+    match oql_evaluator() {
+        Some(e) => Ok((
+            Some(e.matching(db, user_id, board.project_id, oql).await?),
+            true,
+        )),
+        None => Ok((None, false)),
+    }
+}
+
 impl Scope {
-    /// The scope of a board for `user_id`. Returns the scope and whether the
-    /// board's filter was fully applied (an OQL filter needs an evaluator).
-    pub async fn of_board(
-        db: &PgPool,
-        user_id: Uuid,
-        board: &super::boards::Board,
-    ) -> ApiResult<(Self, bool)> {
+    /// The scope of a board, given its evaluated OQL ids (see [`oql_ids`]).
+    pub fn for_board(board: &super::boards::Board, oql_ids: Option<Vec<Uuid>>) -> Self {
         let f = board.filter.clone().unwrap_or_default();
-        let mut scope = Self {
+        Self {
             project_id: board.project_id,
             type_ids: f.type_ids.clone().filter(|v| !v.is_empty()),
             labels: f.labels.clone().filter(|v| !v.is_empty()),
@@ -193,22 +208,24 @@ impl Scope {
             unassigned: f.unassigned,
             priorities: f.priority_names().filter(|v| !v.is_empty()),
             parent_ids: f.parent_ids.clone().filter(|v| !v.is_empty()),
+            issue_ids: oql_ids,
             rank_board: (board.ordering == super::boards::Ordering::Board).then_some(board.id),
             hide_done_days: (board.kind == super::boards::BoardKind::Kanban)
                 .then_some(board.hide_done_after_days)
                 .flatten(),
             ..Self::default()
-        };
-        let mut applied = true;
-        if let Some(oql) = board.filter_oql.as_deref() {
-            match oql_evaluator() {
-                Some(e) => {
-                    scope.issue_ids = Some(e.matching(db, user_id, board.project_id, oql).await?);
-                }
-                None => applied = false,
-            }
         }
-        Ok((scope, applied))
+    }
+
+    /// The scope of a board for `user_id`, and whether its filter was fully
+    /// applied. Evaluates OQL: call it before acquiring other connections.
+    pub async fn of_board(
+        db: &PgPool,
+        user_id: Uuid,
+        board: &super::boards::Board,
+    ) -> ApiResult<(Self, bool)> {
+        let (ids, applied) = oql_ids(db, user_id, board).await?;
+        Ok((Self::for_board(board, ids), applied))
     }
 }
 

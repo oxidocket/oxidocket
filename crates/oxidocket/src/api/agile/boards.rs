@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     agile::{
         boards::{self, Board, BoardChanges, ColumnSpec, NewBoard},
+        filter,
         moves::{self, MoveCard, MoveError, Moved, RankCards, RankChange, WipViolation},
         sprints::{self, Backlog},
         view::{self, BoardView},
@@ -227,15 +228,17 @@ async fn move_card(
 ) -> Response {
     let run = async {
         let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
+        // OQL is evaluated before the transaction takes the project lock.
+        let (oql, _) = filter::oql_ids(&state.db, user.id, &b.board).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
-            &state.db,
             &mut tx,
             &state.events,
             user.id,
             b.project.role,
             b.board.id,
             &b.project.key,
+            oql,
             body,
         )
         .await?;

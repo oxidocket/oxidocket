@@ -13,7 +13,6 @@ use uuid::Uuid;
 use crate::{
     agile::{
         boards::{self, BoardAccess},
-        moves,
         sprints::{
             self, CompleteSprint, NewSprint, Sprint, SprintChanges, SprintState, StartSprint,
         },
@@ -22,12 +21,11 @@ use crate::{
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
-    work::rank::Placement,
 };
 
 /// Resolve a sprint the caller can see with at least `min` (404 otherwise),
 /// with its board access.
-async fn sprint_access(
+pub(super) async fn sprint_access(
     state: &AppState,
     user: &AuthUser,
     ident: &str,
@@ -227,38 +225,18 @@ async fn add_sprint_issues(
 ) -> ApiResult<Json<Sprint>> {
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
-    crate::work::lock_project(&mut tx, s.project_id).await?;
-    let ids = sprints::resolve_issues(&mut tx, s.project_id, &body.issues).await?;
-    let placement = match (body.before.as_deref(), body.after.as_deref()) {
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(ApiError::invalid(
-                "before",
-                "give at most one of before or after",
-            ));
-        }
-        (before, after) => {
-            let (field, ident) = before.map_or(("after", after), |b| ("before", Some(b)));
-            let anchor = crate::work::issues::resolve_in_project(
-                &mut tx,
-                s.project_id,
-                ident.unwrap_or_default(),
-            )
-            .await?
-            .filter(|a| !ids.contains(a))
-            .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
-            Some(if field == "before" {
-                Placement::Before(anchor)
-            } else {
-                Placement::After(anchor)
-            })
-        }
-    };
-    let sprint = sprints::add_issues(&mut tx, &state.events, user.id, s.id, &ids).await?;
-    if let Some(p) = placement {
-        let board = boards::get(&mut tx, b.board.id).await?;
-        moves::place_ranks(&mut tx, &state.events, &board, &ids, p).await?;
-    }
+    let board = boards::get(&mut tx, b.board.id).await?;
+    let sprint = sprints::add_issues_at(
+        &mut tx,
+        &state.events,
+        user.id,
+        &board,
+        s.id,
+        &body.issues,
+        body.before.as_deref(),
+        body.after.as_deref(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }

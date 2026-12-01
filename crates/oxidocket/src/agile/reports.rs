@@ -452,12 +452,11 @@ impl Range {
 
 /// Issues of the board's (filter) scope, ignoring sprints and done-hiding.
 async fn board_issue_ids(
-    db: &PgPool,
     conn: &mut PgConnection,
-    user_id: Uuid,
     board: &Board,
+    oql_ids: Option<Vec<Uuid>>,
 ) -> ApiResult<Vec<Uuid>> {
-    let (scope, _) = Scope::of_board(db, user_id, board).await?;
+    let scope = Scope::for_board(board, oql_ids);
     let scope = Scope {
         hide_done_days: None,
         rank_board: None,
@@ -498,8 +497,9 @@ pub struct Cfd {
 
 pub async fn cfd(db: &PgPool, user_id: Uuid, board: &Board, range: &Range) -> ApiResult<Cfd> {
     let (from, to) = range.resolve(30)?;
+    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
     let mut conn = db.acquire().await?;
-    let ids = board_issue_ids(db, &mut conn, user_id, board).await?;
+    let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
     let days = dates(from, to);
     // Every current status has a series (zeros included), so charts keep a
@@ -682,8 +682,9 @@ pub async fn cycle_time(
     range: &Range,
 ) -> ApiResult<CycleTime> {
     let (from, to) = range.resolve(90)?;
+    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
     let mut conn = db.acquire().await?;
-    let ids = board_issue_ids(db, &mut conn, user_id, board).await?;
+    let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
     let lo = end_of_day(from) - TimeDelta::days(1) + TimeDelta::microseconds(1);
     let hi = end_of_day(to);

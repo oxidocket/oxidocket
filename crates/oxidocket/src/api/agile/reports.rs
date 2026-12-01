@@ -14,7 +14,6 @@ use crate::{
     agile::{
         boards,
         reports::{self, Cfd, CycleTime, Range, SprintChart, Unit, Velocity},
-        sprints,
     },
     api::body::QueryParams,
     auth::{AuthUser, authz::ProjectRole},
@@ -35,17 +34,9 @@ async fn chart(
     ident: &str,
     unit: Option<Unit>,
 ) -> ApiResult<SprintChart> {
-    let not_found = || ApiError::not_found("sprint");
-    let board_id = sprints::board_of(&state.db, ident)
-        .await?
-        .ok_or_else(not_found)?;
-    match boards::access(&state.db, user, &board_id.to_string(), ProjectRole::Viewer).await {
-        Err(ApiError::NotFound(_)) => return Err(not_found()),
-        other => other?,
-    };
-    let id = Uuid::try_parse(ident).map_err(|_| not_found())?;
+    let (sprint, _) =
+        super::sprints::sprint_access(state, user, ident, ProjectRole::Viewer, false).await?;
     let mut conn = state.db.acquire().await?;
-    let sprint = sprints::get(&mut conn, id).await?;
     reports::sprint_chart(&mut conn, &sprint, unit.unwrap_or_default()).await
 }
 
