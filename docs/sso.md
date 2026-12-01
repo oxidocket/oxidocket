@@ -287,7 +287,13 @@ and a Group list mapper `groups` with full path off.
   form POST (the Origin is checked and the Lax cookie must be present)
   redeems the ticket and sets the session cookie, followed by a 303 into
   the UI. So nobody is signed in silently as an account they did not
-  expect, for example by a leaked AuthnRequest or a planted flow cookie. No cookie is ever
+  expect, for example by a leaked AuthnRequest or a planted flow cookie.
+  The binding is checked *before* the ticket is used up, so a request from
+  another browser can neither sign in nor burn the ticket. **Cancel**
+  (`POST /auth/sso/cancel`) clears the flow cookie and, when the binding
+  matches, deletes the ticket. The page follows `prefers-color-scheme`
+  (the UI's dark and light tokens) and carries the OxiDocket mark inline,
+  so it loads nothing else. No cookie is ever
   set on the cross-site POST response, and the session cookie stays
   `SameSite=Lax`. This works on plain http, too (no `SameSite=None` needed).
 * **CSP `form-action 'self'`.** Logins start with a GET navigation (a link),
