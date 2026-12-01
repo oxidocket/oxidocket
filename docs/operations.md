@@ -1,0 +1,300 @@
+# Operating OxiDocket
+
+This guide covers running OxiDocket after it is installed. See
+[deploy.md](deploy.md) for installation.
+
+- [Configuration reference](#configuration-reference)
+- [Health, probes and graceful shutdown](#health-probes-and-graceful-shutdown)
+- [Metrics](#metrics)
+- [Scaling](#scaling)
+- [Backup and restore](#backup-and-restore)
+- [Upgrading](#upgrading)
+- [Troubleshooting](#troubleshooting)
+
+## Configuration reference
+
+OxiDocket reads all of its configuration from environment variables, so
+there are no config files to manage. Empty values count as unset. An invalid
+value stops the server at startup with a message that names the variable.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OXIDOCKET_DATABASE_URL` | **required** | PostgreSQL URL, for example `postgres://user:pass@host:5432/oxidocket?sslmode=require`. Falls back to `DATABASE_URL`. **Secret.** |
+| `OXIDOCKET_LISTEN` | `0.0.0.0:8080` | Address for the UI, the API and the health probes. |
+| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
+| `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
+| `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
+| `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
+| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
+| `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
+| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed in. **Secret.** |
+| `OXIDOCKET_ALLOW_SIGNUP` | `false` | Lets users register themselves. Accepts `1/true/yes/on` or `0/false/no/off`; when off, administrators create the accounts. Chart: `config.allowSignup`. |
+| `OXIDOCKET_TRUSTED_PROXY_HOPS` | `0` (chart: `1` when `ingress.enabled`) | The number of reverse proxies (ingress controller, load balancer) in front of the pods that append to `X-Forwarded-For`. The client IP is read that many entries from the right; `0` ignores the header. **Set it correctly behind a proxy.** If it is too low, every client appears to share the proxy's IP and the per-IP login limit locks everyone out. If it is too high, clients can spoof their IP. Count one per hop: a cloud load balancer in front of ingress-nginx makes 2. Chart: `config.trustedProxyHops`, where `null` means automatic. |
+| `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed logins allowed per account from one client address within the window (IPv6 clients count per /64). Past this many failures from all addresses together, each further attempt is delayed, from 250 ms doubling up to 4 s. Also the per-address signup limit and the limit on wrong current passwords at `/me/password`. The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
+| `OXIDOCKET_LOGIN_MAX_PER_IP` | `50` | Failed logins allowed per client address (IPv6: per /64) within the window, across all accounts. This depends on `OXIDOCKET_TRUSTED_PROXY_HOPS`. Chart: `config.loginMaxPerIp`. |
+| `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` | `100` | Failed logins per account from all addresses together. At this ceiling the account is **locked** until the window passes; see [Locked-out accounts](#locked-out-accounts). Add it through `extraEnv` in the chart. |
+| `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all login limits. Chart: `config.loginWindowMinutes`. |
+| `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
+| `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
+| `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
+| `OXIDOCKET_SKIP_MIGRATIONS` | unset | `1` skips migrations at startup. Set it when a separate `oxidocket migrate` step runs them, as the Helm migration Job does. |
+| `OXIDOCKET_SECRET_KEY` | unset | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`; any other format stops the server at startup. It encrypts stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and SSO providers cannot be saved until it is set. The chart generates one if you leave it empty. **Never change it once in use**: the stored credentials become unreadable and must be re-entered. Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it, which is safe because nothing could have been encrypted with it. **Secret.** (Read by the SSO feature.) |
+| `OXIDOCKET_FORCE_LOCAL_LOGIN` | unset | Set to `1` or `true` as an emergency override: it turns username/password login back on even if an administrator disabled it, for example when the identity provider is down. Remove it afterwards. Chart: add it through `extraEnv`. (Read by the SSO feature.) |
+| `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
+
+The startup log line prints the effective configuration with secrets redacted.
+
+**CLI**: `oxidocket serve` (the default) · `oxidocket migrate` applies
+migrations and exits · `oxidocket openapi` prints the OpenAPI document ·
+`oxidocket healthcheck` exits 0 when the local server answers `/healthz`.
+
+## Health, probes and graceful shutdown
+
+| Endpoint | Meaning | Used by |
+|----------|---------|---------|
+| `GET /healthz` | The process is up and serving HTTP. It never touches the database. | Liveness and startup probes, `HEALTHCHECK` |
+| `GET /readyz` | The pod can reach PostgreSQL. It returns 503 when it cannot. | Readiness probe |
+
+Shutdown sequence on Kubernetes:
+
+1. The pod is marked terminating and is removed from Service endpoints.
+2. The `preStop` sleep (`preStopSleepSeconds`, 10 s) keeps it serving while
+   kube-proxy and the load balancers catch up.
+3. On SIGTERM, the server stops accepting connections and drains in-flight
+   requests, which time out after 60 s at most. At the same moment the job
+   workers stop claiming new jobs, and the jobs already running are allowed to
+   finish in parallel. Once HTTP has drained, the server waits up to another
+   30 s for those jobs.
+4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (110 s).
+   That covers the worst case of the 10 s sleep, 60 s of HTTP drain and the
+   final 30 s job wait, plus a 10 s margin. If you lower it, keep it above that
+   sum.
+
+A job that is still running at SIGKILL is not lost. It is re-queued when its
+lease expires and retried, which is why job handlers must be idempotent.
+Live-update streams (SSE) end at shutdown. Browsers reconnect an
+`EventSource` stream automatically, and the reconnect lands on another pod.
+
+## Metrics
+
+Prometheus metrics in OpenMetrics text format are served at `/metrics` on a
+**separate listener**: port 9090 in the image and chart. The app port (8080)
+does not serve them, and neither do the Service's `http` port or the
+Ingress. To also require a token, set `OXIDOCKET_METRICS_TOKEN` (chart:
+`metrics.token`, or the `metrics-token` key of your Secret). To disable the
+listener, set `OXIDOCKET_METRICS_LISTEN=off` (chart: `metrics.enabled=false`).
+
+| Metric | Type | Labels | Notes |
+|--------|------|--------|-------|
+| `oxidocket_http_requests_total` | counter | `method`, `route`, `status` | `route` is the matched template (`/api/v1/jobs/{id}`), never the raw path. Requests that match no route are grouped as `<unmatched>`; that includes UI pages served by the SPA fallback. |
+| `oxidocket_http_request_duration_seconds` | histogram | `method`, `route` | Time to response headers. Buckets run from 1 ms to 16 s. |
+| `oxidocket_db_pool_connections` | gauge | `state` = `idle`/`active` | Per pod. |
+| `oxidocket_db_pool_max_connections` | gauge | | Per pod. |
+| `oxidocket_db_up` | gauge | | 0 if the scrape could not query PostgreSQL. |
+| `oxidocket_jobs` | gauge | `status` = `queued`/`running` | Covers the whole cluster, so every pod reports the same value. Aggregate with `max`, not `sum`. |
+| `oxidocket_jobs_oldest_queued_age_seconds` | gauge | | Age of the oldest runnable job across the cluster. Aggregate with `max`. |
+| `oxidocket_build_info` | info | `version` | |
+
+Example queries and alerts:
+
+```promql
+# p95 latency per route
+histogram_quantile(0.95, sum by (le, route) (rate(oxidocket_http_request_duration_seconds_bucket[5m])))
+# 5xx ratio
+sum(rate(oxidocket_http_requests_total{status=~"5.."}[5m])) / sum(rate(oxidocket_http_requests_total[5m]))
+# job backlog is stuck (alert at > 600 for 10m)
+max(oxidocket_jobs_oldest_queued_age_seconds)
+# pool saturation per pod (alert at > 0.9)
+oxidocket_db_pool_connections{state="active"} / oxidocket_db_pool_max_connections
+```
+
+## Scaling
+
+The pods are **stateless**. Sessions, jobs, locks and live-update fan-out all
+go through PostgreSQL, so you scale by adding replicas: set `replicaCount`,
+or enable `autoscaling` (an HPA on CPU, plus memory if you set it).
+
+**Mind the database connection budget.** Each pod opens up to
+`OXIDOCKET_DB_MAX_CONNECTIONS` pooled connections plus one dedicated
+`LISTEN` connection:
+
+```
+max pods × (dbMaxConnections + 1) + migration job (1) + admin/backup headroom (~5)  ≤  max_connections
+```
+
+PostgreSQL's default `max_connections` is 100. With the chart defaults (HPA
+up to 6 pods, 10 connections each) the formula gives 6 × 11 + 1 + 5 = 72,
+which fits. To go beyond that, raise `max_connections` or put PgBouncer in
+transaction mode in front of the database. Note that live updates need
+`LISTEN`, so they need one session-mode connection per pod.
+
+Guidance:
+
+- **2–3 replicas** cover most teams. They give you redundancy across zones,
+  and the PDB plus topology spread keep at least one pod up during node
+  drains.
+- **CPU**: password hashing (Argon2id) makes logins the most CPU-intensive
+  requests. The default request is `100m`; size requests from the real load
+  you observe, because the HPA computes utilization from them.
+- **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
+  concurrent requests and large jobs. The 512 MiB limit leaves headroom for large imports and
+  exports. Adjust it from observed usage (`container_memory_working_set_bytes`).
+- **Background jobs** run on every pod (`OXIDOCKET_WORKERS` each) and are
+  claimed with `SKIP LOCKED`, so more pods means more job throughput. Watch
+  `oxidocket_jobs_oldest_queued_age_seconds`.
+- **PostgreSQL** is the scaling limit. Give it fast storage and enough
+  `shared_buffers`. Add read replicas only once a future release supports
+  them.
+
+## Backup and restore
+
+Your data lives entirely in PostgreSQL. Back up the database together with
+`OXIDOCKET_SECRET_KEY`: stored SSO credentials are encrypted with it and
+cannot be read without it. Use two complementary kinds of
+backup.
+
+### 1. Database backups (disaster recovery)
+
+Prefer your platform's continuous backups with point-in-time recovery:
+managed snapshots, CloudNativePG/pgBackRest or WAL archiving. For a portable
+logical backup:
+
+```sh
+# Backup (custom format, compressed, consistent snapshot)
+pg_dump --format=custom --no-owner --no-privileges \
+  --dbname="$OXIDOCKET_DATABASE_URL" --file="oxidocket-$(date +%F).dump"
+
+```
+
+From inside the cluster, without copying the database URL out of its Secret
+(adjust the Secret name: `oxidocket-secrets` for `existingSecret`, or
+`<release>-oxidocket` when the chart manages it):
+
+```sh
+kubectl -n oxidocket run pgdump --rm -i --restart=Never --quiet \
+  --image=docker.io/library/postgres:17-alpine --overrides='{
+    "spec": {"containers": [{
+      "name": "pgdump", "image": "docker.io/library/postgres:17-alpine", "stdin": true,
+      "command": ["sh", "-c", "pg_dump -Fc --no-owner --no-privileges -d \"$DATABASE_URL\""],
+      "env": [{"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "oxidocket-secrets", "key": "database-url"}}}]
+    }]}}' > "oxidocket-$(date +%F).dump"
+```
+
+If `networkPolicy.egress.restrict` is on, the database must also accept
+connections from this pod.
+
+Restore into an **empty** database while OxiDocket is stopped:
+
+```sh
+kubectl -n oxidocket scale deploy/oxidocket --replicas=0     # (and suspend the HPA if enabled)
+createdb -h DBHOST -U OWNER oxidocket_restored
+pg_restore --no-owner --no-privileges --exit-on-error \
+  --dbname="postgres://OWNER:…@DBHOST:5432/oxidocket_restored" oxidocket-2026-11-30.dump
+# point database-url at the restored database (or rename databases), then:
+kubectl -n oxidocket scale deploy/oxidocket --replicas=2
+```
+
+The dump includes the `_sqlx_migrations` table, so on startup OxiDocket
+applies only the migrations that are newer than the backup. Test your restore
+procedure regularly against a scratch database.
+
+### 2. Application export (portability)
+
+OxiDocket is designed to provide a versioned, documented **export archive**
+of single projects or of the whole instance, through the API. The
+import/export feature owns it; see its documentation once it ships. Its
+contract is a lossless round trip (export → import → export gives identical
+output). Use it to move
+data between instances or versions, to hand a project to another team, or to
+keep a human-readable copy outside PostgreSQL. It complements `pg_dump`
+rather than replacing it, because it is not a point-in-time snapshot of
+sessions, jobs and audit internals.
+
+## Upgrading
+
+OxiDocket follows semantic versioning. Read the release notes before a
+**minor** or **major** upgrade.
+
+1. **Back up** the database (see above). Managed snapshots are fine.
+2. **Upgrade the chart and image together**:
+
+   ```sh
+   helm upgrade oxidocket deploy/helm/oxidocket -n oxidocket -f oxidocket-values.yaml \
+     --set image.tag=0.2.0 --wait --timeout 15m
+   ```
+
+   Helm first runs the **migration Job** as a `pre-upgrade` hook, while the
+   old pods keep serving. If migrations fail, the upgrade stops there and the
+   old version keeps running. Inspect the Job with
+   `kubectl logs job/oxidocket-migrate-<revision>`, then fix the problem and
+   re-run.
+3. The Deployment then rolls out the new pods with `maxUnavailable: 0`. A new
+   pod receives traffic only after `/readyz` passes.
+4. **Verify**: check that `kubectl -n oxidocket rollout status deploy/oxidocket`
+   finishes, that the UI loads, and that `oxidocket_build_info` shows the
+   new version.
+
+**Rollback.** Because migrations run before the rollout, old and new pods
+briefly share the new schema. This model requires each release's migrations
+to stay compatible with the previous release's code (expand/contract), and
+release notes call out any exception. Migrations are never rolled back.
+Instead, `oxidocket serve` and `oxidocket migrate` tolerate migrations
+applied by a newer release (they skip unknown versions rather than
+refusing to start), so the older pods start normally.
+
+- `helm rollback oxidocket <revision>` to the **immediately previous**
+  release is supported, provided the newer release's notes do not flag a
+  contract (destructive) migration.
+- Going back **more than one release**, or across a flagged migration, is
+  not supported: the old code may not understand the schema. Restore the
+  backup from step 1 instead.
+
+**Without Helm**: apply the new `deploy/k8s` manifests. In `app` mode, the
+first new pod migrates and the others wait on the advisory lock. With
+Compose: `podman compose -f deploy/compose.yaml up -d --build`.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---------|-------|
+| Pods never become Ready | `kubectl logs deploy/oxidocket`. A `/readyz` 503 means the database is unreachable: check the `database-url` key, NetworkPolicy egress and `sslmode`. |
+| Install stuck on the hook | `kubectl get jobs` / `kubectl logs job/<release>-oxidocket-migrate-<rev>`. The usual causes are a wrong database URL or missing privileges on the database. |
+| `invalid configuration: …` at startup | The message names the variable; fix its value. |
+| Logged out at random / cookies not sticking | `config.publicUrl` must match the URL users open, and must be `https://` behind TLS. |
+| Live updates stall behind the Ingress | Raise the proxy read timeout (nginx: `proxy-read-timeout: "3600"`) and make sure response buffering is not enabled for `text/event-stream`. |
+| Everyone gets "too many login attempts" at once | All clients share one IP from the server's point of view. Set `OXIDOCKET_TRUSTED_PROXY_HOPS` to the number of proxies in front of the pods (chart: `config.trustedProxyHops`). |
+| `too many connections` | See the connection budget in [Scaling](#scaling). |
+| Metrics scrape gets 401 | The scraper must send `Authorization: Bearer <metrics-token>`. The ServiceMonitor wires this up automatically from the Secret. |
+| One user gets "too many requests" even with the right password | Their account or address is locked out. See [Locked-out accounts](#locked-out-accounts). |
+
+### Locked-out accounts
+
+Failed logins are counted in PostgreSQL, so the limits hold across all pods.
+Every counted failure is written to the audit log as `auth.login_failed`, with
+the client IP and a reason. A blocked attempt returns `429 Too Many Requests`.
+A user can be blocked in two ways:
+
+- **From one address.** After `OXIDOCKET_LOGIN_MAX_PER_USER` (10) failures
+  from one address, logins to that account from that address are blocked for
+  the window (15 minutes). IPv6 clients count per /64. Users elsewhere are not
+  affected.
+- **Everywhere (account lock).** After `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (100)
+  failures from all addresses together, every login to the account is
+  refused, even the right password from a new address, until the oldest
+  failures leave the window. Reaching it takes failures from at least 10
+  addresses (or /64 networks). This lock is a deliberate trade-off: without
+  it, a distributed attacker could guess passwords without limit.
+
+To recover before the window passes, an administrator can:
+
+- unlock the account: `POST /api/v1/users/{id}/unlock` (audited as
+  `user.unlock`), or
+- reset the password: `POST /api/v1/users/{id}/reset-password`. This also
+  clears the lockout, signs out all of the user's sessions and revokes their
+  API tokens.
+
+Reactivating a deactivated account also clears its lockout. A signed-in
+user's password changes have their own limit and are never blocked by
+anonymous failures. If the only administrator is locked out and has no open
+session, wait for the window to pass, or as a last resort clear the lockout
+in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.

@@ -171,7 +171,7 @@ pub async fn activity<'e>(
         .into_iter()
         .map(|r| Activity {
             kind: r.kind,
-            actor: UserRef::from_columns(
+            actor: super::user_ref(
                 r.actor_id,
                 r.actor_username,
                 r.actor_display_name,

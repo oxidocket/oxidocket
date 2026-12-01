@@ -65,7 +65,11 @@ pub async fn destroy(db: &PgPool, raw: &str) -> sqlx::Result<()> {
 }
 
 /// Revoke every session of a user (password change, deactivation).
-pub async fn destroy_all_for_user(db: &PgPool, user_id: Uuid) -> sqlx::Result<u64> {
+/// Takes any executor so callers can revoke inside their own transaction.
+pub async fn destroy_all_for_user<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    user_id: Uuid,
+) -> sqlx::Result<u64> {
     Ok(sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(user_id)
         .execute(db)

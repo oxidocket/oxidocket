@@ -43,7 +43,7 @@ struct Row {
 impl From<Row> for Comment {
     fn from(r: Row) -> Self {
         Self {
-            author: UserRef::from_columns(r.author_id, r.username, r.display_name, r.avatar_url),
+            author: super::user_ref(r.author_id, r.username, r.display_name, r.avatar_url),
             edited: r.updated_at > r.created_at,
             id: r.id,
             issue_id: r.issue_id,

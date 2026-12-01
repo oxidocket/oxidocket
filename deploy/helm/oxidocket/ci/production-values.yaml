@@ -1,0 +1,41 @@
+# CI scenario: production-style install (external DB via existingSecret,
+# Ingress with TLS, autoscaling, ServiceMonitor, restricted egress).
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+config:
+  publicUrl: https://oxidocket.example.com
+  logLevel: info
+secrets:
+  existingSecret: oxidocket-secrets
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: oxidocket.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: oxidocket-tls
+      hosts: [oxidocket.example.com]
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 6
+  targetMemoryUtilizationPercentage: 80
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+networkPolicy:
+  ingress:
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+  egress:
+    restrict: true

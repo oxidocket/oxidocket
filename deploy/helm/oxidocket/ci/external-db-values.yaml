@@ -1,0 +1,9 @@
+# CI scenario: chart-managed Secret with an external database and Redis.
+config:
+  publicUrl: https://pm.example.org
+secrets:
+  databaseUrl: postgres://oxidocket:example@db.example.org:5432/oxidocket
+redis:
+  url: redis://redis.example.org:6379
+metrics:
+  token: example-scrape-token

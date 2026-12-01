@@ -156,13 +156,13 @@ impl From<Row> for Issue {
                 color: r.status_color,
             },
             priority: r.priority,
-            assignee: UserRef::from_columns(
+            assignee: super::user_ref(
                 r.assignee_id,
                 r.assignee_username,
                 r.assignee_display_name,
                 r.assignee_avatar_url,
             ),
-            reporter: UserRef::from_columns(
+            reporter: super::user_ref(
                 r.reporter_id,
                 r.reporter_username,
                 r.reporter_display_name,

@@ -5,11 +5,11 @@
 //! behind (its broadcast buffer overflowed) gets a `resync` event and should
 //! refetch what it shows. A comment heartbeat is sent after 15s of silence.
 
-use std::{collections::HashSet, convert::Infallible, sync::LazyLock, time::Duration};
+use std::{collections::HashSet, convert::Infallible, time::Duration};
 
 use axum::{
     extract::State,
-    http::{HeaderMap, header},
+    http::HeaderMap,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use axum_extra::extract::CookieJar;
@@ -17,10 +17,7 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::{
-    broadcast::{self, error::RecvError},
-    watch,
-};
+use tokio::sync::broadcast::{self, error::RecvError};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -31,7 +28,7 @@ use crate::{
         self, AuthUser,
         authz::{self, ProjectRole},
     },
-    coord::events::Event,
+    coord::{events::Event, shutdown::Shutdown},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     work::access,
@@ -97,12 +94,8 @@ enum Credential {
 
 impl Credential {
     fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        if let Some(raw) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        {
-            return Some(Self::Token(auth::token::hash(raw.trim())));
+        if let Some(raw) = auth::bearer(headers) {
+            return Some(Self::Token(auth::token::hash(raw)));
         }
         CookieJar::from_headers(headers)
             .get(auth::SESSION_COOKIE)
@@ -156,18 +149,11 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
     SseEvent::default().event(kind).data(data.to_string())
 }
 
-/// Flipped once when the process starts shutting down, so open streams end
-/// (clients reconnect to another pod) instead of holding up graceful shutdown.
-static SHUTDOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
-
-/// End every open event stream with a `shutdown` event. Call on SIGTERM.
-pub fn begin_shutdown() {
-    SHUTDOWN.send_replace(true);
-}
-
 struct Subscription {
     rx: broadcast::Receiver<Event>,
-    shutdown: watch::Receiver<bool>,
+    /// Ends the stream on SIGTERM, so open streams do not hold up graceful
+    /// shutdown (clients reconnect to another pod).
+    shutdown: Shutdown,
     topics: HashSet<String>,
     parsed: Vec<(String, Uuid)>,
     db: PgPool,
@@ -207,13 +193,13 @@ impl Subscription {
         if self.done {
             return None;
         }
-        if *self.shutdown.borrow_and_update() {
+        if self.shutdown.is_triggered() {
             self.done = true;
             return Some((Ok(sse_event("shutdown", &json!({}))), self));
         }
         loop {
             tokio::select! {
-                _ = self.shutdown.changed() => {
+                () = self.shutdown.triggered() => {
                     self.done = true;
                     return Some((Ok(sse_event("shutdown", &json!({}))), self));
                 }
@@ -274,7 +260,7 @@ async fn stream_events(
     recheck.reset(); // the first tick would fire immediately
     let sub = Subscription {
         rx,
-        shutdown: SHUTDOWN.subscribe(),
+        shutdown: state.shutdown.clone(),
         topics,
         parsed,
         db: state.db.clone(),

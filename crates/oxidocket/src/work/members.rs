@@ -123,7 +123,7 @@ pub async fn add(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
-    if UserRef::find_active(&mut *conn, user_id).await?.is_none() {
+    if !super::is_active_user(&mut *conn, user_id).await? {
         return Err(ApiError::invalid("user_id", "no such active user"));
     }
     let inserted = sqlx::query(

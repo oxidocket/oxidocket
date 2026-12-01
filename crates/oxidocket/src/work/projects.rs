@@ -69,7 +69,7 @@ struct Row {
 impl From<Row> for Project {
     fn from(r: Row) -> Self {
         Self {
-            lead: UserRef::from_columns(
+            lead: super::user_ref(
                 r.lead_id,
                 r.lead_username,
                 r.lead_display_name,
@@ -207,7 +207,7 @@ async fn check_lead(
     errors: &mut FieldErrors,
     lead: Uuid,
 ) -> ApiResult<()> {
-    if UserRef::find_active(&mut *conn, lead).await?.is_none() {
+    if !super::is_active_user(&mut *conn, lead).await? {
         errors.add("lead_id", "no such active user");
     }
     Ok(())

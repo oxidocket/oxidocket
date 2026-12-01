@@ -1,5 +1,4 @@
 //! Open SSE streams end on shutdown, so they cannot hold up a graceful stop.
-//! Its own test binary: the shutdown flag is process-wide.
 
 mod common;
 mod work_support;
@@ -16,7 +15,7 @@ async fn streams_end_with_a_shutdown_event(pool: PgPool) {
     let (_, mut sse, _) = open(&app, Some(&t.viewer), &topic).await;
     assert_eq!(sse.next().await.0, "ready");
 
-    oxidocket::api::events::begin_shutdown();
+    app.state.shutdown.begin();
     assert_eq!(sse.next().await.0, "shutdown");
     assert!(sse.ended().await, "the stream should end after shutdown");
 
