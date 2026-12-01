@@ -269,6 +269,7 @@
   .head {
     display: flex;
     align-items: flex-start;
+    flex-wrap: wrap;
     gap: var(--space-3);
     margin-bottom: var(--space-3);
   }
@@ -278,7 +279,8 @@
   }
   .titles {
     flex: 1;
-    min-width: 0;
+    /* Narrow (the issue panel is open): the actions wrap below rather than squeeze the title and tabs. */
+    min-width: min(100%, 380px);
   }
   .title-row {
     display: flex;
