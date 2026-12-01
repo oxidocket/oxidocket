@@ -44,7 +44,7 @@ describe('admin sign-in in the palette', () => {
 
 describe('current project targets', () => {
   it('offers settings, members, statuses and workflow, and issue types', () => {
-    projects.items = [project('WR', 'Website Relaunch', 'viewer')];
+    projects.items = [project('WR', 'Website Relaunch', 'admin')];
     issueUi.contextProject = 'WR';
     const cmds = paletteCommands();
     const byId = Object.fromEntries(cmds.map((c) => [c.id, c]));
@@ -68,6 +68,21 @@ describe('current project targets', () => {
     stop();
     expect(new Set(ids(cmds)).size).toBe(cmds.length);
     expect(cmds.find((c) => c.id === 'project-settings').title).toBe('Open project settings');
+  });
+  it('only to project admins and instance admins, where they do not dead-end', () => {
+    const targets = () => ids(paletteCommands()).filter((id) => ['project-settings', 'project-members', 'project-statuses', 'project-types'].includes(id));
+    issueUi.contextProject = 'WR';
+    for (const role of ['viewer', 'member']) {
+      projects.items = [project('WR', 'Website Relaunch', role)];
+      expect(targets()).toEqual([]);
+    }
+    session.user.is_admin = true;
+    expect(targets()).toHaveLength(4);
+  });
+  it('"oxi" finds the project itself first', () => {
+    projects.items = [project('OXI', 'OxiDocket', 'admin')];
+    issueUi.contextProject = 'OXI';
+    expect(searchCommands('oxi', paletteCommands(), [])[0].items[0].command.id).toBe('project-OXI');
   });
   it('offers nothing without a project in view', () => {
     expect(ids(paletteCommands()).filter((id) => id.startsWith('project-') && !/^project-[A-Z]/.test(id))).toEqual([]);

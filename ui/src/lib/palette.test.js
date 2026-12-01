@@ -120,6 +120,13 @@ describe('synonyms', () => {
     expect(found('members')).not.toContain('go-tokens'); // "personal access" is not about people
     expect(found('remove')).not.toContain('admin-import'); // an export archive is not a deletion
   });
+  it('short queries match word starts and runs, not letters scattered mid-word', () => {
+    const more = [...cmds, { id: 'help', title: 'Show keyboard shortcuts', group: 'General', keywords: 'help hotkeys keys' }];
+    const found = (q) => (searchCommands(q, more, [])[0]?.items ?? []).map((i) => i.command.id);
+    expect(found('sso')).toEqual(['admin-auth']); // not S…s…o in "Show keyboard shortcuts"
+    expect(found('sk')).toContain('help'); // Show Keyboard: two word starts
+    expect(found('sho')).toContain('help'); // a run at a word start
+  });
   it('withSynonyms adds a whole group when any of its words appears', () => {
     expect(withSynonyms('Delete issue')).toMatch(/\bremove\b/);
     expect(withSynonyms('Nothing related')).toBe('Nothing related');

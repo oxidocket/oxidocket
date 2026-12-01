@@ -4,7 +4,7 @@ import { navigate } from './nav.svelte.js';
 import { adminCommands } from './adminCommands.js';
 import { ui, toggleSidebar } from './ui.svelte.js';
 import { setTheme, theme, THEME_META } from './theme.svelte.js';
-import { logout } from './session.svelte.js';
+import { logout, session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
 import { contextCommands } from './registry.svelte.js';
@@ -90,13 +90,16 @@ export const allCommands = () => [...baseCommands(), ...contextCommands()];
 /** Commands the global keymap binds. */
 export const boundCommands = () => allCommands().filter((c) => c.keys && c.bind !== false);
 
-/** Settings pages of the project in view (or the last one used). */
+/**
+ * Settings pages of the project in view (or the last one used), for those who
+ * can change them: project admins and instance admins. Others would dead-end.
+ */
 function currentProjectCommands() {
   const key = issueUi.contextProject;
   const p = key && projects.items.find((x) => x.key === key);
-  if (!p) return [];
+  if (!p || !(p.my_role === 'admin' || session.user?.is_admin)) return [];
   const base = `/projects/${encodeURIComponent(p.key)}/settings`;
-  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, weight: 1, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, keywords: `project ${p.key} ${keywords}`, run: go(href) });
   return [
     at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'),
     at('project-members', `${p.name} members`, 'users', `${base}/members`, 'members people team roles access invite'),
