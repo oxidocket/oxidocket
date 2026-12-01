@@ -7,6 +7,7 @@
 //! `pub fn router() -> OpenApiRouter<AppState>`, then add ONE `.merge(...)`
 //! line in [`v1`].
 
+pub mod admin;
 pub mod auth;
 pub mod jobs;
 pub mod me;
@@ -67,6 +68,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(auth::router())
         .merge(me::router())
         .merge(users::router())
+        .merge(admin::router())
     // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)
 }
 

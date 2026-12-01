@@ -21,6 +21,7 @@ axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 prometheus-client = "0.26"
 rand = "0.10"

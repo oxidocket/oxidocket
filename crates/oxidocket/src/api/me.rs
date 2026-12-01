@@ -62,8 +62,9 @@ pub struct Me {
     pub preferences: Value,
 }
 
-/// Stored preferences with defaults applied (`theme` is always present).
-fn with_defaults(stored: Value) -> Value {
+/// Stored preferences with defaults applied (`theme` is always present;
+/// `default_theme` is the instance default, see `admin::settings`).
+fn with_defaults(stored: Value, default_theme: &str) -> Value {
     let mut map = match stored {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -73,9 +74,14 @@ fn with_defaults(stored: Value) -> Value {
         .and_then(Value::as_str)
         .is_some_and(|t| THEMES.contains(&t));
     if !theme_ok {
-        map.insert("theme".into(), json!(DEFAULT_THEME));
+        map.insert("theme".into(), json!(default_theme));
     }
     Value::Object(map)
+}
+
+async fn with_instance_defaults(state: &AppState, stored: Value) -> ApiResult<Value> {
+    let theme = crate::admin::settings::default_theme(state).await?;
+    Ok(with_defaults(stored, theme.as_str()))
 }
 
 async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
@@ -83,7 +89,7 @@ async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
         .bind(user_id)
         .fetch_one(&state.db)
         .await?;
-    Ok(with_defaults(stored))
+    with_instance_defaults(state, stored).await
 }
 
 async fn load_me(state: &AppState, user_id: Uuid) -> ApiResult<Me> {
@@ -213,7 +219,7 @@ async fn put_preferences(
         .bind(&prefs)
         .execute(&state.db)
         .await?;
-    Ok(Json(with_defaults(prefs)))
+    Ok(Json(with_instance_defaults(&state, prefs).await?))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -226,7 +232,7 @@ pub struct ChangePassword {
 }
 
 /// The raw session token hash of this request, if it is cookie-authenticated.
-fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<Vec<u8>> {
+pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<Vec<u8>> {
     (user.credential == Credential::Session)
         .then(|| jar.get(SESSION_COOKIE).map(|c| token::hash(c.value())))
         .flatten()
@@ -753,9 +759,16 @@ mod tests {
 
     #[test]
     fn preference_defaults() {
-        assert_eq!(with_defaults(json!({}))["theme"], "dark");
-        assert_eq!(with_defaults(json!({"theme": "light"}))["theme"], "light");
-        assert_eq!(with_defaults(json!({"theme": 3, "x": 1}))["theme"], "dark");
-        assert_eq!(with_defaults(json!({"x": 1}))["x"], 1);
+        assert_eq!(with_defaults(json!({}), "dark")["theme"], "dark");
+        assert_eq!(with_defaults(json!({}), "light")["theme"], "light");
+        assert_eq!(
+            with_defaults(json!({"theme": "light"}), "dark")["theme"],
+            "light"
+        );
+        assert_eq!(
+            with_defaults(json!({"theme": 3, "x": 1}), "dark")["theme"],
+            "dark"
+        );
+        assert_eq!(with_defaults(json!({"x": 1}), "dark")["x"], 1);
     }
 }

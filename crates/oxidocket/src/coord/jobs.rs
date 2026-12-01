@@ -45,7 +45,8 @@ pub struct Job {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
+/// Columns matching [`Job`], for queries that select jobs.
+pub const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
@@ -107,7 +108,7 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
 }
 
 /// Cancel a job that has not started yet. Returns whether it was cancelled.
-pub async fn cancel(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+pub async fn cancel<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'queued'")
         .bind(id)
         .execute(db)
