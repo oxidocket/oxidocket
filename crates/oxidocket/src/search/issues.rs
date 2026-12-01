@@ -115,16 +115,22 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         None => None,
     };
     let mut tx = guard::timed(db).await?;
-    let projects = guard::scope(&mut tx, ctx.user_id).await?;
-    if projects.is_empty() {
+    let scope = guard::scope(&mut tx, ctx.user_id).await?;
+    if scope.is_empty() {
         return Ok(SearchPage {
             items: Vec::new(),
             next_cursor: None,
             warnings: plan.warnings,
         });
     }
-    let visible = sql.visible(projects);
-    let text = statement(&plan, &visible, after.as_deref(), &mut sql, limit);
+    let visible = sql.visible(scope.projects.clone());
+    let text = scope.sql(&statement(
+        &plan,
+        &visible,
+        after.as_deref(),
+        &mut sql,
+        limit,
+    ));
     let rows: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
         .fetch_all(&mut *tx)
         .await

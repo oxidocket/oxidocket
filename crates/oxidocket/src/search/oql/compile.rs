@@ -509,7 +509,7 @@ impl Compiler<'_> {
         self.cost = self.cost.saturating_add(cost_of(field, op, v));
         if self.cost > MAX_COST {
             return Err(value_error(v, "this query is too expensive to run").hint(
-                "use fewer conditions (especially `~` searches), or narrow it first, e.g. `project = OXI AND ...`",
+                "use fewer conditions, especially `~` text searches: OR-ing many of them is what makes a query expensive",
             ));
         }
         Ok(())
@@ -1130,6 +1130,20 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_by_project_does_not_buy_budget() {
+        // Measured: `project = X AND ...` does not make text conditions
+        // cheaper (Postgres still matches the text of every visible issue),
+        // so it earns no discount, and the hint does not suggest it.
+        let heavy = (1..=9)
+            .map(|n| format!("description ~ \"e{n}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let e = err(&format!("project = WEB AND ({heavy})"));
+        assert!(e.message.contains("too expensive"));
+        assert!(!e.hint.unwrap_or_default().contains("project"));
+    }
+
+    #[test]
     fn expensive_queries_are_rejected() {
         let heavy = (1..=100)
             .map(|n| format!("text ~ \"e{n}\""))
@@ -1137,7 +1151,7 @@ mod tests {
             .join(" OR ");
         let e = err(&heavy);
         assert!(e.message.contains("too expensive"), "{e:?}");
-        assert!(e.hint.unwrap().contains("project"));
+        assert!(e.hint.unwrap().contains("fewer conditions"));
         let labels = (1..=40)
             .map(|n| format!("label ~ x{n}"))
             .collect::<Vec<_>>()

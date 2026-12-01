@@ -73,8 +73,8 @@ pub async fn suggest(
             .extract_if(.., |s| s.kind == SuggestionKind::Keyword)
             .collect();
         let mut tx = guard::timed(db).await?;
-        let visible = guard::scope(&mut tx, user_id).await?;
-        suggestions.extend(values(&mut tx, user_id, &visible, source, &ctx.prefix).await?);
+        let scope = guard::scope(&mut tx, user_id).await?;
+        suggestions.extend(values(&mut tx, user_id, &scope, source, &ctx.prefix).await?);
         tx.commit().await?;
         suggestions.extend(keywords);
         suggestions.truncate(MAX_SUGGESTIONS);
@@ -103,7 +103,7 @@ struct Labelled {
 async fn values(
     conn: &mut PgConnection,
     user_id: Uuid,
-    visible: &[Uuid],
+    scope: &guard::Scope,
     source: ValueSource,
     prefix: &str,
 ) -> ApiResult<Vec<Suggestion>> {
@@ -149,14 +149,16 @@ async fn values(
         }
         ValueSource::Ext(sql) => sql,
     };
-    let query = sqlx::query_as(sql).bind(user_id).bind(like_pattern(prefix));
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(scope.sql(sql)))
+        .bind(user_id)
+        .bind(like_pattern(prefix));
     // Contributed queries take ($1 user, $2 pattern) only.
     let query = match source {
         ValueSource::Ext(_) => query,
         _ => query
             .bind(prefix_pattern(prefix))
             .bind(VALUES_LIMIT)
-            .bind(visible),
+            .bind(&scope.projects),
     };
     let rows: Vec<Labelled> = query.fetch_all(conn).await.map_err(guard::db_error)?;
     Ok(rows

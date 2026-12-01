@@ -7,7 +7,7 @@
 //!   UI firing both never trips over itself. A request waits briefly for a
 //!   slot, then gets `429` with `Retry-After`.
 //! * **Global cap**: at most `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` searches
-//!   (default a third of the connection pool, at least 2) run at once on the
+//!   (default half the connection pool, at least 2) run at once on the
 //!   pod, so logins and every other endpoint always find a connection.
 //! * **Slots last as long as the query**: the work runs in its own task that
 //!   holds the slots, so a client that disconnects early does not free its
@@ -43,7 +43,7 @@ use crate::error::{ApiError, ApiResult};
 pub struct Settings {
     pub timeout_ms: u64,
     pub per_user: usize,
-    /// `None`: a third of the pool.
+    /// `None`: half the pool.
     pub global: Option<usize>,
 }
 
@@ -80,9 +80,12 @@ pub enum Class {
     Interactive,
 }
 
-/// The global cap for a pool of `pool` connections.
+/// The global cap for a pool of `pool` connections: half of it by default.
+/// Measured on 50,000 issues, 30 users x 2 threads, pool of 20: a third (6)
+/// served 111 realistic searches/s, half (10) 132/s with another user's
+/// `/me` at a 2-24 ms p50, and 14 served 145/s but `/me` rose to 25-52 ms.
 pub fn global_cap(pool: u32, configured: Option<usize>) -> usize {
-    configured.unwrap_or_else(|| usize::try_from(pool / 3).unwrap_or(2).max(2))
+    configured.unwrap_or_else(|| usize::try_from(pool / 2).unwrap_or(2).max(2))
 }
 
 static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -163,11 +166,42 @@ pub async fn timed(db: &PgPool) -> ApiResult<Transaction<'static, Postgres>> {
     Ok(tx)
 }
 
+/// Marks statements run for a restricted caller. sqlx prepares and caches
+/// statements per connection by their text, and Postgres reuses a cached
+/// generic plan whatever the planner settings of the current transaction.
+/// Distinct text gives restricted callers their own prepared statements,
+/// whose plans are only ever built with the restricted settings, so a plan
+/// cached for an administrator (trigram bitmap scans) is never reused.
+pub const SCOPED_MARKER: &str = "/* oxidocket:scoped */ ";
+
+/// The caller's visible projects and how their statements must run.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub projects: Vec<Uuid>,
+    /// The caller cannot see every project.
+    pub restricted: bool,
+}
+
+impl Scope {
+    /// The statement text to run for this caller (see [`SCOPED_MARKER`]).
+    pub fn sql(&self, text: &str) -> String {
+        if self.restricted {
+            format!("{SCOPED_MARKER}{text}")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+}
+
 /// The caller's visible projects, with the transaction set up so that
 /// nothing about hidden projects' content can influence the work (see the
-/// module docs). Empty: the caller sees no project at all.
-pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> {
-    let (visible, all): (Vec<Uuid>, i64) = sqlx::query_as(
+/// module docs). Run every later statement through [`Scope::sql`].
+pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
+    let (projects, all): (Vec<Uuid>, i64) = sqlx::query_as(
         "SELECT COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
                 count(*)
            FROM projects p",
@@ -175,7 +209,8 @@ pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> 
     .bind(user)
     .fetch_one(&mut *conn)
     .await?;
-    if i64::try_from(visible.len()).unwrap_or(i64::MAX) < all {
+    let restricted = i64::try_from(projects.len()).unwrap_or(i64::MAX) < all;
+    if restricted {
         sqlx::query(
             "SELECT set_config('enable_bitmapscan', 'off', true),
                     set_config('plan_cache_mode', 'force_generic_plan', true)",
@@ -183,7 +218,10 @@ pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> 
         .execute(&mut *conn)
         .await?;
     }
-    Ok(visible)
+    Ok(Scope {
+        projects,
+        restricted,
+    })
 }
 
 /// Database errors of a search: a cancelled (too slow) statement or a value
@@ -263,7 +301,7 @@ mod tests {
 
     #[test]
     fn the_global_cap_leaves_most_of_the_pool_free() {
-        assert_eq!(global_cap(20, None), 6);
+        assert_eq!(global_cap(20, None), 10);
         assert_eq!(global_cap(3, None), 2);
         assert_eq!(global_cap(20, Some(9)), 9);
     }

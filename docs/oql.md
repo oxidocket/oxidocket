@@ -198,8 +198,11 @@ descriptions (so 48 for `text`) and 26 in comments, and further words of the
 same search a quarter of that; `label ~` 50; user, watcher and parent
 matches 2; `~` on names 2; anything else 1. A query may cost at most 250; more
 is a 422 "too expensive". The most expensive accepted query runs in about a
-third of a second on 50,000 issues. Narrow such queries, e.g. with
-`project = ...`, instead of OR-ing many text searches.
+third of a second on 50,000 issues.
+
+The cost does not depend on other conditions: `project = X AND ...` makes a
+query return fewer issues, but the text of every visible issue is still
+matched, so it costs the same. Use fewer `~` conditions instead.
 
 **Time.** Search statements are cancelled after 2 seconds (422, "took too
 long"); operators can change this with `OXIDOCKET_SEARCH_TIMEOUT_MS`.
@@ -209,7 +212,7 @@ multiply by N):
 * Each user may run 2 full searches (issue search, filter runs) and,
   separately, 2 interactive lookups (quick search, autocomplete) at once
   (`OXIDOCKET_SEARCH_CONCURRENCY`), so a UI running both never collides.
-* At most a third of the database connection pool (at least 2;
+* At most half of the database connection pool (at least 2;
   `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY`) runs searches at once, so logins
   and every other request always find a connection.
 * A request waits briefly for a slot, then gets `429` with `Retry-After: 1`.
@@ -223,9 +226,12 @@ never depend on what exists. Timing is designed not to reveal what hidden
 projects contain either: for anyone who cannot see every project, searches
 run without the trigram indexes (whose cost depends on all issues' text)
 and with plans that do not depend on the searched values, and only visible
-issues' text is ever compared. Measured on 50,000 issues, searching for a
-word that occurs 0, 5, 50, 500 or 5000 times in a hidden project takes the
-same time to within noise.
+issues' text is ever compared. Their statements are prepared separately from
+those of people who see everything, so a plan cached for an administrator
+is never reused for them. Measured on 50,000 issues, searching for a
+word that occurs 0 to 5000 times in a hidden project takes the same time to
+within noise, for `text ~`, `comment ~`, `label =`, `label ~`, quick search
+and autocomplete, also right after an administrator ran the same searches.
 
 What remains observable is coarse: the total number of issues (hidden
 ones included) affects how long some searches take, as with any shared
@@ -259,10 +265,20 @@ and type names, labels in use, project keys, issue keys, and active users.
 ## Quick search
 
 `GET /search?q=...&limit=10` returns `{query, issues, projects}`, each best
-first. An issue key (`OXI-12`) or number (`12`) matches exactly and ranks
-first; then issues containing every word, with summary matches above
-description-only matches. Each issue hit has `matched` (`key`, `summary` or
-`description`) and a `score`. Text matching needs at least 3 characters.
+first. Each issue hit has `matched` (`key`, `summary` or `description`) and a
+`score`. Candidates are gathered in tiers, so a strong match is never crowded
+out by many weak ones:
+
+1. an issue key (`OXI-12`) or number (`12`) matches exactly and ranks first
+   (a key is looked up, not searched as text);
+2. summaries containing every word (at least 3 characters): those starting
+   with the query first, then those containing it as a phrase, then the
+   rest, most recently updated first;
+3. summaries or descriptions containing every word, among the 5,000 most
+   recently updated issues.
+
+Quick search is for jumping to things; OQL (`text ~ "..."`) searches every
+description.
 
 ## Saved filters
 

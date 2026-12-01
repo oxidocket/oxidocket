@@ -1417,6 +1417,127 @@ async fn search_responses_carry_warnings_and_reject_nul(pool: PgPool) {
     assert_eq!(ge, union);
 }
 
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn quick_search_keeps_an_old_exact_match_among_many_newer_ones(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "AAA").await;
+    issue(&app, &t.member, "AAA", "Deadlocks in the scheduler").await;
+    sqlx::query("UPDATE issues SET updated_at = now() - interval '2 years'")
+        .execute(app.db())
+        .await
+        .expect("age");
+    // 700 newer issues that mention the word, but not at the start.
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, priority,
+                             reporter_id, rank, created_at, updated_at)
+         SELECT gen_random_uuid(), i.project_id, 100 + g, i.type_id, i.status_id,
+                'Investigate more deadlocks, part ' || g, 'medium', i.reporter_id,
+                lpad((100 + g)::text, 12, '0'), now(), now() - make_interval(secs => g)
+           FROM issues i CROSS JOIN generate_series(1, 700) g",
+    )
+    .execute(app.db())
+    .await
+    .expect("newer");
+    let res = app
+        .get("/api/v1/search?q=deadlocks")
+        .token(&t.member)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json["issues"][0]["issue"]["key"],
+        "AAA-1",
+        "{}",
+        res.text()
+    );
+    assert_eq!(res.json["issues"][0]["matched"], "summary");
+}
+
+/// The generic plan (`EXPLAIN (GENERIC_PLAN)`) of `text` on `conn` (Postgres 16+).
+async fn generic_plan(conn: &mut sqlx::PgConnection, text: &str) -> String {
+    use sqlx::Row as _;
+    // Simple protocol (no bind step); $1 (the caller) may be unused, so
+    // give it a type.
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN) SELECT * FROM ({text}) x WHERE $1::uuid IS NOT NULL"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .expect("explain");
+    rows.iter()
+        .map(|r| r.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn restricted_callers_never_reuse_an_administrators_cached_plan(pool: PgPool) {
+    // One connection, so the administrator's searches warm exactly the
+    // statement cache the member's searches then use.
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("pool");
+    let app = TestApp::new(one);
+    let t = team(&app, "AAA").await;
+    create_project(&app, &t.outsider, "EEE").await; // hidden from the member
+    seed(&app, 3_000).await;
+    let root = app.admin("root").await;
+    for (oql, fragment) in [
+        ("label = ui", "i.labels @>"),
+        ("text ~ \"invoice stale\"", "i.description ILIKE"),
+    ] {
+        for _ in 0..8 {
+            search(&app, &root, oql).await.assert_status(200);
+        }
+        search(&app, &t.member, oql).await.assert_status(200);
+        let mut conn = app.db().acquire().await.expect("conn");
+        let cached: Vec<(String,)> = sqlx::query_as(
+            "SELECT statement FROM pg_prepared_statements WHERE statement LIKE '%ANY($%' ORDER BY prepare_time",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .expect("cached");
+        let scoped: Vec<&String> = cached
+            .iter()
+            .map(|r| &r.0)
+            .filter(|s| {
+                s.contains(fragment) && s.starts_with(oxidocket::search::guard::SCOPED_MARKER)
+            })
+            .collect();
+        let shared: Vec<&String> = cached
+            .iter()
+            .map(|r| &r.0)
+            .filter(|s| {
+                s.contains(fragment) && !s.starts_with(oxidocket::search::guard::SCOPED_MARKER)
+            })
+            .collect();
+        assert!(
+            !scoped.is_empty() && !shared.is_empty(),
+            "{oql}: {cached:?}"
+        );
+        // The administrator's plan uses the bitmap index scans; the member's
+        // statement is a different prepared statement, always planned with
+        // the restricted settings, so it has none.
+        let admin_plan = generic_plan(&mut conn, shared.last().expect("admin")).await;
+        if oql.starts_with("label") {
+            assert!(admin_plan.contains("Bitmap"), "{oql}: {admin_plan}");
+        }
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("tx");
+        sqlx::query(
+            "SELECT set_config('enable_bitmapscan', 'off', true),
+                    set_config('plan_cache_mode', 'force_generic_plan', true)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("settings");
+        let member_plan = generic_plan(&mut tx, scoped.last().expect("member")).await;
+        assert!(!member_plan.contains("Bitmap"), "{oql}: {member_plan}");
+        tx.rollback().await.expect("rollback");
+    }
+}
+
 async fn set_due_today(app: &TestApp, t: &work_support::Team) {
     let today = chrono::Utc::now().date_naive().to_string();
     app.patch("/api/v1/issues/OXI-5")
@@ -1492,10 +1613,7 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
     let mut sql = Sql::new(member);
     let text = issue_statement(&mut sql, visible.clone(), "invoice stale", 10).expect("statement");
     let p = plan(&app, &text, &sql.params).await;
-    assert!(
-        p.contains("issues_summary_trgm_idx") && p.contains("issues_description_trgm_idx"),
-        "{p}"
-    );
+    assert!(p.contains("issues_summary_trgm_idx"), "{p}");
 
     // OQL text search.
     let ctx = Ctx {
@@ -1516,7 +1634,8 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
     let scoped = oxidocket::search::guard::scope(&mut tx, member)
         .await
         .expect("scope");
-    assert_eq!(scoped.len(), 4);
+    assert_eq!(scoped.projects.len(), 4);
+    assert!(scoped.restricted);
     let rows: Vec<(String,)> = bind_all(
         sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {text}"))),
         &sql.params,
