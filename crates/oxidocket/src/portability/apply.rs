@@ -189,7 +189,7 @@ pub async fn apply(
     let mentions = if stored.source.starts_with("jira") {
         plan.users
             .iter()
-            .filter(|u| u.matched_by.is_some() && u.username != u.local_username)
+            .filter(|u| u.username != u.local_username)
             .map(|u| (u.username.clone(), u.local_username.clone()))
             .collect()
     } else {
@@ -233,12 +233,20 @@ pub async fn apply(
         .iter()
         .map(|w| json!({ "code": w.code, "message": w.message }))
         .collect();
+    // Created users whose username was taken here, under their new name.
+    let renamed: Vec<Value> = plan
+        .users
+        .iter()
+        .filter(|u| res.usernames.contains_key(&u.archive_id))
+        .map(|u| json!({ "archive_id": u.archive_id, "username": u.username, "local_username": u.local_username, "id": u.local_id }))
+        .collect();
     let result = json!({
         "import_id": import_id,
         "counts": analysis.counts,
         "projects": projects,
         "user_map": user_map,
         "users_created": res.creates.len(),
+        "users_renamed": renamed,
         "ids_regenerated": regenerated,
         "warnings": warnings,
     });
@@ -246,7 +254,7 @@ pub async fn apply(
         .users
         .iter()
         .filter(|u| res.creates.contains_key(&u.archive_id))
-        .map(|u| json!({ "id": u.local_id, "username": u.username, "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
+        .map(|u| json!({ "id": u.local_id, "username": u.local_username, "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
         .collect();
     for p in &analysis.projects {
         let id = ids.get(p.record.id);

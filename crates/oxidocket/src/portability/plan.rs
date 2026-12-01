@@ -16,7 +16,11 @@ use super::{
     analysis::{Analysis, Finding, UserSummary},
     format::{ScopeKind, UserRecord},
 };
-use crate::{error::ApiResult, users, work::projects::valid_key};
+use crate::{
+    error::{ApiError, ApiResult},
+    users,
+    work::projects::valid_key,
+};
 
 /// What to do with one archive user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +205,8 @@ pub struct Resolution {
     pub users: HashMap<Uuid, Uuid>,
     /// Archive users to create -> their local id.
     pub creates: HashMap<Uuid, Uuid>,
+    /// Archive users created under another username (theirs was taken).
+    pub usernames: HashMap<Uuid, String>,
     /// Archive project id -> target key.
     pub keys: HashMap<Uuid, String>,
     /// Projects whose ids are regenerated.
@@ -443,6 +449,55 @@ fn field_problems(u: &UserRecord) -> Vec<String> {
     problems
 }
 
+/// Whether an automatic match to an administrator needs confirming: in a
+/// project archive any match by email or username does (it would attribute
+/// work to an administrator), and in any archive a match whose username or
+/// email differs from the administrator's does (an archive can carry any id
+/// or sign-in identity, so the id alone proves nothing).
+fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKind) -> bool {
+    let lower = |s: &str| s.to_lowercase();
+    let differs = lower(&u.username) != lower(&l.username)
+        || u.email
+            .as_deref()
+            .is_some_and(|e| Some(lower(e)) != l.email.as_deref().map(lower));
+    l.is_admin
+        && how != "override"
+        && (differs || (scope == ScopeKind::Project && matches!(how, "email" | "username")))
+}
+
+/// The first of `name-imported`, `name-imported-2`, … that no account here
+/// and no other created user has.
+async fn free_username(
+    conn: &mut PgConnection,
+    name: &str,
+    taken: &HashSet<String>,
+) -> ApiResult<String> {
+    for n in 1..=1000u32 {
+        let suffix = if n == 1 {
+            "-imported".to_owned()
+        } else {
+            format!("-imported-{n}")
+        };
+        let stem: String = name
+            .chars()
+            .take(users::MAX_USERNAME - suffix.len())
+            .collect();
+        let candidate = format!("{stem}{suffix}");
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(username) = lower($1))",
+        )
+        .bind(&candidate)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !exists && !taken.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::conflict(format!(
+        "no free username like {name}-imported"
+    )))
+}
+
 fn user_finding(code: &str, u: &UserRecord, field: Option<&str>, message: &str) -> Finding {
     let mut f = Finding::new(
         code,
@@ -520,8 +575,7 @@ async fn plan_users(
         };
         match found {
             Found::Match(l, how) => {
-                if scope == ScopeKind::Project && l.is_admin && matches!(how, "email" | "username")
-                {
+                if admin_match_needs_review(u, l, how, scope) {
                     errors.push(user_finding("matches_admin", u, None, &format!(
                         "matches the administrator account {} by {how}: confirm with user_mapping (map it to that account, or \"create\" a placeholder instead), since the import would attribute work to an administrator",
                         l.username
@@ -544,15 +598,16 @@ async fn plan_users(
         // Create: the archive's id unless taken, and a free username/email.
         let full = scope == ScopeKind::Instance && u.account.is_some();
         let mut problems = field_problems(u);
+        let mut username = u.username.clone();
         if locals
             .iter()
             .any(|l| lower(&l.username) == lower(&u.username))
-            || !created_names.insert(lower(&u.username))
+            || created_names.contains(&lower(&u.username))
         {
-            problems.push(
-                "username is already taken here: map this user to an existing account".into(),
-            );
+            username = free_username(conn, &u.username, &created_names).await?;
+            res.usernames.insert(u.id, username.clone());
         }
+        created_names.insert(lower(&username));
         if full
             && let Some(e) = &u.email
             && (locals
@@ -586,7 +641,7 @@ async fn plan_users(
             },
             matched_by: None,
             local_id,
-            local_username: u.username.clone(),
+            local_username: username,
             is_admin: account.is_some_and(|a| a.is_admin),
             is_active: account.is_some_and(|a| a.is_active),
             has_password: full && *has_password,

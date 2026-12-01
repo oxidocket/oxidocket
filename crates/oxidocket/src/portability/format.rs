@@ -480,10 +480,37 @@ pub fn scope_error(file: &str, line: u64, what: &str) -> FormatError {
     ))
 }
 
-/// Whether a JSON line holds a NUL character (`\u0000`), which Postgres
-/// text cannot store.
+/// Whether a JSON line, once decoded, holds a NUL character (which Postgres
+/// text cannot store) in any string, at any depth. The text `\u0000` itself
+/// (escaped as `\\u0000` in JSON) is ordinary text and is not a NUL. The raw
+/// bytes are only a cheap pre-filter.
 pub fn has_nul(line: &[u8]) -> bool {
-    line.windows(6).any(|w| w.eq_ignore_ascii_case(br"\u0000"))
+    if !line.windows(6).any(|w| w.eq_ignore_ascii_case(br"\u0000")) {
+        return false;
+    }
+    serde_json::from_slice::<Value>(line).is_ok_and(|v| value_has_nul(&v))
+}
+
+fn value_has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(value_has_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || value_has_nul(v)),
+        _ => false,
+    }
+}
+
+/// Replace NUL characters in every string of `v` with U+FFFD (for storing
+/// reports in `jsonb`; the data itself is refused, not altered).
+pub fn without_nul(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains('\0') => *s = s.replace('\0', "\u{fffd}"),
+        Value::Array(items) => items.iter_mut().for_each(without_nul),
+        Value::Object(map) => map.values_mut().for_each(without_nul),
+        _ => {}
+    }
 }
 
 // ----------------------------------------------------------------- manifest
@@ -649,6 +676,18 @@ mod tests {
         assert!(upgrade_manifest(&mut alien, steps).is_err());
         let mut zero = serde_json::json!({ "format": FORMAT, "format_version": 0 });
         assert!(upgrade_manifest(&mut zero, steps).is_err());
+    }
+
+    #[test]
+    fn only_decoded_nul_characters_count() {
+        assert!(has_nul(br#"{"a":"x\u0000y"}"#));
+        assert!(has_nul(br#"{"a":{"b":["\u0000"]}}"#));
+        // The text `\u0000` (a backslash, then u0000) is not a NUL.
+        assert!(!has_nul(br#"{"a":"const nul = \"\\u0000\";"}"#));
+        assert!(!has_nul(br#"{"a":"plain"}"#));
+        let mut v = serde_json::json!({ "a": "x\u{0}", "b": ["\\u0000"] });
+        without_nul(&mut v);
+        assert_eq!(v, serde_json::json!({ "a": "x\u{fffd}", "b": ["\\u0000"] }));
     }
 
     #[test]

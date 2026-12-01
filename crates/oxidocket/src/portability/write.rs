@@ -389,7 +389,8 @@ impl<'a> Writer<'a> {
         match record {
             Record::Users(u) => {
                 if let Some(id) = self.res.creates.get(&u.id) {
-                    insert_user(conn, &u, *id, self.scope).await?;
+                    let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
+                    insert_user(conn, &u, *id, name, self.scope).await?;
                 }
             }
             Record::Settings(s) => {
@@ -1050,6 +1051,7 @@ async fn insert_user(
     conn: &mut PgConnection,
     u: &UserRecord,
     id: Uuid,
+    username: &str,
     scope: ScopeKind,
 ) -> ApiResult<()> {
     let full = scope == ScopeKind::Instance;
@@ -1061,7 +1063,7 @@ async fn insert_user(
                  COALESCE($12, now()), COALESCE($13, now()), $14)",
     )
     .bind(id)
-    .bind(&u.username)
+    .bind(username)
     .bind(u.email.as_ref().filter(|_| full))
     .bind(&u.display_name)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
