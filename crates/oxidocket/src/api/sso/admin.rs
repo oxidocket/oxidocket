@@ -325,7 +325,8 @@ async fn load(state: &AppState, id: Uuid) -> ApiResult<Provider> {
 /// List identity providers (unpaginated: a small, bounded set).
 #[utoipa::path(
     get, path = "/admin/auth-providers", tag = TAG, operation_id = "listAuthProviders",
-    responses((status = 200, body = [AuthProvider]), (status = 401, body = Problem), (status = 403, body = Problem))
+    responses((status = 200, body = [AuthProvider]), (status = 401, body = Problem), (status = 403, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_providers(
     State(state): State<AppState>,
@@ -347,7 +348,8 @@ async fn list_providers(
     responses(
         (status = 201, body = AuthProvider), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn create_provider(
     State(state): State<AppState>,
@@ -430,7 +432,8 @@ async fn checked_new_id(state: &AppState, id: Uuid) -> ApiResult<Uuid> {
 #[utoipa::path(
     get, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "getAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 200, body = AuthProvider), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem))
+    responses((status = 200, body = AuthProvider), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_provider(
     State(state): State<AppState>,
@@ -451,7 +454,8 @@ async fn get_provider(
     responses(
         (status = 200, body = AuthProvider), (status = 401, body = Problem), (status = 403, body = Problem),
         (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn update_provider(
     State(state): State<AppState>,
@@ -554,7 +558,8 @@ async fn refuse_admin_lockout(
     responses(
         (status = 200, body = guards::Impact), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 404, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn provider_impact(
     State(state): State<AppState>,
@@ -574,7 +579,8 @@ async fn provider_impact(
 #[utoipa::path(
     delete, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "deleteAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 204), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
+    responses((status = 204), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn delete_provider(
     State(state): State<AppState>,
@@ -637,7 +643,8 @@ async fn ensure_a_way_to_sign_in(
 #[utoipa::path(
     post, path = "/admin/auth-providers/{id}/test", tag = TAG, operation_id = "testAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 200, body = TestResult), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem))
+    responses((status = 200, body = TestResult), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn test_provider(
     State(state): State<AppState>,
@@ -703,7 +710,8 @@ async fn settings(state: &AppState) -> ApiResult<AuthSettings> {
 /// Get instance-wide login settings.
 #[utoipa::path(
     get, path = "/admin/auth-settings", tag = TAG, operation_id = "getAuthSettings",
-    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem))
+    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_settings(
     State(state): State<AppState>,
@@ -719,7 +727,8 @@ async fn get_settings(
 #[utoipa::path(
     patch, path = "/admin/auth-settings", tag = TAG, operation_id = "updateAuthSettings",
     request_body = UpdateAuthSettings,
-    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem))
+    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem)),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn update_settings(
     State(state): State<AppState>,
@@ -791,7 +800,8 @@ pub struct UrlsParams {
     responses(
         (status = 200, body = sso::EndpointUrls), (status = 401, body = Problem),
         (status = 403, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn preview_urls(
     State(state): State<AppState>,
@@ -836,7 +846,8 @@ pub struct SettingsImpactParams {
     responses(
         (status = 200, body = guards::Impact), (status = 401, body = Problem),
         (status = 403, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn settings_impact(
     State(state): State<AppState>,

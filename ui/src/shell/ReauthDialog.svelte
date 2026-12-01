@@ -14,7 +14,8 @@
   let password = $state('');
   let error = $state('');
   let busy = $state(false);
-  const open = $derived(session.status === 'authed' && session.expired);
+  // Never stacked under "You're now signed in as …": a different account wins.
+  const open = $derived(session.status === 'authed' && session.expired && !session.switchedTo);
   const local = $derived(!session.user?.auth_source || session.user.auth_source === 'local');
   const name = $derived(session.user?.display_name || session.user?.username || '');
 

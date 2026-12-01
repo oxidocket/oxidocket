@@ -37,14 +37,40 @@ export function crumbsFor(nav, page = {}) {
       return tabLabel ? [...head, { label: name, href: `/projects/${encodeURIComponent(key ?? '')}/boards/${board}` }, { label: tabLabel }] : [...head, { label: name }];
     }
     case 'settings':
-      return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
+      return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Not found' }];
     case 'explorer':
-      return op ? [{ label: 'API explorer', href: '/explorer' }, { label: op, mono: true }] : [{ label: 'API explorer' }];
+      return op ? [{ label: 'API explorer', href: '/explorer' }, page.title ? { label: page.title } : { label: op, mono: true }] : [{ label: 'API explorer' }];
     case 'admin':
       return adminCrumbs(nav.params);
     default:
       return [{ label: nav.route?.title ?? '' }];
   }
+}
+
+// Routes whose title names something the page loads (a project, issue, board
+// or API operation): until the page reports it, the title would show a key.
+const NAMED_BY_PAGE = { project: () => true, issue: () => true, projectSettings: () => true, board: (p) => !!p.board, explorer: (p) => !!p.op };
+
+/**
+ * Is the tab title final? It needs the instance name (`GET /instance` done)
+ * and, on named pages, the page's own title. Writing earlier makes the tab
+ * flip from "OxiDocket" to the instance name and from "WR" to the project name.
+ */
+export function titleSettled(nav, page = {}, instanceStatus = 'ready') {
+  if (instanceStatus === 'idle' || instanceStatus === 'loading') return false;
+  const named = NAMED_BY_PAGE[nav.route?.name];
+  return !named?.(nav.params ?? {}) || !!page.title;
+}
+
+/**
+ * What to do with the tab title now: `write` it (final), `wait` (the instance
+ * name is unknown, so any title would flip later; no fallback either), or
+ * `fallback` (only the page's own name is missing: write the interim title if
+ * it never arrives, e.g. a missing project).
+ */
+export function titlePlan(nav, page = {}, instanceStatus = 'ready') {
+  if (instanceStatus === 'idle' || instanceStatus === 'loading') return 'wait';
+  return titleSettled(nav, page, instanceStatus) ? 'write' : 'fallback';
 }
 
 /** `name` is the instance's name (instance branding). */

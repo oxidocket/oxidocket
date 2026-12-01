@@ -201,7 +201,8 @@ fn secret_key_state(config: &crate::config::Config) -> SecretKey {
     responses(
         (status = 200, body = SystemOverview),
         (status = 401, body = Problem), (status = 403, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn overview(
     State(state): State<AppState>,
@@ -300,7 +301,8 @@ pub struct HealthReport {
     responses(
         (status = 200, body = HealthReport),
         (status = 401, body = Problem), (status = 403, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn health_checks(
     State(state): State<AppState>,

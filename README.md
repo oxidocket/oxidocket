@@ -22,18 +22,21 @@
   described by the OpenAPI document at `/api/v1/openapi.json`. The web UI
   uses the same public API, with no private back doors.
 - **Fast, joyful UI.** It is keyboard-first with live updates, dark by
-  default (light attracts bugs), with a light theme one click away. A
-  command palette (`Ctrl/⌘-K`) is *in progress*.
-- **You own your data** *(in progress)*. Projects or the whole instance will
-  export to a documented archive and import back losslessly.
+  default (light attracts bugs), with a light theme one click away. The
+  command palette (`Ctrl/⌘-K`) reaches every action, project and issue, and
+  every API endpoint you may call; `?` lists every shortcut.
+- **You own your data.** Export a project or the whole instance to a
+  documented, versioned archive ([format](docs/export-format.md)) and import
+  it back without loss, on the same instance or another one. Jira imports
+  are supported too ([guide](docs/data-ownership.md)).
 - **Easy to run.** It is one small, stateless container (UI, API and workers)
   plus PostgreSQL. It scales horizontally on Kubernetes, with a Helm chart,
   probes, Prometheus metrics and rolling upgrades with pre-upgrade migrations
   included.
 - **Secure by default.** It runs as non-root with a read-only filesystem.
   Passwords are hashed with Argon2id, only token hashes are stored, a strict
-  CSP applies, and privileged changes are audit-logged. Sign-in is designed
-  for local accounts, LDAP, OIDC and SAML.
+  CSP applies, and privileged changes are audit-logged. Sign-in supports
+  local accounts, LDAP, OIDC and SAML.
 
 ## Status
 

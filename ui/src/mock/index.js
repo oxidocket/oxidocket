@@ -73,6 +73,13 @@ const routes = [
     },
   },
   // ---- me
+  {
+    method: 'GET', path: '/auth/session', tag: 'auth', op: 'getSession', summary: 'Whether this browser is signed in, and as whom. Public.', public: true,
+    handler: ({ db }) => {
+      const user = db.users.find((u) => u.id === db.currentUser);
+      return user ? { signed_in: true, me: me(db, user) } : { signed_in: false };
+    },
+  },
   { method: 'GET', path: '/me', tag: 'me', op: 'getMe', summary: 'The signed-in user and their preferences.', response: 'Me', handler: ({ db, user }) => me(db, user) },
   {
     method: 'PATCH', path: '/me', tag: 'me', op: 'updateMe', summary: 'Update your display name, email or avatar.', body: 'UpdateMe', response: 'Me',

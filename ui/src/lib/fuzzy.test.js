@@ -77,7 +77,7 @@ describe('filterList', () => {
 
   it('fuzzy-matches the primary text but only substring-matches the rest', () => {
     expect(run('pla')).toEqual(['PLAT']);
-    expect(run('pa')).toEqual(['PAY', 'PLAT']);
+    expect(run('pa')).toEqual(['PAY']); // not P…a scattered in "Platform"
     expect(run('billing')).toEqual(['PAY']);
   });
   it('returns everything for an empty query', () => {

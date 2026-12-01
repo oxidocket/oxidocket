@@ -1,4 +1,5 @@
 <script>
+  import Markdown from '../../issues/Markdown.svelte';
   import SchemaView from './SchemaView.svelte';
   import { objectProps, resolve, typeLabel } from '../../lib/openapi.js';
 
@@ -32,7 +33,7 @@
           <span class="type">{typeLabel(doc, p.schema)}</span>
           {#if p.required}<span class="req">required</span>{/if}
         </div>
-        {#if r?.description}<p class="desc">{r.description}</p>{/if}
+        {#if r?.description}<div class="desc"><Markdown source={r.description} compact /></div>{/if}
         {#if r?.enum}<p class="enum">One of {#each r.enum as v, i}{#if i}, {/if}<code>{JSON.stringify(v)}</code>{/each}</p>{/if}
         {#if r?.pattern}<p class="enum">Pattern <code>{r.pattern}</code></p>{/if}
         {#if child}
@@ -52,6 +53,10 @@
 {/if}
 
 <style>
+  .desc :global(.markdown) {
+    font-size: inherit;
+    color: inherit;
+  }
   .props {
     list-style: none;
     margin: 0;

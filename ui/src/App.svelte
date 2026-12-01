@@ -8,13 +8,13 @@
   import Button from './components/Button.svelte';
   import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
   import { session, loadSession } from './state/session.svelte.js';
-  import { instance } from './state/instance.svelte.js';
+  import { instance, loadInstance } from './state/instance.svelte.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
   import { safeRedirect } from './lib/router.js';
-  import { crumbsFor, documentTitle } from './shell/crumbs.js';
+  import { crumbsFor, documentTitle, titlePlan } from './shell/crumbs.js';
 
   const isPublic = $derived(!!nav.route?.public);
 
@@ -25,6 +25,8 @@
       const stopTheme = initTheme();
       startRouter();
       loadSession();
+      // The instance name brands the tab title; fetch it alongside the session.
+      loadInstance();
       // Fetch the current screen's code while the session loads, not after.
       nav.route?.load?.().catch(() => {});
       return stopTheme;
@@ -49,8 +51,17 @@
     else if (session.status === 'anon') resetProjects();
   });
 
+  // One writer for the tab title, and only once it is final (see titlePlan):
+  // no "OxiDocket" -> instance name or key -> project name flips. Nothing is
+  // written before the instance name is known; pages that never report their
+  // name (a missing project) get the interim title after a moment.
+  let titleTimer;
   $effect(() => {
-    document.title = documentTitle(crumbsFor(nav, page), instance.name);
+    const title = documentTitle(crumbsFor(nav, page), instance.name);
+    clearTimeout(titleTimer);
+    const plan = titlePlan(nav, page, instance.status);
+    if (plan === 'write') document.title = title;
+    else if (plan === 'fallback') titleTimer = setTimeout(() => (document.title = title), 2500);
   });
 
   // Global shortcuts, only for signed-in users. While a modal is open only

@@ -337,6 +337,7 @@ pub struct NewFilter {
     #[schema(nullable)]
     pub description: String,
     /// Must be valid OQL.
+    #[schema(example = "assignee = currentUser() AND category != done")]
     pub oql: String,
     /// Defaults to `private`.
     pub visibility: Option<FilterVisibility>,

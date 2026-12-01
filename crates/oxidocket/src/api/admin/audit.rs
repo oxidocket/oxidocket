@@ -397,7 +397,8 @@ async fn entries(db: &PgPool, rows: Vec<Row>, resolve: Resolve) -> ApiResult<Vec
     responses(
         (status = 200, body = Page<AuditEntry>),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_audit(
     State(state): State<AppState>,
@@ -505,7 +506,8 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
         (status = 200, description = "NDJSON (`application/x-ndjson`) or CSV (`text/csv`) stream",
          content_type = "application/x-ndjson", body = String),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn export_audit(
     State(state): State<AppState>,
@@ -592,7 +594,8 @@ pub struct AuditFacets {
     responses(
         (status = 200, body = AuditFacets),
         (status = 401, body = Problem), (status = 403, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn audit_facets(
     State(state): State<AppState>,

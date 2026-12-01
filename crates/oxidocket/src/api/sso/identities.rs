@@ -95,7 +95,8 @@ async fn linked(state: &AppState, row: &Row) -> ApiResult<Vec<LinkedIdentity>> {
     responses(
         (status = 200, body = [LinkedIdentity]), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 404, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_identities(
     State(state): State<AppState>,
@@ -119,7 +120,8 @@ async fn list_identities(
         (status = 201, body = LinkedIdentity), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem), (status = 422, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn link_identity(
     State(state): State<AppState>,
@@ -236,7 +238,8 @@ async fn link_identity(
         (status = 200, body = Unlinked), (status = 401, body = Problem),
         (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn unlink_identity(
     State(state): State<AppState>,

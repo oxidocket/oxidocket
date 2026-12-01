@@ -268,7 +268,8 @@ pub struct UserWithPassword {
     responses(
         (status = 201, body = UserWithPassword),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn create_user(
     State(state): State<AppState>,
@@ -347,7 +348,8 @@ pub struct UpdateUser {
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem, description = "Would leave no active administrator"),
         (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn update_user(
     State(state): State<AppState>,
@@ -443,7 +445,8 @@ pub struct ResetPasswordResult {
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem, description = "SSO account without a local password"),
         (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn reset_password(
     State(state): State<AppState>,
@@ -517,7 +520,8 @@ async fn reset_password(
     responses(
         (status = 204, description = "Failed attempts cleared"),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn unlock_user(
     State(state): State<AppState>,
@@ -548,7 +552,8 @@ async fn unlock_user(
     responses(
         (status = 200, body = Page<TokenInfo>),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_user_tokens(
     State(state): State<AppState>,
@@ -567,7 +572,8 @@ async fn list_user_tokens(
     responses(
         (status = 204),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn revoke_user_token(
     State(state): State<AppState>,
@@ -608,7 +614,8 @@ pub struct UserProject {
     responses(
         (status = 200, body = Page<UserProject>),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_user_projects(
     State(state): State<AppState>,

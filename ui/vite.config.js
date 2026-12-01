@@ -14,7 +14,8 @@ export default defineConfig({
   },
   build: { outDir: 'dist', sourcemap: true },
   test: { environment: 'node' },
-  // Tests use Svelte's browser build (as the app does), so runes and
-  // effects behave as in the browser (the server build never runs effects).
+  // Tests use Svelte's browser build (as the app does), so runes and effects
+  // behave as in the browser and component tests (`// @vitest-environment
+  // jsdom`) can mount; the server build never runs effects.
   resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
 });

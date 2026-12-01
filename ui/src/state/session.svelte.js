@@ -36,18 +36,41 @@ function adopt(me) {
   adoptTheme(session.prefs.theme ?? 'dark');
 }
 
+/**
+ * Who the server says we are: the user (`GET /me` body), or null when signed
+ * out. Asks the public `/auth/session` probe, which answers 200 either way,
+ * so anonymous page loads don't log a 401 in the console.
+ */
+async function probeSession() {
+  try {
+    const probe = await api.get('/auth/session', { auth: false });
+    return probe?.signed_in ? probe.me : null;
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+  }
+  // An older server without the probe (e.g. mid rolling upgrade): ask /me.
+  try {
+    return await api.get('/me', { auth: false });
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return null;
+    throw e;
+  }
+}
+
 let sessionLoad = null;
 /** Load the signed-in user; concurrent calls share one request. */
 export function loadSession() {
   sessionLoad ??= (async () => {
     try {
-      adopt(await api.get('/me', { auth: false }));
-    } catch (e) {
+      const me = await probeSession();
+      if (me) adopt(me);
       // Signed in already: the session ended underneath us. Ask for the
       // password in place (shell/ReauthDialog) rather than leaving the page.
-      if (session.status === 'authed' && e instanceof ApiError && e.status === 401) session.expired = true;
-      // 404: the server answered but has no /me (identity API not deployed); offer sign-in.
-      else session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
+      else if (session.status === 'authed') session.expired = true;
+      else session.status = 'anon';
+    } catch (e) {
+      // 404: an older server without the probe (or no identity API at all); offer sign-in.
+      session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
     }
   })().finally(() => (sessionLoad = null));
   return sessionLoad;
@@ -163,10 +186,18 @@ export function verifyIdentity() {
   if (session.status !== 'authed') return Promise.resolve();
   verifying ??= (async () => {
     try {
-      const me = await api.get('/me', { auth: false });
+      const me = await probeSession();
+      if (!me) {
+        session.expired = true;
+        return;
+      }
+      // Signed in again (here or elsewhere): any re-auth prompt is over. A
+      // different account gets the "now signed in as" notice instead, never
+      // both dialogs stacked.
+      session.expired = false;
       if (me.id !== session.user?.id) session.switchedTo = me;
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) session.expired = true;
+    } catch {
+      /* unreachable: keep the page as it is; writes will surface errors */
     }
   })().finally(() => (verifying = null));
   return verifying;

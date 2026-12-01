@@ -234,7 +234,8 @@ impl JobFilter {
     responses(
         (status = 200, body = CountedPage<AdminJob>),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn list_jobs(
     State(state): State<AppState>,
@@ -281,7 +282,8 @@ async fn list_jobs(
     responses(
         (status = 200, body = AdminJob),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_job(
     State(state): State<AppState>,
@@ -307,7 +309,8 @@ async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
         (status = 200, body = AdminJob),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem, description = "The job is not failed or cancelled"),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn retry_job(
     State(state): State<AppState>,
@@ -365,7 +368,8 @@ async fn retry_job(
         (status = 200, body = AdminJob),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
         (status = 409, body = Problem, description = "The job is not queued, or is housekeeping"),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn cancel_job(
     State(state): State<AppState>,
@@ -478,7 +482,8 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
     responses(
         (status = 200, body = JobStats),
         (status = 401, body = Problem), (status = 403, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn job_stats(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Json<JobStats>> {
     Ok(Json(stats(&state).await?))

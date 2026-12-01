@@ -72,6 +72,14 @@ const SECONDARY_WEIGHT = 0.8;
 // A title match must average this many points per query character; below it
 // the letters are scattered without word starts or runs (c..p..k).
 const FLOOR_PER_CHAR = 3;
+// Queries this short match only word starts and runs ("gp" -> Go to Projects,
+// "sho" -> Show): a few letters scattered mid-word match almost anything.
+const SHORT_QUERY = 3;
+
+/** Every matched letter starts a word or continues the previous match. */
+function tight(text, indices) {
+  return indices.every((i, n) => (n > 0 && i === indices[n - 1] + 1) || bonusAt(text, i) > 0);
+}
 
 /**
  * Secondary text (keywords, summaries) matches only on word prefixes: every
@@ -106,7 +114,8 @@ export function rank(query, items, primary, secondary) {
   const out = [];
   items.forEach((item, order) => {
     const fuzzy = score(query, primary(item));
-    const p = fuzzy && fuzzy.score >= floor ? fuzzy : null;
+    const short = query.replace(/\s+/g, '').length <= SHORT_QUERY;
+    const p = fuzzy && fuzzy.score >= floor && (!short || tight(primary(item), fuzzy.indices)) ? fuzzy : null;
     const extra = secondary?.(item);
     const s = extra ? wordPrefixScore(query, extra) : null;
     const sScore = s ? s.score * SECONDARY_WEIGHT : -Infinity;

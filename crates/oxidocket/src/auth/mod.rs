@@ -103,9 +103,11 @@ pub fn is_safe(method: &Method) -> bool {
 
 /// What an account that must change its password may still do: read who it
 /// is and its preferences (the UI needs both to render the change step) and
-/// change the password. Signing out needs no authentication.
-const PASSWORD_CHANGE_ALLOWED: [(Method, &str); 4] = [
+/// change the password. Signing out needs no authentication. The session
+/// probe returns the same body as `GET /me` and is how the UI loads it.
+const PASSWORD_CHANGE_ALLOWED: [(Method, &str); 5] = [
     (Method::GET, "/api/v1/me"),
+    (Method::GET, "/api/v1/auth/session"),
     (Method::GET, "/api/v1/me/preferences"),
     (Method::PUT, "/api/v1/me/preferences"),
     (Method::POST, "/api/v1/me/password"),

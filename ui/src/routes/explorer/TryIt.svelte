@@ -9,7 +9,7 @@
   import { api, BASE } from '../../lib/api.js';
   import { reasonPhrase } from '../../lib/http.js';
   import { copyText } from '../../lib/clipboard.js';
-  import { curlFor, exampleFor, fillPath } from '../../lib/openapi.js';
+  import { curlFor, fillPath, requestExample } from '../../lib/openapi.js';
 
   /** Build and send a request as the signed-in user, then show the response. */
   /** @type {{ doc: any, op: any }} */
@@ -17,6 +17,8 @@
 
   const pathParams = $derived(op.parameters.filter((p) => p.in === 'path'));
   const queryParams = $derived(op.parameters.filter((p) => p.in === 'query'));
+  // Header parameters (If-Match, If-None-Match, …); the browser supplies cookies.
+  const headerParams = $derived(op.parameters.filter((p) => p.in === 'header' && p.name.toLowerCase() !== 'cookie'));
   const bodySchema = $derived(op.requestBody?.content?.['application/json']?.schema);
 
   let values = $state({});
@@ -27,11 +29,13 @@
   let response = $state(null);
   let view = $state('body');
 
-  // Reset the form whenever the operation changes.
+  // Reset the form whenever the operation changes. Fields read through a
+  // function binding (`?? ''`), so a newly shown operation never binds
+  // `undefined` into Input before this effect runs.
   $effect(() => {
     op;
     values = {};
-    const ex = exampleFor(doc, bodySchema);
+    const ex = requestExample(doc, bodySchema);
     body = ex === undefined ? '' : JSON.stringify(ex, null, 2);
     response = null;
     bodyError = '';
@@ -41,9 +45,10 @@
   const pathValues = $derived(Object.fromEntries(pathParams.map((p) => [p.name, values[p.name] ?? ''])));
   const queryValues = $derived(Object.fromEntries(queryParams.map((p) => [p.name, values[p.name] ?? ''])));
   const url = $derived(fillPath(op.apiPath, pathValues, queryValues));
+  const headers = $derived(Object.fromEntries(headerParams.map((p) => [p.name, (values[p.name] ?? '').trim()]).filter(([, v]) => v)));
   const missing = $derived(pathParams.filter((p) => !values[p.name]?.trim()).map((p) => p.name));
   const destructive = $derived(op.method === 'DELETE');
-  const curl = $derived(curlFor({ method: op.method, url: `${location.origin}${BASE}${url}`, body: bodySchema ? body : '' }));
+  const curl = $derived(curlFor({ method: op.method, url: `${location.origin}${BASE}${url}`, body: bodySchema ? body : '', headers }));
 
   async function send() {
     bodyError = '';
@@ -63,7 +68,7 @@
     sending = true;
     confirmDestructive = false;
     try {
-      response = await api.send(op.method, url, { raw: bodySchema ? body : undefined });
+      response = await api.send(op.method, url, { raw: bodySchema ? body : undefined, headers });
       view = 'body';
     } catch (e) {
       response = { ok: false, status: 0, statusText: 'Network error', headers: {}, data: e.message, text: e.message, ms: 0 };
@@ -83,15 +88,15 @@
 </script>
 
 <div class="try">
-  {#if pathParams.length || queryParams.length}
+  {#if pathParams.length || queryParams.length || headerParams.length}
     <div class="params">
-      {#each [...pathParams, ...queryParams] as p (p.in + p.name)}
+      {#each [...pathParams, ...queryParams, ...headerParams] as p (p.in + p.name)}
         <Input
           label={p.name}
-          bind:value={values[p.name]}
+          bind:value={() => values[p.name] ?? '', (v) => (values[p.name] = v)}
           optional={!p.required}
           placeholder={p.in === 'path' ? 'required' : (p.schema?.type ?? '')}
-          hint={p.description ?? (p.in === 'query' ? 'Query parameter' : 'Path parameter')}
+          hint={p.description ?? ({ query: 'Query parameter', header: 'Header' }[p.in] ?? 'Path parameter')}
           spellcheck="false"
           class="mono-input"
         />

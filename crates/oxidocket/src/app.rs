@@ -96,6 +96,7 @@ pub fn build(state: &AppState) -> Router {
             .layer(TraceLayer::new_for_http().make_span_with(request_span))
             .layer(PropagateRequestIdLayer::new(REQUEST_ID))
             .layer(security_headers)
+            .layer(axum::middleware::from_fn(api_cache_control))
             .layer(CompressionLayer::new())
             // Inside compression, so it reads (and replaces) uncompressed bodies.
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
@@ -160,6 +161,36 @@ async fn ui_cache_control(
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
     }
+    res
+}
+
+/// Cache policy for the API. Responses depend on the caller's cookie or
+/// token, so by default nothing is stored (`no-store`). A response with an
+/// `ETag` may be kept privately and revalidated (`private, no-cache`), so
+/// conditional requests keep working. Handlers that set `Cache-Control`
+/// themselves (archive downloads, SSO pages) keep theirs. Every API response
+/// varies by credentials.
+async fn api_cache_control(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !req.uri().path().starts_with("/api/") {
+        return next.run(req).await;
+    }
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let policy = if headers.contains_key(header::ETAG) {
+            "private, no-cache"
+        } else {
+            "no-store"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    }
+    headers.append(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
     res
 }
 

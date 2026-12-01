@@ -88,7 +88,9 @@ docs/                    this file, API and admin guides
 
 **Auth in handlers**
 - `user: AuthUser` requires authentication. `Option<AuthUser>` allows
-  anonymous callers. `admin: AdminUser` requires an administrator.
+  anonymous callers. `admin: AdminUser` requires an administrator; such
+  handlers add `extensions(("x-oxidocket-admin" = json!(true)))` to their
+  `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails on drift).
 - Project access: `auth::authz::require_project_role(&db, &user, project_id, ProjectRole::Member)`.
   Use `Viewer` for reads, `Member` for issue edits, and `Admin` for project
   settings.

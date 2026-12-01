@@ -4,11 +4,11 @@ import { navigate } from './nav.svelte.js';
 import { adminCommands } from './adminCommands.js';
 import { ui, toggleSidebar } from './ui.svelte.js';
 import { setTheme, theme, THEME_META } from './theme.svelte.js';
-import { logout } from './session.svelte.js';
+import { logout, session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
 import { contextCommands } from './registry.svelte.js';
-import { issueUi, openCreateIssue } from './issueUi.svelte.js';
+import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
 import { markAllRead, notifications } from './notifications.svelte.js';
@@ -49,7 +49,8 @@ export function baseCommands() {
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
     { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },
 
-    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', run: () => openCreateIssue() },
+    // Hidden from the palette when it would be refused; the `c` key still explains why.
+    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', palette: !createIssueRefusal(issueUi.contextProject), run: () => openCreateIssue() },
     {
       id: 'new-project',
       title: 'Create project',
@@ -103,7 +104,28 @@ export const projectCommand = (p) => ({
   run: go(`/projects/${encodeURIComponent(p.key)}`),
 });
 
-/** Commands for the palette: base and context actions plus one entry per project. */
+/**
+ * Settings pages of the project in view (or the last one used), for those who
+ * can change them: project admins and instance admins. Others would dead-end.
+ */
+function currentProjectCommands() {
+  const key = issueUi.contextProject;
+  const p = key && projects.items.find((x) => x.key === key);
+  if (!p || !(p.my_role === 'admin' || session.user?.is_admin)) return [];
+  const base = `/projects/${encodeURIComponent(p.key)}/settings`;
+  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  return [
+    at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'),
+    at('project-members', `${p.name} members`, 'users', `${base}/members`, 'members people team roles access invite'),
+    at('project-statuses', `${p.name} statuses and workflow`, 'layers', `${base}/statuses`, 'statuses workflow transitions columns'),
+    at('project-types', `${p.name} issue types`, 'ticket', `${base}/types`, 'issue types bug task story epic'),
+  ];
+}
+
+/** Commands for the palette: base and context actions, the project in view, plus one entry per project. */
 export function paletteCommands(extra = []) {
-  return [...allCommands().filter((c) => c.palette !== false), ...projects.items.map(projectCommand), ...extra];
+  // One entry per id: the palette keys its list by id. The first wins, and
+  // screens' own commands (in allCommands) come before the generic ones.
+  const seen = new Set();
+  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projects.items.map(projectCommand), ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
 }

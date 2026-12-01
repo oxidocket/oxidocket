@@ -8,9 +8,20 @@ import { session } from './session.svelte.js';
 
 export const DEFAULT_NAME = 'OxiDocket';
 
+// The last name we saw, so the tab title and brand are right from the first
+// frame instead of flipping from the default once GET /instance returns.
+const NAME_KEY = 'oxidocket.instanceName';
+function cachedName() {
+  try {
+    return localStorage.getItem(NAME_KEY) || DEFAULT_NAME;
+  } catch {
+    return DEFAULT_NAME;
+  }
+}
+
 export const instance = $state({
   /** @type {'idle'|'loading'|'ready'|'error'} */ status: 'idle',
-  name: DEFAULT_NAME,
+  name: cachedName(),
   /** @type {string|null} */ logo_url: null,
   /** @type {{ message: string, severity: 'info'|'warning'|'critical', expires_at?: string|null } | null} */ banner: null,
   maintenance: { enabled: false, message: /** @type {string|null} */ (null), expected_end_at: /** @type {string|null} */ (null) },
@@ -24,6 +35,11 @@ export function adoptInstance(info) {
   if (!info || typeof info !== 'object') return;
   Object.assign(instance, info, { name: info.name || DEFAULT_NAME, status: 'ready' });
   setInstanceName(instance.name);
+  try {
+    localStorage.setItem(NAME_KEY, instance.name);
+  } catch {
+    /* storage blocked: the default shows until the next load */
+  }
 }
 
 /**

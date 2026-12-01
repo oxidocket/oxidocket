@@ -134,6 +134,38 @@ async fn get_me(
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
+/// Who is signed in, if anyone.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionProbe {
+    pub signed_in: bool,
+    /// Present when signed in: the same body as `GET /me`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub me: Option<Me>,
+}
+
+/// Whether this browser (or token) is signed in, and as whom. Public: answers
+/// 200 for anonymous callers, so clients can check without provoking a 401.
+/// An invalid API token is still rejected.
+#[utoipa::path(
+    get, path = "/auth/session", tag = "auth", operation_id = "getSession",
+    security(()),
+    responses((status = 200, body = SessionProbe), (status = 401, body = Problem, description = "An invalid API token was presented"))
+)]
+async fn get_session(
+    State(state): State<AppState>,
+    user: Option<AuthUser>,
+    jar: CookieJar,
+) -> ApiResult<Json<SessionProbe>> {
+    let me = match user {
+        Some(user) => Some(load_me(&state, &user, &jar).await?),
+        None => None,
+    };
+    Ok(Json(SessionProbe {
+        signed_in: me.is_some(),
+        me,
+    }))
+}
+
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct UpdateMe {
     pub display_name: Option<String>,
@@ -390,10 +422,21 @@ pub struct CreatedToken {
     pub info: TokenInfo,
 }
 
+/// A token scope, for the API description (requests carry plain strings).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenScope {
+    Read,
+    Write,
+    Admin,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateToken {
+    #[schema(example = "CI pipeline")]
     pub name: String,
     /// Any of `read`, `write`, `admin`. `admin` requires an administrator.
+    #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -771,6 +814,7 @@ async fn revoke_session(
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_me, update_me))
+        .routes(routes!(get_session))
         .routes(routes!(get_preferences, put_preferences))
         .routes(routes!(change_password))
         .routes(routes!(list_tokens, create_token, revoke_all_tokens))
