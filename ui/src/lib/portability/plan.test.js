@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, countRows, decisions, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, countRows, decisions, emailWarnings, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -104,13 +104,14 @@ describe('plan review', () => {
     expect(decisions(plan)).toEqual({
       keys: [{ archiveKey: 'OXI', key: 'OXI', error: 'OXI is taken here: choose a new key for the copy.' }, { archiveKey: 'OPS', key: 'OPS', error: null }],
       people: [
-        { archiveId: 'a1', username: 'root', name: 'Root', reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root' },
-        { archiveId: 'a2', username: 'kim', name: 'Kim', reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim' },
+        { archiveId: 'a1', username: 'root', name: 'Root', email: null, reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root', localEmail: null, matchedBy: 'username', emailDiffers: false },
+        { archiveId: 'a2', username: 'kim', name: 'Kim', email: null, reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim', localEmail: null, matchedBy: null, emailDiffers: false },
       ],
+      matched: [{ archiveId: 'a3', username: 'ann', name: 'Ann', email: null, reason: 'matched', message: '', localId: 'l3', localUsername: 'ann', localEmail: null, matchedBy: 'id', emailDiffers: false }],
     });
   });
 
-  it('keeps people the reviewer already decided on, and offers mapping for invalid users', () => {
+  it('keeps each person in the section the uploaded plan put them in, whatever is chosen', () => {
     const plan = {
       projects: [],
       users: [
@@ -119,10 +120,14 @@ describe('plan review', () => {
       ],
       errors: [finding('invalid_user', { file: 'users.ndjson', record: 'admin', message: 'users.ndjson (admin): username is already taken here: map this user to an existing account' })],
     };
-    expect(decisions(plan, { a2: 'l9' }).people.map((p) => [p.archiveId, p.reason])).toEqual([
-      ['a1', 'invalid_user'],
-      ['a2', 'chosen'],
-    ]);
+    const d = decisions(plan, { a2: 'l9' });
+    expect(d.people.map((p) => [p.archiveId, p.reason])).toEqual([['a1', 'invalid_user']]);
+    expect(d.matched.map((p) => p.archiveId)).toEqual(['a2']);
+    // After the choices are dry-run, the plan changes, but the base (as uploaded) keeps the sections.
+    const after = { ...plan, errors: [], users: [{ ...plan.users[0], action: 'match', matched_by: 'override' }, { ...plan.users[1], action: 'create_placeholder', matched_by: null }] };
+    const d2 = decisions(after, { a1: 'l7', a2: 'create' }, { base: plan });
+    expect(d2.people.map((p) => [p.archiveId, p.reason])).toEqual([['a1', 'chosen']]);
+    expect(d2.matched.map((p) => [p.archiveId, p.localId])).toEqual([['a2', 'l2']]);
     expect(decisions(plan).people[0].message).toBe('username is already taken here: map this user to an existing account');
   });
 
@@ -168,6 +173,7 @@ describe('upload errors', () => {
     expect(uploadErrorText(e(422, { archive: ['the archive is not a valid .tar.zst file: Unknown frame descriptor'] }), 'project')).toBe('The archive is not a valid .tar.zst file: Unknown frame descriptor.');
     expect(uploadErrorText(e(413, null, 'too large'), 'project')).toMatch(/larger than this server accepts/);
     expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
+    expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign in again, then upload the file again.');
   });
 });
 
@@ -184,5 +190,51 @@ describe('key errors', () => {
     const plan = { projects: [{ archive_key: 'OXI', key: 'a b' }], errors: [finding('invalid_key', { record: 'OXI', field: 'key' })] };
     expect(decisions(plan).keys[0].error).toBe('“a b” is not a valid key: 2 to 10 characters, an uppercase letter first, then uppercase letters or digits.');
     expect(groupErrors(plan.errors, { except: ['key'] })).toEqual([]);
+  });
+});
+
+describe('matched people', () => {
+  const plan = {
+    projects: [],
+    errors: [],
+    users: [
+      { archive_id: 'a1', username: 'ada', display_name: 'Ada', email: 'ada@old.example', action: 'match', matched_by: 'username', local_id: 'l1', local_username: 'ada' },
+      { archive_id: 'a2', username: 'bob', display_name: 'Bob', email: 'Bob@x.example', action: 'match', matched_by: 'email', local_id: 'l2', local_username: 'robert', local_email: 'bob@x.example' },
+      { archive_id: 'a3', username: 'cy', display_name: 'Cy', email: 'cy@x.example', action: 'create_placeholder', local_id: 'l3', local_username: 'cy' },
+    ],
+  };
+  it('lists every matched person with both emails and how they were matched', () => {
+    const { matched } = decisions(plan, {}, { locals: { l1: { email: 'ada@new.example' } } });
+    expect(matched.map((p) => [p.username, p.email, p.localUsername, p.localEmail, p.matchedBy, p.emailDiffers])).toEqual([
+      ['ada', 'ada@old.example', 'ada', 'ada@new.example', 'username', true],
+      ['bob', 'Bob@x.example', 'robert', 'bob@x.example', 'email', false],
+    ]);
+  });
+  it('puts a different email under "Review before applying", unless the server already asks about it', () => {
+    const { matched } = decisions(plan, {}, { locals: { l1: { email: 'ada@new.example' } } });
+    const w = emailWarnings(matched);
+    expect(w).toEqual([{ code: 'email_differs', record: 'ada', message: 'Ada (ada@old.example) is matched by username to the account ada here, whose email is ada@new.example. Choose under People whether this is the same person.' }]);
+    expect(groupWarnings(w)[0].title).toBe('Review before applying');
+    // Flagged by the server (needs_review): asked under People instead, not twice.
+    const flagged = { ...plan, errors: [finding('needs_review', { record: 'ada' })] };
+    expect(emailWarnings(decisions(flagged, {}, { locals: { l1: { email: 'ada@new.example' } } }).matched)).toEqual([]);
+  });
+});
+
+describe('plain language', () => {
+  it('turns API instructions into what to do in the review', () => {
+    expect(plainMessage('users.ndjson (root): matches the administrator account root by username: confirm with user_mapping (map it to that account, or "create" a placeholder instead), since the import would attribute work to an administrator')).toBe('Matches the administrator account root by username: choose whether this is the same person, since the import would attribute work to an administrator.');
+    expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
+    expect(plainMessage('project OXI: the key OXI is already in use here; choose a new key (option project_key or project_keys)')).toBe('Project OXI: the key OXI is already in use here; choose a new key.');
+  });
+  it('names the right archive kind in both directions, without API paths', () => {
+    const e = (msg) => ({ status: 422, fieldErrors: { archive: [msg] } });
+    expect(uploadErrorText(e('this is a full-instance archive: import it with POST /admin/import'), 'project')).toBe('This is a whole-instance archive. Choose “Whole instance” above and upload it again.');
+    expect(uploadErrorText(e('this is a project archive: import it with POST /projects/import'), 'instance')).toBe('This is a project archive. Choose “Project archive” above and upload it again.');
+    expect(uploadErrorText(e('this is a project archive: import it with POST /projects/import'), 'jira')).toBe('This is a project archive. Choose “Project archive” above and upload it again.');
+  });
+  it('says what happens to issue keys', () => {
+    expect(idsText(true)).toBe('Issue keys kept');
+    expect(idsText(false)).toBe('Copied with new keys');
   });
 });

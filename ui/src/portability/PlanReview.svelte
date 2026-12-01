@@ -8,22 +8,44 @@
   import Icon from '../components/Icon.svelte';
   import PersonChoice from './PersonChoice.svelte';
   import { formatCount, formatDateTime } from '../lib/format.js';
-  import { countRows, decisions, groupErrors, groupWarnings, settingsRows, userSummary } from '../lib/portability/plan.js';
+  import { api } from '../lib/api.js';
+  import { countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, userSummary } from '../lib/portability/plan.js';
+  import { untrack } from 'svelte';
 
   /**
-   * @type {{ plan: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
+   * @type {{ plan: any, base?: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
    *          checking?: boolean, onchange: () => void }}
+   * `base`: the plan as uploaded (keeps each person in one section while choices are checked).
    */
-  let { plan, choices = $bindable(), checking = false, onchange } = $props();
+  let { plan, base = plan, choices = $bindable(), checking = false, onchange } = $props();
 
   const SOURCES = { oxidocket: 'OxiDocket archive', jira_json: 'Jira (JSON)', jira_csv: 'Jira (CSV)' };
   const source = $derived(SOURCES[plan.source] ?? plan.source);
-  // Taken project keys are fixed (and explained) in the Projects table.
-  const errs = $derived(groupErrors(plan.errors, { except: ['key'] }));
-  const warns = $derived(groupWarnings(plan.warnings));
+  // Local accounts' emails, to compare with the archive's (when the plan
+  // does not carry them). Fetched once per account, a few at a time.
+  const LOOKUP_LIMIT = 500;
+  let locals = $state.raw({});
+  $effect(() => {
+    const ids = [...new Set((base.users ?? []).filter((u) => u.action === 'match' && u.local_email === undefined).map((u) => u.local_id))].slice(0, LOOKUP_LIMIT);
+    const missing = untrack(() => ids.filter((id) => !(id in locals)));
+    if (!missing.length) return;
+    let cancelled = false;
+    (async () => {
+      for (let i = 0; i < missing.length && !cancelled; i += 8) {
+        const got = await Promise.all(missing.slice(i, i + 8).map((id) => api.get(`/users/${encodeURIComponent(id)}`).then((u) => [id, { email: u.email ?? null }], () => [id, { email: null }])));
+        if (!cancelled) locals = { ...locals, ...Object.fromEntries(got) };
+      }
+    })();
+    return () => (cancelled = true);
+  });
+
+  const todo = $derived(decisions(plan, choices.mapping, { base, locals }));
+  // Project keys are fixed (and explained) in the Projects table, people
+  // under People: the problem list has the rest.
+  const errs = $derived(groupErrors(plan.errors, { except: ['key', 'mapping'] }));
+  const warns = $derived(groupWarnings([...emailWarnings(todo.matched), ...(plan.warnings ?? [])]));
   const settings = $derived(settingsRows(plan.settings_changes));
   const people = $derived(userSummary(plan.users));
-  const todo = $derived(decisions(plan, choices.mapping));
   const errorCount = $derived(plan.errors?.length ?? 0);
 
   let keyTimer = 0;
@@ -37,6 +59,14 @@
     onchange();
   }
   $effect(() => () => clearTimeout(keyTimer));
+
+  // Matched people: a summary row each, opened to change the match. Those
+  // worth a look start open. Long lists show the first ones until asked.
+  const SHOWN = 50;
+  let showAll = $state(false);
+  let open = $state({});
+  const isOpen = (p) => open[p.archiveId] ?? (p.emailDiffers || p.reason !== 'matched' || !!choices.mapping[p.archiveId]);
+  const shownMatched = $derived(showAll ? todo.matched : todo.matched.slice(0, SHOWN));
 </script>
 
 <div class="review" aria-busy={checking}>
@@ -70,9 +100,9 @@
 
   {#if todo.keys.length}
     <section aria-labelledby="pr-projects">
-      <h3 id="pr-projects">Projects</h3>
+      <h4 id="pr-projects">Projects</h4>
       <table class="projects">
-        <thead><tr><th scope="col">In the archive</th><th scope="col">Imported as</th><th scope="col" class="num">Issues</th><th scope="col">Ids</th></tr></thead>
+        <thead><tr><th scope="col">In the archive</th><th scope="col">Imported as</th><th scope="col" class="num">Issues</th><th scope="col">Issue keys</th></tr></thead>
         <tbody>
           {#each todo.keys as k, i (k.archiveKey)}
             {@const p = plan.projects[i]}
@@ -94,7 +124,7 @@
                 {#if k.error}<p class="field-err" id="key-err-{k.archiveKey}">{k.error}</p>{/if}
               </td>
               <td class="num">{formatCount(p.issues)}</td>
-              <td>{p.ids_preserved ? 'Kept' : 'New (a copy)'}</td>
+              <td>{idsText(p.ids_preserved)}</td>
             </tr>
           {/each}
         </tbody>
@@ -102,29 +132,60 @@
     </section>
   {/if}
 
-  {#if todo.people.length}
-    <section aria-labelledby="pr-people-decide">
-      <h3 id="pr-people-decide">People to decide on</h3>
-      <div class="people-list">
-        {#each todo.people as person (person.archiveId)}
-          <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} onchange={(v) => setMapping(person.archiveId, v)} />
-        {/each}
-      </div>
+  {#if todo.people.length || todo.matched.length}
+    <section aria-labelledby="pr-people">
+      <h4 id="pr-people">People</h4>
+      {#if todo.people.length}
+        <h5>To decide on</h5>
+        <div class="people-list">
+          {#each todo.people as person (person.archiveId)}
+            <PersonChoice {person} value={choices.mapping[person.archiveId] ?? ''} onchange={(v) => setMapping(person.archiveId, v)} />
+          {/each}
+        </div>
+      {/if}
+      {#if todo.matched.length}
+        <h5>Matched to accounts here ({formatCount(todo.matched.length)})</h5>
+        <p class="hint">Their work is attributed to these accounts. Open one to choose differently.</p>
+        <ul class="matched">
+          {#each shownMatched as p (p.archiveId)}
+            <li class:differs={p.emailDiffers || p.reason !== 'matched'}>
+              <div class="match-row">
+                <span class="who-from"><strong>{p.name}</strong> <span class="muted">{p.email ?? 'no email'}</span></span>
+                <Icon name="arrow-right" size={13} />
+                <span class="who-to"><strong class="mono">{p.localUsername}</strong> <span class="muted">{p.localEmail ?? (p.localId in locals ? 'no email shown' : '…')}</span></span>
+                <span class="by">by {matchedByText(p.matchedBy)}{#if p.emailDiffers}<span class="tag-warn">different email</span>{/if}{#if choices.mapping[p.archiveId]}<Badge tone="accent">changed</Badge>{/if}</span>
+                <button type="button" class="toggle" aria-expanded={isOpen(p)} aria-controls="match-{p.archiveId}" onclick={() => (open = { ...open, [p.archiveId]: !isOpen(p) })}>
+                  {isOpen(p) ? 'Close' : 'Change…'}<span class="visually-hidden"> the match for {p.name}</span>
+                </button>
+              </div>
+              <div id="match-{p.archiveId}" hidden={!isOpen(p)}>
+                {#if isOpen(p)}
+                  {#if p.reason !== 'matched' || p.emailDiffers}<p class="why">{p.reason === 'matched' ? 'The email addresses differ: choose whether this is the same person.' : plainMessage(p.message)}</p>{/if}
+                  <PersonChoice compact person={{ ...p, reason: 'matched' }} value={choices.mapping[p.archiveId] ?? ''} onchange={(v) => setMapping(p.archiveId, v)} />
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+        {#if todo.matched.length > shownMatched.length}
+          <button type="button" class="more" onclick={() => (showAll = true)}>Show all {formatCount(todo.matched.length)}</button>
+        {/if}
+      {/if}
     </section>
   {/if}
 
   {#if errs.length}
     <section aria-labelledby="pr-errors">
-      <h3 id="pr-errors">Problems</h3>
+      <h4 id="pr-errors">Problems</h4>
       {#each errs as g (g.file ?? '')}
         <div class="group">
-          <h4 class="mono">{g.file ?? 'General'}</h4>
+          <h5 class="mono">{g.file ?? 'General'}</h5>
           <ul class="findings">
             {#each g.items as f, i (i)}
               <li class="finding error">
                 <Icon name="alert" size={14} />
                 <div>
-                  <p>{f.message}</p>
+                  <p>{plainMessage(f.message)}</p>
                   {#if f.where}<p class="where">{f.where}</p>{/if}
                   {#if f.fix === 'key'}<p class="fix">Choose a new key under Projects above.</p>{:else if f.fix === 'mapping'}<p class="fix">Decide under People above.</p>{/if}
                 </div>
@@ -138,15 +199,15 @@
 
   {#if warns.length}
     <section aria-labelledby="pr-warnings">
-      <h3 id="pr-warnings">Notes</h3>
+      <h4 id="pr-warnings">Notes</h4>
       {#each warns as g (g.level)}
         <div class="group {g.level}">
-          <h4>{#if g.level === 'high'}<Icon name="shield" size={14} />{/if}{g.title}</h4>
+          <h5>{#if g.level === 'high'}<Icon name="shield" size={14} />{/if}{g.title}</h5>
           <ul class="findings">
             {#each g.items as f, i (i)}
               <li class="finding {g.level}">
                 <Icon name={g.level === 'info' ? 'info' : 'alert'} size={14} />
-                <div><p>{f.message}</p>{#if f.where}<p class="where">{f.where}</p>{/if}</div>
+                <div><p>{plainMessage(f.message)}</p>{#if f.where}<p class="where">{f.where}</p>{/if}</div>
               </li>
             {/each}
           </ul>
@@ -157,7 +218,7 @@
 
   {#if settings.length}
     <section aria-labelledby="pr-settings">
-      <h3 id="pr-settings">Instance settings this import changes</h3>
+      <h4 id="pr-settings">Instance settings this import changes</h4>
       <table class="settings">
         <thead><tr><th scope="col">Setting</th><th scope="col">Now</th><th scope="col">After the import</th></tr></thead>
         <tbody>
@@ -174,7 +235,7 @@
   {/if}
 
   <section aria-labelledby="pr-contents">
-    <h3 id="pr-contents">What it brings</h3>
+    <h4 id="pr-contents">What it brings</h4>
     <dl class="counts">
       {#each countRows(plan.counts) as c (c.key)}
         <div><dt>{c.label}</dt><dd>{formatCount(c.count)}</dd></div>
@@ -239,11 +300,11 @@
     flex: none;
     margin-top: 1px;
   }
-  h3 {
+  h4 {
     margin: 0 0 var(--space-2);
     font-size: var(--text-md);
   }
-  h4 {
+  h5 {
     display: flex;
     align-items: center;
     gap: var(--space-1);
@@ -254,7 +315,7 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
-  .group.high h4 {
+  .group.high h5 {
     color: var(--danger);
   }
   table {
@@ -407,5 +468,68 @@
     .projects td:nth-child(4) {
       display: none;
     }
+  }
+  .tag-warn {
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  .hint {
+    margin: 0 0 var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .matched {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .matched > li {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  .matched > li.differs {
+    border-color: var(--warn);
+  }
+  .match-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    font-size: var(--text-sm);
+  }
+  .match-row .muted {
+    overflow-wrap: anywhere;
+  }
+  .by {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+  }
+  .toggle,
+  .more {
+    margin-left: auto;
+    padding: 2px var(--space-2);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+  .more {
+    margin: var(--space-2) 0 0;
+  }
+  .why {
+    margin: var(--space-2) 0 0;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
 </style>

@@ -233,6 +233,7 @@
     border: 0;
     min-inline-size: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-6);
     min-width: 0;
   }
@@ -260,11 +261,13 @@
   }
   @media (max-width: 900px) {
     .layout {
-      grid-template-columns: 1fr;
+      /* minmax(0, …): the tab row scrolls within itself, not the page. */
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-4);
     }
     nav {
       position: static;
+      min-width: 0;
     }
     ul {
       grid-auto-flow: column;

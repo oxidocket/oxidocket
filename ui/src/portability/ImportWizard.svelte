@@ -18,6 +18,7 @@
   import { watchJob } from '../lib/portability/jobs.js';
   import { applyState, optionsFor, resultRows, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
+  import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
 
@@ -41,6 +42,10 @@
   let uploadCtrl = null;
 
   let plan = $state.raw(null);
+  // The plan as uploaded (no options): it decides where each person is listed.
+  let basePlan = $state.raw(null);
+  let uploadNote = $state('');
+  /** @type {HTMLElement} */ let uploadActions = $state();
   let loadError = $state(null);
   let checking = $state(false);
   let optionError = $state('');
@@ -69,6 +74,7 @@
     if (!file) return;
     uploading = true;
     uploadError = '';
+    uploadNote = '';
     fraction = 0;
     uploadCtrl = new AbortController();
     const form = new FormData();
@@ -81,12 +87,21 @@
     try {
       const p = await api.upload(path, form, { onProgress: (f) => (fraction = f), signal: uploadCtrl.signal });
       plan = p;
+      basePlan = p;
       choices = { keys: {}, mapping: {} };
       checked = EMPTY;
       go(`/admin/data/${p.id}`);
       focusHeading();
     } catch (e) {
-      if (e?.name !== 'AbortError') uploadError = uploadErrorText(e, kind);
+      if (e?.name === 'AbortError') {
+        uploadNote = 'Upload cancelled.';
+        uploading = false;
+        // Back to the button that starts it again.
+        tick().then(() => uploadActions?.querySelector('button')?.focus());
+      } else {
+        authFailed = e?.status === 401;
+        uploadError = uploadErrorText(e, kind);
+      }
     } finally {
       uploading = false;
     }
@@ -125,10 +140,23 @@
         choices = saved ?? { keys: {}, mapping: {} };
         checked = EMPTY;
         plan = p;
+        basePlan = p;
         if (saved && (Object.keys(saved.keys).length || Object.keys(saved.mapping).length)) replan();
       },
       (e) => (loadError = e),
     );
+  });
+
+  // A 401 (session expired) opens the sign-in dialog; once signed in again,
+  // the error it left here is stale.
+  let authFailed = false;
+  $effect(() => {
+    if (session.expired) return;
+    untrack(() => {
+      if (!authFailed) return;
+      authFailed = false;
+      uploadError = optionError = applyError = '';
+    });
   });
 
   let replanSeq = 0;
@@ -143,7 +171,7 @@
       const p = await api.post(`/imports/${plan.id}/plan`, optionsFor(choices, plan.projects.length));
       if (seq === replanSeq) ((plan = p), (checked = sent));
     } catch (e) {
-      if (seq === replanSeq) optionError = errorText(e);
+      if (seq === replanSeq) ((authFailed = e?.status === 401), (optionError = errorText(e)));
     } finally {
       if (seq === replanSeq) checking = false;
     }
@@ -206,7 +234,7 @@
         // check again; the review then says exactly what.
         applyError = e.status === 409 ? errorText(e) : 'Not imported: something changed here since you reviewed the plan. The problems are listed below.';
         await replan();
-      } else applyError = errorText(e);
+      } else ((authFailed = e?.status === 401), (applyError = errorText(e)));
     } finally {
       applying = false;
     }
@@ -256,7 +284,7 @@
         <Select label="Month names" bind:value={locale} options={LOCALES} />
       </div>
     {/if}
-    <DropZone {file} accept={chosenKind.accept} hint="Nothing is imported until you review the plan and apply it." disabled={uploading} onpick={(f) => ((file = f), (uploadError = ''))} />
+    <DropZone {file} accept={chosenKind.accept} hint="Nothing is imported until you review the plan and apply it." disabled={uploading} onpick={(f) => ((file = f), (uploadError = ''), (uploadNote = ''))} />
     {#if uploading}
       <div class="uploading">
         <div class="bar" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(fraction * 100)}><span style:width="{fraction * 100}%"></span></div>
@@ -264,7 +292,8 @@
       </div>
     {/if}
     {#if uploadError}<p class="error" role="alert">{uploadError}</p>{/if}
-    <div class="actions">
+    <p class="muted note" role="status">{uploadNote}</p>
+    <div class="actions" bind:this={uploadActions}>
       {#if uploading}
         <Button variant="ghost" onclick={() => uploadCtrl?.abort()}>Cancel upload</Button>
       {:else}
@@ -281,12 +310,12 @@
     {:else if !plan}
       <Skeleton lines={8} />
     {:else}
-      <PlanReview {plan} bind:choices {checking} onchange={replan} />
+      <PlanReview {plan} base={basePlan?.id === plan.id ? basePlan : plan} bind:choices {checking} onchange={replan} />
       {#if optionError}<p class="error" role="alert">{optionError}</p>{/if}
       {#if applyError}<p class="error" role="alert">{applyError}</p>{/if}
       <div class="actions sticky">
         <Button variant="ghost" icon="trash" onclick={discard} disabled={applying}>Discard upload</Button>
-        <span class="grow muted">{checking || unchecked ? 'Checking your changes…' : gate?.reason}</span>
+        <span class="grow muted" role="status">{checking || unchecked ? 'Checking your changes…' : gate?.reason}</span>
         {#if gate?.retry}
           <Button variant="primary" icon="refresh" loading={applying} disabled={checking || unchecked} onclick={() => apply(true)}>Retry as is</Button>
         {:else}
@@ -501,5 +530,8 @@
     margin: 0.25rem 0 0;
     padding-left: 1.1rem;
     font-size: 0.875rem;
+  }
+  .note {
+    margin: 0;
   }
 </style>
