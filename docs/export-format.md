@@ -222,6 +222,8 @@ Export a project, a set of projects or the whole instance, import it into an
 empty instance, then export again. The entity files come out byte-identical.
 The manifest differs only in `created_at`. Accounts that were **matched** to
 existing local accounts (for example the importing administrator) differ too:
-they take the local account's id and profile, and references to them follow.
+they take the local account's id and profile, and references to them follow. An
+import never switches local login off (`local_login_enabled`), because SSO
+secrets do not travel.
 `tests/portability.rs` enforces this for both scopes, including SSO users,
 providers and instance settings.

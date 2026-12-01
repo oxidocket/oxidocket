@@ -36,7 +36,7 @@ use crate::{
         codec::{self, CHUNK},
         export::{self, ExportJob},
         format::{FormatError, Includes, Scope, ScopeKind},
-        jira,
+        jira, limits_for,
         plan::{self, ImportOptions, Plan, Upload},
         store::{self, ChannelReader, NewArchive, StoredArchive},
     },
@@ -472,6 +472,7 @@ async fn store_upload(
         },
     )
     .await?;
+    let limits = limits_for(source);
     let (feed, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let analyzer = tokio::task::spawn_blocking(move || {
         let mut source = Hashing {
@@ -479,7 +480,7 @@ async fn store_upload(
             hash: Sha256::new(),
         };
         let mut visitor = Analyzer::new(scope);
-        codec::read(&mut source, &LIMITS, &mut visitor)?;
+        codec::read(&mut source, &limits, &mut visitor)?;
         // Anything after the archive still counts towards the hash.
         std::io::copy(&mut source, &mut std::io::sink())
             .map_err(|e| FormatError::new(e.to_string()))?;

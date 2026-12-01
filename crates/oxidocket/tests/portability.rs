@@ -114,6 +114,10 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     .execute(a.db())
     .await
     .unwrap();
+    sqlx::query("UPDATE auth_settings SET local_login_enabled = false")
+        .execute(a.db())
+        .await
+        .unwrap();
     sqlx::query(r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme Docket"}'"#)
         .execute(a.db())
         .await
@@ -160,6 +164,7 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         .map(|w| w["code"].as_str().unwrap())
         .collect();
     for code in [
+        "local_login_kept",
         "creates_password_logins",
         "creates_sso_logins",
         "replaces_settings",
@@ -215,6 +220,13 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         let mut text = String::from_utf8(data.clone()).unwrap();
         for (b_id, a_id) in &map {
             text = text.replace(b_id.as_str(), a_id);
+        }
+        if name == "instance_settings.ndjson" {
+            // Local login is never switched off by an import (documented).
+            text = text.replace(
+                "\"local_login_enabled\":true",
+                "\"local_login_enabled\":false",
+            );
         }
         *data = text.into_bytes();
         if name == "users.ndjson" {
@@ -703,7 +715,12 @@ async fn an_import_killed_midway_leaves_nothing_behind(pool: PgPool) {
         .await
         .unwrap();
     assert!(killed);
-    assert!(run.await.unwrap().is_err(), "the killed import must fail");
+    let err = run.await.unwrap().unwrap_err();
+    assert!(
+        !err.permanent(),
+        "a lost connection is retried: {}",
+        err.message()
+    );
     blocker.execute("ROLLBACK").await.unwrap();
     blocker.close().await.unwrap();
 
@@ -1099,7 +1116,9 @@ async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
         story["description"]
             .as_str()
             .unwrap()
-            .contains("[the design doc](https://wiki.example/tokenise)")
+            .contains("[the design doc](https://wiki.example/tokenise) and ask @bobby."),
+        "mentions follow the matched account: {}",
+        story["description"]
     );
     let sub = app
         .get("/api/v1/issues/LEG-5")

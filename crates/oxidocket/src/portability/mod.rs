@@ -55,10 +55,10 @@ pub const CLEANUP_JOB: &str = "portability.cleanup";
 /// Size limits for uploads and archive decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 256 MiB): largest upload. Uploads
+    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 100 MiB): largest upload. Uploads
     /// stream to the database, so this bounds storage, not memory.
     pub max_upload_bytes: u64,
-    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 2 GiB): the most an
+    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 1 GiB): the most an
     /// archive may expand to (bounds work, not memory).
     pub max_uncompressed_bytes: u64,
     /// `OXIDOCKET_IMPORT_MAX_RATIO` (default 200): the most an archive may
@@ -75,8 +75,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_upload_bytes: 256 << 20,
-            max_uncompressed_bytes: 2 << 30,
+            max_upload_bytes: 100 << 20,
+            max_uncompressed_bytes: 1 << 30,
             max_ratio: 200,
             ratio_floor_bytes: 16 << 20,
             max_jira_bytes: 32 << 20,
@@ -112,6 +112,20 @@ impl Limits {
 
 /// Limits for this process, read once from the environment.
 pub static LIMITS: LazyLock<Limits> = LazyLock::new(Limits::from_env);
+
+/// Decoding limits for an archive from `source`. Archives converted from
+/// Jira were written by this server from a size-limited file, so the
+/// compression-ratio check (meant for foreign archives) does not apply.
+pub fn limits_for(source: &str) -> Limits {
+    if source.starts_with("jira") {
+        Limits {
+            max_ratio: u64::MAX,
+            ..*LIMITS
+        }
+    } else {
+        *LIMITS
+    }
+}
 
 /// `OXIDOCKET_EXPORT_RETENTION_HOURS` (default 24): how long finished exports
 /// and pending uploads are kept before cleanup deletes them.

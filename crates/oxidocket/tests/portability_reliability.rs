@@ -612,3 +612,37 @@ async fn jira_adf_bodies_local_dates_and_mentions_convert_and_losses_are_reporte
     res.assert_status(422);
     assert!(res.text().contains("date_format"), "{}", res.text());
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn large_repetitive_jira_exports_are_not_mistaken_for_bombs(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    // ~20 MB of very repetitive text: its converted archive compresses far
+    // beyond the ratio limit meant for foreign archives.
+    let issues: Vec<Value> = (1..=600)
+        .map(|n| {
+            json!({ "key": format!("REP-{n}"), "fields": {
+                "project": { "key": "REP" }, "summary": format!("Issue {n}"),
+                "description": "The same sentence again. ".repeat(1300),
+                "issuetype": { "name": "Task" }, "status": { "name": "Open" },
+                "created": "2024-01-01T10:00:00.000+0000"
+            }})
+        })
+        .collect();
+    let body = json!({ "issues": issues }).to_string();
+    assert!(body.len() > 16 << 20);
+    let plan = app
+        .post("/api/v1/projects/import/jira")
+        .token(&root)
+        .body("application/json", body)
+        .send()
+        .await;
+    plan.assert_status(201);
+    assert_eq!(plan.json["ready"], true, "{}", plan.json);
+    apply_import(&app, &root, plan.json["id"].as_str().unwrap(), json!({})).await;
+    app.get("/api/v1/issues/REP-600")
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+}

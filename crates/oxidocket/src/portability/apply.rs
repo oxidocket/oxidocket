@@ -22,10 +22,11 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{
-    Heartbeat, LIMITS,
+    Heartbeat,
     analysis::{Analysis, issue_import, project_import},
     codec::{self, At, Visitor},
     format::{Entity, FormatError, Manifest, Record, ScopeKind, UserRecord, clip},
+    limits_for,
     plan::{self, Failure, ImportOptions, Resolution, Upload},
     store,
 };
@@ -77,7 +78,13 @@ impl ApplyError {
     pub fn permanent(&self) -> bool {
         match &self.error {
             ApiError::Internal(e) => match e.downcast_ref::<sqlx::Error>() {
-                Some(sqlx::Error::Database(_)) => true,
+                // Connection loss, shutdown, deadlocks, serialization and
+                // resource errors pass; the rest is about the data.
+                Some(sqlx::Error::Database(db)) => !db.code().is_some_and(|c| {
+                    ["08", "40", "53", "57", "58"]
+                        .iter()
+                        .any(|class| c.starts_with(class))
+                }),
                 Some(_) => false,
                 None => !e.is::<std::io::Error>(),
             },
@@ -192,6 +199,32 @@ fn remap_value(v: &mut Value, ids: &IdMap, users: &HashMap<Uuid, Uuid>, keys: &[
     }
 }
 
+/// Replace `@old` mentions (whole usernames only) with `@new`.
+fn rewrite_mentions(text: &str, pairs: &[(String, String)]) -> String {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut out = text.to_owned();
+    for (old, new) in pairs {
+        let needle = format!("@{old}");
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(&needle) {
+            let before_ok = rest[..at].chars().next_back().is_none_or(|c| !name_char(c));
+            let after = &rest[at + needle.len()..];
+            let after_ok = after
+                .chars()
+                .next()
+                .is_none_or(|c| !name_char(c) || c == '.' && !after[1..].starts_with(name_char));
+            result.push_str(&rest[..at]);
+            result.push('@');
+            result.push_str(if before_ok && after_ok { new } else { old });
+            rest = after;
+        }
+        result.push_str(rest);
+        out = result;
+    }
+    out
+}
+
 /// Inserts records as they arrive, in file order.
 struct Writer<'a> {
     conn: &'a mut PgConnection,
@@ -209,6 +242,9 @@ struct Writer<'a> {
     issues_done: bool,
     members: HashMap<(Uuid, Uuid), ProjectRole>,
     keys: HashMap<Uuid, String>,
+    /// Jira imports: `@archive_name` -> `@local_name` for people matched to
+    /// an existing account with another username.
+    mentions: Vec<(String, String)>,
 }
 
 fn user(res: &Resolution, id: Uuid) -> Uuid {
@@ -397,6 +433,7 @@ impl Writer<'_> {
                 imported.assignee_id = user_opt(self.res, i.assignee_id);
                 imported.reporter_id = user_opt(self.res, i.reporter_id);
                 imported.parent_id = None;
+                imported.description = rewrite_mentions(&imported.description, &self.mentions);
                 import::insert_issue(conn, self.events, project, imported).await?;
             }
             Record::Comments(c) => {
@@ -409,7 +446,7 @@ impl Writer<'_> {
                         id,
                         issue_id: self.ids.get(c.issue_id),
                         author_id,
-                        body: c.body,
+                        body: rewrite_mentions(&c.body, &self.mentions),
                         created_at: c.created_at,
                         updated_at: c.updated_at,
                     },
@@ -481,7 +518,10 @@ async fn restore_settings(
     events
         .publish(&mut *conn, &settings::updated_event(saved.version))
         .await?;
-    sqlx::query("UPDATE auth_settings SET local_login_enabled = $1, updated_at = now()")
+    // Local login is only ever switched on here: an archive that had it off
+    // brings SSO providers without their secrets, so switching it off would
+    // lock everyone out (the plan warns).
+    sqlx::query("UPDATE auth_settings SET local_login_enabled = true, updated_at = now() WHERE $1")
         .bind(local_login_enabled)
         .execute(&mut *conn)
         .await?;
@@ -597,8 +637,9 @@ pub async fn apply(
 
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<(At, Record)>(64);
     let source = store::ChunkReader::new(state.db.clone(), import_id);
+    let limits = limits_for(&stored.source);
     let reader = tokio::task::spawn_blocking(move || {
-        codec::read(source, &LIMITS, &mut Forward(tx_records)).map(|_| ())
+        codec::read(source, &limits, &mut Forward(tx_records)).map(|_| ())
     });
     let total = analysis.counts.values().sum::<u64>().max(1);
     let mut writer = Writer {
@@ -615,6 +656,15 @@ pub async fn apply(
         issues_done: false,
         members: HashMap::new(),
         keys: HashMap::new(),
+        mentions: if stored.source.starts_with("jira") {
+            plan.users
+                .iter()
+                .filter(|u| u.matched_by.is_some() && u.username != u.local_username)
+                .map(|u| (u.username.clone(), u.local_username.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     let mut done = 0u64;
     while let Some((at, record)) = rx.recv().await {
@@ -746,5 +796,31 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
                 Err(anyhow::anyhow!(failure.message))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_are_rewritten_as_whole_names_only() {
+        let pairs = [("bob".to_owned(), "bobby".to_owned())];
+        assert_eq!(
+            rewrite_mentions("ask @bob. or @bob, not @bobcat or x@bob", &pairs),
+            "ask @bobby. or @bobby, not @bobcat or x@bob"
+        );
+        assert_eq!(
+            rewrite_mentions("@bob.smith stays", &pairs),
+            "@bob.smith stays"
+        );
+    }
+
+    #[test]
+    fn lost_connections_are_retried_bad_data_is_not() {
+        let transient = ApplyError::from(ApiError::Internal(sqlx::Error::PoolTimedOut.into()));
+        assert!(!transient.permanent());
+        let bad = ApplyError::from(ApiError::invalid("summary", "too long"));
+        assert!(bad.permanent());
     }
 }

@@ -595,9 +595,12 @@ async fn plan_projects(
             .get(&p.key)
             .or(options.project_key.as_ref().filter(|_| single))
             .map_or_else(|| p.key.clone(), |k| k.trim().to_owned());
+        // Archive values are echoed back clipped.
+        let shown = super::format::clip(&p.key);
+        let shown_key = super::format::clip(&key);
         let mut f = |code: &str, msg: String| {
             let mut finding = Finding::new(code, msg);
-            finding.record = Some(p.key.clone());
+            finding.record = Some(shown.clone());
             finding.field = Some("key".into());
             errors.push(finding);
         };
@@ -605,9 +608,7 @@ async fn plan_projects(
             f(
                 "invalid_key",
                 format!(
-                    "project {}: the key {:?} is invalid (2-10 characters: an uppercase letter, then uppercase letters or digits)",
-                    p.key,
-                    super::format::clip(&key)
+                    "project {shown}: the key {shown_key:?} is invalid (2-10 characters: an uppercase letter, then uppercase letters or digits)"
                 ),
             );
         }
@@ -620,13 +621,15 @@ async fn plan_projects(
             f(
                 "key_taken",
                 format!(
-                    "project {}: the key {key} is already in use here; choose a new key (option project_key or project_keys)",
-                    p.key
+                    "project {shown}: the key {shown_key} is already in use here; choose a new key (option project_key or project_keys)"
                 ),
             );
         }
         if !targets.insert(key.clone()) {
-            f("key_taken", format!("two projects would get the key {key}"));
+            f(
+                "key_taken",
+                format!("two projects would get the key {shown_key}"),
+            );
         }
         // Ids are minted per instance: if the project, its types or statuses
         // exist here, this is a copy and every id of it is regenerated.
@@ -700,6 +703,16 @@ async fn plan_instance(
             "single sign-on provider {:?} ({}) is restored without its secrets: enter its {secret} again under Admin → Authentication; until then sign-ins through it fail",
             p.name, p.kind
         )));
+    }
+    if analysis
+        .settings
+        .as_ref()
+        .is_some_and(|s| !s.local_login_enabled)
+    {
+        warnings.push(Finding::new(
+            "local_login_kept",
+            "username/password login was switched off in the archive; it stays on here, because the single sign-on providers arrive without their secrets. Enter the secrets, check that SSO sign-in works, then switch local login off under Admin → Authentication (OXIDOCKET_FORCE_LOCAL_LOGIN=1 is the emergency override if you lock yourself out)",
+        ));
     }
     if let Some(s) = &analysis.settings
         && s.settings["maintenance"]["enabled"] == true

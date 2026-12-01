@@ -464,6 +464,15 @@ impl Analyzer {
                 );
             }
             Record::Transitions(t) => {
+                if t.from_status_id == t.to_status_id {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        "transition",
+                        Some("to_status_id"),
+                        "a status cannot transition to itself",
+                    ));
+                }
                 let ok = |s: &Uuid| self.statuses.get(s) == Some(&t.project_id);
                 if !ok(&t.from_status_id) || !ok(&t.to_status_id) {
                     self.error(Finding::at(

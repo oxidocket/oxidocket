@@ -206,9 +206,11 @@ with `DELETE /imports/{id}`; they also expire like exports.
 
 ## Sizing and limits
 
-Exports, uploads, dry runs and imports all **stream**. A server's memory
-does not grow with the archive: it holds a few megabytes of records and the
-zstd window at a time. Compression, hashing and JSON run on background
+Exports, uploads, dry runs and imports all **stream**. A server's memory does
+not grow with the size of the text in an archive: it holds a few megabytes of
+records and the zstd window at a time. The upload check keeps a small index
+entry per issue, comment, link and watcher (to resolve references), so it
+grows with the *number* of records, by roughly 100–200 bytes each. Compression, hashing and JSON run on background
 threads. Exports and imports share a per-server lane
 (`OXIDOCKET_PORTABILITY_JOBS`, default 1), so a queue of large exports never
 occupies every worker or slows down other requests. Jira files are the
@@ -216,8 +218,8 @@ exception: they are converted in memory, which is why their limit is lower.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OXIDOCKET_IMPORT_MAX_BYTES` | 256 MiB | Largest archive upload (larger ones get 413). |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 2 GiB | The most an archive may expand to. |
+| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload (larger ones get 413). |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 1 GiB | The most an archive may expand to. |
 | `OXIDOCKET_IMPORT_MAX_RATIO` | 200 | The most an archive (over 16 MiB) may expand relative to its compressed size. |
 | `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export (converted in memory, using several times its size). |
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
@@ -235,14 +237,22 @@ Guidance:
   - Uploading and dry-running that archive took 2 seconds.
   - Applying it took 50 seconds and peaked at 83 MB.
 
-  Allow about 8 × `OXIDOCKET_JIRA_MAX_BYTES` extra if you raise the Jira
-  limit.
+  - A project of many small records (200,000 issues, 200,000 comments and
+    200,000 watchers; 21.5 MB compressed) exported at 108 MB and imported
+    at 141 MB.
+  - A 28 MB Jira JSON file peaked at 265 MB while being converted. Allow
+    about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise the Jira limit.
+
+  These figures were measured on macOS; Linux allocators differ somewhat.
 - **Database.** Archives are kept in the database until they expire: plan for
   the compressed size of the exports and uploads kept at once. A project
   archive is typically a third to a half of its text's size.
-- **Time.** Exports and imports run at roughly tens of megabytes per second
-  on modest hardware, and import time grows with the number of records.
-  Large imports hold one transaction for the whole run.
+- **Time.**
+  - Exports run at tens of megabytes per second: 8 seconds for the 200,000
+    small issues above.
+  - Imports insert record by record, at about 2–3 ms each. The 3,000-issue
+    project took 50 seconds, and the 600,000 small records took 27 minutes.
+  - An import holds one transaction for its whole run.
 - **Ingress.** Reverse proxies have their own limits, and ingress-nginx
   allows only 1 MB bodies by default. For uploads, set for example
   `nginx.ingress.kubernetes.io/proxy-body-size: "256m"`,
@@ -261,6 +271,12 @@ Guidance:
    - The plan warns that the instance settings will be replaced, and that
      each SSO provider needs its secret entered again (Admin →
      Authentication). Until then, sign-ins through that provider fail.
+   - If the old instance had username/password login switched off, the
+     import leaves it **on**: the providers arrive without secrets, so
+     switching it off would lock everyone out. Enter the secrets, check that
+     SSO sign-in works, then switch local login off again.
+     (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` is the emergency override.) This is
+     the one setting that does not round-trip.
 3. Apply. Issue keys, links between issues and history all carry over, so
    bookmarks to `…/issues/OXI-42` keep working once DNS points to the new
    instance.
@@ -334,7 +350,7 @@ the hierarchy does not allow.
 | Issue types | Issue types. Sub-tasks get level -1, epics level 1, the rest level 0. |
 | Statuses | Statuses, in the status category's column: To Do → `todo`, In Progress → `in_progress`, Done → `done`. |
 | Priorities | Highest/Blocker → highest, High/Critical → high, Medium/Major → medium, Low/Minor → low, Lowest/Trivial → lowest. |
-| Wiki markup / ADF | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes and panels, lists, tables (links in cells too), links (http, https, mailto and relative only), mentions (as `@username` of the imported person), images, rules and escapes. Raw HTML is escaped. |
+| Wiki markup / ADF | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes and panels, lists, tables (links in cells too), links (http, https, mailto and relative only), mentions (as `@username` of the imported person, or of the existing account they were matched to), images, rules and escapes. Raw HTML is escaped. |
 | Comments, labels, due dates, story points | Kept, with their authors and timestamps. |
 | Parent / Epic Link | The issue's parent, when the hierarchy allows it. Otherwise the plan warns. |
 | Links | Blocks → blocks, Duplicate → duplicates, anything else → relates. |
