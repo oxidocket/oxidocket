@@ -177,7 +177,13 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
         .into_iter()
         .map(|r| {
             let actor = r.actor_id.and_then(|id| refs.get(&id).cloned());
-            let summary = summarize(actor.as_ref(), &r.action, &r.data);
+            let own = r.actor_id.is_some_and(|a| a.to_string() == r.target_id);
+            let action = if own && r.action == "user.update" {
+                "user.update_self"
+            } else {
+                &r.action
+            };
+            let summary = summarize(actor.as_ref(), action, &r.data);
             AuditEntry {
                 id: r.id,
                 at: r.at,
@@ -204,6 +210,7 @@ fn describe(action: &str) -> Option<&'static str> {
         "user.signup" => "signed up",
         "user.create" => "created a user",
         "user.update" => "updated a user",
+        "user.update_self" => "updated their profile",
         "user.password_reset" => "reset a user's password",
         "user.password_change" => "changed their password",
         "user.unlock" => "unlocked a user",

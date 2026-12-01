@@ -207,17 +207,17 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     out.push(if f.maintenance {
         check("maintenance_mode", "Maintenance mode off", Warn,
             "Maintenance mode is on: only administrators can make changes. Turn it off in the instance settings when you are done.",
-            "admin")
+            "operations.md#administration")
     } else {
-        check("maintenance_mode", "Maintenance mode off", Ok, "Everyone can make changes.", "admin")
+        check("maintenance_mode", "Maintenance mode off", Ok, "Everyone can make changes.", "operations.md#administration")
     });
 
     out.push(if f.signup_open_to_anyone {
         check("signup_policy", "Self-registration restricted", Warn,
             "Anyone who can reach this instance can create an account. Restrict signup to your email domains or turn it off if that is not intended.",
-            "admin")
+            "operations.md#administration")
     } else {
-        check("signup_policy", "Self-registration restricted", Ok, "Self-registration is off or limited to allowed domains.", "admin")
+        check("signup_policy", "Self-registration restricted", Ok, "Self-registration is off or limited to allowed domains.", "operations.md#administration")
     });
 
     out
