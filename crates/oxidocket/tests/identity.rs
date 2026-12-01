@@ -223,15 +223,27 @@ async fn login_requires_csrf_header_and_valid_body(pool: PgPool) {
     login(&app, "ali\0ce", PASSWORD).await.assert_status(401);
     login(&app, "alice", "pass\0word").await.assert_status(401);
 
-    // Malformed JSON gets a problem+json error, not a plain-text one.
-    let res = app
-        .post("/api/v1/auth/login")
-        .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
-        .body("application/json", "{\"username\":")
-        .send()
-        .await;
-    assert!(res.status.is_client_error(), "{}", res.status);
-    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    // Malformed JSON gets a readable problem+json error, not a plain-text one,
+    // also for clients that accept compressed responses (browsers, curl).
+    for encoding in ["identity", "gzip"] {
+        let res = app
+            .post("/api/v1/auth/login")
+            .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
+            .header("accept-encoding", encoding)
+            .body("application/json", "{\"username\":")
+            .send()
+            .await;
+        assert!(res.status.is_client_error(), "{}", res.status);
+        assert_eq!(res.header("content-type"), Some("application/problem+json"));
+        if encoding == "gzip" {
+            // The problem body is built from the uncompressed rejection and
+            // compressed afterwards (it used to embed gzip bytes in `detail`).
+            assert_eq!(res.header("content-encoding"), Some("gzip"));
+        } else {
+            let detail = res.json["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("JSON"), "unreadable detail {detail:?}");
+        }
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
