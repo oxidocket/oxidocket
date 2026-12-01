@@ -1,6 +1,7 @@
 // Helpers for the API explorer: flatten an OpenAPI 3.1 document into
 // operations, resolve refs and synthesise example request bodies.
 
+import { plainText } from './markdownText.js';
 import { BASE } from './api.js';
 
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'];
@@ -150,17 +151,8 @@ export const requestExample = (doc, schema, now = Date.now()) => exampleFor(doc,
  */
 export const adminOnly = (op) => op?.adminOnly === true;
 
-/** Markdown (as found in OpenAPI summaries) to plain readable text. */
-export function plainText(md) {
-  if (!md) return '';
-  return String(md)
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/(\*\*|__)(.+?)\1/g, '$2')
-    .replace(/(\*|_)(\S(?:.*?\S)?)\1/g, '$2')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+// Markdown (as found in OpenAPI summaries) to plain readable text.
+export { plainText };
 
 const TITLE_MAX = 72;
 

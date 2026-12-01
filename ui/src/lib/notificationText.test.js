@@ -8,7 +8,7 @@ describe('describeNotification', () => {
     expect(describeNotification({ actor: ada, reasons: ['commented', 'mentioned'], comment_id: 'c', events: 1 })).toEqual({
       who: 'Ada',
       text: 'mentioned you in a comment',
-      more: 'also commented',
+      more: '',
     });
     expect(describeNotification({ actor: ada, reasons: ['assigned'], events: 1 }).text).toBe('assigned it to you');
   });
@@ -56,5 +56,21 @@ describe('helpers', () => {
       ['a', [1, 3], 1],
       ['b', [2], 0],
     ]);
+  });
+});
+
+describe('nothing said twice', () => {
+  const n = (extra) => ({ actor: { display_name: 'Grace' }, events: 1, ...extra });
+  it('does not repeat the status after moved it to done', () => {
+    expect(describeNotification(n({ reasons: ['updated', 'resolved'], fields: ['status'] })).more).toBe('');
+    expect(describeNotification(n({ reasons: ['updated', 'resolved'], fields: ['status', 'assignee'] }))).toMatchObject({ text: 'moved it to done', more: 'also changed assignee' });
+  });
+  it('drops the status also when moved it to done is not the lead', () => {
+    expect(describeNotification(n({ reasons: ['assigned', 'resolved', 'updated'], fields: ['status'] })).more).toBe('also moved it to done');
+    expect(describeNotification(n({ reasons: ['assigned', 'resolved', 'updated', 'commented'], fields: ['status', 'priority'] })).more).toBe('also moved it to done, commented, changed priority');
+  });
+  it('does not add commented to a mention in a comment', () => {
+    expect(describeNotification(n({ reasons: ['commented', 'mentioned'], comment_id: 'c1' }))).toMatchObject({ text: 'mentioned you in a comment', more: '' });
+    expect(describeNotification(n({ reasons: ['commented', 'mentioned'] })).more).toBe('also commented');
   });
 });

@@ -46,9 +46,13 @@ export function describeNotification(n) {
   const [first, ...rest] = sortReasons(n.reasons);
   const text = phrase(first, n);
   const parts = [];
-  // `resolved` already says the status changed.
-  const others = rest.filter((r) => !(r === 'updated' && first === 'resolved' && (n.fields ?? []).every((f) => f === 'status')));
-  if (others.length) parts.push(`also ${others.map((r) => phrase(r, n)).join(', ')}`);
+  // Nothing twice: "moved it to done" already says the status changed, and
+  // "mentioned you in a comment" already says there is a comment.
+  const resolved = (n.reasons ?? []).includes('resolved');
+  const fields = resolved ? (n.fields ?? []).filter((f) => f !== 'status') : n.fields;
+  const said = (r) => (r === 'updated' && resolved && !fields.length) || (r === 'commented' && first === 'mentioned' && n.comment_id);
+  const others = rest.filter((r) => !said(r));
+  if (others.length) parts.push(`also ${others.map((r) => phrase(r, { ...n, fields })).join(', ')}`);
   if (n.events > 1) parts.push(eventCount(n));
   return { who, text, more: parts.join(' · ') };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { fromView } from './model.js';
 import { cellKey, placeCard, removeCard } from './model.js';
-import { createWipNotices, planUndo, undoSkippedText, undoTargets, wipNoticeText } from './wipNotice.js';
+import { createWipNotices, moveToastText, planUndo, undoSkippedText, undoTargets, wipNoticeText } from './wipNotice.js';
 
 const card = (key) => ({ id: `id-${key}`, key, summary: key, type_id: 't', status_id: 's', priority: 'medium', assignee_id: null, estimate: 1, parent_id: null, labels: [], rank: key, sprint_id: null });
 
@@ -94,5 +94,13 @@ describe('soft WIP notices', () => {
       { ids: ['id-B'], key: 'B', target: { col: 'c1', lane: 'all', index: 1 } },
       { ids: ['id-D'], key: 'D', target: { col: 'c2', lane: 'all', index: 0 } },
     ]);
+  });
+});
+
+describe('move toast', () => {
+  it('names what moved, with the limit notice only when there is one', () => {
+    expect(moveToastText(['OXI-41'])).toBe('Moved OXI-41');
+    expect(moveToastText(['OXI-41', 'OXI-42', 'OXI-43'])).toBe('Moved 3 cards');
+    expect(moveToastText(['OXI-41'], 'In Progress is over its limit of 3')).toBe('In Progress is over its limit of 3. Moved OXI-41');
   });
 });

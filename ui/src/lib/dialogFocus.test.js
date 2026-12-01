@@ -70,3 +70,12 @@ describe('primaryAction', () => {
     expect(primaryAction(panel('', '<button type="submit" class="btn danger">Reset password</button>'))).toBeNull();
   });
 });
+
+describe('radio groups', () => {
+  it('focuses the chosen radio of a group, as Tab would', () => {
+    const p = panel('<input type="radio" name="carry" value="backlog"><input type="radio" name="carry" value="next" aria-label="next" checked>', '<button class="btn primary">Complete</button>');
+    expect(dialogFocusTarget(p).value).toBe('next');
+    const none = panel('<input type="radio" name="g" value="a"><input type="radio" name="g" value="b">');
+    expect(dialogFocusTarget(none).value).toBe('a');
+  });
+});

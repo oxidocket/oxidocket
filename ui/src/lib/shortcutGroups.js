@@ -1,6 +1,8 @@
 // The `?` overlay's sections: keys of the page you are on (the board, the
 // backlog, an open issue: commands a screen registers) first, then the
-// global ones. Commands without keys are palette-only and not listed.
+// global ones. Commands without keys are palette-only and not listed, nor
+// are keys marked `help: false` (bound, but not yours to use here: e.g. a
+// viewer's `c` still explains why it can't create).
 
 /**
  * @param {any[]} context commands registered by the current screen
@@ -12,7 +14,7 @@ export function helpGroups(context, base, extras = []) {
   const ids = new Set(context.map((c) => c.id));
   const groups = new Map();
   const add = (c, current) => {
-    if (!c.keys) return;
+    if (!c.keys || c.help === false) return;
     if (!groups.has(c.group)) groups.set(c.group, { name: c.group, current, commands: [] });
     groups.get(c.group).commands.push(c);
   };

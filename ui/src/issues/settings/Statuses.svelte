@@ -67,10 +67,28 @@
     if (await run(() => api.patch(`${base}/${s.id}`, draft), (f) => (errors = f))) editing = null;
   }
 
+  // In a restricted workflow a new status needs ways in and out: which
+  // statuses may move into it and which it may move to (all, unless
+  // unticked, so it is never stranded).
+  let blockedFrom = $state(new Set());
+  let blockedTo = $state(new Set());
+  const flip = (set, id) => {
+    const next = new Set(set);
+    next.has(id) ? next.delete(id) : next.add(id);
+    return next;
+  };
+  const moves = () => {
+    if (!meta.restricted) return {};
+    const ids = meta.statuses.map((s) => s.id);
+    return { allow_from: ids.filter((id) => !blockedFrom.has(id)), allow_to: ids.filter((id) => !blockedTo.has(id)) };
+  };
+
   async function add(e) {
     e.preventDefault();
     addErrors = {};
-    if (await run(() => api.post(base, adding), (f) => (addErrors = f))) {
+    if (await run(() => api.post(base, { ...adding, ...moves() }), (f) => (addErrors = f))) {
+      blockedFrom = new Set();
+      blockedTo = new Set();
       toast.success(`Added ${adding.name}`);
       adding = { name: '', category: 'todo', color: adding.color };
     }
@@ -144,6 +162,26 @@
       <Select label="Category" bind:value={adding.category} options={categoryOptions} error={addErrors.category} />
     </div>
     <ColorField label="Colour for the new status" bind:value={adding.color} />
+    {#if meta.restricted}
+      <!-- Only some moves are allowed here: say which reach the new status. -->
+      <div class="moves">
+        <fieldset>
+          <legend>Issues can move to it from</legend>
+          {#each meta.statuses as st (st.id)}
+            <label><input type="checkbox" checked={!blockedFrom.has(st.id)} onchange={() => (blockedFrom = flip(blockedFrom, st.id))} />{st.name}</label>
+          {/each}
+        </fieldset>
+        <fieldset>
+          <legend>Issues in it can move to</legend>
+          {#each meta.statuses as st (st.id)}
+            <label><input type="checkbox" checked={!blockedTo.has(st.id)} onchange={() => (blockedTo = flip(blockedTo, st.id))} />{st.name}</label>
+          {/each}
+        </fieldset>
+      </div>
+      {#if blockedFrom.size === meta.statuses.length || blockedTo.size === meta.statuses.length}
+        <p class="strand" role="status">{blockedFrom.size === meta.statuses.length ? 'Nothing could move into it.' : 'Issues in it could not move anywhere.'} You can change this later under Workflow.</p>
+      {/if}
+    {/if}
     <div class="buttons"><Button type="submit" icon="plus" loading={busy} disabled={!adding.name.trim()}>Add status</Button></div>
   </form>
 </section>
@@ -193,6 +231,35 @@
   .tools {
     margin-left: auto;
     display: inline-flex;
+  }
+  .moves {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: var(--space-3);
+  }
+  .moves fieldset {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    font-size: var(--text-sm);
+  }
+  .moves legend {
+    padding: 0 var(--space-1);
+    font-weight: var(--weight-medium);
+  }
+  .moves label {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: 28px;
+  }
+  .strand {
+    margin: 0;
+    color: var(--warn);
+    font-size: var(--text-sm);
   }
   .edit,
   .add {

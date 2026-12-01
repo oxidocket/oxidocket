@@ -1,4 +1,5 @@
 <script>
+  import { LEVELS, levelLabel } from '../../lib/issueTypeLevels.js';
   // Issue types: name, icon, colour and hierarchy level (epic above story
   // above sub-task). Deleting one moves its issues to a replacement.
   import Button from '../../components/Button.svelte';
@@ -16,12 +17,6 @@
   let { meta } = $props();
 
   const ICONS = ['check-square', 'bookmark', 'bug', 'bolt', 'subtask', 'ticket', 'layers', 'sparkle', 'shield'];
-  const LEVELS = [
-    { value: '1', label: 'Parent: groups other issues (like an epic)' },
-    { value: '0', label: 'Standard (story, task, bug)' },
-    { value: '-1', label: 'Child: a step within another issue (like a sub-task)' },
-  ];
-  const levelLabel = (l) => LEVELS.find((x) => Number(x.value) === l)?.label ?? `Level ${l}`;
   const base = $derived(`/projects/${encodeURIComponent(meta.key)}/issue-types`);
   const types = $derived([...meta.types].sort((a, b) => b.level - a.level || a.position - b.position));
 
@@ -113,7 +108,7 @@
         {:else}
           <TypeIcon type={t} size={18} />
           <strong>{t.name}</strong>
-          <span class="lvl">{levelLabel(t.level)}</span>
+          <span class="lvl">{levelLabel(t.level, t.name)}</span>
           <span class="tools">
             <IconButton icon="pencil" size="sm" label="Edit {t.name}" onclick={() => edit(t)} />
             <IconButton icon="trash" size="sm" label="Delete {t.name}" disabled={meta.types.length < 2} onclick={() => ((deleting = t), (deleteError = ''))} />

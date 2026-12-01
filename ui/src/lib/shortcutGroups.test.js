@@ -35,3 +35,11 @@ describe('keyboard help groups', () => {
     expect(groups.find((g) => g.name === 'General')?.commands.map((c) => c.id)).toBeUndefined();
   });
 });
+
+describe('help for what you may do', () => {
+  it('leaves out keys marked help: false (bound, but not yours to use here)', () => {
+    const ctx = [{ id: 'issue-status', title: 'Change status', group: 'Open issue', keys: 's', help: false }, { id: 'issue-copy', title: 'Copy link', group: 'Open issue', keys: 'y' }];
+    const base = [{ id: 'new-issue', title: 'Create issue', group: 'Actions', keys: 'c', help: false }];
+    expect(helpGroups(ctx, base).map((g) => [g.name, g.commands.map((c) => c.keys)])).toEqual([['Open issue', ['y']]]);
+  });
+});
