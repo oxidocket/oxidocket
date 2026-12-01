@@ -31,6 +31,9 @@ pub enum ApiError {
     Validation(BTreeMap<String, Vec<String>>),
     #[error("too many requests")]
     RateLimited,
+    /// The server is temporarily out of capacity (e.g. DB pool exhausted).
+    #[error("the server is busy; retry shortly")]
+    Overloaded,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -62,6 +65,7 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -75,6 +79,7 @@ impl ApiError {
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
             Self::RateLimited => "rate_limited",
+            Self::Overloaded => "overloaded",
             Self::Internal(_) => "internal",
         }
     }
@@ -99,6 +104,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
+        let overloaded = matches!(self, Self::Overloaded);
         if let Self::Internal(err) = &self {
             tracing::error!(error = ?err, "internal error");
         }
@@ -122,6 +128,10 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if overloaded {
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        }
         res
     }
 }
@@ -130,6 +140,11 @@ impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
         match &err {
             sqlx::Error::RowNotFound => Self::NotFound("resource".into()),
+            // Pool exhaustion is load, not a bug: tell clients to back off.
+            sqlx::Error::PoolTimedOut => {
+                tracing::warn!("database pool exhausted");
+                Self::Overloaded
+            }
             sqlx::Error::Database(db) if db.is_unique_violation() => {
                 Self::Conflict("a resource with that identifier already exists".into())
             }
@@ -208,6 +223,13 @@ pub async fn problem_json_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_exhaustion_is_503_with_retry_after() {
+        let res = ApiError::from(sqlx::Error::PoolTimedOut).into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers().get(header::RETRY_AFTER).unwrap(), "5");
+    }
 
     #[test]
     fn rejection_kinds_match_their_status() {

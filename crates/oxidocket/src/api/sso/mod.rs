@@ -9,6 +9,7 @@
 //! The protocol work lives in [`crate::sso`].
 
 mod admin;
+mod confirm;
 mod identities;
 mod login;
 

@@ -32,8 +32,6 @@ pub struct Check {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKey {
     Missing,
-    /// Set, but not 32 bytes of base64.
-    Malformed,
     Present,
 }
 
@@ -120,8 +118,6 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             "OXIDOCKET_SECRET_KEY is set. Back it up with the database.", CONFIG_DOCS),
         SecretKey::Missing => check("secret_key", "Secret key configured", Warn,
             "OXIDOCKET_SECRET_KEY is not set, so SSO providers cannot be saved. Generate one with `openssl rand -base64 32` and keep it with your database backups.", CONFIG_DOCS),
-        SecretKey::Malformed => check("secret_key", "Secret key configured", Fail,
-            "OXIDOCKET_SECRET_KEY is not 32 bytes of base64. Generate one with `openssl rand -base64 32`.", CONFIG_DOCS),
     });
 
     out.push(match (f.trusted_proxy_hops, f.forwarded_for_seen) {
