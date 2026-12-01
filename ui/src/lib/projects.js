@@ -6,6 +6,9 @@ export const VISIBILITY = {
   internal: { label: 'Everyone signed in', short: 'Signed-in users', icon: 'user' },
 };
 
+/** The visibility a new project starts with: the instance setting (`GET /instance`). */
+export const defaultVisibility = (info) => (VISIBILITY[info?.default_project_visibility] ? info.default_project_visibility : 'private');
+
 const warned = new Set();
 
 /** Display info for a visibility value. Unknown values (contract drift) warn once in development. */

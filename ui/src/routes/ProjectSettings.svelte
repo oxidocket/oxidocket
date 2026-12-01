@@ -68,9 +68,21 @@
   });
   // On narrow screens the tabs scroll sideways: keep the current one in view.
   /** @type {HTMLElement} */ let tabsNav = $state();
+  // (Only the strip scrolls, never the page.)
   $effect(() => {
     void tab;
-    tick().then(() => tabsNav?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+    const nav = tabsNav;
+    if (!nav) return;
+    tick().then(() => {
+      const strip = nav.querySelector('ul');
+      const current = strip?.querySelector('[aria-current="page"]');
+      if (!strip || !current) return;
+      const s = strip.getBoundingClientRect();
+      const c = current.getBoundingClientRect();
+      const pad = 16;
+      if (c.right > s.right) strip.scrollLeft += c.right - s.right + pad;
+      else if (c.left < s.left) strip.scrollLeft -= s.left - c.left + pad;
+    });
   });
   // Fill the form whenever the project (re)loads.
   $effect(() => {

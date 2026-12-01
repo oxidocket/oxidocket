@@ -6,7 +6,8 @@
   import Select from '../../components/Select.svelte';
   import { ApiError } from '../../lib/api.js';
   import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
-  import { PROJECT_COLORS, VISIBILITY, newProjectBody } from '../../lib/projects.js';
+  import { PROJECT_COLORS, VISIBILITY, defaultVisibility, newProjectBody } from '../../lib/projects.js';
+  import { instance } from '../../state/instance.svelte.js';
   import ColorSwatches from '../../components/ColorSwatches.svelte';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -21,7 +22,7 @@
   let key = $state('');
   let keyTouched = $state(false);
   let description = $state('');
-  let visibility = $state('private');
+  let visibility = $state(defaultVisibility(instance));
   let color = $state(COLORS[0]);
   let errors = $state({});
   let busy = $state(false);
@@ -30,7 +31,7 @@
     if (!open) return;
     name = key = description = '';
     keyTouched = false;
-    visibility = 'private';
+    visibility = defaultVisibility(instance);
     color = COLORS[Math.floor(Math.random() * COLORS.length)];
     errors = {};
   });

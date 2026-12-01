@@ -19,15 +19,20 @@
   let { meta, readonly = false } = $props();
 
   const saved = $derived({ restricted: !!meta.restricted, transitions: meta.transitions ?? [] });
-  /** @type {{ restricted: boolean, transitions: any[] } | null} */
+  // The draft remembers the version it started from: live updates refresh
+  // `meta`, and saving over a newer version must be a conflict, not a
+  // silent overwrite.
+  /** @type {{ restricted: boolean, transitions: any[], base: string|null } | null} */
   let draft = $state.raw(null);
+  const edit = (w) => (draft = { ...w, base: draft?.base ?? meta.workflowVersion ?? null });
   const view = $derived(draft ?? saved);
   const dirty = $derived(!!draft && !sameWorkflow(draft, saved));
   const notes = $derived(workflowIssues(meta.statuses, view));
   const locked = $derived(readonly || !!meta.project?.is_archived);
   let busy = $state(false);
-  // Another admin saved while this draft was open.
-  let conflict = $state(false);
+  // Another admin saved while this draft was open (seen live, or on save).
+  let refused = $state(false);
+  const conflict = $derived(refused || (dirty && !!draft?.base && !!meta.workflowVersion && draft.base !== meta.workflowVersion));
 
   $effect(() => {
     if (dirty) return guardUnsaved('Your workflow changes are not saved yet.');
@@ -37,21 +42,21 @@
     // Restricting starts from every move allowed, so nothing is blocked
     // until you untick it.
     const transitions = view.transitions.length ? view.transitions : allPairs(meta.statuses);
-    draft = { restricted: !any, transitions };
+    edit({ restricted: !any, transitions });
   }
-  const toggle = (from, to) => (draft = { ...view, transitions: toggleTransition(view.transitions, from, to) });
+  const toggle = (from, to) => edit({ restricted: view.restricted, transitions: toggleTransition(view.transitions, from, to) });
 
   async function save() {
     busy = true;
     try {
-      const headers = meta.workflowVersion ? { 'If-Match': `"${meta.workflowVersion}"` } : undefined;
+      const headers = draft.base ? { 'If-Match': `"${draft.base}"` } : undefined;
       await api.put(`/projects/${encodeURIComponent(meta.key)}/workflow/transitions`, workflowBody(draft), { headers });
       await meta.reloadWorkflow();
       draft = null;
-      conflict = false;
+      refused = false;
       toast.success('Workflow saved');
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) conflict = true;
+      if (e instanceof ApiError && e.status === 409) refused = true;
       else failToast('', e);
     } finally {
       busy = false;
@@ -60,7 +65,7 @@
   async function takeTheirs() {
     await meta.reloadWorkflow();
     draft = null;
-    conflict = false;
+    refused = false;
   }
 
   // The matrix is one Tab stop; arrows move between its checkboxes.
@@ -80,7 +85,7 @@
   <h2 id="wf-h">Workflow</h2>
   <p class="lede">
     Which status an issue can move to next. Moves that aren’t allowed are refused, on boards and in the issue view alike.
-    {#if readonly}Only project admins can change it.{/if}
+    {#if readonly}{' '}Only project admins can change it.{/if}
   </p>
 
   {#if readonly}
@@ -93,7 +98,7 @@
     <div class="matrix-wrap">
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions (arrow keys move between the checkboxes inside) -->
       <table class="matrix" bind:this={table} onkeydown={readonly ? undefined : onGridKey}>
-        <caption>Allowed moves: from the status in each row to the status in each column.{#if !readonly} Arrow keys move between them.{/if}</caption>
+        <caption>Allowed moves: from the status in each row to the status in each column.{#if !readonly}{' '}Arrow keys move between them.{/if}</caption>
         <thead>
           <tr>
             <th scope="col"><span class="visually-hidden">From</span><span aria-hidden="true">From ↓ · To →</span></th>
@@ -163,7 +168,7 @@
   {#if conflict}
     <div class="conflict" role="alert">
       <Icon name="alert" size={16} />
-      <p>Another admin saved the workflow while you were editing, so yours wasn’t saved. Load theirs to see it (your changes are dropped), then make yours again.</p>
+      <p>Another admin saved the workflow while you were editing, so yours can’t be saved over it. Load theirs to see it (your changes are dropped), then make yours again.</p>
       <Button size="sm" onclick={takeTheirs}>Load their version</Button>
     </div>
   {/if}
@@ -171,7 +176,7 @@
   {#if !locked}
     <div class="actions">
       <span class="unsaved" role="status">{dirty ? 'Unsaved changes' : ''}</span>
-      <Button variant="ghost" disabled={!dirty || busy} onclick={() => ((draft = null), (conflict = false))}>Reset</Button>
+      <Button variant="ghost" disabled={!dirty || busy} onclick={() => ((draft = null), (refused = false))}>Reset</Button>
       <Button variant="primary" loading={busy} disabled={!dirty || conflict} onclick={save}>Save workflow</Button>
     </div>
   {/if}
