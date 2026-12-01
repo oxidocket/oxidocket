@@ -1,0 +1,539 @@
+<script>
+  // Everything an administrator can do to one account.
+  import Drawer from '../../../components/Drawer.svelte';
+  import Dialog from '../../../components/Dialog.svelte';
+  import Button from '../../../components/Button.svelte';
+  import Input from '../../../components/Input.svelte';
+  import Avatar from '../../../components/Avatar.svelte';
+  import Lozenge from '../../../components/Lozenge.svelte';
+  import Icon from '../../../components/Icon.svelte';
+  import Skeleton from '../../../components/Skeleton.svelte';
+  import SecretReveal from './SecretReveal.svelte';
+  import Identities from './Identities.svelte';
+  import { api, ApiError, itemsOf } from '../../../lib/api.js';
+  import { focusFirstInvalid } from '../../../lib/forms.js';
+  import { describeAgent, formatDateTime, relativeTime } from '../../../lib/format.js';
+  import { copyText } from '../../../lib/clipboard.js';
+  import { session } from '../../../state/session.svelte.js';
+  import { toast } from '../../../state/toasts.svelte.js';
+  import { explainUserError, SOURCE_LABELS } from '../lib/users.js';
+  import { plural } from '../lib/text.js';
+
+  /** @type {{ id: string|null, initial?: any, features: { identities: boolean }, onclose: () => void, onchanged: (u: any) => void }} */
+  let { id, initial = null, features, onclose, onchanged } = $props();
+
+  let open = $state(false);
+  let user = $state(null);
+  let status = $state('idle');
+  /** Inline explanation of the last refused action (e.g. the last-admin guard). */
+  let refusal = $state('');
+
+  $effect(() => {
+    open = !!id;
+    if (!id) return;
+    user = initial;
+    refusal = '';
+    status = initial ? 'ready' : 'loading';
+    const wanted = id;
+    api
+      .get(`/users/${encodeURIComponent(id)}`)
+      .then((u) => wanted === id && ((user = u), (status = 'ready')))
+      .catch((e) => wanted === id && !user && (status = e instanceof ApiError && e.status === 404 ? 'missing' : 'error'));
+    loadSessions(id);
+  });
+
+  const isSelf = $derived(user && session.user?.id === user.id);
+  const local = $derived(user?.auth_source === 'local');
+  const name = $derived(user ? user.display_name || user.username : '');
+
+  async function patchUser(body, done) {
+    refusal = '';
+    try {
+      user = await api.patch(`/users/${encodeURIComponent(user.id)}`, body);
+      onchanged(user);
+      toast.success(done);
+      if (isSelf) session.user = { ...session.user, ...user };
+      return true;
+    } catch (e) {
+      // Shown inline at the top of the drawer, where the action was taken.
+      refusal = explainUserError(e, 'change this account');
+      return false;
+    }
+  }
+
+  // ---- confirmations
+  /** @type {{ title: string, body: string, label: string, danger?: boolean, run: () => Promise<any> } | null} */
+  let confirm = $state(null);
+  let confirming = $state(false);
+  async function runConfirm() {
+    confirming = true;
+    try {
+      await confirm.run();
+    } finally {
+      confirming = false;
+      confirm = null;
+    }
+  }
+
+  function toggleAdmin() {
+    if (!user.is_admin) {
+      confirm = {
+        title: `Make ${name} an administrator?`,
+        body: 'Administrators can manage every account, project and server setting, including this one.',
+        label: 'Make administrator',
+        run: () => patchUser({ is_admin: true }, `${name} is now an administrator`),
+      };
+    } else {
+      confirm = {
+        title: isSelf ? 'Remove your own administrator access?' : `Remove ${name}'s administrator access?`,
+        body: isSelf ? 'You will lose access to this console as soon as you confirm. Another administrator would have to give it back.' : 'They keep their account and projects, but can no longer administer the server.',
+        label: 'Remove administrator',
+        danger: true,
+        run: () => patchUser({ is_admin: false }, `${name} is no longer an administrator`),
+      };
+    }
+  }
+
+  function toggleActive() {
+    if (!user.is_active) {
+      patchUser({ is_active: true }, `${name} can sign in again`);
+      return;
+    }
+    confirm = {
+      title: isSelf ? 'Deactivate your own account?' : `Deactivate ${name}?`,
+      body: `${isSelf ? 'You' : 'They'} will be signed out everywhere and can't sign in until reactivated. Their issues, comments and history stay as they are.`,
+      label: 'Deactivate',
+      danger: true,
+      run: () => patchUser({ is_active: false }, `${name} was deactivated and signed out everywhere`),
+    };
+  }
+
+  async function unlock() {
+    try {
+      await api.post(`/users/${encodeURIComponent(user.id)}/unlock`);
+      toast.success(`Cleared failed sign-ins for ${name}. They can sign in now.`);
+    } catch (e) {
+      toast.error(explainUserError(e, 'unlock this account'));
+    }
+  }
+
+  // ---- sign out everywhere
+  let signOutOpen = $state(false);
+  let alsoTokens = $state(false);
+  let signingOut = $state(false);
+  /** @type {{ sessions_revoked: number, tokens_revoked: number } | null} */ let signedOut = $state(null);
+  async function signOutEverywhere() {
+    signingOut = true;
+    try {
+      signedOut = await api.delete(`/admin/users/${encodeURIComponent(user.id)}/sessions?revoke_tokens=${alsoTokens}`);
+      sessions = [];
+      toast.success(`Signed ${name} out of ${plural(signedOut.sessions_revoked, 'session')}${alsoTokens ? ` and revoked ${plural(signedOut.tokens_revoked, 'API token')}` : ''}.`);
+    } catch (e) {
+      toast.error(explainUserError(e, 'sign this person out'));
+      signOutOpen = false;
+    } finally {
+      signingOut = false;
+    }
+  }
+
+  // ---- reset password
+  let resetOpen = $state(false);
+  let resetMode = $state('generate');
+  let newPassword = $state('');
+  let resetErrors = $state({});
+  let resetting = $state(false);
+  /** @type {any} */ let resetResult = $state(null);
+  let copied = $state(false);
+  function openReset() {
+    resetMode = 'generate';
+    newPassword = '';
+    resetErrors = {};
+    resetResult = null;
+    copied = false;
+    resetOpen = true;
+  }
+  async function resetPassword(e) {
+    e.preventDefault();
+    const formEl = e.currentTarget;
+    resetting = true;
+    resetErrors = {};
+    try {
+      resetResult = await api.post(`/users/${encodeURIComponent(user.id)}/reset-password`, resetMode === 'set' ? { new_password: newPassword } : {});
+      if (!resetResult.generated_password) {
+        toast.success(`Password changed. ${name} was signed out of ${plural(resetResult.sessions_revoked, 'session')}.`);
+        resetOpen = false;
+      }
+      sessions = [];
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422) {
+        resetErrors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      } else {
+        toast.error(explainUserError(err, 'reset the password'));
+        resetOpen = false;
+      }
+    } finally {
+      resetting = false;
+    }
+  }
+
+  // ---- profile edit
+  let editing = $state(false);
+  let editName = $state('');
+  let editEmail = $state('');
+  let editErrors = $state({});
+  let savingEdit = $state(false);
+  function startEdit() {
+    editName = user.display_name ?? '';
+    editEmail = user.email ?? '';
+    editErrors = {};
+    editing = true;
+  }
+  async function saveEdit(e) {
+    e.preventDefault();
+    const formEl = e.currentTarget;
+    savingEdit = true;
+    editErrors = {};
+    try {
+      user = await api.patch(`/users/${encodeURIComponent(user.id)}`, { display_name: editName.trim(), email: editEmail.trim() || null });
+      onchanged(user);
+      editing = false;
+      toast.success('Profile saved');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422) {
+        editErrors = err.fieldErrors;
+        focusFirstInvalid(formEl);
+      } else toast.error(explainUserError(err, 'save the profile'));
+    } finally {
+      savingEdit = false;
+    }
+  }
+
+  // ---- sessions
+  let sessions = $state([]);
+  let sessionsStatus = $state('loading');
+  function loadSessions(uid) {
+    sessionsStatus = 'loading';
+    api
+      .get(`/admin/sessions?user_id=${encodeURIComponent(uid)}&limit=50`)
+      .then((r) => uid === id && ((sessions = itemsOf(r)), (sessionsStatus = 'ready')))
+      .catch(() => uid === id && (sessionsStatus = 'error'));
+  }
+  async function revokeSession(s) {
+    try {
+      await api.delete(`/admin/sessions/${encodeURIComponent(s.id)}`);
+      sessions = sessions.filter((x) => x.id !== s.id);
+      toast.success('Session signed out');
+    } catch (e) {
+      toast.error(e.message);
+    }
+  }
+</script>
+
+<Drawer bind:open title={name || 'User'} {onclose} width={560}>
+  {#snippet header()}
+    {#if user}<div class="avatar"><Avatar {user} size={44} decorative /></div>{/if}
+  {/snippet}
+  {#if status === 'loading'}
+    <Skeleton lines={6} />
+  {:else if status === 'missing'}
+    <p class="muted">This account doesn't exist any more.</p>
+  {:else if status === 'error' || !user}
+    <p class="muted">This account didn't load. Close the panel and try again.</p>
+  {:else}
+    <div class="ident">
+      <span class="mono muted">@{user.username}</span>
+      {#if user.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
+      {#if !user.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{/if}
+      {#if isSelf}<Lozenge tone="info">You</Lozenge>{/if}
+    </div>
+
+    {#if refusal}
+      <div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>
+    {/if}
+
+    <section class="adm-block" aria-labelledby="ud-profile">
+      <div class="block-head">
+        <h3 id="ud-profile">Profile</h3>
+        {#if !editing}<Button size="sm" variant="ghost" onclick={startEdit} aria-label="Edit profile">Edit</Button>{/if}
+      </div>
+      {#if editing}
+        <form class="edit" onsubmit={saveEdit} novalidate>
+          <Input label="Display name" bind:value={editName} error={editErrors.display_name} maxlength={100} autofocus />
+          <Input label="Email" type="email" bind:value={editEmail} error={editErrors.email} optional />
+          <div class="row-actions">
+            <Button variant="ghost" onclick={() => (editing = false)}>Cancel</Button>
+            <Button variant="primary" type="submit" loading={savingEdit}>Save profile</Button>
+          </div>
+        </form>
+      {:else}
+        <dl class="adm-dl">
+          <dt>Email</dt><dd>{user.email ?? '–'}</dd>
+          <dt>Signs in with</dt><dd>{SOURCE_LABELS[user.auth_source] ?? user.auth_source}</dd>
+          <dt>Joined</dt><dd>{formatDateTime(user.created_at)}</dd>
+          <dt>Last signed in</dt><dd title={formatDateTime(user.last_login_at)}>{user.last_login_at ? relativeTime(user.last_login_at) : 'Never'}</dd>
+          <dt>ID</dt><dd><button type="button" class="copy-id mono" onclick={() => copyText(user.id, 'User ID copied')} title="Copy">{user.id}</button></dd>
+        </dl>
+      {/if}
+    </section>
+
+    <section class="adm-block" aria-labelledby="ud-access">
+      <h3 id="ud-access">Access</h3>
+      <ul class="acts" role="list">
+        <li>
+          <div><strong>Administrator</strong><p>{user.is_admin ? 'Can manage every account, project and server setting.' : 'A regular member. Administrators manage the server.'}</p></div>
+          <Button size="sm" onclick={toggleAdmin}>{user.is_admin ? 'Remove admin' : 'Make admin'}</Button>
+        </li>
+        <li>
+          <div><strong>{user.is_active ? 'Active' : 'Deactivated'}</strong><p>{user.is_active ? 'Can sign in and work.' : "Can't sign in. Their work stays as it is."}</p></div>
+          <Button size="sm" variant={user.is_active ? 'secondary' : 'primary'} onclick={toggleActive}>{user.is_active ? 'Deactivate' : 'Reactivate'}</Button>
+        </li>
+      </ul>
+    </section>
+
+    <section class="adm-block" aria-labelledby="ud-security">
+      <h3 id="ud-security">Sign-in and security</h3>
+      <ul class="acts" role="list">
+        <li>
+          <div>
+            <strong>Reset password</strong>
+            <p>{local ? 'Sets a new password and signs them out everywhere. Their API tokens are revoked.' : `Their password is managed by ${SOURCE_LABELS[user.auth_source] ?? user.auth_source}, not here.`}</p>
+          </div>
+          <Button size="sm" icon="key" disabled={!local} onclick={openReset}>Reset</Button>
+        </li>
+        <li>
+          <div><strong>Unlock sign-in</strong><p>Clears failed sign-in attempts, for someone locked out after too many wrong passwords.</p></div>
+          <Button size="sm" icon="unlock" onclick={unlock}>Unlock</Button>
+        </li>
+        <li>
+          <div><strong>Sign out everywhere</strong><p>Ends every browser session{isSelf ? ', including this one' : ''}. Optionally revokes API tokens too.</p></div>
+          <Button size="sm" icon="log-out" onclick={() => ((signedOut = null), (alsoTokens = false), (signOutOpen = true))}>Sign out</Button>
+        </li>
+      </ul>
+    </section>
+
+    <section class="adm-block" aria-labelledby="ud-sessions">
+      <h3 id="ud-sessions">Signed in on</h3>
+      {#if sessionsStatus === 'loading'}
+        <Skeleton lines={2} />
+      {:else if sessionsStatus === 'error'}
+        <p class="muted">Sessions didn't load.</p>
+      {:else if !sessions.length}
+        <p class="muted">Not signed in anywhere right now.</p>
+      {:else}
+        <ul class="sessions" role="list">
+          {#each sessions as s (s.id)}
+            {@const agent = describeAgent(s.user_agent ?? '')}
+            <li>
+              <Icon name={agent.mobile ? 'phone' : agent.browser === 'API client' ? 'api' : 'laptop'} size={16} />
+              <div class="grow">
+                <span>{agent.browser}{agent.os ? ` on ${agent.os}` : ''}{#if s.current} <Lozenge tone="accent">This browser</Lozenge>{/if}</span>
+                <span class="adm-sub">Active {relativeTime(s.last_seen_at)}{s.ip ? ` from ${s.ip}` : ''}</span>
+              </div>
+              {#if !s.current}<Button size="sm" variant="ghost" onclick={() => revokeSession(s)} aria-label="Sign out of {agent.browser}{agent.os ? ` on ${agent.os}` : ''}">Sign out</Button>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
+    {#if features.identities}
+      <Identities {user} onchanged={(u) => ((user = { ...user, ...u }), onchanged(user))} />
+    {/if}
+
+    <section class="adm-block" aria-labelledby="ud-history">
+      <h3 id="ud-history">History</h3>
+      <div class="links">
+        <a href="/admin/audit?actor={encodeURIComponent(user.username)}">What {isSelf ? 'you' : 'they'} did</a>
+        <a href="/admin/audit?target_id={encodeURIComponent(user.id)}">Changes to this account</a>
+      </div>
+    </section>
+  {/if}
+</Drawer>
+
+<Dialog open={!!confirm} onclose={() => (confirm = null)} title={confirm?.title ?? ''} size="sm">
+  <p class="muted">{confirm?.body}</p>
+  {#snippet footer()}
+    <Button variant="ghost" onclick={() => (confirm = null)}>Cancel</Button>
+    <Button variant={confirm?.danger ? 'danger' : 'primary'} loading={confirming} onclick={runConfirm}>{confirm?.label}</Button>
+  {/snippet}
+</Dialog>
+
+<Dialog bind:open={signOutOpen} size="sm" title={signedOut ? `${name} is signed out` : `Sign ${name} out everywhere?`}>
+  {#if signedOut}
+    <p>
+      Ended <strong>{plural(signedOut.sessions_revoked, 'session')}</strong>{#if alsoTokens}{' '}and revoked <strong>{plural(signedOut.tokens_revoked, 'API token')}</strong>{/if}.
+    </p>
+    {#if isSelf}<p class="muted">That includes this browser, so you'll be asked to sign in again.</p>{/if}
+  {:else}
+    <p class="muted">Every browser session ends straight away{isSelf ? ', including this one' : ''}. They can sign in again unless you also deactivate the account.</p>
+    <label class="check"><input type="checkbox" bind:checked={alsoTokens} /> Also revoke their API tokens</label>
+  {/if}
+  {#snippet footer()}
+    {#if signedOut}
+      <Button variant="primary" onclick={() => (signOutOpen = false)}>Done</Button>
+    {:else}
+      <Button variant="ghost" onclick={() => (signOutOpen = false)}>Cancel</Button>
+      <Button variant="danger" loading={signingOut} onclick={signOutEverywhere}>Sign out everywhere</Button>
+    {/if}
+  {/snippet}
+</Dialog>
+
+<Dialog bind:open={resetOpen} title={resetResult?.generated_password ? `New password for ${name}` : `Reset ${name}'s password`} dismissible={!resetResult?.generated_password}>
+  {#if resetResult?.generated_password}
+    <div class="done">
+      <SecretReveal secret={resetResult.generated_password} bind:copied />
+      <p class="muted">Signed out of {plural(resetResult.sessions_revoked, 'session')}; {plural(resetResult.tokens_revoked, 'API token')} revoked.</p>
+    </div>
+  {:else}
+    <form id="reset-pw" class="reset" onsubmit={resetPassword} novalidate>
+      <p class="muted">They'll be signed out everywhere, their API tokens are revoked and any sign-in lockout is cleared.</p>
+      <div class="choices" role="radiogroup" aria-label="New password">
+        <label class="opt" class:on={resetMode === 'generate'}>
+          <input type="radio" name="reset-mode" value="generate" bind:group={resetMode} />
+          <span><strong>Generate a strong password</strong><span class="muted">Shown to you once, to pass on.</span></span>
+        </label>
+        <label class="opt" class:on={resetMode === 'set'}>
+          <input type="radio" name="reset-mode" value="set" bind:group={resetMode} />
+          <span><strong>Choose one</strong><span class="muted">Type the new password yourself.</span></span>
+        </label>
+      </div>
+      {#if resetMode === 'set'}
+        <Input label="New password" type="password" bind:value={newPassword} error={resetErrors.new_password} autocomplete="new-password" hint="At least 12 characters." />
+      {/if}
+    </form>
+  {/if}
+  {#snippet footer()}
+    {#if resetResult?.generated_password}
+      <Button variant="primary" onclick={() => (resetOpen = false)}>{copied ? 'Done' : "I've saved it"}</Button>
+    {:else}
+      <Button variant="ghost" onclick={() => (resetOpen = false)}>Cancel</Button>
+      <Button variant="danger" type="submit" form="reset-pw" loading={resetting}>Reset password</Button>
+    {/if}
+  {/snippet}
+</Dialog>
+
+<style>
+  .avatar {
+    margin-bottom: var(--space-2);
+  }
+  .ident {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: calc(var(--space-2) * -1) 0 var(--space-5);
+  }
+  .refusal {
+    margin-bottom: var(--space-4);
+  }
+  .block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: var(--space-3);
+  }
+  .block-head h3 {
+    margin: 0;
+  }
+  .edit {
+    display: grid;
+    gap: var(--space-3);
+  }
+  .row-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+  .copy-id {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    cursor: copy;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .copy-id:hover {
+    color: var(--accent);
+  }
+  .acts,
+  .sessions {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  .acts li,
+  .sessions li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3);
+  }
+  .acts li + li,
+  .sessions li + li {
+    border-top: 1px solid var(--border);
+  }
+  .acts li > div {
+    flex: 1;
+    min-width: 0;
+  }
+  .acts p {
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+    margin-top: 2px;
+  }
+  .sessions .grow {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+  }
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+    font-weight: var(--weight-medium);
+  }
+  .check input {
+    accent-color: var(--accent-solid);
+  }
+  .reset,
+  .done {
+    display: grid;
+    gap: var(--space-4);
+  }
+  .choices {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .opt {
+    display: flex;
+    gap: var(--space-2-5);
+    padding: var(--space-2-5) var(--space-3);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+  }
+  .opt.on {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .opt input {
+    margin-top: 3px;
+    accent-color: var(--accent-solid);
+  }
+  .opt > span {
+    display: grid;
+  }
+  .opt .muted {
+    font-size: var(--text-sm);
+  }
+</style>

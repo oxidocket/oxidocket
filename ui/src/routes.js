@@ -9,5 +9,6 @@ export const routes = [
   { path: '/projects/:key', name: 'project', title: 'Project', load: () => import('./routes/Project.svelte') },
   { path: '/settings/:tab?', name: 'settings', title: 'Settings', load: () => import('./routes/Settings.svelte') },
   { path: '/explorer/:op?', name: 'explorer', title: 'API explorer', load: () => import('./routes/ApiExplorer.svelte') },
+  { path: '/admin/:section?/:id?', name: 'admin', title: 'Administration', load: () => import('./routes/admin/Admin.svelte') },
   { path: '*', name: 'notFound', title: 'Not found', load: () => import('./routes/NotFound.svelte') },
 ];
