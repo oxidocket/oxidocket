@@ -24,11 +24,11 @@ use super::{
     Heartbeat,
     analysis::Analysis,
     codec::{self, At},
-    format::{Record, clip},
+    format::clip,
     limits_for,
     plan::{self, Failure, ImportOptions, Upload},
     store,
-    write::{Forward, Writer},
+    write::{Forward, InFlight, Writer},
 };
 use crate::{
     audit,
@@ -179,12 +179,12 @@ pub async fn apply(
         .into());
     }
 
-    let (tx_records, mut rx) = tokio::sync::mpsc::channel::<(At, Record)>(64);
+    let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(state.db.clone(), import_id);
     let limits = limits_for(&stored.source);
-    let reader = tokio::task::spawn_blocking(move || {
-        codec::read(source, &limits, &mut Forward(tx_records)).map(|_| ())
-    });
+    let mut forward = Forward::new(tx_records);
+    let reader =
+        tokio::task::spawn_blocking(move || codec::read(source, &limits, &mut forward).map(|_| ()));
     let total = analysis.counts.values().sum::<u64>().max(1);
     let mentions = if stored.source.starts_with("jira") {
         plan.users
@@ -204,8 +204,9 @@ pub async fn apply(
         mentions,
     );
     let mut done = 0u64;
-    while let Some((at, record)) = rx.recv().await {
+    while let Some((at, record, permit)) = rx.recv().await {
         writer.record(at, record).await?;
+        drop(permit);
         done += 1;
         if let Some(beat) = beat {
             #[allow(clippy::cast_precision_loss)]
@@ -233,20 +234,20 @@ pub async fn apply(
         .iter()
         .map(|w| json!({ "code": w.code, "message": w.message }))
         .collect();
-    // Created users whose username was taken here, under their new name.
-    let renamed: Vec<Value> = plan
+    // Every account created, under the username it got here (another one
+    // when the archive's was taken: `archive_username` differs then).
+    let users_created: Vec<Value> = plan
         .users
         .iter()
-        .filter(|u| res.usernames.contains_key(&u.archive_id))
-        .map(|u| json!({ "archive_id": u.archive_id, "username": u.username, "local_username": u.local_username, "id": u.local_id }))
+        .filter(|u| res.creates.contains_key(&u.archive_id))
+        .map(|u| json!({ "id": u.local_id, "archive_id": u.archive_id, "archive_username": u.username, "username": u.local_username }))
         .collect();
     let result = json!({
         "import_id": import_id,
         "counts": analysis.counts,
         "projects": projects,
         "user_map": user_map,
-        "users_created": res.creates.len(),
-        "users_renamed": renamed,
+        "users_created": users_created,
         "ids_regenerated": regenerated,
         "warnings": warnings,
     });

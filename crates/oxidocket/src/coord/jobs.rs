@@ -47,7 +47,8 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Queued jobs of a limited lane: what they are waiting for, e.g.
-    /// `portability.import 0192… (42% done)`. Filled by [`explain_wait`].
+    /// `portability.import 0192… (42% done)` for administrators and
+    /// `1 other export/import job(s)` for others. Filled by [`explain_wait`].
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
@@ -163,8 +164,15 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
     .await
 }
 
-/// For a queued job of a limited lane, name the running jobs it waits for.
-pub async fn explain_wait(db: &PgPool, registry: &JobRegistry, job: &mut Job) -> sqlx::Result<()> {
+/// For a queued job of a limited lane, say what it waits for. With `detail`
+/// (administrators) the running jobs are named with their progress; others
+/// only learn how many there are, e.g. `2 other export/import job(s)`.
+pub async fn explain_wait(
+    db: &PgPool,
+    registry: &JobRegistry,
+    job: &mut Job,
+    detail: bool,
+) -> sqlx::Result<()> {
     if job.status != "queued" {
         return Ok(());
     }
@@ -173,20 +181,29 @@ pub async fn explain_wait(db: &PgPool, registry: &JobRegistry, job: &mut Job) ->
     };
     let running: Vec<(Uuid, String, f32)> = sqlx::query_as(
         "SELECT id, kind, progress FROM jobs WHERE status = 'running' AND kind = ANY($1)
-          ORDER BY created_at LIMIT 3",
+          ORDER BY created_at",
     )
     .bind(kinds)
     .fetch_all(db)
     .await?;
-    if !running.is_empty() {
-        job.waiting_for = Some(
-            running
-                .iter()
-                .map(|(id, kind, p)| format!("{kind} {id} ({:.0}% done)", p * 100.0))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+    if running.is_empty() {
+        return Ok(());
     }
+    job.waiting_for = Some(if detail {
+        running
+            .iter()
+            .take(3)
+            .map(|(id, kind, p)| format!("{kind} {id} ({:.0}% done)", p * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        // `portability.export`, `portability.import` -> `export/import`.
+        let lane: Vec<&str> = kinds
+            .iter()
+            .map(|k| k.rsplit('.').next().unwrap_or(k))
+            .collect();
+        format!("{} other {} job(s)", running.len(), lane.join("/"))
+    });
     Ok(())
 }
 

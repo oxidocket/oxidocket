@@ -25,7 +25,7 @@ use super::{
         AccountRecord, CommentRecord, Entity, FilterStarRecord, HistoryRecord, Includes,
         IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord, ProjectRecord,
         ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord, StatusRecord,
-        TransitionRecord, UserRecord, WatcherRecord,
+        TransitionRecord, UserRecord, WatcherRecord, Weight,
     },
     io_err,
     store::{self, NewArchive},
@@ -203,6 +203,8 @@ impl Out<'_> {
 /// 100 KB descriptions the allocator retained ~700 MB across batches
 /// (measured); with 16 an export of a 378 MB project peaks near 115 MB.
 const BATCH: usize = 16;
+/// …or fewer, once they hold this much (a few huge history values).
+const BATCH_BYTES: usize = 8 << 20;
 
 /// Stream rows of `sql` (bound to `$1` when `bind` is given) into `out`.
 async fn rows<T, R>(
@@ -214,19 +216,22 @@ async fn rows<T, R>(
 ) -> ApiResult<()>
 where
     T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
-    R: Serialize + Send + 'static,
+    R: Serialize + Weight + Send + 'static,
 {
     let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
     if let Some(ids) = bind {
         query = query.bind(ids.to_vec());
     }
     let mut stream = query.fetch(&mut *read);
-    let mut batch = Vec::with_capacity(BATCH);
+    let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
     while let Some(row) = stream.try_next().await? {
-        batch.push(map(row));
-        if batch.len() >= BATCH {
+        let row = map(row);
+        bytes += row.weight();
+        batch.push(row);
+        if batch.len() >= BATCH || bytes >= BATCH_BYTES {
             out.flush(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))
                 .await?;
+            bytes = 0;
         }
     }
     drop(stream);

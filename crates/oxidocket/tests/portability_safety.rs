@@ -213,6 +213,13 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
         .unwrap()
         .clone();
     assert_eq!(oidc["code"], "provider_disabled", "{oidc}");
+    assert!(
+        oidc["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("enter its client secret again, if the identity provider requires one (secrets are never exported)"),
+        "{oidc}"
+    );
     for code in [
         "signup_open",
         "long_sessions",

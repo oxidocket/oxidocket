@@ -183,9 +183,15 @@ keep the original authors and timestamps.
      names what to check before enabling it: whether its mapping makes
      members of some groups administrators, whether it creates accounts on
      first sign-in, and which secret (if any) must be entered again.
-   - A person matched to an existing **administrator** by email or username
-     is an error until you confirm it with `user_mapping` (map to that
-     account, or `"create"` a placeholder instead).
+   - A person matched to an existing **administrator** is an error
+     (`matches_admin`) until you confirm it with `user_mapping` (map to that
+     account, or `"create"` a placeholder instead): in a project archive any
+     match by email or username, and in any archive a match whose username or
+     email differs from the administrator's, whatever it matched on (an
+     archive can carry any id or SSO identity).
+   - A person to be created whose username is taken here gets the first free
+     one of `name-imported`, `name-imported-2`, …; the plan's
+     `local_username` shows it.
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
@@ -209,7 +215,7 @@ keep the original authors and timestamps.
 
    ```sh
    curl -s -H "$AUTH" -H 'Content-Type: application/json' $OXI/imports/$ID/apply -d '{"project_key":"OXI2"}'
-   curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids and the user map
+   curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids, the user map, accounts created
    ```
 
    Failures that a retry cannot fix are not retried: invalid data, or a
@@ -247,7 +253,7 @@ exception: they are converted in memory, which is why their limit is lower.
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
 | `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
-| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` (the running job and its progress) on `GET /jobs/{id}`. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | 1 | Jira files converted at once per server; further uploads wait. |
 
 Guidance:

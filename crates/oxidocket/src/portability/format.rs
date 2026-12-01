@@ -327,6 +327,11 @@ macro_rules! define_entities {
             pub fn entity(&self) -> Entity {
                 match self { $(Record::$variant(_) => Entity::$variant),* }
             }
+
+            /// See [`Weight`].
+            pub fn weight(&self) -> usize {
+                match self { $(Record::$variant(r) => Weight::weight(r)),* }
+            }
         }
 
         /// Everything an archive holds, in memory (Jira conversion, tests).
@@ -372,6 +377,83 @@ define_entities! {
     SavedFilters, saved_filters, SavedFilterRecord, "saved_filters.ndjson";
     FilterStars, filter_stars, FilterStarRecord, "saved_filter_stars.ndjson";
 }
+
+/// Roughly how much memory a record holds: its text and JSON values (the
+/// rest is small). Export and import batches are bounded by it, so a few
+/// huge rows (up to the 8 MiB line limit) cannot pile up.
+pub trait Weight {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+    }
+}
+
+const ROW_WEIGHT: usize = 128;
+
+fn value_weight(v: &Value) -> usize {
+    match v {
+        Value::String(s) => 24 + s.len(),
+        Value::Array(items) => 24 + items.iter().map(value_weight).sum::<usize>(),
+        Value::Object(map) => {
+            24 + map
+                .iter()
+                .map(|(k, v)| 48 + k.len() + value_weight(v))
+                .sum::<usize>()
+        }
+        _ => 16,
+    }
+}
+
+impl Weight for IssueRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+            + self.summary.len()
+            + self.description.len()
+            + self.labels.iter().map(String::len).sum::<usize>()
+    }
+}
+
+impl Weight for CommentRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + self.body.len()
+    }
+}
+
+impl Weight for HistoryRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+            + self.old_value.as_ref().map_or(0, value_weight)
+            + self.new_value.as_ref().map_or(0, value_weight)
+    }
+}
+
+impl Weight for SettingsRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + value_weight(&self.settings)
+    }
+}
+
+macro_rules! small_records {
+    ($($ty:ty),*) => { $(impl Weight for $ty {})* };
+}
+
+small_records!(
+    UserRecord,
+    ProviderRecord,
+    ProjectRecord,
+    MemberRecord,
+    IssueTypeRecord,
+    StatusRecord,
+    TransitionRecord,
+    LinkRecord,
+    WatcherRecord,
+    BoardRecord,
+    ColumnRecord,
+    BoardRankRecord,
+    SprintRecord,
+    SprintIssueRecord,
+    SavedFilterRecord,
+    FilterStarRecord
+);
 
 /// One NDJSON line (with its newline).
 pub fn line<T: Serialize>(row: &T, out: &mut Vec<u8>) {

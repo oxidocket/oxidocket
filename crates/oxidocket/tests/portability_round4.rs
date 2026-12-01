@@ -255,6 +255,56 @@ async fn the_same_administrator_matches_without_review(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
+// ------------------------------------------------------------ queued jobs
+
+async fn start_export(app: &TestApp, user: &TestUser) -> String {
+    let res = app
+        .post("/api/v1/projects/OXI/export")
+        .token(user)
+        .send()
+        .await;
+    res.assert_status(202);
+    res.json["job_id"].as_str().unwrap().to_owned()
+}
+
+async fn waiting_for(app: &TestApp, user: &TestUser, job: &str) -> String {
+    let res = app
+        .get(&format!("/api/v1/jobs/{job}"))
+        .token(user)
+        .send()
+        .await;
+    res.json["waiting_for"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}", res.json))
+        .to_owned()
+}
+
+/// A queued job names the jobs ahead of it only to administrators; others
+/// learn how many there are, not whose or what.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn queued_jobs_do_not_reveal_other_users_jobs(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let t = seed_project(&app, "OXI").await;
+    let running = start_export(&app, &root).await;
+    let theirs = start_export(&app, &t.admin).await;
+    let mine = start_export(&app, &root).await;
+    sqlx::query("UPDATE jobs SET status = 'running', progress = 0.42 WHERE id = $1")
+        .bind(Uuid::parse_str(&running).unwrap())
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting_for(&app, &t.admin, &theirs).await,
+        "1 other export/import job(s)"
+    );
+    let detail = waiting_for(&app, &root, &mine).await;
+    assert!(
+        detail.contains(&running) && detail.contains("42% done"),
+        "{detail}"
+    );
+}
+
 /// "create" never fails on a taken username: it picks a free one and says so.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn created_users_get_a_free_username(pool: PgPool) {
@@ -277,10 +327,20 @@ async fn created_users_get_a_free_username(pool: PgPool) {
     assert_eq!(m["local_username"], "oxi_member-imported-2", "{m}");
 
     let result = apply_import(&b, &importer, &id, options).await;
-    let renamed = result["users_renamed"].as_array().unwrap();
-    assert_eq!(renamed.len(), 1, "{result}");
-    assert_eq!(renamed[0]["username"], "oxi_member");
-    assert_eq!(renamed[0]["local_username"], "oxi_member-imported-2");
+    let created = result["users_created"].as_array().unwrap();
+    assert_eq!(created.len(), 3, "{result}");
+    let member = created
+        .iter()
+        .find(|u| u["archive_username"] == "oxi_member")
+        .unwrap();
+    assert_eq!(member["username"], "oxi_member-imported-2", "{result}");
+    assert!(
+        created
+            .iter()
+            .filter(|u| u["archive_username"] != "oxi_member")
+            .all(|u| u["username"] == u["archive_username"]),
+        "{result}"
+    );
     let story = b.get("/api/v1/issues/OXI-2").token(&importer).send().await;
     assert_eq!(
         story.json["assignee"]["username"], "oxi_member-imported-2",

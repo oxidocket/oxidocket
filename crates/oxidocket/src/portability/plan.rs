@@ -902,12 +902,12 @@ async fn plan_instance(
             risks.push("creates an account for anyone who signs in through it".to_owned());
         }
         let secret = match &config {
-            ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password"),
+            ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password again"),
             ProviderConfig::Oidc(_) => {
-                Some("its client secret, if the identity provider requires one")
+                Some("its client secret again, if the identity provider requires one")
             }
             ProviderConfig::Saml(c) if c.sign_requests => {
-                Some("its SP private key (requests are signed)")
+                Some("its SP private key again (requests are signed)")
             }
             _ => None,
         };
@@ -919,7 +919,7 @@ async fn plan_instance(
             message = format!("{message}; it {}", risks.join(" and "));
         }
         if let Some(secret) = secret {
-            message = format!("{message}; enter {secret} again (secrets are never exported)");
+            message = format!("{message}; enter {secret} (secrets are never exported)");
         }
         let mut f = Finding::new(
             if risks.is_empty() {
