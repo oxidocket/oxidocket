@@ -86,6 +86,7 @@ unassigned issues, exactly like `NOT assignee = alice`.
 | `text` | words in the summary or description | `~ !~` |
 | `summary` (`title`) | words in the summary | `~ !~` |
 | `description` | words in the description | `~ !~ IS EMPTY` |
+| `comment` (`comments`) | words in one of the issue's comments | `~ !~` |
 | `created`, `updated` | dates and times | `= != > >= < <=` |
 | `resolved` | when the issue entered a done status | `= != > >= < <= IS EMPTY` |
 | `due` (`duedate`) | due date | `= != > >= < <= IS EMPTY` |
@@ -95,7 +96,12 @@ unassigned issues, exactly like `NOT assignee = alice`.
 Text search (`text`, `summary`, `description`, and quoted text on its own)
 finds issues containing **every** word, anywhere, ignoring case:
 `text ~ "login timeout"` matches "Timeout on the login page". `%` and `_` are
-ordinary characters.
+ordinary characters. A trailing `*` (`summary ~ log*`, a JQL habit) is
+ignored, since `~` already matches anywhere; validation reports a warning.
+
+Matching ignores case (as the database's locale defines upper and lower
+case) but not accents: `cafe` does not find "café", and `ß` does not match
+`ss`. Sorting by text (`summary`, names) follows the database's collation.
 
 ### Dates and times
 
@@ -117,6 +123,12 @@ of last week, `endOfMonth(+1M)` the end of next month.
 A whole day compares as a day: `created = 2026-01-15` is any time that day,
 `created > 2026-01-15` starts the day after, `created <= 2026-01-15` includes it.
 
+`due` is a date. Compared with a moment, a due date counts as the start of its
+day, as in JQL: `due < endOfWeek()` includes Sunday, `due <= now()` includes
+today, `due > now()` starts tomorrow, and `due = now()` is today.
+
+Dates must be between the years 1 and 9999.
+
 ### Functions
 
 | Function | Use with | Meaning |
@@ -124,6 +136,11 @@ A whole day compares as a day: `created = 2026-01-15` is any time that day,
 | `me()`, `currentUser()` | assignee, reporter, watcher | whoever runs the query |
 | date functions above | created, updated, resolved, due | |
 | `currentSprint()` | (reserved) | the active sprint, once the agile module provides a `sprint` field |
+
+JQL functions that OxiDocket does not support yet (`openSprints()`,
+`standardIssueTypes()`, `linkedIssues()`, `membersOf()`, ...) give an error
+saying so, often with an alternative. So do JQL fields such as `resolution`
+(use `resolved IS EMPTY`), `fixVersion` and `component`.
 
 ## Sorting
 
@@ -141,8 +158,7 @@ issue id, so paging is stable.
 
 ## Errors
 
-Invalid queries are a 422 from the search endpoints (field `oql`), and
-`GET /search/validate` returns the details:
+`GET /search/validate` returns `{valid, error, warnings}`:
 
 ```json
 {
@@ -156,12 +172,38 @@ Invalid queries are a 422 from the search endpoints (field `oql`), and
 }
 ```
 
+Invalid queries are a 422 (`validation_failed`) from `/search/issues`,
+`POST`/`PATCH /filters` and `/filters/{id}/issues`. The problem body has the
+message as a string in `errors.oql` and, as an extension, the same structure
+in `oql_error`:
+
+```json
+{ "type": "validation_failed", "status": 422, "errors": { "oql": ["unknown field `stauts` (at position 18); did you mean `status`?"] },
+  "oql_error": { "message": "unknown field `stauts`", "position": 18, "length": 6, "hint": "did you mean `status`?" } }
+```
+
 `position` and `length` count characters (Unicode code points) from 0. Errors
 depend only on the query text: an unknown status or project is not an error
 (it simply matches nothing), so errors cannot reveal what exists.
 
-Limits: 4000 characters, nesting 32 levels deep, 100 conditions, 200 values
-per list, 5 sort keys. Queries running longer than 5 seconds are cancelled.
+## Limits
+
+A query has at most 4000 characters, 32 levels of nesting (parentheses,
+`NOT`, function calls), 100 conditions, 200 values per list and 5 sort keys.
+
+**Cost.** Each condition has a cost: a plain comparison 1, a user or subquery
+match 2, `~` on a name 3, each word of a text search 4 per column searched
+(`text` searches two, `comment` counts 8), `label ~` 8. A query may cost at
+most 250; more is a 422 "too expensive". Narrow such queries, e.g. with
+`project = ...`, instead of OR-ing many text searches.
+
+**Time.** Search statements are cancelled after 2 seconds (422, "took too
+long"); operators can change this with `OXIDOCKET_SEARCH_TIMEOUT_MS`.
+
+**Concurrency.** Each user may run at most 2 searches (issue search, filter
+runs, quick search, autocomplete) at the same time on each server pod
+(`OXIDOCKET_SEARCH_CONCURRENCY`); more get `429` with `Retry-After: 1`. The
+limit is per pod: with N pods behind a load balancer a user can run up to 2N.
 
 ## Autocomplete
 
@@ -199,15 +241,24 @@ description-only matches. Each issue hit has `matched` (`key`, `summary` or
 |---|---|
 | `GET /filters?scope=all\|mine\|starred\|shared&q=` | filters you can see, by name |
 | `POST /filters` `{name, description, oql, visibility, project}` | save one (the OQL must be valid) |
-| `GET /filters/{id}`, `PATCH /filters/{id}`, `DELETE /filters/{id}` | read; change or delete (owner; administrators may also delete) |
+| `GET /filters/{id}`, `PATCH /filters/{id}`, `DELETE /filters/{id}` | read; change (owner); delete (owner, system administrators, and admins of the project it is shared with) |
 | `PUT /filters/{id}/star`, `DELETE /filters/{id}/star` | star / unstar (favourites, per user) |
 | `GET /filters/{id}/issues?limit=&cursor=&include=` | run it, as you |
 
 `visibility` is `private` (default; only you), `project` (everyone who can see
 `project`, a key or id) or `public` (every signed-in user). A filter shares a
 query, never issues: running it applies the runner's access, and `me()` is the
-runner. Each filter reports `validation: {valid, error, validated_at}`,
-checked when it is saved and whenever it runs.
+runner.
+
+A `project` filter stays shared only while its owner can see the project.
+If the owner loses access (removed from the project, deactivated, project
+deleted), the filter behaves as `private`: only the owner sees it, its stars
+from others no longer count, and the owner must make it private or share it
+with another project before changing it.
+
+Each filter reports `validation: {valid, error, validated_at}`, checked when
+it is read (validity depends only on the OQL text, not on who runs it).
+Running a filter whose OQL is no longer valid is a 422 with `oql_error`.
 
 ## Examples
 

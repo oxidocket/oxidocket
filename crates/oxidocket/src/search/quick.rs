@@ -9,12 +9,13 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    issues::{VISIBLE, bind_all},
+    guard,
+    issues::bind_all,
     oql::compile::{Param, Sql, text_match},
     prefix_pattern,
 };
@@ -82,8 +83,18 @@ pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResul
             projects: Vec::new(),
         });
     }
-    let issues = issues(db, user_id, &q, limit).await?;
-    let projects = projects(db, user_id, &q, limit.min(10)).await?;
+    let mut tx = guard::timed(db).await?;
+    let visible = guard::visible_projects(&mut tx, user_id).await?;
+    if visible.is_empty() {
+        return Ok(QuickResults {
+            query: q,
+            issues: Vec::new(),
+            projects: Vec::new(),
+        });
+    }
+    let issues = issues(&mut tx, user_id, visible.clone(), &q, limit).await?;
+    let projects = projects(&mut tx, &visible, &q, limit.min(10)).await?;
+    tx.commit().await?;
     Ok(QuickResults {
         query: q,
         issues,
@@ -91,27 +102,33 @@ pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResul
     })
 }
 
-/// The ranked issue-search statement for `q` (`None`: nothing can match).
-pub fn issue_statement(sql: &mut Sql, q: &str, limit: u32) -> Option<String> {
+/// The ranked issue-search statement for `q` over the `visible` projects
+/// (`None`: nothing can match). Every branch is restricted to them.
+pub fn issue_statement(sql: &mut Sql, visible: Vec<Uuid>, q: &str, limit: u32) -> Option<String> {
+    let visible = sql.visible(visible);
     let mut branches = Vec::new();
     let mut key_match = "false".to_owned();
     if let Some((key, number)) = parse_issue_key(q) {
         let (key, number) = (sql.bind_text(key), sql.bind(Param::Int(number)));
         key_match = format!("(p.key = {key} AND i.number = {number})");
         branches.push(format!(
-            "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE {key_match}"
+            "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE {visible} AND {key_match}"
         ));
     } else if let Ok(number) = q.parse::<i64>() {
         let number = sql.bind(Param::Int(number));
         key_match = format!("i.number = {number}");
-        branches.push(format!("SELECT i.id FROM issues i WHERE {key_match}"));
+        branches.push(format!(
+            "SELECT i.id FROM issues i WHERE {visible} AND {key_match}"
+        ));
     }
     let mut summary_match = "false".to_owned();
     let mut score_terms = Vec::new();
     if q.chars().count() >= MIN_TEXT_LEN
         && let Some(anywhere) = text_match(sql, &["i.summary", "i.description"], q)
     {
-        branches.push(format!("SELECT i.id FROM issues i WHERE {anywhere}"));
+        branches.push(format!(
+            "SELECT i.id FROM issues i WHERE {visible} AND {anywhere}"
+        ));
         summary_match = text_match(sql, &["i.summary"], q).unwrap_or_else(|| "false".to_owned());
         let phrase = sql.bind_text(like_pattern(q));
         let prefix = sql.bind_text(prefix_pattern(q));
@@ -138,24 +155,30 @@ pub fn issue_statement(sql: &mut Sql, q: &str, limit: u32) -> Option<String> {
            FROM ({}) hits
            JOIN issues i ON i.id = hits.id
            JOIN projects p ON p.id = i.project_id
-          WHERE {VISIBLE}
           ORDER BY score DESC, i.updated_at DESC, i.id
           LIMIT {limit}",
         branches.join(" UNION ")
     ))
 }
 
-async fn issues(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResult<Vec<IssueHit>> {
+async fn issues(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    visible: Vec<Uuid>,
+    q: &str,
+    limit: u32,
+) -> ApiResult<Vec<IssueHit>> {
     let mut sql = Sql::new(user_id);
-    let Some(text) = issue_statement(&mut sql, q, limit) else {
+    let Some(text) = issue_statement(&mut sql, visible, q, limit) else {
         return Ok(Vec::new());
     };
     let scored: Vec<Scored> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
         .try_map(|row| sqlx::FromRow::from_row(&row))
-        .fetch_all(db)
-        .await?;
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(guard::db_error)?;
     let ids: Vec<Uuid> = scored.iter().map(|s| s.id).collect();
-    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(db, &ids)
+    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, &ids)
         .await?
         .into_iter()
         .map(|i| (i.id, i))
@@ -178,10 +201,15 @@ async fn issues(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResult<Ve
         .collect())
 }
 
-async fn projects(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResult<Vec<ProjectHit>> {
+async fn projects(
+    conn: &mut PgConnection,
+    visible: &[Uuid],
+    q: &str,
+    limit: u32,
+) -> ApiResult<Vec<ProjectHit>> {
     let anywhere = like_pattern(q);
     let prefix = prefix_pattern(q);
-    Ok(sqlx::query_as(
+    sqlx::query_as(
         "SELECT id, key, name, color, icon, is_archived, score FROM (
              SELECT p.*, (CASE WHEN p.key = upper($2) THEN 10 ELSE 0 END
                         + CASE WHEN p.key ILIKE $4 THEN 5 ELSE 0 END
@@ -189,16 +217,17 @@ async fn projects(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResult<
                         + CASE WHEN p.name ILIKE $3 THEN 1 ELSE 0 END
                         - CASE WHEN p.is_archived THEN 0.5 ELSE 0 END)::float8 AS score
                FROM projects p
-              WHERE project_role_of($1, p.id) IS NOT NULL
+              WHERE p.id = ANY($1)
                 AND (p.key ILIKE $3 OR p.name ILIKE $3)
          ) x
          ORDER BY score DESC, key LIMIT $5",
     )
-    .bind(user_id)
+    .bind(visible)
     .bind(q)
     .bind(&anywhere)
     .bind(&prefix)
     .bind(i64::from(limit))
-    .fetch_all(db)
-    .await?)
+    .fetch_all(conn)
+    .await
+    .map_err(guard::db_error)
 }

@@ -3,19 +3,29 @@
 //!
 //! A filter is only a query: running it applies the *caller's* access (and
 //! `me()` is the caller), so sharing a filter never shares issues.
-//! Validity does not depend on who runs it, so the stored "last validated"
-//! status is the same for everyone.
+//!
+//! A filter shared with a project stays shared only while its owner can see
+//! that project: once the owner loses access (removed, deactivated, project
+//! deleted) it is treated as private everywhere (listing, reading, stars),
+//! and the owner must make it private or share it elsewhere before editing.
+//! Project admins may delete filters shared with their project.
+//!
+//! Validity depends only on the OQL text, so it is computed when a filter is
+//! read: reads never write.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor, PgPool, types::Json};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::oql::{
-    OqlError,
-    compile::{self, Ctx},
+use super::{
+    error::{SearchError, SearchResult},
+    oql::{
+        OqlError,
+        compile::{self, Ctx},
+    },
 };
 use crate::{
     audit,
@@ -31,13 +41,13 @@ use crate::{
 pub enum FilterVisibility {
     /// Only the owner.
     Private,
-    /// Everyone who can see the filter's project.
+    /// Everyone who can see the filter's project (while the owner can too).
     Project,
     /// Every signed-in user.
     Public,
 }
 
-/// The outcome of the last validation of the filter's OQL.
+/// Whether the filter's OQL is valid, checked when it was read.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Validation {
     pub valid: bool,
@@ -58,15 +68,17 @@ pub struct SavedFilter {
     pub name: String,
     pub description: String,
     pub oql: String,
+    /// Effective visibility: a `project` filter whose owner lost access to
+    /// the project is `private`.
     pub visibility: FilterVisibility,
     /// The project a `project` filter is shared with (null if you cannot see it).
     pub project: Option<FilterProject>,
     pub owner: Option<UserRef>,
-    /// Whether you may change or delete it.
+    /// Whether you may change it.
     pub is_owner: bool,
     /// Whether you starred it.
     pub starred: bool,
-    /// How many users starred it.
+    /// How many users who can see it starred it.
     pub stars: i64,
     pub validation: Validation,
     pub created_at: DateTime<Utc>,
@@ -92,9 +104,6 @@ struct Row {
     project_name: Option<String>,
     starred: bool,
     stars: i64,
-    valid: bool,
-    validation_error: Option<Json<OqlError>>,
-    validated_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     caller: Uuid,
@@ -107,6 +116,7 @@ impl From<Row> for SavedFilter {
             (Some(id), Some(key), Some(name)) => Some(FilterProject { id, key, name }),
             _ => None,
         };
+        let error = validate(&r.oql).err();
         Self {
             id: r.id,
             name: r.name,
@@ -124,9 +134,9 @@ impl From<Row> for SavedFilter {
             starred: r.starred,
             stars: r.stars,
             validation: Validation {
-                valid: r.valid,
-                error: r.validation_error.map(|j| j.0),
-                validated_at: r.validated_at,
+                valid: error.is_none(),
+                error,
+                validated_at: Utc::now(),
             },
             created_at: r.created_at,
             updated_at: r.updated_at,
@@ -135,24 +145,49 @@ impl From<Row> for SavedFilter {
     }
 }
 
+/// `f` is visible to the user `$u` (an SQL expression).
+macro_rules! visible_to {
+    ($u:literal) => {
+        concat!(
+            "(f.owner_id = ",
+            $u,
+            " OR f.visibility = 'public'
+              OR (f.visibility = 'project'
+                  AND project_role_of(",
+            $u,
+            ", f.project_id) IS NOT NULL
+                  AND project_role_of(f.owner_id, f.project_id) IS NOT NULL))"
+        )
+    };
+}
+
 /// Filters visible to the caller `$1`, with the caller-specific columns.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT f.id, f.name, f.description, f.oql, f.visibility,
+            "SELECT f.id, f.name, f.description, f.oql,
+                    CASE WHEN f.visibility = 'project'
+                              AND project_role_of(f.owner_id, f.project_id) IS NULL
+                         THEN 'private' ELSE f.visibility END AS visibility,
                     f.owner_id, o.username AS owner_username,
                     o.display_name AS owner_display_name, o.avatar_url AS owner_avatar_url,
                     pr.id AS project_id, pr.key AS project_key, pr.name AS project_name,
                     EXISTS (SELECT 1 FROM saved_filter_stars st
                              WHERE st.filter_id = f.id AND st.user_id = $1) AS starred,
-                    (SELECT count(*) FROM saved_filter_stars st WHERE st.filter_id = f.id) AS stars,
-                    f.valid, f.validation_error, f.validated_at, f.created_at, f.updated_at,
+                    (SELECT count(*) FROM saved_filter_stars st
+                      WHERE st.filter_id = f.id AND ",
+            visible_to!("st.user_id"),
+            ") AS stars,
+                    f.created_at, f.updated_at,
                     $1::uuid AS caller, lower(f.name) AS sort_name
                FROM saved_filters f
                JOIN users o ON o.id = f.owner_id
-          LEFT JOIN projects pr ON pr.id = f.project_id AND project_role_of($1, pr.id) IS NOT NULL
-              WHERE (f.owner_id = $1 OR f.visibility = 'public'
-                     OR (f.visibility = 'project' AND project_role_of($1, f.project_id) IS NOT NULL)) ",
+          LEFT JOIN projects pr ON pr.id = f.project_id AND f.visibility = 'project'
+                               AND project_role_of($1, pr.id) IS NOT NULL
+                               AND project_role_of(f.owner_id, pr.id) IS NOT NULL
+              WHERE ",
+            visible_to!("$1"),
+            " ",
             $rest
         )
     };
@@ -236,23 +271,6 @@ pub fn validate(oql: &str) -> Result<(), OqlError> {
     compile::check(oql, &ctx).map(|_| ())
 }
 
-/// Store the outcome of validating a filter's OQL now.
-pub async fn record_validation<'e>(
-    db: impl PgExecutor<'e>,
-    id: Uuid,
-    result: &Result<(), OqlError>,
-) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE saved_filters SET valid = $2, validation_error = $3, validated_at = now() WHERE id = $1",
-    )
-    .bind(id)
-    .bind(result.is_ok())
-    .bind(result.as_ref().err().map(Json))
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewFilter {
@@ -293,13 +311,14 @@ struct Fields {
     project_id: Option<Uuid>,
 }
 
-/// Check every field; the project must be visible to the owner.
+/// Check every field. A `project` filter's project, new or kept, must be
+/// visible to the owner (`user`) now.
 async fn check(
     db: &PgPool,
     user: &AuthUser,
     f: Fields,
     project: Option<&str>,
-) -> ApiResult<Fields> {
+) -> SearchResult<Fields> {
     let mut errors = FieldErrors::default();
     let name = errors.text("name", &f.name, 1, 100);
     errors.no_nul("description", &f.description);
@@ -307,7 +326,8 @@ async fn check(
         errors.add("description", "must be at most 1000 characters");
     }
     errors.no_nul("oql", &f.oql);
-    if let Err(e) = validate(&f.oql) {
+    let oql_error = validate(&f.oql).err();
+    if let Some(e) = &oql_error {
         errors.add("oql", e.to_string());
     }
     let mut project_id = f.project_id;
@@ -318,17 +338,23 @@ async fn check(
                 Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => {
                     errors.add("project", "no such project");
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        (FilterVisibility::Project, None) if project_id.is_none() => {
-            errors.add("project", "choose the project to share the filter with");
-        }
-        (FilterVisibility::Project, None) => {}
+        (FilterVisibility::Project, None) => match project_id {
+            None => errors.add("project", "choose the project to share the filter with"),
+            Some(id) if access::role_of(db, user.id, id).await?.is_none() => errors.add(
+                "project",
+                "you no longer have access to this project: share the filter with another project or make it private",
+            ),
+            Some(_) => {}
+        },
         (_, Some(_)) => errors.add("project", "only filters shared with a project have one"),
         (_, None) => project_id = None,
     }
-    errors.finish()?;
+    errors
+        .finish()
+        .map_err(|e| SearchError::with_oql(e, oql_error))?;
     Ok(Fields {
         name,
         description: f.description.trim().to_owned(),
@@ -369,7 +395,20 @@ async fn audit(
     Ok(())
 }
 
-pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> ApiResult<SavedFilter> {
+/// Remove the stars of users who can no longer see the filter.
+async fn prune_stars(conn: &mut PgConnection, id: Uuid) -> ApiResult<()> {
+    sqlx::query(concat!(
+        "DELETE FROM saved_filter_stars st USING saved_filters f
+          WHERE f.id = st.filter_id AND f.id = $1 AND NOT ",
+        visible_to!("st.user_id")
+    ))
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> SearchResult<SavedFilter> {
     let f = check(
         db,
         user,
@@ -412,24 +451,19 @@ pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> ApiResult<S
     Ok(filter)
 }
 
-/// Require the caller to own a visible filter (404 if invisible, 403 if not theirs).
-async fn owned(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<SavedFilter> {
-    let filter = get(db, user.id, id).await?;
-    if !filter.is_owner {
-        return Err(ApiError::forbidden("only the filter's owner can change it"));
-    }
-    Ok(filter)
-}
-
 pub async fn update(
     db: &PgPool,
     user: &AuthUser,
     id: Uuid,
     patch: FilterPatch,
-) -> ApiResult<SavedFilter> {
-    let current = owned(db, user, id).await?;
-    let current_project: Option<Uuid> =
-        sqlx::query_scalar("SELECT project_id FROM saved_filters WHERE id = $1")
+) -> SearchResult<SavedFilter> {
+    let current = get(db, user.id, id).await?;
+    if !current.is_owner {
+        return Err(ApiError::forbidden("only the filter's owner can change it").into());
+    }
+    // The stored visibility and project (the effective ones may be demoted).
+    let (stored, current_project): (FilterVisibility, Option<Uuid>) =
+        sqlx::query_as("SELECT visibility, project_id FROM saved_filters WHERE id = $1")
             .bind(id)
             .fetch_one(db)
             .await?;
@@ -440,7 +474,7 @@ pub async fn update(
             name: patch.name.unwrap_or(current.name),
             description: patch.description.unwrap_or(current.description),
             oql: patch.oql.unwrap_or(current.oql),
-            visibility: patch.visibility.unwrap_or(current.visibility),
+            visibility: patch.visibility.unwrap_or(stored),
             project_id: current_project,
         },
         patch.project.as_deref(),
@@ -449,8 +483,7 @@ pub async fn update(
     let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE saved_filters SET name = $2, description = $3, oql = $4, visibility = $5,
-                project_id = $6, valid = true, validation_error = NULL, validated_at = now(),
-                updated_at = now()
+                project_id = $6, updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
@@ -462,6 +495,7 @@ pub async fn update(
     .execute(&mut *tx)
     .await
     .map_err(name_conflict)?;
+    prune_stars(&mut tx, id).await?;
     audit(
         &mut tx,
         user.id,
@@ -475,11 +509,20 @@ pub async fn update(
     Ok(filter)
 }
 
-/// Delete: the owner, or a system administrator (moderating shared filters).
+/// Delete: the owner, a system administrator, or an admin of the project
+/// the filter is shared with.
 pub async fn delete(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<()> {
     let filter = get(db, user.id, id).await?;
-    if !filter.is_owner && !user.is_admin {
-        return Err(ApiError::forbidden("only the filter's owner can delete it"));
+    let project_admin = match (&filter.project, filter.visibility) {
+        (Some(p), FilterVisibility::Project) => {
+            access::role_of(db, user.id, p.id).await? == Some(ProjectRole::Admin)
+        }
+        _ => false,
+    };
+    if !filter.is_owner && !user.is_admin && !project_admin {
+        return Err(ApiError::forbidden(
+            "only the filter's owner or an admin of its project can delete it",
+        ));
     }
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM saved_filters WHERE id = $1")

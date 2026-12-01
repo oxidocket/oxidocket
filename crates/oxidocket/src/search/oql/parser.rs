@@ -360,12 +360,18 @@ impl Parser {
         })
     }
 
+    /// Each `NOT` and `(` is one level of nesting.
     fn unary(&mut self) -> Result<Expr, OqlError> {
+        let nested =
+            self.peek_kw("NOT") || matches!(self.peek().map(|t| &t.tok), Some(Tok::LParen));
+        if !nested {
+            return Ok(Expr::Clause(self.clause()?));
+        }
         self.enter()?;
         let expr = if self.peek_kw("NOT") {
             self.next();
             Expr::Not(Box::new(self.unary()?))
-        } else if matches!(self.peek().map(|t| &t.tok), Some(Tok::LParen)) {
+        } else {
             let open = self.next().map_or(self.eof, |t| t.start);
             let inner = self.or()?;
             if !matches!(self.peek().map(|t| &t.tok), Some(Tok::RParen)) {
@@ -377,8 +383,6 @@ impl Parser {
             }
             self.next();
             inner
-        } else {
-            Expr::Clause(self.clause()?)
         };
         self.depth -= 1;
         Ok(expr)
@@ -542,7 +546,6 @@ impl Parser {
     }
 
     fn value(&mut self) -> Result<Value, OqlError> {
-        self.enter()?;
         let Some(t) = self.peek().cloned() else {
             return Err(self
                 .error_here("expected a value")
@@ -573,7 +576,11 @@ impl Parser {
             Tok::Word(w) => {
                 self.next();
                 if matches!(self.peek().map(|t| &t.tok), Some(Tok::LParen)) {
-                    self.call(w.clone(), t.start)?
+                    // Each function call is one level of nesting.
+                    self.enter()?;
+                    let call = self.call(w.clone(), t.start)?;
+                    self.depth -= 1;
+                    call
                 } else {
                     Value {
                         kind: ValueKind::Word(w.clone()),
@@ -588,7 +595,6 @@ impl Parser {
                     .hint("quote values that contain spaces, e.g. \"In Progress\""));
             }
         };
-        self.depth -= 1;
         Ok(value)
     }
 
@@ -746,6 +752,14 @@ mod tests {
     fn nesting_and_size_are_bounded() {
         let deep = format!("{}a = 1{}", "(".repeat(100), ")".repeat(100));
         assert!(parse(&deep).unwrap_err().message.contains("nested"));
+        // The limit in the message is the real one.
+        let at = |n: usize| format!("{}a = 1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&at(MAX_DEPTH)).is_ok());
+        let e = parse(&at(MAX_DEPTH + 1)).unwrap_err();
+        assert!(e.message.contains(&format!("at most {MAX_DEPTH}")), "{e:?}");
+        let calls = |n: usize| format!("created > {}-1d{}", "startOfDay(".repeat(n), ")".repeat(n));
+        assert!(parse(&calls(MAX_DEPTH)).is_ok());
+        assert!(parse(&calls(MAX_DEPTH + 1)).is_err());
         let nots = format!("{}a = 1", "NOT ".repeat(100));
         assert!(parse(&nots).unwrap_err().message.contains("nested"));
         let calls = format!("created > {}1{}", "f(".repeat(100), ")".repeat(100));

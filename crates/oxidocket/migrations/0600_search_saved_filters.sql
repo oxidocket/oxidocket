@@ -11,14 +11,10 @@ CREATE TABLE saved_filters (
     -- public: every signed-in user.
     visibility          text NOT NULL DEFAULT 'private'
                         CHECK (visibility IN ('private', 'project', 'public')),
-    -- Set only for 'project'. If the project is deleted the filter stays
-    -- with its owner (visible to nobody else) rather than being lost.
+    -- Set only for 'project'. If the project is deleted, or the owner can no
+    -- longer see it, the filter is treated as private (see search::filters)
+    -- rather than being lost.
     project_id          uuid REFERENCES projects (id) ON DELETE SET NULL,
-    -- Whether the OQL still parses and compiles, as of validated_at
-    -- (checked on save and whenever the filter runs).
-    valid               boolean NOT NULL DEFAULT true,
-    validation_error    jsonb,
-    validated_at        timestamptz NOT NULL DEFAULT now(),
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
     CHECK (visibility = 'project' OR project_id IS NULL)

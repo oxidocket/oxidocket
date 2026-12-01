@@ -1,27 +1,29 @@
 //! Run an OQL query: authorization, filter, order and keyset page, then
 //! hydrate the issues through `work::issues` (one row mapping for the app).
+//!
+//! Authorization: the caller's visible projects are resolved first, through
+//! the shared `project_role_of` rule, and every statement is restricted to
+//! them (`i.project_id = ANY(...)`, see [`Sql::visible`]). With no visible
+//! project the search returns nothing without running the query.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{PgPool, Postgres, Row as _, postgres::PgRow, query::Query};
 use uuid::Uuid;
 
 use super::{
+    error::{SearchError, SearchResult},
+    guard,
     keyset::{self, Cursor, SortValue},
     oql::{
-        OqlError,
         compile::{self, Ctx, Param, Plan, Sql},
         fields::SortType,
     },
 };
 use crate::{
     api::pagination::{Page, PageParams, encode_cursor},
-    error::{ApiError, ApiResult},
+    error::ApiError,
     work::issues::{self as work_issues, Issue},
 };
-
-/// The authorization rule every search query is combined with (AND): the issue's
-/// project is visible to the caller (`$1`), by the one shared definition.
-pub const VISIBLE: &str = "i.project_id IN (SELECT vp.id FROM projects vp WHERE project_role_of($1::uuid, vp.id) IS NOT NULL)";
 
 /// The joins the OQL field table refers to, by alias. Each joins exactly one
 /// row per issue (foreign keys on non-null columns, or a LEFT JOIN), so
@@ -57,9 +59,6 @@ pub fn from_clause(sql: &str) -> String {
     from
 }
 
-/// A query may run at most this long before it is cancelled.
-const STATEMENT_TIMEOUT_MS: i64 = 5_000;
-
 /// Bind compiled parameters, in order.
 pub fn bind_all<'q>(
     mut q: Query<'q, Postgres, sqlx::postgres::PgArguments>,
@@ -73,14 +72,10 @@ pub fn bind_all<'q>(
             Param::Float(v) => q.bind(*v),
             Param::Timestamp(v) => q.bind(*v),
             Param::Date(v) => q.bind(*v),
+            Param::UuidArray(v) => q.bind(v.as_slice()),
         };
     }
     q
-}
-
-/// An OQL problem as a 422 on the `oql` field (position and hint in the message).
-pub fn invalid(e: &OqlError) -> ApiError {
-    ApiError::invalid("oql", e.to_string())
 }
 
 /// What to search for and which page.
@@ -91,8 +86,8 @@ pub struct Request<'a> {
 }
 
 /// One page of issues matching `oql`, as `ctx.user_id` may see them.
-pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> ApiResult<Page<Issue>> {
-    let (plan, mut sql) = compile::check(req.oql, ctx).map_err(|e| invalid(&e))?;
+pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<Page<Issue>> {
+    let (plan, mut sql) = compile::check(req.oql, ctx).map_err(SearchError::oql)?;
     let limit = req.page.limit();
     let cursor: Option<Cursor> = req.page.after()?;
     let after = match &cursor {
@@ -106,16 +101,20 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> ApiResult<Page
         ),
         None => None,
     };
-    let text = statement(&plan, after.as_deref(), &mut sql, limit);
-    let mut tx = db.begin().await?;
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(STATEMENT_TIMEOUT_MS.to_string())
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = guard::timed(db).await?;
+    let projects = guard::visible_projects(&mut tx, ctx.user_id).await?;
+    if projects.is_empty() {
+        return Ok(Page {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    let visible = sql.visible(projects);
+    let text = statement(&plan, &visible, after.as_deref(), &mut sql, limit);
     let rows: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
         .fetch_all(&mut *tx)
         .await
-        .map_err(timeout_error)?;
+        .map_err(guard::db_error)?;
     let keys = rows
         .iter()
         .map(|row| sort_values(&plan, row).map(|v| (row.get::<Uuid, _>("id"), v)))
@@ -142,9 +141,15 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> ApiResult<Page
     })
 }
 
-/// The SQL text of a search page (`limit + 1` rows, to detect more). Public
-/// so tests can `EXPLAIN` exactly what runs.
-pub fn statement(plan: &Plan, after: Option<&str>, sql: &mut Sql, limit: u32) -> String {
+/// The SQL text of a search page (`limit + 1` rows, to detect more), given
+/// the authorization predicate. Public so tests can `EXPLAIN` exactly what runs.
+pub fn statement(
+    plan: &Plan,
+    visible: &str,
+    after: Option<&str>,
+    sql: &mut Sql,
+    limit: u32,
+) -> String {
     let select = keyset::select_list(&plan.order);
     let comma = if select.is_empty() { "" } else { ", " };
     let filter = plan.predicate.as_deref().unwrap_or("true");
@@ -154,7 +159,7 @@ pub fn statement(plan: &Plan, after: Option<&str>, sql: &mut Sql, limit: u32) ->
     let from = from_clause(&format!("{select} {filter} {after}"));
     format!(
         "SELECT i.id{comma}{select} {from}
-          WHERE {VISIBLE}
+          WHERE {visible}
             AND ({filter})
             AND {after}
           ORDER BY {order}
@@ -184,26 +189,6 @@ fn sort_values(plan: &Plan, row: &PgRow) -> Result<Vec<SortValue>, sqlx::Error> 
             .unwrap_or(SortValue::Null))
         })
         .collect()
-}
-
-/// A cancelled (too slow) query is the client's problem to narrow down.
-fn timeout_error(e: sqlx::Error) -> ApiError {
-    if let sqlx::Error::Database(db) = &e
-        && db.code().as_deref() == Some("57014")
-    {
-        return ApiError::invalid(
-            "oql",
-            "the query took too long; narrow it down (e.g. by project) and try again",
-        );
-    }
-    // Class 22 (data exceptions, e.g. a value out of range): defence in
-    // depth, the compiler validates values first.
-    if let sqlx::Error::Database(db) = &e
-        && db.code().is_some_and(|c| c.starts_with("22"))
-    {
-        return ApiError::invalid("oql", "a value in the query is out of range");
-    }
-    e.into()
 }
 
 #[cfg(test)]

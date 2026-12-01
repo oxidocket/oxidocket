@@ -3,12 +3,12 @@
 //! as `GET /users` does).
 
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    issues::VISIBLE,
+    guard,
     oql::suggest::{
         self as pure, Expect, MAX_SUGGESTIONS, Suggestion, SuggestionKind, ValueSource,
     },
@@ -72,7 +72,10 @@ pub async fn suggest(
         let keywords: Vec<Suggestion> = suggestions
             .extract_if(.., |s| s.kind == SuggestionKind::Keyword)
             .collect();
-        suggestions.extend(values(db, user_id, source, &ctx.prefix).await?);
+        let mut tx = guard::timed(db).await?;
+        let visible = guard::visible_projects(&mut tx, user_id).await?;
+        suggestions.extend(values(&mut tx, user_id, &visible, source, &ctx.prefix).await?);
+        tx.commit().await?;
         suggestions.extend(keywords);
         suggestions.truncate(MAX_SUGGESTIONS);
     }
@@ -94,73 +97,68 @@ struct Labelled {
     detail: Option<String>,
 }
 
-/// Values of a field containing `prefix`, those starting with it first.
+/// Values of a field containing `prefix` from the `visible` projects, those
+/// starting with it first. Parameters: `$1` caller, `$2` anywhere pattern,
+/// `$3` prefix pattern, `$4` limit, `$5` visible project ids.
 async fn values(
-    db: &PgPool,
+    conn: &mut PgConnection,
     user_id: Uuid,
+    visible: &[Uuid],
     source: ValueSource,
     prefix: &str,
 ) -> ApiResult<Vec<Suggestion>> {
-    let sql: String = match source {
+    let sql: &'static str = match source {
         ValueSource::Projects => {
             "SELECT p.key AS label, p.name AS detail FROM projects p
-              WHERE project_role_of($1, p.id) IS NOT NULL AND (p.key ILIKE $2 OR p.name ILIKE $2)
-              ORDER BY (p.key ILIKE $3 OR p.name ILIKE $3) DESC, p.is_archived, p.key LIMIT $4".to_owned()
+              WHERE p.id = ANY($5) AND (p.key ILIKE $2 OR p.name ILIKE $2)
+              ORDER BY (p.key ILIKE $3 OR p.name ILIKE $3) DESC, p.is_archived, p.key LIMIT $4"
         }
         ValueSource::Statuses => {
             "SELECT min(s.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
                FROM statuses s JOIN projects p ON p.id = s.project_id
-              WHERE project_role_of($1, p.id) IS NOT NULL AND s.name ILIKE $2
+              WHERE p.id = ANY($5) AND s.name ILIKE $2
               GROUP BY lower(s.name)
-              ORDER BY bool_or(s.name ILIKE $3) DESC, min(s.position), 1 LIMIT $4".to_owned()
+              ORDER BY bool_or(s.name ILIKE $3) DESC, min(s.position), 1 LIMIT $4"
         }
         ValueSource::Types => {
             "SELECT min(t.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
                FROM issue_types t JOIN projects p ON p.id = t.project_id
-              WHERE project_role_of($1, p.id) IS NOT NULL AND t.name ILIKE $2
+              WHERE p.id = ANY($5) AND t.name ILIKE $2
               GROUP BY lower(t.name)
-              ORDER BY bool_or(t.name ILIKE $3) DESC, min(t.position), 1 LIMIT $4".to_owned()
+              ORDER BY bool_or(t.name ILIKE $3) DESC, min(t.position), 1 LIMIT $4"
         }
         ValueSource::Users => {
             "SELECT u.username AS label, u.display_name AS detail FROM users u
               WHERE u.is_active AND (u.username ILIKE $2 OR u.display_name ILIKE $2)
-                AND $1::uuid IS NOT NULL
-              ORDER BY (u.username ILIKE $3 OR u.display_name ILIKE $3) DESC, lower(u.username) LIMIT $4".to_owned()
+                AND $1::uuid IS NOT NULL AND cardinality($5::uuid[]) >= 0
+              ORDER BY (u.username ILIKE $3 OR u.display_name ILIKE $3) DESC, lower(u.username) LIMIT $4"
         }
-        ValueSource::Labels => format!(
-            "SELECT l.v AS label, count(*) || ' issues' AS detail
+        ValueSource::Labels => {
+            "SELECT l.v AS label,
+                    CASE count(*) WHEN 1 THEN '1 issue' ELSE count(*) || ' issues' END AS detail
                FROM issues i CROSS JOIN LATERAL unnest(i.labels) AS l(v)
-              WHERE {VISIBLE} AND l.v ILIKE $2
+              WHERE i.project_id = ANY($5) AND l.v ILIKE $2
               GROUP BY l.v
               ORDER BY bool_or(l.v ILIKE $3) DESC, count(*) DESC, l.v LIMIT $4"
-        ),
-        ValueSource::Issues => format!(
+        }
+        ValueSource::Issues => {
             "SELECT p.key || '-' || i.number AS label, i.summary AS detail
                FROM issues i JOIN projects p ON p.id = i.project_id
-              WHERE {VISIBLE} AND (p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2)
+              WHERE i.project_id = ANY($5) AND (p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2)
               ORDER BY (p.key || '-' || i.number ILIKE $3) DESC, i.updated_at DESC LIMIT $4"
-        ),
-        ValueSource::Ext(sql) => sql.to_owned(),
-    };
-    let rows: Vec<Labelled> = match source {
-        // Contributed queries take ($1 user, $2 pattern) only.
-        ValueSource::Ext(_) => {
-            sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(user_id)
-                .bind(like_pattern(prefix))
-                .fetch_all(db)
-                .await?
         }
-        _ => {
-            sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(user_id)
-                .bind(like_pattern(prefix))
-                .bind(prefix_pattern(prefix))
-                .bind(VALUES_LIMIT)
-                .fetch_all(db)
-                .await?
-        }
+        ValueSource::Ext(sql) => sql,
     };
+    let query = sqlx::query_as(sql).bind(user_id).bind(like_pattern(prefix));
+    // Contributed queries take ($1 user, $2 pattern) only.
+    let query = match source {
+        ValueSource::Ext(_) => query,
+        _ => query
+            .bind(prefix_pattern(prefix))
+            .bind(VALUES_LIMIT)
+            .bind(visible),
+    };
+    let rows: Vec<Labelled> = query.fetch_all(conn).await.map_err(guard::db_error)?;
     Ok(rows
         .into_iter()
         .map(|r| Suggestion::value(&r.label, r.detail))

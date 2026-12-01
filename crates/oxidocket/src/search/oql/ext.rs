@@ -63,9 +63,38 @@ pub struct ExtFunction {
 /// Contributed fields (see the module docs).
 pub static FIELDS: &[Field] = &[];
 
-/// Functions OxiDocket reserves for modules that are not available yet,
-/// with the message shown when a query uses one.
-pub const PLANNED: &[(&str, &str)] = &[(
-    "currentSprint",
-    "currentSprint() needs sprints, which are not available on this server yet",
-)];
+/// Functions OxiDocket reserves (for modules that are not available yet) or
+/// that JQL users will try, with the message shown when a query uses one.
+pub const PLANNED: &[(&str, &str)] = &[
+    (
+        "currentSprint",
+        "currentSprint() needs sprints, which are not available on this server yet",
+    ),
+    ("openSprints", "openSprints() is not supported yet"),
+    ("closedSprints", "closedSprints() is not supported yet"),
+    ("futureSprints", "futureSprints() is not supported yet"),
+    (
+        "standardIssueTypes",
+        "standardIssueTypes() is not supported yet; list the types, e.g. type IN (Story, Task, Bug)",
+    ),
+    (
+        "subTaskIssueTypes",
+        "subTaskIssueTypes() is not supported yet; use type = Sub-task or parent IS NOT EMPTY",
+    ),
+    ("linkedIssues", "linkedIssues() is not supported yet"),
+    (
+        "membersOf",
+        "membersOf() is not supported yet; list the users",
+    ),
+    (
+        "watchedIssues",
+        "watchedIssues() is not supported; use watcher = me()",
+    ),
+    (
+        "votedIssues",
+        "votedIssues() is not supported; OxiDocket has no votes",
+    ),
+    ("issueHistory", "issueHistory() is not supported yet"),
+    ("updatedBy", "updatedBy() is not supported yet"),
+    ("lastLogin", "lastLogin() is not supported yet"),
+];

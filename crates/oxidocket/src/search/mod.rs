@@ -2,9 +2,11 @@
 //! pagination over any sort order ([`issues`], [`keyset`]), autocomplete
 //! ([`suggest`]), global quick search ([`quick`]) and saved filters
 //! ([`filters`]). Every query is restricted to the projects the caller can
-//! see through `project_role_of` (see [`issues::VISIBLE`]).
+//! see through `project_role_of`, resolved before any matching (see [`guard`]).
 
+pub mod error;
 pub mod filters;
+pub mod guard;
 pub mod issues;
 pub mod keyset;
 pub mod oql;

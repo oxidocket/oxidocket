@@ -97,7 +97,8 @@ impl SortValue {
         }
         let s = v.as_str();
         Some(Some(match ty {
-            SortType::Text => Param::Text(s?.to_owned()),
+            // Postgres text cannot hold NUL: such a cursor is malformed.
+            SortType::Text => Param::Text(s.filter(|s| !s.contains('\0'))?.to_owned()),
             SortType::Int => Param::Int(v.as_i64()?),
             SortType::Float => Param::Float(s?.parse().ok().filter(|f: &f64| f.is_finite())?),
             SortType::Timestamp => {

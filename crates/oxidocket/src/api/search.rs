@@ -1,5 +1,10 @@
 //! Search API: OQL issue search, validation and autocomplete, the global
 //! quick search, and saved filters. See `docs/oql.md`.
+//!
+//! Database-backed search endpoints take one of the caller's search slots
+//! (`search::guard`): too many at once from one user is a 429 with
+//! `Retry-After`. Invalid OQL is a 422 whose body also carries `oql_error`
+//! (message, position, length, hint).
 
 use axum::{
     Json,
@@ -20,9 +25,14 @@ use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult, Problem},
     search::{
+        error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
+        guard,
         issues::{self, Request},
-        oql::{OqlError, compile::Ctx},
+        oql::{
+            OqlError,
+            compile::{self, Ctx},
+        },
         quick::{self, QuickResults},
         suggest::{self, Suggestions},
     },
@@ -61,7 +71,8 @@ async fn run(
     oql: &str,
     page: &PageParams,
     description: bool,
-) -> ApiResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<Page<Issue>>> {
+    let _slot = guard::acquire(user.id)?;
     let req = Request {
         oql,
         page,
@@ -89,13 +100,17 @@ struct SearchRequest {
 #[utoipa::path(
     post, path = "/search/issues", tag = "search", operation_id = "searchIssues",
     request_body = SearchRequest,
-    responses((status = 200, body = Page<Issue>), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = Page<Issue>), (status = 401, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid OQL, cursor or include; `oql_error` locates an OQL problem"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
 )]
 async fn search_issues(
     State(state): State<AppState>,
     user: AuthUser,
     JsonBody(body): JsonBody<SearchRequest>,
-) -> ApiResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<Page<Issue>>> {
     let description = include_description(body.include.iter().map(String::as_str))?;
     let page = PageParams {
         limit: body.limit,
@@ -119,14 +134,18 @@ struct SearchQuery {
 #[utoipa::path(
     get, path = "/search/issues", tag = "search", operation_id = "searchIssuesGet",
     params(SearchQuery, PageParams),
-    responses((status = 200, body = Page<Issue>), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = Page<Issue>), (status = 401, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid OQL, cursor or include; `oql_error` locates an OQL problem"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
 )]
 async fn search_issues_get(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<SearchQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<Page<Issue>>> {
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
     run(&state, &user, &q.oql, &page, description).await
 }
@@ -143,6 +162,8 @@ struct ValidateResponse {
     valid: bool,
     /// Where and what the problem is, with a hint for fixing it.
     error: Option<OqlError>,
+    /// Things that work but may not do what you meant (e.g. an ignored `*`).
+    warnings: Vec<OqlError>,
 }
 
 /// Check an OQL query without running it.
@@ -152,13 +173,20 @@ struct ValidateResponse {
     responses((status = 200, body = ValidateResponse), (status = 401, body = Problem))
 )]
 async fn validate(
-    _user: AuthUser,
+    user: AuthUser,
     QueryParams(q): QueryParams<ValidateQuery>,
 ) -> Json<ValidateResponse> {
-    let error = filters::validate(&q.oql).err();
-    Json(ValidateResponse {
-        valid: error.is_none(),
-        error,
+    Json(match compile::check(&q.oql, &ctx(&user)) {
+        Ok((plan, _)) => ValidateResponse {
+            valid: true,
+            error: None,
+            warnings: plan.warnings,
+        },
+        Err(e) => ValidateResponse {
+            valid: false,
+            error: Some(e),
+            warnings: Vec::new(),
+        },
     })
 }
 
@@ -175,13 +203,17 @@ struct SuggestQuery {
 #[utoipa::path(
     get, path = "/search/suggest", tag = "search", operation_id = "suggestOql",
     params(SuggestQuery),
-    responses((status = 200, body = Suggestions), (status = 401, body = Problem))
+    responses(
+        (status = 200, body = Suggestions), (status = 401, body = Problem),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
 )]
 async fn suggest_oql(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<SuggestQuery>,
-) -> ApiResult<Json<Suggestions>> {
+) -> SearchResult<Json<Suggestions>> {
+    let _slot = guard::acquire(user.id)?;
     let cursor = q.cursor_pos.unwrap_or(usize::MAX);
     Ok(Json(
         suggest::suggest(&state.db, user.id, &q.oql, cursor).await?,
@@ -202,13 +234,18 @@ struct QuickQuery {
 #[utoipa::path(
     get, path = "/search", tag = "search", operation_id = "quickSearch",
     params(QuickQuery),
-    responses((status = 200, body = QuickResults), (status = 401, body = Problem))
+    responses(
+        (status = 200, body = QuickResults), (status = 401, body = Problem),
+        (status = 422, body = Problem, description = "The search took too long"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
 )]
 async fn quick_search(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<QuickQuery>,
-) -> ApiResult<Json<QuickResults>> {
+) -> SearchResult<Json<QuickResults>> {
+    let _slot = guard::acquire(user.id)?;
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
     Ok(Json(quick::search(&state.db, user.id, &q.q, limit).await?))
 }
@@ -260,13 +297,16 @@ async fn list_filters(
 #[utoipa::path(
     post, path = "/filters", tag = "filters", operation_id = "createFilter",
     request_body = NewFilter,
-    responses((status = 201, body = SavedFilter), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 201, body = SavedFilter), (status = 401, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid fields; `oql_error` locates an OQL problem")
+    )
 )]
 async fn create_filter(
     State(state): State<AppState>,
     user: AuthUser,
     JsonBody(body): JsonBody<NewFilter>,
-) -> ApiResult<(StatusCode, Json<SavedFilter>)> {
+) -> SearchResult<(StatusCode, Json<SavedFilter>)> {
     Ok((
         StatusCode::CREATED,
         Json(filters::create(&state.db, &user, body).await?),
@@ -294,20 +334,24 @@ async fn get_filter(
     patch, path = "/filters/{id}", tag = "filters", operation_id = "updateFilter",
     params(("id" = Uuid, Path, description = "Filter id")),
     request_body = FilterPatch,
-    responses((status = 200, body = SavedFilter), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = SavedFilter), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid fields; `oql_error` locates an OQL problem")
+    )
 )]
 async fn update_filter(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<FilterPatch>,
-) -> ApiResult<Json<SavedFilter>> {
+) -> SearchResult<Json<SavedFilter>> {
     Ok(Json(
         filters::update(&state.db, &user, filter_id(&id)?, body).await?,
     ))
 }
 
-/// Delete a saved filter (its owner, or a system administrator).
+/// Delete a saved filter: its owner, a system administrator, or an admin of
+/// the project it is shared with.
 #[utoipa::path(
     delete, path = "/filters/{id}", tag = "filters", operation_id = "deleteFilter",
     params(("id" = Uuid, Path, description = "Filter id")),
@@ -360,12 +404,15 @@ struct FilterIssuesQuery {
     include: Option<String>,
 }
 
-/// Run a saved filter as you: your access, and `me()` is you. Also records
-/// whether the filter's OQL is still valid.
+/// Run a saved filter as you: your access, and `me()` is you.
 #[utoipa::path(
     get, path = "/filters/{id}/issues", tag = "filters", operation_id = "listFilterIssues",
     params(("id" = Uuid, Path, description = "Filter id"), FilterIssuesQuery, PageParams),
-    responses((status = 200, body = Page<Issue>), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = Page<Issue>), (status = 404, body = Problem),
+        (status = 422, body = OqlProblem, description = "The filter's OQL is no longer valid; `oql_error` locates the problem"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
 )]
 async fn filter_issues(
     State(state): State<AppState>,
@@ -373,12 +420,10 @@ async fn filter_issues(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<FilterIssuesQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> ApiResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<Page<Issue>>> {
     let filter = filters::get(&state.db, user.id, filter_id(&id)?).await?;
-    let validity = filters::validate(&filter.oql);
-    filters::record_validation(&state.db, filter.id, &validity).await?;
-    if let Err(e) = validity {
-        return Err(issues::invalid(&e));
+    if let Some(e) = filter.validation.error {
+        return Err(SearchError::oql(e));
     }
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
     run(&state, &user, &filter.oql, &page, description).await

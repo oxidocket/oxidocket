@@ -42,12 +42,14 @@ pub enum Param {
     Float(f64),
     Timestamp(DateTime<Utc>),
     Date(NaiveDate),
+    UuidArray(Vec<Uuid>),
 }
 
 impl Param {
     fn cast(&self) -> &'static str {
         match self {
             Self::Uuid(_) => "uuid",
+            Self::UuidArray(_) => "uuid[]",
             Self::Text(_) => "text",
             Self::Int(_) => "int8",
             Self::Float(_) => "float8",
@@ -89,7 +91,19 @@ impl Sql {
     pub fn bind_contains(&mut self, s: &str) -> String {
         self.bind_text(crate::work::issues::like_pattern(s))
     }
+
+    /// Authorization: the issue `i` is in one of these (visible) projects.
+    pub fn visible(&mut self, projects: Vec<Uuid>) -> String {
+        format!(
+            "i.project_id = ANY({})",
+            self.bind(Param::UuidArray(projects))
+        )
+    }
 }
+
+/// The most a query may cost (see [`Compiler::charge`]): roughly, how many
+/// unindexed pattern matches per issue it needs.
+pub const MAX_COST: u32 = 250;
 
 /// One component of the effective sort order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,13 +119,22 @@ pub struct Plan {
     pub order: Vec<OrderPart>,
     /// Identifies the order, so cursors from another order are rejected.
     pub order_id: String,
+    /// Things that work but may not mean what was intended (e.g. a stripped `*`).
+    pub warnings: Vec<OqlError>,
+    /// The query's cost (at most [`MAX_COST`]).
+    pub cost: u32,
 }
 
 /// Default when a query has no `ORDER BY`: newest first.
 const DEFAULT_ORDER: &str = "created DESC";
 
 pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
-    let mut c = Compiler { ctx, sql };
+    let mut c = Compiler {
+        ctx,
+        sql,
+        cost: 0,
+        warnings: Vec::new(),
+    };
     let predicate = q.filter.as_ref().map(|e| c.expr(e)).transpose()?;
     let (order, order_id) = if q.order.is_empty() {
         let default = super::parser::parse(&format!("ORDER BY {DEFAULT_ORDER}"))?;
@@ -123,6 +146,8 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         predicate,
         order,
         order_id,
+        warnings: c.warnings,
+        cost: c.cost,
     })
 }
 
@@ -164,13 +189,67 @@ fn order(keys: &[SortKey]) -> Result<(Vec<OrderPart>, String), OqlError> {
     Ok((parts, ids.join(",")))
 }
 
+/// JQL fields people will try, with what to use instead.
+const JQL_FIELDS: &[(&str, &str)] = &[
+    (
+        "resolution",
+        "use `resolved IS EMPTY` for unresolved issues, or `resolved IS NOT EMPTY`",
+    ),
+    ("sprint", "sprints are not available on this server yet"),
+    ("fixversion", "versions are not supported yet"),
+    ("affectedversion", "versions are not supported yet"),
+    (
+        "component",
+        "components are not supported yet; labels may help",
+    ),
+    (
+        "components",
+        "components are not supported yet; labels may help",
+    ),
+    ("issuelinktype", "issue links cannot be searched yet"),
+];
+
 fn unknown_field(f: &super::parser::Spanned<String>) -> OqlError {
-    field_error(f, format!("unknown field `{}`", f.value)).did_you_mean(&f.value, fields::names())
+    let err = field_error(f, format!("unknown field `{}`", f.value));
+    match JQL_FIELDS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&f.value))
+    {
+        Some((_, hint)) => err.hint(*hint),
+        None => err.did_you_mean(&f.value, fields::names()),
+    }
 }
 
 struct Compiler<'a> {
     ctx: &'a Ctx,
     sql: &'a mut Sql,
+    cost: u32,
+    warnings: Vec<OqlError>,
+}
+
+/// What a predicate costs: plain comparisons 1; name patterns 3; subqueries 2;
+/// each word of a text search 4 per column (8 in comments); label patterns 8.
+fn cost_of(field: &Field, op: Op, v: &Value) -> u32 {
+    let contains = matches!(op, Op::Contains);
+    match field.kind {
+        Kind::Text { columns } => {
+            let words = v
+                .text()
+                .map_or(1, |t| t.split_whitespace().take(MAX_WORDS).count().max(1));
+            u32::try_from(words * columns.len() * 4).unwrap_or(u32::MAX)
+        }
+        Kind::Comment => {
+            let words = v
+                .text()
+                .map_or(1, |t| t.split_whitespace().take(MAX_WORDS).count().max(1));
+            u32::try_from(words * 8).unwrap_or(u32::MAX)
+        }
+        Kind::Label if contains => 8,
+        Kind::Watcher | Kind::Parent | Kind::Ext(_) => 2,
+        Kind::User { .. } if !contains => 2,
+        _ if contains => 3,
+        _ => 1,
+    }
 }
 
 fn join(terms: Vec<String>, op: &str) -> String {
@@ -294,7 +373,20 @@ impl Compiler<'_> {
                     .hint(format!("{} always has a value", field.name)),
             );
         }
+        let stripped = self.strip_wildcard(op, v);
+        let v = stripped.as_ref().unwrap_or(v);
+        self.charge(field, op, v)?;
         match field.kind {
+            Kind::Comment => {
+                let text = literal(field, v)?;
+                let words = text_match(self.sql, &["c.body"], &text).ok_or_else(|| {
+                    value_error(v, "give some words to search for")
+                        .hint("e.g. comment ~ \"needs review\"")
+                })?;
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND {words})"
+                ))
+            }
             Kind::Project => self.named(
                 field,
                 op,
@@ -362,6 +454,41 @@ impl Compiler<'_> {
         }
     }
 
+    /// JQL habit: `summary ~ "log*"`. `~` already matches anywhere, so a
+    /// trailing `*` is dropped (with a warning) rather than matched literally.
+    fn strip_wildcard(&mut self, op: Op, v: &Value) -> Option<Value> {
+        let (ValueKind::Quoted(s) | ValueKind::Word(s)) = &v.kind else {
+            return None;
+        };
+        if op != Op::Contains || !s.ends_with('*') || s.trim_end_matches('*').trim().is_empty() {
+            return None;
+        }
+        self.warnings.push(
+            value_error(v, "`*` is not a wildcard here, so it was ignored")
+                .hint("`~` already matches text anywhere: `summary ~ log` finds \"login\""),
+        );
+        let s = s.trim_end_matches('*').to_owned();
+        Some(Value {
+            kind: if matches!(v.kind, ValueKind::Word(_)) {
+                ValueKind::Word(s)
+            } else {
+                ValueKind::Quoted(s)
+            },
+            ..v.clone()
+        })
+    }
+
+    /// Add a predicate's cost; fails once the query exceeds [`MAX_COST`].
+    fn charge(&mut self, field: &Field, op: Op, v: &Value) -> Result<(), OqlError> {
+        self.cost = self.cost.saturating_add(cost_of(field, op, v));
+        if self.cost > MAX_COST {
+            return Err(value_error(v, "this query is too expensive to run").hint(
+                "use fewer text searches (`~`), or narrow it first, e.g. `project = OXI AND ...`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Users, watchers, labels and parents.
     fn relation(&mut self, field: &Field, op: Op, v: &Value) -> Result<String, OqlError> {
         match field.kind {
@@ -422,10 +549,7 @@ impl Compiler<'_> {
                 (column, instant_predicate(self.sql, column, op, when))
             }
             Kind::Day { column } => {
-                let day = match self.time(field, v)? {
-                    When::Day(d) => d,
-                    When::Instant(t) => t.date_naive(),
-                };
+                let (op, day) = day_comparison(op, self.time(field, v)?);
                 (
                     column,
                     format!(
@@ -563,7 +687,13 @@ impl Compiler<'_> {
         if let Some((f, args)) = Self::function(field, v, Returns::Time)? {
             let base = match args.first() {
                 Some(arg) => {
-                    let offset = arg.text().unwrap_or_default();
+                    let Some(offset) = arg.text() else {
+                        return Err(value_error(
+                            arg,
+                            format!("the argument of {}() must be an offset like -1w", f.name),
+                        )
+                        .hint(format!("e.g. {}(-1w)", f.name)));
+                    };
                     dates::shift(self.ctx.now, offset)
                         .map_err(|m| value_error(arg, m).hint("offsets look like -1w or +2d"))?
                 }
@@ -655,6 +785,7 @@ fn empty_sql(field: &Field) -> String {
         | Kind::Category
         | Kind::IssueType
         | Kind::Priority
+        | Kind::Comment
         | Kind::SortOnly => "false".into(),
     }
 }
@@ -736,6 +867,28 @@ pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String>
         })
         .collect();
     Some(join(terms, " AND "))
+}
+
+/// Compare a `date` column (e.g. `due`) with a value, as a date comparison.
+/// Against an instant, a date counts as its first moment (midnight UTC), as
+/// in JQL: `due < endOfWeek()` includes Sunday, `due <= now()` includes
+/// today, `due > now()` starts tomorrow. `=` means the same day.
+fn day_comparison(op: Op, when: When) -> (Op, NaiveDate) {
+    match when {
+        When::Day(d) => (op, d),
+        When::Instant(t) => {
+            let d = t.date_naive();
+            let midnight = t.time() == NaiveTime::MIN;
+            let op = match op {
+                // D 00:00 < t: before the day, or on it unless t is its midnight.
+                Op::Lt if !midnight => Op::Le,
+                // D 00:00 >= t: after the day, or on it if t is its midnight.
+                Op::Ge if !midnight => Op::Gt,
+                other => other,
+            };
+            (op, d)
+        }
+    }
 }
 
 /// Compare a `timestamptz` column. A date-only value covers the whole day
@@ -952,6 +1105,89 @@ mod tests {
     }
 
     #[test]
+    fn expensive_queries_are_rejected() {
+        let heavy = (1..=100)
+            .map(|n| format!("text ~ \"e{n}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let e = err(&heavy);
+        assert!(e.message.contains("too expensive"), "{e:?}");
+        assert!(e.hint.unwrap().contains("project"));
+        let labels = (1..=40)
+            .map(|n| format!("label ~ x{n}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        assert!(err(&labels).message.contains("too expensive"));
+        // Ordinary queries are far below the budget.
+        let (plan, _) = check(
+            "project = OXI AND text ~ \"login timeout page\" AND label IN (a, b, c) AND assignee = me()",
+            &ctx(),
+        )
+        .expect("ok");
+        assert!(plan.cost < MAX_COST / 4, "{}", plan.cost);
+        let list = format!(
+            "key IN ({})",
+            (1..=200)
+                .map(|n| format!("OXI-{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(check(&list, &ctx()).is_ok(), "exact lists stay affordable");
+    }
+
+    #[test]
+    fn jira_habits_get_helpful_messages() {
+        let e = err("resolution = Unresolved");
+        assert!(e.hint.unwrap().contains("resolved IS EMPTY"));
+        for f in [
+            "openSprints()",
+            "standardIssueTypes()",
+            "linkedIssues(OXI-1)",
+        ] {
+            let e = err(&format!("key IN ({f})"));
+            assert!(e.message.contains("not supported"), "{f}: {e:?}");
+        }
+        let (plan, sql) = check("summary ~ \"log*\"", &ctx()).expect("ok");
+        assert_eq!(sql.params[1], Param::Text("%log%".into()));
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].message.contains("wildcard"));
+        let e = err("created > startOfWeek(startOfDay())");
+        assert!(e.message.contains("offset like -1w"), "{e:?}");
+        assert_eq!(e.hint.as_deref(), Some("e.g. startOfWeek(-1w)"));
+        let (sql, _) = sql_of("comment ~ \"needs review\"");
+        assert!(sql.starts_with("EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND"));
+    }
+
+    #[test]
+    fn date_fields_compare_with_instants_like_jira() {
+        let day = |s: &str| Param::Date(NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("d"));
+        // now = Thursday 2026-11-26 15:00; endOfWeek = Sunday 29th 23:59:59.999999.
+        for (oql, expected_sql, expected_day) in [
+            ("due < endOfWeek()", "i.due_date <= $2::date", "2026-11-29"),
+            ("due < endOfDay()", "i.due_date <= $2::date", "2026-11-26"),
+            ("due <= now()", "i.due_date <= $2::date", "2026-11-26"),
+            ("due > now()", "i.due_date > $2::date", "2026-11-26"),
+            ("due >= now()", "i.due_date > $2::date", "2026-11-26"),
+            (
+                "due >= startOfWeek()",
+                "i.due_date >= $2::date",
+                "2026-11-23",
+            ),
+            ("due < startOfWeek()", "i.due_date < $2::date", "2026-11-23"),
+            ("due = now()", "i.due_date = $2::date", "2026-11-26"),
+            ("due < 2026-11-29", "i.due_date < $2::date", "2026-11-29"),
+        ] {
+            let (sql, params) = sql_of(oql);
+            assert_eq!(
+                sql,
+                format!("(i.due_date IS NOT NULL AND {expected_sql})"),
+                "{oql}"
+            );
+            assert_eq!(params[1], day(expected_day), "{oql}");
+        }
+    }
+
+    #[test]
     fn contributed_fields_compile_with_bound_placeholders() {
         use super::super::ext::ExtFunction;
         static SPRINT: Field = Field {
@@ -987,6 +1223,8 @@ mod tests {
         let mut c = Compiler {
             ctx: &ctx,
             sql: &mut sql,
+            cost: 0,
+            warnings: Vec::new(),
         };
         let by_fn = c
             .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))

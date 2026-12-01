@@ -164,6 +164,9 @@ fn string(chars: &[char], start: usize, lenient: bool) -> Result<(Token, usize),
     let mut i = start + 1;
     while i < chars.len() {
         match chars[i] {
+            '\\' if i + 1 < chars.len() && chars[i + 1] == '\0' && !lenient => {
+                return Err(OqlError::new("text must not contain NUL characters", i, 2));
+            }
             '\\' if i + 1 < chars.len() => {
                 value.push(chars[i + 1]);
                 i += 2;
@@ -267,6 +270,14 @@ mod tests {
         let tokens = tokenize("label = \"é\" AND x", false).expect("lex");
         assert_eq!((tokens[2].start, tokens[2].end), (8, 11));
         assert_eq!(tokens[3].start, 12);
+    }
+
+    #[test]
+    fn escaped_nul_is_rejected() {
+        let err = tokenize("label = \"a\\\0b\"", false).unwrap_err();
+        assert!(err.message.contains("NUL"), "{err:?}");
+        assert_eq!(err.position, 10);
+        assert!(tokenize("label = \"a\\\0b\"", true).is_ok());
     }
 
     #[test]

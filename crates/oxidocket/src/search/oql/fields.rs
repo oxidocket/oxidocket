@@ -24,6 +24,8 @@ pub enum Kind {
     Watcher,
     Label,
     Parent,
+    /// Words in the issue's comments.
+    Comment,
     /// Words searched in these text columns.
     Text {
         columns: &'static [&'static str],
@@ -200,6 +202,14 @@ pub static BUILTIN: &[Field] = &[
         sort: &[],
     },
     Field {
+        name: "comment",
+        aliases: &["comments"],
+        doc: "Words in the issue's comments, e.g. `comment ~ \"needs review\"`",
+        kind: Kind::Comment,
+        nullable: false,
+        sort: &[],
+    },
+    Field {
         name: "summary",
         aliases: &["title"],
         doc: "Words in the summary",
@@ -308,7 +318,7 @@ impl Field {
             Kind::Priority | Kind::Key | Kind::Number { .. } => {
                 vec![Eq, Ne, In, NotIn, Gt, Ge, Lt, Le]
             }
-            Kind::Text { .. } => vec![Contains, NotContains],
+            Kind::Text { .. } | Kind::Comment => vec![Contains, NotContains],
             Kind::Instant { .. } | Kind::Day { .. } => vec![Eq, Ne, Gt, Ge, Lt, Le],
             Kind::SortOnly => Vec::new(),
         };
