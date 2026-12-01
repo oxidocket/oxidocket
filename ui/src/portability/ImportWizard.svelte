@@ -16,7 +16,7 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, optionsFor, resultRows, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, freshChoices, optionsFor, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
@@ -49,10 +49,10 @@
   let loadError = $state(null);
   let checking = $state(false);
   let optionError = $state('');
-  let choices = $state({ keys: {}, mapping: {} });
+  let choices = $state(freshChoices());
   // The choices the shown plan was checked with: Import waits until the
   // current ones have been dry-run (a key still being typed is not checked).
-  const EMPTY = JSON.stringify({ keys: {}, mapping: {} });
+  const EMPTY = JSON.stringify(freshChoices());
   let checked = $state(EMPTY);
   const unchecked = $derived(JSON.stringify(choices) !== checked);
   let job = $state(null);
@@ -72,6 +72,9 @@
 
   async function upload() {
     if (!file) return;
+    // The wrong kind of file is caught here, before sending it all.
+    const wrong = sniffMismatch(new Uint8Array(await file.slice(0, 512).arrayBuffer()), kind);
+    if (wrong) return void ((uploadError = wrong), (uploadNote = ''));
     uploading = true;
     uploadError = '';
     uploadNote = '';
@@ -88,7 +91,7 @@
       const p = await api.upload(path, form, { onProgress: (f) => (fraction = f), signal: uploadCtrl.signal });
       plan = p;
       basePlan = p;
-      choices = { keys: {}, mapping: {} };
+      choices = freshChoices();
       checked = EMPTY;
       go(`/admin/data/${p.id}`);
       focusHeading();
@@ -137,7 +140,7 @@
         } catch {
           /* none */
         }
-        choices = saved ?? { keys: {}, mapping: {} };
+        choices = saved ? { ...freshChoices(), ...saved } : freshChoices();
         checked = EMPTY;
         plan = p;
         basePlan = p;

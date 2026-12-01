@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, countRows, decisions, emailWarnings, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -147,7 +147,8 @@ describe('plan review', () => {
   });
 
   it('only explains regenerated ids when there are some', () => {
-    expect(resultRows({ ids_regenerated: 0 }).at(-1)).toEqual({ label: 'Ids regenerated', value: '0' });
+    // None regenerated: nothing worth a row.
+    expect(resultRows({ ids_regenerated: 0 }).map((r) => r.label)).not.toContain('Ids regenerated');
   });
 
   it('summarizes an import job result', () => {
@@ -245,5 +246,30 @@ describe('plain language', () => {
   it('says what happens to issue keys', () => {
     expect(idsText(true)).toBe('Issue keys kept');
     expect(idsText(false)).toBe('Copied with new keys');
+  });
+});
+
+describe('file sniffing', () => {
+  const bytes = (s) => (typeof s === 'string' ? new TextEncoder().encode(s) : Uint8Array.from(s));
+  const ZSTD = [0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x00];
+  it('says which option to choose when the file is the other kind', () => {
+    expect(sniffMismatch(bytes('{"issues": []}'), 'project')).toBe('This looks like a Jira export, not an OxiDocket archive. Choose “Jira project” above and upload it again.');
+    expect(sniffMismatch(bytes('\ufeff  [{"key": "A-1"}]'), 'instance')).toMatch(/Choose “Jira project”/);
+    expect(sniffMismatch(bytes('Issue key,Summary\nA-1,x'), 'project')).toMatch(/Choose “Jira project”/);
+    expect(sniffMismatch(bytes(ZSTD), 'jira')).toBe('This is an OxiDocket archive, not a Jira export. Choose “Project archive” or “Whole instance” above and upload it again.');
+  });
+  it('lets matching or unknown files through to the server', () => {
+    expect(sniffMismatch(bytes(ZSTD), 'project')).toBeNull();
+    expect(sniffMismatch(bytes('{"issues": []}'), 'jira')).toBeNull();
+    expect(sniffMismatch(bytes([0x00, 0x01, 0xff, 0xfe]), 'project')).toBeNull();
+    expect(sniffMismatch(bytes(''), 'jira')).toBeNull();
+  });
+});
+
+describe('choices', () => {
+  it('keep the picked accounts (for showing who), without sending them', () => {
+    const c = { ...freshChoices(), mapping: { a1: 'u9' }, accounts: { a1: { id: 'u9', username: 'grace', display_name: 'Grace' } } };
+    expect(freshChoices()).toEqual({ keys: {}, mapping: {}, accounts: {} });
+    expect(optionsFor(c, 1)).toEqual({ user_mapping: { a1: 'u9' } });
   });
 });
