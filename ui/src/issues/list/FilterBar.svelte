@@ -63,6 +63,7 @@
   const order = $derived(ORDERS.find((o) => o.id === filters.order) ?? ORDERS[0]);
 </script>
 
+<div class="filters">
 <div class="bar" role="search" aria-label="Filter issues">
   <label class="search">
     <Icon name="search" size={16} />
@@ -131,24 +132,44 @@
     </Menu>
   </div>
 </div>
+</div>
 
 <style>
-  /* Search | filters (wrapping among themselves) | sort, so Sort never drops onto a line of its own. */
-  .bar {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: flex-start;
-    gap: var(--space-2) var(--space-3);
+  /* Search | filters (wrapping among themselves) | sort, so Sort never drops
+     onto a line of its own. Narrow (beside the issue panel, phones): search and
+     sort share the first row, filters wrap below. */
+  .filters {
+    container-type: inline-size;
     margin-bottom: var(--space-3);
+  }
+  .bar {
+    display: grid;
+    grid-template-columns: minmax(200px, 300px) minmax(0, 1fr) auto;
+    grid-template-areas: 'search chips sort';
+    align-items: start;
+    gap: var(--space-2) var(--space-3);
+  }
+  .search {
+    grid-area: search;
+  }
+  .chips {
+    grid-area: chips;
+  }
+  .sort {
+    grid-area: sort;
+  }
+  @container (max-width: 760px) {
+    .bar {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: 'search sort' 'chips chips';
+    }
   }
   .search {
     position: relative;
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    flex: 0 1 300px;
-    min-width: 200px;
-    max-width: 380px;
+    min-width: 0;
     height: 34px;
     padding: 0 var(--space-2-5);
     border: 1px solid var(--control-border);
@@ -227,14 +248,5 @@
   .sort {
     flex: none;
     margin-left: auto;
-  }
-  @media (max-width: 720px) {
-    .bar {
-      flex-wrap: wrap;
-    }
-    .search {
-      max-width: none;
-      flex-basis: 100%;
-    }
   }
 </style>

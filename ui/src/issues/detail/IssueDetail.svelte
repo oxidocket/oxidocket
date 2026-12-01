@@ -536,6 +536,10 @@
     font-size: var(--text-3xl);
     letter-spacing: -0.03em;
   }
+  /* Focus lands on the title when an issue opens; that needs no ring. */
+  .summary[tabindex='-1']:focus {
+    outline: none;
+  }
   .summary-btn {
     all: unset;
     cursor: text;

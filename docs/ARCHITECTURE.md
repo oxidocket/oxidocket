@@ -33,6 +33,10 @@ public API and has no private back door.
    `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
    Markdown (issue descriptions, comments) is stored and returned raw: every
    client must render it through a sanitizer, never as trusted HTML.
+   Images from other sites reveal a reader's IP address and reading time to
+   that site, so the web UI shows them as links unless the user opts in
+   (Settings, Appearance). An instance-wide policy (block, or proxy through
+   the server) is a planned admin setting.
 4. **Users own their data.** Projects or the whole instance export to a
    versioned, documented archive and import back losslessly. The round-trip
    (export, import, export) must produce identical output.
