@@ -1,16 +1,18 @@
 <script>
   // Export to an archive: start the job, follow it (it may wait for another
-  // export or import), then offer the download. The running job is
-  // remembered for this tab, so leaving and coming back picks it up again.
+  // export or import), then download it (the button stays as a fallback).
+  // The latest export is remembered per user until its archive expires, so
+  // leaving and coming back (in any tab) offers it again.
   import { untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import JobProgress from './JobProgress.svelte';
   import { api } from '../lib/api.js';
   import { formatDateTime } from '../lib/format.js';
-  import { watchJob } from '../lib/portability/jobs.js';
+  import { recallExport, rememberExport, watchJob } from '../lib/portability/jobs.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
   import { errorText } from '../state/issues.svelte.js';
+  import { session } from '../state/session.svelte.js';
 
   /**
    * @type {{ start: (options: Record<string, boolean>) => Promise<{ job_id: string, download_url?: string }>,
@@ -19,7 +21,7 @@
    */
   let { start, storageKey, options = [], buttonLabel = 'Download archive' } = $props();
 
-  const KEY = $derived(`oxidocket.export.${storageKey}`);
+  const userId = $derived(session.user?.id ?? 'anon');
   // Every option starts unchecked (they are sensitive opt-ins).
   // svelte-ignore state_referenced_locally
   let chosen = $state(Object.fromEntries(options.map((o) => [o.id, false])));
@@ -29,16 +31,32 @@
   let starting = $state(false);
   let watcher = null;
 
-  const remember = (v) => {
+  // Reading `localStorage` itself throws where site data is blocked; the
+  // helpers treat a null store as nothing remembered.
+  const storage = () => {
     try {
-      if (v) sessionStorage.setItem(KEY, JSON.stringify(v));
-      else sessionStorage.removeItem(KEY);
+      return localStorage;
     } catch {
-      /* not remembered */
+      return null;
     }
   };
+  let saved = null;
+  const remember = (v) => {
+    saved = v;
+    rememberExport(storage(), userId, storageKey, v);
+  };
 
-  function follow(jobId, url) {
+  // Start the browser download (the Download button does the same).
+  function download(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename ?? '';
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+
+  function follow(jobId, url, auto = false) {
     watcher?.stop();
     downloadUrl = url ?? null;
     job = job ?? { id: jobId, status: 'queued', progress: 0 };
@@ -46,7 +64,9 @@
     watcher.promise.then(
       (j) => {
         downloadUrl = j.result?.download_url ?? downloadUrl;
-        if (j.status !== 'succeeded') remember(null);
+        if (j.status !== 'succeeded') return remember(null);
+        remember({ ...saved, job_id: jobId, download_url: downloadUrl, expires_at: j.result?.expires_at });
+        if (auto && downloadUrl) download(downloadUrl, j.result?.filename);
       },
       (e) => {
         error = errorText(e);
@@ -59,13 +79,12 @@
   // Pick up an export started earlier in this tab (once per key; following
   // it must not re-run this as the job updates).
   $effect(() => {
-    const key = KEY;
+    const [who, key] = [userId, storageKey];
     untrack(() => {
-      try {
-        const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null');
-        if (saved?.job_id) follow(saved.job_id, saved.download_url);
-      } catch {
-        /* nothing saved */
+      const last = recallExport(storage(), who, key);
+      if (last) {
+        saved = last;
+        follow(last.job_id, last.download_url);
       }
     });
   });
@@ -78,7 +97,7 @@
     try {
       const started = await start({ ...chosen });
       remember(started);
-      follow(started.job_id, started.download_url);
+      follow(started.job_id, started.download_url, true);
     } catch (e) {
       error = errorText(e);
     } finally {

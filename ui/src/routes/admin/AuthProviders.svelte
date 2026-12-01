@@ -186,7 +186,7 @@
 {#if !features.authProviders}
   <div class="panel">
     <EmptyState icon="chain" title="Single sign-on isn't available on this server">
-      This version of OxiDocket doesn't include sign-in providers, so people sign in with a username and password.
+      This server doesn't include sign-in providers, so people sign in with a username and password.
     </EmptyState>
   </div>
 {:else}
@@ -198,7 +198,7 @@
           {#if auth.local_login_forced}
             Forced on by <code>OXIDOCKET_FORCE_LOCAL_LOGIN</code>, an emergency switch. Remove it once single sign-on works.
           {:else if auth.local_login_enabled}
-            People with an OxiDocket password can sign in with it.
+            People who have a password here can sign in with it.
           {:else}
             Off: everyone signs in through a provider below.
           {/if}

@@ -68,3 +68,33 @@ export function watchJob({ api, id, onUpdate, interval = 700 }) {
     },
   };
 }
+
+// The latest export per user and panel (`instance`, `project-<id>`), kept in
+// local storage so it is offered again on the next visit, in any tab, until
+// its archive expires. A convenience: blocked storage just means no reminder.
+const exportKey = (userId, key) => `oxidocket.export.${userId}.${key}`;
+
+/** Remember (or with `null`, forget) the export a panel started. */
+export function rememberExport(storage, userId, key, value) {
+  try {
+    if (value) storage.setItem(exportKey(userId, key), JSON.stringify(value));
+    else storage.removeItem(exportKey(userId, key));
+  } catch {
+    /* not remembered */
+  }
+}
+
+/** The remembered export, unless its archive has expired. */
+export function recallExport(storage, userId, key, now = Date.now()) {
+  try {
+    const saved = JSON.parse(storage.getItem(exportKey(userId, key)) ?? 'null');
+    if (!saved?.job_id) return null;
+    if (saved.expires_at && Date.parse(saved.expires_at) <= now) {
+      storage.removeItem(exportKey(userId, key));
+      return null;
+    }
+    return saved;
+  } catch {
+    return null;
+  }
+}

@@ -232,6 +232,20 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
             "{code} in {plan}"
         );
     }
+    let banner = plan["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "banner")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        banner.contains("an info banner") && banner.contains("“Hello **all**”"),
+        "{banner}"
+    );
+    assert!(!banner.contains('{'), "no raw JSON: {banner}");
     assert_eq!(
         plan["settings_changes"]["instance_name"]["after"], "Acme",
         "{plan}"

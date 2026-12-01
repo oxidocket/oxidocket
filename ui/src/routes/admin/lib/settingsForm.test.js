@@ -4,6 +4,7 @@ import {
   describeValue,
   fieldErrors,
   hiddenFieldErrors,
+  currentErrors,
   isoToLocal,
   localToIso,
   maintenanceChange,
@@ -155,6 +156,20 @@ describe('hiddenFieldErrors', () => {
   });
 });
 
+describe('currentErrors', () => {
+  it('drops a field error once that field changes, and keeps the others', () => {
+    const atSave = toForm(base);
+    atSave.banner_on = true;
+    atSave.banner.message = '';
+    atSave.instance_name = '';
+    const byField = { 'banner.message': ['must be 1 to 4000 characters'], instance_name: ['is required'] };
+    const now = structuredClone(atSave);
+    expect(currentErrors(byField, atSave, now)).toEqual(byField);
+    now.banner.message = 'Upgrade tonight';
+    expect(currentErrors(byField, atSave, now)).toEqual({ instance_name: ['is required'] });
+  });
+});
+
 describe('conflictRows', () => {
   it('lists what they changed and what you changed, flagging clashes', () => {
     const theirs = { ...base, instance_name: 'Theirs', default_theme: 'system', version: 4 };
@@ -262,5 +277,7 @@ describe('describeValue', () => {
     expect(describeValue('banner', { message: 'Hi', severity: 'warning', expires_at: null })).toBe('Warning: “Hi”');
     expect(describeValue('session_ttl_hours', 24)).toBe('24 hours');
     expect(describeValue('logo_url', null)).toBe('None');
+    expect(describeValue('default_project_visibility', 'private')).toBe('Members only');
+    expect(describeValue('default_project_visibility', 'internal')).toBe('Everyone signed in');
   });
 });

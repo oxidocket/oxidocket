@@ -861,12 +861,21 @@ async fn plan_settings(
         );
     }
     if let Some(banner) = &restored.banner {
-        let text = serde_json::to_value(banner).unwrap_or_default();
+        use crate::admin::settings::Severity;
+        let severity = match banner.severity {
+            Severity::Info => "an info",
+            Severity::Warning => "a warning",
+            Severity::Critical => "a critical",
+        };
+        let until = banner
+            .expires_at
+            .map(|t| format!(" until {}", t.format("%Y-%m-%d %H:%M UTC")))
+            .unwrap_or_default();
         note(
             "banner",
             format!(
-                "the archived settings show a banner to every user: {}",
-                super::format::clip(&text.to_string())
+                "the archived settings show {severity} banner to every user{until}: “{}”",
+                super::format::clip(&banner.message)
             ),
         );
     }

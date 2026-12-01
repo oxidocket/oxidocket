@@ -1,5 +1,6 @@
 <script>
   import Dialog from '../../components/Dialog.svelte';
+  import { colorLabel } from '../../lib/colors.js';
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';
   import Textarea from '../../components/Textarea.svelte';
@@ -100,7 +101,7 @@
         <div class="swatches">
           {#each COLORS as c (c)}
             <label class="swatch" style:--c={c}>
-              <input type="radio" name="color" value={c} bind:group={color} aria-label="Colour {c}" />
+              <input type="radio" name="color" value={c} bind:group={color} aria-label={colorLabel(c)} />
             </label>
           {/each}
         </div>

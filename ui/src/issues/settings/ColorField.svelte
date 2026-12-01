@@ -1,5 +1,6 @@
 <script>
   // A colour choice: preset swatches plus any custom hex.
+  import { colorLabel } from '../../lib/colors.js';
   import { tooltip } from '../../lib/tooltip.js';
 
   /** @type {{ value?: string, label: string, onchange?: (c: string) => void }} */
@@ -14,7 +15,7 @@
 
 <div class="colors" role="radiogroup" aria-label={label}>
   {#each PRESETS as c (c)}
-    <button type="button" role="radio" aria-checked={value === c} aria-label={c} class="sw" style:--c={c} onclick={() => pick(c)} {@attach tooltip(c)}></button>
+    <button type="button" role="radio" aria-checked={value === c} aria-label={colorLabel(c)} class="sw" style:--c={c} onclick={() => pick(c)} {@attach tooltip(colorLabel(c))}></button>
   {/each}
   <label class="custom" {@attach tooltip('Custom colour')}>
     <span class="visually-hidden">Custom colour</span>

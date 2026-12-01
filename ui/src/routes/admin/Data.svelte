@@ -21,7 +21,7 @@
 
 <div class="data">
   <header>
-    <h1 tabindex="-1">Import &amp; export</h1>
+    <h2 class="title">Import &amp; export</h2>
     <p class="lede">Your data is yours: export it in an open format, and bring archives or Jira projects in. Imports run a dry run first, so you see exactly what will happen before anything is written.</p>
   </header>
 
@@ -49,12 +49,9 @@
     display: grid;
     gap: var(--space-5);
   }
-  h1 {
+  .title {
     margin: 0;
     font-size: var(--text-2xl);
-  }
-  h1:focus {
-    outline: none;
   }
   .lede {
     margin: var(--space-1) 0 0;

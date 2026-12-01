@@ -32,6 +32,17 @@
 
   const section = $derived(adminSection(params.section));
   const Screen = $derived(section ? SCREENS[section.id] : null);
+  // On narrow screens the sections are a sideways strip: keep the current
+  // one in view (only the strip scrolls, never the page).
+  let strip = $state(null);
+  $effect(() => {
+    const id = section?.id;
+    if (!strip || !id) return;
+    const a = strip.querySelector('[aria-current="page"]');
+    if (!a || strip.scrollWidth <= strip.clientWidth) return;
+    const left = a.offsetLeft - (strip.clientWidth - a.offsetWidth) / 2;
+    strip.scrollTo({ left: Math.max(0, left), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  });
   const nav = $derived(ADMIN_SECTIONS.filter((s) => !s.optional || (s.id === 'auth' && features.authProviders) || s.id === section?.id));
 </script>
 
@@ -58,7 +69,7 @@
       </div>
     </header>
     <div class="layout">
-      <nav aria-label="Administration sections" class="sections">
+      <nav aria-label="Administration sections" class="sections" bind:this={strip}>
         <ul role="list">
           {#each nav as s (s.id)}
             <li>
