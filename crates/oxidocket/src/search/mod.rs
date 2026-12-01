@@ -4,6 +4,7 @@
 //! ([`filters`]). Every query is restricted to the projects the caller can
 //! see through `project_role_of`, resolved before any matching (see [`guard`]).
 
+pub mod boards;
 pub mod error;
 pub mod filters;
 pub mod guard;

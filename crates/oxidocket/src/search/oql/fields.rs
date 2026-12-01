@@ -328,6 +328,17 @@ impl Field {
         ops
     }
 
+    /// Whether the field's values live in rows other than the issue's own
+    /// (comments, watchers, contributed fields such as sprints): they can
+    /// change without any change to the issue.
+    pub fn depends_on_related_rows(&self) -> bool {
+        match self.kind {
+            Kind::Comment | Kind::Watcher => true,
+            Kind::Ext(e) => e.related_rows,
+            _ => false,
+        }
+    }
+
     /// Whether values of this field are users (for `me()` and suggestions).
     pub fn takes_users(&self) -> bool {
         matches!(self.kind, Kind::User { .. } | Kind::Watcher)
@@ -454,6 +465,15 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fields_on_related_rows_are_flagged() {
+        let related: Vec<&str> = all()
+            .filter(|f| f.depends_on_related_rows())
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(related, ["watcher", "comment", "sprint"]);
+    }
 
     #[test]
     fn every_requested_field_exists() {
