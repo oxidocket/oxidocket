@@ -9,8 +9,17 @@
   import { session, logout } from '../state/session.svelte.js';
   import { theme, setTheme, THEME_META } from '../state/theme.svelte.js';
   import { crumbsFor } from './crumbs.js';
+  import ConnectionStatus from './ConnectionStatus.svelte';
 
   const crumbs = $derived(crumbsFor(nav, page));
+
+  /** Hide the rest of the last crumb while it is too narrow to show more than an ellipsis. */
+  function hideWhenTiny(el) {
+    const check = () => el.classList.toggle('tiny', el.clientWidth < 3 * parseFloat(getComputedStyle(el).fontSize));
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }
 
   const themeItems = $derived([
     { heading: 'Theme' },
@@ -33,12 +42,20 @@
     <nav aria-label="Breadcrumb">
       <ol class="crumbs">
         {#each crumbs as c, i}
-          <li>
+          <li class:has-lead={!!c.lead}>
             {#if i > 0}<Icon name="chevron-right" size={14} class="sep" />{/if}
             {#if c.href && i < crumbs.length - 1}
-              <a href={c.href} class:mono={c.mono}>{c.label}</a>
+              {#if c.short}
+                <a href={c.href} aria-label={c.label}><span class="full" class:mono={c.mono}>{c.label}</span><span class="short mono">{c.short}</span></a>
+              {:else}
+                <a href={c.href} class:mono={c.mono}>{c.label}</a>
+              {/if}
             {:else}
-              <span aria-current="page" class:mono={c.mono}>{c.label}</span>
+              {#if c.lead}
+                <span aria-current="page" class="led"><span class="lead">{c.lead}</span><span class="rest" {@attach hideWhenTiny}>{c.label.slice(c.lead.length)}</span></span>
+              {:else}
+                <span aria-current="page" class:mono={c.mono}>{c.label}</span>
+              {/if}
             {/if}
           </li>
         {/each}
@@ -58,6 +75,7 @@
         <span class="tb-icon" title=""><Icon name={THEME_META[theme.pref].icon} size={18} /></span>
       {/snippet}
     </Menu>
+    <ConnectionStatus />
     <IconButton icon="keyboard" label="Keyboard shortcuts" shortcut="?" onclick={() => (ui.helpOpen = true)} class="hide-sm" />
     <Menu items={userItems} label="Account" width={248} triggerClass="tb-trigger avatar-trigger">
       {#snippet trigger()}
@@ -98,6 +116,42 @@
   .left nav {
     min-width: 0;
     overflow: hidden;
+    /* Sized by the column (not its content), so the queries below see the room. */
+    container-type: inline-size;
+    flex: 1;
+  }
+  .crumbs .short {
+    display: none;
+  }
+  /* Tight: drop "Projects" (the sidebar has it), then show the project by its key. */
+  @container (max-width: 340px) {
+    .crumbs li:first-child:not(:last-child):has(~ li ~ li) {
+      display: none;
+    }
+    .crumbs li:first-child:not(:last-child):has(~ li ~ li) + li {
+      margin-left: 0;
+    }
+    .crumbs li:first-child:not(:last-child):has(~ li ~ li) + li :global(.sep) {
+      display: none;
+    }
+  }
+  @container (max-width: 240px) {
+    .crumbs .full {
+      display: none;
+    }
+    .crumbs .short {
+      display: inline;
+    }
+  }
+  /* Very tight: only where you are, as on phones. */
+  @container (max-width: 180px) {
+    .crumbs li:not(:last-child),
+    .crumbs li:last-child :global(.sep) {
+      display: none;
+    }
+    .crumbs li + li {
+      margin-left: 0;
+    }
   }
   .crumbs {
     display: flex;
@@ -111,12 +165,34 @@
   .crumbs li {
     display: flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--space-1-5);
     min-width: 0;
     white-space: nowrap;
   }
   .crumbs li + li {
-    margin-left: var(--space-1);
+    margin-left: var(--space-1-5);
+  }
+  /* Only the current page gives way (ellipsis); the way back keeps its width
+     instead of sliding under the next separator. */
+  /* When space runs short, the way back gives way first ("Projects" before the
+     project), down to a few letters; the current page keeps an issue key whole. */
+  .crumbs li:not(:last-child) {
+    flex: 0 1000 auto;
+    min-width: calc(14px + 5ch);
+  }
+  .crumbs li:first-child:not(:last-child) {
+    flex-shrink: 10000;
+    min-width: 4ch;
+  }
+  .crumbs li:not(:last-child) a {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* Never narrower than separator + key; the summary takes whatever is left. */
+  .crumbs li.has-lead {
+    flex: 1 1 auto;
+    min-width: auto;
   }
   .crumbs :global(.sep) {
     color: var(--text-faint);
@@ -133,6 +209,27 @@
     color: var(--text);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .crumbs .led {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+  }
+  .crumbs .lead {
+    flex: none;
+    overflow: visible;
+  }
+  .crumbs .rest {
+    /* No intrinsic width: it only fills the room left after the key. */
+    contain: inline-size;
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: pre;
+  }
+  /* Too narrow to show more than "…": nothing at all (it keeps its place, so
+     it comes back as soon as there is room). */
+  .crumbs .rest.tiny {
+    visibility: hidden;
   }
   .search {
     display: flex;

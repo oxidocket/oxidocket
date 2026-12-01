@@ -28,6 +28,7 @@
   import { patiently } from '../lib/oql/retry.js';
   import { draftFor, parseSearchState, searchHref } from '../lib/oql/url.js';
   import { searchTopics } from '../lib/oql/topics.js';
+  import { countText } from '../lib/oql/total.js';
   import { tooltip } from '../lib/tooltip.js';
   import { issueStore } from '../state/issues.svelte.js';
   import { live, liveState } from '../state/live.svelte.js';
@@ -97,7 +98,13 @@
     const fetchPage = (cursor, limit) => {
       const q = `limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
       const url = filterId ? `/filters/${encodeURIComponent(filterId)}/issues?${q}` : `/search/issues?oql=${encodeURIComponent(oql)}&${q}`;
-      return patiently(() => api.get(url, { signal: ctrl.signal }), { signal: ctrl.signal, onWait: (ms) => (waiting = ms) }).finally(() => (waiting = 0));
+      return patiently(() => api.get(url, { signal: ctrl.signal }), { signal: ctrl.signal, onWait: (ms) => (waiting = ms) })
+        .then((page) => {
+          // The total comes with the first page only.
+          if (!cursor) total = page.total ?? null;
+          return page;
+        })
+        .finally(() => (waiting = 0));
     };
     const l = createIssueList({
       api,
@@ -243,7 +250,9 @@
   });
 
   const problem = $derived(snap.status === 'invalid' ? (snap.error?.problem?.oql_error ?? null) : null);
-  const countText = $derived(`${snap.items.length}${snap.hasMore ? '+' : ''} ${snap.items.length === 1 && !snap.hasMore ? 'issue' : 'issues'}`);
+  /** How many match, from the first page (null: not counted). */
+  let total = $state.raw(null);
+  const shownCount = $derived(countText(total, snap.items.length, snap.hasMore));
   const liveLabel = $derived({ live: 'Live: changes appear as they happen', connecting: 'Connecting for live updates…', reconnecting: 'Reconnecting… changes will catch up', revoked: 'Live updates stopped', idle: 'Live updates off' }[liveState.status]);
 </script>
 
@@ -315,7 +324,7 @@
 
     <div class="meta-row">
       <span class="count" aria-live="polite">
-        {#if snap.status === 'ready'}{countText}{:else if waiting}Busy, trying again in {Math.ceil(waiting / 1000)}s…{/if}
+        {#if snap.status === 'ready'}{shownCount}{:else if waiting}Busy, trying again in {Math.ceil(waiting / 1000)}s…{/if}
       </span>
       <span class="live {liveState.status}" class:hidden={snap.status !== 'ready'} role="img" aria-label={liveLabel} {@attach tooltip(liveLabel)}></span>
       {#if changed}

@@ -2,6 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { draftFor, parseSearchState, searchHref, searchQuery } from './url.js';
 import { ME, NOBODY, emptyBasic, fromOql, toOql } from './builder.js';
 import { searchTopics } from './topics.js';
+import { countText } from './total.js';
+
+describe('how many issues', () => {
+  it('says the real total, or a floor when there are too many to count', () => {
+    expect(countText({ count: 1234, exact: true }, 50, true)).toBe('1,234 issues');
+    expect(countText({ count: 1, exact: true }, 1, false)).toBe('1 issue');
+    expect(countText({ count: 10000, exact: false }, 50, true)).toBe('10,000+ issues');
+    expect(countText({ count: 0, exact: true }, 0, false)).toBe('0 issues');
+  });
+  it('falls back to what is loaded when the server could not count', () => {
+    expect(countText(null, 50, true)).toBe('50+ issues');
+    expect(countText(undefined, 3, false)).toBe('3 issues');
+  });
+});
 
 describe('live topics for search', () => {
   it('follows the results’ projects first, then others, within the stream’s budget', () => {

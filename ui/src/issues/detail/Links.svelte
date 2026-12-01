@@ -6,6 +6,7 @@
   import Button from '../../components/Button.svelte';
   import Select from '../../components/Select.svelte';
   import PickButton from '../PickButton.svelte';
+  import { tick } from 'svelte';
   import { api } from '../../lib/api.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
   import { stripBidi } from '../../lib/text.js';
@@ -22,6 +23,7 @@
   let kind = $state('relates_to');
   let options = $state.raw([]);
   /** @type {any} */ let picker = $state();
+  /** @type {HTMLElement} */ let section = $state();
   const path = $derived(issuePaths(issue.key).links);
   const groups = $derived(LINK_KINDS.map((k) => ({ ...k, links: links.filter((l) => l.kind === k.id) })).filter((g) => g.links.length));
 
@@ -61,6 +63,10 @@
       await api.post(path, { kind, issue: target });
       links = await api.get(path);
       adding = false;
+      // Focus lands on the new link (else the Link button), not the page.
+      await tick();
+      const row = section?.querySelector(`a[href="/issues/${encodeURIComponent(target)}"]`);
+      (row ?? section?.querySelector('.add'))?.focus();
     } catch (e) {
       failToast(`Couldn't link ${target}`, e);
     }
@@ -85,7 +91,7 @@
 </script>
 
 {#if links.length || meta.canEdit}
-  <section class="links" aria-labelledby="links-h">
+  <section class="links" aria-labelledby="links-h" bind:this={section}>
     <header>
       <h3 id="links-h">Linked issues</h3>
       {#if meta.canEdit && !adding}
