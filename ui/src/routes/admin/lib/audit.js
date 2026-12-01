@@ -41,6 +41,40 @@ export function exportHref(filters, format) {
   return `${BASE}/admin/audit/export?${p}`;
 }
 
+const TYPE_NAMES = {
+  board: 'Board',
+  sprint: 'Sprint',
+  saved_filter: 'Filter',
+  api_token: 'API token',
+  auth_provider: 'Sign-in provider',
+  issue: 'Issue',
+  comment: 'Comment on',
+  issue_type: 'Issue type',
+  workflow: 'Status',
+  session: 'Session',
+  job: 'Job',
+  import: 'Import',
+  export: 'Export',
+};
+
+// Kinds the server resolves names for (mirrors TARGET_NAMES in audit.rs, plus people).
+const NAMED = new Set(['user', 'project', 'board', 'sprint', 'saved_filter', 'api_token', 'auth_provider', 'issue', 'comment', 'issue_type', 'workflow']);
+
+/**
+ * The target chip's text: the server-resolved name (prefixed with its kind,
+ * except for people and projects, whose names say what they are), or for a
+ * target that no longer exists its kind and a short id.
+ */
+export function targetLabel(e) {
+  if (e.target_type === 'instance') return 'Instance settings';
+  const kind = TYPE_NAMES[e.target_type];
+  if (e.target_name) return kind && e.target_type !== 'project' ? `${kind}: ${e.target_name}` : e.target_name;
+  const id = e.target_id.length > 12 ? e.target_id.slice(0, 8) : e.target_id;
+  const what = kind ?? e.target_type.replace(/_/g, ' ');
+  // Only named kinds lose their name by being deleted; the rest never have one.
+  return NAMED.has(e.target_type) ? `Deleted ${what.toLowerCase()} ${id}` : `${what} ${id}`;
+}
+
 /** The actor's name for display: a user, or who acted when no user did. */
 export function actorName(entry) {
   if (entry.actor) return entry.actor.display_name || entry.actor.username;

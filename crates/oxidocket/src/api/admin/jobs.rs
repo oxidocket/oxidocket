@@ -54,6 +54,15 @@ pub struct AdminJob {
     pub handler_registered: bool,
     /// What the state means and what an administrator can do.
     pub hint: String,
+    /// Whether `POST …/cancel` would succeed: queued, and not housekeeping.
+    pub cancellable: bool,
+}
+
+/// What a housekeeping job does. The server schedules these itself; they
+/// can't be cancelled (cancelling would leave expired data behind).
+fn housekeeping(kind: &str) -> Option<&'static str> {
+    (kind == crate::portability::CLEANUP_JOB)
+        .then_some("deletes expired export and import archives")
 }
 
 fn row_sql(where_clause: &str) -> String {
@@ -62,6 +71,14 @@ fn row_sql(where_clause: &str) -> String {
 
 fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     let j = &r.job;
+    if let (Some(what), "queued") = (housekeeping(&j.kind), j.status.as_str()) {
+        let when = if r.run_at > now {
+            format!("runs at {}", r.run_at.to_rfc3339())
+        } else {
+            "runs as soon as a worker is free".to_owned()
+        };
+        return format!("Housekeeping: {what}. It {when} and can't be cancelled.");
+    }
     if !registered {
         match j.status.as_str() {
             "queued" => {
@@ -123,6 +140,7 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
             let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
             AdminJob {
                 hint: hint(&r, registered, now),
+                cancellable: r.job.status == "queued" && housekeeping(&r.job.kind).is_none(),
                 creator: r.job.created_by.and_then(|id| refs.get(&id).cloned()),
                 handler_registered: registered,
                 run_at: r.run_at,
@@ -314,7 +332,7 @@ async fn retry_job(
     responses(
         (status = 200, body = AdminJob),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
-        (status = 409, body = Problem, description = "The job is not queued"),
+        (status = 409, body = Problem, description = "The job is not queued, or is housekeeping"),
     )
 )]
 async fn cancel_job(
@@ -323,6 +341,15 @@ async fn cancel_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     let mut tx = state.db.begin().await?;
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(what) = kind.as_deref().and_then(housekeeping) {
+        return Err(ApiError::conflict(format!(
+            "this is a housekeeping job that {what}; it can't be cancelled"
+        )));
+    }
     if !jobs::cancel(&mut *tx, id).await? {
         let status = status_of(&state, id).await?;
         let why = if status == "running" {

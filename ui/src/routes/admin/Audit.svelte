@@ -16,7 +16,7 @@
   import { filtersHref, isFiltered, parseFilters, apiParams } from './lib/filters.js';
   import { fetchPage } from './lib/adminApi.js';
   import { createPager, infinite } from './lib/pager.svelte.js';
-  import { actionOptions, actorName, AUDIT_FILTERS, exportHref } from './lib/audit.js';
+  import { actionOptions, actorName, AUDIT_FILTERS, exportHref, targetLabel } from './lib/audit.js';
   import { groupByDay } from './lib/text.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -76,7 +76,6 @@
   // The local calendar date (date inputs and the filters are local days, not UTC).
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const targetLabel = (e) => (e.target_type === 'instance' ? 'Instance settings' : `${e.target_type} ${e.target_id.length > 12 ? e.target_id.slice(0, 8) + '…' : e.target_id}`);
 </script>
 
 <div class="adm-head">

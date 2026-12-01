@@ -743,6 +743,65 @@ async fn maintenance_mode_blocks_non_admin_writes_only(pool: PgPool) {
 // ---------------------------------------------------------------------------
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn audit_sentences_name_targets_and_keep_ids_of_deleted_ones(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    let jane = app.user("jane.doe").await;
+    for active in [false, true] {
+        app.patch(&format!("/api/v1/users/{}", jane.id))
+            .token(&root)
+            .json(json!({ "is_active": active }))
+            .send()
+            .await
+            .assert_status(200);
+    }
+    let project = app
+        .post("/api/v1/projects")
+        .token(&root)
+        .json(json!({ "key": "WR", "name": "Website Relaunch" }))
+        .send()
+        .await;
+    project.assert_status(201);
+    let project_id: Uuid = project.json["id"].as_str().unwrap().parse().unwrap();
+    // A board that has since been deleted: only its id is left.
+    let gone = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log (actor_id, action, target_type, target_id, project_id, data)
+         VALUES ($1, 'board.delete', 'board', $2, $3, '{}')",
+    )
+    .bind(root.id)
+    .bind(gone.to_string())
+    .bind(project_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let res = app.get("/api/v1/admin/audit").token(&root).send().await;
+    res.assert_status(200);
+    let items = res.json["items"].as_array().unwrap();
+    let by =
+        |action: &str| -> Vec<&Value> { items.iter().filter(|e| e["action"] == action).collect() };
+
+    let updates = by("user.update");
+    assert_eq!(updates[0]["summary"], "root reactivated jane.doe");
+    assert_eq!(updates[1]["summary"], "root deactivated jane.doe");
+    assert_eq!(updates[0]["target_name"], "jane.doe");
+
+    let created = by("project.create");
+    assert_eq!(
+        created[0]["summary"],
+        "root created the project “Website Relaunch (WR)”"
+    );
+    assert_eq!(created[0]["target_name"], "Website Relaunch (WR)");
+    assert_eq!(created[0]["project_key"], "WR");
+
+    let deleted = by("board.delete");
+    assert_eq!(deleted[0]["summary"], "root deleted a board");
+    assert!(deleted[0]["target_name"].is_null());
+    assert_eq!(deleted[0]["target_id"], gone.to_string());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn audit_log_browser_filters_resolves_actors_and_paginates(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
@@ -772,10 +831,7 @@ async fn audit_log_browser_filters_resolves_actors_and_paginates(pool: PgPool) {
     // Newest first.
     assert_eq!(items[0]["action"], "instance.settings_update");
     assert_eq!(items[0]["actor"]["username"], "root");
-    assert_eq!(
-        items[0]["summary"],
-        "root changed instance settings (instance_name)"
-    );
+    assert_eq!(items[0]["summary"], "root changed the instance name");
     assert_eq!(
         items[0]["data"]["changes"]["instance_name"]["after"],
         "Audited"
@@ -949,6 +1005,49 @@ async fn job_with(app: &TestApp, kind: &str, by: Option<Uuid>, sql_set: &str) ->
         .expect("update job");
     }
     id
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn housekeeping_jobs_are_not_cancellable(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let cleanup = job_with(
+        &app,
+        "portability.cleanup",
+        None,
+        "run_at = now() + interval '24 hours'",
+    )
+    .await;
+    let export = job_with(&app, "export.project", None, "").await;
+    let get = |id: Uuid| {
+        app.get(&format!("/api/v1/admin/jobs/{id}"))
+            .token(&root)
+            .send()
+    };
+
+    let c = get(cleanup).await;
+    c.assert_status(200);
+    assert_eq!(c.json["cancellable"], false);
+    assert!(
+        c.json["hint"].as_str().unwrap().contains("deletes expired"),
+        "{}",
+        c.json["hint"]
+    );
+    assert_eq!(get(export).await.json["cancellable"], true);
+
+    let res = app
+        .post(&format!("/api/v1/admin/jobs/{cleanup}/cancel"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("housekeeping")
+    );
+    assert_eq!(get(cleanup).await.json["status"], "queued");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

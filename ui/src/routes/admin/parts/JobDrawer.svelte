@@ -10,7 +10,7 @@
   import Hint from './Hint.svelte';
   import { api, ApiError } from '../../../lib/api.js';
   import { formatDateTime, relativeTime } from '../../../lib/format.js';
-  import { canCancel, canRetry, progressPercent, STATUS_META } from '../lib/jobs.js';
+  import { canCancel, canRetry, jobKind, jobState, progressPercent } from '../lib/jobs.js';
 
   /** @type {{ id: string|null, initial?: any, onclose: () => void, onaction: (job: any, action: 'retry'|'cancel') => Promise<any> }} */
   let { id, initial = null, onclose, onaction } = $props();
@@ -45,7 +45,7 @@
   const pct = $derived(job ? progressPercent(job) : null);
 </script>
 
-<Drawer bind:open title={job?.kind ?? 'Job'} {onclose} width={600}>
+<Drawer bind:open title={job ? jobKind(job.kind) : 'Job'} {onclose} width={600}>
   {#if status === 'loading'}
     <Skeleton lines={6} />
   {:else if status === 'missing'}
@@ -53,8 +53,10 @@
   {:else if status === 'error' || !job}
     <p class="muted">This job didn't load. Close the panel and try again.</p>
   {:else}
+    {@const st = jobState(job)}
     <div class="state">
-      <Lozenge tone={STATUS_META[job.status]?.tone ?? 'neutral'}>{STATUS_META[job.status]?.label ?? job.status}</Lozenge>
+      <Lozenge tone={st.tone}>{st.label}</Lozenge>
+      {#if st.note}<span class="muted">{st.note}</span>{/if}
       {#if pct != null}<span class="muted">{pct}% done</span>{/if}
       {#if !job.handler_registered}<Lozenge tone="warn">No handler on this server</Lozenge>{/if}
     </div>
@@ -75,6 +77,7 @@
         <dt>{new Date(job.run_at) > new Date() ? 'Runs' : 'Ran'}</dt><dd title={formatDateTime(job.run_at)}>{relativeTime(job.run_at)}</dd>
         {#if job.finished_at}<dt>Finished</dt><dd>{formatDateTime(job.finished_at)}</dd>{/if}
         {#if job.locked_by}<dt>Worker</dt><dd class="mono">{job.locked_by}{job.locked_until ? `, lease until ${formatDateTime(job.locked_until)}` : ''}</dd>{/if}
+        <dt>Kind</dt><dd class="mono">{job.kind}</dd>
         <dt>ID</dt><dd class="mono">{job.id}</dd>
       </dl>
     </section>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionOptions, actorName, AUDIT_FILTERS, exportHref } from './audit.js';
+import { actionOptions, actorName, AUDIT_FILTERS, exportHref, targetLabel } from './audit.js';
 import { dayEndExclusive, dayStart, parseFilters } from './filters.js';
 
 describe('actionOptions', () => {
@@ -29,6 +29,20 @@ describe('exportHref', () => {
       to: dayEndExclusive('2026-11-30'),
       format: 'csv',
     });
+  });
+});
+
+describe('targetLabel', () => {
+  it('names the target, with its kind, and keeps a short id only when the name is gone', () => {
+    expect(targetLabel({ target_type: 'board', target_id: 'b1', target_name: 'Roadmap' })).toBe('Board: Roadmap');
+    expect(targetLabel({ target_type: 'user', target_id: 'u', target_name: 'jane.doe' })).toBe('jane.doe');
+    expect(targetLabel({ target_type: 'project', target_id: 'p', target_name: 'Website Relaunch (WR)' })).toBe('Website Relaunch (WR)');
+    expect(targetLabel({ target_type: 'board', target_id: '01a23281-aaaa-bbbb', target_name: null })).toBe('Deleted board 01a23281');
+    // Unnamed kinds are not "deleted" just because they have no name.
+    expect(targetLabel({ target_type: 'export', target_id: '01a2329c-aaaa-bbbb', target_name: null })).toBe('Export 01a2329c');
+    expect(targetLabel({ target_type: 'session', target_id: '5395e370-aaaa-bbbb', target_name: null })).toBe('Session 5395e370');
+    expect(targetLabel({ target_type: 'instance', target_id: 'settings' })).toBe('Instance settings');
+    expect(targetLabel({ target_type: 'saved_filter', target_id: 'x', target_name: 'Mine' })).toBe('Filter: Mine');
   });
 });
 

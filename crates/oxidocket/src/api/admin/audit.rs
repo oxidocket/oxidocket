@@ -1,6 +1,8 @@
 //! Audit log browser (`GET /admin/audit`) and compliance export
 //! (`GET /admin/audit/export`, NDJSON or CSV, streamed), sharing one filter.
 
+use std::collections::HashMap;
+
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -17,7 +19,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::admin_entry;
+use super::{admin_entry, audit_text};
 use crate::{
     api::pagination::{Page, PageParams},
     audit,
@@ -134,8 +136,14 @@ pub struct AuditEntry {
     pub project_id: Option<Uuid>,
     #[schema(value_type = Object)]
     pub data: Value,
-    /// Human-readable one-liner, e.g. "alice changed instance settings (banner)".
+    /// Human-readable sentence, e.g. "alice deactivated bob".
     pub summary: String,
+    /// The target's display name (a board's or token's name, an issue key,
+    /// `Name (KEY)` for projects, a username), from its current row or what
+    /// the entry recorded. `null` when unknown, e.g. a deleted target.
+    pub target_name: Option<String>,
+    /// Key of the project the entry belongs to, if it still exists.
+    pub project_key: Option<String>,
 }
 
 /// Newest first, keyset on `id` (unique and insertion-ordered).
@@ -193,7 +201,93 @@ fn subject_id(r: &Row) -> Option<Uuid> {
     }
 }
 
-/// Resolve actors and subjects in one query and build API entries.
+/// Display names for targets, by target type: one query per type present.
+/// `(type, SQL)`; each query takes the ids as `$1` and returns `(id, name)`.
+const TARGET_NAMES: [(&str, &str); 10] = [
+    (
+        "project",
+        "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1)",
+    ),
+    (
+        "board",
+        "SELECT id::text, name FROM boards WHERE id = ANY($1)",
+    ),
+    (
+        "sprint",
+        "SELECT id::text, name FROM sprints WHERE id = ANY($1)",
+    ),
+    (
+        "saved_filter",
+        "SELECT id::text, name FROM saved_filters WHERE id = ANY($1)",
+    ),
+    (
+        "api_token",
+        "SELECT id::text, name FROM api_tokens WHERE id = ANY($1)",
+    ),
+    (
+        "auth_provider",
+        "SELECT id::text, name FROM auth_providers WHERE id = ANY($1)",
+    ),
+    (
+        "issue_type",
+        "SELECT id::text, name FROM issue_types WHERE id = ANY($1)",
+    ),
+    // Status changes target the status (workflow edits target the project).
+    (
+        "workflow",
+        "SELECT id::text, name FROM statuses WHERE id = ANY($1)",
+    ),
+    (
+        "issue",
+        "SELECT i.id::text, p.key || '-' || i.number FROM issues i
+           JOIN projects p ON p.id = i.project_id WHERE i.id = ANY($1)",
+    ),
+    (
+        "comment",
+        "SELECT c.id::text, p.key || '-' || i.number FROM comments c
+           JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id
+          WHERE c.id = ANY($1)",
+    ),
+];
+
+/// Current names of the entries' targets (users excluded: they resolve as
+/// subjects), keyed by `(target_type, target_id)`.
+async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, String), String>> {
+    let mut out = HashMap::new();
+    for (kind, sql) in TARGET_NAMES {
+        let mut ids: Vec<Uuid> = rows
+            .iter()
+            .filter(|r| r.target_type == kind)
+            .filter_map(|r| r.target_id.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+        out.extend(
+            found
+                .into_iter()
+                .map(|(id, name)| ((kind.to_owned(), id), name)),
+        );
+    }
+    Ok(out)
+}
+
+/// What an entry recorded about its target, for targets that are gone.
+fn recorded_name(data: &Value) -> Option<String> {
+    ["name", "key", "username"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Resolve actors, subjects, targets and projects in a few queries and
+/// build API entries.
 async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
     let mut ids: Vec<Uuid> = rows
         .iter()
@@ -203,17 +297,43 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
     ids.sort_unstable();
     ids.dedup();
     let refs = users::refs_by_ids(db, &ids).await?;
+    let names = target_names(db, &rows).await?;
+    let mut project_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
+            .bind(&project_ids)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect()
+    };
     Ok(rows
         .into_iter()
         .map(|r| {
             let actor = r.actor_id.and_then(|id| refs.get(&id).cloned());
             let subject_id = subject_id(&r);
             let subject = subject_id.and_then(|id| refs.get(&id));
-            let summary = summarize(&Summary {
-                actor: actor.as_ref(),
+            let target_name = if r.target_type == "user" {
+                subject.map(|u| u.username.clone())
+            } else {
+                names
+                    .get(&(r.target_type.clone(), r.target_id.clone()))
+                    .cloned()
+                    .or_else(|| recorded_name(&r.data))
+            };
+            let project_key = r.project_id.and_then(|id| keys.get(&id).cloned());
+            let summary = audit_text::summarize(&audit_text::Context {
+                actor: actor.as_ref().map(|a| a.username.as_str()),
                 subject: subject.map(|u| u.username.as_str()),
                 about_self: subject_id.is_some() && subject_id == r.actor_id,
                 action: &r.action,
+                target_type: &r.target_type,
+                target: target_name.as_deref(),
+                project: project_key.as_deref(),
                 data: &r.data,
             });
             AuditEntry {
@@ -227,77 +347,11 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
                 project_id: r.project_id,
                 data: r.data,
                 summary,
+                target_name,
+                project_key,
             }
         })
         .collect())
-}
-
-/// Verb phrases for known actions. `{user}` is the entry's subject and
-/// `{kind}` a job kind. Unknown actions fall back to their name.
-fn describe(action: &str, about_self: bool) -> Option<&'static str> {
-    Some(match action {
-        "auth.login" => "signed in",
-        "auth.login_failed" => "failed to sign in as {user}",
-        "auth.logout" => "signed out",
-        "auth.session_revoke" => "revoked one of their sessions",
-        "user.signup" => "signed up",
-        "user.create" => "created {user}",
-        "user.update" if about_self => "updated their profile",
-        "user.update" => "updated {user}",
-        "user.password_reset" => "reset {user}'s password",
-        "user.password_change" => "changed their password",
-        "user.password_change_failed" => "entered a wrong current password",
-        "user.unlock" => "unlocked {user}",
-        "user.sessions_revoke" if about_self => "signed out everywhere",
-        "user.sessions_revoke" => "signed {user} out everywhere",
-        "session.revoke" => "revoked a session of {user}",
-        "token.create" => "created an API token",
-        "token.revoke" => "revoked an API token",
-        "token.revoke_all" => "revoked all their API tokens",
-        "instance.settings_update" => "changed instance settings",
-        "audit.export" => "exported the audit log",
-        "job.retry" => "retried a job ({kind})",
-        "job.cancel" => "cancelled a job ({kind})",
-        _ => return None,
-    })
-}
-
-struct Summary<'a> {
-    actor: Option<&'a UserRef>,
-    /// Username of the user the entry is about, if resolvable.
-    subject: Option<&'a str>,
-    about_self: bool,
-    action: &'a str,
-    data: &'a Value,
-}
-
-fn summarize(s: &Summary<'_>) -> String {
-    let (actor, action, data) = (s.actor, s.action, s.data);
-    let who = actor.map_or("Someone", |a| a.username.as_str());
-    let what = describe(action, s.about_self).map_or_else(
-        || format!("performed {action}"),
-        |t| {
-            t.replace("{user}", s.subject.unwrap_or("an unknown account"))
-                .replace(
-                    "{kind}",
-                    data.get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown kind"),
-                )
-        },
-    );
-    let detail = data
-        .get("changes")
-        .and_then(Value::as_object)
-        .filter(|c| !c.is_empty())
-        .map(|c| {
-            format!(
-                " ({})",
-                c.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
-            )
-        })
-        .unwrap_or_default();
-    format!("{who} {what}{detail}")
 }
 
 /// Browse the audit log, newest first. All filters combine.
@@ -559,76 +613,5 @@ mod tests {
         assert_eq!(prefix_upper_bound("\u{D7FF}"), Some("\u{E000}".into()));
         assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
         assert_eq!(prefix_upper_bound(""), None);
-    }
-
-    #[test]
-    fn summaries_name_who_and_whom() {
-        let alice = UserRef {
-            id: Uuid::nil(),
-            username: "alice".into(),
-            display_name: "Alice".into(),
-            avatar_url: None,
-        };
-        let say = |actor, subject, about_self, action, data: Value| {
-            summarize(&Summary {
-                actor,
-                subject,
-                about_self,
-                action,
-                data: &data,
-            })
-        };
-        assert_eq!(
-            say(
-                Some(&alice),
-                None,
-                false,
-                "instance.settings_update",
-                json!({"changes": {"banner": {}, "logo_url": {}}})
-            ),
-            "alice changed instance settings (banner, logo_url)"
-        );
-        assert_eq!(
-            say(
-                Some(&alice),
-                Some("bob"),
-                false,
-                "user.sessions_revoke",
-                json!({})
-            ),
-            "alice signed bob out everywhere"
-        );
-        assert_eq!(
-            say(
-                Some(&alice),
-                Some("alice"),
-                true,
-                "user.update",
-                json!({"changes": {"display_name": 1}})
-            ),
-            "alice updated their profile (display_name)"
-        );
-        assert_eq!(
-            say(None, Some("bob"), false, "auth.login_failed", json!({})),
-            "Someone failed to sign in as bob"
-        );
-        assert_eq!(
-            say(None, None, false, "auth.login_failed", json!({})),
-            "Someone failed to sign in as an unknown account"
-        );
-        assert_eq!(
-            say(
-                Some(&alice),
-                None,
-                false,
-                "job.retry",
-                json!({"kind": "export.project"})
-            ),
-            "alice retried a job (export.project)"
-        );
-        assert_eq!(
-            say(Some(&alice), None, false, "widget.frob", json!({})),
-            "alice performed widget.frob"
-        );
     }
 }
