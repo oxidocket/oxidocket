@@ -328,7 +328,24 @@ pub fn password_errors(password: &str) -> Vec<String> {
 
 /// Normalise an optional email: trimmed, empty means "none".
 pub fn normalize_email(email: Option<String>) -> Option<String> {
-    email.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty())
+    email
+        .map(|e| canonical_email(e.trim()))
+        .filter(|e| !e.is_empty())
+}
+
+/// An email address with its domain in IDNA ASCII form (lower-cased, UTS-46
+/// mapped: `x@ＡＣＭＥ.com` and `x@acme.com` are the same address, as are
+/// `bücher.example` and `xn--bcher-kva.example`), so the unique index on
+/// `lower(email)` sees one spelling. The local part is kept as typed. A
+/// domain that IDNA rejects is left as is for validation to report.
+pub fn canonical_email(email: &str) -> String {
+    match email.rsplit_once('@') {
+        Some((local, domain)) => match idna::domain_to_ascii(domain) {
+            Ok(ascii) if !ascii.is_empty() => format!("{local}@{ascii}"),
+            _ => email.to_owned(),
+        },
+        None => email.to_owned(),
+    }
 }
 
 /// Map unique-index violations on `users` to field-level 422 errors.
@@ -466,6 +483,8 @@ pub struct UserChanges {
     pub is_admin: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub must_change_password: Option<bool>,
 }
 
 impl UserChanges {
@@ -498,6 +517,7 @@ impl UserChanges {
                 avatar_url   = CASE WHEN $5 THEN $6 ELSE avatar_url END,
                 is_admin     = COALESCE($7, is_admin),
                 is_active    = COALESCE($8, is_active),
+                must_change_password = COALESCE($9, must_change_password),
                 updated_at   = now()
               WHERE id = $1 RETURNING ",
             user_columns!()
@@ -510,6 +530,7 @@ impl UserChanges {
         .bind(self.avatar_url.clone().flatten())
         .bind(self.is_admin)
         .bind(self.is_active)
+        .bind(self.must_change_password)
         .fetch_optional(db)
         .await
         .map_err(map_unique_violation)?
@@ -566,6 +587,17 @@ mod tests {
         assert!(!ok(username_errors("al ice")));
         assert!(!ok(username_errors("ad\0min")));
         assert!(!ok(username_errors(&"x".repeat(65))));
+    }
+
+    #[test]
+    fn email_domains_become_ascii() {
+        assert_eq!(canonical_email("x@ＡＣＭＥ.com"), "x@acme.com");
+        assert_eq!(
+            canonical_email("Anna@Bücher.Example"),
+            "Anna@xn--bcher-kva.example"
+        );
+        assert_eq!(canonical_email("no-at-sign"), "no-at-sign");
+        assert_eq!(normalize_email(Some("  ".into())), None);
     }
 
     #[test]

@@ -22,6 +22,17 @@ describe('strengthOf', () => {
   });
 });
 
+describe('counting characters like the server', () => {
+  // Five emoji are 10 UTF-16 units but 5 characters: too short for 10.
+  const emoji = '🔒🔑🗝️🔐🛡';
+  it('counts code points, not UTF-16 units', () => {
+    expect(newPasswordErrors('🔒🔑🔐🛡🚀', '🔒🔑🔐🛡🚀', 10)).toEqual({ new_password: ['Use at least 10 characters.'] });
+    expect(newPasswordErrors('🔒🔑🔐🛡🚀🔒🔑🔐🛡🚀', '🔒🔑🔐🛡🚀🔒🔑🔐🛡🚀', 10)).toEqual({});
+    expect(strengthOf('🔒🔑🔐🛡🚀', 10)).toBe(0);
+    expect(strengthOf(emoji.repeat(2), 10)).toBeGreaterThanOrEqual(2);
+  });
+});
+
 describe('newPasswordErrors', () => {
   it('checks length and the confirmation', () => {
     expect(newPasswordErrors('short', 'short', 10)).toEqual({ new_password: ['Use at least 10 characters.'] });

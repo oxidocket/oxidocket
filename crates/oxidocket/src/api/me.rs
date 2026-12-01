@@ -529,6 +529,17 @@ async fn create_token(
     Json(req): Json<CreateToken>,
 ) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
     require_session(&user)?;
+    // An SSO session may work while a password change is pending, but a token
+    // carries no such exemption: it would be refused on every call.
+    let pending: bool = sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+        .bind(user.id)
+        .fetch_one(&state.db)
+        .await?;
+    if pending {
+        return Err(ApiError::conflict(
+            "change your password before creating API tokens: an administrator set a temporary one",
+        ));
+    }
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
     errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));

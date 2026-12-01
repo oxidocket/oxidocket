@@ -499,4 +499,100 @@ async fn sso_sessions_skip_the_forced_password_change(pool: PgPool) {
         .assert_status(403);
     let me = app.get("/api/v1/me").session(&local).send().await;
     assert_eq!(me.json["must_change_password"], true);
+
+    // Tokens can't be minted while the change is pending (they would be
+    // blocked anyway), even from the SSO session.
+    let res = app
+        .post("/api/v1/me/tokens")
+        .session(&sso)
+        .json(json!({ "name": "ci", "scopes": ["read"] }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(
+        res.text().contains("change your password"),
+        "{}",
+        res.text()
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_toggle_must_change_and_resets_report_it(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bob = app.user("bob").await;
+    let url = format!("/api/v1/users/{}", bob.id);
+
+    let res = app
+        .patch(&url)
+        .token(&root)
+        .json(json!({ "must_change_password": true }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["must_change_password"], true);
+    let data: serde_json::Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'user.update' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(data["changes"]["must_change_password"], true);
+    let res = app
+        .patch(&url)
+        .token(&root)
+        .json(json!({ "must_change_password": false }))
+        .send()
+        .await;
+    assert_eq!(res.json["must_change_password"], false);
+
+    let res = app
+        .post(&format!("{url}/reset-password"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["must_change_password"], true);
+    let res = app
+        .post(&format!("{url}/reset-password"))
+        .token(&root)
+        .json(json!({ "new_password": "chosen by admin" }))
+        .send()
+        .await;
+    assert_eq!(res.json["must_change_password"], false);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn email_domains_are_stored_in_ascii_form(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    // Full-width letters and an internationalised domain.
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "wide", "email": "x@ＡＣＭＥ.com", "password": "long enough pass" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["email"], "x@acme.com");
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "plain", "email": "x@acme.com" }))
+        .send()
+        .await;
+    res.assert_status(422);
+    assert_eq!(res.json["errors"]["email"][0], "is already in use");
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "books", "email": "Anna@Bücher.example" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["email"], "Anna@xn--bcher-kva.example");
+    // Signing in with any spelling of the domain finds the account.
+    login(&app, "x@ａｃｍｅ.com", "long enough pass")
+        .await
+        .assert_status(200);
 }

@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         "healthcheck" => healthcheck::probe(config::listen_from_env()?).await,
-        "create-admin" => create_admin(std::env::args().nth(2)).await,
+        "create-admin" => create_admin(std::env::args().skip(2).collect()).await,
         "serve" => serve().await,
         other => {
             eprintln!(
@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
 /// of standard input. Never a command-line argument, which would end up in
 /// shell history and process listings.
 fn admin_password() -> anyhow::Result<String> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{BufRead, IsTerminal};
     if let Some(pw) = std::env::var("OXIDOCKET_ADMIN_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty())
@@ -57,16 +57,19 @@ fn admin_password() -> anyhow::Result<String> {
         return Ok(pw);
     }
     let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
-    if interactive {
-        eprint!(
-            "Password for the new administrator (shown as you type; to hide it, pipe it in              or set OXIDOCKET_ADMIN_PASSWORD): "
-        );
-        std::io::stderr().flush()?;
-    }
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line)?;
-    let pw = line.trim_end_matches(['\r', '\n']).to_owned();
+    let pw = if stdin.is_terminal() {
+        // Typed at a terminal: no echo, and asked twice to catch typos.
+        let first = rpassword::prompt_password("Password for the new administrator: ")?;
+        let again = rpassword::prompt_password("Repeat the password: ")?;
+        if first != again {
+            anyhow::bail!("the passwords don't match");
+        }
+        first
+    } else {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    };
     if pw.is_empty() {
         anyhow::bail!("no password given on standard input or in OXIDOCKET_ADMIN_PASSWORD");
     }
@@ -76,8 +79,15 @@ fn admin_password() -> anyhow::Result<String> {
 /// `oxidocket create-admin <username>`: create a local administrator, for the
 /// first account or to recover access. Runs migrations first (unless
 /// `OXIDOCKET_SKIP_MIGRATIONS=1`).
-async fn create_admin(username: Option<String>) -> anyhow::Result<()> {
-    let Some(username) = username.filter(|u| !u.trim().is_empty()) else {
+async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
+    if args.len() > 1 {
+        eprintln!(
+            "oxidocket create-admin takes only a username. Passwords are never read from the \
+             command line; if you typed one, it may now be in your shell history."
+        );
+        std::process::exit(2);
+    }
+    let Some(username) = args.into_iter().next().filter(|u| !u.trim().is_empty()) else {
         eprintln!(
             "usage: oxidocket create-admin <username>\n\
              The password is read from OXIDOCKET_ADMIN_PASSWORD or standard input, e.g.\n  \

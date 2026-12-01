@@ -230,7 +230,8 @@ async fn login(
             "username and password login is disabled; use single sign-on",
         ));
     }
-    let identifier = req.username.trim().to_lowercase();
+    // An email signs in under any spelling of its domain (stored in ASCII form).
+    let identifier = users::canonical_email(req.username.trim()).to_lowercase();
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL
         || req.password.len() > MAX_PASSWORD

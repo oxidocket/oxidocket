@@ -62,7 +62,8 @@ Create the first administrator in one of two ways:
 - Run `oxidocket create-admin <username>` against the database. The command
   reads the password from `OXIDOCKET_ADMIN_PASSWORD` or from standard input,
   never from the command line (which would leave it in shell history and
-  process listings). It applies pending migrations first, unless
+  process listings; extra arguments are refused). At a terminal it asks
+  twice without echoing what you type. It applies pending migrations first, unless
   `OXIDOCKET_SKIP_MIGRATIONS=1`:
 
   ```sh
@@ -314,8 +315,9 @@ Each address (IPv6: each /64) gets `OXIDOCKET_LOGIN_MAX_PER_USER` (10)
 signup attempts per window, successful or not. Sign-in itself does not leak:
 every failure gets the same answer, and so does a lockout. If account names
 or email addresses are sensitive for you, keep signup `off` and create
-accounts as an administrator (invite-only), or use `domains` mode so only
-your own addresses can register. `GET /instance` is public and gives the login page the
+accounts as an administrator (invite-only). `domains` mode does **not** help
+here: addresses are not verified, so anyone can type an allowed address and
+probe usernames the same way. `GET /instance` is public and gives the login page the
 name, logo, banner, signup availability and maintenance state. Every
 change is in the audit log with a before/after diff.
 

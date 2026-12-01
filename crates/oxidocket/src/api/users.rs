@@ -331,6 +331,9 @@ pub struct UpdateUser {
     pub is_admin: Option<bool>,
     /// `false` deactivates the account and signs out all of its sessions.
     pub is_active: Option<bool>,
+    /// Require (or stop requiring) a password change at the next password
+    /// sign-in.
+    pub must_change_password: Option<bool>,
 }
 
 /// Update a user. Admin only. The last active administrator cannot be
@@ -358,6 +361,7 @@ async fn update_user(
         avatar_url: req.avatar_url,
         is_admin: req.is_admin,
         is_active: req.is_active,
+        must_change_password: req.must_change_password,
     }
     .normalized()?;
     let mut tx = state.db.begin().await?;
@@ -423,6 +427,8 @@ pub struct ResetPasswordResult {
     pub generated_password: Option<String>,
     pub sessions_revoked: u64,
     pub tokens_revoked: u64,
+    /// Whether they must choose a new password at their next password sign-in.
+    pub must_change_password: bool,
 }
 
 /// Set a user's password. Admin only. Signs out all of the user's sessions,
@@ -500,6 +506,7 @@ async fn reset_password(
         generated_password: password.generated,
         sessions_revoked,
         tokens_revoked,
+        must_change_password: must_change,
     }))
 }
 
