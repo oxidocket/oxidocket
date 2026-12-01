@@ -273,21 +273,24 @@ pub async fn update(
     .execute(&mut *conn)
     .await
     .map_err(name_conflict)?;
-    // Keep resolution times consistent with the new category.
-    match (before.category, patch.category) {
-        (StatusCategory::Done, Some(c)) if c != StatusCategory::Done => {
-            sqlx::query("UPDATE issues SET resolved_at = NULL WHERE status_id = $1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
-        }
-        (b, Some(StatusCategory::Done)) if b != StatusCategory::Done => {
-            sqlx::query("UPDATE issues SET resolved_at = now() WHERE status_id = $1")
-                .bind(id)
-                .execute(&mut *conn)
-                .await?;
-        }
-        _ => {}
+    // Keep resolution times consistent with the new category, with history.
+    let was_done = before.category == StatusCategory::Done;
+    if let Some(now_done) = patch.category.map(|c| c == StatusCategory::Done)
+        && now_done != was_done
+    {
+        sqlx::query(
+            "WITH old AS (SELECT id, resolved_at FROM issues WHERE status_id = $1 FOR UPDATE),
+              upd AS (UPDATE issues i SET resolved_at = CASE WHEN $2 THEN now() END
+                        FROM old WHERE i.id = old.id
+                    RETURNING i.id, old.resolved_at AS before, i.resolved_at AS after)
+         INSERT INTO issue_history (issue_id, actor_id, field, old_value, new_value)
+         SELECT id, $3, 'resolved_at', to_jsonb(before), to_jsonb(after) FROM upd",
+        )
+        .bind(id)
+        .bind(now_done)
+        .bind(actor)
+        .execute(&mut *conn)
+        .await?;
     }
     audit_and_publish(
         conn,

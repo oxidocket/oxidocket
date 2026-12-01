@@ -121,9 +121,11 @@ can see each topic.
 every query that filters by visibility use it, so the rule lives in one place.
 
 **Ranks**: orderable things (issues; boards later) use `work::rank`:
-fixed-width base-36 strings that sort with plain string comparison. Compute a
-rank between neighbours with `rank::between`; when it returns `None`, rebalance
-the list with `rank::spread` and publish a `*.reranked` event.
+fixed-width base-36 strings that sort with plain string comparison. Implement
+`rank::RankStore` for your table and call `rank::place`: it puts an item next
+to an anchor and, when the gap is full, respaces only a small window around it.
+Publish the returned changes (other than the moved item) as a `*.reranked`
+event listing `{id, rank}` so clients patch them in place.
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients

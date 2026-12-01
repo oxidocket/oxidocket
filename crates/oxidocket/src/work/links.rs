@@ -215,6 +215,17 @@ pub async fn create(
     if this.id == other.id {
         return Err(ApiError::invalid("issue", "an issue cannot link to itself"));
     }
+    // Serialise link changes between these two issues (sorted, so two
+    // opposite requests cannot deadlock): the mutual-blocks check below
+    // would otherwise race.
+    let mut pair = [this.id, other.id];
+    pair.sort();
+    for id in pair {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
     let (stored, outgoing) = kind.stored();
     if stored == "blocks" {
         let (source_id, target_id) = if outgoing {
