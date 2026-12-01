@@ -1457,7 +1457,7 @@ async fn admins_link_and_unlink_external_identities(pool: PgPool) {
         .token(&root)
         .send()
         .await
-        .assert_status(204);
+        .assert_status(200);
     app.delete(&format!("{url}/{}", s.id))
         .token(&root)
         .send()
@@ -1592,4 +1592,186 @@ async fn migration_0202_strips_removed_linking_settings(pool: PgPool) {
         .await;
     res.assert_status(200);
     assert!(res.json["config"]["mapping"].get("link_by_email").is_none());
+}
+
+// ------------------------------------------------------ lock-out guards ----
+
+async fn link(
+    app: &TestApp,
+    by: &TestUser,
+    user: Uuid,
+    provider: Uuid,
+    subject: &str,
+) -> TestResponse {
+    app.post(&format!("/api/v1/admin/users/{user}/identities"))
+        .token(by)
+        .json(json!({ "provider_id": provider, "subject": subject }))
+        .send()
+        .await
+}
+
+async fn clear_password(app: &TestApp, user: Uuid) {
+    sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1")
+        .bind(user)
+        .execute(app.db())
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_cannot_link_their_own_account(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let carol = app.admin("carol").await;
+    let _other = app.admin("other").await;
+    let s = saml_provider(&app, &carol, default_mapping()).await;
+    let res = link(&app, &carol, carol.id, s.id, "carol-typo").await;
+    res.assert_status(422);
+    assert!(
+        res.text().contains("ask another administrator"),
+        "{}",
+        res.text()
+    );
+    // Nothing changed: she can still use her token and password.
+    app.get(PROVIDERS)
+        .token(&carol)
+        .send()
+        .await
+        .assert_status(200);
+    let has_password: bool =
+        sqlx::query_scalar("SELECT password_hash IS NOT NULL FROM users WHERE id = $1")
+            .bind(carol.id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert!(has_password);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn linking_the_last_admin_who_can_sign_in_is_refused(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let boss = app.admin("boss").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    // boss has no password, so root is the only admin who can sign in.
+    clear_password(&app, boss.id).await;
+    let res = link(&app, &boss, root.id, s.id, "root-idp").await;
+    res.assert_status(409);
+    assert!(res.text().contains("no administrator"), "{}", res.text());
+    app.get(PROVIDERS)
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+
+    // With another admin able to sign in, the link is allowed.
+    let third = app.admin("third").await;
+    link(&app, &third, root.id, s.id, "root-idp")
+        .await
+        .assert_status(201);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unlinking_reports_the_remaining_sign_in_method(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    link(&app, &root, alice.id, s.id, "alice-idp")
+        .await
+        .assert_status(201);
+    let res = app
+        .delete(&format!(
+            "/api/v1/admin/users/{}/identities/{}",
+            alice.id, s.id
+        ))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["sign_in_method"], "none");
+    assert!(res.json["message"].as_str().unwrap().contains("reset"));
+
+    // Unlinking the only admin who can sign in is refused.
+    let boss = app.admin("boss").await;
+    link(&app, &root, boss.id, s.id, "boss-idp")
+        .await
+        .assert_status(201);
+    clear_password(&app, root.id).await; // now only boss (via SSO) can sign in
+    let res = app
+        .delete(&format!(
+            "/api/v1/admin/users/{}/identities/{}",
+            boss.id, s.id
+        ))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(409);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn provider_impact_and_lockout_guard(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    link(&app, &root, alice.id, s.id, "alice-idp")
+        .await
+        .assert_status(201);
+
+    let url = format!("{PROVIDERS}/{}", s.id);
+    let res = app.get(&format!("{url}/impact")).token(&root).send().await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json,
+        json!({ "affected_users": 1, "affected_admins": 0, "locks_out_all_admins": false })
+    );
+    app.get(&format!("{url}/impact"))
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(401); // alice's token was revoked by the link
+
+    let res = app
+        .patch(&url)
+        .token(&root)
+        .json(json!({ "enabled": false }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["affected_users"], 1);
+    app.patch(&url)
+        .token(&root)
+        .json(json!({ "enabled": true }))
+        .send()
+        .await
+        .assert_status(200);
+
+    // Only boss can sign in (through this provider; local login is off):
+    // disabling or deleting the provider would lock every admin out.
+    let boss = app.admin("boss").await;
+    link(&app, &root, boss.id, s.id, "boss-idp")
+        .await
+        .assert_status(201);
+    app.patch("/api/v1/admin/auth-settings")
+        .token(&root)
+        .json(json!({ "local_login_enabled": false }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = app.get(&format!("{url}/impact")).token(&root).send().await;
+    assert_eq!(res.json["locks_out_all_admins"], true);
+    assert_eq!(res.json["affected_admins"], 1);
+    let res = app
+        .patch(&url)
+        .token(&root)
+        .json(json!({ "enabled": false }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(res.text().contains("administrator"), "{}", res.text());
+    app.delete(&url)
+        .token(&root)
+        .send()
+        .await
+        .assert_status(409);
 }
