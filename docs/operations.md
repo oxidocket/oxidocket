@@ -421,6 +421,12 @@ marker still matches the current hash, so a reset in between invalidates
 it. A cookie without the marker (stolen, or created any other way) must give
 the current password like any other change.
 
+Accepted residual risk: someone who steals the session cookie within those
+5 minutes can set the password before the person does, exactly as they could
+by reading the temporary password over their shoulder. The change is audited
+as `user.password_change` with `"current_password": "session"`; if that
+happens, reset the password again and the account's sessions are revoked.
+
 Sign-ins also re-check the password under a row lock when they create the
 session. A sign-in with an old password that was already in flight when an
 administrator reset it gets no session, and a password change only applies
