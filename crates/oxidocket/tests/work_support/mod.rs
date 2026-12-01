@@ -1,7 +1,16 @@
 //! Shared fixtures for the work-tracking tests: a project with one user per role.
 #![allow(dead_code)]
 
+use std::time::Duration;
+
+use axum::{
+    body::Body,
+    http::{Request, header},
+};
+use http_body_util::BodyExt;
+use oxidocket::coord::events::Event;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use crate::common::{TestApp, TestUser};
 
@@ -127,4 +136,105 @@ pub fn assert_invalid(res: &crate::common::TestResponse, field: &str) {
         "expected a validation error on {field}: {}",
         res.text()
     );
+}
+
+// ------------------------------------------------------------------- realtime
+
+/// Reads `event:`/`data:` blocks from a streaming SSE body.
+pub struct SseReader {
+    body: Body,
+    buf: String,
+}
+
+impl SseReader {
+    /// Whether the stream ends (within a few seconds) with no further events.
+    pub async fn ended(&mut self) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), self.body.frame()).await,
+            Ok(None)
+        ) && !self.buf.contains("data: ")
+    }
+
+    /// The next event as (kind, data), skipping heartbeat comments.
+    pub async fn next(&mut self) -> (String, Value) {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                let mut kind = String::from("message");
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(k) = line.strip_prefix("event: ") {
+                        k.clone_into(&mut kind);
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data.push_str(d);
+                    }
+                }
+                if data.is_empty() {
+                    continue; // comment-only block (heartbeat)
+                }
+                return (kind, serde_json::from_str(&data).expect("json data"));
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.body.frame())
+                .await
+                .expect("timed out waiting for an SSE event")
+                .expect("stream ended")
+                .expect("body error");
+            if let Ok(bytes) = frame.into_data() {
+                self.buf
+                    .push_str(std::str::from_utf8(&bytes).expect("utf-8"));
+            }
+        }
+    }
+}
+
+/// Open `GET /events/stream`; returns (status, reader, content type).
+pub async fn open(
+    app: &TestApp,
+    user: Option<&TestUser>,
+    topics: &str,
+) -> (u16, SseReader, String) {
+    let mut req = Request::get(format!("/api/v1/events/stream?topics={topics}"));
+    if let Some(u) = user {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {}", u.token));
+    }
+    let res = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::empty()).expect("request"))
+        .await
+        .expect("infallible");
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().expect("ascii").to_owned())
+        .unwrap_or_default();
+    (
+        status,
+        SseReader {
+            body: res.into_body(),
+            buf: String::new(),
+        },
+        content_type,
+    )
+}
+
+/// Start the NOTIFY listener and wait until it relays events.
+pub async fn listen(app: &TestApp) {
+    app.state.events.spawn_listener(app.db().clone());
+    let mut rx = app.state.events.subscribe();
+    let probe = Event::new("probe:0", "probe", json!({}));
+    for _ in 0..100 {
+        app.state
+            .events
+            .publish(app.db(), &probe)
+            .await
+            .expect("publish");
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && ev.kind == "probe"
+        {
+            return;
+        }
+    }
+    panic!("event listener did not start");
 }

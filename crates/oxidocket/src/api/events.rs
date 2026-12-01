@@ -5,7 +5,7 @@
 //! behind (its broadcast buffer overflowed) gets a `resync` event and should
 //! refetch what it shows. A comment heartbeat is sent after 15s of silence.
 
-use std::{collections::HashSet, convert::Infallible, time::Duration};
+use std::{collections::HashSet, convert::Infallible, sync::LazyLock, time::Duration};
 
 use axum::{
     extract::State,
@@ -15,7 +15,10 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    watch,
+};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -102,8 +105,18 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
     SseEvent::default().event(kind).data(data.to_string())
 }
 
+/// Flipped once when the process starts shutting down, so open streams end
+/// (clients reconnect to another pod) instead of holding up graceful shutdown.
+static SHUTDOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+
+/// End every open event stream with a `shutdown` event. Call on SIGTERM.
+pub fn begin_shutdown() {
+    SHUTDOWN.send_replace(true);
+}
+
 struct Subscription {
     rx: broadcast::Receiver<Event>,
+    shutdown: watch::Receiver<bool>,
     topics: HashSet<String>,
     parsed: Vec<(String, Uuid)>,
     db: PgPool,
@@ -117,28 +130,36 @@ impl Subscription {
         if self.done {
             return None;
         }
+        if *self.shutdown.borrow_and_update() {
+            self.done = true;
+            return Some((Ok(sse_event("shutdown", &json!({}))), self));
+        }
         loop {
             tokio::select! {
-                msg = self.rx.recv() => match msg {
-                    Ok(ev) if self.topics.contains(&ev.topic) => {
-                        let data = serde_json::to_value(&ev).unwrap_or_default();
-                        return Some((Ok(sse_event(&ev.kind, &data)), self));
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(missed)) => {
-                        let data = json!({ "missed": missed });
-                        return Some((Ok(sse_event("resync", &data)), self));
-                    }
-                    Err(RecvError::Closed) => return None,
-                },
-                _ = self.recheck.tick() => {
-                    if let Err(e) = authorize_all(&self.db, &self.user, &self.parsed).await {
-                        self.done = true;
-                        let data = json!({ "reason": e.to_string() });
-                        return Some((Ok(sse_event("revoked", &data)), self));
+            _ = self.shutdown.changed() => {
+                self.done = true;
+                return Some((Ok(sse_event("shutdown", &json!({}))), self));
+            }
+                    msg = self.rx.recv() => match msg {
+                        Ok(ev) if self.topics.contains(&ev.topic) => {
+                            let data = serde_json::to_value(&ev).unwrap_or_default();
+                            return Some((Ok(sse_event(&ev.kind, &data)), self));
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(missed)) => {
+                            let data = json!({ "missed": missed });
+                            return Some((Ok(sse_event("resync", &data)), self));
+                        }
+                        Err(RecvError::Closed) => return None,
+                    },
+                    _ = self.recheck.tick() => {
+                        if let Err(e) = authorize_all(&self.db, &self.user, &self.parsed).await {
+                            self.done = true;
+                            let data = json!({ "reason": e.to_string() });
+                            return Some((Ok(sse_event("revoked", &data)), self));
+                        }
                     }
                 }
-            }
         }
     }
 }
@@ -146,7 +167,8 @@ impl Subscription {
 /// Subscribe to realtime events (`text/event-stream`). Each message is
 /// `event: <kind>` with `data: <Event JSON>`. The first message is `ready`;
 /// `resync` means events were dropped and the client should refetch;
-/// `revoked` means access was lost and the stream ends.
+/// `revoked` means access was lost and `shutdown` that the server is
+/// stopping; both end the stream (reconnect after `shutdown`).
 #[utoipa::path(
     get, path = "/events/stream", tag = "events", operation_id = "streamEvents",
     params(StreamParams),
@@ -170,6 +192,7 @@ async fn stream_events(
     recheck.reset(); // the first tick would fire immediately
     let sub = Subscription {
         rx,
+        shutdown: SHUTDOWN.subscribe(),
         topics,
         parsed,
         db: state.db.clone(),

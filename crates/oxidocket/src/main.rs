@@ -87,4 +87,5 @@ async fn shutdown_signal() {
     let term = std::future::pending::<()>();
     tokio::select! { () = ctrl_c => {}, () = term => {} }
     tracing::info!("shutdown signal received, draining connections");
+    oxidocket::api::events::begin_shutdown();
 }
