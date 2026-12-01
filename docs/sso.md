@@ -46,7 +46,7 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | Method and path | |
 |---|---|
 | `GET /admin/auth-providers` | list |
-| `POST /admin/auth-providers` | create `{id?, kind, name, enabled?, position?, config, secrets?}`. `id` (any UUID) lets you register the URLs at the IdP before saving; 409 if taken. The admin UI creates providers off and offers to turn them on after a passing test. Config errors are per field (`config.issuer_url: is required`). |
+| `POST /admin/auth-providers` | create `{id?, kind, name, enabled?, position?, config, secrets?}`. `id` (any UUID) lets you register the URLs at the IdP before saving; 409 if taken. `enabled` defaults to **false**: a new provider is off (not on the sign-in page) until you turn it on; the admin UI offers that after a passing test. Config errors are per field (`config.issuer_url: is required`). |
 | `GET /admin/auth-providers/urls?kind=&id=&sp_entity_id=` | the redirect URI / ACS URL / SP metadata URL a provider created with `id` will have (nothing is stored) |
 | `GET/PATCH/DELETE /admin/auth-providers/{id}` | `config` replaces the whole configuration. In `secrets`, a string sets a value, `null` clears it, and names you leave out keep their current value. |
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message, detail?}`: on failure `message` is a short plain cause ("Couldn't reach … (connection refused).") and `detail` the technical error chain |
@@ -188,13 +188,14 @@ generic one as `/auth/login`.
 1. At the IdP, create a confidential client with the authorization code flow.
    Register the redirect URI shown as `callback_url`:
    `https://oxidocket.example.com/api/v1/auth/oidc/<provider id>/callback`.
-   You only know the provider id after creating the provider, so create it
-   disabled first, register the URI at the IdP, then enable it.
+   Pick the provider id up front (send it as `id` when creating; the admin
+   UI does this and shows the URI before saving), or create the provider
+   first: it starts off, so register the URI, test it, then turn it on.
 2. Create the provider:
 
 ```json
 {
-  "kind": "oidc", "name": "Keycloak", "enabled": false,
+  "kind": "oidc", "name": "Keycloak",
   "config": {
     "issuer_url": "https://sso.example.com/realms/acme",
     "client_id": "oxidocket",
@@ -219,7 +220,7 @@ ID token. In Keycloak, add a *Group Membership* mapper with
 
 ```json
 {
-  "kind": "saml", "name": "Corporate SSO", "enabled": false,
+  "kind": "saml", "name": "Corporate SSO",
   "config": {
     "idp_entity_id": "https://sso.example.com/realms/acme",
     "idp_sso_url": "https://sso.example.com/realms/acme/protocol/saml",

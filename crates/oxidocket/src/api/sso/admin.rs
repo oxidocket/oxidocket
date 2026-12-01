@@ -102,7 +102,8 @@ pub struct CreateAuthProvider {
     pub id: Option<Uuid>,
     pub kind: ProviderKind,
     pub name: String,
-    #[serde(default = "yes")]
+    /// Off unless set: test a provider before offering it on the sign-in page.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub position: i32,
@@ -113,10 +114,6 @@ pub struct CreateAuthProvider {
     /// `client_secret`, SAML `sp_private_key` (PEM).
     #[serde(default)]
     pub secrets: BTreeMap<String, Option<String>>,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// Update an identity provider. `config` replaces the whole configuration;

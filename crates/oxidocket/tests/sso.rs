@@ -28,7 +28,11 @@ fn ldap_body(name: &str) -> Value {
     })
 }
 
-async fn create(app: &TestApp, admin: &TestUser, body: Value) -> TestResponse {
+/// Create a provider, on unless the body says otherwise (the API default is off).
+async fn create(app: &TestApp, admin: &TestUser, mut body: Value) -> TestResponse {
+    if let Some(map) = body.as_object_mut() {
+        map.entry("enabled").or_insert(json!(true));
+    }
     app.post(PROVIDERS).token(admin).json(body).send().await
 }
 
@@ -2038,5 +2042,26 @@ async fn test_results_explain_failures_plainly(pool: PgPool) {
     assert_eq!(
         res.json["message"],
         "Couldn't reach ldap://127.0.0.1:1 (connection refused)."
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn providers_are_created_off_by_default(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post(PROVIDERS)
+        .token(&root)
+        .json(ldap_body("Untested"))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["enabled"], false);
+    let listed = app.get("/api/v1/auth/providers").send().await;
+    listed.assert_status(200);
+    assert!(
+        !listed.json.to_string().contains("Untested"),
+        "an untested provider must not be offered: {}",
+        listed.json
     );
 }
