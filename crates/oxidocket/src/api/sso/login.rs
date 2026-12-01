@@ -555,12 +555,7 @@ async fn complete(
     jar: CookieJar,
     Form(form): Form<CompleteForm>,
 ) -> ApiResult<Response> {
-    // Browsers send Origin on form POSTs; refuse anything not from our own page.
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && origin.trim_end_matches('/') != public_origin(&state.config.public_url)
-    {
-        return Err(ApiError::forbidden("cross-origin login completion refused"));
-    }
+    require_same_origin(&state, &headers)?;
     let ticket = match flow::redeem_ticket(
         &state.db,
         &state.config,
@@ -584,6 +579,41 @@ async fn complete(
     .await?;
     let jar = jar.add(flow::clear_cookie(&state.config, &form.b));
     Ok((jar, Redirect::to(&ticket.return_to)).into_response())
+}
+
+/// Browsers send Origin on form POSTs; refuse anything not from our own page.
+fn require_same_origin(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) if origin.trim_end_matches('/') != public_origin(&state.config.public_url) => {
+            Err(ApiError::forbidden("cross-origin login completion refused"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// SAML login, cancelled on the confirmation page ("that is not me"): the
+/// ticket is deleted if this browser started the login, the flow cookie is
+/// cleared, and the browser goes back to the login page.
+#[utoipa::path(
+    post, path = "/auth/sso/cancel", tag = TAG, operation_id = "cancelSsoLogin",
+    security(()),
+    request_body(content = CompleteForm, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 303, description = "Redirect to /login"),
+        (status = 403, body = Problem, description = "Cross-origin request"),
+    )
+)]
+async fn cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Form(form): Form<CompleteForm>,
+) -> ApiResult<Response> {
+    require_same_origin(&state, &headers)?;
+    // Another browser's cancel is a no-op: the ticket stays with its owner.
+    let _ = flow::cancel_ticket(&state.db, &state.config, &form.ticket, &form.b, &headers).await;
+    let jar = jar.add(flow::clear_cookie(&state.config, &form.b));
+    Ok((jar, Redirect::to(LOGIN_PAGE)).into_response())
 }
 
 /// `scheme://host[:port]` of the public URL.
@@ -630,4 +660,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(saml_acs))
         .routes(routes!(saml_metadata))
         .routes(routes!(confirm, complete))
+        .routes(routes!(cancel))
 }

@@ -393,6 +393,33 @@ pub async fn redeem_ticket(
     ticket_in_browser(db, config, ticket, tag, headers, true).await
 }
 
+/// Cancel a login in the browser that started it: the ticket is deleted only
+/// when the flow cookie matches (another browser cannot cancel it).
+pub async fn cancel_ticket(
+    db: &PgPool,
+    config: &Config,
+    ticket: &str,
+    tag: &str,
+    headers: &HeaderMap,
+) -> Result<(), FlowError> {
+    ticket_in_browser(db, config, ticket, tag, headers, true)
+        .await
+        .map(|_| ())
+}
+
+async fn delete_ticket(db: &PgPool, ticket: &str) -> Result<bool, FlowError> {
+    let deleted =
+        sqlx::query("DELETE FROM sso_flows WHERE state_hash = $1 AND user_id IS NOT NULL")
+            .bind(token::hash(ticket))
+            .execute(db)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "failed to use SSO ticket");
+                FlowError::Expired
+            })?;
+    Ok(deleted.rows_affected() == 1)
+}
+
 async fn ticket_in_browser(
     db: &PgPool,
     config: &Config,
@@ -401,22 +428,19 @@ async fn ticket_in_browser(
     headers: &HeaderMap,
     consume: bool,
 ) -> Result<Ticket, FlowError> {
-    let sql = if consume {
-        "DELETE FROM sso_flows
-          WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()
-      RETURNING provider_id, user_id, browser_hash"
-    } else {
+    // Check the binding *before* using the ticket up: a request from another
+    // browser must not be able to burn a victim's ticket.
+    let row: Option<TicketRow> = sqlx::query_as(
         "SELECT provider_id, user_id, browser_hash FROM sso_flows
-          WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()"
-    };
-    let row: Option<TicketRow> = sqlx::query_as(sql)
-        .bind(token::hash(ticket))
-        .fetch_optional(db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to load SSO ticket");
-            FlowError::Expired
-        })?;
+          WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()",
+    )
+    .bind(token::hash(ticket))
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "failed to load SSO ticket");
+        FlowError::Expired
+    })?;
     let row = row.ok_or(FlowError::Expired)?;
     // The flow cookie must hold the very RelayState the ticket was issued for.
     let key = key(config)?;
@@ -433,6 +457,11 @@ async fn ticket_in_browser(
         .ok_or(FlowError::WrongBrowser)?;
     if flow.provider_id != row.provider_id || token::hash(&flow.state) != row.browser_hash {
         return Err(FlowError::WrongBrowser);
+    }
+    // Single use: of two concurrent requests from the right browser, only the
+    // one whose DELETE removes the row proceeds.
+    if consume && !delete_ticket(db, ticket).await? {
+        return Err(FlowError::Expired);
     }
     Ok(Ticket {
         provider_id: row.provider_id,
