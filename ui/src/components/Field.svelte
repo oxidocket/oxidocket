@@ -9,7 +9,10 @@
    */
   let { label, hint, error, id = `f-${uid}`, required = false, optional = false, hideLabel = false, class: cls = '', children } = $props();
 
-  const message = $derived(Array.isArray(error) ? error.join(' ') : error);
+  // The API phrases field errors as fragments ("is already in use"); make
+  // them sentences that name the field.
+  const sentence = (m) => (label && /^[a-z]/.test(m) ? `${label} ${m}${/[.!?]$/.test(m) ? '' : '.'}` : m);
+  const message = $derived((Array.isArray(error) ? error : error ? [error] : []).map(sentence).join(' '));
   const describedby = $derived([hint && `${id}-hint`, message && `${id}-err`].filter(Boolean).join(' ') || undefined);
 </script>
 
@@ -31,6 +34,7 @@
 <style>
   .field {
     display: grid;
+    align-content: start;
     gap: var(--space-1-5);
     min-width: 0;
   }

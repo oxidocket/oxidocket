@@ -150,8 +150,6 @@
     <footer>
       <span><Kbd keys="arrowup" subtle /><Kbd keys="arrowdown" subtle /> to move</span>
       <span><Kbd keys="enter" subtle /> to run</span>
-      <span class="grow"></span>
-      <span><Kbd keys="?" subtle /> all shortcuts</span>
     </footer>
   </div>
 </Dialog>
@@ -258,9 +256,6 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-  }
-  .grow {
-    flex: 1;
   }
   @media (max-width: 560px) {
     footer {

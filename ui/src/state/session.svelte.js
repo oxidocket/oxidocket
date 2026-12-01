@@ -86,7 +86,7 @@ export function updateUser(me) {
   adopt({ preferences: session.prefs, ...me });
 }
 
-onThemePersist((pref) => savePrefs({ theme: pref }));
+onThemePersist((pref) => savePrefs({ theme: pref, picked_theme: true }));
 
 // A 401 on an authenticated call means the session ended (expired, revoked or
 // signed out elsewhere). Drop to the sign-in screen, remembering where we were.

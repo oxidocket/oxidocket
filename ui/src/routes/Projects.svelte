@@ -10,6 +10,7 @@
   import CreateProjectDialog from './projects/CreateProjectDialog.svelte';
   import { filterList } from '../lib/fuzzy.js';
   import { relativeTime } from '../lib/format.js';
+  import { ROLE_LABEL, visibilityOf } from '../lib/projects.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { ui } from '../state/ui.svelte.js';
@@ -18,8 +19,6 @@
   let showArchived = $state(false);
   let creating = $state(false);
 
-  const VISIBILITY = { private: { label: 'Members', icon: 'lock' }, internal: { label: 'Signed-in users', icon: 'user' }, public: { label: 'Public', icon: 'globe' } };
-  const ROLE = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
 
   // Open the create dialog when asked from the palette, a shortcut or Home.
   $effect(() => {
@@ -112,7 +111,7 @@
             {/each}
           {:else}
             {#each visible as p (p.id)}
-              {@const vis = VISIBILITY[p.visibility] ?? VISIBILITY.private}
+              {@const vis = visibilityOf(p.visibility)}
               <tr onclick={(e) => onRowClick(e, p)} class:archived={p.is_archived}>
                 <td>
                   <div class="name-cell">
@@ -128,8 +127,8 @@
                 <td class="c-lead">
                   {#if p.lead}<span class="lead"><Avatar user={p.lead} size={22} decorative />{p.lead.display_name || p.lead.username}</span>{:else}<span class="muted">No lead</span>{/if}
                 </td>
-                <td class="c-vis"><span class="vis"><Icon name={vis.icon} size={14} />{vis.label}</span></td>
-                <td class="c-role">{#if p.my_role}<Badge tone={p.my_role === 'admin' ? 'accent' : 'neutral'}>{ROLE[p.my_role] ?? p.my_role}</Badge>{/if}</td>
+                <td class="c-vis"><span class="vis"><Icon name={vis.icon} size={14} />{vis.short}</span></td>
+                <td class="c-role">{#if p.my_role}<Badge tone={p.my_role === 'admin' ? 'accent' : 'neutral'}>{ROLE_LABEL[p.my_role] ?? p.my_role}</Badge>{/if}</td>
                 <td class="c-upd muted">{relativeTime(p.updated_at)}</td>
               </tr>
             {:else}

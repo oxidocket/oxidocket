@@ -1,7 +1,6 @@
 <script>
   import Icon from '../../components/Icon.svelte';
   import { theme, setTheme, THEME_META } from '../../state/theme.svelte.js';
-  import { savePrefs } from '../../state/session.svelte.js';
 
   const DESCRIPTIONS = {
     dark: 'The default. Easy on the eyes, and light attracts bugs.',
@@ -9,10 +8,6 @@
     system: 'Follows your operating system, switching automatically.',
   };
 
-  function choose(pref) {
-    setTheme(pref);
-    savePrefs({ picked_theme: true });
-  }
 </script>
 
 {#snippet mini(t)}
@@ -41,7 +36,7 @@
   <div class="options" role="radiogroup" aria-labelledby="appearance-title">
     {#each Object.entries(THEME_META) as [pref, m] (pref)}
       <label class="option" class:on={theme.pref === pref}>
-        <input type="radio" name="theme" value={pref} checked={theme.pref === pref} onchange={() => choose(pref)} />
+        <input type="radio" name="theme" value={pref} checked={theme.pref === pref} onchange={() => setTheme(pref)} />
         <div class="preview">
           {#if pref === 'system'}
             <div class="split">{@render mini('dark')}{@render mini('light')}</div>

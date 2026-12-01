@@ -6,6 +6,7 @@
   import Select from '../../components/Select.svelte';
   import { ApiError } from '../../lib/api.js';
   import { focusFirstInvalid } from '../../lib/forms.js';
+  import { VISIBILITY } from '../../lib/projects.js';
   import { createProject } from '../../state/projects.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
@@ -92,11 +93,7 @@
         label="Who can see it"
         bind:value={visibility}
         error={errors.visibility}
-        options={[
-          { value: 'private', label: 'Members only' },
-          { value: 'internal', label: 'Everyone signed in' },
-          { value: 'public', label: 'Anyone with the link' },
-        ]}
+        options={Object.entries(VISIBILITY).map(([value, v]) => ({ value, label: v.label }))}
       />
       <fieldset class="colors">
         <legend>Colour</legend>

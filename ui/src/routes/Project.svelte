@@ -8,6 +8,7 @@
   import ProjectSwatch from '../components/ProjectSwatch.svelte';
   import { api, ApiError } from '../lib/api.js';
   import { formatDate, relativeTime } from '../lib/format.js';
+  import { visibilityOf } from '../lib/projects.js';
 
   /** Project overview. The work-tracking team builds issues, boards and sprints on top of this. */
   /** @type {{ params: { key: string } }} */
@@ -35,7 +36,6 @@
     return () => ctrl.abort();
   });
 
-  const VIS = { private: 'Members only', internal: 'Everyone signed in', public: 'Anyone with the link' };
 </script>
 
 <div class="page">
@@ -82,7 +82,7 @@
           <dt>Lead</dt>
           <dd>{#if project.lead}<span class="lead"><Avatar user={project.lead} size={22} decorative />{project.lead.display_name || project.lead.username}</span>{:else}No lead{/if}</dd>
           <dt>Visible to</dt>
-          <dd>{VIS[project.visibility] ?? project.visibility}</dd>
+          <dd>{visibilityOf(project.visibility).label}</dd>
           {#if project.my_role}<dt>Your role</dt><dd class="cap">{project.my_role}</dd>{/if}
           <dt>Created</dt>
           <dd>{formatDate(project.created_at)}</dd>

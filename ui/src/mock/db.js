@@ -61,7 +61,7 @@ function seed(scenario) {
           project('PLAT', 'Platform', 'Kubernetes, CI and the paved road.', linus, '#4f8fd8', { visibility: 'internal', my_role: 'member' }),
           project('PAY', 'Payments', 'Checkout, billing and invoicing.', grace, '#d9894a', { my_role: 'member' }),
           project('MOB', 'Mobile', 'iOS and Android apps.', margaret, '#9a6fe0', { my_role: 'viewer', updated_at: ago(12) }),
-          project('DOCS', 'Documentation', 'Guides, API reference and the handbook.', ken, '#d4b13f', { visibility: 'public' }),
+          project('DOCS', 'Documentation', 'Guides, API reference and the handbook.', ken, '#d4b13f', { visibility: 'internal' }),
           project('SEC', 'Security', 'Audits, pentest findings and hardening.', ada, '#d9594f'),
         ];
   return {

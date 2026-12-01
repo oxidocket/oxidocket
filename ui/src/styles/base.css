@@ -31,6 +31,20 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Reduced motion: keep state changes, drop movement. Duration tokens are
+   already ~0 (tokens.css); this also catches looping keyframes. Spinners stay
+   (slowed in Spinner.svelte) because they convey ongoing work. */
+@media (prefers-reduced-motion: reduce) {
+  *:not(.spinner),
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Theme switches cross-fade surfaces rather than snapping. */
 html.theme-transition,
 html.theme-transition *,

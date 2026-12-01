@@ -114,7 +114,7 @@
     </Button>
   </div>
   <p class="note muted">
-    {#if missing.length}Fill in {missing.join(', ')} to send.{:else if confirmDestructive}This changes real data as you. Click again to confirm.{:else}Runs against this server as you. <Kbd keys="mod+enter" subtle /> sends from the body.{/if}
+    {#if missing.length}Fill in {missing.join(', ')} to send.{:else if confirmDestructive}This changes real data as you. Click again to confirm.{:else}Runs against this server as you.{#if bodySchema} <Kbd keys="mod+enter" subtle /> sends from the body.{/if}{/if}
   </p>
 
   {#if response}

@@ -1,6 +1,7 @@
 <script>
   // Accessible dropdown menu (WAI-ARIA menu button pattern): arrow keys,
   // Home/End, type-ahead, Escape returns focus to the trigger.
+  import { tick } from 'svelte';
   import Icon from './Icon.svelte';
   import Kbd from './Kbd.svelte';
   import { place, viewport } from '../lib/position.js';
@@ -16,6 +17,7 @@
   let { items, placement = 'bottom-end', label, triggerClass = '', trigger, header, width = 228 } = $props();
 
   let open = $state(false);
+  let placed = $state(false);
   let pos = $state({ top: 0, left: 0, placement: 'bottom-end' });
   /** @type {HTMLButtonElement} */ let btn;
   /** @type {HTMLDivElement} */ let menu = $state();
@@ -29,12 +31,17 @@
   const current = () => [...(menu?.querySelectorAll('[role^="menuitem"]:not([aria-disabled="true"])') ?? [])].indexOf(document.activeElement);
 
   async function show(focusLast = false) {
+    placed = false;
     open = true;
-    await Promise.resolve();
+    await tick();
+    // The top layer escapes any ancestor that would otherwise become the
+    // containing block for position: fixed (filters, transforms, backdrop-filter).
+    menu?.showPopover?.();
     requestAnimationFrame(() => {
       if (!menu) return;
       pos = place(btn.getBoundingClientRect(), { width: menu.offsetWidth, height: menu.offsetHeight }, placement, viewport());
-      focusAt(focusLast ? -1 : 0);
+      placed = true;
+      tick().then(() => focusAt(focusLast ? -1 : 0));
     });
   }
   function hide(returnFocus = true) {
@@ -105,11 +112,13 @@
     id="{uid}-menu"
     class="menu"
     role="menu"
+    popover="manual"
     tabindex="-1"
     aria-label={label}
     style:top="{pos.top}px"
     style:left="{pos.left}px"
     style:width="{width}px"
+    style:visibility={placed ? null : 'hidden'}
     data-placement={pos.placement}
     onkeydown={onMenuKey}
   >
@@ -165,6 +174,10 @@
   }
   .menu {
     position: fixed;
+    inset: auto;
+    margin: 0;
+    overflow: visible;
+    color: var(--text);
     z-index: var(--z-popover);
     padding: var(--space-1);
     background: var(--overlay);

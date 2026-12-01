@@ -96,11 +96,12 @@ const routes = [
     method: 'POST', path: '/me/password', tag: 'me', op: 'changePassword', summary: 'Change your password. Signs out your other sessions.', body: 'ChangePassword', status: 204,
     handler: ({ db, user, body }) => {
       const errors = {};
-      if (body.current_password !== user.password) errors.current_password = ['That is not your current password.'];
+      if (body.current_password !== user.password) errors.current_password = ['is incorrect'];
       if ((body.new_password ?? '').length < 12) errors.new_password = ['Use at least 12 characters.'];
       if (Object.keys(errors).length) throw invalid(errors);
       user.password = body.new_password;
       db.sessions = db.sessions.filter((s) => s.user_id !== user.id || s.current);
+      if (body.revoke_tokens) db.tokens = db.tokens.filter((t) => t.user_id !== user.id);
     },
   },
   { method: 'GET', path: '/me/tokens', tag: 'tokens', op: 'listTokens', summary: 'Your personal access tokens.', response: 'ApiToken[]', handler: ({ db, user }) => db.tokens.filter((t) => t.user_id === user.id).map(stripOwner) },
@@ -153,7 +154,7 @@ const routes = [
       const errors = {};
       const key = (body.key ?? '').trim();
       if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) errors.key = ['Use 2–10 capital letters or digits, starting with a letter.'];
-      else if (db.projects.some((p) => p.key === key)) errors.key = [`${key} is already used by another project.`];
+      else if (db.projects.some((p) => p.key === key)) errors.key = ['is already in use'];
       if (!body.name?.trim()) errors.name = ['Enter a project name.'];
       if (Object.keys(errors).length) throw invalid(errors);
       const at = new Date().toISOString();

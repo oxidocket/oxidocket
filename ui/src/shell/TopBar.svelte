@@ -46,7 +46,7 @@
     </nav>
   </div>
 
-  <button class="search" type="button" onclick={() => (ui.paletteOpen = true)} aria-keyshortcuts="Control+K Meta+K">
+  <button class="search" type="button" onclick={() => (ui.paletteOpen = true)} aria-label="Search or jump to" aria-keyshortcuts="Control+K Meta+K">
     <Icon name="search" size={16} />
     <span class="search-text">Search or jump to…</span>
     <Kbd keys="mod+k" subtle />

@@ -18,6 +18,7 @@
   let current = $state('');
   let next = $state('');
   let confirm = $state('');
+  let revokeTokens = $state(false);
   let errors = $state({});
   let busy = $state(false);
 
@@ -38,16 +39,17 @@
     if (Object.keys(errors).length) return focusFirstInvalid(formEl);
     busy = true;
     try {
-      await api.post('/me/password', { current_password: current, new_password: next });
+      // auth: false so a rejected current password (401/403) isn't mistaken
+      // for an expired session and doesn't sign the user out.
+      await api.post('/me/password', { current_password: current, new_password: next, revoke_tokens: revokeTokens }, { auth: false });
       current = next = confirm = '';
       toast.success('Password changed. Your other sessions were signed out.');
       loadSessions();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) {
-        errors = err.fieldErrors;
+      if (err instanceof ApiError && [401, 403, 422].includes(err.status)) {
+        errors = err.status === 422 ? err.fieldErrors : { current_password: ['That is not your current password.'] };
         focusFirstInvalid(formEl);
-      }
-      else toast.error(err.message);
+      } else toast.error(err.message);
     } finally {
       busy = false;
     }
@@ -103,6 +105,7 @@
           {/if}
         </div>
         <Input label="Confirm new password" type="password" bind:value={confirm} error={errors.confirm} autocomplete="new-password" />
+        <label class="check span"><input type="checkbox" bind:checked={revokeTokens} /> Also revoke all my API tokens</label>
       </div>
       <div class="actions">
         <Button variant="primary" type="submit" loading={busy}>Change password</Button>
@@ -159,6 +162,18 @@
   .grid :global(.span) {
     grid-column: 1 / -1;
     max-width: calc(50% - var(--space-2));
+  }
+  .check {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    cursor: pointer;
+    width: fit-content;
+  }
+  .check input {
+    accent-color: var(--accent-solid);
   }
   .strength {
     display: flex;
