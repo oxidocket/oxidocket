@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, progressPercent } from './jobs.js';
+import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './jobs.js';
 import { apiParams, parseFilters } from './filters.js';
 
 describe('job actions', () => {
@@ -10,24 +10,26 @@ describe('job actions', () => {
 });
 
 describe('jobKind', () => {
-  it('uses the server’s words for the kind, else the kind itself', () => {
+  it('uses the server’s words for the job, then for its kind, else the kind itself', () => {
+    expect(jobKind({ kind: 'portability.export', kind_label: 'Export', label: 'Project export (WR)' })).toBe('Project export (WR)');
     expect(jobKind({ kind: 'portability.cleanup', kind_label: 'Clean up expired archives' })).toBe('Clean up expired archives');
     expect(jobKind({ kind: 'ldap.sync' })).toBe('ldap.sync');
   });
 });
 
+describe('job state vocabulary', () => {
+  it('has one word per status, the same in filters, stats, rows and the drawer', () => {
+    expect(JOB_STATUSES.map((s) => STATUS_META[s].label)).toEqual(['Waiting', 'Running', 'Failed', 'Done', 'Cancelled']);
+  });
+});
+
 describe('jobState', () => {
   const now = Date.parse('2026-12-01T10:00:00Z');
-  const later = '2026-12-02T10:00:00Z';
-  it('calls a queued job waiting for its first run "Scheduled"', () => {
-    expect(jobState({ status: 'queued', attempts: 0, run_at: later }, now)).toEqual({ label: 'Scheduled', tone: 'neutral', note: 'Next run in 24 h' });
-  });
-  it('tells a retry backoff apart', () => {
-    expect(jobState({ status: 'queued', attempts: 1, run_at: '2026-12-01T10:05:00Z' }, now)).toEqual({ label: 'Retrying', tone: 'warn', note: 'Next attempt in 5 min' });
-  });
-  it('keeps other states', () => {
-    expect(jobState({ status: 'queued', attempts: 0, run_at: '2026-12-01T09:00:00Z' }, now)).toEqual({ label: 'Queued', tone: 'neutral', note: '' });
-    expect(jobState({ status: 'failed' }, now).label).toBe('Failed');
+  it('keeps the status word and says why a job is waiting', () => {
+    expect(jobState({ status: 'queued', attempts: 0, run_at: '2026-12-02T10:00:00Z' }, now)).toEqual({ label: 'Waiting', tone: 'neutral', note: 'Next run in 24 h' });
+    expect(jobState({ status: 'queued', attempts: 1, max_attempts: 3, run_at: '2026-12-01T10:05:00Z' }, now)).toEqual({ label: 'Waiting', tone: 'warn', note: 'Attempt 2 of 3 in 5 min' });
+    expect(jobState({ status: 'queued', attempts: 0, run_at: '2026-12-01T09:00:00Z' }, now)).toEqual({ label: 'Waiting', tone: 'neutral', note: 'For a free worker' });
+    expect(jobState({ status: 'succeeded' }, now)).toEqual({ label: 'Done', tone: 'accent', note: '' });
   });
 });
 

@@ -21,8 +21,8 @@
   import { live } from '../../state/live.svelte.js';
   import { THEME_META } from '../../state/theme.svelte.js';
   import { conflictOf, fetchSettings, saveSettings, setMaintenance } from './lib/adminApi.js';
-  import { conflictRows, currentErrors, fieldErrors, hiddenFieldErrors, isoToLocal, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
-  import { untrack } from 'svelte';
+  import { conflictRows, currentErrors, fieldErrors, hiddenFieldErrors, isoToLocal, localErrors, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
+  import { tick, untrack } from 'svelte';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -122,6 +122,15 @@
   async function save(e) {
     e?.preventDefault();
     if (!dirty || saving) return;
+    // What the browser can check (same rules as the server) needs no round trip.
+    const local = localErrors(form);
+    if (Object.keys(local).length) {
+      errors = fieldErrors(local);
+      rejected = $state.snapshot(form);
+      await tick();
+      focusFirstInvalid(formEl);
+      return;
+    }
     // Switching maintenance affects everyone: confirm it, as the palette does.
     const change = maintenanceChange(patch, base);
     if (change) {

@@ -120,6 +120,30 @@ function collapseDomains(messages) {
   return [`${list} are not domain names ${bad[0][2]}`, ...messages.filter((m) => !NOT_A_DOMAIN.test(m))];
 }
 
+// The server's limits (MAX_BANNER, MAX_MAINTENANCE_MESSAGE in admin/settings/model.rs).
+const MAX_BANNER = 4000;
+const MAX_MAINTENANCE_MESSAGE = 1000;
+// Rust's char::is_control (Unicode Cc), less newline, return and tab.
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+
+/** As the server's `markdown_errors`: 1 to `max` characters once trimmed, no control characters. */
+function markdownErrors(s, max) {
+  const out = [];
+  const len = [...s.trim()].length;
+  if (len === 0 || len > max) out.push(`must be 1 to ${max} characters`);
+  if (CONTROL.test(s)) out.push('must not contain control characters');
+  return out;
+}
+
+/** The checks the browser can make before saving (same rules and words as the server). */
+export function localErrors(f) {
+  const out = {};
+  const add = (path, messages) => messages.length && (out[path] = messages);
+  if (f.banner_on) add('banner.message', markdownErrors(f.banner.message, MAX_BANNER));
+  if (f.maintenance.message.trim()) add('maintenance.message', markdownErrors(f.maintenance.message, MAX_MAINTENANCE_MESSAGE));
+  return out;
+}
+
 /** Validation errors (`path -> messages`) placed on form fields; anything else goes in a summary. */
 export function fieldErrors(errors = {}) {
   const byField = {};

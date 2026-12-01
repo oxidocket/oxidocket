@@ -5,6 +5,7 @@ import {
   fieldErrors,
   hiddenFieldErrors,
   currentErrors,
+  localErrors,
   isoToLocal,
   localToIso,
   maintenanceChange,
@@ -153,6 +154,38 @@ describe('hiddenFieldErrors', () => {
     f.signup_source = 'settings';
     f.signup.mode = 'domains';
     expect(hiddenFieldErrors(byField, f)).toEqual([]);
+  });
+});
+
+describe('localErrors', () => {
+  const form = () => {
+    const f = toForm(base);
+    f.banner_on = true;
+    f.banner.message = 'Upgrade tonight';
+    return f;
+  };
+  it('checks the banner message as the server does (length, control characters)', () => {
+    expect(localErrors(form())).toEqual({});
+    const empty = form();
+    empty.banner.message = '   ';
+    expect(localErrors(empty)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
+    const long = form();
+    long.banner.message = '😀'.repeat(4001);
+    expect(localErrors(long)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
+    long.banner.message = '😀'.repeat(4000); // characters, not UTF-16 units
+    expect(localErrors(long)).toEqual({});
+    const ctrl = form();
+    ctrl.banner.message = 'Hi\u0007 there\nand\ttabs';
+    expect(localErrors(ctrl)).toEqual({ 'banner.message': ['must not contain control characters'] });
+  });
+  it('ignores a banner that is off and checks a non-empty maintenance message', () => {
+    const f = form();
+    f.banner_on = false;
+    f.banner.message = '';
+    f.maintenance.message = 'x'.repeat(1001);
+    expect(localErrors(f)).toEqual({ 'maintenance.message': ['must be 1 to 1000 characters'] });
+    f.maintenance.message = '  ';
+    expect(localErrors(f)).toEqual({});
   });
 });
 

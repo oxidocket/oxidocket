@@ -3,9 +3,9 @@
 export const JOB_STATUSES = ['queued', 'running', 'failed', 'succeeded', 'cancelled'];
 
 export const STATUS_META = {
-  queued: { label: 'Queued', tone: 'neutral' },
+  queued: { label: 'Waiting', tone: 'neutral' },
   running: { label: 'Running', tone: 'info' },
-  succeeded: { label: 'Succeeded', tone: 'accent' },
+  succeeded: { label: 'Done', tone: 'accent' },
   failed: { label: 'Failed', tone: 'danger' },
   cancelled: { label: 'Cancelled', tone: 'warn' },
 };
@@ -16,7 +16,7 @@ export const canRetry = (job) => job?.status === 'failed' || job?.status === 'ca
 export const canCancel = (job) => (typeof job?.cancellable === 'boolean' ? job.cancellable : job?.status === 'queued');
 
 /** A job (or kind stats row) in words: the server's `kind_label`, else the kind. */
-export const jobKind = (j) => j?.kind_label || j?.kind || '';
+export const jobKind = (j) => j?.label || j?.kind_label || j?.kind || '';
 
 /** "in 24 h", "in 5 min", "in 30 s". */
 function soon(ms) {
@@ -29,19 +29,18 @@ function soon(ms) {
 }
 
 /**
- * How a job's state reads: a queued job not due yet is "Scheduled" (first
- * run) or "Retrying" (backing off after a failed attempt), with when.
+ * How a job's state reads: always its status word (the filters' and
+ * stats' word too), with why a waiting job waits and until when.
  * @returns {{ label: string, tone: string, note: string }}
  */
 export function jobState(job, now = Date.now()) {
-  const due = Date.parse(job?.run_at ?? '');
-  if (job?.status === 'queued' && due > now) {
-    return job.attempts > 0
-      ? { label: 'Retrying', tone: 'warn', note: `Next attempt ${soon(due - now)}` }
-      : { label: 'Scheduled', tone: 'neutral', note: `Next run ${soon(due - now)}` };
-  }
   const meta = STATUS_META[job?.status] ?? { label: job?.status ?? '', tone: 'neutral' };
-  return { label: meta.label, tone: meta.tone, note: '' };
+  if (job?.status !== 'queued') return { label: meta.label, tone: meta.tone, note: '' };
+  const due = Date.parse(job.run_at ?? '');
+  if (!(due > now)) return { label: meta.label, tone: meta.tone, note: 'For a free worker' };
+  return job.attempts > 0
+    ? { label: meta.label, tone: 'warn', note: `Attempt ${job.attempts + 1} of ${job.max_attempts} ${soon(due - now)}` }
+    : { label: meta.label, tone: meta.tone, note: `Next run ${soon(due - now)}` };
 }
 
 /** Progress as a whole percentage, or null when it says nothing (queued, or 0 while not running). */
