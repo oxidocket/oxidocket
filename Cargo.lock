@@ -2177,6 +2177,7 @@ dependencies = [
  "ldap3",
  "openidconnect",
  "openssl",
+ "oxidocket",
  "rand 0.10.4",
  "rustls",
  "samael",

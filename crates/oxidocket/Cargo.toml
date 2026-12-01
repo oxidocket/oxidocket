@@ -14,6 +14,10 @@ workspace = true
 name = "oxidocket"
 path = "src/main.rs"
 
+[features]
+# Test helpers (e.g. a signing SAML IdP) for integration tests.
+testing = []
+
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.6"
@@ -46,5 +50,6 @@ utoipa-axum = "0.3"
 uuid = { version = "1.26", features = ["v7", "serde"] }
 
 [dev-dependencies]
+oxidocket = { path = ".", features = ["testing"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

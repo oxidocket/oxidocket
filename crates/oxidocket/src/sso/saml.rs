@@ -407,9 +407,11 @@ pub async fn test_connection(
     ))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// Test support: a throwaway IdP that signs responses with xmlsec.
+#[cfg(any(test, feature = "testing"))]
+#[allow(clippy::unwrap_used, clippy::missing_panics_doc)]
+pub mod testing {
+    use super::{CertificateDer, Duration, Engine, Mapping, STANDARD, SamlConfig, ToXml, Utc};
     use samael::{
         crypto::{Crypto, CryptoProvider},
         idp::{
@@ -422,8 +424,6 @@ pub(crate) mod tests {
     };
 
     pub const IDP_ENTITY: &str = "https://idp.example/realms/test";
-    pub const SP_ENTITY: &str = "https://oxi.example/sp";
-    pub const ACS: &str = "https://oxi.example/api/v1/auth/saml/x/acs";
 
     /// A throwaway IdP signing key and certificate.
     pub struct TestIdp {
@@ -432,6 +432,7 @@ pub(crate) mod tests {
     }
 
     impl TestIdp {
+        #[allow(clippy::new_without_default)]
         pub fn new() -> Self {
             let idp = IdentityProvider::generate_new(KeyType::Rsa(Rsa::Rsa2048)).unwrap();
             let cert = idp
@@ -458,12 +459,14 @@ pub(crate) mod tests {
         }
 
         /// An unsigned response template; tweak it, then [`sign`](Self::sign).
-        pub fn response(&self, request_id: &str, name_id: &str, audience: &str) -> Response {
-            let attrs = [
-                ("email", "alice@example.org"),
-                ("displayName", "Alice"),
-                ("groups", "oxi-admins"),
-            ];
+        pub fn response(
+            &self,
+            request_id: &str,
+            name_id: &str,
+            audience: &str,
+            acs: &str,
+            attrs: &[(&str, &str)],
+        ) -> Response {
             let attrs: Vec<ResponseAttribute> = attrs
                 .iter()
                 .map(|(n, v)| ResponseAttribute {
@@ -475,7 +478,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             let mut r = build_response_template(
-                &self.cert, name_id, audience, IDP_ENTITY, ACS, request_id, &attrs,
+                &self.cert, name_id, audience, IDP_ENTITY, acs, request_id, &attrs,
             );
             // samael's template digests with SHA-1, which we (rightly) refuse.
             r.signature.as_mut().unwrap().signed_info.reference[0]
@@ -508,12 +511,13 @@ pub(crate) mod tests {
             STANDARD.encode(signed)
         }
 
-        pub fn config(&self) -> SamlConfig {
+        /// Provider config trusting this IdP, with `sp_entity_id` as our audience.
+        pub fn config(&self, sp_entity_id: &str) -> SamlConfig {
             SamlConfig {
                 idp_entity_id: IDP_ENTITY.into(),
                 idp_sso_url: "https://idp.example/sso".into(),
                 idp_certificate: self.cert_pem(),
-                sp_entity_id: Some(SP_ENTITY.into()),
+                sp_entity_id: Some(sp_entity_id.into()),
                 sign_requests: false,
                 sp_certificate: None,
                 name_id_format: None,
@@ -526,6 +530,29 @@ pub(crate) mod tests {
             .normalized()
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
+    use samael::signature::DigestAlgorithm;
+
+    const SP_ENTITY: &str = "https://oxi.example/sp";
+    const ACS: &str = "https://oxi.example/api/v1/auth/saml/x/acs";
+    const ATTRS: &[(&str, &str)] = &[
+        ("email", "alice@example.org"),
+        ("displayName", "Alice"),
+        ("groups", "oxi-admins"),
+    ];
+
+    fn response(
+        idp: &TestIdp,
+        request_id: &str,
+        name_id: &str,
+        audience: &str,
+    ) -> samael::schema::Response {
+        idp.response(request_id, name_id, audience, ACS, ATTRS)
+    }
 
     fn urls() -> SpUrls {
         SpUrls {
@@ -535,7 +562,7 @@ pub(crate) mod tests {
     }
 
     fn verify(idp: &TestIdp, b64: &str, request_id: &str) -> Result<Verified, SamlError> {
-        let config = idp.config();
+        let config = idp.config(SP_ENTITY);
         let sp = service_provider(&config, &urls(), None).unwrap();
         verify_response(&sp, &config.mapping, b64, request_id)
     }
@@ -549,7 +576,7 @@ pub(crate) mod tests {
     #[test]
     fn accepts_a_valid_signed_response_and_maps_attributes() {
         let idp = TestIdp::new();
-        let b64 = idp.sign(&idp.response("id-req1", "alice", SP_ENTITY));
+        let b64 = idp.sign(&response(&idp, "id-req1", "alice", SP_ENTITY));
         let v = verify(&idp, &b64, "id-req1").unwrap();
         assert_eq!(v.identity.subject, "alice");
         assert_eq!(v.identity.username.as_deref(), Some("alice"));
@@ -563,23 +590,23 @@ pub(crate) mod tests {
     #[test]
     fn rejects_unsigned_tampered_and_foreign_signed_responses() {
         let idp = TestIdp::new();
-        let response = idp.response("id-req1", "alice", SP_ENTITY);
+        let ok = response(&idp, "id-req1", "alice", SP_ENTITY);
 
-        let unsigned = STANDARD.encode(response.to_string().unwrap());
+        let unsigned = STANDARD.encode(ok.to_string().unwrap());
         assert_rejected(verify(&idp, &unsigned, "id-req1"), "must be signed");
 
-        let signed = String::from_utf8(STANDARD.decode(idp.sign(&response)).unwrap()).unwrap();
+        let signed = String::from_utf8(STANDARD.decode(idp.sign(&ok)).unwrap()).unwrap();
         let tampered = STANDARD.encode(signed.replace(">alice<", ">mallory<"));
         assert_rejected(verify(&idp, &tampered, "id-req1"), "must be signed");
 
-        let mut sha1 = response.clone();
+        let mut sha1 = ok.clone();
         sha1.signature.as_mut().unwrap().signed_info.reference[0]
             .digest_method
             .algorithm = DigestAlgorithm::Sha1;
         assert_rejected(verify(&idp, &idp.sign(&sha1), "id-req1"), "must be signed");
 
         let other = TestIdp::new();
-        let foreign = other.sign(&other.response("id-req1", "alice", SP_ENTITY));
+        let foreign = other.sign(&response(&other, "id-req1", "alice", SP_ENTITY));
         assert_rejected(verify(&idp, &foreign, "id-req1"), "must be signed");
     }
 
@@ -590,12 +617,11 @@ pub(crate) mod tests {
         let idp = TestIdp::new();
         let good = String::from_utf8(
             STANDARD
-                .decode(idp.sign(&idp.response("id-req1", "alice", SP_ENTITY)))
+                .decode(idp.sign(&response(&idp, "id-req1", "alice", SP_ENTITY)))
                 .unwrap(),
         )
         .unwrap();
-        let evil = idp
-            .response("id-req1", "mallory", SP_ENTITY)
+        let evil = response(&idp, "id-req1", "mallory", SP_ENTITY)
             .to_string()
             .unwrap();
         // Nest the signed document (minus its XML declaration) inside the
@@ -613,11 +639,11 @@ pub(crate) mod tests {
     #[test]
     fn rejects_wrong_request_audience_recipient_and_expired() {
         let idp = TestIdp::new();
-        let ok = idp.response("id-req1", "alice", SP_ENTITY);
+        let ok = response(&idp, "id-req1", "alice", SP_ENTITY);
 
         assert_rejected(verify(&idp, &idp.sign(&ok), "id-other"), "InResponseTo");
 
-        let wrong_aud = idp.response("id-req1", "alice", "https://other.example/sp");
+        let wrong_aud = response(&idp, "id-req1", "alice", "https://other.example/sp");
         assert_rejected(
             verify(&idp, &idp.sign(&wrong_aud), "id-req1"),
             "AudienceRequirement",
@@ -668,7 +694,7 @@ pub(crate) mod tests {
     #[test]
     fn authn_request_redirect_and_metadata() {
         let idp = TestIdp::new();
-        let config = idp.config();
+        let config = idp.config(SP_ENTITY);
         let sp = service_provider(&config, &urls(), None).unwrap();
         let (url, id) = authn_redirect(&sp, &config, "relay-123").unwrap();
         assert!(
@@ -697,10 +723,10 @@ pub(crate) mod tests {
     fn config_validation() {
         let idp = TestIdp::new();
         let mut e = Errors::default();
-        idp.config().validate(&mut e);
+        idp.config(SP_ENTITY).validate(&mut e);
         assert!(e.0.is_empty());
 
-        let mut bad = idp.config();
+        let mut bad = idp.config(SP_ENTITY);
         bad.idp_certificate = "x".into();
         bad.idp_sso_url = "nope".into();
         bad.sign_requests = true;

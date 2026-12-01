@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod meta;
 pub mod pagination;
 pub mod serde_util;
+pub mod sso;
 
 use utoipa::{
     Modify, OpenApi,
@@ -61,6 +62,7 @@ fn v1() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(meta::router())
         .merge(jobs::router())
+        .merge(sso::router())
     // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)
 }
 

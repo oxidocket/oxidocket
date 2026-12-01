@@ -328,6 +328,33 @@ impl Provider {
         Ok(Some(key.seal(&Self::secrets_aad(id), &plain)))
     }
 
+    /// OIDC redirect URI to register at the identity provider.
+    pub fn oidc_redirect_url(&self, config: &Config) -> String {
+        format!(
+            "{}/api/v1/auth/oidc/{}/callback",
+            config.public_url, self.id
+        )
+    }
+
+    /// SAML metadata URL (also the default SP entity ID).
+    pub fn saml_metadata_url(&self, config: &Config) -> String {
+        format!(
+            "{}/api/v1/auth/saml/{}/metadata",
+            config.public_url, self.id
+        )
+    }
+
+    /// Our SAML entity ID and ACS URL for this provider.
+    pub fn saml_urls(&self, config: &Config, saml: &saml::SamlConfig) -> saml::SpUrls {
+        saml::SpUrls {
+            entity_id: saml
+                .sp_entity_id
+                .clone()
+                .unwrap_or_else(|| self.saml_metadata_url(config)),
+            acs_url: format!("{}/api/v1/auth/saml/{}/acs", config.public_url, self.id),
+        }
+    }
+
     /// Path (under the public URL) that starts a browser login, if any.
     pub fn login_path(&self) -> String {
         match self.kind {
