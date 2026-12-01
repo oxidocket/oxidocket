@@ -89,7 +89,7 @@ pub fn build(state: &AppState) -> Router {
     app.layer(
         ServiceBuilder::new()
             .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
-            .layer(TraceLayer::new_for_http())
+            .layer(TraceLayer::new_for_http().make_span_with(request_span))
             .layer(PropagateRequestIdLayer::new(REQUEST_ID))
             .layer(security_headers)
             .layer(CompressionLayer::new())
@@ -115,5 +115,43 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
             tracing::warn!(error = %e, "readiness check failed");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
         }
+    }
+}
+
+/// Request span with the path only: query strings can carry OAuth codes,
+/// SSO tickets and other secrets that must never reach the logs.
+fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let request_id = req
+        .headers()
+        .get(&REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    tracing::info_span!(
+        "request",
+        method = %req.method(),
+        path = %req.uri().path(),
+        request_id = %request_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_spans_never_record_query_strings() {
+        // A subscriber is needed for span metadata to be recorded.
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/auth/oidc/x/callback?code=SECRET&state=S")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let span = request_span(&req);
+        let fields: Vec<String> = span
+            .metadata()
+            .map(|m| m.fields().iter().map(|f| f.name().to_owned()).collect())
+            .unwrap_or_default();
+        assert!(fields.contains(&"path".to_owned()));
+        assert!(!fields.iter().any(|f| f == "uri" || f == "query"));
     }
 }
