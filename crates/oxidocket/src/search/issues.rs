@@ -16,6 +16,7 @@ use super::{
     error::{SearchError, SearchResult},
     guard,
     keyset::{self, Cursor, SortValue},
+    names,
     oql::{
         OqlError,
         compile::{self, Ctx, Param, Plan, Sql},
@@ -117,11 +118,16 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     };
     let mut tx = guard::timed(db).await?;
     let scope = guard::scope(&mut tx, ctx.user_id).await?;
+    // Names nothing visible has (checked once per search, on its first page).
+    let mut warnings = plan.warnings.clone();
+    if cursor.is_none() {
+        warnings.extend(names::unknown(&mut tx, &scope.projects, &plan.names).await?);
+    }
     if scope.is_empty() {
         return Ok(SearchPage {
             items: Vec::new(),
             next_cursor: None,
-            warnings: plan.warnings,
+            warnings,
         });
     }
     let visible = sql.visible(scope.projects.clone());
@@ -160,7 +166,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     Ok(SearchPage {
         items: issues,
         next_cursor,
-        warnings: plan.warnings,
+        warnings,
     })
 }
 

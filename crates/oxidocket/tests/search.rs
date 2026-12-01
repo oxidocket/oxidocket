@@ -547,9 +547,113 @@ async fn sql_injection_attempts_are_harmless(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn values_no_visible_project_has_are_warned_about(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    // A status only a project the member cannot see has.
+    let hidden = team(&app, "HID").await;
+    sqlx::query(
+        "INSERT INTO statuses (id, project_id, name, category, color)
+         SELECT gen_random_uuid(), id, 'Secret Stage', 'todo', '#888888' FROM projects WHERE key = 'HID'",
+    )
+    .execute(app.db())
+    .await
+    .expect("status");
+    let validate = |u: &TestUser, oql: &str| {
+        let url = format!("/api/v1/search/validate?oql={}", urlencode(oql));
+        let (app, u) = (&app, u.clone());
+        async move {
+            let res = app.get(&url).token(&u).send().await;
+            res.assert_status(200);
+            res.json.clone()
+        }
+    };
+    let res = validate(
+        &t.member,
+        "status = Done AND type IN (Bug, Gremlin) AND project = NOPE",
+    )
+    .await;
+    assert_eq!(res["valid"], true);
+    let warnings = res["warnings"].as_array().expect("warnings");
+    let at: Vec<(i64, i64)> = warnings
+        .iter()
+        .map(|w| {
+            (
+                w["position"].as_i64().unwrap_or(-1),
+                w["length"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(at, [(32, 7), (55, 4)], "{warnings:?}");
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Gremlin")
+    );
+    // Names of projects the caller cannot see read exactly like names that do not exist.
+    let secret = validate(&t.member, "status = \"Secret Stage\"").await;
+    let missing = validate(&t.member, "status = \"Nothing Stage\"").await;
+    assert_eq!(
+        secret["warnings"][0]["message"]
+            .as_str()
+            .map(|m| m.replace("Secret", "X")),
+        missing["warnings"][0]["message"]
+            .as_str()
+            .map(|m| m.replace("Nothing", "X")),
+    );
+    assert_eq!(
+        validate(&hidden.admin, "status = \"Secret Stage\"").await["warnings"],
+        json!([])
+    );
+    // `~`, ids and functions are not names to check.
+    assert_eq!(
+        validate(&t.member, "status ~ zzz AND project = OXI").await["warnings"],
+        json!([])
+    );
+    // Searching says the same, and so does a saved filter (still valid).
+    let res = app
+        .get("/api/v1/search/issues?oql=status%20%3D%20Gone")
+        .token(&t.member)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert!(
+        res.json["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Gone")
+    );
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Gone", "oql": "status = Gone" }),
+    )
+    .await;
+    assert_eq!(f["validation"]["valid"], true);
+    assert!(
+        f["validation"]["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Gone")
+    );
+    let list = app
+        .get("/api/v1/filters?scope=mine")
+        .token(&t.member)
+        .send()
+        .await;
+    assert!(
+        list.json["items"][0]["validation"]["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Gone")
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn validate_reports_position_and_hint(pool: PgPool) {
     let app = TestApp::new(pool);
-    let u = app.user("alice").await;
+    let u = fixture(&app).await.member;
     let check = |oql: &str| {
         let url = format!("/api/v1/search/validate?oql={}", urlencode(oql));
         let app = &app;

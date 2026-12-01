@@ -176,6 +176,16 @@ issue id, so paging is stable.
 }
 ```
 
+Warnings have the same shape. Besides things like an ignored `*`, a query
+that names a project, status or issue type that none of **your** projects
+has gets a warning at that name ("no status named `Reveiw` in the projects
+you can see, so this never matches it"): the query is valid and runs, but
+that condition cannot match, which would otherwise look like an honest "no
+results" (a typo, or a status renamed since a filter was saved). Names are
+compared only with projects you can see, so a name used only in a project
+hidden from you reads exactly like one that does not exist. `/search/validate`
+and the first page of `/search/issues` report them.
+
 Invalid queries are a 422 (`validation_failed`) from `/search/issues`,
 `POST`/`PATCH /filters` and `/filters/{id}/issues`. The problem body has the
 message as a string in `errors.oql` and, as an extension, the same structure
@@ -312,8 +322,9 @@ deleted), the filter behaves as `private`: only the owner sees it, its stars
 from others no longer count, and the owner must make it private or share it
 with another project before changing it.
 
-Each filter reports `validation: {valid, error, validated_at}`, checked when
-it is read (validity depends only on the OQL text, not on who runs it).
+Each filter reports `validation: {valid, error, warnings, validated_at}`,
+checked when it is read (validity depends only on the OQL text, not on who
+runs it; `warnings` include names none of the reader's projects has).
 Running a filter whose OQL is no longer valid is a 422 with `oql_error`.
 
 Each filter also reports `run_count` and `last_run_at` (every run of

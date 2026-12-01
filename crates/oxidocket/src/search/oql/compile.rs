@@ -143,6 +143,37 @@ pub struct Plan {
     /// Fields used whose values live in related rows (see
     /// `Field::depends_on_related_rows`), in order of first use.
     pub related_fields: Vec<&'static str>,
+    /// Projects, statuses and issue types named in the query (not ids, not
+    /// `~`): checked against the caller's projects by `search::names`.
+    pub names: Vec<NameRef>,
+}
+
+/// What a name in a query refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    Project,
+    Status,
+    IssueType,
+}
+
+impl NameKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Status => "status",
+            Self::IssueType => "type",
+        }
+    }
+}
+
+/// A name as written in the query, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRef {
+    pub kind: NameKind,
+    pub value: String,
+    /// Character offset and length of the value in the query.
+    pub position: usize,
+    pub length: usize,
 }
 
 /// Default when a query has no `ORDER BY`: newest first.
@@ -155,6 +186,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         cost: 0,
         warnings: Vec::new(),
         related_fields: Vec::new(),
+        names: Vec::new(),
     };
     let predicate = q.filter.as_ref().map(|e| c.expr(e)).transpose()?;
     let (order, order_id) = if q.order.is_empty() {
@@ -170,6 +202,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         warnings: c.warnings,
         cost: c.cost,
         related_fields: c.related_fields,
+        names: c.names,
     })
 }
 
@@ -247,6 +280,7 @@ struct Compiler<'a> {
     cost: u32,
     warnings: Vec<OqlError>,
     related_fields: Vec<&'static str>,
+    names: Vec<NameRef>,
 }
 
 /// What a predicate costs, roughly in milliseconds of database time on
@@ -444,7 +478,7 @@ impl Compiler<'_> {
                 ))
             }
             Kind::Project => self.named(
-                field,
+                (field, NameKind::Project),
                 op,
                 v,
                 "i.project_id",
@@ -455,12 +489,22 @@ impl Compiler<'_> {
                     format!("(p.key = {key} OR lower(p.name) = lower({name}))")
                 },
             ),
-            Kind::Status => self.named(field, op, v, "i.status_id", &["s.name"], |sql, text| {
-                format!("lower(s.name) = lower({})", sql.bind_text(text))
-            }),
-            Kind::IssueType => self.named(field, op, v, "i.type_id", &["t.name"], |sql, text| {
-                format!("lower(t.name) = lower({})", sql.bind_text(text))
-            }),
+            Kind::Status => self.named(
+                (field, NameKind::Status),
+                op,
+                v,
+                "i.status_id",
+                &["s.name"],
+                |sql, text| format!("lower(s.name) = lower({})", sql.bind_text(text)),
+            ),
+            Kind::IssueType => self.named(
+                (field, NameKind::IssueType),
+                op,
+                v,
+                "i.type_id",
+                &["t.name"],
+                |sql, text| format!("lower(t.name) = lower({})", sql.bind_text(text)),
+            ),
             Kind::Category => {
                 let category = choice(field, v, CATEGORIES)?;
                 Ok(format!(
@@ -643,7 +687,7 @@ impl Compiler<'_> {
     /// Fields matched by name or id, with `~` searching the given columns.
     fn named(
         &mut self,
-        field: &Field,
+        (field, kind): (&Field, NameKind),
         op: Op,
         v: &Value,
         id_column: &str,
@@ -664,6 +708,12 @@ impl Compiler<'_> {
         if let Ok(id) = Uuid::try_parse(&text) {
             return Ok(format!("{id_column} = {}", self.sql.bind(Param::Uuid(id))));
         }
+        self.names.push(NameRef {
+            kind,
+            value: text.clone(),
+            position: v.start,
+            length: v.end - v.start,
+        });
         Ok(by_name(self.sql, text))
     }
 
@@ -1356,6 +1406,7 @@ mod tests {
             cost: 0,
             warnings: Vec::new(),
             related_fields: Vec::new(),
+            names: Vec::new(),
         };
         let by_fn = c
             .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))

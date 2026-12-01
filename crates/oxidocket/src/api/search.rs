@@ -29,6 +29,7 @@ use crate::{
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
         guard::{self, Class},
         issues::{self, Request, SearchPage},
+        names,
         oql::{
             OqlError,
             compile::{self, Ctx},
@@ -176,21 +177,48 @@ struct ValidateResponse {
     responses((status = 200, body = ValidateResponse), (status = 401, body = Problem))
 )]
 async fn validate(
+    State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<ValidateQuery>,
 ) -> Json<ValidateResponse> {
     Json(match compile::check(&q.oql, &ctx(&user)) {
-        Ok((plan, _)) => ValidateResponse {
-            valid: true,
-            error: None,
-            warnings: plan.warnings,
-        },
+        Ok((plan, _)) => {
+            let mut warnings = plan.warnings;
+            // Best effort: when busy, validate without the name check.
+            if !plan.names.is_empty()
+                && let Ok(more) = unknown_names(&state, user.id, plan.names).await
+            {
+                warnings.extend(more);
+            }
+            ValidateResponse {
+                valid: true,
+                error: None,
+                warnings,
+            }
+        }
         Err(e) => ValidateResponse {
             valid: false,
             error: Some(e),
             warnings: Vec::new(),
         },
     })
+}
+
+/// Warnings for the names in `refs` that none of the user's projects has (see `search::names`).
+async fn unknown_names(
+    state: &AppState,
+    user: Uuid,
+    refs: Vec<compile::NameRef>,
+) -> SearchResult<Vec<OqlError>> {
+    let db = state.db.clone();
+    guard::run(&state.db, user, Class::Interactive, async move {
+        let mut tx = guard::timed(&db).await?;
+        let scope = guard::scope(&mut tx, user).await?;
+        let found = names::unknown(&mut tx, &scope.projects, &refs).await?;
+        tx.commit().await?;
+        Ok(found)
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -293,7 +321,7 @@ async fn list_filters(
     QueryParams(q): QueryParams<FilterQuery>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<SavedFilter>>> {
-    let rows = filters::list(
+    let mut rows = filters::list(
         &state.db,
         user.id,
         q.scope.unwrap_or_default(),
@@ -302,6 +330,7 @@ async fn list_filters(
         page.limit(),
     )
     .await?;
+    filters::add_name_warnings(&state.db, user.id, &mut rows).await?;
     Ok(Json(Page::from_rows(
         rows,
         page.limit(),
@@ -325,8 +354,21 @@ async fn create_filter(
 ) -> SearchResult<(StatusCode, Json<SavedFilter>)> {
     Ok((
         StatusCode::CREATED,
-        Json(filters::create(&state.db, &user, body).await?),
+        Json(
+            annotated(
+                &state,
+                user.id,
+                filters::create(&state.db, &user, body).await?,
+            )
+            .await?,
+        ),
     ))
+}
+
+/// A filter with warnings for names none of `user`'s projects has.
+async fn annotated(state: &AppState, user: Uuid, mut f: SavedFilter) -> ApiResult<SavedFilter> {
+    filters::add_name_warnings(&state.db, user, std::slice::from_mut(&mut f)).await?;
+    Ok(f)
 }
 
 /// Get a saved filter.
@@ -340,9 +382,8 @@ async fn get_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
-    Ok(Json(
-        filters::get(&state.db, user.id, filter_id(&id)?).await?,
-    ))
+    let f = filters::get(&state.db, user.id, filter_id(&id)?).await?;
+    Ok(Json(annotated(&state, user.id, f).await?))
 }
 
 /// Change a saved filter (owner only).
@@ -361,9 +402,8 @@ async fn update_filter(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<FilterPatch>,
 ) -> SearchResult<Json<SavedFilter>> {
-    Ok(Json(
-        filters::update(&state.db, &user, filter_id(&id)?, body).await?,
-    ))
+    let f = filters::update(&state.db, &user, filter_id(&id)?, body).await?;
+    Ok(Json(annotated(&state, user.id, f).await?))
 }
 
 /// Delete a saved filter: its owner, a system administrator, or an admin of
@@ -393,9 +433,8 @@ async fn star_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
-    Ok(Json(
-        filters::set_star(&state.db, &user, filter_id(&id)?, true).await?,
-    ))
+    let f = filters::set_star(&state.db, &user, filter_id(&id)?, true).await?;
+    Ok(Json(annotated(&state, user.id, f).await?))
 }
 
 /// Remove your star from a filter.

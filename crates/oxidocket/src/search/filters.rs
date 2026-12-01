@@ -22,9 +22,10 @@ use uuid::Uuid;
 
 use super::{
     error::{SearchError, SearchResult},
+    guard, names,
     oql::{
         OqlError,
-        compile::{self, Ctx},
+        compile::{self, Ctx, NameRef},
     },
 };
 use crate::{
@@ -52,6 +53,9 @@ pub enum FilterVisibility {
 pub struct Validation {
     pub valid: bool,
     pub error: Option<OqlError>,
+    /// The query runs, but may not do what was meant: e.g. it names a status
+    /// none of your projects has (renamed since it was saved?).
+    pub warnings: Vec<OqlError>,
     pub validated_at: DateTime<Utc>,
 }
 
@@ -92,6 +96,9 @@ pub struct SavedFilter {
     /// `lower(name)` as the database computes it: the keyset sort key.
     #[serde(skip)]
     pub sort_name: String,
+    /// The names its query uses, for [`add_name_warnings`].
+    #[serde(skip)]
+    pub names: Vec<NameRef>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -125,7 +132,10 @@ impl From<Row> for SavedFilter {
             (Some(id), Some(key), Some(name)) => Some(FilterProject { id, key, name }),
             _ => None,
         };
-        let error = validate(&r.oql).err();
+        let (error, warnings, names) = match plan_of(&r.oql) {
+            Ok(plan) => (None, plan.warnings, plan.names),
+            Err(e) => (Some(e), Vec::new(), Vec::new()),
+        };
         Self {
             id: r.id,
             name: r.name,
@@ -148,8 +158,10 @@ impl From<Row> for SavedFilter {
             validation: Validation {
                 valid: error.is_none(),
                 error,
+                warnings,
                 validated_at: Utc::now(),
             },
+            names,
             created_at: r.created_at,
             updated_at: r.updated_at,
             sort_name: r.sort_name,
@@ -280,11 +292,40 @@ pub fn cursor_of(f: &SavedFilter) -> (String, Uuid) {
 
 /// Validate OQL independently of who runs it.
 pub fn validate(oql: &str) -> Result<(), OqlError> {
+    plan_of(oql).map(|_| ())
+}
+
+fn plan_of(oql: &str) -> Result<compile::Plan, OqlError> {
     let ctx = Ctx {
         user_id: Uuid::nil(),
         now: Utc::now(),
     };
-    compile::check(oql, &ctx).map(|_| ())
+    compile::check(oql, &ctx).map(|(plan, _)| plan)
+}
+
+/// Add to each filter's validation the names it uses that none of
+/// `caller`'s projects has (see `search::names`), in one query for all.
+pub async fn add_name_warnings(
+    db: &PgPool,
+    caller: Uuid,
+    filters: &mut [SavedFilter],
+) -> ApiResult<()> {
+    let refs: Vec<NameRef> = filters
+        .iter()
+        .flat_map(|f| f.names.iter().cloned())
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut conn = db.acquire().await?;
+    let scope = guard::scope(&mut conn, caller).await?;
+    let found = names::found(&mut conn, &scope.projects, &refs).await?;
+    for f in filters {
+        f.validation
+            .warnings
+            .extend(names::warnings(&f.names, &found));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
