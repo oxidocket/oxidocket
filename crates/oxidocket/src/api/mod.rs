@@ -7,6 +7,7 @@
 //! `pub fn router() -> OpenApiRouter<AppState>`, then add ONE `.merge(...)`
 //! line in [`v1`].
 
+pub mod agile;
 pub mod auth;
 pub mod body;
 pub mod comments;
@@ -72,6 +73,7 @@ fn v1() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(meta::router())
         .merge(jobs::router())
+        .merge(agile::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())
