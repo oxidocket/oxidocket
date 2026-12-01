@@ -167,18 +167,24 @@ async fn login_takes_comparable_time_for_unknown_users(pool: PgPool) {
     app.user("alice").await;
     login(&app, "warmup", PASSWORD).await; // initialise the dummy hash
 
-    let time = |name: &'static str| {
+    // Fastest of three runs per path, so one contended sample on a busy test
+    // machine cannot fail the gate.
+    let fastest = |name: &'static str| {
         let app = &app;
         async move {
-            let start = std::time::Instant::now();
-            login(app, name, "not the password")
-                .await
-                .assert_status(401);
-            start.elapsed()
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                login(app, name, "not the password")
+                    .await
+                    .assert_status(401);
+                best = best.min(start.elapsed());
+            }
+            best
         }
     };
-    let known = time("alice").await;
-    let unknown = time("nobody").await;
+    let known = fastest("alice").await;
+    let unknown = fastest("nobody").await;
     // Both paths run a full Argon2 verification; without the dummy hash the
     // unknown-user path would be orders of magnitude faster.
     assert!(

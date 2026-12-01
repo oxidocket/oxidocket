@@ -97,6 +97,18 @@ fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ConfigError>
     }
 }
 
+/// Boolean flags accept `true/false`, `1/0`, `yes/no` and `on/off`.
+fn flag(name: &str, default: bool) -> Result<bool, ConfigError> {
+    match var(name).map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(default),
+        Some(v) => match v.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError(format!("{name}={v:?} is not a boolean"))),
+        },
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = var("OXIDOCKET_DATABASE_URL")
@@ -118,7 +130,7 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
-            allow_signup: parse("OXIDOCKET_ALLOW_SIGNUP", false)?,
+            allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
             login_limits: LoginLimits {
                 per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
