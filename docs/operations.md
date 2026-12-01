@@ -64,8 +64,10 @@ Shutdown sequence on Kubernetes:
    workers stop claiming new jobs, and the jobs already running are allowed to
    finish in parallel. Once HTTP has drained, the server waits up to another
    30 s for those jobs.
-4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (90 s:
-   the 10 s sleep, up to 60 s of HTTP drain and a margin for jobs).
+4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (110 s).
+   That covers the worst case of the 10 s sleep, 60 s of HTTP drain and the
+   final 30 s job wait, plus a 10 s margin. If you lower it, keep it above that
+   sum.
 
 A job that is still running at SIGKILL is not lost. It is re-queued when its
 lease expires and retried, which is why job handlers must be idempotent.

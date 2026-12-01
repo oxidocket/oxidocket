@@ -142,9 +142,9 @@ topologySpread:
   whenUnsatisfiable: ScheduleAnyway
 
 # -- Seconds Kubernetes waits after SIGTERM before SIGKILL. Must exceed
-# preStopSleepSeconds plus HTTP drain (requests time out after 60s); job
-# workers stop claiming at SIGTERM and drain in parallel.
-terminationGracePeriodSeconds: 90
+# the worst case: preStopSleepSeconds (10) + HTTP drain (requests time out
+# after 60s) + the final in-flight job wait (up to 30s) = 100, plus margin.
+terminationGracePeriodSeconds: 110
 # -- Keep serving while load balancers notice the pod is going away.
 preStopSleepSeconds: 10
 

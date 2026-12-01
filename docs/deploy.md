@@ -98,7 +98,10 @@ You can also set both without editing the file:
 **Base image updates**: every base image is pinned by multi-arch index
 digest. `ruby deploy/scripts/pin_images.rb` re-resolves the digests in the
 Containerfile, `compose.yaml` and the chart values. Add `--check` to only
-report drift. Review the result and let CI rebuild it.
+report drift. Review the result and let CI rebuild it. This script is the way
+to update the Containerfile: its `FROM` lines take the image from `ARG`s, which
+Dependabot cannot bump. Dependabot covers only `compose.yaml` and the GitHub
+Actions. Do not adopt a digest younger than 7 days (the dependency age gate).
 
 ## 3. Kubernetes with Helm
 
@@ -230,10 +233,19 @@ chart-managed Secret must exist before the migration hook runs. It is a
 `pre-install`/`pre-upgrade` hook in every mode, so switching
 `migrations.mode`, `postgresql.enabled` or `existingSecret` never moves it
 between hook and release ownership; a move like that would delete it or
-make it collide on upgrade. `helm uninstall` therefore leaves it behind,
-together with the generated `secret-key`, and a reinstall reuses it. Delete
-it by hand if you really want it gone:
+make it collide on upgrade. It also carries `helm.sh/resource-policy: keep`,
+so an upgrade from a chart version that listed it as an ordinary release
+resource (0.1.0 in app mode) does not delete it. `helm uninstall` therefore
+leaves it behind, together with the generated `secret-key`, and a reinstall
+reuses it. Delete it by hand if you really want it gone:
 `kubectl delete secret <release>-oxidocket`.
+
+Hook resources are not part of the release manifest. The Secret therefore does
+not appear in `helm get manifest` or `helm diff`, and `helm rollback` does not
+restore an earlier version of it. The pre-upgrade hook rewrites it from the
+current values on every upgrade, keeping generated values. Inspect it with
+`kubectl get secret <release>-oxidocket -o yaml`, and use `existingSecret` if
+you need the Secret under your own version control.
 
 **GitOps and `helm template`.** Generated values (`secret-key`, the bundled
 database password) are kept across upgrades with Helm `lookup`, which only
