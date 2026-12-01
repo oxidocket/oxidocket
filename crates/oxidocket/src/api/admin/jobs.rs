@@ -83,6 +83,23 @@ fn row_sql(where_clause: &str) -> String {
     format!("SELECT {JOB_COLUMNS}, run_at, locked_by, locked_until FROM jobs {where_clause}")
 }
 
+/// "in 30 s", "in 3 min", "in 2 h", "in 3 days" (the UI's wording).
+fn in_words(d: chrono::TimeDelta) -> String {
+    let s = d.num_seconds().max(0);
+    let round = |n: i64, unit: i64| (n + unit / 2) / unit;
+    let m = round(s, 60);
+    let h = round(m, 60);
+    if s < 60 {
+        format!("in {s} s")
+    } else if m < 60 {
+        format!("in {m} min")
+    } else if h < 48 {
+        format!("in {h} h")
+    } else {
+        format!("in {} days", round(h, 24))
+    }
+}
+
 fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     let j = &r.job;
     if let (Some(what), "queued") = (housekeeping(&j.kind), j.status.as_str()) {
@@ -112,13 +129,13 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     }
     match j.status.as_str() {
         "queued" if r.run_at > now && j.attempts > 0 => format!(
-            "Attempt {} of {} failed; waiting for the retry backoff until {}.",
+            "Attempt {} of {} failed; next attempt {}.",
             j.attempts,
             j.max_attempts,
-            r.run_at.to_rfc3339()
+            in_words(r.run_at - now)
         ),
         "queued" if r.run_at > now => {
-            format!("Scheduled to run at {}.", r.run_at.to_rfc3339())
+            format!("Scheduled to run {}.", in_words(r.run_at - now))
         }
         "queued" => "Waiting for a free worker. You can cancel it.".into(),
         "running" if r.locked_until.is_some_and(|t| t < now) => {
@@ -474,4 +491,20 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_job))
         .routes(routes!(retry_job))
         .routes(routes!(cancel_job))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::in_words;
+
+    #[test]
+    fn waits_read_as_relative_times() {
+        assert_eq!(in_words(TimeDelta::seconds(30)), "in 30 s");
+        assert_eq!(in_words(TimeDelta::seconds(170)), "in 3 min");
+        assert_eq!(in_words(TimeDelta::hours(24)), "in 24 h");
+        assert_eq!(in_words(TimeDelta::days(3)), "in 3 days");
+        assert_eq!(in_words(TimeDelta::seconds(-5)), "in 0 s");
+    }
 }

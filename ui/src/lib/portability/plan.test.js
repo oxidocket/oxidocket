@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, plainText, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -64,7 +64,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     instance_name: { before: 'OxiDocket', after: 'Acme Tracker' },
     signup: { before: { mode: 'open', allowed_domains: [] }, after: { mode: 'off', allowed_domains: [] } },
     session_ttl_hours: { before: 24, after: 2000 },
-    banner: { before: null, after: { message: 'Welcome', severity: 'info' } },
+    banner: { before: null, after: { message: '**Welcome**', severity: 'info' } },
     default_project_visibility: { before: 'private', after: 'internal' },
     future_thing: { before: null, after: { a_b: 1 } },
   });
@@ -235,6 +235,11 @@ describe('plain language', () => {
     expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
     // Markdown from a banner reads as plain text; notes end as sentences.
     expect(plainMessage('the archived settings show an info banner to every user: “Hello **all**, see `docs`”')).toBe('The archived settings show an info banner to every user: “Hello all, see docs”.');
+    expect(plainText('Hello **all**')).toBe('Hello all');
+    expect(plainText('__Bold__ start and **two words** end')).toBe('Bold start and two words end');
+    // Underscores inside names are not markup.
+    expect(plainText('see snake__case__name and a_b_c')).toBe('see snake__case__name and a_b_c');
+    expect(plainText('a lone ** stays')).toBe('a lone ** stays');
     expect(plainMessage('project OXI: the key OXI is already in use here; choose a new key (option project_key or project_keys)')).toBe('Project OXI: the key OXI is already in use here; choose a new key.');
   });
   it('words the username-only and email checks without option names', () => {

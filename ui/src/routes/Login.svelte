@@ -37,7 +37,7 @@
   const redirects = $derived(providers.filter((p) => (p.kind === 'oidc' || p.kind === 'saml') && isSafeUrl(p.login_url, { allowHttp: true })));
   const ldap = $derived(providers.filter((p) => p.kind === 'ldap'));
   const hasLocal = $derived(!providers.length || providers.some((p) => p.kind === 'local'));
-  const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'OxiDocket account' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);
+  const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'Password sign-in' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);
   const showForm = $derived(methods.length > 0);
 
   $effect(() => {
