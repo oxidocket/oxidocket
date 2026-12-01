@@ -9,8 +9,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    FieldErrors, access, history, lock_project, publish_issue, publish_project, rank, statuses,
-    statuses::StatusCategory, watchers,
+    FieldErrors, access, history, hooks, lock_project, publish_issue, publish_project, rank,
+    statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
     audit,
@@ -602,6 +602,26 @@ pub async fn create(
     };
 
     let id = Uuid::now_v7();
+    let proposed = hooks::ProposedValues {
+        issue_id: id,
+        status_id,
+        type_id,
+        priority: new.priority.unwrap_or(Priority::Medium),
+        assignee_id: new.assignee_id,
+        labels: labels.clone(),
+        parent_id: parent.map(|p| p.0),
+    };
+    // Guards (e.g. hard WIP limits) decide under the project lock taken by
+    // the key allocation above.
+    if hooks::active(conn, project_id).await? {
+        let ctx = hooks::GuardContext {
+            project_id,
+            before: None,
+            after: &proposed,
+            guards: hooks::Guards::On,
+        };
+        hooks::check(conn, ctx).await?;
+    }
     let rank = next_rank(conn, events, project_id).await?;
     insert_record(
         conn,
@@ -700,11 +720,32 @@ pub struct IssueChanges {
 pub struct Enforce {
     /// Workflow transitions (off when an admin deletes a status with a replacement).
     pub transitions: bool,
+    /// Registered [`hooks::IssueChangeGuard`]s (e.g. hard WIP limits); an
+    /// audited admin override may exempt one target.
+    pub guards: hooks::Guards,
 }
 
 impl Default for Enforce {
     fn default() -> Self {
-        Self { transitions: true }
+        Self {
+            transitions: true,
+            guards: hooks::Guards::On,
+        }
+    }
+}
+
+impl IssueChanges {
+    /// Whether the change can alter what a guard looks at: the status or a
+    /// field boards filter on.
+    fn touches_guarded_fields(&self) -> bool {
+        self.status_id.is_some()
+            || self.type_id.is_some()
+            || self.priority.is_some()
+            || self.assignee_id.is_some()
+            || self.labels.is_some()
+            || self.add_labels.is_some()
+            || self.remove_labels.is_some()
+            || self.parent.is_some()
     }
 }
 
@@ -849,15 +890,58 @@ pub async fn update(
     changes: IssueChanges,
     enforce: Enforce,
 ) -> ApiResult<Issue> {
+    let (after, fields) = apply(conn, events, actor, issue_id, changes, enforce).await?;
+    if !fields.is_empty() {
+        let data = updated_data(&after, &fields);
+        publish_issue(
+            conn,
+            events,
+            after.project_id,
+            issue_id,
+            "issue.updated",
+            data,
+        )
+        .await?;
+    }
+    Ok(after)
+}
+
+/// The `issue.updated` payload: `{id, key, fields}` plus `rank` when it moved.
+pub fn updated_data(after: &Issue, fields: &[&str]) -> Value {
+    let mut data = json!({ "id": after.id, "key": after.key, "fields": fields });
+    if fields.contains(&"rank") {
+        data["rank"] = json!(after.rank);
+    }
+    data
+}
+
+/// [`update`] without publishing `issue.updated`: returns the issue and the
+/// changed fields, so a caller (e.g. a board move) can announce the change
+/// itself in a single event. Neighbour respacing is still published.
+pub async fn apply(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    issue_id: Uuid,
+    changes: IssueChanges,
+    enforce: Enforce,
+) -> ApiResult<(Issue, Vec<&'static str>)> {
     // Lock order is always project, then issue: hierarchy changes and moves
     // need the project lock, so take it before the issue row.
-    if changes.parent.is_some() || changes.type_id.is_some() || changes.rank.is_some() {
+    // So do changes an active guard looks at: it decides under this lock.
+    // Projects without active guards (e.g. no hard WIP limit) skip both.
+    let hierarchy = changes.rank.is_some() || changes.parent.is_some() || changes.type_id.is_some();
+    let mut guarded = false;
+    if hierarchy || changes.touches_guarded_fields() {
         let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(issue_id)
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| ApiError::not_found("issue"))?;
-        lock_project(conn, project_id).await?;
+        guarded = changes.touches_guarded_fields() && hooks::active(conn, project_id).await?;
+        if hierarchy || guarded {
+            lock_project(conn, project_id).await?;
+        }
     }
     let before = get_for_update(conn, issue_id).await?;
     let mut errors = FieldErrors::default();
@@ -868,6 +952,24 @@ pub async fn update(
         None => None,
     };
     errors.finish()?;
+    let proposed = hooks::ProposedValues {
+        issue_id,
+        status_id: v.status_id,
+        type_id: v.type_id,
+        priority: v.priority,
+        assignee_id: v.assignee_id,
+        labels: v.labels.clone(),
+        parent_id: v.parent_id,
+    };
+    if guarded && proposed != hooks::ProposedValues::of(&before) {
+        let ctx = hooks::GuardContext {
+            project_id: before.project_id,
+            before: Some(&before),
+            after: &proposed,
+            guards: enforce.guards,
+        };
+        hooks::check(conn, ctx).await?;
+    }
 
     sqlx::query(
         "UPDATE issues SET
@@ -906,26 +1008,10 @@ pub async fn update(
     if after.rank != before.rank {
         fields.push("rank"); // ordering is not history, but clients need to know
     }
-    if fields.is_empty() {
-        return Ok(after);
-    }
     if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
         watchers::add_silently(conn, issue_id, a).await?;
     }
-    let mut data = json!({ "id": issue_id, "key": after.key, "fields": fields });
-    if fields.contains(&"rank") {
-        data["rank"] = json!(after.rank);
-    }
-    publish_issue(
-        conn,
-        events,
-        before.project_id,
-        issue_id,
-        "issue.updated",
-        data,
-    )
-    .await?;
-    Ok(after)
+    Ok((after, fields))
 }
 
 /// Apply the same changes to many issues of `project_id`, atomically.

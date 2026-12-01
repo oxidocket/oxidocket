@@ -22,6 +22,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: PgPool, config: Config) -> Self {
+        // Feature hooks into work tracking (work::hooks), once per process.
+        crate::agile::install_hooks();
         let events = Events::default();
         Self {
             db,
