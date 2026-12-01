@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { curlFor, exampleFor, fillPath, groupByTag, objectProps, operations, adminOnly, opTitle, plainText, refName, resolve, typeLabel } from './openapi.js';
+import { curlFor, exampleFor, fillPath, groupByTag, objectProps, operations, adminOnly, opTitle, plainText, refName, requestExample, resolve, typeLabel } from './openapi.js';
 
 const doc = {
   openapi: '3.1.0',
@@ -88,6 +88,43 @@ describe('resolve / refName', () => {
   });
 });
 
+describe('requestExample (Try it)', () => {
+  const schema = {
+    type: 'object',
+    required: ['name', 'visibility', 'due', 'lead_id', 'start'],
+    properties: {
+      name: { type: 'string' },
+      visibility: { type: 'string', enum: ['internal', 'private'] },
+      due: { type: 'string', format: 'date' },
+      start: { type: 'string', format: 'date-time' },
+      lead_id: { type: 'string', format: 'uuid' },
+      description: { type: ['string', 'null'] },
+      expected_version: { type: 'integer' },
+      settings: { type: 'object', required: ['mode'], properties: { mode: { type: 'string', enum: ['fast'] }, extra: { type: 'string' } } },
+    },
+  };
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  const ex = requestExample(doc, schema, now);
+
+  it('sends only required fields', () => {
+    expect(Object.keys(ex).sort()).toEqual(['due', 'lead_id', 'name', 'start', 'visibility']);
+  });
+  it('uses enum values, future dates and no made-up ids', () => {
+    expect(ex.visibility).toBe('internal');
+    expect(Date.parse(ex.due)).toBeGreaterThan(now);
+    expect(Date.parse(ex.start)).toBeGreaterThan(now);
+    expect(ex.lead_id).toBe(''); // to fill in: a fake UUID would only 404
+  });
+  it('drops version preconditions even when listed as fields', () => {
+    const versioned = { type: 'object', required: ['version', 'name'], properties: { version: { type: 'integer' }, name: { type: 'string' } } };
+    expect(requestExample(doc, versioned, now)).toEqual({ name: 'Sample project' });
+  });
+  it('recurses into required objects', () => {
+    const nested = { type: 'object', required: ['settings'], properties: schema.properties };
+    expect(requestExample(doc, nested, now)).toEqual({ settings: { mode: 'fast' } });
+  });
+});
+
 describe('exampleFor', () => {
   it('builds a plausible example and stops at recursion', () => {
     const ex = exampleFor(doc, { $ref: '#/components/schemas/NewProject' });
@@ -161,16 +198,15 @@ describe('objectProps', () => {
 });
 
 describe('adminOnly', () => {
-  const op = (apiPath, summary = '', description = '') => ({ apiPath, summary, description });
-  it.each([
-    [op('/admin/auth-providers', 'Create an identity provider.'), true],
-    [op('/users', 'Create a local user. Admin only.'), true],
-    [op('/projects/import', 'Upload a project archive (one or more projects; administrators, because'), true],
-    [op('/admin/export', 'Export the whole instance (administrators): every user'), true],
-    [op('/jobs/{id}', 'Get a background job. Visible to its creator and administrators.'), false],
-    [op('/users', 'List users, ordered by username. Only administrators can search by email,'), false],
-    [op('/projects', 'Create a project. You become its admin; default issue types and workflow are added.'), false],
-  ])('%o -> %s', (o, expected) => expect(adminOnly(o)).toBe(expected));
+  it('reads only the server marker, never the wording', () => {
+    const doc = { paths: {
+      '/api/v1/imports/{id}': { get: { operationId: 'getImport', summary: 'Get an import.', 'x-oxidocket-admin': true } },
+      '/api/v1/users': { post: { operationId: 'createUser', summary: 'Create a local user. Admin only.' } },
+      '/api/v1/admin/notes': { get: { operationId: 'x', summary: '(administrators)' } },
+    } };
+    const byId = Object.fromEntries(operations(doc).map((o) => [o.id, adminOnly(o)]));
+    expect(byId).toEqual({ getImport: true, createUser: false, x: false });
+  });
 });
 
 describe("plainText / opTitle", () => {

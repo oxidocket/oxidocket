@@ -123,7 +123,8 @@ pub struct VersionConflict {
         (status = 200, body = AdminSettings,
          headers(("ETag" = String, description = "`\"<version>\"`; send it back as `If-Match` when saving"))),
         (status = 401, body = Problem), (status = 403, body = Problem),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_settings(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Response> {
     // Always read the database here: the console must never show stale values.
@@ -169,7 +170,8 @@ pub struct SettingsPatch {
         (status = 401, body = Problem), (status = 403, body = Problem),
         (status = 409, body = VersionConflict, description = "Changed since the expected version"),
         (status = 422, body = Problem, description = "Unknown setting or invalid value (field errors)"),
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn update_settings(
     State(state): State<AppState>,

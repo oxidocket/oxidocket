@@ -34,6 +34,8 @@ export function operations(doc) {
         parameters: [...(item.parameters ?? []), ...(op.parameters ?? [])].map((p) => resolve(doc, p)),
         requestBody: resolve(doc, op.requestBody),
         responses: op.responses ?? {},
+        // Set by the server on operations only instance administrators may call.
+        adminOnly: op['x-oxidocket-admin'] === true,
         isPublic: Array.isArray(op.security) && op.security.every((s) => Object.keys(s).length === 0),
         deprecated: !!op.deprecated,
       });
@@ -54,10 +56,12 @@ export function groupByTag(doc, ops) {
 
 const firstType = (t) => (Array.isArray(t) ? (t.find((x) => x !== 'null') ?? 'null') : t);
 
+const WEEK = 7 * 864e5;
+// Dates are a week ahead, so due dates and sprint ends pass "not in the past" checks.
 const STRING_FORMATS = {
-  uuid: () => '01936f7e-4c2a-7d10-9b3e-5a4f2c1d0e8b',
-  'date-time': () => new Date('2026-01-15T09:30:00Z').toISOString(),
-  date: () => '2026-01-15',
+  uuid: (opts) => (opts.requiredOnly ? '' : '01936f7e-4c2a-7d10-9b3e-5a4f2c1d0e8b'),
+  'date-time': (opts) => new Date((opts.now ?? Date.now()) + WEEK).toISOString(),
+  date: (opts) => new Date((opts.now ?? Date.now()) + WEEK).toISOString().slice(0, 10),
   email: () => 'ada@example.com',
   uri: () => 'https://example.com',
 };
@@ -86,12 +90,13 @@ const BY_NAME = {
 /**
  * A plausible example value for a schema. Uses the schema example when there
  * is one, then the property name, then the format. Recursion yields `{}`.
+ * `opts.requiredOnly` (see requestExample) keeps only required properties.
  */
-export function exampleFor(doc, schema, seen = new Set(), name = undefined) {
+export function exampleFor(doc, schema, seen = new Set(), name = undefined, opts = {}) {
   if (!schema) return undefined;
   if (schema.$ref) {
     if (seen.has(schema.$ref)) return {};
-    return exampleFor(doc, resolve(doc, schema), new Set(seen).add(schema.$ref), name);
+    return exampleFor(doc, resolve(doc, schema), new Set(seen).add(schema.$ref), name, opts);
   }
   if (schema.example !== undefined) return schema.example;
   if (schema.default !== undefined) return schema.default;
@@ -100,18 +105,22 @@ export function exampleFor(doc, schema, seen = new Set(), name = undefined) {
   const variants = schema.oneOf ?? schema.anyOf;
   if (variants) {
     const choice = variants.find((v) => firstType(resolve(doc, v)?.type) !== 'null') ?? variants[0];
-    return exampleFor(doc, choice, seen, name);
+    return exampleFor(doc, choice, seen, name, opts);
   }
-  if (schema.allOf) return Object.assign({}, ...schema.allOf.map((s) => exampleFor(doc, s, seen)));
+  if (schema.allOf) return Object.assign({}, ...schema.allOf.map((s) => exampleFor(doc, s, seen, undefined, opts)));
 
   const type = firstType(schema.type) ?? (schema.properties ? 'object' : undefined);
   switch (type) {
     case 'object':
-      return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([k, v]) => [k, exampleFor(doc, v, seen, k)]));
+    {
+      const required = new Set(schema.required ?? []);
+      const keep = ([k]) => !opts.requiredOnly || (required.has(k) && !VERSION_FIELD.test(k));
+      return Object.fromEntries(Object.entries(schema.properties ?? {}).filter(keep).map(([k, v]) => [k, exampleFor(doc, v, seen, k, opts)]));
+    }
     case 'array':
-      return schema.items ? [exampleFor(doc, schema.items, seen)] : [];
+      return schema.items ? [exampleFor(doc, schema.items, seen, undefined, opts)] : [];
     case 'string':
-      return BY_NAME[name]?.() ?? STRING_FORMATS[schema.format]?.() ?? 'string';
+      return BY_NAME[name]?.() ?? STRING_FORMATS[schema.format]?.(opts) ?? 'string';
     case 'integer':
     case 'number':
       return schema.minimum ?? 0;
@@ -124,17 +133,22 @@ export function exampleFor(doc, schema, seen = new Set(), name = undefined) {
   }
 }
 
+// Optimistic-concurrency preconditions: sent deliberately, never as a guess.
+const VERSION_FIELD = /(^|_)version$/;
+
 /**
- * Is this operation for instance administrators only? Everything under
- * /admin, plus operations whose docs say so ("Admin only.", "(administrators").
- * Used to keep the palette from offering endpoints a user can't call; the
- * server still authorises every request.
+ * The body Try it starts from: only required fields, so it is valid as sent;
+ * enum values, dates in the future, and an empty string (to fill in) rather
+ * than a made-up id that would only 404. Version preconditions are left out.
  */
-export function adminOnly(op) {
-  if (/^\/admin(\/|$)/.test(op?.apiPath ?? '')) return true;
-  const text = `${op?.summary ?? ''} ${op?.description ?? ''}`;
-  return /\badmin only\b|\([^)]*\badministrators\b/i.test(text);
-}
+export const requestExample = (doc, schema, now = Date.now()) => exampleFor(doc, schema, new Set(), undefined, { requiredOnly: true, now });
+
+/**
+ * Is this operation for instance administrators only? The server marks them
+ * (`x-oxidocket-admin`, kept honest by tests/admin_marker.rs), so clients
+ * like the palette don't offer what would be refused.
+ */
+export const adminOnly = (op) => op?.adminOnly === true;
 
 /** Markdown (as found in OpenAPI summaries) to plain readable text. */
 export function plainText(md) {

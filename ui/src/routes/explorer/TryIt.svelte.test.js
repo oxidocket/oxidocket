@@ -67,6 +67,39 @@ describe('TryIt', () => {
     expect(errors).not.toHaveBeenCalled();
   });
 
+  it('starts from a body of required fields and sends header parameters', async () => {
+    const getBoard = {
+      id: 'updateBoard',
+      method: 'PATCH',
+      apiPath: '/boards/{id}',
+      parameters: [
+        { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+        { name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'The ETag you started from' },
+      ],
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, expected_version: { type: 'integer' }, columns: { type: 'array' } } },
+          },
+        },
+      },
+      responses: {},
+    };
+    component = mount(TryIt, { target: document.body, props: { doc: {}, op: getBoard } });
+    flushSync();
+    expect(JSON.parse(document.querySelector('#try-body').value)).toEqual({ name: 'Sample project' });
+
+    const [id, ifMatch] = document.querySelectorAll('.params input');
+    type(id, 'b1');
+    type(ifMatch, '"7"');
+    sendButton().click();
+    await vi.waitFor(() => expect(api.send).toHaveBeenCalled());
+    const [method, url, opts] = api.send.mock.calls[0];
+    expect([method, url]).toEqual(['PATCH', '/boards/b1']);
+    expect(opts.headers).toEqual({ 'If-Match': '"7"' });
+    expect(JSON.parse(opts.raw)).toEqual({ name: 'Sample project' });
+  });
+
   it('resets parameters when the operation changes', async () => {
     const props = $state({ doc: {}, op: getUser });
     component = mount(TryIt, { target: document.body, props });
