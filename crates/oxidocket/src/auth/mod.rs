@@ -90,7 +90,8 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn is_safe(method: &Method) -> bool {
+/// GET, HEAD and OPTIONS: requests that must not change anything.
+pub fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 

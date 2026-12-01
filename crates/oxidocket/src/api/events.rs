@@ -41,17 +41,33 @@ const MAX_TOPICS: usize = 100;
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct StreamParams {
-    /// Comma-separated topics: `project:<id>`, `issue:<id>`, `user:<your id>`.
+    /// Comma-separated topics: `project:<id>`, `issue:<id>`, `user:<your id>`,
+    /// `instance` (instance settings changed: refetch `GET /instance`).
     topics: String,
+}
+
+/// `instance` (instance settings: banner, maintenance, branding) has no id.
+const INSTANCE: &str = crate::admin::settings::TOPIC;
+
+/// The event topic string for a parsed topic.
+fn topic_name(kind: &str, id: Uuid) -> String {
+    if kind == INSTANCE {
+        INSTANCE.to_owned()
+    } else {
+        format!("{kind}:{id}")
+    }
 }
 
 fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
     let mut out: Vec<(String, Uuid)> = Vec::new();
     for t in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-        let parsed = t
-            .split_once(':')
-            .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "user"))
-            .and_then(|(kind, id)| Some((kind.to_owned(), Uuid::try_parse(id).ok()?)));
+        let parsed = (t == INSTANCE)
+            .then(|| (INSTANCE.to_owned(), Uuid::nil()))
+            .or_else(|| {
+                t.split_once(':')
+                    .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "user"))
+                    .and_then(|(kind, id)| Some((kind.to_owned(), Uuid::try_parse(id).ok()?)))
+            });
         let Some(topic) = parsed else {
             return Err(ApiError::invalid("topics", format!("invalid topic {t:?}")));
         };
@@ -71,6 +87,8 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
 /// Can `user` follow this topic? Invisible or unknown resources are 404.
 async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiResult<()> {
     match kind {
+        // Public information (`GET /instance`); any signed-in user may follow it.
+        INSTANCE => Ok(()),
         "project" => authz::require_project_role(db, user, id, ProjectRole::Viewer)
             .await
             .map(drop),
@@ -140,7 +158,9 @@ async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) 
     }
     for (kind, id) in topics {
         authorize(db, user, kind, *id).await.map_err(|e| match e {
-            ApiError::NotFound(_) => ApiError::not_found(format!("topic {kind}:{id}")),
+            ApiError::NotFound(_) => {
+                ApiError::not_found(format!("topic {}", topic_name(kind, *id)))
+            }
             other => other,
         })?;
     }
@@ -261,7 +281,7 @@ async fn stream_events(
     authorize_all(&state.db, &user, &parsed).await?;
     // Subscribe before replying so nothing published after `ready` is missed.
     let rx = state.events.subscribe();
-    let topics: HashSet<String> = parsed.iter().map(|(k, id)| format!("{k}:{id}")).collect();
+    let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
     let issue_ids: Vec<Uuid> = parsed
         .iter()
         .filter(|(k, _)| k == "issue")
@@ -312,5 +332,8 @@ mod tests {
         assert!(parse_topics("").is_err());
         assert!(parse_topics("project:nope").is_err());
         assert!(parse_topics(&format!("board:{id}")).is_err());
+        let instance = parse_topics(&format!("instance, project:{id}")).unwrap();
+        assert_eq!(instance[0].0, "instance");
+        assert!(parse_topics("instance:x").is_err());
     }
 }

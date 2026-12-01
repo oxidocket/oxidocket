@@ -24,8 +24,20 @@ pub async fn create(
     user_agent: Option<&str>,
     ip: Option<&str>,
 ) -> sqlx::Result<Cookie<'static>> {
+    create_with_ttl(db, config, config.session_ttl, user_id, user_agent, ip).await
+}
+
+/// [`create`] with an explicit lifetime (the instance-settings override).
+pub async fn create_with_ttl(
+    db: &PgPool,
+    config: &Config,
+    ttl: std::time::Duration,
+    user_id: Uuid,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> sqlx::Result<Cookie<'static>> {
     let raw = token::generate("");
-    let ttl = Duration::from_std(config.session_ttl).unwrap_or_else(|_| Duration::days(14));
+    let ttl = Duration::from_std(ttl).unwrap_or_else(|_| Duration::days(14));
     sqlx::query(
         "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip) VALUES ($1, $2, $3, $4, $5)",
     )
