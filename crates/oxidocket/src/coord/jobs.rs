@@ -12,7 +12,10 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -43,6 +46,12 @@ pub struct Job {
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Queued jobs of a limited lane: what they are waiting for, e.g.
+    /// `portability.import 0192… (42% done)` for administrators and
+    /// `1 other export/import job(s)` for others. Filled by [`explain_wait`].
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
 }
 
 /// Columns matching [`Job`], for queries that select jobs.
@@ -51,9 +60,24 @@ pub const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, ma
 pub type HandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
 
+/// A job failure that retrying cannot fix (invalid input, a conflict): the
+/// job fails at once instead of being retried with backoff. Return it (or wrap
+/// it with `anyhow` context) from a handler.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Permanent(pub String);
+
+/// Kinds that share a per-pod concurrency limit.
+#[derive(Clone)]
+struct Lane {
+    kinds: Vec<&'static str>,
+    permits: Arc<Semaphore>,
+}
+
 #[derive(Default, Clone)]
 pub struct JobRegistry {
     handlers: HashMap<&'static str, Handler>,
+    lanes: Vec<Lane>,
 }
 
 impl JobRegistry {
@@ -65,6 +89,39 @@ impl JobRegistry {
         self.handlers
             .insert(kind, Arc::new(move |s, j| Box::pin(f(s, j))));
         self
+    }
+
+    /// Run at most `max` jobs of these kinds at once on this pod (heavy work
+    /// such as imports and exports), so they cannot occupy every worker.
+    /// Workers simply do not claim them while the lane is full.
+    pub fn limit(&mut self, kinds: &[&'static str], max: usize) -> &mut Self {
+        self.lanes.push(Lane {
+            kinds: kinds.to_vec(),
+            permits: Arc::new(Semaphore::new(max.max(1))),
+        });
+        self
+    }
+
+    /// Take a permit in every lane with room. Returns the permits and the
+    /// kinds that must not be claimed now.
+    fn reserve(&self) -> (Vec<(&Lane, OwnedSemaphorePermit)>, Vec<&'static str>) {
+        let mut permits = Vec::new();
+        let mut full = Vec::new();
+        for lane in &self.lanes {
+            match lane.permits.clone().try_acquire_owned() {
+                Ok(p) => permits.push((lane, p)),
+                Err(_) => full.extend(lane.kinds.iter().copied()),
+            }
+        }
+        (permits, full)
+    }
+
+    /// The kinds that share `kind`'s lane, if it has one.
+    pub fn lane_of(&self, kind: &str) -> Option<&[&'static str]> {
+        self.lanes
+            .iter()
+            .find(|l| l.kinds.contains(&kind))
+            .map(|l| l.kinds.as_slice())
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &&'static str> {
@@ -107,6 +164,49 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
     .await
 }
 
+/// For a queued job of a limited lane, say what it waits for. With `detail`
+/// (administrators) the running jobs are named with their progress; others
+/// only learn how many there are, e.g. `2 other export/import job(s)`.
+pub async fn explain_wait(
+    db: &PgPool,
+    registry: &JobRegistry,
+    job: &mut Job,
+    detail: bool,
+) -> sqlx::Result<()> {
+    if job.status != "queued" {
+        return Ok(());
+    }
+    let Some(kinds) = registry.lane_of(&job.kind) else {
+        return Ok(());
+    };
+    let running: Vec<(Uuid, String, f32)> = sqlx::query_as(
+        "SELECT id, kind, progress FROM jobs WHERE status = 'running' AND kind = ANY($1)
+          ORDER BY created_at",
+    )
+    .bind(kinds)
+    .fetch_all(db)
+    .await?;
+    if running.is_empty() {
+        return Ok(());
+    }
+    job.waiting_for = Some(if detail {
+        running
+            .iter()
+            .take(3)
+            .map(|(id, kind, p)| format!("{kind} {id} ({:.0}% done)", p * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        // `portability.export`, `portability.import` -> `export/import`.
+        let lane: Vec<&str> = kinds
+            .iter()
+            .map(|k| k.rsplit('.').next().unwrap_or(k))
+            .collect();
+        format!("{} other {} job(s)", running.len(), lane.join("/"))
+    });
+    Ok(())
+}
+
 /// Cancel a job that has not started yet. Returns whether it was cancelled.
 pub async fn cancel<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'queued'")
@@ -128,16 +228,17 @@ pub async fn set_progress(db: &PgPool, id: Uuid, progress: f32) -> sqlx::Result<
     Ok(())
 }
 
-async fn claim(db: &PgPool, worker: &str) -> sqlx::Result<Option<Job>> {
+async fn claim(db: &PgPool, worker: &str, skip: &[&str]) -> sqlx::Result<Option<Job>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
                 locked_until = now() + make_interval(secs => $2)
-          WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= now()
+          WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= now() AND kind <> ALL($3)
                        ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING {JOB_COLUMNS}"
     )))
     .bind(worker)
     .bind(LEASE.as_secs_f64())
+    .bind(skip)
     .fetch_optional(db)
     .await
 }
@@ -183,7 +284,7 @@ async fn finish(db: &PgPool, job: &Job, outcome: anyhow::Result<Value>) -> sqlx:
             .await?;
         }
         Err(err) => {
-            let retry = job.attempts < job.max_attempts;
+            let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
             tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
             // Exponential backoff: 10s, 40s, 90s, ...
             let backoff = 10.0 * f64::from(job.attempts.pow(2));
@@ -207,9 +308,13 @@ async fn finish(db: &PgPool, job: &Job, outcome: anyhow::Result<Value>) -> sqlx:
 
 /// Claim and run one job if available. Returns whether a job ran.
 pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
-    let Some(job) = claim(&state.db, worker).await? else {
+    let (mut permits, full) = state.jobs.reserve();
+    let Some(job) = claim(&state.db, worker, &full).await? else {
         return Ok(false);
     };
+    // Keep only the permit of the claimed job's lane (held until it ends).
+    permits.retain(|(lane, _)| lane.kinds.contains(&job.kind.as_str()));
+    let _permit = permits.pop();
     // The worker loop checks for shutdown before claiming, but a claim already
     // under way when SIGTERM arrives can still land. Never *start* a job once
     // shutdown has begun: hand it back untouched for another pod.
@@ -272,5 +377,31 @@ pub async fn drain(workers: Vec<JoinHandle<()>>) {
         if let Err(e) = worker.await {
             tracing::warn!(error = %e, "job worker ended abnormally");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_lane_excludes_its_kinds_until_a_permit_is_returned() {
+        let mut reg = JobRegistry::default();
+        reg.limit(&["export", "import"], 1);
+        let (permits, full) = reg.reserve();
+        assert_eq!(permits.len(), 1);
+        assert_eq!(full, Vec::<&str>::new());
+        let (none, full_now) = reg.reserve();
+        assert_eq!(none.len(), 0);
+        assert_eq!(full_now, ["export", "import"]);
+        drop(permits);
+        assert_eq!(reg.reserve().1, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn permanent_failures_are_recognised_through_context() {
+        let err = anyhow::Error::new(Permanent("bad input".into())).context("import");
+        assert!(err.is::<Permanent>());
+        assert!(!anyhow::anyhow!("network").is::<Permanent>());
     }
 }

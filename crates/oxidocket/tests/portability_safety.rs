@@ -1,0 +1,615 @@
+//! Portability, round 3: project archives cannot smuggle instance-wide data,
+//! SSO providers arrive disabled with their risks named, settings imports
+//! are validated and shown as a diff, colliding ids are regenerated, failed
+//! plans are not re-applied unchanged, and boards, sprints and saved filters
+//! travel.
+
+// Test helpers panic on malformed responses by design.
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
+mod common;
+mod portability_support;
+mod work_support;
+
+use common::{TestApp, TestUser};
+use portability_support::{
+    apply_import, drop_instance, export, fresh_instance, rehash, repack, run_jobs, seed_project,
+    unpack, upload,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn member<'a>(files: &'a mut [(String, Vec<u8>)], name: &str) -> &'a mut Vec<u8> {
+    &mut files.iter_mut().find(|(n, _)| n == name).unwrap().1
+}
+
+fn codes(plan: &Value, list: &str) -> Vec<String> {
+    plan[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A project archive of OXI from a fresh source instance.
+async fn project_archive(app: &TestApp, root: &TestUser) -> Vec<(String, Vec<u8>)> {
+    seed_project(app, "OXI").await;
+    unpack(&export(app, root, "/api/v1/projects/OXI/export?include_emails=true").await)
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let good = project_archive(&app, &root).await;
+    let users_line = String::from_utf8(
+        good.iter()
+            .find(|(n, _)| n == "users.ndjson")
+            .unwrap()
+            .1
+            .clone(),
+    )
+    .unwrap()
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    let user: Value = serde_json::from_str(&users_line).unwrap();
+    let with = |extra: &dyn Fn(&mut Value)| {
+        let mut u = user.clone();
+        extra(&mut u);
+        format!("{u}\n")
+    };
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "instance_settings.ndjson",
+            "{\"settings\":{\"instance_name\":\"Pwned\",\"signup\":{\"mode\":\"open\"}},\"local_login_enabled\":true}\n".into(),
+            "instance settings",
+        ),
+        (
+            "auth_providers.ndjson",
+            format!(
+                "{{\"id\":\"{}\",\"kind\":\"saml\",\"name\":\"Evil\",\"enabled\":true,\"position\":0,\"config\":{{}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+                Uuid::now_v7()
+            ),
+            "single sign-on providers",
+        ),
+        ("users.ndjson", with(&|u| u["account"] = json!({ "is_admin": true, "is_active": true, "preferences": {}, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "last_login_at": null })), "account state"),
+        ("users.ndjson", with(&|u| u["auth_source"] = json!("saml")), "sign-in identities"),
+        ("users.ndjson", with(&|u| u["external_id"] = json!("admin@idp")), "sign-in identities"),
+        (
+            "saved_filters.ndjson",
+            format!(
+                "{{\"id\":\"{}\",\"owner_id\":\"{}\",\"name\":\"x\",\"description\":\"\",\"oql\":\"priority = high\",\"visibility\":\"public\",\"project_id\":null,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+                Uuid::now_v7(),
+                user["id"].as_str().unwrap()
+            ),
+            "private and public saved filters",
+        ),
+    ];
+    for (file, line, what) in cases {
+        let mut files = good.clone();
+        let target = member(&mut files, file);
+        if file == "users.ndjson" {
+            let text = String::from_utf8(target.clone()).unwrap();
+            let rest = text.split_once('\n').map_or("", |(_, r)| r);
+            *target = format!("{line}{rest}").into_bytes();
+        } else {
+            target.extend_from_slice(line.as_bytes());
+        }
+        rehash(&mut files);
+        let res = upload(&app, &root, "/api/v1/projects/import", repack(&files)).await;
+        res.assert_status(422);
+        assert!(
+            res.text().contains(what) && res.text().contains("full-instance archive"),
+            "{file}: {}",
+            res.text()
+        );
+    }
+
+    // Even if such an archive got stored, the apply refuses it.
+    let ok = upload(&app, &root, "/api/v1/projects/import", repack(&good)).await;
+    ok.assert_status(201);
+    let id = ok.json["id"].as_str().unwrap().to_owned();
+    let mut smuggled = good.clone();
+    member(&mut smuggled, "instance_settings.ndjson").extend_from_slice(
+        b"{\"settings\":{\"instance_name\":\"Pwned\"},\"local_login_enabled\":true}\n",
+    );
+    rehash(&mut smuggled);
+    let bytes = repack(&smuggled);
+    sqlx::query("DELETE FROM portability_chunks WHERE archive_id = $1")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(app.db())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, 0, $2)")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .bind(&bytes)
+        .execute(app.db())
+        .await
+        .unwrap();
+    let started = app
+        .post(&format!("/api/v1/imports/{id}/apply"))
+        .token(&root)
+        .json(json!({ "project_key": "OXI2" }))
+        .send()
+        .await;
+    started.assert_status(202);
+    run_jobs(&app).await;
+    let shown = app
+        .get(&format!("/api/v1/imports/{id}"))
+        .token(&root)
+        .send()
+        .await
+        .json
+        .clone();
+    assert!(
+        shown["last_failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("full-instance archive"),
+        "{shown}"
+    );
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT settings->>'instance_name' FROM instance_settings")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_ne!(name.as_deref(), Some("Pwned"));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    sqlx::query(
+        r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config)
+           VALUES ($1, 'ldap', 'Corp LDAP', true, 0,
+                   '{"url": "ldaps://ldap.example", "user_base_dn": "dc=example", "bind_dn": "cn=svc,dc=example",
+                     "mapping": {"admin_groups": ["staff"], "auto_create": true}}'),
+                  ($2, 'oidc', 'Plain OIDC', true, 1, '{"issuer_url": "https://id.example", "client_id": "oxi", "mapping": {"auto_create": false}}')"#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .execute(a.db())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme", "signup": {"mode": "open"},
+               "session_ttl_hours": 2000, "banner": {"message": "Hello **all**", "severity": "info"},
+               "maintenance": {"enabled": true, "message": "Back soon"}}'"#,
+    )
+    .execute(a.db())
+    .await
+    .unwrap();
+    let bytes = export(&a, &root, "/api/v1/admin/export").await;
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root_b = b.admin("root").await;
+    let plan = upload(&b, &root_b, "/api/v1/admin/import", bytes.clone()).await;
+    plan.assert_status(201);
+    let plan = plan.json;
+    assert_eq!(plan["ready"], true, "{plan}");
+    let warnings = plan["warnings"].as_array().unwrap();
+    let ldap = warnings
+        .iter()
+        .find(|w| w["record"] == "Corp LDAP")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(ldap.contains("imported disabled"), "{ldap}");
+    assert!(
+        ldap.contains("grants administrator rights to members of staff"),
+        "{ldap}"
+    );
+    assert!(ldap.contains("creates an account for anyone"), "{ldap}");
+    assert!(ldap.contains("bind password"), "{ldap}");
+    let oidc = warnings
+        .iter()
+        .find(|w| w["record"] == "Plain OIDC")
+        .unwrap()
+        .clone();
+    assert_eq!(oidc["code"], "provider_disabled", "{oidc}");
+    assert!(
+        oidc["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("enter its client secret again, if the identity provider requires one (secrets are never exported)"),
+        "{oidc}"
+    );
+    for code in [
+        "signup_open",
+        "long_sessions",
+        "banner",
+        "maintenance_on",
+        "replaces_settings",
+    ] {
+        assert!(
+            codes(&plan, "warnings").contains(&code.to_owned()),
+            "{code} in {plan}"
+        );
+    }
+    assert_eq!(
+        plan["settings_changes"]["instance_name"]["after"], "Acme",
+        "{plan}"
+    );
+    assert_eq!(plan["settings_changes"]["signup"]["before"], Value::Null);
+    apply_import(&b, &root_b, plan["id"].as_str().unwrap(), json!({})).await;
+    let enabled: Vec<bool> = sqlx::query_scalar("SELECT enabled FROM auth_providers")
+        .fetch_all(b.db())
+        .await
+        .unwrap();
+    assert_eq!(enabled, [false, false]);
+
+    // Invalid settings are errors, never silently reset.
+    let mut files = unpack(&bytes);
+    let settings = member(&mut files, "instance_settings.ndjson");
+    *settings = String::from_utf8(settings.clone())
+        .unwrap()
+        .replace(
+            "\"session_ttl_hours\":2000",
+            "\"session_ttl_hours\":\"forever\"",
+        )
+        .into_bytes();
+    rehash(&mut files);
+    let bad = upload(&b, &root_b, "/api/v1/admin/import", repack(&files)).await;
+    bad.assert_status(201);
+    let error = bad.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "invalid_setting")
+        .unwrap()
+        .clone();
+    assert_eq!(error["field"], "settings.session_ttl_hours", "{error}");
+    drop_instance(&pool, b, &db_b).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn colliding_ids_are_regenerated(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let first = |name: &str| -> Value {
+        serde_json::from_slice(
+            files
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .split(|b| *b == b'\n')
+                .next()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let (issue, comment, link) = (
+        first("issues.ndjson"),
+        first("comments.ndjson"),
+        first("links.ndjson"),
+    );
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    // Another project here happens to use the same issue, comment and link ids.
+    b.post("/api/v1/projects")
+        .token(&importer)
+        .json(json!({ "key": "ZZZ", "name": "Other" }))
+        .send()
+        .await
+        .assert_status(201);
+    let x = work_support::create_issue(&b, &importer, "ZZZ", json!({ "summary": "x" })).await;
+    let y = work_support::create_issue(&b, &importer, "ZZZ", json!({ "summary": "y" })).await;
+    let id = |v: &Value| Uuid::parse_str(v["id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, rank)
+         SELECT $1, project_id, 99, type_id, status_id, 'same id', 'zzzzzzzzzzzz' FROM issues WHERE id = $2",
+    )
+    .bind(id(&issue))
+    .bind(id(&x))
+    .execute(b.db())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO comments (id, issue_id, author_id, body) VALUES ($1, $2, $3, 'same id')",
+    )
+    .bind(id(&comment))
+    .bind(id(&issue))
+    .bind(importer.id)
+    .execute(b.db())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issue_links (id, source_id, target_id, kind) VALUES ($1, $2, $3, 'relates')",
+    )
+    .bind(id(&link))
+    .bind(id(&issue))
+    .bind(id(&y))
+    .execute(b.db())
+    .await
+    .unwrap();
+
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files))
+        .await
+        .json
+        .clone();
+    assert_eq!(plan["ready"], true, "{plan}");
+    let result = apply_import(&b, &importer, plan["id"].as_str().unwrap(), json!({})).await;
+    assert!(result["ids_regenerated"].as_u64().unwrap() >= 3, "{result}");
+    let copy = b.get("/api/v1/issues/OXI-1").token(&importer).send().await;
+    copy.assert_status(200);
+    assert_ne!(copy.json["id"], issue["id"]);
+    let comments = b
+        .get("/api/v1/issues/OXI-2/comments")
+        .token(&importer)
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(comments["items"].as_array().unwrap().len(), 2);
+    drop_instance(&pool, b, &db_b).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nul_characters_are_located_errors_not_crashes(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut files = project_archive(&app, &root).await;
+    let users = member(&mut files, "users.ndjson");
+    *users = String::from_utf8(users.clone())
+        .unwrap()
+        .replacen("\"display_name\":\"", "\"display_name\":\"\\u0000", 1)
+        .into_bytes();
+    let history = member(&mut files, "history.ndjson");
+    *history = String::from_utf8(history.clone())
+        .unwrap()
+        .replacen("\"new_value\":{", "\"new_value\":{\"x\":\"\\u0000\",", 1)
+        .into_bytes();
+    rehash(&mut files);
+    let res = upload(&app, &root, "/api/v1/projects/import", repack(&files)).await;
+    res.assert_status(201);
+    let errors: Vec<(String, u64)> = res.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["code"] == "invalid_text")
+        .map(|e| {
+            (
+                e["file"].as_str().unwrap().to_owned(),
+                e["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        errors.iter().any(|(f, _)| f == "users.ndjson"),
+        "{}",
+        res.json
+    );
+    assert!(
+        errors.iter().any(|(f, _)| f == "history.ndjson"),
+        "{}",
+        res.json
+    );
+    assert_eq!(res.json["ready"], false);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn self_parents_and_admin_matches_are_explained(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let mut files = project_archive(&a, &root).await;
+    let issues = member(&mut files, "issues.ndjson");
+    let text = String::from_utf8(issues.clone()).unwrap();
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    *issues = text
+        .replacen(
+            "\"parent_id\":null",
+            &format!("\"parent_id\":\"{}\"", first["id"].as_str().unwrap()),
+            1,
+        )
+        .into_bytes();
+    rehash(&mut files);
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    // An administrator here shares an archived member's email.
+    b.admin("boss").await;
+    sqlx::query("UPDATE users SET email = 'oxi_member@example.com' WHERE username = 'boss'")
+        .execute(b.db())
+        .await
+        .unwrap();
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files))
+        .await
+        .json
+        .clone();
+    let errors = plan["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|e| e["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be its own parent")),
+        "{plan}"
+    );
+    let admin = errors
+        .iter()
+        .find(|e| e["code"] == "matches_admin")
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(
+        admin["message"].as_str().unwrap().contains("boss"),
+        "{admin}"
+    );
+    drop_instance(&pool, b, &db_b).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_failed_plan_is_not_applied_again_unchanged(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let files = project_archive(&a, &root).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files))
+        .await
+        .json
+        .clone();
+    let id = plan["id"].as_str().unwrap().to_owned();
+    // Something the dry run cannot foresee: the database refuses history.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_history() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'history is frozen' USING ERRCODE = '23514'; END $$;
+         CREATE TRIGGER refuse_history BEFORE INSERT ON issue_history FOR EACH ROW EXECUTE FUNCTION refuse_history();",
+    )
+    .execute(b.db())
+    .await
+    .unwrap();
+    b.post(&format!("/api/v1/imports/{id}/apply"))
+        .token(&importer)
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(202);
+    run_jobs(&b).await;
+    let shown = b
+        .get(&format!("/api/v1/imports/{id}"))
+        .token(&importer)
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(shown["ready"], false);
+    assert!(
+        shown["last_failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("history.ndjson"),
+        "{shown}"
+    );
+    // The same plan stays not ready, and is refused...
+    let same = b
+        .post(&format!("/api/v1/imports/{id}/plan"))
+        .token(&importer)
+        .json(json!({}))
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(same["ready"], false);
+    assert!(same["last_failure"].is_object());
+    b.post(&format!("/api/v1/imports/{id}/apply"))
+        .token(&importer)
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(409);
+    // ...unless the plan changes, or the retry is explicit.
+    let changed = b
+        .post(&format!("/api/v1/imports/{id}/plan"))
+        .token(&importer)
+        .json(json!({ "project_key": "OXI2" }))
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(changed["ready"], true, "{changed}");
+    sqlx::raw_sql("DROP TRIGGER refuse_history ON issue_history")
+        .execute(b.db())
+        .await
+        .unwrap();
+    apply_import(&b, &importer, &id, json!({ "retry": true })).await;
+    drop_instance(&pool, b, &db_b).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn queued_portability_jobs_say_what_they_wait_for(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    seed_project(&app, "OXI").await;
+    let first = app
+        .post("/api/v1/projects/OXI/export")
+        .token(&root)
+        .send()
+        .await
+        .json["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = app
+        .post("/api/v1/projects/OXI/export")
+        .token(&root)
+        .send()
+        .await
+        .json["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE jobs SET status = 'running', progress = 0.42 WHERE id = $1")
+        .bind(Uuid::parse_str(&first).unwrap())
+        .execute(app.db())
+        .await
+        .unwrap();
+    let job = app
+        .get(&format!("/api/v1/jobs/{second}"))
+        .token(&root)
+        .send()
+        .await
+        .json
+        .clone();
+    let waiting = job["waiting_for"].as_str().unwrap();
+    assert!(
+        waiting.contains(&first) && waiting.contains("42% done"),
+        "{waiting}"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn boards_sprints_and_filters_travel_and_follow_a_new_key(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let files = project_archive(&app, &root).await;
+    let manifest: Value = serde_json::from_slice(&files[0].1).unwrap();
+    for (name, n) in [
+        ("boards", 1),
+        ("board_columns", 4),
+        ("sprints", 1),
+        ("sprint_issues", 2),
+        ("saved_filters", 1),
+        ("filter_stars", 1),
+    ] {
+        assert_eq!(manifest["counts"][name], n, "{name}: {manifest}");
+    }
+    // Copy under a new key: boards, sprints and the filter follow it.
+    let plan = upload(&app, &root, "/api/v1/projects/import", repack(&files))
+        .await
+        .json
+        .clone();
+    apply_import(
+        &app,
+        &root,
+        plan["id"].as_str().unwrap(),
+        json!({ "project_key": "OXI2" }),
+    )
+    .await;
+    let (boards, sprints): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM boards b JOIN projects p ON p.id = b.project_id WHERE p.key = 'OXI2'),
+                (SELECT count(*) FROM sprints s JOIN projects p ON p.id = s.project_id WHERE p.key = 'OXI2')",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!((boards, sprints), (1, 1));
+    let oql: String = sqlx::query_scalar(
+        "SELECT f.oql FROM saved_filters f JOIN projects p ON p.id = f.project_id WHERE p.key = 'OXI2'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(oql, "project = OXI2 AND priority = highest");
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM saved_filters ORDER BY name")
+        .fetch_all(app.db())
+        .await
+        .unwrap();
+    assert!(names.iter().any(|n| n == "OXI hot (imported)"), "{names:?}");
+}

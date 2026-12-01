@@ -469,7 +469,7 @@ pub async fn insert(conn: &mut PgConnection, data: &AgileData) -> ApiResult<()> 
 pub async fn remap_history(
     conn: &mut PgConnection,
     issue_ids: &[Uuid],
-    f: &dyn Fn(Uuid) -> Uuid,
+    f: &(dyn Fn(Uuid) -> Uuid + Sync),
 ) -> ApiResult<u64> {
     let rows: Vec<(i64, Option<Value>, Option<Value>)> = sqlx::query_as(
         "SELECT id, old_value, new_value FROM issue_history

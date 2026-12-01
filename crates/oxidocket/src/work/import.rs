@@ -58,22 +58,29 @@ pub struct ImportedProject {
 
 /// Insert a project with its original id, without default types, statuses
 /// or members.
-pub async fn insert_project(conn: &mut PgConnection, p: ImportedProject) -> ApiResult<Uuid> {
-    let mut errors = FieldErrors::default();
-    if !projects::valid_key(&p.key) {
-        errors.add(
-            "key",
-            "must be 2-10 characters: an uppercase letter followed by uppercase letters or digits",
+impl ImportedProject {
+    /// The field checks [`insert_project`] applies, without a database.
+    pub fn validate(&self) -> ApiResult<()> {
+        let mut errors = FieldErrors::default();
+        if !projects::valid_key(&self.key) {
+            errors.add(
+                "key",
+                "must be 2-10 characters: an uppercase letter followed by uppercase letters or digits",
+            );
+        }
+        errors.text("name", &self.name, 1, 80);
+        projects::check_common(
+            &mut errors,
+            Some(&self.description),
+            self.color.as_deref(),
+            self.icon.as_deref(),
         );
+        errors.finish()
     }
-    errors.text("name", &p.name, 1, 80);
-    projects::check_common(
-        &mut errors,
-        Some(&p.description),
-        p.color.as_deref(),
-        p.icon.as_deref(),
-    );
-    errors.finish()?;
+}
+
+pub async fn insert_project(conn: &mut PgConnection, p: ImportedProject) -> ApiResult<Uuid> {
+    p.validate()?;
     sqlx::query(
         "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon,
                                is_archived, transitions_restricted, created_by, created_at, updated_at)
@@ -132,17 +139,24 @@ pub struct ImportedIssueType {
     pub created_at: DateTime<Utc>,
 }
 
+impl ImportedIssueType {
+    /// The field checks [`insert_issue_type`] applies, without a database.
+    pub fn validate(&self) -> ApiResult<()> {
+        let mut errors = FieldErrors::default();
+        errors.text("name", &self.name, 1, 60);
+        errors.no_nul("description", &self.description);
+        errors.icon("icon", &self.icon);
+        errors.color("color", &self.color);
+        errors.finish()
+    }
+}
+
 pub async fn insert_issue_type(
     conn: &mut PgConnection,
     project_id: Uuid,
     t: ImportedIssueType,
 ) -> ApiResult<()> {
-    let mut errors = FieldErrors::default();
-    errors.text("name", &t.name, 1, 60);
-    errors.no_nul("description", &t.description);
-    errors.icon("icon", &t.icon);
-    errors.color("color", &t.color);
-    errors.finish()?;
+    t.validate()?;
     sqlx::query(
         "INSERT INTO issue_types (id, project_id, name, description, icon, color, level, position, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -172,15 +186,22 @@ pub struct ImportedStatus {
     pub created_at: DateTime<Utc>,
 }
 
+impl ImportedStatus {
+    /// The field checks [`insert_status`] applies, without a database.
+    pub fn validate(&self) -> ApiResult<()> {
+        let mut errors = FieldErrors::default();
+        errors.text("name", &self.name, 1, 40);
+        errors.color("color", &self.color);
+        errors.finish()
+    }
+}
+
 pub async fn insert_status(
     conn: &mut PgConnection,
     project_id: Uuid,
     s: ImportedStatus,
 ) -> ApiResult<()> {
-    let mut errors = FieldErrors::default();
-    errors.text("name", &s.name, 1, 40);
-    errors.color("color", &s.color);
-    errors.finish()?;
+    s.validate()?;
     sqlx::query(
         "INSERT INTO statuses (id, project_id, name, category, color, position, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -247,6 +268,27 @@ pub struct ImportedIssue {
     pub resolved_at: Option<DateTime<Utc>>,
 }
 
+impl ImportedIssue {
+    /// The field checks [`insert_issue`] applies, without a database
+    /// (references and hierarchy need one). Returns the trimmed summary and
+    /// normalized labels.
+    pub fn checked(&self) -> ApiResult<(String, Vec<String>)> {
+        let mut errors = FieldErrors::default();
+        if self.number < 1 {
+            errors.add("number", "must be positive");
+        }
+        let summary = errors.text("summary", &self.summary, 1, 255);
+        issues::check_description(&mut errors, &self.description);
+        let labels = issues::normalize_labels(&mut errors, "labels", &self.labels);
+        issues::check_estimate(&mut errors, self.estimate);
+        if self.rank.as_deref().is_some_and(|r| !rank::is_valid(r)) {
+            errors.add("rank", "is not a valid rank");
+        }
+        errors.finish()?;
+        Ok((summary, labels))
+    }
+}
+
 /// Insert an issue with its original number and timestamps. The project's
 /// key counter moves past `number`, so later issues never reuse it.
 pub async fn insert_issue(
@@ -255,18 +297,7 @@ pub async fn insert_issue(
     project_id: Uuid,
     issue: ImportedIssue,
 ) -> ApiResult<Uuid> {
-    let mut errors = FieldErrors::default();
-    if issue.number < 1 {
-        errors.add("number", "must be positive");
-    }
-    let summary = errors.text("summary", &issue.summary, 1, 255);
-    issues::check_description(&mut errors, &issue.description);
-    let labels = issues::normalize_labels(&mut errors, "labels", &issue.labels);
-    issues::check_estimate(&mut errors, issue.estimate);
-    if issue.rank.as_deref().is_some_and(|r| !rank::is_valid(r)) {
-        errors.add("rank", "is not a valid rank");
-    }
-    errors.finish()?;
+    let (summary, labels) = issue.checked()?;
     lock_project(conn, project_id).await?;
     let mut errors = FieldErrors::default();
     let level = issues::type_level(conn, project_id, issue.type_id).await?;
@@ -374,10 +405,18 @@ pub struct ImportedComment {
     pub updated_at: DateTime<Utc>,
 }
 
+impl ImportedComment {
+    /// The field checks [`insert_comment`] applies; returns the stored body.
+    pub fn checked(&self) -> ApiResult<String> {
+        let mut errors = FieldErrors::default();
+        let body = errors.text("body", &self.body, 1, 50_000);
+        errors.finish()?;
+        Ok(body)
+    }
+}
+
 pub async fn insert_comment(conn: &mut PgConnection, c: ImportedComment) -> ApiResult<()> {
-    let mut errors = FieldErrors::default();
-    let body = errors.text("body", &c.body, 1, 50_000);
-    errors.finish()?;
+    let body = c.checked()?;
     sqlx::query(
         "INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -405,10 +444,17 @@ pub struct ImportedChange {
     pub new: Value,
 }
 
+impl ImportedChange {
+    /// The field checks [`insert_change`] applies, without a database.
+    pub fn validate(&self) -> ApiResult<()> {
+        let mut errors = FieldErrors::default();
+        errors.text("field", &self.field, 1, 40);
+        errors.finish()
+    }
+}
+
 pub async fn insert_change(conn: &mut PgConnection, h: ImportedChange) -> ApiResult<()> {
-    let mut errors = FieldErrors::default();
-    errors.text("field", &h.field, 1, 40);
-    errors.finish()?;
+    h.validate()?;
     sqlx::query(
         "INSERT INTO issue_history (issue_id, actor_id, at, field, old_value, new_value)
          VALUES ($1, $2, $3, $4, $5, $6)",

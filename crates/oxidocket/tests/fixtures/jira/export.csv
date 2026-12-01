@@ -1,0 +1,6 @@
+Summary,Issue key,Issue id,Issue Type,Status,Status Category,Project key,Project name,Priority,Assignee,Assignee Id,Reporter,Reporter Id,Created,Updated,Resolved,Due date,Labels,Labels,Description,Comment,Comment,Parent,Outward issue link (Blocks),Inward issue link (Blocks),Custom field (Story Points),Custom field (Rank)
+Mobile app launch,MOB-1,20001,Epic,In Progress,In Progress,MOB,Mobile,High,,,Dana Scully,acc-dana,03/Mar/24 9:15 AM,10/Mar/24 4:00 PM,,,launch,,"h1. Launch plan
+* iOS
+* Android",,,,,,,0|i000aa:
+Login screen,MOB-2,20002,Story,Done,Done,MOB,Mobile,Major,Fox Mulder,acc-fox,Dana Scully,acc-dana,04/Mar/24 10:00 AM,08/Mar/24 2:30 PM,08/Mar/24 2:30 PM,15/Mar/24,ui,auth,"Use *biometrics* when available.","05/Mar/24 11:00 AM;acc-fox;Prototype is up: [preview|https://mob.example/p]","08/Mar/24 2:00 PM;acc-dana;Looks good",20001,MOB-3,,3,0|i000ab:
+Crash on rotate,MOB-3,20003,Bug,To Do,To Do,MOB,Mobile,Blocker,,,Fox Mulder,acc-fox,05/Mar/24 1:00 PM,05/Mar/24 1:00 PM,,,,,{{NullPointerException}} in RotationHandler,,,,,MOB-2,,0|i000a0:

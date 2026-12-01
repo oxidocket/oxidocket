@@ -15,6 +15,7 @@ pub mod db;
 pub mod error;
 pub mod healthcheck;
 pub mod metrics;
+pub mod portability;
 pub mod search;
 pub mod sso;
 pub mod state;

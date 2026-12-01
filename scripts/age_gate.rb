@@ -91,7 +91,7 @@ def check_cargo(reg)
       !v["yanked"] && Time.parse(v["created_at"]) <= CUTOFF && !v["num"].include?("-") &&
         semver_compatible?(v["num"], version)
     end
-    best = ok.max_by { |v| Gem::Version.new(v["num"]) }
+    best = ok.max_by { |v| Gem::Version.new(v["num"].split("+").first) } # "+build" metadata is not ordered
     Violation.new("cargo", name, version, published, best && best["num"])
   end
 end

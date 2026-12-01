@@ -25,12 +25,13 @@ async fn get_job(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Job>> {
-    let job = jobs::get(&state.db, id)
+    let mut job = jobs::get(&state.db, id)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
     if !user.is_admin && job.created_by != Some(user.id) {
         return Err(ApiError::not_found("job"));
     }
+    jobs::explain_wait(&state.db, &state.jobs, &mut job, user.is_admin).await?;
     Ok(Json(job))
 }
 
