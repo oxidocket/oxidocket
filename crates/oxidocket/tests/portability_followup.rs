@@ -164,6 +164,94 @@ async fn text_is_untouched_when_nothing_is_renamed(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
+/// Renames that chain never hand a mention to someone else: with archive
+/// users `ada` and `ada-imported` and a local `ada`, `@ada` names the
+/// imported Ada and `@ADA-imported` the other one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn chained_renames_keep_mentions_on_the_right_person(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let t = seed_project(&a, "TXT").await;
+    let ada = a.user("ada").await;
+    let other = a.user("ada-imported").await;
+    for u in [&ada, &other] {
+        work_support::add_member(&a, "TXT", &t.admin, u, "member").await;
+    }
+    let text = "@ada and @ADA-imported, see [TXT-1](https://x.test/browse/TXT-1)";
+    let created = create_issue(
+        &a,
+        &t.member,
+        "TXT",
+        json!({ "summary": "Chained", "description": text }),
+    )
+    .await;
+    let archive = export(&a, &root, "/api/v1/projects/TXT/export").await;
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root_b = b.admin("root").await;
+    let local = b.user("ada").await;
+    sqlx::query("UPDATE users SET email = 'someone.else@b.example' WHERE id = $1")
+        .bind(local.id)
+        .execute(b.db())
+        .await
+        .unwrap();
+    let planned = plan_and_apply(
+        &b,
+        &root_b,
+        "/api/v1/projects/import",
+        archive,
+        &ada.id.to_string(),
+        json!({ "project_key": "NEW" }),
+    )
+    .await;
+    let name = |u: &str| {
+        planned["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["username"] == u)
+            .unwrap()["local_username"]
+            .clone()
+    };
+    assert_eq!(name("ada"), "ada-imported", "{planned}");
+    assert_eq!(name("ada-imported"), "ada-imported-imported", "{planned}");
+    let key = created["key"].as_str().unwrap().replace("TXT-", "NEW-");
+    let (issue, _) = issue_texts(&b, &root_b, &key).await;
+    assert_eq!(
+        issue["description"],
+        "@ada-imported and @ada-imported-imported, see [NEW-1](https://x.test/browse/TXT-1)",
+        "{issue}"
+    );
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// Jobs that need two connections take them from the pool's own budget and
+/// never each hold one while waiting for another.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn job_connections_stay_within_the_pool(
+    _: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect_with(connect)
+        .await
+        .unwrap();
+    let take = || async {
+        let pair = oxidocket::portability::job_connection_pair(&pool).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        oxidocket::portability::close_job_connection(pair.0).await;
+        oxidocket::portability::close_job_connection(pair.1).await;
+        Ok::<(), sqlx::Error>(())
+    };
+    let (a, b, c) = tokio::join!(take(), take(), take());
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
+    assert!(pool.size() <= 3, "{}", pool.size());
+}
+
 /// A filter naming a project the archive does not carry, which exists here
 /// under the same key, is pointed out; names that mean nothing here and the
 /// archive's own projects are not.

@@ -130,6 +130,13 @@ which fits. To go beyond that, raise `max_connections` or put PgBouncer in
 transaction mode in front of the database. Note that live updates need
 `LISTEN`, so they need one session-mode connection per pod.
 
+Exports and imports take their connections from that same pool: an export
+uses two (a snapshot reader and a writer), an import one, each closed when
+the job ends. They never add sessions, but while they run, the pool has
+fewer for requests. Keep `dbMaxConnections` at least
+`2 × OXIDOCKET_PORTABILITY_JOBS` plus what requests need (the defaults, 10
+and 1 job, leave 8).
+
 Guidance:
 
 - **2–3 replicas** cover most teams. They give you redundancy across zones,
@@ -140,7 +147,12 @@ Guidance:
   you observe, because the HPA computes utilization from them.
 - **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
   concurrent requests and large jobs. The 512 MiB limit leaves headroom for large imports and
-  exports. Adjust it from observed usage (`container_memory_working_set_bytes`).
+  exports at the default of one at a time per pod (`OXIDOCKET_PORTABILITY_JOBS=1`): one
+  heavy export peaked at about 150 MiB. Memory scales with that setting, since each
+  running export or import holds its own batches: three heavy exports at once reached
+  362 MiB. Add about 150 MiB of limit per extra job slot (see
+  [data ownership](data-ownership.md#sizing-and-limits)). Adjust it from observed usage
+  (`container_memory_working_set_bytes`).
 - **Background jobs** run on every pod (`OXIDOCKET_WORKERS` each) and are
   claimed with `SKIP LOCKED`, so more pods means more job throughput. Watch
   `oxidocket_jobs_oldest_queued_age_seconds`.

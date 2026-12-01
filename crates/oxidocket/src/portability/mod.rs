@@ -41,7 +41,7 @@ use std::{
 };
 
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -168,24 +168,39 @@ pub fn lane_size() -> usize {
         .max(1)
 }
 
-/// Map codec I/O errors: the export size cap is the caller's problem (409),
-/// anything else is ours.
-/// A connection of its own for one export or import, outside the pool.
-/// Its buffers grow to the job's largest rows (a multi-megabyte history
-/// value, an 8 MiB batch); back in the pool it would keep them for good, so
-/// the job closes it ([`close_job_connection`]) or drops it when it fails.
-pub async fn job_connection(db: &PgPool) -> sqlx::Result<sqlx::PgConnection> {
-    Ok(db.acquire().await?.detach())
+/// A pool connection for one export or import that is closed afterwards
+/// instead of returned. Its buffers grow to the job's largest rows (a
+/// multi-megabyte history value, an 8 MiB batch), and back in the pool it
+/// would keep them for good. It counts against the pool's
+/// `max_connections` like any other, so jobs never open extra sessions.
+/// The job closes it ([`close_job_connection`]); if the job fails, it is
+/// closed when dropped.
+pub async fn job_connection(db: &PgPool) -> sqlx::Result<PoolConnection<Postgres>> {
+    let mut conn = db.acquire().await?;
+    conn.close_on_drop();
+    Ok(conn)
+}
+
+/// Two [`job_connection`]s (an export's snapshot reader and its writer),
+/// taken together by one job at a time, so jobs never each hold one while
+/// waiting for a second.
+pub async fn job_connection_pair(
+    db: &PgPool,
+) -> sqlx::Result<(PoolConnection<Postgres>, PoolConnection<Postgres>)> {
+    static TAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TAKING.lock().await;
+    Ok((job_connection(db).await?, job_connection(db).await?))
 }
 
 /// Close a [`job_connection`] (politely; it is gone either way).
-pub async fn close_job_connection(conn: sqlx::PgConnection) {
-    use sqlx::Connection;
+pub async fn close_job_connection(conn: PoolConnection<Postgres>) {
     if let Err(e) = conn.close().await {
         tracing::debug!(error = %e, "closing a portability job connection");
     }
 }
 
+/// Map codec I/O errors: the export size cap is the caller's problem (409),
+/// anything else is ours.
 pub fn io_err(e: std::io::Error) -> ApiError {
     let msg = e.to_string();
     if msg.contains("export limit") {
