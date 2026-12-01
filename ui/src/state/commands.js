@@ -11,6 +11,7 @@ import { contextCommands } from './registry.svelte.js';
 import { issueUi, openCreateIssue } from './issueUi.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
+import { markAllRead, notifications } from './notifications.svelte.js';
 
 /**
  * @typedef {{ id: string, title: string, group: string, icon?: string, keys?: string, global?: boolean,
@@ -42,6 +43,8 @@ export function baseCommands() {
     { id: 'go-filters', title: 'Go to filters', group: 'Navigation', icon: 'filter', keys: 'g f', keywords: 'saved searches starred queries', run: go('/filters') },
     { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', run: goToBoard },
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
+    { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? `${notifications.unread} unread` : undefined, run: go('/notifications') },
+    { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
     { id: 'go-settings', title: 'Go to settings', group: 'Navigation', icon: 'settings', keys: 'g s', keywords: 'profile account preferences', run: go('/settings') },
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
     { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },

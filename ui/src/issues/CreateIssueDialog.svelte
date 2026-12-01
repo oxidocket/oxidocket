@@ -218,7 +218,7 @@
         <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
       {/if}
 
-      <MarkdownEditor bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
+      <MarkdownEditor project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
     {/if}
   </form>
   {#snippet footer()}

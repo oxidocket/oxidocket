@@ -188,9 +188,9 @@
                 {/if}
               </div>
               {#if editing === a.id}
-                <MarkdownEditor bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <MarkdownEditor project={issue.project_key} bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
-                <Markdown source={a.body} compact />
+                <Markdown project={issue.project_key} source={a.body} compact />
               {/if}
             </div>
           </li>
@@ -218,7 +218,7 @@
     <div class="composer" bind:this={composer}>
       <Avatar user={session.user} size={28} />
       <div class="grow">
-        <MarkdownEditor bind:value={draft} label="Add a comment" placeholder="Add a comment… Markdown works, and ⌘/Ctrl+Enter posts." saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
+        <MarkdownEditor project={issue.project_key} bind:value={draft} label="Add a comment" placeholder="Add a comment… Markdown works, and ⌘/Ctrl+Enter posts." saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
       </div>
     </div>
   {/if}

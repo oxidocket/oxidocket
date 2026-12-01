@@ -77,7 +77,7 @@
         bind:value={form.email}
         error={errors.email}
         autocomplete="email"
-        hint={managed ? 'Managed by your sign-in provider.' : 'Used for notifications and sign-in.'}
+        hint={managed ? 'Managed by your sign-in provider.' : 'You can sign in with it instead of your username. OxiDocket doesn’t send email.'}
         readonly={managed}
       />
       <Input label="Avatar image URL" type="url" bind:value={form.avatar_url} error={errors.avatar_url} optional placeholder="https://…" hint="Leave empty to use your initials." class="span" />

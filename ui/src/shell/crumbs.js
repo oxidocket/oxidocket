@@ -4,6 +4,7 @@ import { adminCrumbs } from '../routes/admin/sections.js';
 export const SETTINGS_TABS = [
   { id: 'profile', label: 'Profile', icon: 'user' },
   { id: 'appearance', label: 'Appearance', icon: 'sparkle' },
+  { id: 'notifications', label: 'Notifications', icon: 'bell' },
   { id: 'security', label: 'Password and sessions', icon: 'shield' },
   { id: 'tokens', label: 'API tokens', icon: 'key' },
 ];

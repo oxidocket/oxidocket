@@ -5,12 +5,16 @@
   import Markdown from './Markdown.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import { writesPaused } from '../state/instance.svelte.js';
+  import Avatar from '../components/Avatar.svelte';
+  import { insertMention, mentionAtCaret } from '../lib/mentions.js';
+  import { suggestMentions } from '../state/mentions.svelte.js';
 
   let uid = $props.id();
 
   /** @type {{ value?: string, label: string, placeholder?: string, saveLabel?: string, saving?: boolean,
    *           autofocus?: boolean, minRows?: number, onsave?: (text: string) => void, oncancel?: () => void,
-   *           hideActions?: boolean, error?: string }} */
+   *           hideActions?: boolean, error?: string, project?: string }}
+   * `project` (key) turns on @mention suggestions for people who can see it. */
   let {
     value = $bindable(''),
     label,
@@ -23,6 +27,7 @@
     oncancel,
     hideActions = false,
     error = '',
+    project = '',
   } = $props();
 
   let mode = $state('write');
@@ -43,7 +48,76 @@
     area.style.height = `${Math.min(area.scrollHeight + 2, 560)}px`;
   });
 
+  // ---- @mention suggestions -------------------------------------------
+  /** @type {{ start: number, query: string, items: any[], active: number }|null} */
+  let suggest = $state(null);
+  let composing = false;
+  let lookup = null;
+  let timer = null;
+  const listId = `${uid}-mentions`;
+  const open = $derived(!!suggest?.items.length);
+
+  function closeSuggest() {
+    clearTimeout(timer);
+    lookup?.abort();
+    suggest = null;
+  }
+
+  /** Look at the text before the caret: are we typing a mention? */
+  function checkMention() {
+    if (!project || !area || composing) return;
+    const at = mentionAtCaret(value, area.selectionStart);
+    if (!at || area.selectionStart !== area.selectionEnd) return closeSuggest();
+    if (suggest && suggest.start === at.start && suggest.query === at.query) return;
+    suggest = { ...at, items: suggest?.start === at.start ? suggest.items : [], active: 0 };
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      lookup?.abort();
+      const ctrl = (lookup = new AbortController());
+      try {
+        const items = await suggestMentions(project, at.query, { signal: ctrl.signal });
+        if (suggest?.start === at.start && suggest.query === at.query) suggest = { ...suggest, items, active: 0 };
+      } catch {
+        /* aborted or failed: no suggestions */
+      }
+    }, 120);
+  }
+
+  function pick(user) {
+    if (!suggest || !area) return;
+    const next = insertMention(value, suggest, user.username);
+    value = next.value;
+    closeSuggest();
+    queueMicrotask(() => {
+      area?.focus();
+      area?.setSelectionRange(next.caret, next.caret);
+    });
+  }
+
+  function onSuggestKey(e) {
+    if (!open || e.isComposing) return false;
+    const n = suggest.items.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      suggest.active = (suggest.active + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+      return true;
+    }
+    if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+      e.preventDefault();
+      pick(suggest.items[suggest.active]);
+      return true;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSuggest();
+      return true;
+    }
+    return false;
+  }
+
   function onKey(e) {
+    if (onSuggestKey(e)) return;
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       if (!writesPaused()) onsave?.(value);
@@ -61,7 +135,7 @@
       <button type="button" class:on={mode === 'write'} aria-pressed={mode === 'write'} onclick={() => ((mode = 'write'), queueMicrotask(() => area?.focus()))}>Write</button>
       <button type="button" class:on={mode === 'preview'} aria-pressed={mode === 'preview'} onclick={() => (mode = 'preview')}>Preview</button>
     </div>
-    <span class="hint">Markdown supported</span>
+    <span class="hint">Markdown supported{project ? ' · @ to mention' : ''}</span>
   </div>
   {#if mode === 'write'}
     <textarea
@@ -74,10 +148,39 @@
       rows={minRows}
       {placeholder}
       onkeydown={onKey}
+      oninput={checkMention}
+      onclick={checkMention}
+      onkeyup={(e) => (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') && !open && checkMention()}
+      onblur={() => setTimeout(closeSuggest, 150)}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={() => ((composing = false), checkMention())}
+      aria-autocomplete={project ? 'list' : undefined}
+      aria-controls={open ? listId : undefined}
+      aria-activedescendant={open ? `${listId}-${suggest.active}` : undefined}
     ></textarea>
+    {#if open}
+      <ul class="mentions" id={listId} role="listbox" aria-label="People to mention">
+        {#each suggest.items as u, i (u.id)}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <li
+            id="{listId}-{i}"
+            role="option"
+            aria-selected={i === suggest.active}
+            class:active={i === suggest.active}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => pick(u)}
+          >
+            <Avatar user={u} size={20} decorative />
+            <span class="who">{u.display_name || u.username}</span>
+            <span class="handle">@{u.username}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <span class="visually-hidden" aria-live="polite">{open ? `${suggest.items.length} ${suggest.items.length === 1 ? 'person' : 'people'} to mention. Up and down to choose, Enter to insert.` : ''}</span>
   {:else}
     <div class="preview" tabindex="-1">
-      <Markdown source={value} empty="Nothing to preview yet." />
+      <Markdown {project} source={value} empty="Nothing to preview yet." />
     </div>
   {/if}
   {#if error}<p class="error" id="{uid}-err" role="alert">{error}</p>{/if}
@@ -92,10 +195,47 @@
 
 <style>
   .editor {
+    position: relative;
     border: 1px solid var(--control-border);
     border-radius: var(--radius-md);
     background: var(--surface);
     overflow: hidden;
+  }
+  .editor:has(.mentions) {
+    overflow: visible;
+  }
+  .mentions {
+    position: absolute;
+    left: var(--space-2);
+    right: var(--space-2);
+    z-index: var(--z-popover, 50);
+    max-width: 360px;
+    margin: 0;
+    padding: var(--space-1);
+    list-style: none;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface-raised, var(--surface));
+    box-shadow: var(--shadow-3, var(--shadow-1));
+  }
+  .mentions li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1-5) var(--space-2);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .mentions li.active,
+  .mentions li:hover {
+    background: var(--surface-2);
+  }
+  .mentions .who {
+    font-weight: var(--weight-medium);
+  }
+  .mentions .handle {
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
   .editor:focus-within {
     border-color: var(--accent);

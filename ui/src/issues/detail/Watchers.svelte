@@ -18,6 +18,12 @@
   const path = $derived(issuePaths(issue.key).watchers);
   const watching = $derived(watchers.some((w) => w.id === session.user?.id));
   const MAX_SHOWN = 6;
+  // What the toggle means for your notifications (mentions and assignments arrive either way).
+  const watchHelp = $derived(
+    watching
+      ? 'You get notified about comments, changes and when it’s done. Stop watching to hear only about mentions and assignments.'
+      : 'Watch to get notified about comments, changes and when it’s done. Mentions and assignments reach you either way.',
+  );
 
   $effect(() => {
     rev;
@@ -68,9 +74,19 @@
       {#if watchers.length > MAX_SHOWN}<span class="more" role="listitem">+{watchers.length - MAX_SHOWN}</span>{/if}
     </span>
   {/if}
-  <button type="button" class="toggle" class:on={watching} aria-pressed={watching} disabled={busy} onclick={toggle}>
+  <button
+    type="button"
+    class="toggle"
+    class:on={watching}
+    aria-pressed={watching}
+    aria-describedby="watch-help-{issue.id}"
+    disabled={busy}
+    onclick={toggle}
+    {@attach tooltip(watchHelp)}
+  >
     {watching ? 'Watching' : 'Watch'}
   </button>
+  <span class="visually-hidden" id="watch-help-{issue.id}">{watchHelp}</span>
   {#if meta.canEdit && candidates.length}
     <PickButton variant="cell" label="Add a watcher" items={candidates} onselect={add}>
       <span class="add">Add</span>

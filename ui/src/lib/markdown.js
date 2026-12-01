@@ -11,6 +11,7 @@
 import { Marked } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
+import { linkMentions } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
@@ -155,13 +156,17 @@ let allowRemoteImages = false;
 /**
  * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
- * @param {{ remoteImages?: boolean }} [opts] load https images from other sites
+ * @param {{ remoteImages?: boolean, mentions?: (name: string) => any }} [opts]
+ *   `remoteImages`: load https images from other sites. `mentions`: resolves a
+ *   lowercased username to a user who can see the issue; those `@mentions`
+ *   become chips (built as DOM nodes after sanitising), the rest stay text.
  */
-export function renderMarkdown(source, { remoteImages = false } = {}) {
+export function renderMarkdown(source, { remoteImages = false, mentions } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
   try {
-    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), sanitizeMarkdown);
+    const render = mentions ? (src) => withMentions(sanitizeMarkdown(src), mentions) : sanitizeMarkdown;
+    return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render);
   } finally {
     allowRemoteImages = false;
   }
@@ -175,4 +180,17 @@ function sanitizeMarkdown(source) {
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
   });
+}
+
+/**
+ * Turn resolved `@mentions` in sanitised HTML into chips. `html` is
+ * DOMPurify's output; it is parsed into an inert <template> (no scripts run,
+ * nothing loads) and the chips are built with createElement/textContent.
+ */
+function withMentions(html, lookup) {
+  if (!html.includes('@')) return html;
+  const t = globalThis.document.createElement('template');
+  t.innerHTML = html;
+  linkMentions(t.content, lookup);
+  return t.innerHTML;
 }
