@@ -8,7 +8,7 @@
   import { session, loadSession } from './state/session.svelte.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
-  import { baseCommands } from './state/commands.js';
+  import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
   import { safeRedirect } from './lib/router.js';
   import { crumbsFor, documentTitle } from './shell/crumbs.js';
@@ -44,7 +44,8 @@
 
   // Global shortcuts, only for signed-in users. While a modal is open only
   // global chords (⌘K) work, so `g p` can't navigate behind a dialog.
-  const keymap = createKeymap(baseCommands().filter((c) => c.keys), { isMac: isMacPlatform() });
+  // Rebuilt when screens register or remove context commands.
+  const keymap = $derived(createKeymap(boundCommands(), { isMac: isMacPlatform() }));
   function onKeydown(e) {
     if (session.status !== 'authed' || isPublic || e.defaultPrevented) return;
     keymap.handle(e, { onlyGlobal: !!document.querySelector('dialog[open]') });

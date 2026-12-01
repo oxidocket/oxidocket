@@ -3,6 +3,7 @@
   import TopBar from './TopBar.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import ShortcutsHelp from './ShortcutsHelp.svelte';
+  import CreateIssueDialog from '../issues/CreateIssueDialog.svelte';
   import { ui } from '../state/ui.svelte.js';
 
   /** @type {{ children: import('svelte').Snippet }} */
@@ -62,6 +63,7 @@
 </div>
 <CommandPalette />
 <ShortcutsHelp />
+<CreateIssueDialog />
 
 <style>
   .shell {

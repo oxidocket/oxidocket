@@ -86,13 +86,13 @@ export function createRouter(routes, { win = globalThis.window, onChange }) {
   };
   const emit = () => onChange(resolve());
 
-  function navigate(href, { replace = false } = {}) {
+  function navigate(href, { replace = false, scroll = true } = {}) {
     const url = new URL(href, win.location.href);
     const target = url.pathname + url.search + url.hash;
     const current = win.location.pathname + win.location.search + win.location.hash;
     if (target !== current) {
       win.history[replace ? 'replaceState' : 'pushState'](null, '', target);
-      if (!url.hash) win.scrollTo?.(0, 0);
+      if (!url.hash && scroll) win.scrollTo?.(0, 0);
     }
     emit();
   }

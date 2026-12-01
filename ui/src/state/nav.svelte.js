@@ -20,7 +20,7 @@ const router = createRouter(routes, {
   },
 });
 
-/** @param {string} href @param {{ replace?: boolean }} [opts] */
+/** @param {string} href @param {{ replace?: boolean, scroll?: boolean }} [opts] */
 export const navigate = (href, opts) => router.navigate(href, opts);
 export const startRouter = () => router.start();
 

@@ -51,6 +51,15 @@ export function createIssueStore({ api }) {
     return view(entries.get(server.id));
   }
 
+  /** Apply server-side changes learned from an event (e.g. respaced ranks) without a fetch. */
+  function merge(ref, fields) {
+    const id = idOf(ref);
+    const e = id && entries.get(id);
+    if (!e) return;
+    e.server = { ...e.server, ...fields };
+    emit(id);
+  }
+
   function remove(ref) {
     const id = idOf(ref);
     const e = id && entries.get(id);
@@ -84,37 +93,47 @@ export function createIssueStore({ api }) {
    * @param {any} [optimistic]
    */
   async function update(ref, changes, optimistic = {}) {
+    const key = entries.get(idOf(ref))?.server.key ?? ref;
+    const release = stage(ref, optimistic);
+    try {
+      const fresh = await api.patch(`/issues/${encodeURIComponent(key)}`, changes);
+      release({ silent: true });
+      return put(fresh);
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+
+  /**
+   * Lay an optimistic patch over an issue until the returned release is
+   * called (for requests other than a single PATCH, like bulk updates).
+   * Release with `{ silent: true }` when a fresh server copy follows at once.
+   */
+  function stage(ref, patch) {
     const id = idOf(ref);
     const entry = id && entries.get(id);
-    const key = entry?.server.key ?? ref;
+    if (!entry) return () => {};
     const patchId = ++seq;
-    if (entry) {
-      entry.pending.push({ id: patchId, patch: optimistic });
-      emit(id);
-    }
-    const drop = () => {
+    entry.pending.push({ id: patchId, patch });
+    emit(id);
+    return ({ silent = false } = {}) => {
       const e = entries.get(id);
       if (!e) return;
       e.pending = e.pending.filter((p) => p.id !== patchId);
+      if (!silent) emit(id);
     };
-    try {
-      const fresh = await api.patch(`/issues/${encodeURIComponent(key)}`, changes);
-      drop();
-      return put(fresh);
-    } catch (err) {
-      drop();
-      if (id) emit(id);
-      throw err;
-    }
   }
 
   return {
     get: (ref) => view(entries.get(idOf(ref))),
     put,
     putMany: (list) => list.map(put),
+    merge,
     remove,
     refresh,
     update,
+    stage,
     /** @param {(id: string, view: any|null) => void} fn */
     subscribe(fn) {
       listeners.add(fn);
@@ -122,6 +141,12 @@ export function createIssueStore({ api }) {
     },
     /** Has unconfirmed local edits (keep it on screen even if it no longer matches a filter). */
     isPending: (ref) => !!entries.get(idOf(ref))?.pending.length,
+    /** Labels on the issues we know about, most used first (for label pickers). */
+    knownLabels() {
+      const counts = new Map();
+      for (const { server } of entries.values()) for (const l of server.labels ?? []) counts.set(l, (counts.get(l) ?? 0) + 1);
+      return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([l]) => l);
+    },
     clear() {
       entries.clear();
       keys.clear();

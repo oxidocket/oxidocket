@@ -81,6 +81,22 @@ describe('issue store', () => {
     expect(store.get('OXI-1').description).toBe('full');
   });
 
+  it('merges server fields from events, under pending edits', () => {
+    const { store } = setup();
+    store.put(base);
+    store.update('i1', { priority: 'high' }, { priority: 'high' }).catch(() => {});
+    store.merge('i1', { rank: 'zz', priority: 'low' });
+    expect(store.get('i1')).toMatchObject({ rank: 'zz', priority: 'high' });
+    store.merge('nope', { rank: 'a' });
+  });
+
+  it('lists known labels, most used first', () => {
+    const { store } = setup();
+    store.put({ ...base, labels: ['ui', 'api'] });
+    store.put({ ...base, id: 'i2', key: 'OXI-2', labels: ['api'] });
+    expect(store.knownLabels()).toEqual(['api', 'ui']);
+  });
+
   it('forgets removed issues and tells subscribers', () => {
     const { store, seen } = setup();
     store.put(base);
