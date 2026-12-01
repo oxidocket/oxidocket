@@ -20,7 +20,7 @@ use crate::{
     audit::{self, Entry},
     auth::AdminUser,
     error::{ApiError, ApiResult, Problem},
-    sso::{self, ProviderKind, provision::external_id},
+    sso::{self, ProviderKind, guards, provision::external_id},
     state::AppState,
 };
 
@@ -50,10 +50,12 @@ pub struct LinkIdentity {
 struct Row {
     auth_source: String,
     external_id: Option<String>,
+    is_admin: bool,
+    is_active: bool,
 }
 
 async fn user_row(state: &AppState, user_id: Uuid) -> ApiResult<Row> {
-    sqlx::query_as("SELECT auth_source, external_id FROM users WHERE id = $1")
+    sqlx::query_as("SELECT auth_source, external_id, is_admin, is_active FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&state.db)
         .await?
@@ -107,7 +109,8 @@ async fn list_identities(
 /// Link an external identity to a user, so they can sign in with that
 /// provider. A user has at most one external identity. Linking makes the
 /// provider the only way in: the local password is removed and all of the
-/// user's sessions and API tokens are revoked.
+/// user's sessions and API tokens are revoked. You cannot link your own
+/// account (422), nor the last administrator who can sign in (409).
 #[utoipa::path(
     post, path = "/admin/users/{id}/identities", tag = TAG, operation_id = "linkUserIdentity",
     params(("id" = Uuid, Path, description = "User id")),
@@ -124,6 +127,13 @@ async fn link_identity(
     Path(user_id): Path<Uuid>,
     Json(body): Json<LinkIdentity>,
 ) -> ApiResult<(StatusCode, Json<LinkedIdentity>)> {
+    if user_id == admin.id {
+        // A typo here would clear the caller's own password and sessions.
+        return Err(ApiError::invalid(
+            "id",
+            "you cannot link your own account; ask another administrator to link your account",
+        ));
+    }
     let subject = body.subject.trim();
     if subject.is_empty() || subject.len() > MAX_SUBJECT {
         return Err(ApiError::invalid("subject", "must be 1 to 512 characters"));
@@ -139,6 +149,22 @@ async fn link_identity(
     }
     let ext = external_id(provider.id, subject);
     let mut tx = state.db.begin().await?;
+    // Linking clears the password, and the new identity is unproven: the
+    // target no longer counts as an administrator who can sign in.
+    let remaining = guards::admins_who_can_sign_in(
+        &mut tx,
+        guards::Assume {
+            without_user: Some(user_id),
+            ..guards::Assume::default()
+        },
+    )
+    .await?;
+    if row.is_admin && row.is_active && remaining.is_empty() {
+        return Err(ApiError::conflict(
+            "linking would leave no administrator who can sign in (this clears the account's \
+             password); make sure another administrator can sign in first",
+        ));
+    }
     let updated = sqlx::query(
         "UPDATE users SET auth_source = $2, external_id = $3, password_hash = NULL,
                 updated_at = now()
@@ -163,18 +189,10 @@ async fn link_identity(
     // From now on the identity provider is the only way in: revoke whatever
     // credentials the local account had (a squatter's password, sessions or
     // tokens must not survive the link).
-    let sessions_revoked = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    let tokens_revoked = sqlx::query(
-        "UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    // Same helpers as deactivation, so open event streams are told too.
+    let sessions_revoked = crate::auth::session::destroy_all_for_user(&mut *tx, user_id).await?;
+    let tokens_revoked = crate::users::revoke_all_tokens(&mut *tx, user_id).await?;
+    crate::users::announce_revocation(&mut tx, &state.events, user_id, "token.revoked").await?;
     audit::record(
         &mut *tx,
         Entry {
@@ -207,23 +225,34 @@ async fn link_identity(
     ))
 }
 
-/// Unlink a user's external identity from a provider. The account remains
-/// but has no password: reset it (`POST /users/{id}/reset-password`) to let
-/// the user sign in locally.
+/// Unlink a user's external identity from a provider. The account remains;
+/// `sign_in_method` says whether it can still sign in (`none`: reset its
+/// password with `POST /users/{id}/reset-password`). Refused (409) when it
+/// would leave no administrator who can sign in.
 #[utoipa::path(
     delete, path = "/admin/users/{id}/identities/{provider_id}", tag = TAG, operation_id = "unlinkUserIdentity",
     params(("id" = Uuid, Path, description = "User id"), ("provider_id" = Uuid, Path, description = "Provider id")),
     responses(
-        (status = 204), (status = 401, body = Problem),
-        (status = 403, body = Problem), (status = 404, body = Problem)
+        (status = 200, body = Unlinked), (status = 401, body = Problem),
+        (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem)
     )
 )]
 async fn unlink_identity(
     State(state): State<AppState>,
     admin: AdminUser,
     Path((user_id, provider_id)): Path<(Uuid, Uuid)>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<Unlinked>> {
+    let row = user_row(&state, user_id).await?;
     let mut tx = state.db.begin().await?;
+    let remaining = guards::admins_who_can_sign_in(
+        &mut tx,
+        guards::Assume {
+            without_user: Some(user_id),
+            ..guards::Assume::default()
+        },
+    )
+    .await?;
     let subject: Option<String> = sqlx::query_scalar(
         "UPDATE users u SET auth_source = 'local', external_id = NULL, updated_at = now()
            FROM (SELECT id, external_id FROM users WHERE id = $1 FOR UPDATE) old
@@ -238,6 +267,13 @@ async fn unlink_identity(
     let Some(subject) = subject else {
         return Err(ApiError::not_found("linked identity"));
     };
+    let method = guards::sign_in_method(&mut tx, user_id).await?;
+    if method == "none" && row.is_admin && row.is_active && remaining.is_empty() {
+        return Err(ApiError::conflict(
+            "unlinking would leave no administrator who can sign in; reset this account's \
+             password or make sure another administrator can sign in first",
+        ));
+    }
     audit::record(
         &mut *tx,
         Entry {
@@ -246,12 +282,29 @@ async fn unlink_identity(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "provider_id": provider_id, "subject": subject }),
+            data: json!({ "provider_id": provider_id, "subject": subject, "sign_in_method": method }),
         },
     )
     .await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    let message = if method == "none" {
+        "The account is unlinked and has no way to sign in. Reset its password \
+         (POST /users/{id}/reset-password) or link another identity."
+    } else {
+        "The account is unlinked and can sign in with its password."
+    };
+    Ok(Json(Unlinked {
+        sign_in_method: method.to_owned(),
+        message: message.to_owned(),
+    }))
+}
+
+/// Result of unlinking an identity.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Unlinked {
+    /// How the account can sign in now: `password` or `none`.
+    pub sign_in_method: String,
+    pub message: String,
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

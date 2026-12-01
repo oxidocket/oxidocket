@@ -10,6 +10,7 @@
 //! write-only and sealed with [`secrets::SecretKey`] before they are stored.
 
 pub mod flow;
+pub mod guards;
 pub mod ldap;
 pub mod oidc;
 pub mod provision;
