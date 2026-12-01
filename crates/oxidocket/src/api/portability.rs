@@ -437,9 +437,9 @@ pub async fn read_upload(
 /// The analysis as `jsonb`. Postgres cannot store NUL in text or `jsonb`;
 /// the analysis reports such characters as errors, and stores them as U+FFFD.
 fn storable(analysis: &Analysis) -> ApiResult<serde_json::Value> {
-    let text = serde_json::to_string(analysis).map_err(|e| ApiError::Internal(e.into()))?;
-    serde_json::from_str(&text.replace(r"\u0000", r"\ufffd"))
-        .map_err(|e| ApiError::Internal(e.into()))
+    let mut value = serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.into()))?;
+    crate::portability::format::without_nul(&mut value);
+    Ok(value)
 }
 
 /// Hashes everything the analyzer reads (the whole upload).

@@ -31,7 +31,7 @@ async fn get_job(
     if !user.is_admin && job.created_by != Some(user.id) {
         return Err(ApiError::not_found("job"));
     }
-    jobs::explain_wait(&state.db, &state.jobs, &mut job).await?;
+    jobs::explain_wait(&state.db, &state.jobs, &mut job, user.is_admin).await?;
     Ok(Json(job))
 }
 

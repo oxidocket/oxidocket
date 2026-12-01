@@ -163,11 +163,13 @@ Field notes:
   project key order. Completed sprints keep their snapshot; burndown,
   velocity and flow reports replay history by id. Copies (new ids) remap the
   ids inside filters, snapshots and `sprint`/`status` history values, and
-  rewrite the project key in board OQL.
+  rewrite the project key in board OQL (see saved filters).
 - **saved filters:** project archives carry only filters shared with an
   exported project (`visibility: project`) and their stars; instance archives
   carry every filter. OQL is checked by the search team's validator on import,
-  project keys in it follow a renamed project, and a name that the owner
+  project keys in it follow a renamed project (the values of `project`,
+  `key` and `parent` conditions, in any case; quoted text searched in other
+  fields is left alone), and a name that the owner
   already uses here is imported as `… (imported)`.
 
 **Instance-only data.** A project archive must not contain instance settings,

@@ -16,7 +16,11 @@ use super::{
     analysis::{Analysis, Finding, UserSummary},
     format::{ScopeKind, UserRecord},
 };
-use crate::{error::ApiResult, users, work::projects::valid_key};
+use crate::{
+    error::{ApiError, ApiResult},
+    users,
+    work::projects::valid_key,
+};
 
 /// What to do with one archive user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +113,12 @@ pub struct UserPlan {
     /// the candidate to review.
     pub local_id: Uuid,
     pub local_username: String,
+    /// The local account used or to review: its display name and email, to
+    /// show next to the archive's (`display_name`, `email`). Accounts to
+    /// create show their own name and no email. Plans are for instance
+    /// administrators only, who may see emails (as on `GET /users`).
+    pub local_display_name: String,
+    pub local_email: Option<String>,
     /// The created account will be an administrator.
     pub is_admin: bool,
     /// The created account can sign in (active).
@@ -201,6 +211,8 @@ pub struct Resolution {
     pub users: HashMap<Uuid, Uuid>,
     /// Archive users to create -> their local id.
     pub creates: HashMap<Uuid, Uuid>,
+    /// Archive users created under another username (theirs was taken).
+    pub usernames: HashMap<Uuid, String>,
     /// Archive project id -> target key.
     pub keys: HashMap<Uuid, String>,
     /// Projects whose ids are regenerated.
@@ -214,6 +226,7 @@ struct Local {
     id: Uuid,
     is_admin: bool,
     username: String,
+    display_name: String,
     email: Option<String>,
     auth_source: String,
     external_id: Option<String>,
@@ -256,7 +269,15 @@ pub async fn build(
     let mut errors = analysis.errors.clone();
     let mut warnings = analysis.warnings.clone();
     let mut res = Resolution::default();
-    let users = plan_users(conn, analysis, options, &mut res, &mut errors).await?;
+    let users = plan_users(
+        conn,
+        analysis,
+        options,
+        &mut res,
+        &mut errors,
+        &mut warnings,
+    )
+    .await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
@@ -364,7 +385,7 @@ async fn candidates(
         .collect();
     let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
     Ok(sqlx::query_as(
-        "SELECT id, is_admin, username, email, auth_source, external_id FROM users
+        "SELECT id, is_admin, username, display_name, email, auth_source, external_id FROM users
           WHERE id = ANY($1) OR lower(username) = ANY($2) OR lower(email) = ANY($3)
              OR external_id = ANY($4)",
     )
@@ -443,6 +464,53 @@ fn field_problems(u: &UserRecord) -> Vec<String> {
     problems
 }
 
+/// Whether an automatic match to an administrator needs confirming: in a
+/// project archive every one does, whatever it matched on (it would
+/// attribute work to an administrator, and an archive can carry any id),
+/// and in an instance archive one whose username or email differs from the
+/// administrator's does (the id or sign-in identity alone proves nothing).
+fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKind) -> bool {
+    let lower = |s: &str| s.to_lowercase();
+    let differs = lower(&u.username) != lower(&l.username)
+        || u.email
+            .as_deref()
+            .is_some_and(|e| Some(lower(e)) != l.email.as_deref().map(lower));
+    l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
+}
+
+/// The first of `name-imported`, `name-imported-2`, … that no account here
+/// and no other created user has.
+async fn free_username(
+    conn: &mut PgConnection,
+    name: &str,
+    taken: &HashSet<String>,
+) -> ApiResult<String> {
+    for n in 1..=1000u32 {
+        let suffix = if n == 1 {
+            "-imported".to_owned()
+        } else {
+            format!("-imported-{n}")
+        };
+        let stem: String = name
+            .chars()
+            .take(users::MAX_USERNAME - suffix.len())
+            .collect();
+        let candidate = format!("{stem}{suffix}");
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(username) = lower($1))",
+        )
+        .bind(&candidate)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !exists && !taken.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::conflict(format!(
+        "no free username like {name}-imported"
+    )))
+}
+
 fn user_finding(code: &str, u: &UserRecord, field: Option<&str>, message: &str) -> Finding {
     let mut f = Finding::new(
         code,
@@ -464,6 +532,7 @@ async fn plan_users(
     options: &ImportOptions,
     res: &mut Resolution,
     errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
 ) -> ApiResult<Vec<UserPlan>> {
     let lower = |s: &str| s.to_lowercase();
     let locals = candidates(conn, analysis, options).await?;
@@ -513,6 +582,8 @@ async fn plan_users(
             matched_by: how.map(str::to_owned),
             local_id: local.id,
             local_username: local.username.clone(),
+            local_display_name: local.display_name.clone(),
+            local_email: local.email.clone(),
             is_admin: false,
             is_active: false,
             has_password: false,
@@ -520,12 +591,31 @@ async fn plan_users(
         };
         match found {
             Found::Match(l, how) => {
-                if scope == ScopeKind::Project && l.is_admin && matches!(how, "email" | "username")
-                {
+                if admin_match_needs_review(u, l, how, scope) {
                     errors.push(user_finding("matches_admin", u, None, &format!(
                         "matches the administrator account {} by {how}: confirm with user_mapping (map it to that account, or \"create\" a placeholder instead), since the import would attribute work to an administrator",
                         l.username
                     )));
+                }
+                if how == "username" {
+                    let emails = (u.email.as_deref().map(lower), l.email.as_deref().map(lower));
+                    if let (Some(theirs), Some(ours)) = &emails
+                        && theirs != ours
+                    {
+                        // Same name, another person's email: never guess.
+                        errors.push(user_finding("needs_review", u, Some("email"), &format!(
+                            "matches the account {} by username, but its email here differs from the archive's; map this user explicitly with user_mapping (to that account or \"create\")",
+                            l.username
+                        )));
+                        plans.push(base(UserAction::NeedsReview, l, Some(how)));
+                        continue;
+                    }
+                    if emails.0.is_none() || emails.1.is_none() {
+                        warnings.push(user_finding("matched_by_username", u, Some("username"), &format!(
+                            "matched to the account {} by username only: there is no email to confirm it is the same person; check it, or map this user with user_mapping",
+                            l.username
+                        )));
+                    }
                 }
                 res.users.insert(u.id, l.id);
                 plans.push(base(UserAction::Match, l, Some(how)));
@@ -544,15 +634,16 @@ async fn plan_users(
         // Create: the archive's id unless taken, and a free username/email.
         let full = scope == ScopeKind::Instance && u.account.is_some();
         let mut problems = field_problems(u);
+        let mut username = u.username.clone();
         if locals
             .iter()
             .any(|l| lower(&l.username) == lower(&u.username))
-            || !created_names.insert(lower(&u.username))
+            || created_names.contains(&lower(&u.username))
         {
-            problems.push(
-                "username is already taken here: map this user to an existing account".into(),
-            );
+            username = free_username(conn, &u.username, &created_names).await?;
+            res.usernames.insert(u.id, username.clone());
         }
+        created_names.insert(lower(&username));
         if full
             && let Some(e) = &u.email
             && (locals
@@ -586,7 +677,9 @@ async fn plan_users(
             },
             matched_by: None,
             local_id,
-            local_username: u.username.clone(),
+            local_username: username,
+            local_display_name: u.display_name.clone(),
+            local_email: None,
             is_admin: account.is_some_and(|a| a.is_admin),
             is_active: account.is_some_and(|a| a.is_active),
             has_password: full && *has_password,
@@ -847,12 +940,12 @@ async fn plan_instance(
             risks.push("creates an account for anyone who signs in through it".to_owned());
         }
         let secret = match &config {
-            ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password"),
+            ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password again"),
             ProviderConfig::Oidc(_) => {
-                Some("its client secret, if the identity provider requires one")
+                Some("its client secret again, if the identity provider requires one")
             }
             ProviderConfig::Saml(c) if c.sign_requests => {
-                Some("its SP private key (requests are signed)")
+                Some("its SP private key again (requests are signed)")
             }
             _ => None,
         };
@@ -864,7 +957,7 @@ async fn plan_instance(
             message = format!("{message}; it {}", risks.join(" and "));
         }
         if let Some(secret) = secret {
-            message = format!("{message}; enter {secret} again (secrets are never exported)");
+            message = format!("{message}; enter {secret} (secrets are never exported)");
         }
         let mut f = Finding::new(
             if risks.is_empty() {

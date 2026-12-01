@@ -46,6 +46,11 @@ use crate::{
 
 /// Rows per multi-row insert.
 const BATCH: usize = 500;
+/// …or once its rows hold this much text, whichever comes first, so a few
+/// huge rows (history values up to the 8 MiB line limit) stay bounded.
+const BATCH_BYTES: usize = 8 << 20;
+/// Decoded records in flight between the reader thread and the inserter.
+pub const IN_FLIGHT_BYTES: usize = 16 << 20;
 
 /// Old id -> new id for records whose ids are regenerated.
 #[derive(Default)]
@@ -138,21 +143,72 @@ fn username_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
-fn key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
 fn rewrite_mentions(text: &str, pairs: &[(String, String)]) -> String {
     pairs.iter().fold(text.to_owned(), |t, (old, new)| {
         replace_word(&t, old, new, "@", username_char, true)
     })
 }
 
-/// Project keys renamed in OQL (`project = OLD`, `key = OLD-12`).
+/// Project keys renamed in OQL, read with the search lexer: the values of
+/// `project`, `key` (and its aliases) and `parent` conditions that are a
+/// renamed key or one of its issue keys (`OLD`, `old-12`, `"OLD"`), matched
+/// case-insensitively. Everything else, such as quoted text searched in
+/// other fields, stays as written; so does a query the lexer cannot read.
 fn rekey_oql(oql: &str, renamed: &[(String, String)]) -> String {
-    renamed.iter().fold(oql.to_owned(), |q, (old, new)| {
-        replace_word(&q, old, new, "", key_char, false)
-    })
+    use crate::search::oql::{
+        fields::{self, Kind},
+        lexer::{self, Tok},
+    };
+    let Ok(tokens) = lexer::tokenize(oql, false) else {
+        return oql.to_owned();
+    };
+    let rekey = |value: &str| {
+        renamed.iter().find_map(|(old, new)| {
+            let rest = value
+                .get(..old.len())
+                .filter(|head| head.eq_ignore_ascii_case(old))
+                .map(|_| &value[old.len()..])?;
+            let issue = rest
+                .strip_prefix('-')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            (rest.is_empty() || issue).then(|| format!("{new}{rest}"))
+        })
+    };
+    let chars: Vec<char> = oql.chars().collect();
+    let (mut out, mut copied, mut keyed) = (String::new(), 0, false);
+    for (n, t) in tokens.iter().enumerate() {
+        if let Tok::Word(w) = &t.tok {
+            let condition = tokens.get(n + 1).is_some_and(|next| {
+                matches!(next.tok, Tok::Cmp(_)) || ["in", "not", "is"].iter().any(|k| next.is_kw(k))
+            });
+            if let Some(field) = fields::find(w).filter(|_| condition) {
+                keyed = matches!(field.kind, Kind::Project | Kind::Key | Kind::Parent);
+                continue;
+            }
+            if ["and", "or", "order"].iter().any(|k| t.is_kw(k)) {
+                keyed = false;
+                continue;
+            }
+        }
+        let replacement = match &t.tok {
+            Tok::Word(w) if keyed => rekey(w),
+            Tok::Str {
+                value,
+                closed: true,
+            } if keyed => rekey(value).map(|v| {
+                let quote = chars[t.start];
+                format!("{quote}{v}{quote}")
+            }),
+            _ => None,
+        };
+        if let Some(r) = replacement {
+            out.extend(&chars[copied..t.start]);
+            out.push_str(&r);
+            copied = t.end;
+        }
+    }
+    out.extend(&chars[copied..]);
+    out
 }
 
 fn user(res: &Resolution, id: Uuid) -> Uuid {
@@ -201,9 +257,16 @@ struct Pending {
     links: Vec<(At, String, LinkRow)>,
     watchers: Vec<(At, String, WatcherRow)>,
     history: Vec<(At, String, ImportedChange)>,
+    /// What the queued rows hold ([`Record::weight`]).
+    bytes: usize,
 }
 
 impl Pending {
+    /// Time for the multi-row inserts: by rows or by bytes.
+    fn full(&self) -> bool {
+        self.len() >= BATCH || self.bytes >= BATCH_BYTES
+    }
+
     fn len(&self) -> usize {
         self.issues.len()
             + self.comments.len()
@@ -288,6 +351,15 @@ impl<'a> Writer<'a> {
             self.finish_issues().await?;
         }
         let what = reference(&record, &self.keys);
+        let batched = matches!(
+            record,
+            Record::Issues(_)
+                | Record::Comments(_)
+                | Record::Links(_)
+                | Record::Watchers(_)
+                | Record::History(_)
+        );
+        let size = record.weight();
         match record {
             Record::Issues(i) => self.queue_issue(at, what, &i),
             Record::Comments(c) => {
@@ -354,7 +426,10 @@ impl<'a> Writer<'a> {
                 return self.single(other).await.map_err(at_error(at, &what));
             }
         }
-        if self.pending.len() >= BATCH {
+        if batched {
+            self.pending.bytes += size;
+        }
+        if self.pending.full() {
             self.flush().await?;
         }
         Ok(())
@@ -389,7 +464,8 @@ impl<'a> Writer<'a> {
         match record {
             Record::Users(u) => {
                 if let Some(id) = self.res.creates.get(&u.id) {
-                    insert_user(conn, &u, *id, self.scope).await?;
+                    let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
+                    insert_user(conn, &u, *id, name, self.scope).await?;
                 }
             }
             Record::Settings(s) => {
@@ -842,8 +918,10 @@ impl<'a> Writer<'a> {
         let (ids, users) = (&self.ids, &self.res.users);
         let f = |id: Uuid| users.get(&id).copied().unwrap_or_else(|| ids.get(id));
         let mut mapped = data.remap(&f);
-        for (old, new) in &self.renamed {
-            mapped.rekey(old, new);
+        for b in &mut mapped.boards {
+            if let Some(q) = &b.filter_oql {
+                b.filter_oql = Some(rekey_oql(q, &self.renamed));
+            }
         }
         agile_import::insert(self.conn, &mapped)
             .await
@@ -1050,6 +1128,7 @@ async fn insert_user(
     conn: &mut PgConnection,
     u: &UserRecord,
     id: Uuid,
+    username: &str,
     scope: ScopeKind,
 ) -> ApiResult<()> {
     let full = scope == ScopeKind::Instance;
@@ -1061,7 +1140,7 @@ async fn insert_user(
                  COALESCE($12, now()), COALESCE($13, now()), $14)",
     )
     .bind(id)
-    .bind(&u.username)
+    .bind(username)
     .bind(u.email.as_ref().filter(|_| full))
     .bind(&u.display_name)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
@@ -1080,17 +1159,44 @@ async fn insert_user(
     Ok(())
 }
 
-/// Passes records from the reader thread to the inserter.
-pub struct Forward(pub tokio::sync::mpsc::Sender<(At, Record)>);
+/// A decoded record on its way to the inserter, holding its share of the
+/// in-flight budget until the inserter has taken it.
+pub type InFlight = (At, Record, tokio::sync::OwnedSemaphorePermit);
+
+/// Passes records from the reader thread (a blocking thread) to the
+/// inserter, with at most [`IN_FLIGHT_BYTES`] of them decoded and waiting.
+pub struct Forward {
+    tx: tokio::sync::mpsc::Sender<InFlight>,
+    budget: std::sync::Arc<tokio::sync::Semaphore>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Forward {
+    /// Call from the runtime; use the visitor on a blocking thread.
+    pub fn new(tx: tokio::sync::mpsc::Sender<InFlight>) -> Self {
+        Self {
+            tx,
+            budget: std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT_BYTES >> 10)),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
 
 impl Visitor for Forward {
     fn manifest(&mut self, _: &Manifest) -> Result<(), FormatError> {
         Ok(())
     }
     fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
-        self.0
-            .blocking_send((at, record))
-            .map_err(|_| FormatError::new("the import stopped"))
+        let stopped = || FormatError::new("the import stopped");
+        #[allow(clippy::cast_possible_truncation)] // at most IN_FLIGHT_BYTES >> 10
+        let kib = (record.weight() >> 10).clamp(1, IN_FLIGHT_BYTES >> 10) as u32;
+        let permit = self
+            .runtime
+            .block_on(self.budget.clone().acquire_many_owned(kib))
+            .map_err(|_| stopped())?;
+        self.tx
+            .blocking_send((at, record, permit))
+            .map_err(|_| stopped())
     }
 }
 
@@ -1125,6 +1231,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batches_flush_by_rows_or_by_bytes() {
+        let mut p = Pending::default();
+        assert!(!p.full());
+        p.bytes = BATCH_BYTES;
+        assert!(p.full(), "a few huge rows fill a batch");
+        let history = |value: Value| {
+            Record::History(
+                serde_json::from_value(serde_json::json!({
+                    "issue_id": Uuid::nil(), "actor_id": null,
+                    "at": "2026-01-01T00:00:00Z", "field": "description",
+                    "old_value": null, "new_value": value
+                }))
+                .unwrap(),
+            )
+        };
+        let big = history(Value::String("x".repeat(7 << 20))).weight();
+        assert!(big > 7 << 20 && big < (7 << 20) + 1024, "{big}");
+        let nested = history(serde_json::json!({ "a": ["y".repeat(1000)] })).weight();
+        assert!(nested > 1000, "{nested}");
+    }
+
+    #[test]
     fn words_are_replaced_whole_only() {
         let pairs = [("bob".to_owned(), "bobby".to_owned())];
         assert_eq!(
@@ -1139,6 +1267,30 @@ mod tests {
         assert_eq!(
             rekey_oql("project = OXI AND key = OXI-4 or OXIDE", &renamed),
             "project = NEW AND key = NEW-4 or OXIDE"
+        );
+    }
+
+    #[test]
+    fn oql_rekeys_key_values_only_and_ignores_case() {
+        let renamed = [("ALPHA".to_owned(), "BETA".to_owned())];
+        let rekey = |q: &str| rekey_oql(q, &renamed);
+        assert_eq!(
+            rekey(r#"summary ~ "ALPHA-1 ALPHA""#),
+            r#"summary ~ "ALPHA-1 ALPHA""#
+        );
+        assert_eq!(rekey("project = alpha"), "project = BETA");
+        assert_eq!(
+            rekey(r#"project in ("ALPHA", other) and issue = 'alpha-12' or text ~ ALPHA"#),
+            r#"project in ("BETA", other) and issue = 'BETA-12' or text ~ ALPHA"#
+        );
+        assert_eq!(
+            rekey("parent = ALPHA-3 AND key != ALPHA-x ORDER BY key"),
+            "parent = BETA-3 AND key != ALPHA-x ORDER BY key"
+        );
+        assert_eq!(
+            rekey(r#"project = "ALPHA"#),
+            r#"project = "ALPHA"#,
+            "unreadable: kept"
         );
     }
 }

@@ -327,6 +327,11 @@ macro_rules! define_entities {
             pub fn entity(&self) -> Entity {
                 match self { $(Record::$variant(_) => Entity::$variant),* }
             }
+
+            /// See [`Weight`].
+            pub fn weight(&self) -> usize {
+                match self { $(Record::$variant(r) => Weight::weight(r)),* }
+            }
         }
 
         /// Everything an archive holds, in memory (Jira conversion, tests).
@@ -372,6 +377,83 @@ define_entities! {
     SavedFilters, saved_filters, SavedFilterRecord, "saved_filters.ndjson";
     FilterStars, filter_stars, FilterStarRecord, "saved_filter_stars.ndjson";
 }
+
+/// Roughly how much memory a record holds: its text and JSON values (the
+/// rest is small). Export and import batches are bounded by it, so a few
+/// huge rows (up to the 8 MiB line limit) cannot pile up.
+pub trait Weight {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+    }
+}
+
+const ROW_WEIGHT: usize = 128;
+
+fn value_weight(v: &Value) -> usize {
+    match v {
+        Value::String(s) => 24 + s.len(),
+        Value::Array(items) => 24 + items.iter().map(value_weight).sum::<usize>(),
+        Value::Object(map) => {
+            24 + map
+                .iter()
+                .map(|(k, v)| 48 + k.len() + value_weight(v))
+                .sum::<usize>()
+        }
+        _ => 16,
+    }
+}
+
+impl Weight for IssueRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+            + self.summary.len()
+            + self.description.len()
+            + self.labels.iter().map(String::len).sum::<usize>()
+    }
+}
+
+impl Weight for CommentRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + self.body.len()
+    }
+}
+
+impl Weight for HistoryRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT
+            + self.old_value.as_ref().map_or(0, value_weight)
+            + self.new_value.as_ref().map_or(0, value_weight)
+    }
+}
+
+impl Weight for SettingsRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + value_weight(&self.settings)
+    }
+}
+
+macro_rules! small_records {
+    ($($ty:ty),*) => { $(impl Weight for $ty {})* };
+}
+
+small_records!(
+    UserRecord,
+    ProviderRecord,
+    ProjectRecord,
+    MemberRecord,
+    IssueTypeRecord,
+    StatusRecord,
+    TransitionRecord,
+    LinkRecord,
+    WatcherRecord,
+    BoardRecord,
+    ColumnRecord,
+    BoardRankRecord,
+    SprintRecord,
+    SprintIssueRecord,
+    SavedFilterRecord,
+    FilterStarRecord
+);
 
 /// One NDJSON line (with its newline).
 pub fn line<T: Serialize>(row: &T, out: &mut Vec<u8>) {
@@ -480,10 +562,46 @@ pub fn scope_error(file: &str, line: u64, what: &str) -> FormatError {
     ))
 }
 
-/// Whether a JSON line holds a NUL character (`\u0000`), which Postgres
-/// text cannot store.
+/// Whether a JSON line, once decoded, holds a NUL character (which Postgres
+/// text cannot store) in any string, at any depth. The text `\u0000` itself
+/// (escaped as `\\u0000` in JSON) is ordinary text and is not a NUL. The raw
+/// bytes are only a cheap pre-filter.
 pub fn has_nul(line: &[u8]) -> bool {
-    line.windows(6).any(|w| w.eq_ignore_ascii_case(br"\u0000"))
+    if !line.windows(6).any(|w| w.eq_ignore_ascii_case(br"\u0000")) {
+        return false;
+    }
+    serde_json::from_slice::<Value>(line).is_ok_and(|v| value_has_nul(&v))
+}
+
+fn value_has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(value_has_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || value_has_nul(v)),
+        _ => false,
+    }
+}
+
+/// Replace NUL characters in every string of `v` with U+FFFD (for storing
+/// reports in `jsonb`; the data itself is refused, not altered).
+pub fn without_nul(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains('\0') => *s = s.replace('\0', "\u{fffd}"),
+        Value::Array(items) => items.iter_mut().for_each(without_nul),
+        Value::Object(map) if map.keys().any(|k| k.contains('\0')) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    without_nul(&mut v);
+                    (k.replace('\0', "\u{fffd}"), v)
+                })
+                .collect();
+        }
+        Value::Object(map) => map.values_mut().for_each(without_nul),
+        _ => {}
+    }
 }
 
 // ----------------------------------------------------------------- manifest
@@ -649,6 +767,22 @@ mod tests {
         assert!(upgrade_manifest(&mut alien, steps).is_err());
         let mut zero = serde_json::json!({ "format": FORMAT, "format_version": 0 });
         assert!(upgrade_manifest(&mut zero, steps).is_err());
+    }
+
+    #[test]
+    fn only_decoded_nul_characters_count() {
+        assert!(has_nul(br#"{"a":"x\u0000y"}"#));
+        assert!(has_nul(br#"{"a":{"b":["\u0000"]}}"#));
+        // The text `\u0000` (a backslash, then u0000) is not a NUL.
+        assert!(!has_nul(br#"{"a":"const nul = \"\\u0000\";"}"#));
+        assert!(!has_nul(br#"{"a":"plain"}"#));
+        let mut v =
+            serde_json::json!({ "a": "x\u{0}", "b": ["\\u0000"], "k\u{0}": { "\u{0}": 1 } });
+        without_nul(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({ "a": "x\u{fffd}", "b": ["\\u0000"], "k\u{fffd}": { "\u{fffd}": 1 } })
+        );
     }
 
     #[test]

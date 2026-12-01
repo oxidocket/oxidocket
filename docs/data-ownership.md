@@ -158,7 +158,12 @@ keep the original authors and timestamps.
    | `match`               | An existing account is used. `matched_by` is `id`, `external_id` (the same SSO identity), `email`, `username` (only within the same sign-in method), or `override`. |
    | `create_placeholder`  | A new **inactive** account that carries only the person's name, so their issues and comments keep their author. It has no email, password or sign-in identity, so an archive can never pre-claim someone's login. An administrator can activate it (`PATCH /users/{id}` with `is_active: true`) and set a password (`POST /users/{id}/reset-password`). |
    | `create_account`      | Full-instance archives only: the account is restored as it was (admin flag, active state, sign-in method, preferences, and the password if the archive has hashes). Each user shows `is_admin`, `is_active`, `has_password` and `auth_source`. |
-   | `needs_review`        | An account with that username exists here but signs in differently (for example through LDAP). Usernames alone never link accounts across sign-in methods: map the person explicitly (see step 2). |
+   | `needs_review`        | An account with that username exists here, but signs in differently (for example through LDAP), or has another email than the archive's. Usernames alone never link accounts across sign-in methods or to someone with another email: map the person explicitly (see step 2). `matched_by` is `username` when the emails differ. |
+
+   Each entry shows both sides: `username` and `email` from the archive,
+   `local_username` and `local_email` here. A match by username where either
+   side has no email (a project archive exported without emails) is kept,
+   with a `matched_by_username` warning to check it.
 
    The plan also lists:
    - `privileges`: how many administrators, password logins and SSO logins
@@ -183,9 +188,15 @@ keep the original authors and timestamps.
      names what to check before enabling it: whether its mapping makes
      members of some groups administrators, whether it creates accounts on
      first sign-in, and which secret (if any) must be entered again.
-   - A person matched to an existing **administrator** by email or username
-     is an error until you confirm it with `user_mapping` (map to that
-     account, or `"create"` a placeholder instead).
+   - A person matched to an existing **administrator** is an error
+     (`matches_admin`) until you confirm it with `user_mapping` (map to that
+     account, or `"create"` a placeholder instead): in a project archive every
+     automatic match to an administrator, and in an instance archive one whose
+     username or email differs from the administrator's, whatever it matched
+     on (an archive can carry any id or SSO identity).
+   - A person to be created whose username is taken here gets the first free
+     one of `name-imported`, `name-imported-2`, …; the plan's
+     `local_username` shows it.
    - `last_failure`: why the last apply failed, if one did. While the plan
      is unchanged it stays `ready: false`, and applying the same plan again
      is refused (409) unless you change something or pass `"retry": true`.
@@ -209,7 +220,7 @@ keep the original authors and timestamps.
 
    ```sh
    curl -s -H "$AUTH" -H 'Content-Type: application/json' $OXI/imports/$ID/apply -d '{"project_key":"OXI2"}'
-   curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids and the user map
+   curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids, the user map, accounts created
    ```
 
    Failures that a retry cannot fix are not retried: invalid data, or a
@@ -247,18 +258,35 @@ exception: they are converted in memory, which is why their limit is lower.
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
 | `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
-| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` (the running job and its progress) on `GET /jobs/{id}`. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` on `GET /jobs/{id}`: the running jobs and their progress for administrators, only how many there are for others. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | 1 | Jira files converted at once per server; further uploads wait. |
 
 Guidance:
 
-- **Memory.** The default 512 MiB container limit is enough. These figures
-  come from a release build on a laptop with `TOKIO_WORKER_THREADS=2`, using
-  a project of 3,000 issues that is 378 MB uncompressed (205 MB compressed):
-  - Six queued exports peaked at 120 MB RSS, while another user's `GET /me`
-    stayed at a p99 of 4 ms.
-  - Uploading and dry-running that archive took 2 seconds.
-  - Applying it took 50 seconds and peaked at 83 MB.
+- **Memory.** A 512 MiB container was enough for every import measured and for
+  exports of ordinary projects; exports of very large history values need
+  more (see below). Imports are bounded by bytes, not only rows: a batch is
+  written at 500 rows or about 8 MiB of text, whichever comes first, and at
+  most 16 MiB of decoded records wait between the reader and the writer
+  (the row-by-row retry after a failed batch replays only that batch).
+  Exports encode 16 rows or about 8 MiB at a time. Measured with a release
+  build on a laptop with `TOKIO_WORKER_THREADS=2` (peak RSS):
+
+  | Project | Archive (compressed / uncompressed) | Export | Import (apply time) |
+  |---|---|---|---|
+  | 3,000 issues with ~100 KB descriptions, 3 comments of ~10 KB each | 205 / 378 MB | 118 MB | 330 MB (34 s) |
+  | 10,000 issues with ~20 KB descriptions and ~20 KB comments | 210 / 387 MB | 112 MB | 239 MB (39 s) |
+  | 60 history entries with a ~7 MiB value each | 231 / 419 MB | 842 MB | 139 MB (11 s) |
+
+  - Uploading and dry-running each archive took 1 to 7 seconds; six queued
+    exports of the first project peaked at 120 MB, while another user's
+    `GET /me` stayed at a p99 of 4 ms.
+  - Exports of multi-megabyte history values grow by about the archive's
+    uncompressed size: the macOS allocator keeps the freed memory (only
+    46 MB was live at 474 MB RSS). Give such exports about twice the
+    project's uncompressed size, or more memory.
+  - Before these bounds, the 7 MiB-history import peaked at 1.84 GB and the
+    20 KB one at 375 MB.
 
   - A project of many small records (200,000 issues, 200,000 comments and
     200,000 watchers; 21.5 MB compressed) exported at 108 MB and imported
@@ -266,7 +294,8 @@ Guidance:
   - A 28 MB Jira JSON file peaked at 265 MB while being converted. Allow
     about 10 × `OXIDOCKET_JIRA_MAX_BYTES` if you raise the Jira limit.
 
-  These figures were measured on macOS; Linux allocators differ somewhat.
+  These figures were measured on macOS; Linux allocators differ, and apply
+  times vary by a factor of two or so between runs on a busy laptop.
 - **Database.** Archives are kept in the database until they expire: plan for
   the compressed size of the exports and uploads kept at once. A project
   archive is typically a third to a half of its text's size.
