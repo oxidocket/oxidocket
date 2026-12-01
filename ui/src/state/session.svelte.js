@@ -1,6 +1,7 @@
 // The signed-in user and their preferences.
 import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
 import { setDraftOwner } from '../lib/drafts.js';
+import { forgetTitles } from '../lib/tabTitle.js';
 import { forgetExports, localStore } from '../lib/portability/jobs.js';
 import { createSessionSync, noteSignedInUser } from '../lib/sessionSync.js';
 import { adoptTheme, onThemePersist } from './theme.svelte.js';
@@ -113,6 +114,7 @@ export async function logout() {
     session.prefs = {};
     setDraftOwner(null);
     setDisplayedUser(null);
+    forgetTitles();
     sync?.announce('signout');
   }
 }
@@ -175,6 +177,7 @@ export function endSession() {
   // Someone else may sign in next in this tab: drafts go.
   setDraftOwner(null);
   setDisplayedUser(null);
+  forgetTitles();
 }
 
 /**

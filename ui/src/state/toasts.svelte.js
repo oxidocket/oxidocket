@@ -38,3 +38,30 @@ export const toast = {
   error: (m, o) => push('error', m, o),
   info: (m, o) => push('info', m, o),
 };
+
+/**
+ * The one confirmation for a successful save (docs/ARCHITECTURE.md, "Saving"):
+ * a success toast saying what changed, with Undo when it can be reverted.
+ * Undo lives only in this toast, never inline as well.
+ *
+ *   saved('Profile')                                  -> "Profile saved"
+ *   saved('Mia', { verb: 'deactivated', undo })       -> "Mia deactivated" [Undo]
+ *   saved('Password', { verb: 'changed', detail })    -> "Password changed. <detail>"
+ *
+ * `undo` may be async; if it fails, an error toast says why.
+ * @param {string} what
+ * @param {{ verb?: string, detail?: string, undo?: () => unknown }} [opts]
+ * @returns {number} the toast id
+ */
+export function saved(what, { verb = 'saved', detail = '', undo } = {}) {
+  const message = detail ? `${what} ${verb}. ${detail}` : `${what} ${verb}`;
+  if (!undo) return toast.success(message);
+  const run = async () => {
+    try {
+      await undo();
+    } catch (e) {
+      toast.error(`Couldn't undo: ${e?.message ?? 'please try again.'}`);
+    }
+  };
+  return toast.success(message, { action: { label: 'Undo', run } });
+}

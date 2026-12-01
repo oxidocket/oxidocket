@@ -43,15 +43,36 @@ describe('admin sign-in in the palette', () => {
 });
 
 describe('current project targets', () => {
-  it('offers settings, members, statuses and workflow, and issue types', () => {
+  it('offers settings, then each settings tab: workflow, statuses, members, issue types', () => {
     projects.items = [project('WR', 'Website Relaunch', 'admin')];
     issueUi.contextProject = 'WR';
     const cmds = paletteCommands();
     const byId = Object.fromEntries(cmds.map((c) => [c.id, c]));
     expect(byId['project-settings']?.title).toBe('Website Relaunch settings');
-    expect(byId['project-members']).toBeDefined();
-    expect(byId['project-statuses']?.title).toMatch(/workflow/);
-    expect(byId['project-types']).toBeDefined();
+    expect(byId['project-workflow']).toMatchObject({ title: 'Project settings: Workflow', hint: 'Website Relaunch' });
+    expect(byId['project-statuses']?.title).toBe('Project settings: Statuses');
+    expect(byId['project-members']?.title).toBe('Project settings: Members');
+    expect(byId['project-types']?.title).toBe('Project settings: Issue types');
+  });
+  it.each([
+    ['workflow', 'project-workflow'],
+    ['statuses', 'project-statuses'],
+    ['status', 'project-statuses'],
+    ['transitions', 'project-workflow'],
+    ['issue types', 'project-types'],
+  ])('"%s" offers the project settings tab before the admin console', (q, id) => {
+    session.user.is_admin = true;
+    projects.items = [project('WR', 'Website Relaunch', 'admin')];
+    issueUi.contextProject = 'WR';
+    const cmds = [...paletteCommands(adminCommands(new Set([AUTH])))];
+    expect(searchCommands(q, cmds, [])[0].items[0].command.id).toBe(id);
+  });
+  it('the admin console is not offered for workflow words at all', () => {
+    session.user.is_admin = true;
+    for (const q of ['workflow', 'statuses']) {
+      const found = searchCommands(q, adminCommands(new Set([AUTH])), []);
+      expect(found.flatMap((g) => g.items.map((i) => i.command.id))).toEqual([]);
+    }
   });
   it('"members" offers the project members before anything else', () => {
     session.user.is_admin = true;
@@ -70,14 +91,14 @@ describe('current project targets', () => {
     expect(cmds.find((c) => c.id === 'project-settings').title).toBe('Open project settings');
   });
   it('only to project admins and instance admins, where they do not dead-end', () => {
-    const targets = () => ids(paletteCommands()).filter((id) => ['project-settings', 'project-members', 'project-statuses', 'project-types'].includes(id));
+    const targets = () => ids(paletteCommands()).filter((id) => ['project-settings', 'project-workflow', 'project-members', 'project-statuses', 'project-types'].includes(id));
     issueUi.contextProject = 'WR';
     for (const role of ['viewer', 'member']) {
       projects.items = [project('WR', 'Website Relaunch', role)];
       expect(targets()).toEqual([]);
     }
     session.user.is_admin = true;
-    expect(targets()).toHaveLength(4);
+    expect(targets()).toHaveLength(5);
   });
   it('"oxi" finds the project itself first', () => {
     projects.items = [project('OXI', 'OxiDocket', 'admin')];

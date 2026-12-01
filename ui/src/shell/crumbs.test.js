@@ -49,6 +49,19 @@ describe('unknown settings tabs', () => {
   });
 });
 
+describe('missing things', () => {
+  it.each([
+    ['project', { key: 'NOPE' }],
+    ['projectSettings', { key: 'NOPE' }],
+    ['board', { key: 'NOPE', board: 'b1' }],
+    ['issue', { key: 'NOPE-1' }],
+  ])('a missing %s is titled "Not found", and that is final', (name, params) => {
+    const nav = { route: { name }, params };
+    expect(documentTitle(crumbsFor(nav, { missing: true }), 'Acme Tracker')).toBe('Not found – Acme Tracker');
+    expect(titlePlan(nav, { missing: true }, 'ready')).toBe('write');
+  });
+});
+
 describe('titlePlan', () => {
   const settings = { route: { name: 'projectSettings' }, params: { key: 'WR' } };
   it('never writes before the instance name is known, not even as a fallback', () => {

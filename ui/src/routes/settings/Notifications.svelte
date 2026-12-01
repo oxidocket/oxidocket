@@ -3,7 +3,7 @@
   import Skeleton from '../../components/Skeleton.svelte';
   import { api } from '../../lib/api.js';
   import { failToast } from '../../state/issues.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved } from '../../state/toasts.svelte.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { live } from '../../state/live.svelte.js';
   import { session } from '../../state/session.svelte.js';
@@ -41,7 +41,7 @@
     saving = true;
     try {
       settings = await api.put('/notifications/settings', settings);
-      toast.info(on ? 'Turned on' : 'Turned off');
+      saved(`${OPTIONS.find((o) => o.id === id)?.label ?? 'Notification'} notifications`, { verb: on ? 'turned on' : 'turned off' });
     } catch (e) {
       settings = before;
       failToast(`Couldn't save`, e);

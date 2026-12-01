@@ -92,3 +92,18 @@ describe('verifyIdentity', () => {
     expect(session.expired).toBe(true);
   });
 });
+
+describe('signing out', () => {
+  it('forgets the remembered tab titles (they name issues and projects)', async () => {
+    const { logout, endSession } = await import('./session.svelte.js');
+    const { cachedTitle, rememberTitle } = await import('../lib/tabTitle.js');
+    for (const leave of [() => logout(), () => endSession()]) {
+      rememberTitle('/issues/WR-1', 'WR-1 Secret plan – Website Relaunch – Projects – Acme Tracker');
+      session.status = 'authed';
+      session.user = ada;
+      api.post.mockResolvedValue(undefined);
+      await leave();
+      expect(cachedTitle('/issues/WR-1')).toBeNull();
+    }
+  });
+});

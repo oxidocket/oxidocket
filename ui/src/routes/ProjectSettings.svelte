@@ -18,7 +18,7 @@
   import Workflow from '../issues/settings/Workflow.svelte';
   import { api, ApiError } from '../lib/api.js';
   import { MISSING_PROJECT, VISIBILITY } from '../lib/projects.js';
-  import { page } from '../state/nav.svelte.js';
+  import { nav, page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
@@ -51,7 +51,9 @@
   });
   $effect(() => meta.follow());
   $effect(() => {
+    void nav.path; // the router clears page titles on every path change (tabs too)
     if (meta.project) page.title = meta.project.name;
+    page.missing = meta.status === 'missing';
   });
   // From the palette (#export) or the Projects list (#archive): bring that
   // part into view once it renders, and take focus to its heading (after the

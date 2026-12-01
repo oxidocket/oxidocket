@@ -11,7 +11,7 @@
   import { focusFirstInvalid } from '../lib/forms.js';
   import { DEFAULT_MIN_LENGTH, newPasswordErrors, passwordPolicy } from '../lib/password.js';
   import { logout, passwordChanged, session } from '../state/session.svelte.js';
-  import { toast } from '../state/toasts.svelte.js';
+  import { saved } from '../state/toasts.svelte.js';
 
   let min = $state(DEFAULT_MIN_LENGTH);
   $effect(() => {
@@ -37,7 +37,7 @@
       // auth: false: a wrong current password must not look like an ended session.
       await api.post('/me/password', { current_password: current, new_password: next }, { auth: false });
       passwordChanged();
-      toast.success('Password changed. Welcome aboard!');
+      saved('Password', { verb: 'changed', detail: 'Welcome aboard!' });
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;

@@ -11,7 +11,7 @@
   import { focusFirstInvalid } from '../../lib/forms.js';
   import { describeAgent, formatDateTime, relativeTime } from '../../lib/format.js';
   import { session } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
@@ -41,7 +41,7 @@
       // auth: false so a rejected current password (401/403) isn't mistaken
       // for an expired session and doesn't sign the user out.
       await api.post('/me/password', { current_password: current, new_password: next, revoke_tokens: revokeTokens }, { auth: false });
-      toast.success(revokeTokens ? 'Password changed. Your other sessions were signed out and your API tokens revoked.' : 'Password changed. Your other sessions were signed out.');
+      saved('Password', { verb: 'changed', detail: revokeTokens ? 'Your other sessions were signed out and your API tokens revoked.' : 'Your other sessions were signed out.' });
       current = next = confirm = '';
       revokeTokens = false;
       loadSessions();
@@ -76,7 +76,7 @@
     try {
       await api.delete(`/me/sessions/${encodeURIComponent(s.id)}`);
       sessions = sessions.filter((x) => x.id !== s.id);
-      toast.success('Session signed out');
+      saved('Session', { verb: 'signed out' });
     } catch (e) {
       toast.error(e.message);
     } finally {

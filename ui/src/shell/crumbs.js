@@ -13,6 +13,8 @@ export const SETTINGS_TABS = [
  * `short`: what to show instead of the label when space is tight (a project key).
  * @returns {Array<{ label: string, href?: string, mono?: boolean, lead?: string, short?: string }>} */
 export function crumbsFor(nav, page = {}) {
+  // A page that found nothing (a missing project, issue or board) says so.
+  if (page.missing) return [{ label: 'Not found' }];
   const name = nav.route?.name;
   const { key, tab, op } = nav.params ?? {};
   switch (name) {
@@ -59,14 +61,14 @@ const NAMED_BY_PAGE = { project: () => true, issue: () => true, projectSettings:
 export function titleSettled(nav, page = {}, instanceStatus = 'ready') {
   if (instanceStatus === 'idle' || instanceStatus === 'loading') return false;
   const named = NAMED_BY_PAGE[nav.route?.name];
-  return !named?.(nav.params ?? {}) || !!page.title;
+  return !named?.(nav.params ?? {}) || !!page.title || !!page.missing;
 }
 
 /**
  * What to do with the tab title now: `write` it (final), `wait` (the instance
  * name is unknown, so any title would flip later; no fallback either), or
  * `fallback` (only the page's own name is missing: write the interim title if
- * it never arrives, e.g. a missing project).
+ * it never arrives, e.g. the load failed). Missing things are final: "Not found".
  */
 export function titlePlan(nav, page = {}, instanceStatus = 'ready') {
   if (instanceStatus === 'idle' || instanceStatus === 'loading') return 'wait';

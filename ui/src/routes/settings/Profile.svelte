@@ -7,7 +7,7 @@
   import { focusFirstInvalid } from '../../lib/forms.js';
   import { formatDate, isSafeUrl } from '../../lib/format.js';
   import { session, updateUser } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved as confirmSaved, toast } from '../../state/toasts.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused } from '../../state/instance.svelte.js';
 
@@ -39,7 +39,7 @@
       updateUser(me);
       form = initial();
       saved = initial();
-      toast.success('Profile saved');
+      confirmSaved('Profile');
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;

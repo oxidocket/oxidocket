@@ -126,6 +126,7 @@
   $effect(() => {
     if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
     if (mode === 'page' && meta.project) page.project = meta.project.name;
+    if (mode === 'page') page.missing = ['missing', 'noaccess', 'deleted'].includes(status);
   });
 
   function bump(...names) {
