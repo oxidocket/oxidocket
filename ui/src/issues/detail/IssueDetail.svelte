@@ -486,20 +486,20 @@ function keepMine() {
               </div>
               {#if showTheirs}
                 <div class="theirs">
-                  <Markdown source={issue.description} empty="They cleared the description." />
+                  <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
                   <Button size="sm" variant="ghost" onclick={takeTheirs}>Use theirs and discard mine</Button>
                 </div>
               {/if}
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <MarkdownEditor bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
+            <MarkdownEditor project={issue.project_key} bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the keyboard way is the Edit button and `e`) -->
             <div class="desc-view" class:editable={canEdit && !!issue.description} onclick={onDescClick}>
-              <Markdown source={issue.description} empty={canEdit ? '' : 'No description.'} />
+              <Markdown project={issue.project_key} source={issue.description} empty={canEdit ? '' : 'No description.'} />
               {#if canEdit}
                 {#if issue.description}
                   <IconButton icon="pencil" size="sm" label="Edit description" class="desc-edit" onclick={startDesc} />
@@ -511,7 +511,7 @@ function keepMine() {
             {#if pausedDraft}
               <div class="kept-draft" aria-label="Your unsaved draft">
                 <p class="restored"><Icon name="lock" size={14} />Your unsaved draft is kept. You can finish it when maintenance ends.</p>
-                <Markdown source={pausedDraft.text} />
+                <Markdown project={issue.project_key} source={pausedDraft.text} />
               </div>
             {/if}
           {/if}

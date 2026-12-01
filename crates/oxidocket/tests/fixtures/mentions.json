@@ -1,0 +1,17 @@
+{
+  "about": "Shared @mention vectors: the server parser (src/notifications/mentions.rs, who is notified) and the UI parser and renderer (ui/src/lib/mentions.js, which names become chips) both test against this file, so they agree. Rule: a mention is @ plus a username (letters, digits, '.', '_', '-'; at least 2 characters; trailing '.', '_' or '-' is punctuation) at a word boundary, outside code. Escaped \\@ is not a mention; text inside link text is.",
+  "cases": [
+    { "markdown": "hi @Ada and @bob.smith, see @ada", "mentions": ["ada", "bob.smith"] },
+    { "markdown": "@carol: thanks @dave.", "mentions": ["carol", "dave"] },
+    { "markdown": "(@erin) and **@frank**", "mentions": ["erin", "frank"] },
+    { "markdown": "see [@member2](https://example.com/x) please", "mentions": ["member2"] },
+    { "markdown": "escaped \\@grace is plain text, @hopper is not", "mentions": ["hopper"] },
+    { "markdown": "mail ana@example.com or visit https://x.test/@path", "mentions": [] },
+    { "markdown": "run `@ana` or ``a `@b` c``", "mentions": [] },
+    { "markdown": "```\n@fenced\n```\n@after", "mentions": ["after"] },
+    { "markdown": "~~~rust\n@tilde\n~~~", "mentions": [] },
+    { "markdown": "    @indented code\n\n@x", "mentions": [] },
+    { "markdown": "@a @-no @_no", "mentions": [] },
+    { "markdown": "- [ ] ask @zoe_q-1_", "mentions": ["zoe_q-1"] }
+  ]
+}

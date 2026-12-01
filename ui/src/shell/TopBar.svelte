@@ -4,6 +4,7 @@
   import Kbd from '../components/Kbd.svelte';
   import Menu from '../components/Menu.svelte';
   import Avatar from '../components/Avatar.svelte';
+  import NotificationBell from './NotificationBell.svelte';
   import { nav, navigate, page } from '../state/nav.svelte.js';
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
   import { session, logout } from '../state/session.svelte.js';
@@ -28,6 +29,7 @@
 
   const userItems = $derived([
     { label: 'Profile', icon: 'user', href: '/settings/profile' },
+    { label: 'Notification settings', icon: 'bell', href: '/settings/notifications' },
     { label: 'API tokens', icon: 'key', href: '/settings/tokens', shortcut: 'g t' },
     { label: 'Password and sessions', icon: 'shield', href: '/settings/security' },
     { label: 'Keyboard shortcuts', icon: 'keyboard', shortcut: '?', onSelect: () => (ui.helpOpen = true) },
@@ -77,6 +79,7 @@
     </Menu>
     <ConnectionStatus />
     <IconButton icon="keyboard" label="Keyboard shortcuts" shortcut="?" onclick={() => (ui.helpOpen = true)} class="hide-sm" />
+    <NotificationBell />
     <Menu items={userItems} label="Account" width={248} triggerClass="tb-trigger avatar-trigger">
       {#snippet trigger()}
         <Avatar user={session.user} size={28} decorative />

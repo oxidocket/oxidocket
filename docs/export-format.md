@@ -113,6 +113,7 @@ are an error in version 1, so adding a field requires a new format version.
 | `sprint_issues.ndjson`      | `issue_id, sprint_id, project_id, added_at` | per project, `sprint_id, issue_id` |
 | `saved_filters.ndjson`      | `id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at` | `id` |
 | `saved_filter_stars.ndjson` | `user_id, filter_id, starred_at` | `filter_id, user_id` |
+| `notification_settings.ndjson` | `user_id, mentioned, assigned, commented, updated, resolved, updated_at` (instance scope) | `user_id` |
 
 Field notes:
 
@@ -172,14 +173,21 @@ Field notes:
   fields is left alone), and a name that the owner
   already uses here is imported as `… (imported)`.
 
+- **notification settings:** which notifications each person wants (one
+  switch per reason; a person without a record gets every kind). Instance
+  archives only: project archives leave the file out entirely. Readers that predate this file ignore it with a warning,
+  losing only these switches, so it did not need a new format version.
+
 **Instance-only data.** A project archive must not contain instance settings,
-SSO providers, users' `account`/`auth_source`/`external_id`, or saved filters
-that are not shared with a project. An archive that does is refused on upload
+SSO providers, users' `account`/`auth_source`/`external_id`, saved filters
+that are not shared with a project, or notification settings. An archive that does is refused on upload
 (422, naming the file and line) and again by the apply, whatever the plan
 said.
 
-Not exported: sessions, API tokens, the audit log, jobs and pending exports.
-These are operational data of one instance, not user data.
+Not exported: sessions, API tokens, the audit log, jobs, pending exports and
+notifications (the inbox). These are operational or ephemeral data of one
+instance, not user data: notifications are a view of recent activity that
+the archived issues, comments and history already hold.
 
 ## Import rules
 

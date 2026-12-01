@@ -12,6 +12,7 @@ export const routes = [
   { path: '/projects/:key/settings/:tab?', name: 'projectSettings', title: 'Project settings', load: () => import('./routes/ProjectSettings.svelte') },
   { path: '/search', name: 'search', title: 'Search', load: () => import('./routes/Search.svelte') },
   { path: '/filters/:tab?', name: 'filters', title: 'Filters', load: () => import('./routes/Filters.svelte') },
+  { path: '/notifications', name: 'notifications', title: 'Notifications', load: () => import('./routes/Notifications.svelte') },
   { path: '/issues/:key', name: 'issue', title: 'Issue', load: () => import('./routes/Issue.svelte') },
   { path: '/settings/:tab?', name: 'settings', title: 'Settings', load: () => import('./routes/Settings.svelte') },
   { path: '/explorer/:op?', name: 'explorer', title: 'API explorer', load: () => import('./routes/ApiExplorer.svelte') },

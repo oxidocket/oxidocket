@@ -3,11 +3,21 @@
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
+  import { mentionNames } from '../lib/mentions.js';
+  import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
 
-  /** @type {{ source: string|null|undefined, empty?: string, compact?: boolean }} */
-  let { source, empty = '', compact = false } = $props();
+  /** `project` (key): resolve @mentions of people who can see it into chips.
+   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string }} */
+  let { source, empty = '', compact = false, project = '' } = $props();
+  const names = $derived(project ? mentionNames(source) : []);
+  $effect(() => requestMentions(project, names));
   // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
-  const html = $derived(renderMarkdown(source, { remoteImages: session.prefs.remote_images === true }));
+  const html = $derived(
+    renderMarkdown(source, {
+      remoteImages: session.prefs.remote_images === true,
+      mentions: names.length ? mentionResolver(project) : undefined,
+    }),
+  );
 </script>
 
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
@@ -126,6 +136,14 @@
     font-family: var(--font-sans);
     max-height: 24em;
     overflow: auto;
+  }
+  .markdown :global(.mention) {
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    color: var(--accent-soft-text);
+    font-weight: var(--weight-medium);
+    white-space: nowrap;
   }
   .markdown-empty {
     color: var(--text-faint);

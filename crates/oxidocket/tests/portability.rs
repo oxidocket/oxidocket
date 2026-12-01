@@ -122,6 +122,15 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         .execute(a.db())
         .await
         .unwrap();
+    // Notification settings travel in instance archives (notifications do not).
+    sqlx::query(
+        "INSERT INTO notification_settings (user_id, mentioned, assigned, commented, updated, resolved, updated_at)
+         SELECT id, false, true, true, false, true, '2026-01-02T03:04:05.123456Z' FROM users
+          WHERE username IN ('ops_member', 'root')",
+    )
+    .execute(a.db())
+    .await
+    .unwrap();
     let first = export(
         &a,
         &root_a,
@@ -196,6 +205,19 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(instance_name.as_deref(), Some("Acme Docket"));
+    let muted: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT u.username, s.mentioned, s.updated FROM notification_settings s JOIN users u ON u.id = s.user_id ORDER BY 1",
+    )
+    .fetch_all(b.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        muted,
+        [
+            ("ops_member".to_owned(), false, false),
+            ("root".to_owned(), false, false)
+        ]
+    );
 
     let second = export(
         &b,
@@ -231,6 +253,12 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
                 "\"local_login_enabled\":true",
                 "\"local_login_enabled\":false",
             );
+        }
+        if name == "notification_settings.ndjson" {
+            // Sorted by user id: root's remapped id moves its line.
+            let mut lines: Vec<&str> = text.lines().collect();
+            lines.sort_unstable();
+            text = lines.join("\n") + "\n";
         }
         *data = text.into_bytes();
         if name == "users.ndjson" {
