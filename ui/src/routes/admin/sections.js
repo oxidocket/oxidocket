@@ -3,7 +3,7 @@
 // server offers their API (feature-detected from the OpenAPI document).
 
 export const ADMIN_SECTIONS = [
-  { id: 'overview', label: 'Overview', icon: 'pulse', keywords: 'doctor health status system version uptime' },
+  { id: 'overview', label: 'Overview', icon: 'pulse', keywords: 'doctor health system version uptime' },
   { id: 'settings', label: 'Settings', icon: 'settings', keywords: 'instance name logo banner signup maintenance theme' },
   { id: 'users', label: 'Users', icon: 'people', keywords: 'accounts people members admins' },
   { id: 'audit', label: 'Audit log', icon: 'history', keywords: 'events history compliance export' },

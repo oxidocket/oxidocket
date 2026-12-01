@@ -113,12 +113,15 @@ function currentProjectCommands() {
   const p = key && projects.items.find((x) => x.key === key);
   if (!p || !(p.my_role === 'admin' || session.user?.is_admin)) return [];
   const base = `/projects/${encodeURIComponent(p.key)}/settings`;
-  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, hint: p.name, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  // One per settings tab, named like the tab, so "workflow" or "statuses"
+  // lands here rather than in the admin console.
   return [
-    at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'),
-    at('project-members', `${p.name} members`, 'users', `${base}/members`, 'members people team roles access invite'),
-    at('project-statuses', `${p.name} statuses and workflow`, 'layers', `${base}/statuses`, 'statuses workflow transitions columns'),
-    at('project-types', `${p.name} issue types`, 'ticket', `${base}/types`, 'issue types bug task story epic'),
+    { ...at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'), hint: p.key },
+    at('project-workflow', 'Project settings: Workflow', 'arrow-right', `${base}/workflow`, 'workflow transitions flow moves'),
+    at('project-statuses', 'Project settings: Statuses', 'layers', `${base}/statuses`, 'statuses status columns states'),
+    at('project-members', 'Project settings: Members', 'users', `${base}/members`, 'members people team roles access invite'),
+    at('project-types', 'Project settings: Issue types', 'ticket', `${base}/types`, 'issue types bug task story epic'),
   ];
 }
 
