@@ -1,0 +1,176 @@
+/*
+ * OxiDocket design tokens: "Verdigris & Rust".
+ * Copper oxidises to verdigris green; that patina is the accent. The dark
+ * theme is the default ("light attracts bugs"). Colour pairs are checked for
+ * WCAG AA by src/lib/contrast.test.js, so keep values as hex.
+ */
+
+:root {
+  /* Type */
+  --font-display: 'Bricolage Grotesque Variable', 'Hanken Grotesk Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: 'Hanken Grotesk Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
+
+  /* A modular scale (≈1.2) tuned for a dense working UI at 14px. */
+  --text-xs: 0.75rem; /* 12 */
+  --text-sm: 0.8125rem; /* 13 */
+  --text-md: 0.875rem; /* 14 */
+  --text-lg: 1rem; /* 16 */
+  --text-xl: 1.25rem; /* 20 */
+  --text-2xl: 1.5625rem; /* 25 */
+  --text-3xl: 2rem; /* 32 */
+  --text-4xl: 2.75rem; /* 44 */
+  --leading-tight: 1.2;
+  --leading-normal: 1.5;
+  --weight-regular: 420;
+  --weight-medium: 540;
+  --weight-semibold: 620;
+  --weight-bold: 720;
+
+  /* Space (4px grid) */
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Radius: small controls are tighter than surfaces. */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 999px;
+
+  /* Layout */
+  --sidebar-width: 248px;
+  --sidebar-rail: 60px;
+  --topbar-height: 52px;
+  --content-max: 1120px;
+  --control-sm: 28px;
+  --control-md: 34px;
+  --control-lg: 40px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --dur-1: 90ms;
+  --dur-2: 160ms;
+  --dur-3: 240ms;
+  --dur-4: 420ms;
+
+  --z-sidebar: 20;
+  --z-topbar: 30;
+  --z-popover: 60;
+  --z-toast: 80;
+  --z-tooltip: 90;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0.01ms;
+    --dur-2: 0.01ms;
+    --dur-3: 0.01ms;
+    --dur-4: 0.01ms;
+  }
+}
+
+/* Dark (default): oxidised iron with a cool patina cast. */
+:root,
+:root[data-theme='dark'],
+[data-theme='dark'] {
+  --bg: #0d1615;
+  --surface: #131e1c;
+  --surface-2: #192624;
+  --surface-3: #21302d;
+  --overlay: #0a1110;
+  --border: #253532;
+  --border-strong: #3a4f4b;
+  --control-border: #64807a;
+
+  --text: #e3ede9;
+  --text-muted: #9bafa9;
+  --text-faint: #7f948e;
+
+  --accent: #52cc9b;
+  --accent-hover: #6ad9ab;
+  --accent-solid: #3fb889;
+  --accent-solid-hover: #52c898;
+  --on-accent: #04140d;
+  --accent-soft: #163a2e;
+  --accent-soft-text: #7ee0b6;
+
+  --copper: #e59257;
+  --danger: #f27a70;
+  --danger-solid: #c2362e;
+  --on-danger: #ffffff;
+  --danger-soft: #3d1c1a;
+  --warn: #e9b850;
+  --warn-soft: #3a2e14;
+  --info: #79b8ec;
+  --info-soft: #172d40;
+  --neutral-soft: #26332f;
+  --neutral-soft-text: #b5c6c0;
+
+  --focus: #8ae6be;
+  --selection: #2a5a48;
+  --scrim: rgb(3 8 7 / 0.62);
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.35);
+  --shadow-2: 0 4px 14px rgb(0 0 0 / 0.38), 0 1px 3px rgb(0 0 0 / 0.3);
+  --shadow-3: 0 18px 48px rgb(0 0 0 / 0.5), 0 2px 8px rgb(0 0 0 / 0.35);
+  --hairline-highlight: inset 0 1px 0 rgb(255 255 255 / 0.04);
+}
+
+/* Light: cool mineral paper, deeper patina green. */
+:root[data-theme='light'],
+[data-theme='light'] {
+  --bg: #eef3f1;
+  --surface: #ffffff;
+  --surface-2: #f5f8f7;
+  --surface-3: #e6edea;
+  --overlay: #ffffff;
+  --border: #d4dedb;
+  --border-strong: #b2c3bd;
+  --control-border: #788b85;
+
+  --text: #12201d;
+  --text-muted: #4b5d58;
+  --text-faint: #5f716c;
+
+  --accent: #0c7650;
+  --accent-hover: #095f40;
+  --accent-solid: #0f7d55;
+  --accent-solid-hover: #0b6947;
+  --on-accent: #ffffff;
+  --accent-soft: #dcf1e7;
+  --accent-soft-text: #0a5e40;
+
+  --copper: #a94f1a;
+  --danger: #b3302a;
+  --danger-solid: #b3302a;
+  --on-danger: #ffffff;
+  --danger-soft: #fbe3e1;
+  --warn: #855600;
+  --warn-soft: #fbefd2;
+  --info: #1d5f9f;
+  --info-soft: #e0ecf8;
+  --neutral-soft: #e4ebe8;
+  --neutral-soft-text: #3e4f4a;
+
+  --focus: #0c7650;
+  --selection: #bfe6d3;
+  --scrim: rgb(18 32 29 / 0.38);
+  --shadow-1: 0 1px 2px rgb(18 32 29 / 0.08);
+  --shadow-2: 0 4px 14px rgb(18 32 29 / 0.1), 0 1px 3px rgb(18 32 29 / 0.08);
+  --shadow-3: 0 18px 48px rgb(18 32 29 / 0.18), 0 2px 8px rgb(18 32 29 / 0.08);
+  --hairline-highlight: inset 0 1px 0 rgb(255 255 255 / 0.6);
+}
