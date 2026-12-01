@@ -63,6 +63,21 @@ pub enum Ordering {
     Board,
 }
 
+/// How a column's `max_wip` applies.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema, sqlx::Type,
+)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum WipEnforce {
+    /// Moves past the limit succeed with a warning; the column shows `over`.
+    #[default]
+    Soft,
+    /// Every status change into the full column is refused (409), on every
+    /// path, unless a project admin overrides it on a board move.
+    Hard,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Column {
     pub id: Uuid,
@@ -72,6 +87,7 @@ pub struct Column {
     pub status_ids: Vec<Uuid>,
     pub min_wip: Option<i32>,
     pub max_wip: Option<i32>,
+    pub enforce: WipEnforce,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -89,6 +105,12 @@ pub struct Board {
     pub allow_parallel_sprints: bool,
     /// Kanban: hide done issues resolved more than this many days ago.
     pub hide_done_after_days: Option<i32>,
+    /// Scrum: the least role that may start and complete sprints (`member`
+    /// or `admin`).
+    pub sprint_manager_role: ProjectRole,
+    /// Increases with every configuration change; send it as `If-Match`
+    /// when replacing columns.
+    pub version: i32,
     /// Left to right.
     pub columns: Vec<Column>,
     /// Project statuses not mapped to any column (their issues are hidden).
@@ -125,6 +147,8 @@ struct Row {
     ordering: Ordering,
     allow_parallel_sprints: bool,
     hide_done_after_days: Option<i32>,
+    sprint_manager_role: ProjectRole,
+    version: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -135,6 +159,7 @@ struct ColumnRow {
     name: String,
     min_wip: Option<i32>,
     max_wip: Option<i32>,
+    wip_enforce: WipEnforce,
     status_ids: Vec<Uuid>,
 }
 
@@ -142,7 +167,8 @@ struct ColumnRow {
 pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>> {
     let Some(r): Option<Row> = sqlx::query_as(
         "SELECT id, project_id, name, kind, filter, filter_oql, swimlanes, ordering,
-                allow_parallel_sprints, hide_done_after_days, created_at, updated_at
+                allow_parallel_sprints, hide_done_after_days, sprint_manager_role, version,
+                created_at, updated_at
            FROM boards WHERE id = $1",
     )
     .bind(id)
@@ -152,7 +178,7 @@ pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>>
         return Ok(None);
     };
     let columns: Vec<ColumnRow> = sqlx::query_as(
-        "SELECT c.id, c.name, c.min_wip, c.max_wip,
+        "SELECT c.id, c.name, c.min_wip, c.max_wip, c.wip_enforce,
                 COALESCE(array_agg(m.status_id ORDER BY m.position, m.status_id)
                          FILTER (WHERE m.status_id IS NOT NULL), '{}') AS status_ids
            FROM board_columns c
@@ -185,6 +211,8 @@ pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>>
         ordering: r.ordering,
         allow_parallel_sprints: r.allow_parallel_sprints,
         hide_done_after_days: r.hide_done_after_days,
+        sprint_manager_role: r.sprint_manager_role,
+        version: r.version,
         columns: columns
             .into_iter()
             .map(|c| Column {
@@ -193,6 +221,7 @@ pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>>
                 status_ids: c.status_ids,
                 min_wip: c.min_wip,
                 max_wip: c.max_wip,
+                enforce: c.wip_enforce,
             })
             .collect(),
         unmapped_status_ids,
@@ -205,6 +234,22 @@ pub async fn get(conn: &mut PgConnection, id: Uuid) -> ApiResult<Board> {
     find(conn, id)
         .await?
         .ok_or_else(|| ApiError::not_found("board"))
+}
+
+/// Take the project lock, lock the board row, then read the board: callers
+/// decide on the state as of the lock, not on a stale read.
+pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Board> {
+    let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM boards WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("board"))?;
+    lock_project(conn, project_id).await?;
+    sqlx::query("SELECT 1 FROM boards WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    get(conn, id).await
 }
 
 /// A board the caller may access with at least `min`, and their project access.
@@ -273,6 +318,9 @@ pub struct ColumnSpec {
     pub status_ids: Vec<Uuid>,
     pub min_wip: Option<i32>,
     pub max_wip: Option<i32>,
+    /// `soft` (default) or `hard`.
+    #[serde(default)]
+    pub enforce: WipEnforce,
 }
 
 async fn validate_columns(
@@ -347,9 +395,10 @@ async fn write_columns(
         .await?;
     for (position, (id, c)) in (0..).zip(ids.iter().zip(columns)) {
         sqlx::query(
-            "INSERT INTO board_columns (id, board_id, name, position, min_wip, max_wip)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (id) DO UPDATE SET name = $3, position = $4, min_wip = $5, max_wip = $6",
+            "INSERT INTO board_columns (id, board_id, name, position, min_wip, max_wip, wip_enforce)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE
+                SET name = $3, position = $4, min_wip = $5, max_wip = $6, wip_enforce = $7",
         )
         .bind(id)
         .bind(board_id)
@@ -357,6 +406,7 @@ async fn write_columns(
         .bind::<i32>(position)
         .bind(c.min_wip)
         .bind(c.max_wip)
+        .bind(c.enforce)
         .execute(&mut *conn)
         .await?;
         let positions: Vec<i32> = (0..).take(c.status_ids.len()).collect();
@@ -387,20 +437,28 @@ async fn default_columns(conn: &mut PgConnection, project_id: Uuid) -> ApiResult
             status_ids: vec![s.id],
             min_wip: None,
             max_wip: None,
+            enforce: WipEnforce::Soft,
         })
         .collect())
 }
 
 /// Replace the column layout (rename, reorder, remap, WIP limits) in one go.
+/// With `if_match`, refuse (409) unless the board is still at that version.
 pub async fn set_columns(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
     board_id: Uuid,
     mut columns: Vec<ColumnSpec>,
+    if_match: Option<i32>,
 ) -> ApiResult<Board> {
-    let board = get(conn, board_id).await?;
-    lock_project(conn, board.project_id).await?;
+    let board = lock(conn, board_id).await?;
+    if let Some(v) = if_match.filter(|v| *v != board.version) {
+        return Err(ApiError::conflict(format!(
+            "the board changed (it is at version {}, not {v}); reload it and try again",
+            board.version
+        )));
+    }
     let mut errors = FieldErrors::default();
     validate_columns(
         conn,
@@ -419,7 +477,7 @@ pub async fn set_columns(
         .iter()
         .map(|c| {
             json!({ "id": c.id, "name": c.name, "status_ids": c.status_ids,
-                         "min_wip": c.min_wip, "max_wip": c.max_wip })
+                         "min_wip": c.min_wip, "max_wip": c.max_wip, "enforce": c.enforce })
         })
         .collect();
     audit(
@@ -442,11 +500,14 @@ pub async fn set_columns(
     Ok(after)
 }
 
+/// Record a configuration change: bump `version` and `updated_at`.
 async fn touch(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<()> {
-    sqlx::query("UPDATE boards SET updated_at = now() WHERE id = $1")
-        .bind(board_id)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "UPDATE boards SET updated_at = clock_timestamp(), version = version + 1 WHERE id = $1",
+    )
+    .bind(board_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -467,8 +528,16 @@ pub struct NewBoard {
     pub ordering: Ordering,
     #[serde(default)]
     pub allow_parallel_sprints: bool,
-    pub hide_done_after_days: Option<i32>,
+    /// Kanban default: 14; `null` shows every done issue.
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<i32>)]
+    pub hide_done_after_days: Option<Option<i32>>,
+    /// Default `member`.
+    pub sprint_manager_role: Option<ProjectRole>,
 }
+
+/// New kanban boards hide done issues resolved more than two weeks ago.
+pub const DEFAULT_HIDE_DONE_DAYS: i32 = 14;
 
 /// A partial update; `null` clears `filter`, `filter_oql` and `hide_done_after_days`.
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -491,6 +560,14 @@ pub struct BoardChanges {
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<i32>)]
     pub hide_done_after_days: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub sprint_manager_role: Option<ProjectRole>,
+}
+
+fn check_manager_role(errors: &mut FieldErrors, role: ProjectRole) {
+    if role == ProjectRole::Viewer {
+        errors.add("sprint_manager_role", "must be member or admin");
+    }
 }
 
 async fn validate_scope(
@@ -550,13 +627,18 @@ pub async fn create(
     let mut errors = FieldErrors::default();
     let name = errors.text("name", &b.name, 1, 80);
     let oql = b.filter_oql.as_deref().map(str::trim).map(str::to_owned);
+    let hide_done = b
+        .hide_done_after_days
+        .unwrap_or((b.kind == BoardKind::Kanban).then_some(DEFAULT_HIDE_DONE_DAYS));
+    let manager = b.sprint_manager_role.unwrap_or(ProjectRole::Member);
+    check_manager_role(&mut errors, manager);
     validate_scope(
         conn,
         &mut errors,
         project_id,
         b.filter.as_ref(),
         oql.as_deref(),
-        b.hide_done_after_days,
+        hide_done,
     )
     .await?;
     let mut columns = match b.columns.take() {
@@ -578,8 +660,9 @@ pub async fn create(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO boards (id, project_id, name, kind, filter, filter_oql, swimlanes, ordering,
-                             allow_parallel_sprints, hide_done_after_days, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                             allow_parallel_sprints, hide_done_after_days, created_by,
+                             sprint_manager_role)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(id)
     .bind(project_id)
@@ -590,8 +673,9 @@ pub async fn create(
     .bind(b.swimlanes)
     .bind(b.ordering)
     .bind(b.allow_parallel_sprints)
-    .bind(b.hide_done_after_days)
+    .bind(hide_done)
     .bind(actor)
+    .bind(manager)
     .execute(&mut *conn)
     .await?;
     write_columns(conn, id, project_id, &columns).await?;
@@ -625,12 +709,7 @@ pub async fn update(
     board_id: Uuid,
     c: BoardChanges,
 ) -> ApiResult<Board> {
-    let before = get(conn, board_id).await?;
-    lock_project(conn, before.project_id).await?;
-    sqlx::query("SELECT 1 FROM boards WHERE id = $1 FOR UPDATE")
-        .bind(board_id)
-        .execute(&mut *conn)
-        .await?;
+    let before = lock(conn, board_id).await?;
     let mut errors = FieldErrors::default();
     let name = c
         .name
@@ -662,6 +741,8 @@ pub async fn update(
     if !parallel && before.allow_parallel_sprints {
         check_single_active(conn, &mut errors, board_id).await?;
     }
+    let manager = c.sprint_manager_role.unwrap_or(before.sprint_manager_role);
+    check_manager_role(&mut errors, manager);
     errors.finish()?;
 
     let mut fields = Vec::new();
@@ -683,13 +764,14 @@ pub async fn update(
         "hide_done_after_days",
         hide_done != before.hide_done_after_days,
     );
+    note("sprint_manager_role", manager != before.sprint_manager_role);
     if fields.is_empty() {
         return Ok(before);
     }
     sqlx::query(
         "UPDATE boards SET name = $2, filter = $3, filter_oql = $4, swimlanes = $5,
                 ordering = $6, allow_parallel_sprints = $7, hide_done_after_days = $8,
-                updated_at = now()
+                sprint_manager_role = $9
           WHERE id = $1",
     )
     .bind(board_id)
@@ -700,8 +782,10 @@ pub async fn update(
     .bind(ordering)
     .bind(parallel)
     .bind(hide_done)
+    .bind(manager)
     .execute(&mut *conn)
     .await?;
+    touch(conn, board_id).await?;
     if ordering == Ordering::Board && before.ordering != Ordering::Board {
         ranks::materialize(conn, board_id, before.project_id).await?;
     }
@@ -726,14 +810,25 @@ pub async fn update(
 }
 
 /// Delete a board with its columns, ranks and sprints. Issues are untouched.
+/// A board with an active sprint cannot be deleted: complete it first.
 pub async fn delete(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
     board_id: Uuid,
 ) -> ApiResult<()> {
-    let board = get(conn, board_id).await?;
-    lock_project(conn, board.project_id).await?;
+    let board = lock(conn, board_id).await?;
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sprints WHERE board_id = $1 AND state = 'active' LIMIT 1",
+    )
+    .bind(board_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(name) = active {
+        return Err(ApiError::conflict(format!(
+            "sprint {name:?} is active; complete it before deleting the board"
+        )));
+    }
     sqlx::query("DELETE FROM boards WHERE id = $1")
         .bind(board_id)
         .execute(&mut *conn)
@@ -755,4 +850,37 @@ pub async fn delete(
         json!({ "id": board_id }),
     )
     .await
+}
+
+/// A workflow status is about to be deleted: every board showing it loses it
+/// from a column. Bump those boards' version and announce `board.updated`.
+/// Called by `work::statuses::delete`.
+pub async fn status_deleted(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+    status_id: Uuid,
+) -> ApiResult<()> {
+    let boards: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE boards b SET version = version + 1, updated_at = clock_timestamp()
+          WHERE b.project_id = $1
+            AND EXISTS (SELECT 1 FROM board_column_statuses m
+                         WHERE m.board_id = b.id AND m.status_id = $2)
+      RETURNING b.id",
+    )
+    .bind(project_id)
+    .bind(status_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in boards {
+        publish(
+            conn,
+            events,
+            project_id,
+            "board.updated",
+            json!({ "id": id, "fields": ["columns"] }),
+        )
+        .await?;
+    }
+    Ok(())
 }

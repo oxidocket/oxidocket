@@ -1,15 +1,20 @@
-//! Reports, derived from `issue_history` (so they are right after an
-//! import): sprint burndown/burnup, velocity, cumulative flow and cycle/lead
-//! time. Every report returns chart-ready series.
+//! Reports, derived from `issue_history`: sprint burndown/burnup, velocity,
+//! cumulative flow and cycle/lead time. Every report returns chart-ready
+//! series. An imported copy reports correctly once its history ids are
+//! remapped (`agile::import::remap_history`); CFD also tolerates unknown
+//! status ids by matching names and categories.
 //!
 //! The engine replays field timelines: the value of a field at time `t` is
 //! the `new_value` of its last change at or before `t`, or, before the first
-//! change, that change's `old_value` (else the current value). Days are UTC.
+//! change, that change's `old_value` (else the current value). Days are
+//! local days in the report's time zone (`?tz=`, default the viewer's
+//! `timezone` preference, else UTC).
 //! "Done" means a status in the `done` category, as it was at the time.
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -28,6 +33,8 @@ use crate::{
 
 pub const MAX_DAYS: i64 = 366;
 pub const MAX_VELOCITY_SPRINTS: u32 = 50;
+/// Most scatter points a cycle-time report returns.
+pub const MAX_SCATTER: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -185,11 +192,28 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
-fn end_of_day(d: NaiveDate) -> DateTime<Utc> {
-    (d + Duration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .map_or_else(Utc::now, |t| t.and_utc())
-        - TimeDelta::microseconds(1)
+/// The first instant of local day `d` in `tz` (the earliest one when a DST
+/// change makes midnight ambiguous or skips it).
+fn start_of_day(d: NaiveDate, tz: Tz) -> DateTime<Utc> {
+    let midnight = d.and_hms_opt(0, 0, 0).unwrap_or_default();
+    match tz.from_local_datetime(&midnight) {
+        LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => t.with_timezone(&Utc),
+        // Midnight skipped by DST: the day starts at the first valid instant.
+        LocalResult::None => tz
+            .from_local_datetime(&(midnight + TimeDelta::hours(1)))
+            .earliest()
+            .map_or_else(|| midnight.and_utc(), |t| t.with_timezone(&Utc)),
+    }
+}
+
+/// The last instant of local day `d` in `tz`.
+fn end_of_day(d: NaiveDate, tz: Tz) -> DateTime<Utc> {
+    start_of_day(d + Duration::days(1), tz) - TimeDelta::microseconds(1)
+}
+
+/// The local date of `t` in `tz`.
+fn local_date(t: DateTime<Utc>, tz: Tz) -> NaiveDate {
+    t.with_timezone(&tz).date_naive()
 }
 
 fn dates(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
@@ -224,7 +248,7 @@ fn sprint_at(issues: &HashMap<Uuid, IssueTimes>, sprint: Uuid, t: DateTime<Utc>)
     s
 }
 
-/// Every issue that was ever in the sprint.
+/// Every issue that was ever in the sprint (and still exists).
 async fn sprint_issue_ids(conn: &mut PgConnection, sprint: &Sprint) -> ApiResult<Vec<Uuid>> {
     let id = sprint.id.to_string();
     Ok(sqlx::query_scalar(
@@ -249,22 +273,32 @@ fn sprint_cutoff(sprint: &Sprint) -> DateTime<Utc> {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct BurnPoint {
     pub date: NaiveDate,
-    /// `null` for days that have not happened yet.
+    /// `null` for days that have not begun yet.
     pub scope: Option<f64>,
     pub completed: Option<f64>,
     pub remaining: Option<f64>,
-    /// Ideal remaining work: a straight line from `committed` to 0.
+    /// Ideal remaining work: a straight line from `committed_remaining` on
+    /// the start date to 0 on the end date.
     pub ideal: f64,
 }
 
 /// Burndown (`remaining` vs `ideal`) and burnup (`scope` vs `completed`)
-/// series of a sprint, one point per day (values at the end of the UTC day).
+/// series of a sprint, one point per local day (values at the end of the
+/// day in the report's time zone), from the start date to the end date, or
+/// to the completion date when the sprint ran late.
+///
+/// These are **live** reports replayed from history: an issue deleted since
+/// no longer counts in any day. `committed` comes from the sprint's snapshot
+/// (taken when it started), so it agrees with velocity even then.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SprintChart {
     pub sprint_id: Uuid,
     pub unit: Unit,
-    /// Scope when the sprint started.
+    pub time_zone: String,
+    /// Scope when the sprint started (all issues, done or not).
     pub committed: f64,
+    /// Work not yet done when the sprint started: where the ideal line starts.
+    pub committed_remaining: f64,
     /// Values now (or at completion).
     pub scope: f64,
     pub completed: f64,
@@ -279,10 +313,19 @@ fn pick(unit: Unit, s: &Totals) -> (f64, f64) {
     }
 }
 
+/// The sprint's committed scope from its snapshot, if it has one.
+fn snapshot_committed(sprint: &Sprint, unit: Unit) -> Option<f64> {
+    match unit {
+        Unit::Points => sprint.snapshot.committed_points.map(round2),
+        Unit::Count => sprint.snapshot.committed_count.map(f64::from),
+    }
+}
+
 pub async fn sprint_chart(
     conn: &mut PgConnection,
     sprint: &Sprint,
     unit: Unit,
+    tz: Tz,
 ) -> ApiResult<SprintChart> {
     let (Some(started), Some(start), Some(end)) =
         (sprint.started_at, sprint.start_date, sprint.end_date)
@@ -294,18 +337,23 @@ pub async fn sprint_chart(
     let ids = sprint_issue_ids(conn, sprint).await?;
     let issues = load(conn, &ids).await?;
     let cutoff = sprint_cutoff(sprint);
-    let (committed, _) = pick(unit, &sprint_at(&issues, sprint.id, started));
+    let at_start = sprint_at(&issues, sprint.id, started);
+    let (replayed, done_at_start) = pick(unit, &at_start);
+    let committed = snapshot_committed(sprint, unit).unwrap_or(replayed);
+    let committed_remaining = round2((replayed - done_at_start).max(0.0));
     let (scope, completed) = pick(unit, &sprint_at(&issues, sprint.id, cutoff));
-    let days = dates(start, end.max(start));
+    let last = sprint
+        .completed_at
+        .map_or(end, |c| end.max(local_date(c, tz)))
+        .max(start);
     let span = (end - start).num_days().max(1);
-    let points = days
+    let points = dates(start, last)
         .iter()
         .map(|d| {
             #[allow(clippy::cast_precision_loss)]
-            let ideal = round2(committed * ((end - *d).num_days().max(0) as f64) / span as f64);
-            let eod = end_of_day(*d);
-            // Days that have not begun (before completion, or now) have no values yet.
-            if eod - TimeDelta::days(1) >= cutoff {
+            let ideal =
+                round2(committed_remaining * ((end - *d).num_days().max(0) as f64) / span as f64);
+            if start_of_day(*d, tz) > cutoff {
                 return BurnPoint {
                     date: *d,
                     scope: None,
@@ -314,10 +362,8 @@ pub async fn sprint_chart(
                     ideal,
                 };
             }
-            let (s, c) = pick(
-                unit,
-                &sprint_at(&issues, sprint.id, eod.min(cutoff).max(started)),
-            );
+            let t = end_of_day(*d, tz).min(cutoff).max(started);
+            let (s, c) = pick(unit, &sprint_at(&issues, sprint.id, t));
             BurnPoint {
                 date: *d,
                 scope: Some(s),
@@ -330,7 +376,9 @@ pub async fn sprint_chart(
     Ok(SprintChart {
         sprint_id: sprint.id,
         unit,
+        time_zone: tz.name().to_owned(),
         committed,
+        committed_remaining,
         scope,
         completed,
         points,
@@ -421,7 +469,7 @@ pub async fn velocity(conn: &mut PgConnection, board: &Board, n: u32) -> ApiResu
 
 // ------------------------------------------------------------ board scope
 
-/// Date range of a board report (inclusive, UTC days).
+/// Date range of a board report (inclusive local days).
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct Range {
@@ -429,11 +477,14 @@ pub struct Range {
     pub from: Option<NaiveDate>,
     /// Last day (default: today).
     pub to: Option<NaiveDate>,
+    /// IANA time zone of the days, e.g. `Europe/Berlin` (default: your
+    /// `timezone` preference, else UTC).
+    pub tz: Option<String>,
 }
 
 impl Range {
-    fn resolve(&self, default_days: i64) -> ApiResult<(NaiveDate, NaiveDate)> {
-        let to = self.to.unwrap_or_else(|| Utc::now().date_naive());
+    fn resolve(&self, default_days: i64, tz: Tz) -> ApiResult<(NaiveDate, NaiveDate)> {
+        let to = self.to.unwrap_or_else(|| local_date(Utc::now(), tz));
         let from = self
             .from
             .unwrap_or_else(|| to - Duration::days(default_days - 1));
@@ -489,14 +540,45 @@ pub struct ColumnFlow {
 /// Cumulative flow: issues per status (and per column) at the end of each day.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Cfd {
+    pub time_zone: String,
     pub dates: Vec<NaiveDate>,
     /// Ordered by board column, then unmapped statuses.
     pub statuses: Vec<FlowSeries>,
     pub columns: Vec<ColumnFlow>,
 }
 
-pub async fn cfd(db: &PgPool, user_id: Uuid, board: &Board, range: &Range) -> ApiResult<Cfd> {
-    let (from, to) = range.resolve(30)?;
+/// Per-column sums of the status series.
+fn column_flows(board: &Board, series: &[FlowSeries], days: usize) -> Vec<ColumnFlow> {
+    board
+        .columns
+        .iter()
+        .map(|c| ColumnFlow {
+            id: c.id,
+            name: c.name.clone(),
+            counts: (0..days)
+                .map(|n| {
+                    series
+                        .iter()
+                        .filter(|s| s.column_id == Some(c.id))
+                        .map(|s| s.counts[n])
+                        .sum()
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Statuses in history that no longer exist under their id (deleted, or
+/// an imported copy with new ids) count as the current status of the same
+/// name, else the first current status of the same category.
+pub async fn cfd(
+    db: &PgPool,
+    user_id: Uuid,
+    board: &Board,
+    range: &Range,
+    tz: Tz,
+) -> ApiResult<Cfd> {
+    let (from, to) = range.resolve(30, tz)?;
     let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
@@ -534,12 +616,28 @@ pub async fn cfd(db: &PgPool, user_id: Uuid, board: &Board, range: &Range) -> Ap
     for (id, name, category, _) in &current {
         series_of(Some(*id), name, Some(*category));
     }
+    let canonical = |s: &StatusVal| -> (Option<Uuid>, String, Option<StatusCategory>) {
+        let found = current
+            .iter()
+            .find(|c| Some(c.0) == s.id)
+            .or_else(|| current.iter().find(|c| c.1.eq_ignore_ascii_case(&s.name)))
+            .or_else(|| {
+                current
+                    .iter()
+                    .filter(|c| Some(c.2) == s.category)
+                    .min_by_key(|c| c.3)
+            });
+        found.map_or_else(
+            || (s.id, s.name.clone(), s.category),
+            |c| (Some(c.0), c.1.clone(), Some(c.2)),
+        )
+    };
     let mut cells: Vec<(usize, usize)> = Vec::new();
     for (n, d) in days.iter().enumerate() {
-        let t = end_of_day(*d);
+        let t = end_of_day(*d, tz);
         for i in issues.values().filter(|i| i.created_at <= t) {
-            let s = i.status.at(t);
-            cells.push((series_of(s.id, &s.name, s.category), n));
+            let (id, name, category) = canonical(i.status.at(t));
+            cells.push((series_of(id, &name, category), n));
         }
     }
     for (k, n) in cells {
@@ -565,24 +663,9 @@ pub async fn cfd(db: &PgPool, user_id: Uuid, board: &Board, range: &Range) -> Ap
         (col, within, pos, s.name.clone())
     };
     series.sort_by_key(order);
-    let columns = board
-        .columns
-        .iter()
-        .map(|c| ColumnFlow {
-            id: c.id,
-            name: c.name.clone(),
-            counts: (0..days.len())
-                .map(|n| {
-                    series
-                        .iter()
-                        .filter(|s| s.column_id == Some(c.id))
-                        .map(|s| s.counts[n])
-                        .sum()
-                })
-                .collect(),
-        })
-        .collect();
+    let columns = column_flows(board, &series, days.len());
     Ok(Cfd {
+        time_zone: tz.name().to_owned(),
         dates: days,
         statuses: series,
         columns,
@@ -615,12 +698,16 @@ pub struct CyclePoint {
 /// `todo` category; done is the last move into `done`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CycleTime {
+    pub time_zone: String,
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub lead_time: Percentiles,
     pub cycle_time: Percentiles,
-    /// One point per issue, by `done_at` (for a scatter chart).
+    /// One point per issue, by `done_at` (for a scatter chart): the most
+    /// recent [`MAX_SCATTER`] when more finished (percentiles use all).
     pub issues: Vec<CyclePoint>,
+    /// Issues finished in the range (may exceed `issues.len()`).
+    pub issue_count: usize,
 }
 
 /// Nearest-rank percentile of sorted values.
@@ -680,14 +767,15 @@ pub async fn cycle_time(
     user_id: Uuid,
     board: &Board,
     range: &Range,
+    tz: Tz,
 ) -> ApiResult<CycleTime> {
-    let (from, to) = range.resolve(90)?;
+    let (from, to) = range.resolve(90, tz)?;
     let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
-    let lo = end_of_day(from) - TimeDelta::days(1) + TimeDelta::microseconds(1);
-    let hi = end_of_day(to);
+    let lo = start_of_day(from, tz);
+    let hi = end_of_day(to, tz);
     let mut points: Vec<CyclePoint> = issues
         .iter()
         .filter_map(|(id, i)| {
@@ -701,12 +789,18 @@ pub async fn cycle_time(
         })
         .collect();
     points.sort_by_key(|p| (p.done_at, p.id));
+    let lead_time = percentiles(points.iter().map(|p| p.lead_hours).collect());
+    let cycle_time = percentiles(points.iter().map(|p| p.cycle_hours).collect());
+    let issue_count = points.len();
+    let points = points.split_off(issue_count.saturating_sub(MAX_SCATTER));
     Ok(CycleTime {
+        time_zone: tz.name().to_owned(),
         from,
         to,
-        lead_time: percentiles(points.iter().map(|p| p.lead_hours).collect()),
-        cycle_time: percentiles(points.iter().map(|p| p.cycle_hours).collect()),
+        lead_time,
+        cycle_time,
         issues: points,
+        issue_count,
     })
 }
 

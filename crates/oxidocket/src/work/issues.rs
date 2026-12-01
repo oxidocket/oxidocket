@@ -627,6 +627,9 @@ pub async fn create(
         },
     )
     .await?;
+    // A new issue entering a column with a hard WIP limit counts too (the
+    // project lock is held, as for key allocation).
+    crate::agile::wip::enforce_hard(conn, project_id, id, Uuid::nil(), status_id).await?;
 
     watchers::add_silently(conn, id, actor).await?;
     if let Some(assignee) = new.assignee_id {
@@ -700,11 +703,17 @@ pub struct IssueChanges {
 pub struct Enforce {
     /// Workflow transitions (off when an admin deletes a status with a replacement).
     pub transitions: bool,
+    /// Hard WIP limits of board columns (`agile::wip`); off only when a
+    /// project admin overrides them on a board move.
+    pub wip: bool,
 }
 
 impl Default for Enforce {
     fn default() -> Self {
-        Self { transitions: true }
+        Self {
+            transitions: true,
+            wip: true,
+        }
     }
 }
 
@@ -887,7 +896,12 @@ pub async fn apply(
 ) -> ApiResult<(Issue, Vec<&'static str>)> {
     // Lock order is always project, then issue: hierarchy changes and moves
     // need the project lock, so take it before the issue row.
-    if changes.parent.is_some() || changes.type_id.is_some() || changes.rank.is_some() {
+    // Status changes too: hard WIP limits count a column under this lock.
+    if changes.parent.is_some()
+        || changes.type_id.is_some()
+        || changes.rank.is_some()
+        || changes.status_id.is_some()
+    {
         let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(issue_id)
             .fetch_optional(&mut *conn)
@@ -904,6 +918,16 @@ pub async fn apply(
         None => None,
     };
     errors.finish()?;
+    if enforce.wip && v.status_id != before.status.id {
+        crate::agile::wip::enforce_hard(
+            conn,
+            before.project_id,
+            issue_id,
+            before.status.id,
+            v.status_id,
+        )
+        .await?;
+    }
 
     sqlx::query(
         "UPDATE issues SET

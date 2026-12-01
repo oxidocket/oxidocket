@@ -1,4 +1,6 @@
-//! Sprints: lifecycle (project admins) and scope (members).
+//! Sprints. Members create and edit future sprints and manage sprint scope;
+//! starting and completing (and editing started sprints) needs the board's
+//! `sprint_manager_role` (default `member`); deleting needs a project admin.
 
 use axum::{
     Json,
@@ -13,8 +15,10 @@ use uuid::Uuid;
 use crate::{
     agile::{
         boards::{self, BoardAccess},
+        filter,
         sprints::{
-            self, CompleteSprint, NewSprint, Sprint, SprintChanges, SprintState, StartSprint,
+            self, AddTarget, CompleteSprint, NewSprint, Sprint, SprintChanges, SprintState,
+            StartSprint,
         },
     },
     api::body::{JsonBody, QueryParams},
@@ -76,7 +80,7 @@ async fn list_sprints(
     Ok(Json(list))
 }
 
-/// Create a future sprint on a scrum board (project admins).
+/// Create a future sprint on a scrum board (members).
 #[utoipa::path(
     post, path = "/boards/{id}/sprints", tag = "sprints", operation_id = "createSprint",
     params(("id" = Uuid, Path, description = "Board id")),
@@ -89,7 +93,7 @@ async fn create_sprint(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<NewSprint>,
 ) -> ApiResult<(StatusCode, Json<Sprint>)> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
     let mut tx = state.db.begin().await?;
     let sprint = sprints::create(&mut tx, &state.events, user.id, &b.board, body).await?;
     tx.commit().await?;
@@ -114,7 +118,8 @@ async fn get_sprint(
     ))
 }
 
-/// Update a sprint's name, goal or dates (project admins).
+/// Update a sprint's name, goal or dates: members for future sprints, the
+/// board's sprint manager role for started ones.
 #[utoipa::path(
     patch, path = "/sprints/{id}", tag = "sprints", operation_id = "updateSprint",
     params(("id" = Uuid, Path, description = "Sprint id")),
@@ -127,9 +132,10 @@ async fn update_sprint(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<SprintChanges>,
 ) -> ApiResult<Json<Sprint>> {
-    let (s, _) = sprint_access(&state, &user, &id, ProjectRole::Admin, true).await?;
+    let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
-    let sprint = sprints::update(&mut tx, &state.events, user.id, s.id, body).await?;
+    let actor = (user.id, b.project.role);
+    let sprint = sprints::update(&mut tx, &state.events, actor, s.id, body).await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -152,7 +158,7 @@ async fn delete_sprint(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Start a future sprint (project admins): `future → active`. Records the
+/// Start a future sprint (the board's `sprint_manager_role`, default members): `future → active`. Records the
 /// committed scope. One active sprint per board unless the board allows
 /// parallel sprints.
 #[utoipa::path(
@@ -167,15 +173,15 @@ async fn start_sprint(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<StartSprint>,
 ) -> ApiResult<Json<Sprint>> {
-    let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Admin, true).await?;
+    let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
-    let board = boards::get(&mut tx, b.board.id).await?;
-    let sprint = sprints::start(&mut tx, &state.events, user.id, &board, s.id, body).await?;
+    let actor = (user.id, b.project.role);
+    let sprint = sprints::start(&mut tx, &state.events, actor, b.board.id, s.id, body).await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
 
-/// Complete an active sprint (project admins): `active → closed`. Records
+/// Complete an active sprint (the board's `sprint_manager_role`): `active → closed`. Records
 /// completed/incomplete snapshots and moves unfinished issues to the
 /// backlog, the next sprint or a given sprint.
 #[utoipa::path(
@@ -190,10 +196,10 @@ async fn complete_sprint(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<CompleteSprint>,
 ) -> ApiResult<Json<Sprint>> {
-    let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Admin, true).await?;
+    let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
-    let board = boards::get(&mut tx, b.board.id).await?;
-    let sprint = sprints::complete(&mut tx, &state.events, user.id, &board, s.id, body).await?;
+    let actor = (user.id, b.project.role);
+    let sprint = sprints::complete(&mut tx, &state.events, actor, b.board.id, s.id, body).await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -207,10 +213,15 @@ struct SprintIssues {
     before: Option<String>,
     /// Adding: also rank the issues (in order) after this issue.
     after: Option<String>,
+    /// Take issues out of another board's active sprint (otherwise 409).
+    #[serde(default)]
+    force: bool,
 }
 
 /// Add issues to an open sprint (members), moving them out of any other
-/// open sprint. Optionally ranks them next to `before`/`after`, atomically.
+/// open sprint. Issues outside the board's filter are refused (422), and
+/// so are issues in another board's active sprint (409) unless `force`.
+/// Optionally ranks them next to `before`/`after`, atomically.
 #[utoipa::path(
     post, path = "/sprints/{id}/issues", tag = "sprints", operation_id = "addSprintIssues",
     params(("id" = Uuid, Path, description = "Sprint id")),
@@ -224,14 +235,19 @@ async fn add_sprint_issues(
     JsonBody(body): JsonBody<SprintIssues>,
 ) -> ApiResult<Json<Sprint>> {
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
+    let (oql_ids, _) = filter::oql_ids(&state.db, user.id, &b.board).await?;
     let mut tx = state.db.begin().await?;
-    let board = boards::get(&mut tx, b.board.id).await?;
+    let target = AddTarget {
+        board_id: b.board.id,
+        sprint_id: s.id,
+        oql_ids,
+        force: body.force,
+    };
     let sprint = sprints::add_issues_at(
         &mut tx,
         &state.events,
         user.id,
-        &board,
-        s.id,
+        target,
         &body.issues,
         body.before.as_deref(),
         body.after.as_deref(),

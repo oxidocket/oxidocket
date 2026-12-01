@@ -5,7 +5,9 @@
 //! Membership of open sprints lives in `sprint_issues` (an issue is in at
 //! most one open sprint). Every membership change is also recorded in the
 //! issue's history as field `sprint` (`{id, name}` or `null`), which is what
-//! the reports replay, so they stay correct after an import.
+//! the reports replay. Export/import of boards and sprints goes through
+//! [`super::import`]; sprint ids inside history must be remapped with it
+//! when an import regenerates ids.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,7 @@ use super::{
     view::{self, Card, Lookups},
 };
 use crate::{
+    auth::authz::ProjectRole,
     coord::events::Events,
     error::{ApiError, ApiResult},
     work::{FieldErrors, history, issues, lock_project, rank::Placement, statuses::StatusCategory},
@@ -204,6 +207,19 @@ async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Sprint> 
     get(conn, id).await
 }
 
+/// Starting and completing sprints (and editing started ones) needs the
+/// board's `sprint_manager_role`.
+fn require_manager(board: &Board, role: ProjectRole) -> ApiResult<()> {
+    if role >= board.sprint_manager_role {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(format!(
+            "this board lets only the {:?} role start and complete sprints",
+            board.sprint_manager_role
+        )))
+    }
+}
+
 fn ensure_scrum(board: &Board) -> ApiResult<()> {
     if board.kind == BoardKind::Scrum {
         Ok(())
@@ -315,14 +331,21 @@ pub async fn create(
     Ok(sprint)
 }
 
+/// Members may edit future sprints; editing an active or closed one needs
+/// the board's `sprint_manager_role`.
 pub async fn update(
     conn: &mut PgConnection,
     events: &Events,
-    actor: Uuid,
+    actor: (Uuid, ProjectRole),
     sprint_id: Uuid,
     c: SprintChanges,
 ) -> ApiResult<Sprint> {
+    let (actor, role) = actor;
     let before = lock(conn, sprint_id).await?;
+    if before.state != SprintState::Future {
+        let board = super::boards::get(conn, before.board_id).await?;
+        require_manager(&board, role)?;
+    }
     let project_id = before.project_id;
     let mut errors = FieldErrors::default();
     let name = c
@@ -542,14 +565,17 @@ pub async fn add_issues_at(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
-    board: &Board,
-    sprint_id: Uuid,
+    target: AddTarget,
     idents: &[String],
     before: Option<&str>,
     after: Option<&str>,
 ) -> ApiResult<Sprint> {
-    lock_project(conn, board.project_id).await?;
+    let board = &super::boards::lock(conn, target.board_id).await?;
     let ids = resolve_issues(conn, board.project_id, idents).await?;
+    check_on_board(conn, board, target.oql_ids, &ids, idents).await?;
+    if !target.force {
+        check_not_in_other_active(conn, board.id, &ids).await?;
+    }
     let placement = super::moves::anchor(conn, board.project_id, None, before, after).await?;
     if let Some(Placement::Before(a) | Placement::After(a)) = placement
         && ids.contains(&a)
@@ -559,11 +585,88 @@ pub async fn add_issues_at(
             "the anchor cannot be one of the added issues",
         ));
     }
-    let sprint = add_issues(conn, events, actor, sprint_id, &ids).await?;
+    let sprint = add_issues(conn, events, actor, target.sprint_id, &ids).await?;
     if let Some(p) = placement {
         super::moves::place_ranks(conn, events, board, &ids, p).await?;
     }
     Ok(sprint)
+}
+
+/// Where [`add_issues_at`] adds issues.
+pub struct AddTarget {
+    pub board_id: Uuid,
+    pub sprint_id: Uuid,
+    /// The board's evaluated OQL scope ([`super::filter::oql_ids`]).
+    pub oql_ids: Option<Vec<Uuid>>,
+    /// Take issues out of another board's active sprint.
+    pub force: bool,
+}
+
+/// 422 unless every issue is in the board's filter.
+async fn check_on_board(
+    conn: &mut PgConnection,
+    board: &Board,
+    oql_ids: Option<Vec<Uuid>>,
+    ids: &[Uuid],
+    idents: &[String],
+) -> ApiResult<()> {
+    let scope = Scope::for_board(board, oql_ids);
+    let scope = Scope {
+        hide_done_days: None,
+        ..scope
+    };
+    let on: Vec<Uuid> = super::filter::bind_scope!(
+        sqlx::query_scalar(super::filter::scoped!("i.id", "AND i.id = ANY($13)")),
+        scope
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let missing: Vec<&str> = ids
+        .iter()
+        .zip(idents)
+        .filter(|(id, _)| !on.contains(id))
+        .map(|(_, ident)| ident.as_str())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(
+            "issues",
+            format!(
+                "not on this board (outside its filter): {}",
+                missing.join(", ")
+            ),
+        ))
+    }
+}
+
+/// 409 if an issue is in an active sprint of another board.
+async fn check_not_in_other_active(
+    conn: &mut PgConnection,
+    board_id: Uuid,
+    ids: &[Uuid],
+) -> ApiResult<()> {
+    let taken: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT p.key || '-' || i.number, s.name, b.name FROM sprint_issues si
+           JOIN sprints s ON s.id = si.sprint_id
+           JOIN boards b ON b.id = s.board_id
+           JOIN issues i ON i.id = si.issue_id
+           JOIN projects p ON p.id = i.project_id
+          WHERE si.issue_id = ANY($1) AND s.state = 'active' AND s.board_id <> $2
+          ORDER BY i.number LIMIT 1",
+    )
+    .bind(ids)
+    .bind(board_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match taken {
+        Some((key, sprint, board)) => Err(ApiError::conflict(format!(
+            "{key} is in the active sprint {sprint:?} of board {board:?}; \
+             pass \"force\": true to move it"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Remove issues from an open sprint (back to the backlog).
@@ -649,12 +752,14 @@ fn count_of(ids: &[Uuid]) -> i32 {
 pub async fn start(
     conn: &mut PgConnection,
     events: &Events,
-    actor: Uuid,
-    board: &Board,
+    actor: (Uuid, ProjectRole),
+    board_id: Uuid,
     sprint_id: Uuid,
     body: StartSprint,
 ) -> ApiResult<Sprint> {
-    lock_project(conn, board.project_id).await?;
+    let (actor, role) = actor;
+    let board = &super::boards::lock(conn, board_id).await?;
+    require_manager(board, role)?;
     let sprint = get_for_update(conn, sprint_id).await?;
     if sprint.state != SprintState::Future {
         return Err(ApiError::conflict(format!(
@@ -694,7 +799,7 @@ pub async fn start(
     let ids: Vec<Uuid> = t.iter().flat_map(|t| t.ids.iter().copied()).collect();
     let points: f64 = t.iter().map(|t| t.points).sum();
     sqlx::query(
-        "UPDATE sprints SET state = 'active', start_date = $2, end_date = $3, started_at = now(),
+        "UPDATE sprints SET state = 'active', start_date = $2, end_date = $3, started_at = clock_timestamp(),
                 committed_count = $4, committed_points = $5, updated_at = now()
           WHERE id = $1",
     )
@@ -766,12 +871,14 @@ pub struct CompleteSprint {
 pub async fn complete(
     conn: &mut PgConnection,
     events: &Events,
-    actor: Uuid,
-    board: &Board,
+    actor: (Uuid, ProjectRole),
+    board_id: Uuid,
     sprint_id: Uuid,
     body: CompleteSprint,
 ) -> ApiResult<Sprint> {
-    lock_project(conn, board.project_id).await?;
+    let (actor, role) = actor;
+    let board = &super::boards::lock(conn, board_id).await?;
+    require_manager(board, role)?;
     let sprint = get_for_update(conn, sprint_id).await?;
     if sprint.state != SprintState::Active {
         return Err(ApiError::conflict("only an active sprint can be completed"));
@@ -808,16 +915,11 @@ pub async fn complete(
     };
     let (completed, completed_points) = part(true);
     let (incomplete, incomplete_points) = part(false);
-    // Completed issues stay in this sprint's history; they just leave the
-    // open-sprint membership table.
-    sqlx::query("DELETE FROM sprint_issues WHERE issue_id = ANY($1)")
-        .bind(&completed)
-        .execute(&mut *conn)
-        .await?;
-    set_membership(conn, actor, &incomplete, target.as_ref()).await?;
     let moved_to = target.as_ref().map(|s| s.id);
+    // Close first: `completed_at` must precede the carry-over history rows
+    // written below, which reports leave out of the sprint's last moment.
     sqlx::query(
-        "UPDATE sprints SET state = 'closed', completed_at = now(),
+        "UPDATE sprints SET state = 'closed', completed_at = clock_timestamp(),
                 completed_count = $2, completed_points = $3,
                 incomplete_count = $4, incomplete_points = $5, snapshot = $6, updated_at = now()
           WHERE id = $1",
@@ -830,6 +932,13 @@ pub async fn complete(
     .bind(json!({ "completed": completed, "incomplete": incomplete, "moved_to": moved_to }))
     .execute(&mut *conn)
     .await?;
+    // Completed issues stay in this sprint's history; they just leave the
+    // open-sprint membership table.
+    sqlx::query("DELETE FROM sprint_issues WHERE issue_id = ANY($1)")
+        .bind(&completed)
+        .execute(&mut *conn)
+        .await?;
+    set_membership(conn, actor, &incomplete, target.as_ref()).await?;
     let after = get(conn, sprint_id).await?;
     audit(
         conn,
@@ -899,23 +1008,41 @@ pub struct SprintCards {
     pub cards: Vec<Card>,
 }
 
-/// A scrum board's planning view: open sprints and the backlog (issues in no
-/// open sprint and not done), each in board order.
+/// One page of the backlog (issues in no open sprint and not done).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BacklogPage {
+    pub items: Vec<Card>,
+    pub next_cursor: Option<String>,
+    /// The whole backlog, not just this page.
+    pub total: i64,
+    pub points: f64,
+}
+
+/// A scrum board's planning view: open sprints with all their cards, then
+/// the first page of the backlog, each in board order. Further backlog
+/// pages: `?cursor=<backlog.next_cursor>`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Backlog {
     pub sprints: Vec<SprintCards>,
-    pub backlog: Vec<Card>,
+    pub backlog: BacklogPage,
     pub filter_applied: bool,
     pub lookups: Lookups,
 }
+
+pub const DEFAULT_BACKLOG_PAGE: i64 = 100;
 
 pub async fn backlog(
     db: &PgPool,
     user_id: Uuid,
     board: &Board,
     project_key: &str,
+    page: &crate::api::pagination::PageParams,
 ) -> ApiResult<Backlog> {
     ensure_scrum(board)?;
+    let limit = page
+        .limit
+        .map_or(DEFAULT_BACKLOG_PAGE, |l| i64::from(l.clamp(1, 1000)));
+    let after: Option<view::CardKey> = page.after()?;
     let (scope, filter_applied) = Scope::of_board(db, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let open: Vec<Sprint> = list(&mut conn, board.id)
@@ -923,11 +1050,16 @@ pub async fn backlog(
         .into_iter()
         .filter(|s| s.state != SprintState::Closed)
         .collect();
-    let in_sprints = Scope {
-        sprint_ids: Some(open.iter().map(|s| s.id).collect()),
-        ..scope.clone()
+    // The sprints come with the first page only.
+    let sprint_cards = if after.is_none() {
+        let in_sprints = Scope {
+            sprint_ids: Some(open.iter().map(|s| s.id).collect()),
+            ..scope.clone()
+        };
+        view::cards(&mut conn, &in_sprints, project_key, None, None).await?
+    } else {
+        Vec::new()
     };
-    let sprint_cards = view::cards(&mut conn, &in_sprints, project_key, None, None).await?;
     let not_done: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM statuses WHERE project_id = $1 AND category <> $2")
             .bind(board.project_id)
@@ -938,31 +1070,41 @@ pub async fn backlog(
         backlog: Some(true),
         ..scope
     };
-    let backlog = view::cards(
-        &mut conn,
-        &backlog_scope,
-        project_key,
-        Some(&not_done),
-        None,
-    )
-    .await?;
+    let q = view::CardQuery {
+        status_ids: Some(&not_done),
+        after,
+        limit: Some(limit + 1),
+        ..view::CardQuery::default()
+    };
+    let mut items = view::query_cards(&mut conn, &backlog_scope, project_key, &q).await?;
+    let more = i64::try_from(items.len()).unwrap_or(i64::MAX) > limit;
+    items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let (total, points) = view::count(&mut conn, &backlog_scope, &not_done, None).await?;
     let mut all = sprint_cards.clone();
-    all.extend(backlog.iter().cloned());
-    let lookups = Lookups::build(&mut conn, board.project_id, project_key, &all).await?;
-    let sprints = open
-        .into_iter()
-        .map(|s| SprintCards {
-            cards: sprint_cards
-                .iter()
-                .filter(|c| c.sprint_id == Some(s.id))
-                .cloned()
-                .collect(),
-            sprint: s,
-        })
-        .collect();
+    all.extend(items.iter().cloned());
+    let lookups = Lookups::build(&mut conn, board.project_id, project_key, &all, &[]).await?;
+    let sprints = if sprint_cards.is_empty() && !open.is_empty() && q.after.is_some() {
+        Vec::new()
+    } else {
+        open.into_iter()
+            .map(|s| SprintCards {
+                cards: sprint_cards
+                    .iter()
+                    .filter(|c| c.sprint_id == Some(s.id))
+                    .cloned()
+                    .collect(),
+                sprint: s,
+            })
+            .collect()
+    };
     Ok(Backlog {
         sprints,
-        backlog,
+        backlog: BacklogPage {
+            next_cursor: more.then(|| items.last().map(Card::cursor)).flatten(),
+            items,
+            total,
+            points,
+        },
         filter_applied,
         lookups,
     })

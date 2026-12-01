@@ -5,6 +5,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -26,18 +27,39 @@ use crate::{
 struct UnitQuery {
     /// `points` (default) or `count`.
     unit: Option<Unit>,
+    /// IANA time zone of the days, e.g. `America/Denver` (default: your
+    /// `timezone` preference, else UTC).
+    tz: Option<String>,
+}
+
+/// The report time zone: `?tz=`, else the viewer's `timezone` preference
+/// (ignored if not a valid IANA name), else UTC.
+async fn time_zone(state: &AppState, user: &AuthUser, param: Option<&str>) -> ApiResult<Tz> {
+    if let Some(name) = param {
+        return name
+            .parse::<Tz>()
+            .map_err(|_| ApiError::invalid("tz", format!("unknown time zone {name:?}")));
+    }
+    let pref: Option<String> =
+        sqlx::query_scalar("SELECT preferences ->> 'timezone' FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
+    Ok(pref.and_then(|p| p.parse().ok()).unwrap_or(Tz::UTC))
 }
 
 async fn chart(
     state: &AppState,
     user: &AuthUser,
     ident: &str,
-    unit: Option<Unit>,
+    q: &UnitQuery,
 ) -> ApiResult<SprintChart> {
+    let tz = time_zone(state, user, q.tz.as_deref()).await?;
     let (sprint, _) =
         super::sprints::sprint_access(state, user, ident, ProjectRole::Viewer, false).await?;
     let mut conn = state.db.acquire().await?;
-    reports::sprint_chart(&mut conn, &sprint, unit.unwrap_or_default()).await
+    reports::sprint_chart(&mut conn, &sprint, q.unit.unwrap_or_default(), tz).await
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -52,12 +74,18 @@ struct BurndownPoint {
 struct Burndown {
     sprint_id: Uuid,
     unit: Unit,
+    time_zone: String,
+    /// Scope at the start (from the sprint snapshot).
     committed: f64,
+    /// Not-yet-done work at the start: where the ideal line starts.
+    committed_remaining: f64,
     remaining: f64,
     points: Vec<BurndownPoint>,
 }
 
-/// Sprint burndown: remaining work per day (end of UTC day) against the
+/// Live sprint burndown, replayed from history (an issue deleted since
+/// drops out of every day; `committed` comes from the start snapshot):
+/// remaining work per day (end of the local day) against the
 /// ideal line from the committed scope to zero.
 #[utoipa::path(
     get, path = "/sprints/{id}/burndown", tag = "reports", operation_id = "getSprintBurndown",
@@ -70,11 +98,13 @@ async fn get_sprint_burndown(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<UnitQuery>,
 ) -> ApiResult<Json<Burndown>> {
-    let c = chart(&state, &user, &id, q.unit).await?;
+    let c = chart(&state, &user, &id, &q).await?;
     Ok(Json(Burndown {
         sprint_id: c.sprint_id,
         unit: c.unit,
+        time_zone: c.time_zone,
         committed: c.committed,
+        committed_remaining: c.committed_remaining,
         remaining: c.scope - c.completed,
         points: c
             .points
@@ -99,13 +129,14 @@ struct BurnupPoint {
 struct Burnup {
     sprint_id: Uuid,
     unit: Unit,
+    time_zone: String,
     committed: f64,
     scope: f64,
     completed: f64,
     points: Vec<BurnupPoint>,
 }
 
-/// Sprint burnup: scope and completed work per day (end of UTC day).
+/// Sprint burnup: scope and completed work per day (end of the local day).
 #[utoipa::path(
     get, path = "/sprints/{id}/burnup", tag = "reports", operation_id = "getSprintBurnup",
     params(("id" = Uuid, Path, description = "Sprint id"), UnitQuery),
@@ -117,10 +148,11 @@ async fn get_sprint_burnup(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<UnitQuery>,
 ) -> ApiResult<Json<Burnup>> {
-    let c = chart(&state, &user, &id, q.unit).await?;
+    let c = chart(&state, &user, &id, &q).await?;
     Ok(Json(Burnup {
         sprint_id: c.sprint_id,
         unit: c.unit,
+        time_zone: c.time_zone,
         committed: c.committed,
         scope: c.scope,
         completed: c.completed,
@@ -181,8 +213,9 @@ async fn get_board_cfd(
     QueryParams(range): QueryParams<Range>,
 ) -> ApiResult<Json<Cfd>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cfd(&state.db, user.id, &b.board, &range).await?,
+        reports::cfd(&state.db, user.id, &b.board, &range, tz).await?,
     ))
 }
 
@@ -200,8 +233,9 @@ async fn get_board_cycle_time(
     QueryParams(range): QueryParams<Range>,
 ) -> ApiResult<Json<CycleTime>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cycle_time(&state.db, user.id, &b.board, &range).await?,
+        reports::cycle_time(&state.db, user.id, &b.board, &range, tz).await?,
     ))
 }
 

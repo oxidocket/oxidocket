@@ -235,7 +235,7 @@ impl Scope {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! agile_scoped {
-    ($select:literal, $rest:literal) => {
+    ($select:expr, $rest:expr) => {
         concat!(
             "SELECT ",
             $select,
@@ -260,6 +260,25 @@ macro_rules! agile_scoped {
     };
 }
 pub use agile_scoped as scoped;
+
+/// SQL for the lane id of issue `i` (see `view::lane_of`), given the
+/// swimlane kind bound as parameter `$p` (`none`, `assignee`, ...).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! agile_lane_expr {
+    ($p:literal) => {
+        concat!(
+            "COALESCE(CASE ",
+            $p,
+            "::text WHEN 'assignee' THEN i.assignee_id::text
+                    WHEN 'parent' THEN i.parent_id::text
+                    WHEN 'priority' THEN i.priority
+                    WHEN 'type' THEN i.type_id::text
+                    WHEN 'none' THEN 'all' END, 'none')"
+        )
+    };
+}
+pub use agile_lane_expr as lane_expr;
 
 /// Bind a [`Scope`] as `$1..$12` of a [`scoped!`] query.
 #[macro_export]

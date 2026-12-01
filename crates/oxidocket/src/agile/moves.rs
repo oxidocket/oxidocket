@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use super::{
     audit,
-    boards::{Board, Ordering, Swimlanes},
+    boards::{self, Board, Ordering, Swimlanes, WipEnforce},
     filter::Scope,
     publish,
     ranks::{self, BoardRanks},
     view::{self, Card, ColumnStats},
+    wip::{self, WipViolation},
 };
 use crate::{
     auth::authz::ProjectRole,
@@ -49,25 +50,15 @@ pub struct MoveCard {
     pub to_lane: Option<String>,
     /// Scrum: the sprint the board shows (default: the active sprints).
     pub sprint: Option<Uuid>,
-    /// Project admins: move even if the column's `max_wip` is reached.
+    /// Project admins: move even into a column whose hard WIP limit is
+    /// reached (audited). Soft limits never block.
     #[serde(default, rename = "override")]
     pub override_wip: bool,
 }
 
-/// Why a move was refused: the target column is full.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct WipViolation {
-    pub column_id: Uuid,
-    pub column: String,
-    pub max_wip: i32,
-    /// Cards in the column now.
-    pub count: i64,
-    /// Whether the caller could retry with `override: true`.
-    pub can_override: bool,
-}
-
 pub enum MoveError {
     Api(ApiError),
+    /// A hard WIP limit blocks the move.
     Wip(WipViolation),
 }
 
@@ -83,6 +74,15 @@ impl From<sqlx::Error> for MoveError {
     }
 }
 
+/// Cards and points in one lane of one column.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LaneStats {
+    pub column_id: Uuid,
+    pub lane: String,
+    pub count: i64,
+    pub points: f64,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Moved {
     /// The card as the board shows it now (`null` if the change took it off
@@ -92,7 +92,15 @@ pub struct Moved {
     pub to_column: Uuid,
     /// Fresh counts and WIP status of the columns involved.
     pub columns: Vec<ColumnStats>,
+    /// Fresh counts of the lanes (cells) the card left and entered.
+    pub lanes: Vec<LaneStats>,
+    /// A project admin moved past a hard limit.
     pub wip_overridden: bool,
+    /// The move took a column past its soft limit: it succeeded, but the
+    /// column is now over.
+    pub wip_warning: Option<WipViolation>,
+    /// Human-readable form of `wip_warning`.
+    pub warning: Option<String>,
 }
 
 type MakePlacement = fn(Uuid) -> Placement<Uuid>;
@@ -227,11 +235,91 @@ async fn card(
         .next())
 }
 
+fn placement_of(p: Placement<Uuid>) -> RankPlacement {
+    match p {
+        Placement::Before(a) => RankPlacement {
+            before: Some(a.to_string()),
+            after: None,
+        },
+        Placement::After(a) => RankPlacement {
+            before: None,
+            after: Some(a.to_string()),
+        },
+    }
+}
+
+/// Hard limits (any board) the status change would break: `Ok(true)` if
+/// a project admin overrides them, `Ok(false)` if there are none.
+async fn check_hard(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    issue_id: Uuid,
+    (from, to): (Uuid, Uuid),
+    role: ProjectRole,
+    override_wip: bool,
+) -> Result<bool, MoveError> {
+    if from == to {
+        return Ok(false);
+    }
+    let hard = wip::hard_violations(conn, project_id, issue_id, from, to).await?;
+    let Some(v) = hard.into_iter().next() else {
+        return Ok(false);
+    };
+    let can_override = role >= ProjectRole::Admin;
+    if !override_wip {
+        return Err(MoveError::Wip(WipViolation { can_override, ..v }));
+    }
+    if !can_override {
+        return Err(ApiError::forbidden("only project admins can override WIP limits").into());
+    }
+    Ok(true)
+}
+
+/// Column and lane counts after the move, for the cells involved.
+async fn stats_after(
+    conn: &mut PgConnection,
+    board: &Board,
+    scope: &Scope,
+    cells: [(Option<Uuid>, String); 2],
+) -> ApiResult<(Vec<ColumnStats>, Vec<LaneStats>)> {
+    let mut columns: Vec<ColumnStats> = Vec::new();
+    let mut lanes: Vec<LaneStats> = Vec::new();
+    for (column, lane) in cells {
+        let Some(col) = column.and_then(|id| board.columns.iter().find(|c| c.id == id)) else {
+            continue;
+        };
+        if !columns.iter().any(|c| c.id == col.id) {
+            let (n, points) = view::count(conn, scope, &col.status_ids, None).await?;
+            columns.push(ColumnStats::new(col, n, points));
+        }
+        if !lanes
+            .iter()
+            .any(|l| l.column_id == col.id && l.lane == lane)
+        {
+            let (count, points) =
+                view::count_lane(conn, scope, &col.status_ids, board.swimlanes, &lane).await?;
+            lanes.push(LaneStats {
+                column_id: col.id,
+                lane,
+                count,
+                points,
+            });
+        }
+    }
+    Ok((columns, lanes))
+}
+
 /// Move a card. `oql_ids` is the board's evaluated OQL scope
-/// ([`super::filter::oql_ids`], resolved before the transaction). Runs in the caller's transaction: on any error nothing
-/// changes. Publishes exactly one `board.card_moved` on the project topic
-/// (plus `board.reranked` / `issues.reranked` when neighbours were respaced)
-/// and `issue.updated` on the issue's own topic.
+/// ([`super::filter::oql_ids`], resolved before the transaction). Runs in
+/// the caller's transaction: on any error nothing changes.
+///
+/// Soft WIP limits never block: the response carries `wip_warning`. Hard
+/// limits (on this or any other board showing the target status) block with
+/// [`MoveError::Wip`] unless a project admin passes `override`.
+///
+/// Publishes exactly one `board.card_moved` on the project topic (plus
+/// `board.reranked` / `issues.reranked` when neighbours were respaced) and
+/// `issue.updated` on the issue's own topic.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn move_card(
     conn: &mut PgConnection,
@@ -243,13 +331,8 @@ pub async fn move_card(
     oql_ids: Option<Vec<Uuid>>,
     req: MoveCard,
 ) -> Result<Moved, MoveError> {
-    let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM boards WHERE id = $1")
-        .bind(board_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| ApiError::not_found("board"))?;
-    lock_project(conn, project_id).await?;
-    let board = super::boards::get(conn, board_id).await?;
+    let board = boards::lock(conn, board_id).await?;
+    let project_id = board.project_id;
     let mut scope = Scope::for_board(&board, oql_ids);
     scope.sprint_ids = view::sprint_scope(conn, &board, req.sprint)
         .await?
@@ -279,31 +362,20 @@ pub async fn move_card(
         &before.key,
     )
     .await?;
-
-    let mut overridden = false;
-    if from != Some(to.id)
-        && let Some(max) = to.max_wip
-    {
-        let (count, _) = view::count(conn, &scope, &to.status_ids, Some(issue_id)).await?;
-        if count >= i64::from(max) {
-            let can_override = role >= ProjectRole::Admin;
-            if !req.override_wip {
-                return Err(MoveError::Wip(WipViolation {
-                    column_id: to.id,
-                    column: to.name.clone(),
-                    max_wip: max,
-                    count,
-                    can_override,
-                }));
-            }
-            if !can_override {
-                return Err(
-                    ApiError::forbidden("only project admins can override WIP limits").into(),
-                );
-            }
-            overridden = true;
-        }
-    }
+    let overridden = check_hard(
+        conn,
+        project_id,
+        issue_id,
+        (before.status_id, status),
+        role,
+        req.override_wip,
+    )
+    .await?;
+    let wip_warning = if to.enforce == WipEnforce::Soft {
+        wip::check_column(conn, &board, to, &scope, issue_id, before.status_id).await?
+    } else {
+        None
+    };
 
     let placement = anchor(
         conn,
@@ -322,24 +394,17 @@ pub async fn move_card(
     {
         lane_changes(board.swimlanes, lane, &mut changes)?;
     }
-    if board.ordering == Ordering::Project
-        && let Some(p) = placement
-    {
-        changes.rank = Some(match p {
-            Placement::Before(a) => RankPlacement {
-                before: Some(a.to_string()),
-                after: None,
-            },
-            Placement::After(a) => RankPlacement {
-                before: None,
-                after: Some(a.to_string()),
-            },
-        });
+    if board.ordering == Ordering::Project {
+        changes.rank = placement.map(placement_of);
     }
-    let (issue, issue_fields) =
-        issues::apply(conn, events, actor, issue_id, changes, Enforce::default())
-            .await
-            .map_err(rename_fields)?;
+    // Hard limits were checked (or overridden) above, under the same lock.
+    let enforce = Enforce {
+        wip: false,
+        ..Enforce::default()
+    };
+    let (issue, issue_fields) = issues::apply(conn, events, actor, issue_id, changes, enforce)
+        .await
+        .map_err(rename_fields)?;
 
     let mut board_rank_changed = false;
     if board.ordering == Ordering::Board
@@ -364,16 +429,18 @@ pub async fn move_card(
     }
 
     let after = card(conn, &scope, project_key, issue_id).await?;
-    let mut columns = Vec::new();
-    for id in [from, Some(to.id)].into_iter().flatten() {
-        if columns.iter().any(|c: &ColumnStats| c.id == id) {
-            continue;
-        }
-        if let Some(col) = board.columns.iter().find(|c| c.id == id) {
-            let (n, points) = view::count(conn, &scope, &col.status_ids, None).await?;
-            columns.push(ColumnStats::new(col, n, points));
-        }
-    }
+    let lane_before = view::lane_of(board.swimlanes, &before);
+    let lane_after = after.as_ref().map_or_else(
+        || lane_before.clone(),
+        |c| view::lane_of(board.swimlanes, c),
+    );
+    let (columns, lanes) = stats_after(
+        conn,
+        &board,
+        &scope,
+        [(from, lane_before), (Some(to.id), lane_after.clone())],
+    )
+    .await?;
     if overridden {
         audit(
             conn,
@@ -381,7 +448,7 @@ pub async fn move_card(
             "board.wip_override",
             ("board", board_id),
             project_id,
-            json!({ "issue": issue.key, "column_id": to.id, "max_wip": to.max_wip }),
+            json!({ "issue": issue.key, "column_id": to.id, "status_id": status }),
         )
         .await?;
     }
@@ -400,8 +467,6 @@ pub async fn move_card(
                 )
                 .await?;
         }
-        let rank_now = after.as_ref().and_then(|c| c.rank.clone());
-        let lane = after.as_ref().map(|c| view::lane_of(board.swimlanes, c));
         publish(
             conn,
             events,
@@ -409,16 +474,22 @@ pub async fn move_card(
             "board.card_moved",
             json!({
                 "board_id": board_id,
+                "actor_id": actor,
                 "id": issue_id,
                 "key": issue.key,
                 "fields": fields,
                 "status_id": issue.status.id,
+                "assignee_id": issue.assignee.as_ref().map(|a| a.id),
+                "priority": issue.priority,
+                "parent_id": issue.parent.as_ref().map(|p| p.id),
+                "type_id": issue.issue_type.id,
                 "from_column": from,
                 "to_column": to.id,
-                "lane": lane,
-                "rank": rank_now,
+                "lane": lane_after,
+                "rank": after.as_ref().and_then(|c| c.rank.clone()),
                 "rank_scope": board.ordering,
                 "wip_overridden": overridden,
+                "wip_over": wip_warning.is_some(),
             }),
         )
         .await?;
@@ -428,7 +499,15 @@ pub async fn move_card(
         from_column: from,
         to_column: to.id,
         columns,
+        lanes,
         wip_overridden: overridden,
+        warning: wip_warning.as_ref().map(|v| {
+            format!(
+                "{}; the move went ahead and the column is now over its limit",
+                v.message()
+            )
+        }),
+        wip_warning,
     })
 }
 

@@ -17,11 +17,13 @@
 
 pub mod boards;
 pub mod filter;
+pub mod import;
 pub mod moves;
 pub mod ranks;
 pub mod reports;
 pub mod sprints;
 pub mod view;
+pub mod wip;
 
 use serde_json::Value;
 use sqlx::PgConnection;

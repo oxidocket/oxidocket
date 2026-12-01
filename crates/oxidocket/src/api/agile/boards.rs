@@ -3,11 +3,10 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -16,13 +15,17 @@ use crate::{
     agile::{
         boards::{self, Board, BoardChanges, ColumnSpec, NewBoard},
         filter,
-        moves::{self, MoveCard, MoveError, Moved, RankCards, RankChange, WipViolation},
+        moves::{self, MoveCard, MoveError, Moved, RankCards, RankChange},
         sprints::{self, Backlog},
-        view::{self, BoardView},
+        view::{self, BoardView, CardPage, CardPageQuery},
+        wip::WipViolation,
     },
-    api::body::{JsonBody, QueryParams},
+    api::{
+        body::{JsonBody, QueryParams},
+        pagination::PageParams,
+    },
     auth::{AuthUser, authz::ProjectRole},
-    error::{ApiResult, Problem},
+    error::{ApiError, ApiResult, Problem},
     state::AppState,
     work::access,
 };
@@ -134,24 +137,51 @@ struct ColumnLayout {
     columns: Vec<ColumnSpec>,
 }
 
+/// The board version from an `If-Match` header (`"3"`, `W/"3"` or `3`).
+fn if_match(headers: &HeaderMap) -> ApiResult<Option<i32>> {
+    let Some(raw) = headers.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    raw.to_str()
+        .ok()
+        .map(|v| v.trim().trim_start_matches("W/").trim_matches('"'))
+        .and_then(|v| v.parse().ok())
+        .map(Some)
+        .ok_or_else(|| ApiError::bad_request("If-Match must be the board's version, e.g. \"3\""))
+}
+
 /// Replace the column layout (project admins): rename, reorder, add, remove,
-/// remap statuses and set WIP limits in one atomic call.
+/// remap statuses and set WIP limits (`enforce`: `soft` or `hard`) in one
+/// atomic call. Send `If-Match: "<version>"` to refuse (409) the change if
+/// someone else changed the board since you read it.
 #[utoipa::path(
     put, path = "/boards/{id}/columns", tag = "boards", operation_id = "setBoardColumns",
-    params(("id" = Uuid, Path, description = "Board id")),
+    params(
+        ("id" = Uuid, Path, description = "Board id"),
+        ("If-Match" = Option<String>, Header, description = "The board version you edited"),
+    ),
     request_body = ColumnLayout,
-    responses((status = 200, body = Board), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Board), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn set_board_columns(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<ColumnLayout>,
 ) -> ApiResult<Json<Board>> {
     let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let version = if_match(&headers)?;
     let mut tx = state.db.begin().await?;
-    let board =
-        boards::set_columns(&mut tx, &state.events, user.id, b.board.id, body.columns).await?;
+    let board = boards::set_columns(
+        &mut tx,
+        &state.events,
+        user.id,
+        b.board.id,
+        body.columns,
+        version,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(board))
 }
@@ -161,47 +191,117 @@ async fn set_board_columns(
 struct ViewQuery {
     /// Scrum: show this open sprint instead of the active one(s).
     sprint: Option<Uuid>,
+    /// Most cards per column, 1-1000 (default 200). Counts are always totals.
+    limit: Option<i64>,
 }
 
-/// The board in one round trip: columns → lanes → cards, WIP status and
-/// lookups (users, types, statuses, parents) for every id the cards use.
+/// `If-None-Match` matches `etag`.
+fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|t| {
+                t.trim() == "*"
+                    || t.trim().trim_start_matches("W/") == etag.trim_start_matches("W/")
+            })
+        })
+}
+
+/// The board in one round trip: columns → lanes → cards, true counts and
+/// WIP status, and lookups (users, types, statuses, parents) for every id
+/// the cards use. Each column returns at most `limit` cards; continue with
+/// `GET /boards/{id}/columns/{column}/cards`. Send `If-None-Match` with the
+/// `ETag` to get a 304 when nothing changed.
 #[utoipa::path(
     get, path = "/boards/{id}/view", tag = "boards", operation_id = "getBoardView",
-    params(("id" = Uuid, Path, description = "Board id"), ViewQuery),
-    responses((status = 200, body = BoardView), (status = 404, body = Problem), (status = 422, body = Problem))
+    params(
+        ("id" = Uuid, Path, description = "Board id"),
+        ViewQuery,
+        ("If-None-Match" = Option<String>, Header, description = "ETag of a previous response"),
+    ),
+    responses(
+        (status = 200, body = BoardView, headers(("ETag" = String, description = "Weak validator"))),
+        (status = 304, description = "Not modified"),
+        (status = 404, body = Problem),
+        (status = 422, body = Problem),
+    )
 )]
 async fn get_board_view(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
+    headers: HeaderMap,
     QueryParams(q): QueryParams<ViewQuery>,
-) -> ApiResult<Json<BoardView>> {
+) -> ApiResult<Response> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let limit = view::column_limit(q.limit)?;
+    let prepared = view::prepare(&state.db, user.id, b.board, q.sprint).await?;
+    let mut conn = state.db.acquire().await?;
+    let extra = format!("{}|{limit}|{}", q.sprint.unwrap_or_default(), user.id);
+    let etag = view::etag(&mut conn, &prepared, &extra).await?;
+    let etag_header = HeaderValue::from_str(&etag).map_err(|e| anyhow::anyhow!(e))?;
+    if not_modified(&headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
+    }
+    let v = view::render(&mut conn, prepared, &b.project.key, limit).await?;
+    Ok(([(header::ETAG, etag_header)], Json(v)).into_response())
+}
+
+/// The next cards of a column (optionally of one lane), in board order,
+/// after a `next_cursor` from the board view or a previous page.
+#[utoipa::path(
+    get, path = "/boards/{id}/columns/{column_id}/cards", tag = "boards", operation_id = "listColumnCards",
+    params(
+        ("id" = Uuid, Path, description = "Board id"),
+        ("column_id" = Uuid, Path, description = "Column id"),
+        CardPageQuery,
+    ),
+    responses((status = 200, body = CardPage), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn list_column_cards(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, column_id)): Path<(String, Uuid)>,
+    QueryParams(q): QueryParams<CardPageQuery>,
+) -> ApiResult<Json<CardPage>> {
+    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let prepared = view::prepare(&state.db, user.id, b.board, q.sprint).await?;
+    let mut conn = state.db.acquire().await?;
     Ok(Json(
-        view::view(&state.db, user.id, b.board, &b.project.key, q.sprint).await?,
+        view::column_cards(&mut conn, &prepared, &b.project.key, column_id, &q).await?,
     ))
 }
 
-/// 409 problem+json with the machine-readable `wip` details.
-fn wip_conflict(v: &WipViolation) -> Response {
+/// The 409 body of a move blocked by a hard WIP limit.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WipProblem {
+    /// `wip_limit`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    pub detail: String,
+    pub wip: WipViolation,
+}
+
+fn wip_conflict(v: WipViolation) -> Response {
     let detail = format!(
-        "WIP limit reached: column {:?} allows at most {} issues and has {}.{}",
-        v.column,
-        v.max_wip,
-        v.count,
+        "{}.{}",
+        v.message(),
         if v.can_override {
             " Pass \"override\": true to move it anyway."
         } else {
             " A project admin can override the limit."
         }
     );
-    let body = json!({
-        "type": "wip_limit",
-        "title": "Conflict",
-        "status": 409,
-        "detail": detail,
-        "wip": v,
-    });
+    let body = WipProblem {
+        kind: "wip_limit".to_owned(),
+        title: "Conflict".to_owned(),
+        status: 409,
+        detail,
+        wip: v,
+    };
     (
         StatusCode::CONFLICT,
         [(header::CONTENT_TYPE, "application/problem+json")],
@@ -212,13 +312,15 @@ fn wip_conflict(v: &WipViolation) -> Response {
 
 /// Move a card (members): change its status (respecting the workflow), rank
 /// and optionally lane in one transaction, with one `board.card_moved`
-/// event. A full column (`max_wip`) is a 409 of type `wip_limit` with a
+/// event. WIP limits are soft by default: a move into a full column succeeds
+/// with `wip_warning`. A column with a hard limit (on this or any board
+/// showing the target status) refuses with a 409 of type `wip_limit` and a
 /// `wip` object; project admins may pass `override: true`.
 #[utoipa::path(
     post, path = "/boards/{id}/move", tag = "boards", operation_id = "moveCard",
     params(("id" = Uuid, Path, description = "Board id")),
     request_body = MoveCard,
-    responses((status = 200, body = Moved), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Moved), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = WipProblem), (status = 422, body = Problem))
 )]
 async fn move_card(
     State(state): State<AppState>,
@@ -247,7 +349,7 @@ async fn move_card(
     };
     match run.await {
         Ok(m) => Json(m).into_response(),
-        Err(MoveError::Wip(v)) => wip_conflict(&v),
+        Err(MoveError::Wip(v)) => wip_conflict(v),
         Err(MoveError::Api(e)) => e.into_response(),
     }
 }
@@ -275,21 +377,24 @@ async fn rank_cards(
     Ok(Json(changes))
 }
 
-/// A scrum board's backlog: open sprints with their cards, then the issues
-/// in no open sprint (not done), each in board order.
+/// A scrum board's backlog: open sprints with all their cards, then the
+/// first page of issues in no open sprint (not done), each in board order.
+/// Further pages: `?cursor=<backlog.next_cursor>` (sprints come with the
+/// first page only).
 #[utoipa::path(
     get, path = "/boards/{id}/backlog", tag = "boards", operation_id = "getBoardBacklog",
-    params(("id" = Uuid, Path, description = "Board id")),
-    responses((status = 200, body = Backlog), (status = 404, body = Problem), (status = 409, body = Problem))
+    params(("id" = Uuid, Path, description = "Board id"), PageParams),
+    responses((status = 200, body = Backlog), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn get_board_backlog(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
+    QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Backlog>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     Ok(Json(
-        sprints::backlog(&state.db, user.id, &b.board, &b.project.key).await?,
+        sprints::backlog(&state.db, user.id, &b.board, &b.project.key, &page).await?,
     ))
 }
 
@@ -299,6 +404,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_board, update_board, delete_board))
         .routes(routes!(set_board_columns))
         .routes(routes!(get_board_view))
+        .routes(routes!(list_column_cards))
         .routes(routes!(move_card))
         .routes(routes!(rank_cards))
         .routes(routes!(get_board_backlog))
