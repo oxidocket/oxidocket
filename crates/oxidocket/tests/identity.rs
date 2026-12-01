@@ -256,6 +256,44 @@ async fn login_is_rate_limited_per_username(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn rate_limit_holds_under_a_parallel_burst(pool: PgPool) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = app_with(pool, |c| {
+        c.login_limits = LoginLimits {
+            per_user: 3,
+            per_ip: 100,
+            window: Duration::from_mins(15),
+        };
+    });
+    app.user("alice").await;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let router = app.router.clone();
+        set.spawn(async move {
+            let req = Request::post("/api/v1/auth/login")
+                .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "alice", "password": "bad password!" }).to_string(),
+                ))
+                .expect("request");
+            router
+                .oneshot(req)
+                .await
+                .expect("response")
+                .status()
+                .as_u16()
+        });
+    }
+    let mut statuses = set.join_all().await;
+    statuses.sort_unstable();
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), 3);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 17);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn login_is_rate_limited_per_client_ip(pool: PgPool) {
     let app = app_with(pool, |c| {
         c.trusted_proxy_hops = 1;

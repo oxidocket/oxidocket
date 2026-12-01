@@ -111,11 +111,13 @@ pub fn require_csrf(headers: &HeaderMap) -> ApiResult<()> {
 
 /// Cluster-safe brute-force limiter backed by the `login_attempts` table.
 ///
-/// Every attempt inserts its row *before* the limit is counted, so parallel
-/// requests on different pods always see each other. A rejected attempt
-/// removes its own row again (the lockout ends when the oldest counted
-/// failure leaves the window, and a flood cannot grow the table without
-/// bound). A successful login deletes the identifier's failures.
+/// Admission runs in a transaction holding advisory locks on the identifier
+/// and the client IP, so concurrent attempts on any pod are serialised per
+/// key: each one counts every attempt admitted before it, and a burst of
+/// parallel requests cannot slip past the limit. Admitted attempts are
+/// recorded as failures until [`Attempt::succeeded`]; rejected ones leave no
+/// row, so the lockout ends when the oldest counted failure leaves the window
+/// and a flood cannot grow the table without bound.
 pub mod limiter {
     use sqlx::PgPool;
 
@@ -135,6 +137,11 @@ pub mod limiter {
             }
         }
     }
+
+    /// Advisory-lock classes (first key of the two-int form), so identifier
+    /// and IP locks never collide with each other or with other features.
+    const LOCK_CLASS_KEY: i32 = 0x0D0C_0001;
+    const LOCK_CLASS_IP: i32 = 0x0D0C_0002;
 
     /// An attempt that was admitted; resolve it with [`Attempt::succeeded`]
     /// or leave it in place as a counted failure.
@@ -159,38 +166,59 @@ pub mod limiter {
         ip: Option<&str>,
     ) -> ApiResult<Option<Attempt>> {
         let window = i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX);
-        let (id, by_key, by_ip): (i64, i64, i64) = sqlx::query_as(
-            "WITH pruned AS (
-                 DELETE FROM login_attempts WHERE at < now() - make_interval(secs => $4)
-             ), ins AS (
-                 INSERT INTO login_attempts (kind, username, ip) VALUES ($1, $2, $3) RETURNING id
-             )
-             SELECT (SELECT id FROM ins),
-                    1 + (SELECT count(*) FROM login_attempts
-                          WHERE kind = $1 AND username = $2
-                            AND at >= now() - make_interval(secs => $4)),
-                    CASE WHEN $3::text IS NULL THEN 0 ELSE
-                    1 + (SELECT count(*) FROM login_attempts
-                          WHERE kind = $1 AND ip = $3
-                            AND at >= now() - make_interval(secs => $4)) END",
+        let mut tx = db.begin().await?;
+        // Always identifier first, then IP: a fixed order cannot deadlock.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
+            .bind(LOCK_CLASS_KEY)
+            .bind(kind.as_str())
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(ip) = ip {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
+                .bind(LOCK_CLASS_IP)
+                .bind(kind.as_str())
+                .bind(ip)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let (by_key, by_ip): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM login_attempts
+                      WHERE kind = $1 AND username = $2
+                        AND at >= now() - make_interval(secs => $4)),
+                    (SELECT count(*) FROM login_attempts
+                      WHERE kind = $1 AND ip = $3
+                        AND at >= now() - make_interval(secs => $4))",
         )
         .bind(kind.as_str())
         .bind(key)
         .bind(ip)
         .bind(window)
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?;
+        // Counts exclude this attempt, hence `>=`.
         let over = match kind {
-            Kind::Login => by_key > i64::from(limits.per_user) || by_ip > i64::from(limits.per_ip),
-            Kind::Signup => by_ip > i64::from(limits.per_user),
+            Kind::Login => {
+                by_key >= i64::from(limits.per_user) || by_ip >= i64::from(limits.per_ip)
+            }
+            Kind::Signup => by_ip >= i64::from(limits.per_user),
         };
         if over {
-            sqlx::query("DELETE FROM login_attempts WHERE id = $1")
-                .bind(id)
-                .execute(db)
-                .await?;
-            return Ok(None);
+            return Ok(None); // dropping the transaction releases the locks
         }
+        sqlx::query("DELETE FROM login_attempts WHERE at < now() - make_interval(secs => $1)")
+            .bind(window)
+            .execute(&mut *tx)
+            .await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO login_attempts (kind, username, ip) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(kind.as_str())
+        .bind(key)
+        .bind(ip)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(Some(Attempt {
             id,
             kind,
