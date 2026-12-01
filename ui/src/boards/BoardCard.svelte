@@ -9,16 +9,16 @@
 
   /**
    * @type {{ card: any, lookups: any, density: 'comfortable'|'compact', selected?: boolean, open?: boolean,
-   *          flash?: boolean, lifted?: boolean, ghost?: boolean, fixed?: boolean, tabindex?: number, describedby?: string,
+   *          flash?: boolean, lifted?: boolean, ghost?: boolean, fixed?: boolean, tabindex?: number, describedby?: string, movable?: boolean,
    *          onopen?: (e: MouseEvent) => void, onkeydown?: (e: KeyboardEvent) => void, onfocus?: () => void }}
    */
-  let { card, lookups, density, selected = false, open = false, flash = false, lifted = false, ghost = false, fixed = false, tabindex = -1, describedby, onopen, onkeydown, onfocus } = $props();
+  let { card, lookups, density, selected = false, open = false, flash = false, lifted = false, ghost = false, fixed = false, tabindex = -1, describedby, movable = true, onopen, onkeydown, onfocus } = $props();
 
   const type = $derived(lookups.types?.[card.type_id] ?? { name: 'Issue', icon: 'ticket', color: 'var(--text-muted)' });
   const user = $derived(card.assignee_id ? (lookups.users?.[card.assignee_id] ?? { id: card.assignee_id, display_name: 'Someone' }) : null);
   const parent = $derived(card.parent_id ? lookups.parents?.[card.parent_id] : null);
   const label = $derived(
-    [`${card.key}: ${card.summary}`, type.name, `${card.priority} priority`, user ? `assigned to ${user.display_name || user.username}` : 'unassigned', card.estimate != null ? `${card.estimate} ${card.estimate === 1 ? 'point' : 'points'}` : null, selected ? 'selected' : null]
+    [`${card.key}: ${card.summary}`, type.name, `${card.priority} priority`, user ? `assigned to ${user.display_name || user.username}` : 'unassigned', card.labels.length ? `labels ${card.labels.join(', ')}` : null, card.estimate != null ? `${card.estimate} ${card.estimate === 1 ? 'point' : 'points'}` : null, selected ? 'selected' : null]
       .filter(Boolean)
       .join(', '),
   );
@@ -32,12 +32,13 @@
   class:lifted
   class:ghost
   class:fixed
+  class:movable
   href="/issues/{encodeURIComponent(card.key)}"
   data-card={card.id}
   {tabindex}
   aria-label={label}
   aria-describedby={describedby}
-  aria-roledescription="draggable card"
+  aria-roledescription={movable ? 'draggable card' : undefined}
   aria-current={open ? 'true' : undefined}
   draggable="false"
   onclick={onopen}
@@ -58,9 +59,10 @@
       <TypeIcon {type} size={14} />
       <span class="key mono">{card.key}</span>
       <PriorityIcon priority={card.priority} size={14} />
-      <span class="tags">
+      <!-- Whole chips only: ones that don't fit wrap out of sight (the tooltip and the card's name list every label). -->
+      <span class="tags" {@attach tooltip(card.labels.length ? `Labels: ${card.labels.join(', ')}` : '')}>
         {#if parent}<span class="chip parent" {@attach tooltip(`${parent.key} ${parent.summary}`)}>{parent.key}</span>{/if}
-        {#each card.labels.slice(0, 3) as l (l)}<span class="chip">{l}</span>{/each}
+        {#each card.labels as l (l)}<span class="chip">{l}</span>{/each}
       </span>
       {#if card.estimate != null}<span class="points" title="Story points">{card.estimate}</span>{/if}
       {#if user}<Avatar {user} size={22} decorative />{/if}
@@ -85,7 +87,7 @@
     color: var(--text);
     text-decoration: none;
     box-shadow: var(--shadow-1);
-    cursor: grab;
+    cursor: pointer;
     user-select: none;
     -webkit-touch-callout: none;
     touch-action: manipulation;
@@ -93,6 +95,9 @@
       border-color var(--dur-1) var(--ease-out),
       box-shadow var(--dur-1) var(--ease-out),
       background var(--dur-1) var(--ease-out);
+  }
+  .card.movable {
+    cursor: grab;
   }
   .card.comfortable.fixed {
     height: 96px;
@@ -174,14 +179,16 @@
   .tags {
     display: flex;
     flex: 1;
+    flex-wrap: wrap;
     gap: 4px;
     min-width: 0;
+    /* One row of whole chips; the rest wrap below and are hidden. */
+    height: 18px;
     overflow: hidden;
-    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
   }
   .chip {
     flex: none;
-    max-width: 88px;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

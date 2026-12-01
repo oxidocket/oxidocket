@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { fromView } from './model.js';
+import { createWipNotices, undoTargets, wipNoticeText } from './wipNotice.js';
+
+const card = (key) => ({ id: `id-${key}`, key, summary: key, type_id: 't', status_id: 's', priority: 'medium', assignee_id: null, estimate: 1, parent_id: null, labels: [], rank: key, sprint_id: null });
+
+function model() {
+  const cols = [
+    { id: 'c1', name: 'To Do', cards: ['A', 'B', 'C'] },
+    { id: 'c2', name: 'In Progress', cards: ['D'] },
+  ];
+  return fromView({
+    board: { id: 'b', swimlanes: 'none', columns: [] },
+    lanes: [{ id: 'all', label: 'All issues', count: 0, points: 0 }],
+    columns: cols.map((c) => ({
+      id: c.id,
+      name: c.name,
+      status_ids: [],
+      count: c.cards.length,
+      points: 0,
+      lanes: [{ lane: 'all', count: c.cards.length, points: 0, cards: c.cards.map(card), next_cursor: null }],
+    })),
+    total: 4,
+    lookups: {},
+  });
+}
+
+/** An in-memory stand-in for sessionStorage. */
+function memoryStorage() {
+  const data = new Map();
+  return { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, String(v)) };
+}
+
+const warning = { board_id: 'b', board: 'Flow', column_id: 'c2', column: 'In Progress', max_wip: 6, count: 17, enforce: 'soft', can_override: false };
+
+describe('soft WIP notices', () => {
+  it('reads as people talk, from the structured warning', () => {
+    expect(wipNoticeText(warning)).toBe('In Progress is over its limit (17/6)');
+  });
+
+  it('shows once per column per session', () => {
+    const storage = memoryStorage();
+    const notices = createWipNotices(storage);
+    expect(notices.take(warning)).toBe('In Progress is over its limit (17/6)');
+    expect(notices.take({ ...warning, count: 18 })).toBeNull();
+    expect(notices.take({ ...warning, column_id: 'c3', column: 'Review' })).toBe('Review is over its limit (17/6)');
+    // A reload in the same tab remembers.
+    expect(createWipNotices(storage).take(warning)).toBeNull();
+    expect(notices.take(null)).toBeNull();
+  });
+
+  it('still works when storage is unavailable', () => {
+    const broken = {
+      getItem: () => {
+        throw new Error('denied');
+      },
+      setItem: () => {
+        throw new Error('denied');
+      },
+    };
+    const notices = createWipNotices(broken);
+    expect(notices.take(warning)).not.toBeNull();
+    expect(notices.take(warning)).toBeNull();
+  });
+
+  it('knows where cards came from, for Undo', () => {
+    expect(undoTargets(model(), ['id-B', 'id-D', 'id-X'])).toEqual([
+      { ids: ['id-B'], target: { col: 'c1', lane: 'all', index: 1 } },
+      { ids: ['id-D'], target: { col: 'c2', lane: 'all', index: 0 } },
+    ]);
+  });
+});

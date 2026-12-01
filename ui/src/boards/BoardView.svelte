@@ -18,6 +18,7 @@
   import { createBoardStore, viewCache } from '../lib/board/store.js';
   import { allowedColumns, cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
   import { describeDrop } from '../lib/board/keyboardDrag.js';
+  import { createWipNotices, undoTargets } from '../lib/board/wipNotice.js';
   import { matchesQuick, parseQuick } from '../lib/board/quickFilters.js';
   import { useVirtual } from '../lib/board/virtual.js';
   import { formatCount, formatPoints } from '../lib/format.js';
@@ -107,10 +108,13 @@
   }
 
   let wipDialog = $state(null);
+  // Soft limits: the first move past a column's limit in this session says so (with Undo); the column header shows it after that.
+  const wipNotices = createWipNotices();
 
   async function run(ids, target, opts) {
     if (!store) return;
     const names = ids.map((id) => findCard(model, id)?.key).filter(Boolean);
+    const back = undoTargets(snap.model, ids);
     const r = await store.move(ids, target, opts);
     if (r.wip) {
       wipDialog = { wip: r.wip, ids: ids.filter((id) => r.failed.includes(findCard(snap.model, id)?.key)), target };
@@ -120,8 +124,14 @@
       surface.say(`${head}Not moved: ${r.message}`);
     } else if (r.moved.length) {
       surface.say(`Moved ${names.length > 1 ? `${names.length} cards` : names[0]} to ${describeDrop(snap.model, { ids, target })}.`);
-      if (r.warning) toast.info(r.warning);
+      const notice = wipNotices.take(r.wipWarning);
+      if (notice) toast.info(notice, { action: { label: 'Undo', run: () => undo(back) } });
     }
+  }
+
+  /** Put moved cards back where they were (Undo on a WIP notice). */
+  async function undo(back) {
+    for (const b of back) await run(b.ids, b.target, {});
   }
 
   async function override() {
@@ -133,11 +143,16 @@
   $effect(() =>
     registerCommands([
       { id: 'board-select-clear', title: 'Clear card selection', group: 'Board', palette: !!surface.selection.size, keywords: 'deselect', run: surface.clearSelection },
-      // Documented in the ? overlay; the cards handle these keys themselves.
-      { id: 'board-move', title: 'Pick up the card, then drop it', group: 'Board', keys: 'space', palette: false, bind: false, run: () => {} },
-      { id: 'board-arrows', title: 'Move between cards, or move a picked-up card', group: 'Board', keys: 'arrowdown', palette: false, bind: false, run: () => {} },
-      { id: 'board-select', title: 'Select the card (to move several)', group: 'Board', keys: 'x', palette: false, bind: false, run: () => {} },
-      { id: 'board-cancel', title: 'Cancel a move or clear the selection', group: 'Board', keys: 'escape', palette: false, bind: false, run: () => {} },
+      // Documented in the ? overlay; the cards handle these keys themselves. Moving keys only for people who can move cards.
+      { id: 'board-arrows', title: canMove ? 'Move between cards, or move a picked-up card' : 'Move between cards', group: 'Board', keys: 'arrowdown', palette: false, bind: false, run: () => {} },
+      { id: 'board-open', title: 'Open the issue', group: 'Board', keys: 'enter', palette: false, bind: false, run: () => {} },
+      ...(canMove
+        ? [
+            { id: 'board-move', title: 'Pick up the card, then drop it', group: 'Board', keys: 'space', palette: false, bind: false, run: () => {} },
+            { id: 'board-select', title: 'Select the card (to move several)', group: 'Board', keys: 'x', palette: false, bind: false, run: () => {} },
+            { id: 'board-cancel', title: 'Cancel a move or clear the selection', group: 'Board', keys: 'escape', palette: false, bind: false, run: () => {} },
+          ]
+        : []),
       { id: 'board-density', title: density.value === 'compact' ? 'Show comfortable cards' : 'Show compact cards', group: 'Board', icon: 'layers', keywords: 'density dense size', run: () => density.toggle() },
     ]),
   );
@@ -168,7 +183,7 @@
 
 <div class="visually-hidden" aria-live="assertive" aria-atomic="true">{surface.announce}</div>
 <p id={instructionsId} class="visually-hidden">
-  {canMove ? 'Press Space to pick up the card, arrow keys to move it, Space to drop, Escape to cancel. ' : ''}Enter opens the issue. X selects it.
+  {canMove ? 'Press Space to pick up the card, arrow keys to move it, Space to drop, Escape to cancel. X selects it, to move several. ' : ''}Enter opens the issue.
 </p>
 
 {#if snap.status === 'loading'}
@@ -248,6 +263,7 @@
                   focusId={surface.focusId}
                   blocked={blockedCol?.id === c.id}
                   describedby={instructionsId}
+                  movable={canMove}
                   onopen={surface.onCardClick}
                   onkeydown={surface.onCardKey}
                   onfocus={surface.onCardFocus}
@@ -291,6 +307,8 @@
     overflow: auto;
     padding-bottom: var(--space-3);
     scrollbar-width: thin;
+    /* The columns scroll sideways in here: their width must not widen the page (phones). */
+    contain: inline-size;
   }
   /* During a keyboard move the board holds focus; the lifted card in the slot shows where. */
   .board:focus {
