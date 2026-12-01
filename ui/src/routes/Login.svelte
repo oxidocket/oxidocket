@@ -6,6 +6,12 @@
   import { api, ApiError } from '../lib/api.js';
   import { isSafeUrl } from '../lib/format.js';
   import { login, session } from '../state/session.svelte.js';
+  import InstanceBanner from '../components/InstanceBanner.svelte';
+  import { instance, loadInstance, DEFAULT_NAME } from '../state/instance.svelte.js';
+
+  $effect(() => {
+    loadInstance();
+  });
 
   /** @type {Array<{ id: string, kind: string, name: string, login_url?: string }>} */
   let providers = $state([]);
@@ -71,11 +77,17 @@
 <div class="login">
   <div class="backdrop" aria-hidden="true"></div>
   <main class="card">
-    <Logo size={34} stamp />
+    <Logo size={34} stamp name={instance.name} src={instance.logo_url} />
     <div class="intro">
       <h1>Sign in</h1>
-      <p>Pick up where your team left off.</p>
+      <p>{instance.name === DEFAULT_NAME ? 'Pick up where your team left off.' : `Pick up where your team left off in ${instance.name}.`}</p>
     </div>
+
+    {#if instance.banner?.message}<InstanceBanner preview banner={instance.banner} />{/if}
+
+    {#if instance.maintenance?.enabled}
+      <div class="notice maint" role="status"><Icon name="wrench" size={16} /> {instance.maintenance.message || 'Maintenance in progress. You can sign in and read; changes are paused for now.'}</div>
+    {/if}
 
     {#if session.expired}
       <div class="notice" role="status"><Icon name="clock" size={16} /> Your session ended. Sign in again to continue.</div>
@@ -172,6 +184,15 @@
     background: var(--info-soft);
     color: var(--info);
     font-weight: var(--weight-medium);
+  }
+  .notice.maint {
+    align-items: flex-start;
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  .notice :global(.icon) {
+    flex: none;
+    margin-top: 3px;
   }
   .sso {
     display: grid;

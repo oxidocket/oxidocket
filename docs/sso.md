@@ -51,6 +51,7 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message}` |
 | `GET /admin/auth-providers/{id}/impact` | dry run for disabling/deleting: `{affected_users, affected_admins, locks_out_all_admins}`. A `PATCH` that disables the provider returns `affected_users` too. |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
+| `GET /admin/auth-settings/impact?local_login_enabled=false` | dry run: `{affected_users, affected_admins, locks_out_all_admins}` |
 | `GET /admin/users/{id}/identities` | the external identity linked to a user (`[{provider_id, provider_name, kind, subject}]`) |
 | `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked). **Removes the local password and revokes all of the user's sessions and API tokens**: from then on the IdP is the only way in. Refused for your own account (422: ask another administrator) and when it would leave no administrator who can sign in (409). |
 | `DELETE /admin/users/{id}/identities/{provider_id}` | unlink → `{sign_in_method, message}`: `none` means the account has neither a password nor an identity (reset it with `POST /users/{id}/reset-password`). Refused (409) when it would leave no administrator who can sign in. |
@@ -63,12 +64,23 @@ Lock-out protection: you cannot disable local login unless an IdP is
 enabled. You cannot disable or delete the last enabled IdP while local login
 is off. Both attempts return 409.
 
-Administrators are protected too. An administrator *can sign in* when local
-login is enabled and the account has a password, or when it is linked to an
-enabled provider (`OXIDOCKET_FORCE_LOCAL_LOGIN` is the emergency exit, not
-counted on). Linking an identity (which clears the password; a new link is
-unproven until used), unlinking one, and disabling or deleting a provider
+Administrators are protected too. An account *can sign in* when local login
+is enabled and it has a password, or when it is linked to an enabled
+provider through a **proven** identity: one that has completed a login
+(`users.sso_proven_at`, set on every SSO login and cleared when an
+administrator links or unlinks an identity, so a typo in a hand-entered
+subject never counts). `OXIDOCKET_FORCE_LOCAL_LOGIN` is the emergency exit
+and is not counted on. Turning local login off, linking an identity (which
+clears the password), unlinking one, and disabling or deleting a provider
 are refused with 409 when afterwards no active administrator could sign in.
+The `.../impact` reads show the same counts beforehand; their
+`affected_users` also counts identities that are linked but not yet proven.
+
+Administrators see how each user can sign in on `GET /users/{id}` and in
+`GET /users`: `sign_in_method` (`sso`, `password` or `none`, the same
+vocabulary as unlink) and `sign_in_methods`
+(`[{method: "password"}, {method: "saml", provider_id, provider_name, proven}]`).
+Other callers never see these fields.
 
 Public endpoints used by the login screen:
 

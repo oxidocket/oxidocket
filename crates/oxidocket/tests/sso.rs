@@ -346,6 +346,24 @@ async fn local_login_can_be_disabled_but_never_locks_everyone_out(pool: PgPool) 
     res.assert_status(409);
 
     let id = create_ok(&app, &root, ldap_body("Corp")).await;
+    // A provider alone is not enough: some administrator must have a proven
+    // identity on it (here: one who has signed in through the directory).
+    app.patch(settings)
+        .token(&root)
+        .json(json!({ "local_login_enabled": false }))
+        .send()
+        .await
+        .assert_status(409);
+    let dir_admin = app.admin("diradmin").await;
+    sqlx::query(
+        "UPDATE users SET auth_source = 'ldap', external_id = $2 || ':uuid-1',
+                sso_proven_at = now() WHERE id = $1",
+    )
+    .bind(dir_admin.id)
+    .bind(id.to_string())
+    .execute(app.db())
+    .await
+    .unwrap();
     let res = app
         .patch(settings)
         .token(&root)
@@ -1696,6 +1714,8 @@ async fn unlinking_reports_the_remaining_sign_in_method(pool: PgPool) {
     link(&app, &root, boss.id, s.id, "boss-idp")
         .await
         .assert_status(201);
+    // Prove the identity by signing in through it once.
+    saml_login(&app, &s, "boss-idp", BOSS).await.unwrap();
     clear_password(&app, root.id).await; // now only boss (via SSO) can sign in
     let res = app
         .delete(&format!(
@@ -1752,6 +1772,8 @@ async fn provider_impact_and_lockout_guard(pool: PgPool) {
     link(&app, &root, boss.id, s.id, "boss-idp")
         .await
         .assert_status(201);
+    // Prove the identity by signing in through it once.
+    saml_login(&app, &s, "boss-idp", BOSS).await.unwrap();
     app.patch("/api/v1/admin/auth-settings")
         .token(&root)
         .json(json!({ "local_login_enabled": false }))
@@ -1774,4 +1796,125 @@ async fn provider_impact_and_lockout_guard(pool: PgPool) {
         .send()
         .await
         .assert_status(409);
+}
+
+// ------------------------------------------- local login switch / views ----
+
+/// Attributes for boss signing in through the test IdP (keeps admin rights:
+/// the default mapping makes `oxi-admins` members administrators).
+const BOSS: &[(&str, &str)] = &[("email", "boss@example.org"), ("groups", "oxi-admins")];
+
+const SETTINGS: &str = "/api/v1/admin/auth-settings";
+
+async fn disable_local(app: &TestApp, by: &TestUser) -> TestResponse {
+    app.patch(SETTINGS)
+        .token(by)
+        .json(json!({ "local_login_enabled": false }))
+        .send()
+        .await
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn disabling_local_login_needs_an_admin_with_a_proven_identity(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let boss = app.admin("boss").await;
+    let alice = app.user("alice").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+
+    // Dry run: everyone with only a password would be locked out.
+    let res = app
+        .get(&format!("{SETTINGS}/impact?local_login_enabled=false"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json,
+        json!({ "affected_users": 3, "affected_admins": 2, "locks_out_all_admins": true })
+    );
+    let res = disable_local(&app, &root).await;
+    res.assert_status(409);
+    assert!(res.text().contains("administrator"), "{}", res.text());
+
+    // A hand-linked identity is unproven (it might be a typo): still refused.
+    link(&app, &root, boss.id, s.id, "boss-idp")
+        .await
+        .assert_status(201);
+    disable_local(&app, &root).await.assert_status(409);
+
+    // Once boss has actually signed in through the provider, it is allowed.
+    saml_login(&app, &s, "boss-idp", BOSS).await.unwrap();
+    let res = app
+        .get(&format!("{SETTINGS}/impact?local_login_enabled=false"))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        res.json,
+        json!({ "affected_users": 2, "affected_admins": 1, "locks_out_all_admins": false })
+    );
+    disable_local(&app, &root).await.assert_status(200);
+    let _ = alice;
+    // Turning it back on never locks anyone out.
+    let res = app
+        .get(&format!("{SETTINGS}/impact?local_login_enabled=true"))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(res.json["locks_out_all_admins"], false);
+    assert_eq!(res.json["affected_users"], 0);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admins_see_how_users_can_sign_in(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let bob = app.user("bob").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+
+    let url = format!("/api/v1/users/{}", alice.id);
+    let res = app.get(&url).token(&root).send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["sign_in_method"], "password");
+    assert_eq!(
+        res.json["sign_in_methods"],
+        json!([{ "method": "password" }])
+    );
+    // Auth details are for administrators only.
+    let res = app.get(&url).token(&bob).send().await;
+    assert!(res.json.get("sign_in_methods").is_none() && res.json.get("sign_in_method").is_none());
+    let res = app.get(&url).token(&alice).send().await;
+    assert!(res.json.get("sign_in_methods").is_none());
+
+    // Linked by an admin: SSO only, not yet proven.
+    link(&app, &root, alice.id, s.id, "alice-idp")
+        .await
+        .assert_status(201);
+    let res = app.get(&url).token(&root).send().await;
+    assert_eq!(res.json["sign_in_method"], "sso");
+    assert_eq!(
+        res.json["sign_in_methods"],
+        json!([{ "method": "saml", "provider_id": s.id, "provider_name": "Test IdP", "proven": false }])
+    );
+    // Provider disabled: no way in, which the drawer shows as "Can't sign in".
+    app.patch(&format!("{PROVIDERS}/{}", s.id))
+        .token(&root)
+        .json(json!({ "enabled": false }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = app.get(&url).token(&root).send().await;
+    assert_eq!(res.json["sign_in_method"], "none");
+    assert_eq!(res.json["sign_in_methods"], json!([]));
+
+    // Admin lists carry it too; other users' lists do not.
+    let list = app.get("/api/v1/users").token(&root).send().await;
+    list.assert_status(200);
+    let items = list.json["items"].as_array().unwrap();
+    assert!(items.iter().all(|u| u.get("sign_in_method").is_some()));
+    let list = app.get("/api/v1/users").token(&bob).send().await;
+    let items = list.json["items"].as_array().unwrap();
+    assert!(items.iter().all(|u| u.get("sign_in_method").is_none()));
 }
