@@ -6,7 +6,8 @@
   import Kbd from '../components/Kbd.svelte';
   import { highlight } from '../lib/fuzzy.js';
   import { searchCommands, pushRecent } from '../lib/palette.js';
-  import { operations } from '../lib/openapi.js';
+  import { adminOnly, operations, plainText } from '../lib/openapi.js';
+  import { session } from '../state/session.svelte.js';
   import { loadOpenApi } from '../lib/openapiDoc.js';
   import { paletteCommands } from '../state/commands.js';
   import { navigate } from '../state/nav.svelte.js';
@@ -34,6 +35,9 @@
     }
   }
 
+  // Endpoints you can't call aren't offered (the server still authorises everything).
+  const visibleApi = $derived(apiCommands.filter((c) => !c.adminOnly || session.user?.is_admin));
+
   // Typing an issue key (OXI-42, or just 42 inside a project) offers it first.
   const jump = $derived(issueJumpCommand(query));
   // Search adds starred filters as commands, and issues and projects found by quick search.
@@ -44,8 +48,8 @@
       jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
       // Endpoints rank with the commands when the query names one (or is empty),
       // otherwise after the issues found.
-      commands: searchCommands(query, paletteCommands([...(apiFirst ? apiCommands : []), ...found.commands]), recents),
-      api: apiFirst ? [] : searchCommands(query, apiCommands, []).map((s) => ({ ...s, group: 'API endpoints' })),
+      commands: searchCommands(query, paletteCommands([...(apiFirst ? visibleApi : []), ...found.commands]), recents),
+      api: apiFirst ? [] : searchCommands(query, visibleApi, []).map((s) => ({ ...s, group: 'API endpoints' })),
       quick: found.sections,
     }),
   );
@@ -66,8 +70,9 @@
             group: 'API',
             icon: 'api',
             weight: -3,
-            keywords: `${op.summary} ${op.id} ${op.tag}`,
-            subtitle: op.summary,
+            keywords: `${plainText(op.summary)} ${op.id} ${op.tag}`,
+            subtitle: plainText(op.summary),
+            adminOnly: adminOnly(op),
             run: () => navigate(`/explorer/${encodeURIComponent(op.id)}`),
           }));
         })

@@ -6,6 +6,39 @@ const MAX_RESULTS = 50;
 const MAX_RECENTS = 5;
 const RECENT_BOOST = 4;
 
+// Words people use for the same thing. When a command's title or keywords
+// contain any entry of a group, the whole group joins its keywords, so
+// "remove" finds Delete and "sign in" finds the SSO settings. Entries may be
+// phrases; matching is on whole words, case-insensitively.
+const SYNONYMS = [
+  ['create', 'new', 'add', 'make'],
+  ['delete', 'remove', 'erase', 'archive'],
+  ['edit', 'change', 'update', 'modify', 'rename'],
+  ['settings', 'preferences', 'configure', 'configuration', 'options', 'config'],
+  ['members', 'people', 'team', 'users', 'roles', 'access', 'permissions'],
+  ['sign in', 'signin', 'sign-in', 'login', 'log in', 'sso', 'single sign-on', 'identity', 'authentication', 'auth'],
+  ['sign out', 'signout', 'logout', 'log out'],
+  ['statuses', 'status', 'workflow', 'transitions', 'states', 'columns'],
+  ['issue', 'ticket', 'bug', 'task', 'story', 'item'],
+  ['token', 'pat', 'api key', 'personal access'],
+  ['theme', 'appearance', 'dark', 'light', 'mode', 'colours', 'colors'],
+  ['search', 'find', 'query', 'filter', 'oql'],
+  ['board', 'kanban', 'scrum'],
+  ['sprint', 'iteration', 'cycle'],
+  ['export', 'download', 'backup'],
+  ['import', 'upload', 'migrate', 'restore'],
+  ['admin', 'administration', 'administrator', 'console'],
+];
+
+const words = (text) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ')} `;
+
+/** `text` plus every synonym group any of its words or phrases belong to. */
+export function withSynonyms(text) {
+  const have = words(text);
+  const extra = SYNONYMS.filter((group) => group.some((w) => have.includes(words(w)))).flat();
+  return extra.length ? `${text} ${extra.join(' ')}` : text;
+}
+
 /**
  * @param {string} query
  * @param {Array<{ id: string, title: string, group: string, keywords?: string, hint?: string, weight?: number }>} commands
@@ -27,7 +60,7 @@ export function searchCommands(query, commands, recents) {
     return [...groups].map(([group, cs]) => ({ group, items: cs.map((command) => ({ command, indices: [] })) }));
   }
 
-  const ranked = rank(query, commands, (c) => c.title, (c) => [c.keywords, c.hint].filter(Boolean).join(' '));
+  const ranked = rank(query, commands, (c) => c.title, (c) => withSynonyms([c.title, c.keywords, c.hint].filter(Boolean).join(' ')));
   const recency = new Map(recents.map((id, i) => [id, RECENT_BOOST * (1 - i / MAX_RECENTS)]));
   const items = ranked
     .map((r) => ({ ...r, score: r.score + (r.item.weight ?? 0) + (recency.get(r.item.id) ?? 0) }))

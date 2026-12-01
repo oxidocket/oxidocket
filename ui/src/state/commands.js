@@ -8,7 +8,7 @@ import { logout } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
 import { contextCommands } from './registry.svelte.js';
-import { issueUi, openCreateIssue } from './issueUi.svelte.js';
+import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
 
@@ -46,7 +46,8 @@ export function baseCommands() {
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
     { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },
 
-    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', run: () => openCreateIssue() },
+    // Hidden from the palette when it would be refused; the `c` key still explains why.
+    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', palette: !createIssueRefusal(issueUi.contextProject), run: () => openCreateIssue() },
     {
       id: 'new-project',
       title: 'Create project',
@@ -89,7 +90,22 @@ export const allCommands = () => [...baseCommands(), ...contextCommands()];
 /** Commands the global keymap binds. */
 export const boundCommands = () => allCommands().filter((c) => c.keys && c.bind !== false);
 
-/** Commands for the palette: base and context actions plus one entry per project. */
+/** Settings pages of the project in view (or the last one used). */
+function currentProjectCommands() {
+  const key = issueUi.contextProject;
+  const p = key && projects.items.find((x) => x.key === key);
+  if (!p) return [];
+  const base = `/projects/${encodeURIComponent(p.key)}/settings`;
+  const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, weight: 1, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  return [
+    at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'),
+    at('project-members', `${p.name} members`, 'users', `${base}/members`, 'members people team roles access invite'),
+    at('project-statuses', `${p.name} statuses and workflow`, 'layers', `${base}/statuses`, 'statuses workflow transitions columns'),
+    at('project-types', `${p.name} issue types`, 'ticket', `${base}/types`, 'issue types bug task story epic'),
+  ];
+}
+
+/** Commands for the palette: base and context actions, the project in view, plus one entry per project. */
 export function paletteCommands(extra = []) {
   const projectCommands = projects.items.map((p) => ({
     id: `project-${p.id}`,
@@ -100,5 +116,5 @@ export function paletteCommands(extra = []) {
     keywords: p.key,
     run: go(`/projects/${encodeURIComponent(p.key)}`),
   }));
-  return [...allCommands().filter((c) => c.palette !== false), ...projectCommands, ...extra];
+  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projectCommands, ...extra];
 }

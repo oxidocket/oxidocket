@@ -5,13 +5,18 @@ import { navigate } from './nav.svelte.js';
 import { session } from './session.svelte.js';
 import { instance } from './instance.svelte.js';
 import { ADMIN_SECTIONS } from '../routes/admin/sections.js';
+import { knownApiPaths } from '../lib/openapiDoc.js';
 
-/** @returns {import('./commands.js').Command[]} */
-export function adminCommands() {
+/**
+ * @param {Set<string>} [paths] API paths the server offers: `optional` sections
+ *   (like Sign-in) appear once their API exists, as in the console's own nav.
+ * @returns {import('./commands.js').Command[]}
+ */
+export function adminCommands(paths = knownApiPaths()) {
   if (!session.user?.is_admin) return [];
   const go = (href) => () => navigate(href);
   return [
-    ...ADMIN_SECTIONS.filter((s) => !s.optional).map((s) => ({
+    ...ADMIN_SECTIONS.filter((s) => !s.optional || paths.has(s.optional)).map((s) => ({
       id: `admin-${s.id}`,
       title: s.id === 'overview' ? 'Go to administration' : `Go to admin ${s.label.toLowerCase()}`,
       group: 'Administration',

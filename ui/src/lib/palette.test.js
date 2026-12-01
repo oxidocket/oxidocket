@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { searchCommands, pushRecent } from './palette.js';
+import { searchCommands, pushRecent, withSynonyms } from './palette.js';
 
 const cmds = [
   { id: 'go-home', title: 'Go to home', group: 'Navigation' },
@@ -81,6 +81,38 @@ describe('searchCommands', () => {
   it('caps the number of results', () => {
     const many = Array.from({ length: 80 }, (_, i) => ({ id: `c${i}`, title: `Item ${i}`, group: 'X' }));
     expect(searchCommands('item', many, [])[0].items.length).toBe(50);
+  });
+});
+
+describe('synonyms', () => {
+  const cmds = [
+    { id: 'admin-auth', title: 'Go to admin sign-in', group: 'Administration', keywords: 'admin sso oidc saml ldap identity providers password login' },
+    { id: 'admin-users', title: 'Go to admin users', group: 'Administration', keywords: 'admin accounts people members admins' },
+    { id: 'project-members', title: 'Website Relaunch members', group: 'This project', keywords: 'project members people team roles access' },
+    { id: 'project-statuses', title: 'Website Relaunch statuses and workflow', group: 'This project', keywords: 'project statuses workflow' },
+    { id: 'delete-issue', title: 'Delete issue', group: 'Actions' },
+    { id: 'new-issue', title: 'Create issue', group: 'Actions', keywords: 'new add ticket' },
+    { id: 'sign-out', title: 'Sign out', group: 'Account', keywords: 'logout log out' },
+  ];
+  const ids = (q) => (searchCommands(q, cmds, [])[0]?.items ?? []).map((i) => i.command.id);
+
+  it.each(['sso', 'provider', 'sign in', 'sign-in', 'signin', 'log in', 'authentication'])('"%s" offers admin sign-in', (q) => {
+    expect(ids(q)).toContain('admin-auth');
+    expect(ids(q)).not.toContain('sign-out');
+  });
+  it('members ranks the current project above admin users', () => {
+    expect(ids('members')[0]).toBe('project-members');
+    expect(ids('members')).toContain('admin-users');
+  });
+  it('maps everyday words to the vocabulary', () => {
+    expect(ids('remove')).toContain('delete-issue');
+    expect(ids('make issue')).toContain('new-issue');
+    expect(ids('transitions')).toContain('project-statuses');
+    expect(ids('logout')).toEqual(['sign-out']);
+  });
+  it('withSynonyms adds a whole group when any of its words appears', () => {
+    expect(withSynonyms('Delete issue')).toMatch(/\bremove\b/);
+    expect(withSynonyms('Nothing related')).toBe('Nothing related');
   });
 });
 

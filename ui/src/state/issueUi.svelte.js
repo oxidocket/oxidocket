@@ -22,6 +22,25 @@ export const issueUi = $state({
   lastProject: readLast(),
 });
 
+const canContribute = (p) => !p.is_archived && ['member', 'admin'].includes(p.my_role);
+
+/**
+ * Why creating an issue (in project `key`, or anywhere) isn't possible, or
+ * null when it is. The single source for every path that offers creation:
+ * the `c` key and buttons explain with it, and the palette hides the command.
+ */
+export function createIssueRefusal(key) {
+  // In a project you can only view, say so rather than offering another project.
+  const here = key && projects.items.find((p) => p.key === key);
+  if (here && !canContribute(here)) {
+    return here.is_archived ? `${here.name} is archived, so it takes no new issues.` : `You can't create issues in ${here.name}: you can only view it.`;
+  }
+  if (projects.status === 'ready' && !projects.items.some(canContribute)) {
+    return "You can't create issues yet: you aren't a member of any project.";
+  }
+  return null;
+}
+
 /** Open the create-issue dialog. */
 export function openCreateIssue(defaults = {}) {
   if (writesPaused()) {
@@ -29,14 +48,9 @@ export function openCreateIssue(defaults = {}) {
     return;
   }
   const key = defaults.projectKey || issueUi.contextProject;
-  // In a project you can only view, say so rather than offering another project.
-  const here = key && projects.items.find((p) => p.key === key);
-  if (here && (here.is_archived || !['member', 'admin'].includes(here.my_role))) {
-    toast.info(here.is_archived ? `${here.name} is archived, so it takes no new issues.` : `You can't create issues in ${here.name}: you can only view it.`);
-    return;
-  }
-  if (projects.status === 'ready' && !projects.items.some((p) => !p.is_archived && ['member', 'admin'].includes(p.my_role))) {
-    toast.info("You can't create issues yet: you aren't a member of any project.");
+  const refusal = createIssueRefusal(key);
+  if (refusal) {
+    toast.info(refusal);
     return;
   }
   issueUi.create = { projectKey: key || issueUi.lastProject || '', ...defaults };

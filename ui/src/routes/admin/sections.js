@@ -10,7 +10,7 @@ export const ADMIN_SECTIONS = [
   { id: 'jobs', label: 'Jobs', icon: 'queue', keywords: 'background queue workers retry' },
   { id: 'sessions', label: 'Sessions', icon: 'laptop', keywords: 'signed in devices revoke' },
   { id: 'data', label: 'Import & export', icon: 'download', keywords: 'import export backup restore archive jira migrate data portability' },
-  { id: 'auth', label: 'Sign-in', icon: 'chain', keywords: 'sso oidc saml ldap identity providers password login', optional: '/api/v1/admin/auth-providers' },
+  { id: 'auth', label: 'Sign-in', icon: 'chain', keywords: 'sign in sso single sign-on oidc saml ldap identity provider providers password login authentication', optional: '/api/v1/admin/auth-providers' },
 ];
 
 /** @returns {typeof ADMIN_SECTIONS[number] | undefined} */
