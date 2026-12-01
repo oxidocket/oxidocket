@@ -1,0 +1,62 @@
+// Small presentation helpers shared across screens.
+
+export function initials(name = '') {
+  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
+  if (!parts.length) return '?';
+  const first = [...parts[0]][0] ?? '';
+  const last = parts.length > 1 ? ([...parts[parts.length - 1]][0] ?? '') : '';
+  return (first + last).toUpperCase();
+}
+
+/** A stable hue (0–359) for a string, for avatars and project swatches. */
+export function hueFor(seed = '') {
+  let h = 0;
+  for (const c of String(seed)) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return h % 360;
+}
+
+const rtf = typeof Intl !== 'undefined' ? new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }) : null;
+const UNITS = [
+  ['year', 31536000],
+  ['month', 2592000],
+  ['week', 604800],
+  ['day', 86400],
+  ['hour', 3600],
+  ['minute', 60],
+];
+
+/** "3 days ago", "in 2 hours", "just now". */
+export function relativeTime(iso, now = Date.now()) {
+  if (!iso) return '';
+  const secs = (new Date(iso).getTime() - now) / 1000;
+  if (Number.isNaN(secs)) return '';
+  if (Math.abs(secs) < 45) return 'just now';
+  for (const [unit, size] of UNITS) {
+    if (Math.abs(secs) >= size || unit === 'minute') return rtf.format(Math.round(secs / size), unit);
+  }
+  return '';
+}
+
+export function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+export function formatDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/** A project colour from the API, only if it is a plain hex colour; else a stable hue. */
+export function safeColor(color, seed = '') {
+  return /^#[0-9a-f]{6}$/i.test(color ?? '') ? color : `hsl(${hueFor(seed)} 45% 52%)`;
+}
+
+/** A rough, human label for a user agent string. */
+export function describeAgent(ua = '') {
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : /curl|HTTPie|python|Go-http/i.test(ua) ? 'API client' : 'Browser';
+  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
+  return { browser, os, mobile: /iPhone|Android|Mobile/.test(ua) };
+}
