@@ -610,7 +610,8 @@ async fn start_saml(app: &TestApp, s: &Saml, return_to: &str) -> Browser {
         .map(|c| c.split(';').next().unwrap().to_owned())
         .unwrap();
     // No server-side state: the request ID is derived from the RelayState.
-    let request_id = oxidocket::sso::flow::saml_request_id(&app.state.config, &relay).unwrap();
+    let request_id =
+        oxidocket::sso::flow::saml_request_id(&app.state.config, s.id, &relay).unwrap();
     Browser {
         cookie,
         relay,

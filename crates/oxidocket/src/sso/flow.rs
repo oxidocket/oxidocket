@@ -145,8 +145,59 @@ fn key(config: &Config) -> Result<&super::secrets::SecretKey, FlowError> {
     config.secret_key.as_ref().ok_or(FlowError::NoKey)
 }
 
-/// Seal a new flow into the cookie that carries it. No server-side state.
-pub fn start(config: &Config, new: &NewFlow<'_>) -> Result<Cookie<'static>, FlowError> {
+/// Flow cookies one browser may hold at once. `__Host-` cookies must use
+/// `Path=/`, so they travel with every request to the origin; starting a new
+/// login prunes the oldest beyond this many, which bounds the header size.
+pub const MAX_FLOW_COOKIES: usize = 4;
+
+/// Seal a new flow into the cookie that carries it (no server-side state).
+/// Returns the new cookie first, then removal cookies for the oldest flows
+/// beyond [`MAX_FLOW_COOKIES`] (and for unreadable ones).
+pub fn start(
+    config: &Config,
+    jar: &CookieJar,
+    new: &NewFlow<'_>,
+) -> Result<Vec<Cookie<'static>>, FlowError> {
+    let fresh = seal_flow(config, new)?;
+    let mut out = vec![fresh];
+    out.extend(prune(config, jar));
+    Ok(out)
+}
+
+/// Removal cookies for this browser's flow cookies beyond the newest
+/// `MAX_FLOW_COOKIES - 1` (leaving room for the one being added).
+fn prune(config: &Config, jar: &CookieJar) -> Vec<Cookie<'static>> {
+    let prefix = if config.secure_cookies() {
+        SECURE_COOKIE_PREFIX
+    } else {
+        COOKIE_PREFIX
+    };
+    let Ok(key) = key(config) else {
+        return Vec::new();
+    };
+    let mut flows: Vec<(i64, String)> = jar
+        .iter()
+        .filter_map(|c| {
+            let tag = c.name().strip_prefix(prefix)?.to_owned();
+            let expires = URL_SAFE_NO_PAD
+                .decode(c.value())
+                .ok()
+                .and_then(|b| key.open(SEAL_AAD, &b).ok())
+                .and_then(|j| serde_json::from_slice::<FlowState>(&j).ok())
+                .map_or(i64::MIN, |f| f.expires); // unreadable: prune first
+            Some((expires, tag))
+        })
+        .collect();
+    flows.sort_unstable_by_key(|f| std::cmp::Reverse(f.0)); // newest first
+    flows
+        .into_iter()
+        .skip(MAX_FLOW_COOKIES - 1)
+        .filter(|(_, tag)| valid_tag(tag))
+        .map(|(_, tag)| clear_cookie(config, &tag))
+        .collect()
+}
+
+fn seal_flow(config: &Config, new: &NewFlow<'_>) -> Result<Cookie<'static>, FlowError> {
     let state = FlowState {
         provider_id: new.provider_id,
         state: new.state.to_owned(),
@@ -206,28 +257,53 @@ pub fn finish(
     open(config, headers, &tag(state), provider_id, state)
 }
 
-/// A fresh SAML `RelayState` (`<expiry>.<random>`, 54 bytes, within SAML's
-/// 80-byte limit) and the AuthnRequest ID derived from it.
-pub fn saml_relay(config: &Config) -> Result<(String, String), FlowError> {
+/// A fresh SAML `RelayState` (`2.<expiry>.<random>`, 56 bytes, within SAML's
+/// 80-byte limit) and the AuthnRequest ID derived from it for `provider_id`.
+pub fn saml_relay(config: &Config, provider_id: Uuid) -> Result<(String, String), FlowError> {
     let expires = (Utc::now() + Duration::minutes(FLOW_TTL_MINUTES)).timestamp();
-    let relay = format!("{expires}.{}", token::generate(""));
-    let id = saml_request_id(config, &relay)?;
+    let relay = format!("2.{expires}.{}", token::generate(""));
+    let id = saml_request_id(config, provider_id, &relay)?;
     Ok((relay, id))
 }
 
 /// The AuthnRequest ID a response to `relay` must answer (`InResponseTo`),
 /// or an error if the RelayState is malformed or expired.
-pub fn saml_request_id(config: &Config, relay: &str) -> Result<String, FlowError> {
+///
+/// Version 2 relay states (`2.<expiry>.<random>`) bind the ID to the provider
+/// as well, so a RelayState can never be replayed against another provider's
+/// ACS. Version 1 relay states (`<expiry>.<random>`, issued before the
+/// upgrade) are still accepted: they carry their own expiry, so the legacy
+/// branch can only match for `FLOW_TTL_MINUTES` after an upgrade and may be
+/// deleted in a later release.
+pub fn saml_request_id(
+    config: &Config,
+    provider_id: Uuid,
+    relay: &str,
+) -> Result<String, FlowError> {
     let key = key(config)?;
-    let expires: i64 = relay
+    if relay.len() > 80 {
+        return Err(FlowError::Expired);
+    }
+    let (bound, rest) = match relay.strip_prefix("2.") {
+        Some(rest) => (true, rest),
+        None => (false, relay),
+    };
+    let expires: i64 = rest
         .split_once('.')
-        .and_then(|(e, rest)| (rest.len() >= 32 && relay.len() <= 80).then_some(e))
+        .and_then(|(e, random)| (random.len() >= 32).then_some(e))
         .and_then(|e| e.parse().ok())
         .ok_or(FlowError::Expired)?;
     if expires < Utc::now().timestamp() {
         return Err(FlowError::Expired);
     }
-    let mac = key.mac(SAML_REQUEST_ID_CONTEXT, relay.as_bytes());
+    let mac = if bound {
+        key.mac(
+            SAML_REQUEST_ID_CONTEXT,
+            format!("{provider_id}\n{relay}").as_bytes(),
+        )
+    } else {
+        key.mac(SAML_REQUEST_ID_CONTEXT, relay.as_bytes())
+    };
     // An XML ID must not start with a digit; 128 bits of the MAC suffice.
     Ok(format!("id-{}", hex::encode(&mac[..16])))
 }
@@ -392,7 +468,7 @@ mod tests {
     #[test]
     fn sealed_cookie_round_trips_and_binds_state_and_provider() {
         let c = config(false);
-        let cookie = start(&c, &new_flow("state-1")).unwrap();
+        let cookie = seal_flow(&c, &new_flow("state-1")).unwrap();
         assert!(cookie.name().starts_with(COOKIE_PREFIX));
         assert_eq!(cookie.path(), Some(COOKIE_PATH));
         assert!(!cookie.value().contains("state-1"), "sealed, not plain");
@@ -419,7 +495,7 @@ mod tests {
     #[test]
     fn forged_or_foreign_cookies_are_refused() {
         let c = config(false);
-        let cookie = start(&c, &new_flow("s")).unwrap();
+        let cookie = seal_flow(&c, &new_flow("s")).unwrap();
         let mut forged = cookie.clone();
         forged.set_value("AAAA");
         assert_eq!(
@@ -429,20 +505,23 @@ mod tests {
         // Sealed under another instance key.
         let mut other = config(false);
         other.secret_key = Some(crate::sso::secrets::SecretKey::from_bytes([9; 32]));
-        let foreign = start(&other, &new_flow("s")).unwrap();
+        let foreign = seal_flow(&other, &new_flow("s")).unwrap();
         assert_eq!(
             finish(&c, Uuid::nil(), "s", &headers(&foreign)),
             Err(FlowError::WrongBrowser)
         );
         let mut no_key = config(false);
         no_key.secret_key = None;
-        assert_eq!(start(&no_key, &new_flow("s")).err(), Some(FlowError::NoKey));
+        assert_eq!(
+            seal_flow(&no_key, &new_flow("s")).err(),
+            Some(FlowError::NoKey)
+        );
     }
 
     #[test]
     fn https_uses_host_prefixed_cookies() {
         let c = config(true);
-        let cookie = start(&c, &new_flow("s")).unwrap();
+        let cookie = seal_flow(&c, &new_flow("s")).unwrap();
         assert!(cookie.name().starts_with("__Host-"));
         assert_eq!(cookie.path(), Some("/"));
         assert_eq!(cookie.secure(), Some(true));
@@ -458,19 +537,97 @@ mod tests {
     }
 
     #[test]
-    fn saml_request_ids_derive_from_relay_state() {
+    fn saml_request_ids_derive_from_relay_state_and_provider() {
         let c = config(false);
-        let (relay, id) = saml_relay(&c).unwrap();
-        assert!(relay.len() <= 80);
-        assert_eq!(saml_request_id(&c, &relay).unwrap(), id);
+        let (p, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (relay, id) = saml_relay(&c, p).unwrap();
+        assert!(relay.starts_with("2.") && relay.len() <= 80);
+        assert_eq!(saml_request_id(&c, p, &relay).unwrap(), id);
         assert!(id.starts_with("id-") && id.len() == 35);
-        let (relay2, id2) = saml_relay(&c).unwrap();
+        assert_ne!(
+            saml_request_id(&c, other, &relay).unwrap(),
+            id,
+            "bound to the provider"
+        );
+        let (relay2, id2) = saml_relay(&c, p).unwrap();
         assert_ne!((relay.clone(), id.clone()), (relay2, id2));
         // Tampered, expired or malformed relay states are refused.
         let tampered = format!("{}x", &relay[..relay.len() - 1]);
-        assert_ne!(saml_request_id(&c, &tampered).ok(), Some(id));
-        let past = format!("{}.{}", Utc::now().timestamp() - 1, "a".repeat(43));
-        assert_eq!(saml_request_id(&c, &past), Err(FlowError::Expired));
-        assert_eq!(saml_request_id(&c, "nope"), Err(FlowError::Expired));
+        assert_ne!(saml_request_id(&c, p, &tampered).ok(), Some(id));
+        for past in [
+            format!("{}.{}", Utc::now().timestamp() - 1, "a".repeat(43)),
+            format!("2.{}.{}", Utc::now().timestamp() - 1, "a".repeat(43)),
+        ] {
+            assert_eq!(saml_request_id(&c, p, &past), Err(FlowError::Expired));
+        }
+        assert_eq!(saml_request_id(&c, p, "nope"), Err(FlowError::Expired));
+        assert_eq!(
+            saml_request_id(&c, p, &"9".repeat(81)),
+            Err(FlowError::Expired)
+        );
+    }
+
+    #[test]
+    fn legacy_relay_states_keep_working_until_they_expire() {
+        // A version-1 RelayState issued just before an upgrade.
+        let c = config(false);
+        let legacy = format!("{}.{}", Utc::now().timestamp() + 300, "b".repeat(43));
+        let expected = hex::encode(
+            &c.secret_key
+                .as_ref()
+                .unwrap()
+                .mac(SAML_REQUEST_ID_CONTEXT, legacy.as_bytes())[..16],
+        );
+        assert_eq!(
+            saml_request_id(&c, Uuid::now_v7(), &legacy).unwrap(),
+            format!("id-{expected}")
+        );
+    }
+
+    #[test]
+    fn starting_a_login_prunes_the_oldest_flow_cookies() {
+        let c = config(false);
+        // Five earlier flows in the browser, oldest first.
+        let mut cookies = Vec::new();
+        for i in 0..5 {
+            let state = format!("s{i}");
+            let mut cookie = seal_flow(&c, &new_flow(&state)).unwrap();
+            // Re-seal with staggered expiries so the order is known.
+            let flow = FlowState {
+                provider_id: Uuid::nil(),
+                state: state.clone(),
+                nonce: None,
+                pkce_verifier: None,
+                return_to: "/".into(),
+                expires: Utc::now().timestamp() + i64::from(i),
+            };
+            let sealed = c
+                .secret_key
+                .as_ref()
+                .unwrap()
+                .seal(SEAL_AAD, &serde_json::to_vec(&flow).unwrap());
+            cookie.set_value(URL_SAFE_NO_PAD.encode(sealed));
+            cookies.push(cookie);
+        }
+        let header = cookies
+            .iter()
+            .map(|c| format!("{}={}", c.name(), c.value()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut h = HeaderMap::new();
+        h.insert(COOKIE, header.parse().unwrap());
+        let out = start(&c, &CookieJar::from_headers(&h), &new_flow("new")).unwrap();
+        assert_eq!(out[0].name(), format!("{COOKIE_PREFIX}{}", tag("new")));
+        let removed: Vec<String> = out[1..].iter().map(|c| c.name().to_owned()).collect();
+        // Keep the 3 newest (s4, s3, s2) plus the new one; drop s1 and s0.
+        let mut expected = vec![
+            format!("{COOKIE_PREFIX}{}", tag("s1")),
+            format!("{COOKIE_PREFIX}{}", tag("s0")),
+        ];
+        let mut got = removed.clone();
+        expected.sort();
+        got.sort();
+        assert_eq!(got, expected);
+        assert!(out[1..].iter().all(|c| c.value().is_empty()));
     }
 }

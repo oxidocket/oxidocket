@@ -91,6 +91,13 @@ pub struct AcsForm {
     pub relay_state: Option<String>,
 }
 
+fn add_all(
+    jar: CookieJar,
+    cookies: Vec<axum_extra::extract::cookie::Cookie<'static>>,
+) -> CookieJar {
+    cookies.into_iter().fold(jar, CookieJar::add)
+}
+
 fn fail(code: &str) -> Response {
     Redirect::to(&format!("{LOGIN_PAGE}?sso_error={code}")).into_response()
 }
@@ -288,6 +295,7 @@ async fn oidc_login(
     let auth = client.authorize();
     let started = flow::start(
         &state.config,
+        &jar,
         &NewFlow {
             provider_id: id,
             state: &auth.state,
@@ -297,7 +305,7 @@ async fn oidc_login(
         },
     );
     match started {
-        Ok(cookie) => Ok((jar.add(cookie), Redirect::to(auth.url.as_str())).into_response()),
+        Ok(cookies) => Ok((add_all(jar, cookies), Redirect::to(auth.url.as_str())).into_response()),
         Err(e) => Ok(fail(e.code())),
     }
 }
@@ -382,7 +390,7 @@ async fn saml_login(
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let provider = sso::enabled_provider(&state.db, id, ProviderKind::Saml).await?;
-    let (relay, request_id) = match flow::saml_relay(&state.config) {
+    let (relay, request_id) = match flow::saml_relay(&state.config, id) {
         Ok(r) => r,
         Err(e) => return Ok(fail(e.code())),
     };
@@ -397,6 +405,7 @@ async fn saml_login(
     };
     let started = flow::start(
         &state.config,
+        &jar,
         &NewFlow {
             provider_id: id,
             state: &relay,
@@ -405,7 +414,7 @@ async fn saml_login(
         },
     );
     match started {
-        Ok(cookie) => Ok((jar.add(cookie), Redirect::to(url.as_str())).into_response()),
+        Ok(cookies) => Ok((add_all(jar, cookies), Redirect::to(url.as_str())).into_response()),
         Err(e) => Ok(fail(e.code())),
     }
 }
@@ -431,7 +440,7 @@ async fn saml_acs(
     };
     // The request ID is derived from the RelayState (which carries its
     // expiry), so the ACS needs no server-side flow state.
-    let request_id = match flow::saml_request_id(&state.config, relay) {
+    let request_id = match flow::saml_request_id(&state.config, id, relay) {
         Ok(r) => r,
         Err(e) => return Ok(fail(e.code())),
     };
