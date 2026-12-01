@@ -633,15 +633,17 @@ pub async fn create(
     };
     // Guards (e.g. hard WIP limits) decide under the project lock taken by
     // the key allocation above.
-    if hooks::active(conn, project_id).await? {
-        let ctx = hooks::GuardContext {
-            project_id,
-            before: None,
-            after: &proposed,
-            guards: hooks::Guards::On,
-        };
-        hooks::check(conn, ctx).await?;
-    }
+    let ctx = hooks::GuardContext {
+        project_id,
+        before: None,
+        after: &proposed,
+        guards: hooks::Guards::On,
+    };
+    let pending = if hooks::active(conn, project_id).await? {
+        Some(hooks::check(conn, ctx).await?)
+    } else {
+        None
+    };
     let rank = next_rank(conn, events, project_id).await?;
     insert_record(
         conn,
@@ -667,6 +669,9 @@ pub async fn create(
         },
     )
     .await?;
+    if let Some(pending) = pending {
+        hooks::check_written(conn, ctx, pending).await?;
+    }
 
     watchers::add_silently(conn, id, actor).await?;
     if let Some(assignee) = new.assignee_id {
@@ -962,18 +967,17 @@ pub async fn apply(
     // need the project lock, so take it before the issue row.
     // So do changes an active guard looks at: it decides under this lock.
     // Projects without active guards (e.g. no hard WIP limit) skip both.
+    // Guards that judge any field (`hooks::watches_any_field`) see every change.
     let hierarchy = changes.rank.is_some() || changes.parent.is_some() || changes.type_id.is_some();
-    let mut guarded = false;
-    if hierarchy || changes.touches_guarded_fields() {
-        let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
-            .bind(issue_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| ApiError::not_found("issue"))?;
-        guarded = changes.touches_guarded_fields() && hooks::active(conn, project_id).await?;
-        if hierarchy || guarded {
-            lock_project(conn, project_id).await?;
-        }
+    let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+        .bind(issue_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("issue"))?;
+    let guarded = hooks::active(conn, project_id).await?
+        && (changes.touches_guarded_fields() || hooks::watches_any_field(conn, project_id).await?);
+    if hierarchy || guarded {
+        lock_project(conn, project_id).await?;
     }
     let before = get_for_update(conn, issue_id).await?;
     if changes
@@ -999,15 +1003,17 @@ pub async fn apply(
         labels: v.labels.clone(),
         parent_id: v.parent_id,
     };
-    if guarded && proposed != hooks::ProposedValues::of(&before) {
-        let ctx = hooks::GuardContext {
-            project_id: before.project_id,
-            before: Some(&before),
-            after: &proposed,
-            guards: enforce.guards,
-        };
-        hooks::check(conn, ctx).await?;
-    }
+    let ctx = hooks::GuardContext {
+        project_id: before.project_id,
+        before: Some(&before),
+        after: &proposed,
+        guards: enforce.guards,
+    };
+    let pending = if guarded {
+        Some(hooks::check(conn, ctx).await?)
+    } else {
+        None
+    };
 
     sqlx::query(
         "UPDATE issues SET
@@ -1039,6 +1045,9 @@ pub async fn apply(
     .map_err(reference_error)?;
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
+    }
+    if let Some(pending) = pending {
+        hooks::check_written(conn, ctx, pending).await?;
     }
 
     let after = get(&mut *conn, issue_id).await?;

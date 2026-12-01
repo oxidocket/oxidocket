@@ -1398,7 +1398,7 @@ async fn search_responses_carry_warnings_and_reject_nul(pool: PgPool) {
         "cursor_pos",
     );
     // JQL-style functions without parentheses get the friendly message.
-    let res = search(&app, &t.member, "sprint in openSprints()").await;
+    let res = search(&app, &t.member, "issue in linkedIssues(OXI-1)").await;
     assert_invalid(&res, "oql");
     assert!(
         res.json["oql_error"]["message"]
@@ -1451,6 +1451,776 @@ async fn quick_search_keeps_an_old_exact_match_among_many_newer_ones(pool: PgPoo
         res.text()
     );
     assert_eq!(res.json["issues"][0]["matched"], "summary");
+}
+
+// ------------------------------------------------------------------- agile
+
+async fn board(app: &TestApp, user: &TestUser, key: &str, body: Value) -> String {
+    let res = app
+        .post(&format!("/api/v1/projects/{key}/boards"))
+        .token(user)
+        .json(body)
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json["id"].as_str().expect("id").to_owned()
+}
+
+async fn new_sprint(app: &TestApp, user: &TestUser, board: &str, name: &str) -> String {
+    let res = app
+        .post(&format!("/api/v1/boards/{board}/sprints"))
+        .token(user)
+        .json(json!({ "name": name }))
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json["id"].as_str().expect("id").to_owned()
+}
+
+async fn sprint_post(app: &TestApp, user: &TestUser, path: String, body: Value) {
+    let res = app.post(&path).token(user).json(body).send().await;
+    assert!(res.status.is_success(), "{path}: {}", res.text());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sprint_fields_and_functions(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let b = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Team", "kind": "scrum" }),
+    )
+    .await;
+    let one = new_sprint(&app, &t.admin, &b, "Alpha").await;
+    let two = new_sprint(&app, &t.admin, &b, "Beta").await;
+    sprint_post(
+        &app,
+        &t.member,
+        format!("/api/v1/sprints/{one}/issues"),
+        json!({ "issues": ["OXI-1", "OXI-2"] }),
+    )
+    .await;
+    sprint_post(
+        &app,
+        &t.member,
+        format!("/api/v1/sprints/{two}/issues"),
+        json!({ "issues": ["OXI-4"] }),
+    )
+    .await;
+    sprint_post(
+        &app,
+        &t.admin,
+        format!("/api/v1/sprints/{one}/start"),
+        json!({ "end_date": "2099-01-14" }),
+    )
+    .await;
+    let m = &t.member;
+    assert_eq!(
+        sorted(&app, m, "sprint = currentSprint()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint in currentSprint()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN openSprints()").await,
+        ks(&["OXI-1", "OXI-2", "OXI-4"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN futureSprints()").await,
+        ks(&["OXI-4"])
+    );
+    assert_eq!(sorted(&app, m, "sprint = beta").await, ks(&["OXI-4"]));
+    assert_eq!(
+        sorted(&app, m, &format!("sprint = {one}")).await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IS EMPTY").await,
+        ks(&["OXI-3", "OXI-5"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN closedSprints()").await,
+        Vec::<String>::new()
+    );
+    // Completing keeps the issues findable by the closed sprint.
+    sprint_post(
+        &app,
+        &t.admin,
+        format!("/api/v1/sprints/{one}/complete"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        sorted(&app, m, "sprint IN closedSprints()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint = Alpha").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    // Helpful errors; outsiders see nothing; autocomplete offers sprints.
+    let res = search(&app, m, "key IN currentSprint()").await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("only be used with `sprint`")
+    );
+    assert_eq!(
+        found(
+            &app,
+            &t.outsider,
+            "sprint IN openSprints() OR sprint = Alpha"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    let s = app
+        .get("/api/v1/search/suggest?oql=sprint%20%3D%20")
+        .token(m)
+        .send()
+        .await;
+    let labels: Vec<&str> = s.json["suggestions"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|x| x["label"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        labels.contains(&"currentSprint()") && labels.contains(&"Beta"),
+        "{labels:?}"
+    );
+    let s = app
+        .get("/api/v1/search/suggest?oql=sprint%20%3D%20")
+        .token(&t.outsider)
+        .send()
+        .await;
+    assert!(!s.text().contains("Beta"), "{}", s.text());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn boards_filter_by_oql_as_the_viewer(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let cards = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v["columns"]
+            .as_array()
+            .expect("columns")
+            .iter()
+            .flat_map(|c| c["lanes"].as_array().expect("lanes").clone())
+            .flat_map(|l| l["cards"].as_array().expect("cards").clone())
+            .map(|c| c["key"].as_str().expect("key").to_owned())
+            .collect();
+        k.sort();
+        k
+    };
+    let view = |u: &TestUser, b: &str| {
+        let url = format!("/api/v1/boards/{b}/view");
+        let app = &app;
+        let u = u.clone();
+        async move { app.get(&url).token(&u).send().await }
+    };
+    let labelled = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Auth", "kind": "kanban", "filter_oql": "label = auth" }),
+    )
+    .await;
+    let v = view(&t.viewer, &labelled).await;
+    v.assert_status(200);
+    assert_eq!(v.json["filter_applied"], true);
+    assert_eq!(cards(&v.json), ks(&["OXI-1", "OXI-2"]));
+    // me() is whoever looks at the board.
+    let mine = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Mine", "kind": "kanban", "filter_oql": "assignee = me()" }),
+    )
+    .await;
+    assert_eq!(cards(&view(&t.member, &mine).await.json), ks(&["OXI-1"]));
+    assert_eq!(cards(&view(&t.admin, &mine).await.json), ks(&["OXI-4"]));
+    // A board's OQL cannot reach into other projects.
+    create_project(&app, &t.admin, "ZZZ").await;
+    issue(&app, &t.admin, "ZZZ", "Login elsewhere").await;
+    let cross = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "X", "kind": "kanban", "filter_oql": "project = ZZZ OR summary ~ login" }),
+    )
+    .await;
+    assert_eq!(
+        cards(&view(&t.admin, &cross).await.json),
+        ks(&["OXI-1", "OXI-2"])
+    );
+    // OQL is checked on save (see board_oql_is_validated_on_save); OQL that
+    // became invalid later (e.g. stored before search was available) makes
+    // the view a 422 on filter_oql.
+    let stale = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Stale", "kind": "kanban", "filter_oql": "status = Done" }),
+    )
+    .await;
+    sqlx::query("UPDATE boards SET filter_oql = 'stauts = Done' WHERE id = $1::uuid")
+        .bind(&stale)
+        .execute(app.db())
+        .await
+        .expect("stale");
+    assert_invalid(&view(&t.member, &stale).await, "filter_oql");
+}
+
+/// The board's columns with a hard `max` on the named one.
+fn hard_columns(board: &Value, name: &str, max: i64) -> Value {
+    json!(
+        board["columns"]
+            .as_array()
+            .expect("columns")
+            .iter()
+            .map(
+                |c| json!({ "id": c["id"], "name": c["name"], "status_ids": c["status_ids"],
+                             "max_wip": if c["name"] == name { json!(max) } else { Value::Null },
+                             "enforce": "hard" })
+            )
+            .collect::<Vec<_>>()
+    )
+}
+
+async fn board_json(app: &TestApp, user: &TestUser, id: &str) -> Value {
+    let res = app
+        .get(&format!("/api/v1/boards/{id}"))
+        .token(user)
+        .send()
+        .await;
+    res.assert_status(200);
+    res.json.clone()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_on_an_oql_board_counts_only_its_cards(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let doing = status_id(&app, &t.admin, "OXI", "In Progress").await;
+    let todo = status_id(&app, &t.admin, "OXI", "To Do").await;
+    // The validator's repro: a "wip oql" board scoped to `label = wiptest`
+    // with a hard limit of 1 in "In Progress".
+    let b = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "wip oql", "kind": "kanban", "filter_oql": "label = wiptest" }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(&app, &t.admin, &b).await, "In Progress", 1);
+    app.put(&format!("/api/v1/boards/{b}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols }))
+        .send()
+        .await
+        .assert_status(200);
+    let patch = |key: &str, body: Value| {
+        let url = format!("/api/v1/issues/{key}");
+        let app = &app;
+        let m = t.member.clone();
+        async move { app.patch(&url).token(&m).json(body).send().await }
+    };
+    // OXI-2 is already in progress but not on the board: nothing counts yet.
+    patch(
+        "OXI-1",
+        json!({ "labels": ["wiptest"], "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    // Issues off the board move freely, though the board's column is full.
+    patch("OXI-3", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    patch("OXI-5", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    // A second board card cannot enter the full column...
+    patch("OXI-4", json!({ "labels": ["wiptest"] }))
+        .await
+        .assert_status(200);
+    patch("OXI-4", json!({ "status_id": doing }))
+        .await
+        .assert_status(409);
+    // ...nor can an issue already in progress join the board by its new label.
+    patch("OXI-5", json!({ "add_labels": ["wiptest"] }))
+        .await
+        .assert_status(409);
+    // Freeing the slot lets it in; the view counts the same cards.
+    patch("OXI-1", json!({ "status_id": todo }))
+        .await
+        .assert_status(200);
+    patch("OXI-5", json!({ "add_labels": ["wiptest"] }))
+        .await
+        .assert_status(200);
+    let v = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    v.assert_status(200);
+    let col = v.json["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|c| c["name"] == "In Progress")
+        .expect("col")
+        .clone();
+    assert_eq!(col["count"], 1, "{col}");
+}
+
+/// A kanban board scoped by `oql` with a hard limit of 1 on "In Progress".
+async fn hard_board(app: &TestApp, t: &work_support::Team, name: &str, oql: &str) -> String {
+    let b = board(
+        app,
+        &t.admin,
+        "OXI",
+        json!({ "name": name, "kind": "kanban", "filter_oql": oql }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(app, &t.admin, &b).await, "In Progress", 1);
+    app.put(&format!("/api/v1/boards/{b}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols }))
+        .send()
+        .await
+        .assert_status(200);
+    b
+}
+
+fn column_count(view: &Value, name: &str) -> Value {
+    view["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|c| c["name"] == name)
+        .expect("column")["count"]
+        .clone()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_judges_the_written_issue_whatever_the_fields(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let doing = status_id(&app, &t.admin, "OXI", "In Progress").await;
+    let todo = status_id(&app, &t.admin, "OXI", "To Do").await;
+    let patch = |key: &str, body: Value| {
+        let url = format!("/api/v1/issues/{key}");
+        let app = &app;
+        let m = t.member.clone();
+        async move { app.patch(&url).token(&m).json(body).send().await }
+    };
+    // The validator's repro: fields the proposed values do not carry.
+    let b = hard_board(
+        &app,
+        &t,
+        "wip est",
+        "project = OXI AND estimate >= 50 AND summary ~ zzwip",
+    )
+    .await;
+    patch(
+        "OXI-1",
+        json!({ "estimate": 99, "summary": "zzwip one", "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    // Estimate, summary and status together.
+    let res = patch(
+        "OXI-3",
+        json!({ "status_id": doing, "estimate": 99, "summary": "zzwip two" }),
+    )
+    .await;
+    res.assert_status(409);
+    assert!(res.text().contains("wip est"), "{}", res.text());
+    // Created straight into the full column.
+    let res = app
+        .post("/api/v1/projects/OXI/issues")
+        .token(&t.member)
+        .json(json!({ "summary": "zzwip three", "estimate": 99, "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
+    // Summary only: an issue already in progress joins the board by its text.
+    patch("OXI-4", json!({ "status_id": doing, "estimate": 99 }))
+        .await
+        .assert_status(200);
+    patch("OXI-4", json!({ "summary": "zzwip four" }))
+        .await
+        .assert_status(409);
+    // Bulk: all or nothing.
+    patch("OXI-1", json!({ "status_id": todo }))
+        .await
+        .assert_status(200);
+    patch("OXI-5", json!({ "estimate": 99, "summary": "zzwip five" }))
+        .await
+        .assert_status(200);
+    let res = app
+        .post("/api/v1/projects/OXI/issues/bulk-update")
+        .token(&t.member)
+        .json(json!({ "issues": ["OXI-1", "OXI-5"], "changes": { "status_id": doing } }))
+        .send()
+        .await;
+    res.assert_status(409);
+    let v = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(
+        column_count(&v.json, "In Progress"),
+        0,
+        "nothing was half-applied"
+    );
+    // Rejected changes left no trace; allowed ones still work.
+    let oxi3 = app
+        .get("/api/v1/issues/OXI-3")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_ne!(oxi3.json["summary"], "zzwip two");
+    patch("OXI-5", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    // Due date only, on a second board.
+    let due = hard_board(&app, &t, "wip due", "due IS NOT EMPTY AND label = duewip").await;
+    patch(
+        "OXI-2",
+        json!({ "labels": ["duewip"], "due_date": "2027-01-01" }),
+    )
+    .await
+    .assert_status(200);
+    patch("OXI-3", json!({ "labels": ["duewip"], "status_id": doing }))
+        .await
+        .assert_status(200);
+    patch("OXI-3", json!({ "due_date": "2027-02-01" }))
+        .await
+        .assert_status(409);
+    let v = app
+        .get(&format!("/api/v1/boards/{due}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(column_count(&v.json, "In Progress"), 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_oql_has_a_stricter_budget_and_fails_cleanly(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let doing = status_id(&app, &t.admin, "OXI", "In Progress").await;
+    // Fine for a search (and a soft board), too costly for a hard limit.
+    let costly = "text ~ alpha OR text ~ beta";
+    let soft = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Costly", "kind": "kanban", "filter_oql": costly }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(&app, &t.admin, &soft).await, "In Progress", 1);
+    let res = app
+        .put(&format!("/api/v1/boards/{soft}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols.clone() }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(
+        res.text()
+            .contains("hard WIP limits allow OQL costing at most"),
+        "{}",
+        res.text()
+    );
+    let res = app
+        .post("/api/v1/projects/OXI/boards")
+        .token(&t.admin)
+        .json(json!({ "name": "Costly hard", "kind": "kanban", "filter_oql": costly, "columns": cols }))
+        .send()
+        .await;
+    assert_invalid(&res, "filter_oql");
+    // A filter that cannot be checked (here: stored over the budget, as an
+    // older version could) refuses changes with a clear 409, not a 422 about
+    // the issue.
+    let b = hard_board(&app, &t, "Slow board", "label = slow").await;
+    sqlx::query("UPDATE boards SET filter_oql = $2 WHERE id = $1::uuid")
+        .bind(&b)
+        .bind(costly)
+        .execute(app.db())
+        .await
+        .expect("stale");
+    let res = app
+        .patch("/api/v1/issues/OXI-1")
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "wip_check_unavailable", "{}", res.text());
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Slow board")
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn board_oql_is_validated_on_save(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let create = |body: Value| {
+        let app = &app;
+        let a = t.admin.clone();
+        async move {
+            app.post("/api/v1/projects/OXI/boards")
+                .token(&a)
+                .json(body)
+                .send()
+                .await
+        }
+    };
+    let res =
+        create(json!({ "name": "Bad", "kind": "kanban", "filter_oql": "stauts = Done" })).await;
+    assert_invalid(&res, "filter_oql");
+    assert_eq!(res.json["oql_error"]["hint"], "did you mean `status`?");
+    let heavy = (1..=40)
+        .map(|n| format!("label ~ x{n}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let res = create(json!({ "name": "Costly", "kind": "kanban", "filter_oql": heavy })).await;
+    assert_invalid(&res, "filter_oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("too expensive")
+    );
+    // Viewer-dependent OQL and hard limits do not mix.
+    let mine = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Mine", "kind": "kanban", "filter_oql": "assignee = me()" }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(&app, &t.admin, &mine).await, "In Progress", 3);
+    let res = app
+        .put(&format!("/api/v1/boards/{mine}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(
+        res.text().contains("depends on who looks"),
+        "{}",
+        res.text()
+    );
+    let plain = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Plain", "kind": "kanban" }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(&app, &t.admin, &plain).await, "In Progress", 3);
+    app.put(&format!("/api/v1/boards/{plain}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols.clone() }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = app
+        .patch(&format!("/api/v1/boards/{plain}"))
+        .token(&t.admin)
+        .json(json!({ "filter_oql": "reporter = currentUser()" }))
+        .send()
+        .await;
+    assert_invalid(&res, "filter_oql");
+    assert!(res.text().contains("depends on who looks"));
+    app.patch(&format!("/api/v1/boards/{plain}"))
+        .token(&t.admin)
+        .json(json!({ "filter_oql": "label = auth" }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = create(json!({ "name": "Hard mine", "kind": "kanban", "filter_oql": "watcher = me()", "columns": cols })).await;
+    assert_invalid(&res, "filter_oql");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_refuses_oql_on_related_data(pool: PgPool) {
+    // The validator's repros: adding a comment, a watcher or a sprint puts an
+    // issue on the board without changing the issue, so no WIP check sees it.
+    // Such filters are refused on hard-limited boards when configured.
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    for oql in [
+        "comment ~ zzhot",
+        "watcher = oxi_viewer",
+        "sprint = currentSprint()",
+        "label = x AND (comments ~ hot OR sprint IN openSprints())",
+    ] {
+        // Soft limits are fine.
+        let b = board(
+            &app,
+            &t.admin,
+            "OXI",
+            json!({ "name": "Related", "kind": "kanban", "filter_oql": oql }),
+        )
+        .await;
+        let json = board_json(&app, &t.admin, &b).await;
+        let mut soft = hard_columns(&json, "In Progress", 1);
+        for c in soft.as_array_mut().expect("columns") {
+            c["enforce"] = json!("soft");
+        }
+        app.put(&format!("/api/v1/boards/{b}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": soft }))
+            .send()
+            .await
+            .assert_status(200);
+        // Switching a column to hard is a conflict naming the field.
+        let hard = hard_columns(&json, "In Progress", 1);
+        let res = app
+            .put(&format!("/api/v1/boards/{b}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": hard.clone() }))
+            .send()
+            .await;
+        res.assert_status(409);
+        assert!(
+            res.text().contains("outside the issue"),
+            "{oql}: {}",
+            res.text()
+        );
+        // Setting the filter on a hard-limited board, or creating one, is invalid.
+        let plain = board(
+            &app,
+            &t.admin,
+            "OXI",
+            json!({ "name": "Plain", "kind": "kanban" }),
+        )
+        .await;
+        let hard = hard_columns(&board_json(&app, &t.admin, &plain).await, "In Progress", 1);
+        app.put(&format!("/api/v1/boards/{plain}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": hard.clone() }))
+            .send()
+            .await
+            .assert_status(200);
+        let res = app
+            .patch(&format!("/api/v1/boards/{plain}"))
+            .token(&t.admin)
+            .json(json!({ "filter_oql": oql }))
+            .send()
+            .await;
+        assert_invalid(&res, "filter_oql");
+        assert!(
+            res.text().contains("outside the issue"),
+            "{oql}: {}",
+            res.text()
+        );
+        let res = app
+            .post("/api/v1/projects/OXI/boards")
+            .token(&t.admin)
+            .json(json!({ "name": "Hard related", "kind": "kanban", "filter_oql": oql, "columns": hard }))
+            .send()
+            .await;
+        assert_invalid(&res, "filter_oql");
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn oql_board_views_do_not_stall_the_pool(pool: PgPool) {
+    // A small pool that gives up quickly: a view holding a connection while
+    // waiting for the evaluator's would exhaust it and time out others.
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("pool");
+    let app = TestApp::new(small);
+    let t = fixture(&app).await;
+    let b = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Q", "kind": "kanban", "filter_oql": "text ~ login OR label = ui" }),
+    )
+    .await;
+    let users: Vec<TestUser> = vec![t.admin.clone(), t.member.clone(), t.viewer.clone()];
+    let url = format!("/api/v1/boards/{b}/view");
+    let views = (0..24).map(|n| {
+        let app = &app;
+        let u = users[n % users.len()].clone();
+        let url = url.clone();
+        async move { app.get(&url).token(&u).send().await.status.as_u16() }
+    });
+    let me = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        let res = app.get("/api/v1/me").token(&t.outsider).send().await;
+        (res.status.as_u16(), started.elapsed())
+    };
+    let (codes, (me_code, me_time)) = tokio::join!(futures_util::future::join_all(views), me);
+    assert!(codes.iter().all(|c| *c == 200 || *c == 429), "{codes:?}");
+    assert!(codes.contains(&200));
+    assert_eq!(me_code, 200);
+    assert!(me_time < std::time::Duration::from_secs(1), "{me_time:?}");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn oql_board_scopes_are_capped_in_rank_order(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "AAA").await;
+    seed(&app, 10_001).await;
+    let b = board(
+        &app,
+        &t.admin,
+        "AAA",
+        json!({ "name": "All", "kind": "kanban", "filter_oql": "text ~ when" }),
+    )
+    .await;
+    let v = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.member)
+        .send()
+        .await;
+    v.assert_status(200);
+    assert_eq!(v.json["truncated"], true);
+    // (A kanban board also hides long-done cards, so it shows fewer.)
+    assert!(
+        v.json["total"].as_i64().unwrap_or(0) <= 10_000,
+        "{}",
+        v.json["total"]
+    );
+    let narrow = board(
+        &app,
+        &t.admin,
+        "AAA",
+        json!({ "name": "Few", "kind": "kanban", "filter_oql": "key = AAA-1" }),
+    )
+    .await;
+    let v = app
+        .get(&format!("/api/v1/boards/{narrow}/view"))
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(v.json["truncated"], false);
+    assert_eq!(v.json["total"], 1);
 }
 
 /// The generic plan (`EXPLAIN (GENERIC_PLAN)`) of `text` on `conn` (Postgres 16+).

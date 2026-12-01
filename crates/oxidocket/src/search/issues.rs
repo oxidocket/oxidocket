@@ -76,6 +76,7 @@ pub fn bind_all<'q>(
             Param::Timestamp(v) => q.bind(*v),
             Param::Date(v) => q.bind(*v),
             Param::UuidArray(v) => q.bind(v.as_slice()),
+            Param::TextArray(v) => q.bind(v.as_slice()),
         };
     }
     q

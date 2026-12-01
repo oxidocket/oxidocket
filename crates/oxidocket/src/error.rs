@@ -24,6 +24,9 @@ pub enum ApiError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 with its own problem `type` (e.g. `wip_check_unavailable`).
+    #[error("{1}")]
+    ConflictOf(&'static str, String),
     #[error("{0}")]
     BadRequest(String),
     /// Field-level validation failures: field name -> messages.
@@ -65,7 +68,9 @@ impl ApiError {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::IdentityChanged => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::ConflictOf(..) | Self::IdentityChanged => {
+                StatusCode::CONFLICT
+            }
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -80,6 +85,7 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::ConflictOf(kind, _) => kind,
             Self::IdentityChanged => "identity_changed",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
