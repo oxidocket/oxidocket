@@ -1,9 +1,9 @@
-//! Jira REST API search responses (API v2: wiki markup bodies).
+//! Jira REST API search responses (API v2 wiki markup or v3 ADF bodies).
 
 use serde_json::Value;
 
-use super::{JiraChange, JiraComment, JiraIssue, JiraLink, JiraUser, parse_date, parse_time};
-use crate::portability::format::FormatError;
+use super::{Body, Ctx, JiraChange, JiraComment, JiraIssue, JiraLink, JiraUser, adf};
+use crate::portability::format::{FormatError, clip};
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned).filter(|x| !x.is_empty())
@@ -21,6 +21,15 @@ fn user(v: &Value) -> Option<JiraUser> {
             .or_else(|| s(&v["key"])),
     };
     (u.email.is_some() || u.display_name.is_some() || u.account.is_some()).then_some(u)
+}
+
+/// A rich-text field: wiki markup (v2) or an ADF document (v3).
+fn body(v: &Value) -> Body {
+    if adf::is_adf(v) {
+        Body::Adf(v.clone())
+    } else {
+        Body::Wiki(s(v).unwrap_or_default())
+    }
 }
 
 /// The custom field id whose display name (from `names`) is one of `wanted`.
@@ -45,9 +54,13 @@ fn pages(root: &Value) -> Vec<&Value> {
     }
 }
 
-pub fn parse(bytes: &[u8]) -> Result<Vec<JiraIssue>, FormatError> {
-    let root: Value = serde_json::from_slice(bytes)
-        .map_err(|e| FormatError::new(format!("the Jira export is not valid JSON: {e}")))?;
+pub fn parse(bytes: &[u8], ctx: &mut Ctx<'_>) -> Result<Vec<JiraIssue>, FormatError> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| {
+        FormatError::new(format!(
+            "the Jira export is not valid JSON: {}",
+            clip(&e.to_string())
+        ))
+    })?;
     let mut out = Vec::new();
     for page in pages(&root) {
         let names = &page["names"];
@@ -63,23 +76,26 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<JiraIssue>, FormatError> {
                 })?,
         };
         for raw in issues {
-            out.push(issue(raw, names)?);
+            out.push(issue(raw, names, ctx)?);
         }
     }
     Ok(out)
 }
 
-#[allow(clippy::too_many_lines)] // one linear mapping, clearer in one place
-fn issue(raw: &Value, names: &Value) -> Result<JiraIssue, FormatError> {
+#[allow(clippy::too_many_lines)] // one field after another
+fn issue(raw: &Value, names: &Value, ctx: &mut Ctx<'_>) -> Result<JiraIssue, FormatError> {
     let key = s(&raw["key"]).ok_or_else(|| FormatError::new("a Jira issue has no key"))?;
     let f = &raw["fields"];
-    let time = |v: &Value, what: &str| -> Result<_, FormatError> {
-        s(v).and_then(|t| parse_time(&t))
-            .ok_or_else(|| FormatError::new(format!("{key}: missing or unreadable {what} time")))
-    };
-    let created = time(&f["created"], "created")?;
-    let updated = s(&f["updated"])
-        .and_then(|t| parse_time(&t))
+    let created = ctx
+        .time(&key, "created", f["created"].as_str())
+        .ok_or_else(|| {
+            FormatError::new(format!(
+                "{key}: missing or unreadable created time {:?} (set date_format/locale)",
+                clip(f["created"].as_str().unwrap_or_default())
+            ))
+        })?;
+    let updated = ctx
+        .time(&key, "updated", f["updated"].as_str())
         .unwrap_or(created);
     let custom = |wanted: &[&str]| field_named(names, wanted).map(|id| &f[id]);
 
@@ -107,48 +123,50 @@ fn issue(raw: &Value, names: &Value) -> Result<JiraIssue, FormatError> {
             }
         })
         .collect();
-    let comments = f["comment"]["comments"]
+    let mut comments = Vec::new();
+    for c in f["comment"]["comments"].as_array().into_iter().flatten() {
+        let Some(created) = ctx.time(&key, "comment created", c["created"].as_str()) else {
+            if c["created"].as_str().is_none() {
+                ctx.dropped(&key, "a comment without a date");
+            }
+            continue;
+        };
+        comments.push(JiraComment {
+            author: user(&c["author"]),
+            body: body(&c["body"]),
+            created,
+            updated: ctx
+                .time(&key, "comment updated", c["updated"].as_str())
+                .unwrap_or(created),
+        });
+    }
+    let mut changes = Vec::new();
+    for h in raw["changelog"]["histories"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|c| {
-            let created = s(&c["created"]).and_then(|t| parse_time(&t))?;
-            Some(JiraComment {
-                author: user(&c["author"]),
-                body: s(&c["body"]).unwrap_or_default(),
-                created,
-                updated: s(&c["updated"])
-                    .and_then(|t| parse_time(&t))
-                    .unwrap_or(created),
-            })
-        })
-        .collect();
-    let changes = raw["changelog"]["histories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|h| {
-            let at = s(&h["created"]).and_then(|t| parse_time(&t));
-            let author = user(&h["author"]);
-            h["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(move |item| {
-                    let field = s(&item["field"])?.to_lowercase();
-                    if !matches!(field.as_str(), "status" | "priority" | "summary") {
-                        return None;
-                    }
-                    Some(JiraChange {
-                        author: author.clone(),
-                        at: at?,
-                        field,
-                        from: s(&item["fromString"]),
-                        to: s(&item["toString"]),
-                    })
-                })
-        })
-        .collect();
+    {
+        let author = user(&h["author"]);
+        let at = ctx.time(&key, "history entry", h["created"].as_str());
+        for item in h["items"].as_array().into_iter().flatten() {
+            let Some(field) = s(&item["field"]).map(|f| f.to_lowercase()) else {
+                continue;
+            };
+            if !matches!(field.as_str(), "status" | "priority" | "summary") {
+                continue;
+            }
+            let Some(at) = at else { continue };
+            changes.push(JiraChange {
+                author: author.clone(),
+                at,
+                field,
+                from: s(&item["fromString"]),
+                to: s(&item["toString"]),
+            });
+        }
+    }
+    let due = ctx.date(&key, "due date", f["duedate"].as_str());
+    let resolved = ctx.time(&key, "resolution date", f["resolutiondate"].as_str());
 
     Ok(JiraIssue {
         project_key: s(&f["project"]["key"])
@@ -156,7 +174,7 @@ fn issue(raw: &Value, names: &Value) -> Result<JiraIssue, FormatError> {
             .unwrap_or_default(),
         project_name: s(&f["project"]["name"]),
         summary: s(&f["summary"]).unwrap_or_default(),
-        description: s(&f["description"]).unwrap_or_default(),
+        description: body(&f["description"]),
         type_name: s(&f["issuetype"]["name"]).unwrap_or_else(|| "Task".into()),
         subtask: f["issuetype"]["subtask"].as_bool().unwrap_or(false),
         hierarchy_level: f["issuetype"]["hierarchyLevel"].as_i64(),
@@ -173,8 +191,8 @@ fn issue(raw: &Value, names: &Value) -> Result<JiraIssue, FormatError> {
             .collect(),
         created,
         updated,
-        resolved: s(&f["resolutiondate"]).and_then(|t| parse_time(&t)),
-        due: s(&f["duedate"]).and_then(|d| parse_date(&d)),
+        resolved,
+        due,
         parent_key,
         links,
         comments,

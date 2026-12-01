@@ -2,40 +2,44 @@
 //! then goes through the normal dry run and apply.
 //!
 //! Accepted inputs:
-//! * **JSON**: the Jira REST API search response
-//!   (`GET /rest/api/2/search?jql=project=KEY&fields=*all&expand=names,changelog`),
-//!   one page or an array of pages (or a bare array of issues). API v2 returns
-//!   descriptions and comments as wiki markup, which is converted to Markdown.
+//! * **JSON**: the Jira REST API search response (Cloud
+//!   `/rest/api/2/search/jql`, Server/DC `/rest/api/2/search`, with
+//!   `fields=*all&expand=names,changelog`), one page or an array of pages (or
+//!   a bare array of issues). Bodies in wiki markup (API v2) and Atlassian
+//!   Document Format (API v3) are both converted to Markdown.
 //! * **CSV**: Jira's "Export Excel CSV (all fields)". Repeated headers
 //!   (`Labels`, `Comment`, link columns) are read by position.
 //!
 //! Mapping: issue types (sub-task level -1, epic level 1), statuses into the
 //! three categories, priorities (Blocker/Critical/Major/Minor/Trivial too),
-//! wiki markup to Markdown, comments, links (blocks, duplicates, everything
-//! else relates), parents and epic links, labels, story points, rank order,
-//! status/priority/summary history (JSON changelog), and users by email
-//! (the CSV has no emails: users are matched by username there).
+//! markup to Markdown (mentions become usernames), comments, links (blocks,
+//! duplicates, everything else relates), parents and epic links, labels,
+//! story points, rank order, status/priority/summary history (JSON
+//! changelog), and people by email first. Everything that cannot be kept is
+//! reported as a warning: nothing is dropped silently.
 
+mod adf;
 mod csv;
 mod json;
 pub mod wiki;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::format::{
-    CommentRecord, Dataset, FormatError, HistoryRecord, IssueRecord, IssueTypeRecord, LinkKind,
-    LinkRecord, MemberRecord, ProjectRecord, StatusRecord, UserRecord,
+use super::{
+    analysis::Finding,
+    format::{
+        CommentRecord, Dataset, FormatError, HistoryRecord, IssueRecord, IssueTypeRecord, LinkKind,
+        LinkRecord, MemberRecord, ProjectRecord, StatusRecord, UserRecord, clip,
+    },
 };
 use crate::{
     auth::authz::ProjectRole,
     work::{issues::Priority, projects::Visibility, rank, statuses::StatusCategory},
 };
-
-pub use self::{csv::parse as parse_csv, json::parse as parse_json};
 
 /// A person as Jira shows them.
 #[derive(Debug, Clone, Default)]
@@ -46,10 +50,25 @@ pub struct JiraUser {
     pub account: Option<String>,
 }
 
+/// Rich text as Jira sent it.
+#[derive(Debug, Clone)]
+pub enum Body {
+    /// Wiki markup (API v2, CSV).
+    Wiki(String),
+    /// Atlassian Document Format (API v3).
+    Adf(Value),
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::Wiki(String::new())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JiraComment {
     pub author: Option<JiraUser>,
-    pub body: String,
+    pub body: Body,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
 }
@@ -78,8 +97,7 @@ pub struct JiraIssue {
     pub project_key: String,
     pub project_name: Option<String>,
     pub summary: String,
-    /// Wiki markup.
-    pub description: String,
+    pub description: Body,
     pub type_name: String,
     pub subtask: bool,
     pub hierarchy_level: Option<i64>,
@@ -104,33 +122,217 @@ pub struct JiraIssue {
     pub story_points: Option<f64>,
 }
 
-/// Jira timestamps: `2024-05-23T14:47:28.599+0000` (REST), RFC 3339, or the
-/// CSV default `23/May/24 2:47 PM` (read as UTC).
-pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    let s = s.trim();
-    if let Ok(t) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z") {
-        return Some(t.with_timezone(&Utc));
-    }
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    [
-        "%d/%b/%y %I:%M %p",
-        "%d/%b/%Y %I:%M %p",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d %H:%M:%S",
-    ]
-    .iter()
-    .find_map(|f| chrono::NaiveDateTime::parse_from_str(s, f).ok())
-    .map(|t| t.and_utc())
+/// Localized month abbreviations (lower case) -> English, per locale.
+const MONTHS: &[(&str, [&str; 12])] = &[
+    (
+        "de",
+        [
+            "jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez",
+        ],
+    ),
+    (
+        "fr",
+        [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+            "nov.", "déc.",
+        ],
+    ),
+    (
+        "es",
+        [
+            "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
+        ],
+    ),
+    (
+        "it",
+        [
+            "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+        ],
+    ),
+    (
+        "nl",
+        [
+            "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+        ],
+    ),
+    (
+        "pt",
+        [
+            "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+        ],
+    ),
+];
+const ENGLISH: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// How the export writes dates. Recognised without help: the REST format
+/// (`2024-05-23T14:47:28.599+0000`), RFC 3339, ISO `2024-05-23 14:47[:28]`
+/// and Jira's CSV default `23/May/24 2:47 PM` (also with a four-digit year).
+/// Anything else needs `date_format` (a strftime pattern); `locale` maps
+/// month names. Times without a zone are read as UTC.
+#[derive(Debug, Clone, Default)]
+pub struct Dates {
+    format: Option<String>,
+    months: Option<&'static [&'static str; 12]>,
 }
 
-pub fn parse_date(s: &str) -> Option<NaiveDate> {
-    let s = s.trim();
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .ok()
-        .or_else(|| NaiveDate::parse_from_str(s, "%d/%b/%y").ok())
-        .or_else(|| parse_time(s).map(|t| t.date_naive()))
+impl Dates {
+    pub fn new(format: Option<&str>, locale: Option<&str>) -> Result<Self, crate::error::ApiError> {
+        let months = match locale.map(|l| l.trim().to_lowercase()) {
+            None => None,
+            Some(l) if l == "en" || l.is_empty() => None,
+            Some(l) => Some(
+                MONTHS
+                    .iter()
+                    .find(|(code, _)| *code == l)
+                    .map(|(_, m)| m)
+                    .ok_or_else(|| {
+                        crate::error::ApiError::invalid(
+                            "locale",
+                            "must be en, de, fr, es, it, nl or pt",
+                        )
+                    })?,
+            ),
+        };
+        if let Some(f) = format
+            && (f.is_empty() || f.len() > 64 || !f.contains('%'))
+        {
+            return Err(crate::error::ApiError::invalid(
+                "date_format",
+                "must be a strftime pattern such as %d.%m.%Y %H:%M",
+            ));
+        }
+        Ok(Self {
+            format: format.map(str::to_owned),
+            months,
+        })
+    }
+
+    fn english(&self, s: &str) -> String {
+        let Some(months) = self.months else {
+            return s.to_owned();
+        };
+        let lower = s.to_lowercase();
+        // Longest names first, so "sept." wins over "sep".
+        let mut order: Vec<usize> = (0..12).collect();
+        order.sort_by_key(|i| std::cmp::Reverse(months[*i].len()));
+        for i in order {
+            if let Some(pos) = lower.find(months[i]) {
+                return format!(
+                    "{}{}{}",
+                    &lower[..pos],
+                    ENGLISH[i],
+                    &lower[pos + months[i].len()..]
+                );
+            }
+        }
+        s.to_owned()
+    }
+
+    pub fn time(&self, s: &str) -> Option<DateTime<Utc>> {
+        let s = self.english(s.trim());
+        if let Some(f) = &self.format {
+            if let Ok(t) = DateTime::parse_from_str(&s, f) {
+                return Some(t.with_timezone(&Utc));
+            }
+            if let Ok(t) = NaiveDateTime::parse_from_str(&s, f) {
+                return Some(t.and_utc());
+            }
+        }
+        if let Ok(t) = DateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f%z") {
+            return Some(t.with_timezone(&Utc));
+        }
+        if let Ok(t) = DateTime::parse_from_rfc3339(&s) {
+            return Some(t.with_timezone(&Utc));
+        }
+        [
+            "%d/%b/%y %I:%M %p",
+            "%d/%b/%Y %I:%M %p",
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+        ]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(&s, f).ok())
+        .map(|t| t.and_utc())
+    }
+
+    pub fn date(&self, s: &str) -> Option<NaiveDate> {
+        let english = self.english(s.trim());
+        let s = english.as_str();
+        self.format
+            .as_deref()
+            .and_then(|f| NaiveDate::parse_from_str(s, f).ok())
+            .or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .or_else(|| NaiveDate::parse_from_str(s, "%d/%b/%y").ok())
+            .or_else(|| NaiveDate::parse_from_str(s, "%d/%b/%Y").ok())
+            .or_else(|| self.time(s).map(|t| t.date_naive()))
+    }
+}
+
+/// Conversion state shared by the parsers: date rules and what was lost.
+pub struct Ctx<'a> {
+    pub dates: &'a Dates,
+    pub warnings: Vec<Finding>,
+}
+
+impl Ctx<'_> {
+    /// Report something that could not be kept.
+    pub fn dropped(&mut self, issue: &str, what: &str) {
+        let mut f = Finding::new("jira_dropped", format!("{}: {}", clip(issue), clip(what)));
+        f.record = Some(clip(issue));
+        self.warnings.push(f);
+    }
+
+    /// Parse a time, reporting an unreadable one.
+    pub fn time(&mut self, issue: &str, field: &str, raw: Option<&str>) -> Option<DateTime<Utc>> {
+        let raw = raw.map(str::trim).filter(|r| !r.is_empty())?;
+        let t = self.dates.time(raw);
+        if t.is_none() {
+            self.dropped(issue, &format!("{field} {raw:?} is not a date this importer understands (set date_format/locale); it was left out"));
+        }
+        t
+    }
+
+    pub fn date(&mut self, issue: &str, field: &str, raw: Option<&str>) -> Option<NaiveDate> {
+        let raw = raw.map(str::trim).filter(|r| !r.is_empty())?;
+        let d = self.dates.date(raw);
+        if d.is_none() {
+            self.dropped(issue, &format!("{field} {raw:?} is not a date this importer understands (set date_format/locale); it was left out"));
+        }
+        d
+    }
+}
+
+/// A converted Jira export.
+pub struct Converted {
+    pub dataset: Dataset,
+    /// `jira_json` or `jira_csv`.
+    pub source: &'static str,
+    pub warnings: Vec<Finding>,
+}
+
+/// Convert a Jira export (JSON or CSV, detected from its first character).
+pub fn convert(bytes: &[u8], dates: &Dates) -> Result<Converted, crate::error::ApiError> {
+    let mut ctx = Ctx {
+        dates,
+        warnings: Vec::new(),
+    };
+    let is_json = bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| matches!(b, b'{' | b'['));
+    let issues = if is_json {
+        json::parse(bytes, &mut ctx)?
+    } else {
+        csv::parse(bytes, &mut ctx)?
+    };
+    let dataset = to_dataset(issues, &mut ctx)?;
+    Ok(Converted {
+        dataset,
+        source: if is_json { "jira_json" } else { "jira_csv" },
+        warnings: ctx.warnings,
+    })
 }
 
 fn number_of(key: &str) -> Option<i64> {
@@ -208,6 +410,8 @@ struct People {
     users: Vec<UserRecord>,
     by_key: HashMap<String, Uuid>,
     names: HashSet<String>,
+    /// Account id or name -> username, for mentions.
+    handles: HashMap<String, String>,
 }
 
 impl People {
@@ -247,7 +451,17 @@ impl People {
         base
     }
 
-    fn get(&mut self, u: Option<&JiraUser>) -> Option<Uuid> {
+    /// The id of a registered person.
+    fn lookup(&self, u: Option<&JiraUser>) -> Option<Uuid> {
+        self.by_key.get(&Self::identity(u?)?).copied()
+    }
+
+    /// The username a mention (account id or name) refers to.
+    fn mention(&self, handle: &str) -> Option<String> {
+        self.handles.get(handle).cloned()
+    }
+
+    fn register(&mut self, u: Option<&JiraUser>) -> Option<Uuid> {
         let u = u?;
         let key = Self::identity(u)?;
         if let Some(id) = self.by_key.get(&key) {
@@ -275,19 +489,39 @@ impl People {
                 .clone()
                 .filter(|e| crate::users::email_errors(e).is_empty()),
             avatar_url: None,
-            auth_source: "local".to_owned(),
+            auth_source: None,
             external_id: None,
             account: None,
         });
+        let username = self
+            .users
+            .last()
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        for handle in [&u.account, &u.display_name].into_iter().flatten() {
+            self.handles
+                .entry(handle.clone())
+                .or_insert_with(|| username.clone());
+        }
         self.by_key.insert(key, id);
         Some(id)
     }
 }
 
+/// Rich text to Markdown, with mentions resolved to usernames.
+fn render(body: &Body, people: &People, unknown: &mut BTreeSet<String>) -> String {
+    let mentions = |h: &str| people.mention(h);
+    match body {
+        Body::Wiki(text) => wiki::to_markdown(text, &mentions),
+        Body::Adf(doc) => adf::to_markdown(doc, &mentions, unknown),
+    }
+}
+
 /// Convert parsed Jira issues (one project) into a dataset.
 #[allow(clippy::too_many_lines)]
-pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), FormatError> {
-    let mut warnings = Vec::new();
+pub fn to_dataset(mut issues: Vec<JiraIssue>, ctx: &mut Ctx<'_>) -> Result<Dataset, FormatError> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut unknown_nodes = BTreeSet::new();
     if issues.is_empty() {
         return Err(FormatError::new("the Jira export contains no issues"));
     }
@@ -319,7 +553,19 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
 
     let project_id = Uuid::now_v7();
     let mut ds = Dataset::default();
+    // Everyone first, so mentions in any body resolve to usernames.
     let mut people = People::default();
+    for i in &issues {
+        people.register(i.assignee.as_ref());
+        people.register(i.reporter.as_ref());
+        i.comments.iter().for_each(|c| {
+            people.register(c.author.as_ref());
+        });
+        i.changes.iter().for_each(|c| {
+            people.register(c.author.as_ref());
+        });
+    }
+    let people = people;
 
     // Issue types and statuses in order of first appearance.
     let mut type_ids: BTreeMap<String, (Uuid, i16)> = BTreeMap::new();
@@ -432,15 +678,22 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
         let mut labels: Vec<String> = Vec::new();
         for l in &i.labels {
             let l = l.trim();
-            if !l.is_empty()
-                && l.chars().count() <= 50
-                && !l.contains([',', ' '])
-                && !labels.iter().any(|x| x == l)
-            {
+            if labels.iter().any(|x| x == l) {
+                continue;
+            }
+            if l.is_empty() || l.chars().count() > 50 || l.contains([',', ' ']) {
+                ctx.dropped(
+                    &i.key,
+                    &format!(
+                        "label {l:?} is not valid here (1-50 characters, no spaces or commas)"
+                    ),
+                );
+            } else if labels.len() == 30 {
+                ctx.dropped(&i.key, &format!("label {l:?}: at most 30 labels per issue"));
+            } else {
                 labels.push(l.to_owned());
             }
         }
-        labels.truncate(30);
         let summary = truncate(i.summary.trim(), 255);
         ds.issues.push(IssueRecord {
             id,
@@ -453,10 +706,13 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
             } else {
                 summary
             },
-            description: truncate(&wiki::to_markdown(&i.description), 100_000),
+            description: truncate(
+                &render(&i.description, &people, &mut unknown_nodes),
+                100_000,
+            ),
             priority: priority(i.priority.as_deref()),
-            assignee_id: people.get(i.assignee.as_ref()),
-            reporter_id: people.get(i.reporter.as_ref()),
+            assignee_id: people.lookup(i.assignee.as_ref()),
+            reporter_id: people.lookup(i.reporter.as_ref()),
             labels,
             due_date: i.due,
             estimate: i
@@ -469,14 +725,15 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
             resolved_at: i.resolved.or(done.then_some(i.updated)),
         });
         for c in &i.comments {
-            let body = truncate(wiki::to_markdown(&c.body).trim(), 50_000);
+            let body = truncate(render(&c.body, &people, &mut unknown_nodes).trim(), 50_000);
             if body.is_empty() {
+                ctx.dropped(&i.key, "an empty comment");
                 continue;
             }
             ds.comments.push(CommentRecord {
                 id: Uuid::now_v7(),
                 issue_id: id,
-                author_id: people.get(c.author.as_ref()),
+                author_id: people.lookup(c.author.as_ref()),
                 body,
                 created_at: c.created,
                 updated_at: c.updated.max(c.created),
@@ -521,7 +778,7 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
             };
             ds.history.push(HistoryRecord {
                 issue_id: id,
-                actor_id: people.get(ch.author.as_ref()),
+                actor_id: people.lookup(ch.author.as_ref()),
                 at: ch.at,
                 field: ch.field.clone(),
                 old_value: Some(value(&ch.from)),
@@ -567,7 +824,15 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>) -> Result<(Dataset, Vec<String>), 
         })
         .collect();
     ds.users = people.users;
-    Ok((ds, warnings))
+    if !unknown_nodes.is_empty() {
+        warnings.push(format!(
+            "rich-text elements without a Markdown equivalent were kept as plain text: {}",
+            unknown_nodes.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    ctx.warnings
+        .extend(warnings.into_iter().map(|w| Finding::new("jira_note", w)));
+    Ok(ds)
 }
 
 #[cfg(test)]
@@ -591,14 +856,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_jira_times() {
-        let t = parse_time("2024-05-23T14:47:28.599+0200").unwrap();
+    fn parses_jira_times_in_common_and_configured_formats() {
+        let d = Dates::default();
+        let t = d.time("2024-05-23T14:47:28.599+0200").unwrap();
         assert_eq!(t.to_rfc3339(), "2024-05-23T12:47:28.599+00:00");
         assert_eq!(
-            parse_time("23/May/24 2:47 PM").unwrap().to_rfc3339(),
+            d.time("23/May/24 2:47 PM").unwrap().to_rfc3339(),
             "2024-05-23T14:47:00+00:00"
         );
-        assert_eq!(parse_date("2024-06-01").unwrap().to_string(), "2024-06-01");
-        assert!(parse_time("yesterday").is_none());
+        assert_eq!(d.date("2024-06-01").unwrap().to_string(), "2024-06-01");
+        assert!(d.time("yesterday").is_none());
+        assert!(d.time("23.05.2024 14:47").is_none());
+
+        let de = Dates::new(Some("%d.%m.%Y %H:%M"), Some("de")).unwrap();
+        assert_eq!(
+            de.time("23.05.2024 14:47").unwrap().to_rfc3339(),
+            "2024-05-23T14:47:00+00:00"
+        );
+        assert_eq!(
+            de.time("23/Mär/24 2:47 PM").unwrap().to_rfc3339(),
+            "2024-03-23T14:47:00+00:00"
+        );
+        let fr = Dates::new(None, Some("fr")).unwrap();
+        assert_eq!(fr.date("05/sept./24").unwrap().to_string(), "2024-09-05");
+        assert!(Dates::new(Some("nope"), None).is_err());
+        assert!(Dates::new(None, Some("xx")).is_err());
     }
 }

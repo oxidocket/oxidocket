@@ -3,16 +3,19 @@
 //! See `docs/data-ownership.md` for the user story and
 //! `docs/export-format.md` for the archive format.
 
+use std::{io::Read, pin::Pin};
+
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -28,13 +31,14 @@ use crate::{
     error::{ApiError, ApiResult, Problem},
     portability::{
         EXPORT_JOB, IMPORT_JOB, LIMITS,
-        apply::{self, ImportJob},
-        archive::{self, Archive},
+        analysis::{Analysis, Analyzer},
+        apply::ImportJob,
+        codec::{self, CHUNK},
         export::{self, ExportJob},
-        format::{Includes, Scope, ScopeKind},
+        format::{FormatError, Includes, Scope, ScopeKind},
         jira,
-        plan::{self, ImportOptions, Plan},
-        store::{self, NewArchive, StoredArchive},
+        plan::{self, ImportOptions, Plan, Upload},
+        store::{self, ChannelReader, NewArchive, StoredArchive},
     },
     state::AppState,
     work::access,
@@ -64,20 +68,10 @@ fn started(job_id: Uuid, download: bool) -> (StatusCode, Json<JobStarted>) {
     )
 }
 
-async fn queue_export(
-    state: &AppState,
-    user: &AuthUser,
-    req: ExportJob,
-    project_id: Option<Uuid>,
-) -> ApiResult<Uuid> {
+async fn queue_export(state: &AppState, user: &AuthUser, req: ExportJob) -> ApiResult<Uuid> {
     let mut tx = state.db.begin().await?;
-    let job_id = jobs::enqueue(
-        &mut *tx,
-        EXPORT_JOB,
-        serde_json::to_value(&req).map_err(anyhow::Error::from)?,
-        Some(user.id),
-    )
-    .await?;
+    let payload = serde_json::to_value(&req).map_err(anyhow::Error::from)?;
+    let job_id = jobs::enqueue(&mut *tx, EXPORT_JOB, payload, Some(user.id)).await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -85,9 +79,10 @@ async fn queue_export(
             action: "export.request",
             target_type: "export",
             target_id: job_id.to_string(),
-            project_id,
+            project_id: (req.project_ids.len() == 1).then(|| req.project_ids[0]),
             data: json!({
                 "scope": req.scope.as_str(),
+                "project_ids": req.project_ids,
                 "include_emails": req.include_emails,
                 "include_password_hashes": req.include_password_hashes,
             }),
@@ -98,28 +93,94 @@ async fn queue_export(
     Ok(job_id)
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct ProjectExportParams {
+    /// Add user emails as matching hints for the importer (instance
+    /// administrators only; emails are private).
+    #[serde(default)]
+    include_emails: bool,
+}
+
+/// Projects the caller administers, or 404/403 like `access::project`.
+async fn administered(state: &AppState, user: &AuthUser, keys: &[String]) -> ApiResult<Vec<Uuid>> {
+    let mut ids = Vec::new();
+    for key in keys {
+        let p = access::project(&state.db, user, key, ProjectRole::Admin).await?;
+        if !ids.contains(&p.id) {
+            ids.push(p.id);
+        }
+    }
+    Ok(ids)
+}
+
+fn emails_allowed(user: &AuthUser, wanted: bool) -> ApiResult<bool> {
+    if wanted && !user.is_admin {
+        return Err(ApiError::forbidden(
+            "only instance administrators can export emails",
+        ));
+    }
+    Ok(wanted)
+}
+
 /// Export a project (project admins). Runs as a background job: poll the
 /// job, then download the archive from `download_url`.
 #[utoipa::path(
     post, path = "/projects/{key}/export", tag = TAG, operation_id = "exportProject",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = "Project key or id"), ProjectExportParams),
     responses((status = 202, body = JobStarted), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn export_project(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
+    QueryParams(params): QueryParams<ProjectExportParams>,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let project_ids = administered(&state, &user, &[key]).await?;
     let req = ExportJob {
         scope: ScopeKind::Project,
-        project_id: Some(p.id),
-        // Emails are private to administrators (see `User::visible_to`).
-        include_emails: user.is_admin,
+        project_ids,
+        include_emails: emails_allowed(&user, params.include_emails)?,
         include_password_hashes: false,
     };
-    let job_id = queue_export(&state, &user, req, Some(p.id)).await?;
-    Ok(started(job_id, true))
+    Ok(started(queue_export(&state, &user, req).await?, true))
+}
+
+/// Several projects to export together.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsExport {
+    /// Project keys (or ids); you must administer each one. Links between
+    /// these projects are kept.
+    pub projects: Vec<String>,
+    /// Add user emails as matching hints (instance administrators only).
+    #[serde(default)]
+    pub include_emails: bool,
+}
+
+/// Export several projects together, keeping the links between them.
+#[utoipa::path(
+    post, path = "/projects/export", tag = TAG, operation_id = "exportProjects",
+    request_body = ProjectsExport,
+    responses((status = 202, body = JobStarted), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn export_projects(
+    State(state): State<AppState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<ProjectsExport>,
+) -> ApiResult<(StatusCode, Json<JobStarted>)> {
+    if body.projects.is_empty() || body.projects.len() > 100 {
+        return Err(ApiError::invalid("projects", "list 1 to 100 projects"));
+    }
+    let project_ids = administered(&state, &user, &body.projects).await?;
+    let req = ExportJob {
+        scope: ScopeKind::Project,
+        project_ids,
+        include_emails: emails_allowed(&user, body.include_emails)?,
+        include_password_hashes: false,
+    };
+    Ok(started(queue_export(&state, &user, req).await?, true))
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -132,8 +193,8 @@ struct InstanceExportParams {
     include_password_hashes: bool,
 }
 
-/// Export the whole instance (administrators): every user, project and
-/// issue. Runs as a background job.
+/// Export the whole instance (administrators): every user, project, issue,
+/// the instance settings and single sign-on providers (without secrets).
 #[utoipa::path(
     post, path = "/admin/export", tag = TAG, operation_id = "exportInstance",
     params(InstanceExportParams),
@@ -146,16 +207,15 @@ async fn export_instance(
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
     let req = ExportJob {
         scope: ScopeKind::Instance,
-        project_id: None,
+        project_ids: Vec::new(),
         include_emails: true,
         include_password_hashes: params.include_password_hashes,
     };
-    let job_id = queue_export(&state, &admin, req, None).await?;
-    Ok(started(job_id, true))
+    Ok(started(queue_export(&state, &admin, req).await?, true))
 }
 
 /// Download a finished export. Only its requester may download it, while
-/// they still have access to what it contains, until it expires.
+/// they still have the access exporting needed, until it expires.
 #[utoipa::path(
     get, path = "/exports/{id}/download", tag = TAG, operation_id = "downloadExport",
     params(("id" = Uuid, Path, description = "Export job id")),
@@ -183,14 +243,20 @@ async fn download_export(
             ApiError::not_found("export")
         });
     };
-    // Downloading needs what exporting needed: project admin, or for
-    // instance archives an admin (and, for tokens, the admin scope).
-    if let Some(project) = stored.project_id {
-        authz::require_project_role(&state.db, &user, project, ProjectRole::Admin).await?;
-    } else if !user.is_admin {
-        return Err(ApiError::not_found("export"));
-    } else if !user.has_scope("admin") {
-        return Err(ApiError::forbidden("this token lacks the admin scope"));
+    match stored.scope_kind() {
+        ScopeKind::Project => {
+            for project in &stored.project_ids {
+                authz::require_project_role(&state.db, &user, *project, ProjectRole::Admin).await?;
+            }
+        }
+        ScopeKind::Instance => {
+            if !user.is_admin {
+                return Err(ApiError::not_found("export"));
+            }
+            if !user.has_scope("admin") {
+                return Err(ApiError::forbidden("this token lacks the admin scope"));
+            }
+        }
     }
     audit::record(
         &state.db,
@@ -199,13 +265,12 @@ async fn download_export(
             action: "export.download",
             target_type: "export",
             target_id: id.to_string(),
-            project_id: stored.project_id,
+            project_id: (stored.project_ids.len() == 1).then(|| stored.project_ids[0]),
             data: json!({ "bytes": stored.size_bytes, "sha256": stored.sha256 }),
         },
     )
     .await?;
-    let body = Body::from_stream(store::stream(state.db.clone(), id));
-    let mut res = Response::new(body);
+    let mut res = Response::new(Body::from_stream(store::stream(state.db.clone(), id)));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -254,8 +319,8 @@ impl From<sqlx::Error> for UploadError {
     }
 }
 
-impl From<crate::portability::format::FormatError> for UploadError {
-    fn from(e: crate::portability::format::FormatError) -> Self {
+impl From<FormatError> for UploadError {
+    fn from(e: FormatError) -> Self {
         Self::Api(e.into())
     }
 }
@@ -272,7 +337,7 @@ impl IntoResponse for UploadError {
                         title: "Payload Too Large".into(),
                         status: 413,
                         detail: Some(format!(
-                            "the upload is larger than the {limit}-byte limit (OXIDOCKET_IMPORT_MAX_BYTES)"
+                            "the upload is larger than the {limit}-byte limit for this kind of import"
                         )),
                         errors: None,
                     }),
@@ -288,158 +353,228 @@ impl IntoResponse for UploadError {
     }
 }
 
-/// Append a chunk, enforcing the limit.
-fn push(buf: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<(), UploadError> {
-    if (buf.len() + chunk.len()) as u64 > limit {
-        return Err(UploadError::TooLarge(limit));
+type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Bytes, UploadError>> + Send + 'a>>;
+
+fn multipart_error(limit: u64) -> impl Fn(axum::extract::multipart::MultipartError) -> UploadError {
+    move |e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            UploadError::TooLarge(limit)
+        } else {
+            UploadError::Api(ApiError::bad_request(format!(
+                "invalid multipart body: {}",
+                e.body_text()
+            )))
+        }
     }
-    buf.extend_from_slice(chunk);
-    Ok(())
 }
 
-/// Read the uploaded file: the first file field of a `multipart/form-data`
-/// body, or the raw body otherwise. Streams and stops at `limit` bytes.
-pub async fn read_upload(
+/// Enforce `limit` on a byte stream.
+fn limited(stream: ByteStream<'_>, limit: u64) -> ByteStream<'_> {
+    let mut total = 0u64;
+    Box::pin(stream.map(move |chunk| {
+        let chunk = chunk?;
+        total += chunk.len() as u64;
+        if total > limit {
+            return Err(UploadError::TooLarge(limit));
+        }
+        Ok(chunk)
+    }))
+}
+
+/// Run `f` with the uploaded file as a byte stream: the first file field of
+/// a `multipart/form-data` body, or the raw body otherwise.
+async fn with_upload<T>(
     state: &AppState,
     req: Request,
     limit: u64,
-) -> Result<Vec<u8>, UploadError> {
+    f: impl AsyncFnOnce(ByteStream<'_>) -> Result<T, UploadError>,
+) -> Result<T, UploadError> {
     let multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("multipart/form-data"));
-    let mut buf = Vec::new();
-    if multipart {
-        let bad = |e: axum::extract::multipart::MultipartError| {
-            if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                UploadError::TooLarge(limit)
-            } else {
-                UploadError::Api(ApiError::bad_request(format!(
-                    "invalid multipart body: {}",
-                    e.body_text()
-                )))
-            }
-        };
-        let mut form = Multipart::from_request(req, state)
-            .await
-            .map_err(|e| UploadError::Api(ApiError::bad_request(e.body_text())))?;
-        while let Some(mut field) = form.next_field().await.map_err(bad)? {
-            if field.file_name().is_none() && !matches!(field.name(), Some("file" | "archive")) {
-                continue;
-            }
-            while let Some(chunk) = field.chunk().await.map_err(bad)? {
-                push(&mut buf, &chunk, limit)?;
-            }
-            return Ok(buf);
+    if !multipart {
+        let body: ByteStream<'_> = Box::pin(req.into_body().into_data_stream().map(|c| {
+            c.map_err(|e| {
+                UploadError::Api(ApiError::bad_request(format!("the upload failed: {e}")))
+            })
+        }));
+        return f(limited(body, limit)).await;
+    }
+    let mut form = Multipart::from_request(req, state)
+        .await
+        .map_err(|e| UploadError::Api(ApiError::bad_request(e.body_text())))?;
+    while let Some(field) = form.next_field().await.map_err(multipart_error(limit))? {
+        if field.file_name().is_none() && !matches!(field.name(), Some("file" | "archive")) {
+            continue;
         }
-        return Err(ApiError::invalid("file", "is required (a multipart file field)").into());
+        let body: ByteStream<'_> = Box::pin(field.map(|c| c.map_err(multipart_error(limit))));
+        return f(limited(body, limit)).await;
     }
-    let mut stream = req.into_body().into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ApiError::bad_request(format!("the upload failed: {e}")))?;
-        push(&mut buf, &chunk, limit)?;
-    }
-    if buf.is_empty() {
-        return Err(ApiError::invalid("file", "is required").into());
-    }
-    Ok(buf)
+    Err(ApiError::invalid("file", "is required (a multipart file field)").into())
 }
 
-#[derive(Clone, Copy)]
-enum Source {
-    Native,
-    Jira,
+/// Read a whole (small) upload into memory, up to `limit` bytes.
+pub async fn read_upload(
+    state: &AppState,
+    req: Request,
+    limit: u64,
+) -> Result<Vec<u8>, UploadError> {
+    with_upload(state, req, limit, async |mut body: ByteStream<'_>| {
+        let mut buf = Vec::new();
+        while let Some(chunk) = body.next().await {
+            buf.extend_from_slice(&chunk?);
+        }
+        if buf.is_empty() {
+            return Err(ApiError::invalid("file", "is required").into());
+        }
+        Ok(buf)
+    })
+    .await
 }
 
-/// Store an upload and return its dry-run plan.
-async fn create_import(
+/// Hashes everything the analyzer reads (the whole upload).
+struct Hashing<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Stream an upload into the chunk table while the analyzer reads it on a
+/// blocking thread. Nothing is kept if the archive is refused.
+async fn store_upload(
     state: &AppState,
     user: &AuthUser,
-    req: Request,
+    mut body: ByteStream<'_>,
     scope: ScopeKind,
-    source: Source,
-) -> Result<(StatusCode, Json<Plan>), UploadError> {
-    let bytes = read_upload(state, req, LIMITS.max_upload_bytes).await?;
-    let (bytes, source_name, mut extra_warnings) = match source {
-        Source::Native => (bytes, "oxidocket", Vec::new()),
-        Source::Jira => {
-            let is_json = bytes
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|b| matches!(b, b'{' | b'['));
-            let issues = if is_json {
-                jira::parse_json(&bytes)?
-            } else {
-                jira::parse_csv(&bytes)?
-            };
-            let (mut ds, warnings) = jira::to_dataset(issues)?;
-            let key = ds.projects.first().map(|p| p.key.clone());
-            let (archive, _) = archive::write(
-                &mut ds,
-                Scope {
-                    kind: ScopeKind::Project,
-                    project_key: key,
-                },
-                Includes {
-                    emails: true,
-                    password_hashes: false,
-                },
-                chrono::Utc::now(),
-            )
-            .map_err(|e| ApiError::Internal(e.into()))?;
-            (
-                archive,
-                if is_json { "jira_json" } else { "jira_csv" },
-                warnings,
-            )
-        }
-    };
-    let archive: Archive = archive::read(&bytes, &LIMITS)?;
+    source: &str,
+) -> Result<(StoredArchive, Analysis), UploadError> {
+    let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
-    let stored = store::save(
+    store::create(
         &mut tx,
         NewArchive {
-            id: Uuid::now_v7(),
+            id,
             kind: "upload",
             scope,
-            source: source_name,
-            project_id: None,
+            source,
+            project_ids: Vec::new(),
             created_by: user.id,
             filename: format!("import-{}.tar.zst", scope.as_str()),
         },
-        &bytes,
     )
     .await?;
-    let (mut plan, _) = plan::build(
-        &mut tx,
-        apply::upload_meta(&stored),
-        &archive,
-        scope,
-        &ImportOptions::default(),
-    )
-    .await?;
-    plan.warnings.append(&mut extra_warnings);
+    let (feed, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let analyzer = tokio::task::spawn_blocking(move || {
+        let mut source = Hashing {
+            inner: ChannelReader::new(rx),
+            hash: Sha256::new(),
+        };
+        let mut visitor = Analyzer::new(scope);
+        codec::read(&mut source, &LIMITS, &mut visitor)?;
+        // Anything after the archive still counts towards the hash.
+        std::io::copy(&mut source, &mut std::io::sink())
+            .map_err(|e| FormatError::new(e.to_string()))?;
+        Ok::<_, FormatError>((visitor.finish()?, hex::encode(source.hash.finalize())))
+    });
+    let mut pending: Vec<u8> = Vec::with_capacity(CHUNK);
+    let (mut seq, mut received) = (0i32, 0u64);
+    let mut all_sent = true;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        received += chunk.len() as u64;
+        pending.extend_from_slice(&chunk);
+        while pending.len() >= CHUNK {
+            store::put_chunk(&mut tx, id, seq, &pending[..CHUNK]).await?;
+            pending.drain(..CHUNK);
+            seq += 1;
+        }
+        if feed.send(chunk).await.is_err() {
+            // The analyzer stopped early: its error explains why.
+            all_sent = false;
+            break;
+        }
+    }
+    drop(feed);
+    let (analysis, sha) = analyzer.await.map_err(|e| ApiError::Internal(e.into()))??;
+    if !all_sent {
+        return Err(ApiError::invalid("archive", "the archive ended unexpectedly").into());
+    }
+    if received == 0 {
+        return Err(ApiError::invalid("file", "is required").into());
+    }
+    if !pending.is_empty() {
+        store::put_chunk(&mut tx, id, seq, &pending).await?;
+    }
+    let mut stored = store::complete(&mut tx, id, received, &sha).await?;
+    let value = serde_json::to_value(&analysis)
+        .map_err(anyhow::Error::from)
+        .map_err(ApiError::Internal)?;
+    sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&value)
+        .execute(&mut *tx)
+        .await?;
+    stored.analysis = Some(value);
     audit::record(
         &mut *tx,
         audit::Entry {
             actor_id: Some(user.id),
             action: "import.upload",
             target_type: "import",
-            target_id: stored.id.to_string(),
+            target_id: id.to_string(),
             project_id: None,
-            data: json!({ "scope": scope.as_str(), "source": source_name, "bytes": stored.size_bytes, "sha256": stored.sha256 }),
+            data: json!({ "scope": scope.as_str(), "source": source, "bytes": received, "sha256": sha }),
         },
     )
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(plan)))
+    Ok((stored, analysis))
 }
 
-/// Upload a project archive (administrators: imports create accounts and
-/// keep original authors). Returns the dry-run plan; nothing is imported
-/// until `POST /imports/{id}/apply`. Send the `.tar.zst` as a multipart file
-/// field or as the raw body.
+async fn plan_for(
+    state: &AppState,
+    stored: &StoredArchive,
+    analysis: &Analysis,
+    options: &ImportOptions,
+) -> ApiResult<Plan> {
+    let mut conn = state.db.acquire().await?;
+    Ok(
+        plan::build(&mut conn, Upload::of(stored), analysis, options)
+            .await?
+            .0,
+    )
+}
+
+/// Upload an archive of `scope` and return its dry-run plan.
+async fn upload_archive(
+    state: &AppState,
+    user: &AuthUser,
+    req: Request,
+    scope: ScopeKind,
+) -> Result<(StatusCode, Json<Plan>), UploadError> {
+    let (stored, analysis) = with_upload(state, req, LIMITS.max_upload_bytes, async |body| {
+        store_upload(state, user, body, scope, "oxidocket").await
+    })
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(plan_for(state, &stored, &analysis, &ImportOptions::default()).await?),
+    ))
+}
+
+/// Upload a project archive (one or more projects; administrators, because
+/// imports create accounts and keep original authors). Returns the dry-run
+/// plan; nothing is imported until `POST /imports/{id}/apply`. Send the
+/// `.tar.zst` as a multipart file field or as the raw body.
 #[utoipa::path(
     post, path = "/projects/import", tag = TAG, operation_id = "uploadProjectImport",
     request_body(content = Vec<u8>, content_type = "multipart/form-data", description = "The archive, as a `file` field (or the raw body)"),
@@ -450,23 +585,77 @@ async fn import_project(
     admin: AdminUser,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
-    create_import(&state, &admin, req, ScopeKind::Project, Source::Native).await
+    upload_archive(&state, &admin, req, ScopeKind::Project).await
 }
 
-/// Upload a Jira project export: the REST search response JSON
-/// (`/rest/api/2/search?jql=project=KEY&fields=*all&expand=names,changelog`)
-/// or Jira's CSV export. It is converted and returns the same dry-run plan.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct JiraParams {
+    /// How the export writes dates, as a strftime pattern (e.g.
+    /// `%d.%m.%Y %H:%M`), when it is not one of the formats recognised
+    /// automatically.
+    pub date_format: Option<String>,
+    /// The language of month names in dates: `en` (default), `de`, `fr`,
+    /// `es`, `it`, `nl` or `pt`.
+    pub locale: Option<String>,
+}
+
+/// Upload a Jira project export: the REST search response JSON (API v2,
+/// `fields=*all&expand=names,changelog`) or Jira's CSV export. It is
+/// converted and returns the same dry-run plan.
 #[utoipa::path(
     post, path = "/projects/import/jira", tag = TAG, operation_id = "uploadJiraImport",
+    params(JiraParams),
     request_body(content = Vec<u8>, content_type = "multipart/form-data", description = "The Jira export, as a `file` field (or the raw body)"),
     responses((status = 201, body = Plan), (status = 403, body = Problem), (status = 413, body = Problem), (status = 422, body = Problem))
 )]
 async fn import_jira(
     State(state): State<AppState>,
     admin: AdminUser,
+    QueryParams(params): QueryParams<JiraParams>,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
-    create_import(&state, &admin, req, ScopeKind::Project, Source::Jira).await
+    let dates = jira::Dates::new(params.date_format.as_deref(), params.locale.as_deref())?;
+    let bytes = read_upload(&state, req, LIMITS.max_jira_bytes).await?;
+    let (archive, source, warnings) = crate::portability::blocking(move || {
+        let converted = jira::convert(&bytes, &dates)?;
+        let mut dataset = converted.dataset;
+        let keys = dataset.projects.iter().map(|p| p.key.clone()).collect();
+        let (archive, _) = codec::write_dataset(
+            &mut dataset,
+            Scope {
+                kind: ScopeKind::Project,
+                project_keys: keys,
+            },
+            Includes {
+                emails: true,
+                password_hashes: false,
+            },
+            chrono::Utc::now(),
+        )
+        .map_err(crate::portability::io_err)?;
+        Ok((archive, converted.source, converted.warnings))
+    })
+    .await?;
+    let body: ByteStream<'_> = Box::pin(futures_util::stream::once(async move {
+        Ok(Bytes::from(archive))
+    }));
+    let (stored, mut analysis) =
+        store_upload(&state, &admin, body, ScopeKind::Project, source).await?;
+    analysis.warnings.splice(0..0, warnings);
+    let value = serde_json::to_value(&analysis)
+        .map_err(anyhow::Error::from)
+        .map_err(ApiError::Internal)?;
+    sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
+        .bind(stored.id)
+        .bind(value)
+        .execute(&state.db)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(plan_for(&state, &stored, &analysis, &ImportOptions::default()).await?),
+    ))
 }
 
 /// Upload a full-instance archive (administrators). Returns the dry-run plan.
@@ -480,37 +669,29 @@ async fn import_instance(
     admin: AdminUser,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
-    create_import(&state, &admin, req, ScopeKind::Instance, Source::Native).await
+    upload_archive(&state, &admin, req, ScopeKind::Instance).await
 }
 
-/// An upload of the caller (an administrator), or 404.
-async fn own_upload(state: &AppState, admin: &AdminUser, id: Uuid) -> ApiResult<StoredArchive> {
-    store::get(&state.db, id)
+/// An upload of the caller (an administrator) with its analysis, or 404.
+async fn own_upload(
+    state: &AppState,
+    admin: &AdminUser,
+    id: Uuid,
+) -> ApiResult<(StoredArchive, Analysis)> {
+    let stored = store::get(&state.db, id)
         .await?
         .filter(|a| a.kind == "upload" && a.created_by == admin.id)
-        .ok_or_else(|| ApiError::not_found("import"))
+        .ok_or_else(|| ApiError::not_found("import"))?;
+    let analysis = stored
+        .analysis
+        .clone()
+        .and_then(|a| serde_json::from_value(a).ok())
+        .ok_or_else(|| ApiError::not_found("import"))?;
+    Ok((stored, analysis))
 }
 
-async fn dry_run(
-    state: &AppState,
-    stored: &StoredArchive,
-    options: &ImportOptions,
-) -> ApiResult<Plan> {
-    let bytes = store::load(&state.db, stored.id).await?;
-    let archive = archive::read(&bytes, &LIMITS)?;
-    let mut conn = state.db.acquire().await?;
-    Ok(plan::build(
-        &mut conn,
-        apply::upload_meta(stored),
-        &archive,
-        apply::scope_of(stored),
-        options,
-    )
-    .await?
-    .0)
-}
-
-/// Get an import's plan (as uploaded, without options).
+/// Get an import's plan (as uploaded, without options), with the last
+/// failed apply if any.
 #[utoipa::path(
     get, path = "/imports/{id}", tag = TAG, operation_id = "getImport",
     params(("id" = Uuid, Path, description = "Import id")),
@@ -521,9 +702,9 @@ async fn get_import(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Plan>> {
-    let stored = own_upload(&state, &admin, id).await?;
+    let (stored, analysis) = own_upload(&state, &admin, id).await?;
     Ok(Json(
-        dry_run(&state, &stored, &ImportOptions::default()).await?,
+        plan_for(&state, &stored, &analysis, &ImportOptions::default()).await?,
     ))
 }
 
@@ -541,12 +722,13 @@ async fn plan_import(
     Path(id): Path<Uuid>,
     JsonBody(options): JsonBody<ImportOptions>,
 ) -> ApiResult<Json<Plan>> {
-    let stored = own_upload(&state, &admin, id).await?;
-    Ok(Json(dry_run(&state, &stored, &options).await?))
+    let (stored, analysis) = own_upload(&state, &admin, id).await?;
+    Ok(Json(plan_for(&state, &stored, &analysis, &options).await?))
 }
 
 /// Apply an import with options. It runs as a job in one transaction: all of
-/// it is imported, or nothing. Refused (422) while the plan has errors.
+/// it is imported, or nothing. Refused (422) while the plan has errors;
+/// retrying after a failed apply is allowed.
 #[utoipa::path(
     post, path = "/imports/{id}/apply", tag = TAG, operation_id = "applyImport",
     params(("id" = Uuid, Path, description = "Import id")),
@@ -559,7 +741,7 @@ async fn apply_import(
     Path(id): Path<Uuid>,
     JsonBody(options): JsonBody<ImportOptions>,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
-    own_upload(&state, &admin, id).await?;
+    let (_, analysis) = own_upload(&state, &admin, id).await?;
     let mut tx = state.db.begin().await?;
     let stored = store::lock(&mut tx, id)
         .await?
@@ -574,19 +756,16 @@ async fn apply_import(
     {
         return Err(ApiError::conflict("this import is already being applied"));
     }
-    let bytes = store::load(&mut *tx, id).await?;
-    let archive = archive::read(&bytes, &LIMITS)?;
-    let (plan, _) = plan::build(
-        &mut tx,
-        apply::upload_meta(&stored),
-        &archive,
-        apply::scope_of(&stored),
-        &options,
-    )
-    .await?;
-    if !plan.ready {
+    let mut upload = Upload::of(&stored);
+    upload.failure = None;
+    let (plan, _) = plan::build(&mut tx, upload, &analysis, &options).await?;
+    if !plan.errors.is_empty() {
         return Err(ApiError::Validation(
-            [("plan".to_owned(), plan.errors)].into(),
+            [(
+                "plan".to_owned(),
+                plan.errors.into_iter().map(|f| f.message).collect(),
+            )]
+            .into(),
         ));
     }
     let payload = serde_json::to_value(ImportJob {
@@ -595,7 +774,7 @@ async fn apply_import(
     })
     .map_err(anyhow::Error::from)?;
     let job_id = jobs::enqueue(&mut *tx, IMPORT_JOB, payload, Some(admin.id)).await?;
-    sqlx::query("UPDATE portability_archives SET apply_job_id = $2 WHERE id = $1")
+    sqlx::query("UPDATE portability_archives SET apply_job_id = $2, failure = NULL WHERE id = $1")
         .bind(id)
         .bind(job_id)
         .execute(&mut *tx)
@@ -627,23 +806,48 @@ async fn delete_import(
     admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    own_upload(&state, &admin, id).await?;
-    store::delete(&state.db, id).await?;
+    store::get(&state.db, id)
+        .await?
+        .filter(|a| a.kind == "upload" && a.created_by == admin.id)
+        .ok_or_else(|| ApiError::not_found("import"))?;
+    let mut tx = state.db.begin().await?;
+    store::delete(&mut *tx, id).await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(admin.id),
+            action: "import.delete",
+            target_type: "import",
+            target_id: id.to_string(),
+            project_id: None,
+            data: json!({}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Upload endpoints: they get the long upload timeout.
+pub fn is_upload(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/projects/import" | "/api/v1/projects/import/jira" | "/api/v1/admin/import"
+        )
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
-    // Uploads stream past the global 10 MiB body limit up to the import limit
-    // (plus room for multipart framing); `read_upload` enforces the file size.
-    let body_limit =
-        usize::try_from(LIMITS.max_upload_bytes.saturating_add(1 << 20)).unwrap_or(usize::MAX);
+    // Uploads stream past the global 10 MiB body limit; `with_upload`
+    // enforces each endpoint's own limit while streaming.
     let uploads = OpenApiRouter::new()
         .routes(routes!(import_project))
         .routes(routes!(import_jira))
         .routes(routes!(import_instance))
-        .layer(DefaultBodyLimit::max(body_limit));
+        .layer(DefaultBodyLimit::disable());
     OpenApiRouter::new()
         .routes(routes!(export_project))
+        .routes(routes!(export_projects))
         .routes(routes!(export_instance))
         .routes(routes!(download_export))
         .routes(routes!(get_import, delete_import))

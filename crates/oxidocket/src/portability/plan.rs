@@ -1,7 +1,8 @@
-//! The dry run: check an archive against this instance and say exactly what
-//! an import would do (counts, conflicts, user mapping) without writing.
-//! [`apply`](super::apply) recomputes the plan inside its transaction and
-//! refuses to run while it has errors.
+//! The dry run: combine an upload's [`Analysis`] with the instance's current
+//! state and say exactly what an import would do (counts, conflicts, user
+//! mapping, privileges granted) without writing. [`apply`](super::apply)
+//! recomputes the plan inside its transaction and refuses to run while it
+//! has errors.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -12,8 +13,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    archive::Archive,
-    format::{Dataset, ScopeKind, UserRecord},
+    analysis::{Analysis, Finding, UserSummary},
+    format::{ScopeKind, UserRecord},
 };
 use crate::{error::ApiResult, users, work::projects::valid_key};
 
@@ -52,7 +53,7 @@ impl<'de> Deserialize<'de> for UserChoice {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportOptions {
-    /// New key for the project of a project archive (e.g. when its key is taken).
+    /// New key for the project of a single-project archive.
     #[serde(default)]
     pub project_key: Option<String>,
     /// New keys by archive key, for archives with several projects.
@@ -71,7 +72,7 @@ pub struct ProjectPlan {
     pub key: String,
     pub name: String,
     pub issues: u64,
-    /// `true` when the archive's ids are kept; `false` when some already
+    /// `true` when the archive's ids are kept; `false` when they already
     /// exist here (e.g. re-importing into the source instance) and every id
     /// of the project is regenerated.
     pub ids_preserved: bool,
@@ -82,10 +83,14 @@ pub struct ProjectPlan {
 pub enum UserAction {
     /// Use an existing account.
     Match,
-    /// Create an inactive placeholder (no password; an admin can activate it).
+    /// Create an inactive placeholder (no password, no email, no sign-in
+    /// identity; an admin can activate it).
     CreatePlaceholder,
     /// Restore the full account from a full-instance archive.
     CreateAccount,
+    /// An account with the same username exists but signs in differently:
+    /// map this user explicitly (`user_mapping`) before applying.
+    NeedsReview,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -95,11 +100,50 @@ pub struct UserPlan {
     pub display_name: String,
     pub email: Option<String>,
     pub action: UserAction,
-    /// How the match was found: `override`, `id`, `external_id`, `username` or `email`.
+    /// How the match was found: `override`, `id`, `external_id`, `email` or `username`.
     pub matched_by: Option<String>,
-    /// The local account used (match) or the id it will be created with.
+    /// The local account used (match), the id it will be created with, or
+    /// the candidate to review.
     pub local_id: Uuid,
     pub local_username: String,
+    /// The created account will be an administrator.
+    pub is_admin: bool,
+    /// The created account can sign in (active).
+    pub is_active: bool,
+    /// The created account keeps its archived password.
+    pub has_password: bool,
+    /// How the created account signs in (`local`, `ldap`, `oidc`, `saml`).
+    pub auth_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Privileges {
+    /// Accounts created as administrators.
+    pub administrators_created: u64,
+    /// Active accounts created that can sign in with an archived password.
+    pub password_logins_created: u64,
+    /// Active accounts created that sign in through single sign-on.
+    pub sso_logins_created: u64,
+    /// The instance settings will be replaced.
+    pub replaces_settings: bool,
+    /// Single sign-on providers added (their secrets must be entered again).
+    pub providers_added: u64,
+}
+
+/// The last failed apply of an import.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Failure {
+    pub at: DateTime<Utc>,
+    pub job_id: Option<Uuid>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// Retrying cannot help without changing options or the archive.
+    pub permanent: bool,
 }
 
 /// The dry-run result.
@@ -120,16 +164,21 @@ pub struct Plan {
     pub counts: BTreeMap<String, u64>,
     pub projects: Vec<ProjectPlan>,
     pub users: Vec<UserPlan>,
-    pub warnings: Vec<String>,
+    /// What the import grants: review before applying.
+    pub privileges: Privileges,
     /// Blocking problems: fix them with options (or a different archive).
-    pub errors: Vec<String>,
-    /// No errors: the import can be applied.
+    pub errors: Vec<Finding>,
+    /// Notes: what will be skipped, changed or needs attention afterwards.
+    pub warnings: Vec<Finding>,
+    /// No errors and no failed apply pending: the import can be applied.
     pub ready: bool,
     /// The upload is discarded after this time.
     pub expires_at: DateTime<Utc>,
     /// The apply job, once started.
     pub job_id: Option<Uuid>,
     pub applied_at: Option<DateTime<Utc>>,
+    /// Why the last apply failed (cleared when an apply starts).
+    pub last_failure: Option<Failure>,
 }
 
 /// What [`apply`](super::apply) needs beyond the plan.
@@ -137,12 +186,14 @@ pub struct Plan {
 pub struct Resolution {
     /// Archive user id -> local user id, for every archive user.
     pub users: HashMap<Uuid, Uuid>,
-    /// Archive users to create, with their local id.
-    pub creates: Vec<(UserRecord, Uuid)>,
+    /// Archive users to create -> their local id.
+    pub creates: HashMap<Uuid, Uuid>,
     /// Archive project id -> target key.
     pub keys: HashMap<Uuid, String>,
     /// Projects whose ids are regenerated.
     pub remap: HashSet<Uuid>,
+    /// Providers to create (ids not configured here yet).
+    pub providers: HashSet<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -161,142 +212,136 @@ pub struct Upload {
     pub expires_at: DateTime<Utc>,
     pub job_id: Option<Uuid>,
     pub applied_at: Option<DateTime<Utc>>,
+    pub failure: Option<Failure>,
 }
 
-/// Build the plan. `expected` is the scope the endpoint accepts.
+impl Upload {
+    pub fn of(stored: &super::store::StoredArchive) -> Self {
+        Self {
+            id: stored.id,
+            source: stored.source.clone(),
+            expires_at: stored.expires_at,
+            job_id: stored.apply_job_id,
+            applied_at: stored.applied_at,
+            failure: stored
+                .failure
+                .clone()
+                .and_then(|f| serde_json::from_value(f).ok()),
+        }
+    }
+}
+
+/// Build the plan for an upload.
 pub async fn build(
     conn: &mut PgConnection,
     upload: Upload,
-    archive: &Archive,
-    expected: ScopeKind,
+    analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<(Plan, Resolution)> {
-    let ds = &archive.dataset;
-    let mut errors = Vec::new();
-    let scope = archive.manifest.scope.kind;
-    if scope != expected {
-        errors.push(match expected {
-            ScopeKind::Project => {
-                "this is a full-instance archive: import it with POST /admin/import".to_owned()
-            }
-            ScopeKind::Instance => {
-                "this is a project archive: import it with POST /projects/import".to_owned()
-            }
-        });
-    }
-    if scope == ScopeKind::Project && ds.projects.len() != 1 {
-        errors.push(format!(
-            "a project archive must hold exactly one project, not {}",
-            ds.projects.len()
-        ));
-    }
-    errors.extend(integrity_errors(ds));
-
+    let scope = analysis.manifest.scope.kind;
+    let mut errors = analysis.errors.clone();
+    let mut warnings = analysis.warnings.clone();
     let mut res = Resolution::default();
-    let users = plan_users(conn, ds, scope, options, &mut res, &mut errors).await?;
-    let projects = plan_projects(conn, ds, options, &mut res, &mut errors).await?;
+    let users = plan_users(conn, analysis, options, &mut res, &mut errors).await?;
+    let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
+    plan_instance(conn, analysis, &mut res, &mut warnings).await?;
 
+    let created: Vec<&UserPlan> = users
+        .iter()
+        .filter(|u| {
+            matches!(
+                u.action,
+                UserAction::CreateAccount | UserAction::CreatePlaceholder
+            )
+        })
+        .collect();
+    let privileges = Privileges {
+        administrators_created: created.iter().filter(|u| u.is_admin).count() as u64,
+        password_logins_created: created
+            .iter()
+            .filter(|u| u.is_active && u.has_password)
+            .count() as u64,
+        sso_logins_created: created
+            .iter()
+            .filter(|u| u.is_active && u.auth_source != "local")
+            .count() as u64,
+        replaces_settings: analysis.settings.is_some(),
+        providers_added: res.providers.len() as u64,
+    };
+    let mut notices = Vec::new();
+    if privileges.administrators_created > 0 {
+        notices.push(Finding::new("creates_administrators", format!(
+            "This import creates {} administrator account(s) with full control of this instance. Review the users marked is_admin.",
+            privileges.administrators_created
+        )).count(privileges.administrators_created));
+    }
+    if privileges.password_logins_created > 0 {
+        notices.push(Finding::new("creates_password_logins", format!(
+            "This import creates {} active account(s) that can sign in with passwords from the archive.",
+            privileges.password_logins_created
+        )).count(privileges.password_logins_created));
+    }
+    if privileges.sso_logins_created > 0 {
+        notices.push(
+            Finding::new(
+                "creates_sso_logins",
+                format!(
+                    "This import creates {} active account(s) that sign in through single sign-on.",
+                    privileges.sso_logins_created
+                ),
+            )
+            .count(privileges.sso_logins_created),
+        );
+    }
+    if privileges.replaces_settings {
+        notices.push(Finding::new("replaces_settings", "This import replaces the instance settings (name, banner, sign-up policy, maintenance mode, ...) and the local-login switch."));
+    }
+    warnings.splice(0..0, notices);
+
+    let failure = upload.failure;
     let plan = Plan {
         id: upload.id,
         source: upload.source,
         scope,
-        format_version: archive.manifest.format_version,
-        oxidocket_version: archive.manifest.oxidocket_version.clone(),
-        archive_created_at: archive.manifest.created_at,
-        includes_password_hashes: archive.manifest.includes.password_hashes,
-        counts: ds.counts(),
+        format_version: analysis.manifest.format_version,
+        oxidocket_version: analysis.manifest.oxidocket_version.clone(),
+        archive_created_at: analysis.manifest.created_at,
+        includes_password_hashes: analysis.manifest.includes.password_hashes,
+        counts: analysis.counts.clone(),
         projects,
         users,
-        warnings: archive.warnings.clone(),
-        ready: errors.is_empty(),
+        privileges,
+        ready: errors.is_empty() && failure.is_none() && upload.applied_at.is_none(),
         errors,
+        warnings,
         expires_at: upload.expires_at,
         job_id: upload.job_id,
         applied_at: upload.applied_at,
+        last_failure: failure,
     };
     Ok((plan, res))
-}
-
-/// Match an archive user to a local account: same id, then external
-/// (SSO) id, then username, then email.
-fn auto_match<'a>(u: &UserRecord, locals: &'a [Local]) -> Option<(&'a Local, &'static str)> {
-    let lower = |s: &str| s.to_lowercase();
-    locals
-        .iter()
-        .find(|l| l.id == u.id)
-        .map(|l| (l, "id"))
-        .or_else(|| {
-            let ext = u.external_id.as_ref()?;
-            locals
-                .iter()
-                .find(|l| l.auth_source == u.auth_source && l.external_id.as_ref() == Some(ext))
-                .map(|l| (l, "external_id"))
-        })
-        .or_else(|| {
-            locals
-                .iter()
-                .find(|l| lower(&l.username) == lower(&u.username))
-                .map(|l| (l, "username"))
-        })
-        .or_else(|| {
-            let email = lower(u.email.as_deref()?);
-            locals
-                .iter()
-                .find(|l| l.email.as_deref().map(lower) == Some(email.clone()))
-                .map(|l| (l, "email"))
-        })
-}
-
-/// Field checks for an account the import would create.
-fn field_problems(u: &UserRecord) -> Vec<String> {
-    let mut problems = users::username_errors(&u.username);
-    problems.extend(users::display_name_errors(&u.display_name));
-    if let Some(e) = &u.email {
-        problems.extend(users::email_errors(e));
-    }
-    if let Some(a) = &u.avatar_url {
-        problems.extend(users::avatar_url_errors(a));
-    }
-    if !matches!(u.auth_source.as_str(), "local" | "ldap" | "saml" | "oidc") {
-        problems.push("has an unknown auth_source".into());
-    }
-    if u.account
-        .as_ref()
-        .and_then(|a| a.password_hash.as_deref())
-        .is_some_and(|h| !h.starts_with("$argon2"))
-    {
-        problems.push("has a password hash that is not an Argon2 PHC string".into());
-    }
-    problems
 }
 
 /// Local accounts an archive user could match (or collide with).
 async fn candidates(
     conn: &mut PgConnection,
-    ds: &Dataset,
+    analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<Vec<Local>> {
     let lower = |s: &str| s.to_lowercase();
-    let ids: Vec<Uuid> = ds
-        .users
-        .iter()
+    let records = || analysis.users.iter().map(|u| &u.record);
+    let ids: Vec<Uuid> = records()
         .map(|u| u.id)
         .chain(options.user_mapping.values().filter_map(|c| match c {
             UserChoice::Map(id) => Some(*id),
             UserChoice::Create => None,
         }))
         .collect();
-    let names: Vec<String> = ds.users.iter().map(|u| lower(&u.username)).collect();
-    let emails: Vec<String> = ds
-        .users
-        .iter()
+    let names: Vec<String> = records().map(|u| lower(&u.username)).collect();
+    let emails: Vec<String> = records()
         .filter_map(|u| u.email.as_deref().map(lower))
         .collect();
-    let externals: Vec<String> = ds
-        .users
-        .iter()
-        .filter_map(|u| u.external_id.clone())
-        .collect();
+    let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
     Ok(sqlx::query_as(
         "SELECT id, username, email, auth_source, external_id FROM users
           WHERE id = ANY($1) OR lower(username) = ANY($2) OR lower(email) = ANY($3)
@@ -310,72 +355,178 @@ async fn candidates(
     .await?)
 }
 
+/// How an archive user signs in ("local" when the archive does not say).
+fn source_of(u: &UserRecord) -> &str {
+    u.auth_source.as_deref().unwrap_or("local")
+}
+
+enum Found<'a> {
+    Match(&'a Local, &'static str),
+    Review(&'a Local),
+    None,
+}
+
+/// Match an archive user to a local account: same id, then the same sign-in
+/// identity (auth source and external id), then email, then username. A
+/// username alone never matches across auth sources: that needs review.
+fn auto_match<'a>(u: &UserRecord, locals: &'a [Local]) -> Found<'a> {
+    let lower = |s: &str| s.to_lowercase();
+    if let Some(l) = locals.iter().find(|l| l.id == u.id) {
+        return Found::Match(l, "id");
+    }
+    if let (Some(ext), Some(src)) = (&u.external_id, &u.auth_source)
+        && let Some(l) = locals
+            .iter()
+            .find(|l| &l.auth_source == src && l.external_id.as_ref() == Some(ext))
+    {
+        return Found::Match(l, "external_id");
+    }
+    if let Some(email) = u.email.as_deref().map(lower)
+        && let Some(l) = locals
+            .iter()
+            .find(|l| l.email.as_deref().map(lower) == Some(email.clone()))
+    {
+        return Found::Match(l, "email");
+    }
+    match locals
+        .iter()
+        .find(|l| lower(&l.username) == lower(&u.username))
+    {
+        Some(l) if l.auth_source == source_of(u) => Found::Match(l, "username"),
+        Some(l) => Found::Review(l),
+        None => Found::None,
+    }
+}
+
+/// Field checks for an account the import would create.
+fn field_problems(u: &UserRecord) -> Vec<String> {
+    let mut problems = users::username_errors(&u.username);
+    problems.extend(users::display_name_errors(&u.display_name));
+    if let Some(e) = &u.email {
+        problems.extend(
+            users::email_errors(e)
+                .into_iter()
+                .map(|m| format!("email {m}")),
+        );
+    }
+    if let Some(a) = &u.avatar_url {
+        problems.extend(
+            users::avatar_url_errors(a)
+                .into_iter()
+                .map(|m| format!("avatar_url {m}")),
+        );
+    }
+    if !matches!(source_of(u), "local" | "ldap" | "saml" | "oidc") {
+        problems.push("has an unknown auth_source".into());
+    }
+    problems
+}
+
+fn user_finding(code: &str, u: &UserRecord, field: Option<&str>, message: &str) -> Finding {
+    let mut f = Finding::new(
+        code,
+        format!(
+            "users.ndjson ({}): {message}",
+            super::format::clip(&u.username)
+        ),
+    );
+    f.file = Some("users.ndjson".into());
+    f.record = Some(super::format::clip(&u.username));
+    f.field = field.map(str::to_owned);
+    f
+}
+
+#[allow(clippy::too_many_lines)] // one decision per user, with its reasons
 async fn plan_users(
     conn: &mut PgConnection,
-    ds: &Dataset,
-    scope: ScopeKind,
+    analysis: &Analysis,
     options: &ImportOptions,
     res: &mut Resolution,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<Finding>,
 ) -> ApiResult<Vec<UserPlan>> {
     let lower = |s: &str| s.to_lowercase();
-    let locals = candidates(conn, ds, options).await?;
+    let locals = candidates(conn, analysis, options).await?;
     let by_id: HashMap<Uuid, &Local> = locals.iter().map(|l| (l.id, l)).collect();
-
+    let scope = analysis.manifest.scope.kind;
     if let Some(unknown) = options
         .user_mapping
         .keys()
-        .find(|k| !ds.users.iter().any(|u| u.id == **k))
+        .find(|k| !analysis.users.iter().any(|u| u.record.id == **k))
     {
-        errors.push(format!(
-            "user_mapping: {unknown} is not a user in the archive"
+        errors.push(Finding::new(
+            "unknown_user",
+            format!("user_mapping: {unknown} is not a user in the archive"),
         ));
     }
 
     let mut plans = Vec::new();
     let mut created_names: HashSet<String> = HashSet::new();
     let mut created_emails: HashSet<String> = HashSet::new();
-    for u in &ds.users {
-        let found: Option<(&Local, &str)> = match options.user_mapping.get(&u.id) {
-            Some(UserChoice::Create) => None,
+    for UserSummary {
+        record: u,
+        has_password,
+    } in &analysis.users
+    {
+        let found = match options.user_mapping.get(&u.id) {
+            Some(UserChoice::Create) => Found::None,
             Some(UserChoice::Map(id)) => {
-                if let Some(l) = by_id.get(id) {
-                    Some((l, "override"))
-                } else {
-                    errors.push(format!(
-                        "user_mapping: no local user {id} (for {})",
-                        u.username
+                let Some(l) = by_id.get(id) else {
+                    errors.push(user_finding(
+                        "unknown_local_user",
+                        u,
+                        None,
+                        &format!("user_mapping names no local user {id}"),
                     ));
                     continue;
-                }
+                };
+                Found::Match(l, "override")
             }
             None => auto_match(u, &locals),
         };
-        if let Some((l, how)) = found {
-            res.users.insert(u.id, l.id);
-            plans.push(UserPlan {
-                archive_id: u.id,
-                username: u.username.clone(),
-                display_name: u.display_name.clone(),
-                email: u.email.clone(),
-                action: UserAction::Match,
-                matched_by: Some(how.to_owned()),
-                local_id: l.id,
-                local_username: l.username.clone(),
-            });
-            continue;
+        let base = |action, local: &Local, how: Option<&str>| UserPlan {
+            archive_id: u.id,
+            username: u.username.clone(),
+            display_name: u.display_name.clone(),
+            email: u.email.clone(),
+            action,
+            matched_by: how.map(str::to_owned),
+            local_id: local.id,
+            local_username: local.username.clone(),
+            is_admin: false,
+            is_active: false,
+            has_password: false,
+            auth_source: local.auth_source.clone(),
+        };
+        match found {
+            Found::Match(l, how) => {
+                res.users.insert(u.id, l.id);
+                plans.push(base(UserAction::Match, l, Some(how)));
+                continue;
+            }
+            Found::Review(l) => {
+                errors.push(user_finding("needs_review", u, Some("username"), &format!(
+                    "an account named {} exists here but signs in via {}, not {}; map this user explicitly with user_mapping (to that account or \"create\")",
+                    l.username, l.auth_source, source_of(u)
+                )));
+                plans.push(base(UserAction::NeedsReview, l, None));
+                continue;
+            }
+            Found::None => {}
         }
         // Create: the archive's id unless taken, and a free username/email.
+        let full = scope == ScopeKind::Instance && u.account.is_some();
         let mut problems = field_problems(u);
-        let taken_name = locals
+        if locals
             .iter()
-            .any(|l| lower(&l.username) == lower(&u.username));
-        if taken_name || !created_names.insert(lower(&u.username)) {
+            .any(|l| lower(&l.username) == lower(&u.username))
+            || !created_names.insert(lower(&u.username))
+        {
             problems.push(
                 "username is already taken here: map this user to an existing account".into(),
             );
         }
-        if let Some(e) = &u.email
+        if full
+            && let Some(e) = &u.email
             && (locals
                 .iter()
                 .any(|l| l.email.as_deref().map(lower) == Some(lower(e)))
@@ -385,7 +536,7 @@ async fn plan_users(
                 .push("email is already in use here: map this user to an existing account".into());
         }
         for p in problems {
-            errors.push(format!("user {}: {p}", u.username));
+            errors.push(user_finding("invalid_user", u, None, &p));
         }
         let local_id = if by_id.contains_key(&u.id) {
             Uuid::now_v7()
@@ -393,8 +544,8 @@ async fn plan_users(
             u.id
         };
         res.users.insert(u.id, local_id);
-        res.creates.push((u.clone(), local_id));
-        let full = scope == ScopeKind::Instance && u.account.is_some();
+        res.creates.insert(u.id, local_id);
+        let account = u.account.as_ref().filter(|_| full);
         plans.push(UserPlan {
             archive_id: u.id,
             username: u.username.clone(),
@@ -408,6 +559,14 @@ async fn plan_users(
             matched_by: None,
             local_id,
             local_username: u.username.clone(),
+            is_admin: account.is_some_and(|a| a.is_admin),
+            is_active: account.is_some_and(|a| a.is_active),
+            has_password: full && *has_password,
+            auth_source: if full {
+                source_of(u).to_owned()
+            } else {
+                "local".to_owned()
+            },
         });
     }
     Ok(plans)
@@ -415,31 +574,42 @@ async fn plan_users(
 
 async fn plan_projects(
     conn: &mut PgConnection,
-    ds: &Dataset,
+    analysis: &Analysis,
     options: &ImportOptions,
     res: &mut Resolution,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<Finding>,
 ) -> ApiResult<Vec<ProjectPlan>> {
-    if options.project_key.is_some() && ds.projects.len() != 1 {
-        errors
-            .push("project_key needs an archive with exactly one project; use project_keys".into());
+    let single = analysis.projects.len() == 1;
+    if options.project_key.is_some() && !single {
+        errors.push(Finding::new(
+            "invalid_option",
+            "project_key needs an archive with exactly one project; use project_keys",
+        ));
     }
     let mut targets = HashSet::new();
     let mut plans = Vec::new();
-    for p in &ds.projects {
+    for summary in &analysis.projects {
+        let p = &summary.record;
         let key = options
             .project_keys
             .get(&p.key)
-            .or(options
-                .project_key
-                .as_ref()
-                .filter(|_| ds.projects.len() == 1))
+            .or(options.project_key.as_ref().filter(|_| single))
             .map_or_else(|| p.key.clone(), |k| k.trim().to_owned());
+        let mut f = |code: &str, msg: String| {
+            let mut finding = Finding::new(code, msg);
+            finding.record = Some(p.key.clone());
+            finding.field = Some("key".into());
+            errors.push(finding);
+        };
         if !valid_key(&key) {
-            errors.push(format!(
-                "project {}: key {key:?} is invalid (2-10 characters: an uppercase letter, then uppercase letters or digits)",
-                p.key
-            ));
+            f(
+                "invalid_key",
+                format!(
+                    "project {}: the key {:?} is invalid (2-10 characters: an uppercase letter, then uppercase letters or digits)",
+                    p.key,
+                    super::format::clip(&key)
+                ),
+            );
         }
         let taken: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
@@ -447,15 +617,29 @@ async fn plan_projects(
                 .fetch_one(&mut *conn)
                 .await?;
         if taken {
-            errors.push(format!(
-                "project {}: the key {key} is already in use here; choose a new key (option project_key or project_keys)",
-                p.key
-            ));
+            f(
+                "key_taken",
+                format!(
+                    "project {}: the key {key} is already in use here; choose a new key (option project_key or project_keys)",
+                    p.key
+                ),
+            );
         }
         if !targets.insert(key.clone()) {
-            errors.push(format!("two projects would get the key {key}"));
+            f("key_taken", format!("two projects would get the key {key}"));
         }
-        let collides = ids_exist(conn, ds, p.id).await?;
+        // Ids are minted per instance: if the project, its types or statuses
+        // exist here, this is a copy and every id of it is regenerated.
+        let collides: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)
+                 OR EXISTS (SELECT 1 FROM issue_types WHERE id = ANY($2))
+                 OR EXISTS (SELECT 1 FROM statuses WHERE id = ANY($3))",
+        )
+        .bind(p.id)
+        .bind(&summary.type_ids)
+        .bind(&summary.status_ids)
+        .fetch_one(&mut *conn)
+        .await?;
         if collides {
             res.remap.insert(p.id);
         }
@@ -464,250 +648,63 @@ async fn plan_projects(
             archive_key: p.key.clone(),
             key,
             name: p.name.clone(),
-            issues: ds.issues.iter().filter(|i| i.project_id == p.id).count() as u64,
+            issues: summary.issues,
             ids_preserved: !collides,
         });
     }
     if let Some(k) = options
         .project_keys
         .keys()
-        .find(|k| !ds.projects.iter().any(|p| &p.key == *k))
+        .find(|k| !analysis.projects.iter().any(|p| &p.record.key == *k))
     {
-        errors.push(format!("project_keys: {k} is not a project in the archive"));
+        errors.push(Finding::new(
+            "invalid_option",
+            format!("project_keys: {k} is not a project in the archive"),
+        ));
     }
     Ok(plans)
 }
 
-/// Whether any id of a project's records already exists here.
-async fn ids_exist(conn: &mut PgConnection, ds: &Dataset, project: Uuid) -> ApiResult<bool> {
-    let issues: Vec<Uuid> = ds
-        .issues
-        .iter()
-        .filter(|i| i.project_id == project)
-        .map(|i| i.id)
-        .collect();
-    let issue_set: HashSet<Uuid> = issues.iter().copied().collect();
-    let types: Vec<Uuid> = ds
-        .issue_types
-        .iter()
-        .filter(|t| t.project_id == project)
-        .map(|t| t.id)
-        .collect();
-    let statuses: Vec<Uuid> = ds
-        .statuses
-        .iter()
-        .filter(|s| s.project_id == project)
-        .map(|s| s.id)
-        .collect();
-    let comments: Vec<Uuid> = ds
-        .comments
-        .iter()
-        .filter(|c| issue_set.contains(&c.issue_id))
-        .map(|c| c.id)
-        .collect();
-    let links: Vec<Uuid> = ds
-        .links
-        .iter()
-        .filter(|l| issue_set.contains(&l.source_id))
-        .map(|l| l.id)
-        .collect();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)
-             OR EXISTS (SELECT 1 FROM issues WHERE id = ANY($2))
-             OR EXISTS (SELECT 1 FROM issue_types WHERE id = ANY($3))
-             OR EXISTS (SELECT 1 FROM statuses WHERE id = ANY($4))
-             OR EXISTS (SELECT 1 FROM comments WHERE id = ANY($5))
-             OR EXISTS (SELECT 1 FROM issue_links WHERE id = ANY($6))",
-    )
-    .bind(project)
-    .bind(&issues)
-    .bind(&types)
-    .bind(&statuses)
-    .bind(&comments)
-    .bind(&links)
-    .fetch_one(&mut *conn)
-    .await?)
-}
-
-/// Referential integrity inside the archive: every reference resolves to a
-/// record of the right project, and ids are unique.
-#[allow(clippy::too_many_lines)] // one linear mapping, clearer in one place
-pub fn integrity_errors(ds: &Dataset) -> Vec<String> {
-    let mut errors = Vec::new();
-    let mut dup = |what: &str, ids: Vec<Uuid>| {
-        let mut seen = HashSet::new();
-        if let Some(id) = ids.into_iter().find(|id| !seen.insert(*id)) {
-            errors.push(format!("{what} {id} appears twice"));
-        }
-    };
-    dup("user", ds.users.iter().map(|u| u.id).collect());
-    dup("project", ds.projects.iter().map(|p| p.id).collect());
-    dup("issue type", ds.issue_types.iter().map(|t| t.id).collect());
-    dup("status", ds.statuses.iter().map(|s| s.id).collect());
-    dup("issue", ds.issues.iter().map(|i| i.id).collect());
-    dup("comment", ds.comments.iter().map(|c| c.id).collect());
-    dup("link", ds.links.iter().map(|l| l.id).collect());
-
-    // Names are unique per project regardless of case (as the database
-    // enforces): catch it in the dry run rather than at apply.
-    let mut names = HashSet::new();
-    let types = ds
-        .issue_types
-        .iter()
-        .map(|t| ("issue type", t.project_id, &t.name));
-    let statuses = ds
-        .statuses
-        .iter()
-        .map(|s| ("status", s.project_id, &s.name));
-    for (what, project, name) in types.chain(statuses) {
-        if !names.insert((what, project, name.trim().to_lowercase())) {
-            errors.push(format!("two {what}s of a project are named {name:?}"));
-        }
-    }
-    let users: HashSet<Uuid> = ds.users.iter().map(|u| u.id).collect();
-    let projects: HashSet<Uuid> = ds.projects.iter().map(|p| p.id).collect();
-    let types: HashMap<Uuid, Uuid> = ds
-        .issue_types
-        .iter()
-        .map(|t| (t.id, t.project_id))
-        .collect();
-    let statuses: HashMap<Uuid, Uuid> = ds.statuses.iter().map(|s| (s.id, s.project_id)).collect();
-    let issues: HashMap<Uuid, Uuid> = ds.issues.iter().map(|i| (i.id, i.project_id)).collect();
-
-    let check_user = |what: &str, id: Option<Uuid>, errors: &mut Vec<String>| {
-        if let Some(id) = id
-            && !users.contains(&id)
-        {
-            errors.push(format!(
-                "{what} refers to user {id}, which is not in users.ndjson"
+/// Instance-wide parts: providers to add, and what their admins must redo.
+async fn plan_instance(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    res: &mut Resolution,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<()> {
+    for p in &analysis.providers {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM auth_providers WHERE id = $1 OR lower(name) = lower($2))",
+        )
+        .bind(p.id)
+        .bind(&p.name)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists {
+            warnings.push(Finding::new(
+                "provider_skipped",
+                format!(
+                    "single sign-on provider {:?} is already configured here and is left unchanged",
+                    p.name
+                ),
             ));
+            continue;
         }
-    };
-    for p in &ds.projects {
-        check_user(&format!("project {}", p.key), p.lead_id, &mut errors);
-        check_user(&format!("project {}", p.key), p.created_by, &mut errors);
-    }
-    let in_project = |what: &str, project: Uuid, errors: &mut Vec<String>| {
-        if !projects.contains(&project) {
-            errors.push(format!(
-                "{what} refers to project {project}, which is not in projects.ndjson"
-            ));
-        }
-    };
-    for m in &ds.members {
-        in_project("a membership", m.project_id, &mut errors);
-        check_user("a membership", Some(m.user_id), &mut errors);
-    }
-    for t in &ds.issue_types {
-        in_project(&format!("issue type {}", t.name), t.project_id, &mut errors);
-    }
-    for s in &ds.statuses {
-        in_project(&format!("status {}", s.name), s.project_id, &mut errors);
-    }
-    for t in &ds.transitions {
-        if statuses.get(&t.from_status_id) != Some(&t.project_id)
-            || statuses.get(&t.to_status_id) != Some(&t.project_id)
-        {
-            errors.push(format!(
-                "a transition of project {} refers to an unknown status",
-                t.project_id
-            ));
-        }
-    }
-    for i in &ds.issues {
-        let what = format!("issue {} #{}", i.id, i.number);
-        in_project(&what, i.project_id, &mut errors);
-        if types.get(&i.type_id) != Some(&i.project_id) {
-            errors.push(format!("{what} has an issue type outside its project"));
-        }
-        if statuses.get(&i.status_id) != Some(&i.project_id) {
-            errors.push(format!("{what} has a status outside its project"));
-        }
-        if let Some(parent) = i.parent_id
-            && issues.get(&parent) != Some(&i.project_id)
-        {
-            errors.push(format!("{what} has a parent outside its project"));
-        }
-        if !crate::work::rank::is_valid(&i.rank) {
-            errors.push(format!("{what} has an invalid rank"));
-        }
-        check_user(&what, i.assignee_id, &mut errors);
-        check_user(&what, i.reporter_id, &mut errors);
-    }
-    let mut ranks = HashSet::new();
-    let mut numbers = HashSet::new();
-    for i in &ds.issues {
-        if !ranks.insert((i.project_id, i.rank.as_str())) {
-            errors.push(format!("two issues share the rank {}", i.rank));
-        }
-        if !numbers.insert((i.project_id, i.number)) {
-            errors.push(format!("two issues share the number {}", i.number));
-        }
-    }
-    let on_issue = |what: &str, id: Uuid, errors: &mut Vec<String>| {
-        if !issues.contains_key(&id) {
-            errors.push(format!(
-                "{what} refers to issue {id}, which is not in issues.ndjson"
-            ));
-        }
-    };
-    for c in &ds.comments {
-        on_issue("a comment", c.issue_id, &mut errors);
-        check_user("a comment", c.author_id, &mut errors);
-    }
-    for l in &ds.links {
-        on_issue("a link", l.source_id, &mut errors);
-        on_issue("a link", l.target_id, &mut errors);
-        check_user("a link", l.created_by, &mut errors);
-    }
-    for w in &ds.watchers {
-        on_issue("a watcher", w.issue_id, &mut errors);
-        check_user("a watcher", Some(w.user_id), &mut errors);
-    }
-    for h in &ds.history {
-        on_issue("a history entry", h.issue_id, &mut errors);
-        check_user("a history entry", h.actor_id, &mut errors);
-    }
-    // Cap the list: one bad reference tends to repeat thousands of times.
-    let total = errors.len();
-    if total > 50 {
-        errors.truncate(50);
-        errors.push(format!("... and {} more problems", total - 50));
-    }
-    errors
-}
-
-#[cfg(test)]
-mod tests {
-    use chrono::Utc;
-
-    use super::*;
-    use crate::{portability::format::StatusRecord, work::statuses::StatusCategory};
-
-    fn status(project: Uuid, name: &str) -> StatusRecord {
-        StatusRecord {
-            id: Uuid::now_v7(),
-            project_id: project,
-            name: name.into(),
-            category: StatusCategory::Todo,
-            color: "#000000".into(),
-            position: 0,
-            created_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn integrity_catches_dangling_references_and_duplicate_names() {
-        let project = Uuid::now_v7();
-        let ds = Dataset {
-            statuses: vec![status(project, "Done"), status(project, "done ")],
-            ..Dataset::default()
+        res.providers.insert(p.id);
+        let secret = match p.kind.as_str() {
+            "ldap" => "bind password",
+            "oidc" => "client secret",
+            _ => "SP private key",
         };
-        let errors = integrity_errors(&ds);
-        assert!(errors.iter().any(|e| e.contains("named")), "{errors:?}");
-        assert!(
-            errors.iter().any(|e| e.contains("not in projects.ndjson")),
-            "{errors:?}"
-        );
+        warnings.push(Finding::new("provider_secrets", format!(
+            "single sign-on provider {:?} ({}) is restored without its secrets: enter its {secret} again under Admin → Authentication; until then sign-ins through it fail",
+            p.name, p.kind
+        )));
     }
+    if let Some(s) = &analysis.settings
+        && s.settings["maintenance"]["enabled"] == true
+    {
+        warnings.push(Finding::new("maintenance_on", "the archived settings have maintenance mode on: only administrators can make changes after the import"));
+    }
+    Ok(())
 }

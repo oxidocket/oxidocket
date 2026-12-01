@@ -1,6 +1,9 @@
 //! Archive storage in Postgres: one `portability_archives` row plus 1 MiB
-//! `bytea` chunks, so any pod can serve or import any archive. Expired
-//! archives are deleted by the cleanup job.
+//! `bytea` chunks, so any pod can serve or import any archive. Archives are
+//! written and read chunk by chunk; nothing holds a whole archive in memory.
+//! Expired archives are deleted by the cleanup job.
+
+use std::io::{self, Read};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
@@ -9,10 +12,8 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
-use super::{CLEANUP_JOB, format::ScopeKind};
+use super::{CLEANUP_JOB, codec::CHUNK, format::ScopeKind};
 use crate::{coord::jobs::Job, error::ApiResult, state::AppState};
-
-const CHUNK: usize = 1 << 20;
 
 /// Metadata of a stored archive.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -24,72 +25,113 @@ pub struct StoredArchive {
     pub scope: String,
     /// `oxidocket` | `jira_json` | `jira_csv`
     pub source: String,
-    pub project_id: Option<Uuid>,
+    pub project_ids: Vec<Uuid>,
     pub created_by: Uuid,
     pub filename: String,
     pub size_bytes: i64,
     pub sha256: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    pub analysis: Option<Value>,
     pub apply_job_id: Option<Uuid>,
+    pub failure: Option<Value>,
     pub applied_at: Option<DateTime<Utc>>,
     pub result: Option<Value>,
 }
 
-const COLUMNS: &str = "id, kind, scope, source, project_id, created_by, filename, size_bytes, \
-                       sha256, created_at, expires_at, apply_job_id, applied_at, result";
+impl StoredArchive {
+    pub fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::parse(&self.scope)
+    }
+}
+
+const COLUMNS: &str = "id, kind, scope, source, project_ids, created_by, filename, size_bytes, \
+                       sha256, created_at, expires_at, analysis, apply_job_id, failure, applied_at, result";
 
 pub struct NewArchive<'a> {
     pub id: Uuid,
     pub kind: &'a str,
     pub scope: ScopeKind,
     pub source: &'a str,
-    pub project_id: Option<Uuid>,
+    pub project_ids: Vec<Uuid>,
     pub created_by: Uuid,
     pub filename: String,
 }
 
-/// Store an archive (replacing any partial copy with the same id, so retried
-/// jobs are idempotent) and schedule its cleanup.
-pub async fn save(
-    conn: &mut PgConnection,
-    new: NewArchive<'_>,
-    bytes: &[u8],
-) -> ApiResult<StoredArchive> {
+/// Start an archive (replacing any partial copy with the same id, so retried
+/// jobs are idempotent). Add chunks with [`put_chunk`], then [`complete`].
+pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<()> {
     let expires_at = Utc::now()
         + chrono::Duration::from_std(*super::RETENTION).unwrap_or(chrono::Duration::hours(24));
     sqlx::query("DELETE FROM portability_archives WHERE id = $1")
         .bind(new.id)
         .execute(&mut *conn)
         .await?;
-    let stored: StoredArchive = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    sqlx::query(
         "INSERT INTO portability_archives
-                (id, kind, scope, source, project_id, created_by, filename, size_bytes, sha256, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING {COLUMNS}"
-    )))
+                (id, kind, scope, source, project_ids, created_by, filename, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
     .bind(new.id)
     .bind(new.kind)
     .bind(new.scope.as_str())
     .bind(new.source)
-    .bind(new.project_id)
+    .bind(&new.project_ids)
     .bind(new.created_by)
     .bind(&new.filename)
-    .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
-    .bind(super::archive::sha256_hex(bytes))
     .bind(expires_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn put_chunk(conn: &mut PgConnection, id: Uuid, seq: i32, data: &[u8]) -> ApiResult<()> {
+    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(seq)
+        .bind(data)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Record the final size and hash and schedule the archive's cleanup.
+pub async fn complete(
+    conn: &mut PgConnection,
+    id: Uuid,
+    size: u64,
+    sha256: &str,
+) -> ApiResult<StoredArchive> {
+    let stored: StoredArchive = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE portability_archives SET size_bytes = $2, sha256 = $3 WHERE id = $1 RETURNING {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(i64::try_from(size).unwrap_or(i64::MAX))
+    .bind(sha256)
     .fetch_one(&mut *conn)
     .await?;
-    for (seq, chunk) in (0i32..).zip(bytes.chunks(CHUNK)) {
-        sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
-            .bind(new.id)
-            .bind(seq)
-            .bind(chunk)
-            .execute(&mut *conn)
-            .await?;
-    }
-    schedule_cleanup(conn, expires_at).await?;
+    schedule_cleanup(conn, stored.expires_at).await?;
     Ok(stored)
+}
+
+/// Store a small in-memory archive in one go.
+pub async fn save(
+    conn: &mut PgConnection,
+    new: NewArchive<'_>,
+    bytes: &[u8],
+) -> ApiResult<StoredArchive> {
+    let id = new.id;
+    create(conn, new).await?;
+    for (seq, chunk) in (0i32..).zip(bytes.chunks(CHUNK)) {
+        put_chunk(conn, id, seq, chunk).await?;
+    }
+    complete(
+        conn,
+        id,
+        bytes.len() as u64,
+        &super::codec::sha256_hex(bytes),
+    )
+    .await
 }
 
 pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Option<StoredArchive>> {
@@ -111,16 +153,12 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<StoredA
     .await?)
 }
 
-/// The whole archive in memory (imports parse it at once; bounded by the
-/// upload limit).
-pub async fn load<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Vec<u8>> {
-    let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT data FROM portability_chunks WHERE archive_id = $1 ORDER BY seq",
-    )
-    .bind(id)
-    .fetch_all(db)
-    .await?;
-    Ok(chunks.concat())
+async fn chunk(db: &PgPool, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar("SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2")
+        .bind(id)
+        .bind(seq)
+        .fetch_optional(db)
+        .await
 }
 
 /// Stream an archive chunk by chunk (downloads hold one chunk at a time).
@@ -128,16 +166,84 @@ pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Er
     futures_util::stream::try_unfold(0i32, move |seq| {
         let db = db.clone();
         async move {
-            let data: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2",
-            )
-            .bind(id)
-            .bind(seq)
-            .fetch_optional(&db)
-            .await?;
-            Ok(data.map(|d| (Bytes::from(d), seq + 1)))
+            Ok(chunk(&db, id, seq)
+                .await?
+                .map(|d| (Bytes::from(d), seq + 1)))
         }
     })
+}
+
+/// A blocking [`Read`] over a stored archive, for codec threads. Create it on
+/// the async runtime, use it from `spawn_blocking`.
+pub struct ChunkReader {
+    runtime: tokio::runtime::Handle,
+    db: PgPool,
+    id: Uuid,
+    seq: i32,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChunkReader {
+    pub fn new(db: PgPool, id: Uuid) -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            db,
+            id,
+            seq: 0,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.buf.len() {
+            let next = self
+                .runtime
+                .block_on(chunk(&self.db, self.id, self.seq))
+                .map_err(io::Error::other)?;
+            let Some(next) = next else { return Ok(0) };
+            self.buf = next;
+            self.pos = 0;
+            self.seq += 1;
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// A blocking [`Read`] fed from async code through a bounded channel (an
+/// upload being received). Ends when the sender is dropped.
+pub struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    buf: Bytes,
+}
+
+impl ChannelReader {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
+        Self {
+            rx,
+            buf: Bytes::new(),
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.buf.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(b) => self.buf = b,
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf.split_to(n));
+        Ok(n)
+    }
 }
 
 pub async fn delete<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<bool> {

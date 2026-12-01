@@ -2,28 +2,51 @@
 //! instance as versioned `.tar.zst` archives (see `docs/export-format.md`),
 //! plus importers for Jira exports.
 //!
-//! Pipeline:
-//! * **Export** (`export`): a background job reads one consistent snapshot
-//!   into a [`format::Dataset`], encodes it with [`archive::write`] and stores
-//!   the bytes in Postgres ([`store`]) for the requester to download.
-//! * **Import**: an upload is stored as an archive (Jira exports are converted
-//!   to one first, see [`jira`]), checked with [`archive::read`] and turned
-//!   into a dry-run [`plan::Plan`]. Applying runs as a job in one transaction
-//!   ([`apply`]).
+//! Pipeline (memory stays bounded whatever the archive size):
+//! * **Export** ([`export`]): a background job streams one consistent
+//!   snapshot through the [`codec`] into the chunk table ([`store`]).
+//! * **Upload**: the request body is streamed into the chunk table and,
+//!   at the same time, read once by the [`analysis`] (format, integrity,
+//!   field validation). Jira exports are converted to an archive first
+//!   ([`jira`]).
+//! * **Dry run** ([`plan`]): the stored analysis plus the instance's current
+//!   state: conflicts, user mapping, privileges granted.
+//! * **Apply** ([`apply`]): a job streams the archive again into one
+//!   transaction.
 //! * **Cleanup**: expired archives are deleted by the `portability.cleanup`
 //!   job, scheduled whenever an archive is stored.
+//!
+//! Exports and imports share a per-pod job lane (`OXIDOCKET_PORTABILITY_JOBS`,
+//! default 1), so they never occupy every worker; their CPU work runs on
+//! blocking threads, never on the async runtime.
 
+pub mod analysis;
 pub mod apply;
-pub mod archive;
+pub mod codec;
 pub mod export;
 pub mod format;
 pub mod jira;
 pub mod plan;
 pub mod store;
 
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
-use crate::coord::jobs::JobRegistry;
+use serde_json::Value;
+use sqlx::PgPool;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::{
+    coord::jobs::{self, Job, JobRegistry, Permanent},
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
 
 pub const EXPORT_JOB: &str = "portability.export";
 pub const IMPORT_JOB: &str = "portability.import";
@@ -32,10 +55,11 @@ pub const CLEANUP_JOB: &str = "portability.cleanup";
 /// Size limits for uploads and archive decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 100 MiB): largest upload.
+    /// `OXIDOCKET_IMPORT_MAX_BYTES` (default 256 MiB): largest upload. Uploads
+    /// stream to the database, so this bounds storage, not memory.
     pub max_upload_bytes: u64,
-    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 1 GiB): the most an
-    /// archive may expand to.
+    /// `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` (default 2 GiB): the most an
+    /// archive may expand to (bounds work, not memory).
     pub max_uncompressed_bytes: u64,
     /// `OXIDOCKET_IMPORT_MAX_RATIO` (default 200): the most an archive may
     /// expand relative to its compressed size...
@@ -43,15 +67,19 @@ pub struct Limits {
     /// ...once it is larger than this (16 MiB), so tiny archives of empty
     /// files are not flagged.
     pub ratio_floor_bytes: u64,
+    /// `OXIDOCKET_JIRA_MAX_BYTES` (default 32 MiB): largest Jira export.
+    /// Jira files are converted in memory (several times their size).
+    pub max_jira_bytes: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_upload_bytes: 100 << 20,
-            max_uncompressed_bytes: 1 << 30,
+            max_upload_bytes: 256 << 20,
+            max_uncompressed_bytes: 2 << 30,
             max_ratio: 200,
             ratio_floor_bytes: 16 << 20,
+            max_jira_bytes: 32 << 20,
         }
     }
 }
@@ -77,6 +105,7 @@ impl Limits {
             ),
             max_ratio: env_u64("OXIDOCKET_IMPORT_MAX_RATIO", d.max_ratio),
             ratio_floor_bytes: d.ratio_floor_bytes,
+            max_jira_bytes: env_u64("OXIDOCKET_JIRA_MAX_BYTES", d.max_jira_bytes),
         }
     }
 }
@@ -90,9 +119,120 @@ pub static RETENTION: LazyLock<Duration> = LazyLock::new(|| {
     Duration::from_secs(env_u64("OXIDOCKET_EXPORT_RETENTION_HOURS", 24).max(1) * 3600)
 });
 
-/// Register the portability job handlers.
+/// `OXIDOCKET_EXPORT_MAX_BYTES` (default 2 GiB): the largest export archive
+/// (compressed). Larger exports fail with a clear message.
+pub fn export_limit() -> u64 {
+    static LIMIT: LazyLock<u64> = LazyLock::new(|| env_u64("OXIDOCKET_EXPORT_MAX_BYTES", 2 << 30));
+    *LIMIT
+}
+
+/// `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 900): how long an upload request
+/// may take (other requests keep the 60-second limit).
+pub fn upload_timeout() -> Duration {
+    static SECS: LazyLock<u64> = LazyLock::new(|| env_u64("OXIDOCKET_UPLOAD_TIMEOUT_SECS", 900));
+    Duration::from_secs(*SECS)
+}
+
+/// `OXIDOCKET_PORTABILITY_JOBS` (default 1): exports and imports run at once
+/// per pod.
+pub fn lane_size() -> usize {
+    usize::try_from(env_u64("OXIDOCKET_PORTABILITY_JOBS", 1))
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Map codec I/O errors: the export size cap is the caller's problem (409),
+/// anything else is ours.
+pub fn io_err(e: std::io::Error) -> ApiError {
+    let msg = e.to_string();
+    if msg.contains("export limit") {
+        ApiError::conflict(msg)
+    } else {
+        ApiError::Internal(e.into())
+    }
+}
+
+/// Run CPU-bound codec work on a blocking thread, off the async runtime.
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+}
+
+/// Reports job progress and renews the job's lease every few seconds while
+/// work runs, so long imports and exports are never re-queued as dead.
+pub struct Heartbeat {
+    progress: Arc<AtomicU32>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    pub fn start(db: PgPool, job: Uuid) -> Self {
+        let progress = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let shared = progress.clone();
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let p = f32::from_bits(shared.load(Ordering::Relaxed));
+                if let Err(e) = jobs::set_progress(&db, job, p).await {
+                    tracing::warn!(error = %e, %job, "could not report job progress");
+                }
+            }
+        });
+        Self {
+            progress,
+            task: Some(task),
+        }
+    }
+
+    /// A heartbeat that reports nowhere (direct calls, tests).
+    pub fn none() -> Self {
+        Self {
+            progress: Arc::new(AtomicU32::new(0)),
+            task: None,
+        }
+    }
+
+    pub fn set(&self, p: f32) {
+        self.progress
+            .store(p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// Job failures from bad input or conflicts are permanent (no retries).
+pub fn job_error(e: ApiError) -> anyhow::Error {
+    match e {
+        ApiError::Internal(err) => err,
+        other => Permanent(apply::describe(&other)).into(),
+    }
+}
+
+async fn run_export_job(state: AppState, job: Job) -> anyhow::Result<Value> {
+    let req: export::ExportJob = serde_json::from_value(job.payload.clone())?;
+    let requester = job
+        .created_by
+        .ok_or_else(|| Permanent("the requesting user no longer exists".into()))?;
+    let beat = Heartbeat::start(state.db.clone(), job.id);
+    export::run(&state, job.id, requester, &req, &beat)
+        .await
+        .map_err(job_error)
+}
+
+/// Register the portability job handlers and their lane.
 pub fn register_jobs(reg: &mut JobRegistry) {
-    reg.register(EXPORT_JOB, export::run_job)
+    reg.register(EXPORT_JOB, run_export_job)
         .register(IMPORT_JOB, apply::run_job)
-        .register(CLEANUP_JOB, store::run_cleanup_job);
+        .register(CLEANUP_JOB, store::run_cleanup_job)
+        .limit(&[EXPORT_JOB, IMPORT_JOB], lane_size());
 }

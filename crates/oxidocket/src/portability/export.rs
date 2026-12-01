@@ -1,21 +1,36 @@
-//! Export: read a consistent snapshot of a project (or every project) into a
-//! [`Dataset`], encode it and store the archive for download.
+//! Export: stream a consistent snapshot of some projects (or the instance)
+//! into a `.tar.zst` stored in the chunk table, in bounded memory.
+//!
+//! Two passes over one `REPEATABLE READ` snapshot: the first measures each
+//! file (size, line count, SHA-256) so the manifest can come first; the
+//! second writes the archive, and fails if any file differs from what the
+//! first pass measured. Rows are fetched in batches with `ORDER BY` matching
+//! `Dataset::sort`; encoding, hashing and compression run on blocking
+//! threads.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, postgres::PgRow};
 use uuid::Uuid;
 
 use super::{
-    archive,
-    format::{AccountRecord, Dataset, Includes, ProjectRecord, Scope, ScopeKind, UserRecord},
+    Heartbeat, blocking,
+    codec::{self, MemberStats, Packer},
+    export_limit,
+    format::{
+        AccountRecord, CommentRecord, Entity, HistoryRecord, Includes, IssueRecord,
+        IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord, ProjectRecord, ProviderRecord, Scope,
+        ScopeKind, SettingsRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord,
+    },
+    io_err,
     store::{self, NewArchive},
 };
 use crate::{
-    coord::jobs::{self, Job},
+    admin::settings::Settings,
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -24,19 +39,13 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportJob {
     pub scope: ScopeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<Uuid>,
-    /// Emails and external ids (when the requester is an instance admin).
+    /// Project scope: the projects exported together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<Uuid>,
+    /// User emails (project scope: a matching hint for the importer).
     pub include_emails: bool,
     /// Password hashes (instance scope, explicit admin opt-in).
     pub include_password_hashes: bool,
-}
-
-macro_rules! user_select {
-    () => {
-        "id, username, display_name, email, avatar_url, auth_source, external_id, is_admin,
-         is_active, preferences, created_at, updated_at, last_login_at, password_hash"
-    };
 }
 
 #[derive(sqlx::FromRow)]
@@ -59,173 +68,274 @@ struct UserRow {
 
 impl UserRow {
     fn into_record(self, req: &ExportJob) -> UserRecord {
-        let account = (req.scope == ScopeKind::Instance).then(|| AccountRecord {
-            is_admin: self.is_admin,
-            is_active: self.is_active,
-            preferences: self.preferences,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-            last_login_at: self.last_login_at,
-            password_hash: self.password_hash.filter(|_| req.include_password_hashes),
-        });
+        let instance = req.scope == ScopeKind::Instance;
         UserRecord {
             id: self.id,
             username: self.username,
             display_name: self.display_name,
             email: self.email.filter(|_| req.include_emails),
             avatar_url: self.avatar_url,
-            auth_source: self.auth_source,
-            external_id: self.external_id.filter(|_| req.include_emails),
-            account,
+            auth_source: instance.then_some(self.auth_source),
+            external_id: self.external_id.filter(|_| instance),
+            account: instance.then(|| AccountRecord {
+                is_admin: self.is_admin,
+                is_active: self.is_active,
+                preferences: self.preferences,
+                created_at: self.created_at,
+                updated_at: self.updated_at,
+                last_login_at: self.last_login_at,
+                password_hash: self.password_hash.filter(|_| req.include_password_hashes),
+            }),
         }
     }
 }
 
-/// Issues of the exported projects (`$1`), for the per-issue tables.
+#[derive(sqlx::FromRow)]
+struct SettingsRow {
+    settings: Value,
+    local_login_enabled: bool,
+}
+
+impl From<SettingsRow> for SettingsRecord {
+    /// The normalized document, so a restore (which saves it normalized)
+    /// exports byte-identically.
+    fn from(r: SettingsRow) -> Self {
+        Self {
+            settings: Value::Object(Settings::from_stored(&r.settings).0.to_map()),
+            local_login_enabled: r.local_login_enabled,
+        }
+    }
+}
+
+/// Issues of the exported projects (`$1`).
 const ISSUES_OF: &str = "SELECT id FROM issues WHERE project_id = ANY($1)";
 
-/// Read the data in scope. Run inside a `REPEATABLE READ` transaction so every
-/// table comes from the same snapshot (no dangling references).
-pub async fn collect(conn: &mut PgConnection, req: &ExportJob) -> ApiResult<Dataset> {
-    let projects: Vec<ProjectRecord> = sqlx::query_as(
-        "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
-                transitions_restricted, issue_seq, created_by, created_at, updated_at
-           FROM projects WHERE $1::uuid IS NULL OR id = $1 ORDER BY key",
+/// Every user the exported projects refer to (outside history values).
+fn referenced_users_sql() -> String {
+    format!(
+        "SELECT coalesce(array_agg(DISTINCT u), '{{}}') FROM (
+             SELECT lead_id AS u FROM projects WHERE id = ANY($1)
+             UNION ALL SELECT created_by FROM projects WHERE id = ANY($1)
+             UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
+             UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
+             UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
+             UNION ALL SELECT author_id FROM comments WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT created_by FROM issue_links
+                        WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})
+             UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT actor_id FROM issue_history WHERE issue_id IN ({ISSUES_OF})
+         ) x WHERE u IS NOT NULL"
     )
-    .bind(req.project_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    if req.scope == ScopeKind::Project && projects.is_empty() {
-        return Err(ApiError::not_found("project"));
-    }
-    let ids: Vec<Uuid> = projects.iter().map(|p| p.id).collect();
-    macro_rules! rows {
-        ($sql:expr) => {
-            sqlx::query_as(sqlx::AssertSqlSafe($sql))
-                .bind(&ids)
-                .fetch_all(&mut *conn)
-                .await?
-        };
-    }
-    let mut ds = Dataset {
-        members: rows!(
-            "SELECT project_id, user_id, role, added_at FROM project_members
-              WHERE project_id = ANY($1) ORDER BY project_id, user_id"
-                .to_owned()
-        ),
-        issue_types: rows!(
-            "SELECT id, project_id, name, description, icon, color, level, position, created_at
-               FROM issue_types WHERE project_id = ANY($1)"
-                .to_owned()
-        ),
-        statuses: rows!(
-            "SELECT id, project_id, name, category, color, position, created_at
-               FROM statuses WHERE project_id = ANY($1)"
-                .to_owned()
-        ),
-        transitions: rows!(
-            "SELECT project_id, from_status_id, to_status_id FROM workflow_transitions
-              WHERE project_id = ANY($1)"
-                .to_owned()
-        ),
-        issues: rows!(
-            "SELECT id, project_id, number, type_id, status_id, summary, description, priority,
-                    assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
-                    created_at, updated_at, resolved_at
-               FROM issues WHERE project_id = ANY($1)"
-                .to_owned()
-        ),
-        comments: rows!(format!(
-            "SELECT id, issue_id, author_id, body, created_at, updated_at
-               FROM comments WHERE issue_id IN ({ISSUES_OF})"
-        )),
-        // Both ends must be exported; links leaving a project are dropped.
-        links: rows!(format!(
-            "SELECT id, source_id, target_id, kind, created_by, created_at FROM issue_links
-              WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})"
-        )),
-        watchers: rows!(format!(
-            "SELECT issue_id, user_id, added_at FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})"
-        )),
-        // Insertion order breaks ties; the importer re-inserts in file order.
-        history: rows!(format!(
-            "SELECT issue_id, actor_id, at, field, old_value, new_value FROM issue_history
-              WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id"
-        )),
-        projects,
-        ..Dataset::default()
-    };
-
-    let users: Vec<UserRow> = if req.scope == ScopeKind::Instance {
-        sqlx::query_as(concat!("SELECT ", user_select!(), " FROM users"))
-            .fetch_all(&mut *conn)
-            .await?
-    } else {
-        let refs: Vec<Uuid> = referenced_users(&ds).into_iter().collect();
-        sqlx::query_as(concat!(
-            "SELECT ",
-            user_select!(),
-            " FROM users WHERE id = ANY($1)"
-        ))
-        .bind(refs)
-        .fetch_all(&mut *conn)
-        .await?
-    };
-    ds.users = users.into_iter().map(|u| u.into_record(req)).collect();
-    Ok(ds)
 }
 
-/// Every user a dataset refers to (outside history values).
-pub fn referenced_users(ds: &Dataset) -> BTreeSet<Uuid> {
-    let mut ids = BTreeSet::new();
-    ids.extend(
-        ds.projects
-            .iter()
-            .flat_map(|p| [p.lead_id, p.created_by])
-            .flatten(),
-    );
-    ids.extend(ds.members.iter().map(|m| m.user_id));
-    ids.extend(
-        ds.issues
-            .iter()
-            .flat_map(|i| [i.assignee_id, i.reporter_id])
-            .flatten(),
-    );
-    ids.extend(ds.comments.iter().filter_map(|c| c.author_id));
-    ids.extend(ds.links.iter().filter_map(|l| l.created_by));
-    ids.extend(ds.watchers.iter().map(|w| w.user_id));
-    ids.extend(ds.history.iter().filter_map(|h| h.actor_id));
-    ids
+/// Where encoded lines go: measured (pass 1) or packed (pass 2).
+enum Sink {
+    Measure(MemberStats),
+    Pack(Box<Packer>),
 }
 
-/// Snapshot and encode an export; returns the archive bytes.
-pub async fn build(state: &AppState, req: &ExportJob) -> ApiResult<(Vec<u8>, Scope)> {
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
+impl Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Measure(stats) => {
+                stats.write(data);
+                Ok(Vec::new())
+            }
+            Self::Pack(packer) => {
+                packer.write(data)?;
+                packer.take_chunks()
+            }
+        }
+    }
+}
+
+/// The output side of a pass: the sink and (pass 2) the chunk writer.
+struct Out<'a> {
+    write: Option<&'a mut PgConnection>,
+    archive_id: Uuid,
+    seq: i32,
+    sink: Option<Sink>,
+}
+
+impl Out<'_> {
+    /// Encode a batch on a blocking thread and store the finished chunks.
+    async fn flush<T: Serialize + Send + 'static>(&mut self, rows: Vec<T>) -> ApiResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut sink = self
+            .sink
+            .take()
+            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no sink")))?;
+        let (sink, chunks) = blocking(move || {
+            let mut buf = Vec::new();
+            for row in &rows {
+                super::format::line(row, &mut buf);
+            }
+            let chunks = sink.write(&buf).map_err(io_err)?;
+            Ok((sink, chunks))
+        })
         .await?;
-    let mut ds = collect(&mut tx, req).await?;
-    tx.commit().await?;
-    let scope = Scope {
-        kind: req.scope,
-        project_key: (req.scope == ScopeKind::Project)
-            .then(|| ds.projects.first().map(|p| p.key.clone()))
-            .flatten(),
-    };
-    let includes = Includes {
-        emails: req.include_emails,
-        password_hashes: req.include_password_hashes && req.scope == ScopeKind::Instance,
-    };
-    let (bytes, _) = archive::write(&mut ds, scope.clone(), includes, Utc::now())
-        .map_err(|e| ApiError::Internal(e.into()))?;
-    Ok((bytes, scope))
+        self.sink = Some(sink);
+        self.store(chunks).await
+    }
+
+    async fn store(&mut self, chunks: Vec<Vec<u8>>) -> ApiResult<()> {
+        if let Some(conn) = self.write.as_deref_mut() {
+            for c in chunks {
+                store::put_chunk(conn, self.archive_id, self.seq, &c).await?;
+                self.seq += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rows per encoded batch: bounded memory even with 100 KB descriptions.
+const BATCH: usize = 256;
+
+/// Stream rows of `sql` (bound to `$1` when `bind` is given) into `out`.
+async fn rows<T, R>(
+    read: &mut PgConnection,
+    sql: String,
+    bind: Option<&[Uuid]>,
+    out: &mut Out<'_>,
+    map: impl Fn(T) -> R,
+) -> ApiResult<()>
+where
+    T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    R: Serialize + Send + 'static,
+{
+    let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
+    if let Some(ids) = bind {
+        query = query.bind(ids.to_vec());
+    }
+    let mut stream = query.fetch(&mut *read);
+    let mut batch = Vec::with_capacity(BATCH);
+    while let Some(row) = stream.try_next().await? {
+        batch.push(map(row));
+        if batch.len() >= BATCH {
+            out.flush(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))
+                .await?;
+        }
+    }
+    drop(stream);
+    out.flush(batch).await
+}
+
+/// What to export, fixed at the start of the snapshot.
+struct Plan<'a> {
+    req: &'a ExportJob,
+    projects: Vec<Uuid>,
+    users: Vec<Uuid>,
+}
+
+/// Stream one entity's file (in canonical order) into `out`.
+async fn entity(
+    read: &mut PgConnection,
+    out: &mut Out<'_>,
+    e: Entity,
+    p: &Plan<'_>,
+) -> ApiResult<()> {
+    let instance = p.req.scope == ScopeKind::Instance;
+    let ids = Some(p.projects.as_slice());
+    match e {
+        Entity::Users => {
+            let sql = "SELECT id, username, display_name, email, avatar_url, auth_source, external_id, is_admin,
+                        is_active, preferences, created_at, updated_at, last_login_at, password_hash
+                   FROM users WHERE id = ANY($1) ORDER BY id";
+            rows(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
+                r.into_record(p.req)
+            })
+            .await
+        }
+        Entity::Settings if instance => {
+            let sql = "SELECT s.settings, a.local_login_enabled FROM instance_settings s, auth_settings a";
+            rows(read, sql.to_owned(), None, out, |r: SettingsRow| {
+                SettingsRecord::from(r)
+            })
+            .await
+        }
+        Entity::Providers if instance => {
+            let sql = "SELECT id, kind, name, enabled, position, config, created_at, updated_at
+                         FROM auth_providers ORDER BY id";
+            rows(read, sql.to_owned(), None, out, |r: ProviderRecord| r).await
+        }
+        Entity::Settings | Entity::Providers => Ok(()),
+        Entity::Projects => {
+            let sql =
+                "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
+                              transitions_restricted, issue_seq, created_by, created_at, updated_at
+                         FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"";
+            rows(read, sql.to_owned(), ids, out, |r: ProjectRecord| r).await
+        }
+        Entity::Members => {
+            let sql = "SELECT project_id, user_id, role, added_at FROM project_members
+                        WHERE project_id = ANY($1) ORDER BY project_id, user_id";
+            rows(read, sql.to_owned(), ids, out, |r: MemberRecord| r).await
+        }
+        Entity::IssueTypes => {
+            let sql = "SELECT id, project_id, name, description, icon, color, level, position, created_at
+                         FROM issue_types WHERE project_id = ANY($1) ORDER BY project_id, position, id";
+            rows(read, sql.to_owned(), ids, out, |r: IssueTypeRecord| r).await
+        }
+        Entity::Statuses => {
+            let sql = "SELECT id, project_id, name, category, color, position, created_at
+                         FROM statuses WHERE project_id = ANY($1) ORDER BY project_id, position, id";
+            rows(read, sql.to_owned(), ids, out, |r: StatusRecord| r).await
+        }
+        Entity::Transitions => {
+            let sql = "SELECT project_id, from_status_id, to_status_id FROM workflow_transitions
+                        WHERE project_id = ANY($1) ORDER BY project_id, from_status_id, to_status_id";
+            rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
+        }
+        Entity::Issues => {
+            let sql =
+                "SELECT id, project_id, number, type_id, status_id, summary, description, priority,
+                              assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
+                              created_at, updated_at, resolved_at
+                         FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number";
+            rows(read, sql.to_owned(), ids, out, |r: IssueRecord| r).await
+        }
+        Entity::Comments => {
+            let sql = format!(
+                "SELECT id, issue_id, author_id, body, created_at, updated_at FROM comments
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id"
+            );
+            rows(read, sql, ids, out, |r: CommentRecord| r).await
+        }
+        Entity::Links => {
+            // Both ends must be exported; the rest are counted as dropped.
+            let sql = format!(
+                "SELECT id, source_id, target_id, kind, created_by, created_at FROM issue_links
+                  WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF}) ORDER BY id"
+            );
+            rows(read, sql, ids, out, |r: LinkRecord| r).await
+        }
+        Entity::Watchers => {
+            let sql = format!(
+                "SELECT issue_id, user_id, added_at FROM issue_watchers
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, user_id"
+            );
+            rows(read, sql, ids, out, |r: WatcherRecord| r).await
+        }
+        Entity::History => {
+            // Insertion order breaks ties; imports re-insert in file order.
+            let sql = format!(
+                "SELECT issue_id, actor_id, at, field, old_value, new_value FROM issue_history
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id"
+            );
+            rows(read, sql, ids, out, |r: HistoryRecord| r).await
+        }
+    }
 }
 
 pub fn filename(scope: &Scope, at: DateTime<Utc>) -> String {
-    let name = scope
-        .project_key
-        .as_deref()
-        .map_or_else(|| "instance".to_owned(), str::to_lowercase);
+    let name = match scope.project_keys.as_slice() {
+        [] => "instance".to_owned(),
+        [one] => one.to_lowercase(),
+        [first, rest @ ..] => format!("{}-and-{}-more", first.to_lowercase(), rest.len()),
+    };
     format!("oxidocket-{name}-{}.tar.zst", at.format("%Y%m%dT%H%M%SZ"))
 }
 
@@ -233,30 +343,159 @@ pub fn download_url(id: Uuid) -> String {
     format!("/api/v1/exports/{id}/download")
 }
 
-pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
-    let req: ExportJob = serde_json::from_value(job.payload.clone())?;
-    let requester = job
-        .created_by
-        .ok_or_else(|| anyhow::anyhow!("the requesting user no longer exists"))?;
-    jobs::set_progress(&state.db, job.id, 0.1).await?;
-    let (bytes, scope) = build(&state, &req).await?;
-    jobs::set_progress(&state.db, job.id, 0.7).await?;
-    let mut tx = state.db.begin().await?;
-    let stored = store::save(
-        &mut tx,
+/// Export into the chunk table under `archive_id`. Returns the job result.
+#[allow(clippy::too_many_lines)] // the two passes read best together
+pub async fn run(
+    state: &AppState,
+    archive_id: Uuid,
+    requester: Uuid,
+    req: &ExportJob,
+    beat: &Heartbeat,
+) -> ApiResult<Value> {
+    let mut read = state.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *read)
+        .await?;
+    let instance = req.scope == ScopeKind::Instance;
+    let projects: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, key FROM projects WHERE $1 OR id = ANY($2) ORDER BY key COLLATE \"C\"",
+    )
+    .bind(instance)
+    .bind(&req.project_ids)
+    .fetch_all(&mut *read)
+    .await?;
+    if !instance && projects.len() != req.project_ids.len() {
+        return Err(ApiError::not_found("project"));
+    }
+    let project_ids: Vec<Uuid> = projects.iter().map(|p| p.0).collect();
+    let users: Vec<Uuid> = if instance {
+        sqlx::query_scalar("SELECT coalesce(array_agg(id), '{}') FROM users")
+            .fetch_one(&mut *read)
+            .await?
+    } else {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(referenced_users_sql()))
+            .bind(&project_ids)
+            .fetch_one(&mut *read)
+            .await?
+    };
+    let dropped_links: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM issue_links
+          WHERE (source_id IN ({ISSUES_OF})) <> (target_id IN ({ISSUES_OF}))"
+    )))
+    .bind(&project_ids)
+    .fetch_one(&mut *read)
+    .await?;
+    let plan = Plan {
+        req,
+        projects: project_ids.clone(),
+        users,
+    };
+    #[allow(clippy::cast_precision_loss)] // progress only
+    let step = |i: usize| (i + 1) as f32 / Entity::ALL.len() as f32;
+
+    // Pass 1: measure every file.
+    let mut entries = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for (i, e) in Entity::ALL.iter().enumerate() {
+        let mut out = Out {
+            write: None,
+            archive_id,
+            seq: 0,
+            sink: Some(Sink::Measure(MemberStats::default())),
+        };
+        entity(&mut read, &mut out, *e, &plan).await?;
+        let Some(Sink::Measure(measured)) = out.sink else {
+            unreachable!("pass 1 measures")
+        };
+        let entry = measured.finish();
+        counts.insert(e.count_key().to_owned(), entry.records);
+        entries.insert(e.file().to_owned(), entry);
+        beat.set(0.05 + 0.45 * step(i));
+    }
+    let scope = Scope {
+        kind: req.scope,
+        project_keys: if instance {
+            Vec::new()
+        } else {
+            projects.iter().map(|p| p.1.clone()).collect()
+        },
+    };
+    let includes = Includes {
+        emails: req.include_emails,
+        password_hashes: req.include_password_hashes && instance,
+    };
+    let created_at = Utc::now();
+    let manifest = codec::manifest(
+        scope.clone(),
+        includes,
+        created_at,
+        counts.clone(),
+        entries.clone(),
+    );
+
+    // Pass 2: write the archive.
+    let mut write = state.db.begin().await?;
+    store::create(
+        &mut write,
         NewArchive {
-            id: job.id,
+            id: archive_id,
             kind: "export",
             scope: req.scope,
             source: "oxidocket",
-            project_id: req.project_id,
+            project_ids: if instance { Vec::new() } else { project_ids },
             created_by: requester,
-            filename: filename(&scope, Utc::now()),
+            filename: filename(&scope, created_at),
         },
-        &bytes,
     )
     .await?;
-    tx.commit().await?;
+    let limit = export_limit();
+    let mut packer = blocking(move || {
+        let mut p = Packer::new(limit).map_err(io_err)?;
+        p.member(MANIFEST, &codec::manifest_bytes(&manifest).map_err(io_err)?)
+            .map_err(io_err)?;
+        Ok(Box::new(p))
+    })
+    .await?;
+    let mut seq = 0;
+    for (i, e) in Entity::ALL.iter().enumerate() {
+        packer
+            .begin(e.file(), entries[e.file()].clone())
+            .map_err(io_err)?;
+        let mut out = Out {
+            write: Some(&mut write),
+            archive_id,
+            seq,
+            sink: Some(Sink::Pack(packer)),
+        };
+        entity(&mut read, &mut out, *e, &plan).await?;
+        seq = out.seq;
+        let Some(Sink::Pack(returned)) = out.sink else {
+            unreachable!("pass 2 packs")
+        };
+        packer = returned;
+        packer.end().map_err(io_err)?;
+        beat.set(0.5 + 0.45 * step(i));
+    }
+    read.commit().await?;
+    let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
+    let mut out = Out {
+        write: Some(&mut write),
+        archive_id,
+        seq,
+        sink: None,
+    };
+    out.store(chunks).await?;
+    let stored = store::complete(&mut write, archive_id, size, &sha256).await?;
+    write.commit().await?;
+
+    let mut warnings = Vec::new();
+    if dropped_links > 0 {
+        warnings.push(json!({
+            "code": "links_dropped",
+            "message": format!("{dropped_links} links to issues in projects outside the export were left out"),
+            "count": dropped_links,
+        }));
+    }
     Ok(json!({
         "archive_id": stored.id,
         "filename": stored.filename,
@@ -264,5 +503,7 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
         "sha256": stored.sha256,
         "expires_at": stored.expires_at,
         "download_url": download_url(stored.id),
+        "counts": counts,
+        "warnings": warnings,
     }))
 }

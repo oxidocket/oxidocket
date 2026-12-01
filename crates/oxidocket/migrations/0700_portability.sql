@@ -15,15 +15,21 @@ CREATE TABLE portability_archives (
     -- Where an upload came from: a native archive or a converted Jira export.
     source          text NOT NULL DEFAULT 'oxidocket'
                     CHECK (source IN ('oxidocket', 'jira_json', 'jira_csv')),
-    -- Project exports: re-checked at download time.
-    project_id      uuid REFERENCES projects (id) ON DELETE CASCADE,
+    -- Project exports: the exported projects, re-checked at download time.
+    project_ids     uuid[] NOT NULL DEFAULT '{}',
     created_by      uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     filename        text NOT NULL,
     size_bytes      bigint NOT NULL DEFAULT 0,
     sha256          text NOT NULL DEFAULT '',
     created_at      timestamptz NOT NULL DEFAULT now(),
     expires_at      timestamptz NOT NULL,
+    -- Uploads: what the archive holds, found by reading it once on upload
+    -- (users, projects, counts, problems). Dry runs combine it with the
+    -- instance's current state without reading the archive again.
+    analysis        jsonb,
     apply_job_id    uuid,
+    -- The last failed apply: message and the record it failed on.
+    failure         jsonb,
     applied_at      timestamptz,
     result          jsonb
 );

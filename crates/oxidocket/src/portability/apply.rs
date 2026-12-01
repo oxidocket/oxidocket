@@ -1,39 +1,46 @@
 //! Apply an import: one transaction, all or nothing. The plan is recomputed
 //! inside the transaction (the instance may have changed since the dry run)
-//! and the import refuses to run while it has errors. Ids, numbers, ranks,
-//! timestamps, authors and history are preserved; ids are regenerated only
-//! for projects whose ids already exist here.
+//! and the import refuses to run while it has errors. The archive is read
+//! again as a stream (and re-verified): a blocking thread decodes records and
+//! hands them over a bounded channel to the inserter, so memory stays
+//! bounded whatever the archive size.
+//!
+//! Ids, numbers, ranks, timestamps, authors and history are preserved; ids
+//! are regenerated only for projects whose ids already exist here, and ids
+//! embedded in history values follow. Every failure names the file, line and
+//! record it happened on and is kept on the upload for the dry run to show.
 //!
 //! Idempotent: the upload row is locked and marked applied in the same
 //! transaction, so a retried job returns the stored result.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{
-    LIMITS, archive,
-    format::{Dataset, ScopeKind, UserRecord},
-    plan::{self, ImportOptions, Resolution, Upload},
+    Heartbeat, LIMITS,
+    analysis::{Analysis, issue_import, project_import},
+    codec::{self, At, Visitor},
+    format::{Entity, FormatError, Manifest, Record, ScopeKind, UserRecord, clip},
+    plan::{self, Failure, ImportOptions, Resolution, Upload},
     store,
 };
 use crate::{
+    admin::settings::{self, Settings},
     audit,
     auth::authz::ProjectRole,
     coord::{
         events::Events,
-        jobs::{self, Job},
+        jobs::{Job, Permanent},
     },
     error::{ApiError, ApiResult},
     state::AppState,
     work::{
-        import::{
-            self, ImportedChange, ImportedComment, ImportedIssue, ImportedIssueType,
-            ImportedProject, ImportedStatus,
-        },
+        import::{self, ImportedChange, ImportedComment, ImportedIssueType, ImportedStatus},
         publish_project,
         statuses::Transition,
     },
@@ -46,229 +53,445 @@ pub struct ImportJob {
     pub options: ImportOptions,
 }
 
-pub fn scope_of(stored: &store::StoredArchive) -> ScopeKind {
-    if stored.scope == "instance" {
-        ScopeKind::Instance
-    } else {
-        ScopeKind::Project
+/// A failed apply, with the record it failed on.
+#[derive(Debug)]
+pub struct ApplyError {
+    pub error: ApiError,
+    pub at: Option<(At, String)>,
+}
+
+impl From<ApiError> for ApplyError {
+    fn from(error: ApiError) -> Self {
+        Self { error, at: None }
     }
 }
 
-pub fn upload_meta(stored: &store::StoredArchive) -> Upload {
-    Upload {
-        id: stored.id,
-        source: stored.source.clone(),
-        expires_at: stored.expires_at,
-        job_id: stored.apply_job_id,
-        applied_at: stored.applied_at,
+impl From<sqlx::Error> for ApplyError {
+    fn from(e: sqlx::Error) -> Self {
+        ApiError::from(e).into()
     }
 }
 
-/// Reports progress (and renews the job lease) every so many records.
-struct Progress<'a> {
-    db: &'a PgPool,
-    job: Option<Uuid>,
-    total: u64,
-    done: u64,
+impl ApplyError {
+    /// Retrying cannot help: invalid data or a conflict, not an outage.
+    pub fn permanent(&self) -> bool {
+        match &self.error {
+            ApiError::Internal(e) => match e.downcast_ref::<sqlx::Error>() {
+                Some(sqlx::Error::Database(_)) => true,
+                Some(_) => false,
+                None => !e.is::<std::io::Error>(),
+            },
+            _ => true,
+        }
+    }
+
+    /// A readable message: field errors spelled out, database errors in
+    /// words, and where it happened.
+    pub fn message(&self) -> String {
+        let what = describe(&self.error);
+        match &self.at {
+            Some((at, record)) => {
+                format!("{} line {} ({}): {what}", at.file(), at.line, clip(record))
+            }
+            None => what,
+        }
+    }
+
+    pub fn failure(&self, job_id: Option<Uuid>) -> Failure {
+        Failure {
+            at: Utc::now(),
+            job_id,
+            message: self.message(),
+            file: self.at.as_ref().map(|(a, _)| a.file().to_owned()),
+            line: self.at.as_ref().map(|(a, _)| a.line),
+            record: self.at.as_ref().map(|(_, r)| clip(r)),
+            permanent: self.permanent(),
+        }
+    }
 }
 
-impl Progress<'_> {
-    async fn tick(&mut self) -> ApiResult<()> {
-        self.done += 1;
-        if let Some(job) = self.job
-            && self.done.is_multiple_of(250)
-        {
-            #[allow(clippy::cast_precision_loss)]
-            let p = 0.1 + 0.85 * (self.done as f32 / self.total.max(1) as f32);
-            jobs::set_progress(self.db, job, p).await?;
+/// Human text for an error (never "validation failed" without the fields).
+pub fn describe(e: &ApiError) -> String {
+    match e {
+        ApiError::Validation(fields) => fields
+            .iter()
+            .map(|(f, m)| format!("{f} {}", m.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; "),
+        ApiError::Internal(err) => match err.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::Database(db)) => {
+                let what = match db.kind() {
+                    sqlx::error::ErrorKind::UniqueViolation => "already exists here",
+                    sqlx::error::ErrorKind::ForeignKeyViolation => {
+                        "refers to a record that does not exist"
+                    }
+                    sqlx::error::ErrorKind::CheckViolation => "breaks a data rule",
+                    sqlx::error::ErrorKind::NotNullViolation => "is missing a required value",
+                    _ => "was refused by the database",
+                };
+                match db.constraint() {
+                    Some(c) => format!("{what} ({c}): {}", clip(db.message())),
+                    None => format!("{what}: {}", clip(db.message())),
+                }
+            }
+            Some(other) => format!("database unavailable: {other}"),
+            None => format!("{err:#}"),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// Old id -> new id for records whose ids are regenerated.
+#[derive(Default)]
+struct IdMap {
+    projects: HashSet<Uuid>,
+    map: HashMap<Uuid, Uuid>,
+}
+
+impl IdMap {
+    fn get(&self, id: Uuid) -> Uuid {
+        self.map.get(&id).copied().unwrap_or(id)
+    }
+    fn remapped(&self, id: Uuid) -> bool {
+        self.map.contains_key(&id)
+    }
+    /// The id of a record owned by `owner`: fresh when the owner is remapped.
+    fn own(&mut self, remap: bool, id: Uuid) -> Uuid {
+        if remap {
+            *self.map.entry(id).or_insert_with(Uuid::now_v7)
+        } else {
+            id
+        }
+    }
+}
+
+/// Rewrite ids (and renamed issue keys) inside a history value, at any depth.
+fn remap_value(v: &mut Value, ids: &IdMap, users: &HashMap<Uuid, Uuid>, keys: &[(String, String)]) {
+    match v {
+        Value::String(s) => {
+            if let Ok(id) = Uuid::try_parse(s) {
+                let new = users.get(&id).copied().unwrap_or_else(|| ids.get(id));
+                if new != id {
+                    *s = new.to_string();
+                }
+            } else if let Some((old, new)) = keys.iter().find(|(old, _)| {
+                s.strip_prefix(old.as_str())
+                    .and_then(|r| r.strip_prefix('-'))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }) {
+                *s = format!("{new}{}", &s[old.len()..]);
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|i| remap_value(i, ids, users, keys)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|i| remap_value(i, ids, users, keys)),
+        _ => {}
+    }
+}
+
+/// Inserts records as they arrive, in file order.
+struct Writer<'a> {
+    conn: &'a mut PgConnection,
+    events: &'a Events,
+    res: &'a Resolution,
+    scope: ScopeKind,
+    actor: Uuid,
+    ids: IdMap,
+    renamed: Vec<(String, String)>,
+    issue_seq: HashMap<Uuid, i64>,
+    parents: Vec<(Uuid, Uuid, String)>,
+    issues_done: bool,
+    members: HashMap<(Uuid, Uuid), ProjectRole>,
+    keys: HashMap<Uuid, String>,
+}
+
+fn user(res: &Resolution, id: Uuid) -> Uuid {
+    res.users.get(&id).copied().unwrap_or(id)
+}
+
+fn user_opt(res: &Resolution, id: Option<Uuid>) -> Option<Uuid> {
+    id.map(|i| user(res, i))
+}
+
+fn issue_key(keys: &HashMap<Uuid, String>, project: Uuid, number: i64) -> String {
+    format!(
+        "{}-{number}",
+        keys.get(&project).map_or("?", String::as_str)
+    )
+}
+
+impl Writer<'_> {
+    /// After the last issue: the hierarchy and the key counters.
+    async fn finish_issues(&mut self) -> Result<(), ApplyError> {
+        if self.issues_done {
+            return Ok(());
+        }
+        self.issues_done = true;
+        for (issue, parent, key) in std::mem::take(&mut self.parents) {
+            let parent = self.ids.get(parent);
+            import::set_parent(self.conn, issue, Some(parent))
+                .await
+                .map_err(|error| ApplyError {
+                    error,
+                    at: Some((
+                        At {
+                            entity: Entity::Issues,
+                            line: 0,
+                        },
+                        format!("parent of {key}"),
+                    )),
+                })?;
+        }
+        for (project, seq) in &self.issue_seq {
+            sqlx::query("UPDATE projects SET issue_seq = GREATEST(issue_seq, $2) WHERE id = $1")
+                .bind(project)
+                .bind(seq)
+                .execute(&mut *self.conn)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per entity type
+    async fn record(&mut self, record: Record) -> ApiResult<()> {
+        let conn = &mut *self.conn;
+        match record {
+            Record::Users(u) => {
+                if let Some(id) = self.res.creates.get(&u.id) {
+                    insert_user(conn, &u, *id, self.scope).await?;
+                }
+            }
+            Record::Settings(s) => {
+                let (settings, _) = Settings::from_stored(&s.settings);
+                restore_settings(
+                    conn,
+                    self.events,
+                    &settings,
+                    s.local_login_enabled,
+                    self.actor,
+                )
+                .await?;
+            }
+            Record::Providers(p) => {
+                if self.res.providers.contains(&p.id) {
+                    sqlx::query(
+                        "INSERT INTO auth_providers (id, kind, name, enabled, position, config, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    )
+                    .bind(p.id)
+                    .bind(&p.kind)
+                    .bind(&p.name)
+                    .bind(p.enabled)
+                    .bind(p.position)
+                    .bind(&p.config)
+                    .bind(p.created_at)
+                    .bind(p.updated_at)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            Record::Projects(p) => {
+                let remap = self.res.remap.contains(&p.id);
+                if remap {
+                    self.ids.projects.insert(p.id);
+                }
+                let key = self.res.keys[&p.id].clone();
+                if key != p.key {
+                    self.renamed.push((p.key.clone(), key.clone()));
+                }
+                let id = self.ids.own(remap, p.id);
+                self.keys.insert(p.id, key.clone());
+                self.issue_seq.insert(id, p.issue_seq);
+                let mut imported = project_import(&p);
+                imported.id = id;
+                imported.key = key;
+                imported.lead_id = user_opt(self.res, p.lead_id);
+                imported.created_by = user_opt(self.res, p.created_by);
+                import::insert_project(conn, imported).await?;
+            }
+            Record::Members(m) => {
+                // Two archive users merged into one account keep the higher role.
+                let key = (self.ids.get(m.project_id), user(self.res, m.user_id));
+                match self.members.get(&key).copied() {
+                    None => {
+                        import::insert_member(conn, key.0, key.1, m.role, m.added_at).await?;
+                        self.members.insert(key, m.role);
+                    }
+                    Some(role) if m.role > role => {
+                        sqlx::query("UPDATE project_members SET role = $3 WHERE project_id = $1 AND user_id = $2")
+                            .bind(key.0)
+                            .bind(key.1)
+                            .bind(m.role)
+                            .execute(&mut *conn)
+                            .await?;
+                        self.members.insert(key, m.role);
+                    }
+                    Some(_) => {}
+                }
+            }
+            Record::IssueTypes(t) => {
+                let remap = self.ids.projects.contains(&t.project_id);
+                let id = self.ids.own(remap, t.id);
+                import::insert_issue_type(
+                    conn,
+                    self.ids.get(t.project_id),
+                    ImportedIssueType {
+                        id,
+                        name: t.name,
+                        description: t.description,
+                        icon: t.icon,
+                        color: t.color,
+                        level: t.level,
+                        position: t.position,
+                        created_at: t.created_at,
+                    },
+                )
+                .await?;
+            }
+            Record::Statuses(s) => {
+                let remap = self.ids.projects.contains(&s.project_id);
+                let id = self.ids.own(remap, s.id);
+                import::insert_status(
+                    conn,
+                    self.ids.get(s.project_id),
+                    ImportedStatus {
+                        id,
+                        name: s.name,
+                        category: s.category,
+                        color: s.color,
+                        position: s.position,
+                        created_at: s.created_at,
+                    },
+                )
+                .await?;
+            }
+            Record::Transitions(t) => {
+                let transition = Transition {
+                    from_status_id: self.ids.get(t.from_status_id),
+                    to_status_id: self.ids.get(t.to_status_id),
+                };
+                import::set_transitions(conn, self.ids.get(t.project_id), &[transition]).await?;
+            }
+            Record::Issues(i) => {
+                let remap = self.ids.projects.contains(&i.project_id);
+                let id = self.ids.own(remap, i.id);
+                let project = self.ids.get(i.project_id);
+                if let Some(parent) = i.parent_id {
+                    self.parents
+                        .push((id, parent, issue_key(&self.keys, i.project_id, i.number)));
+                }
+                let mut imported = issue_import(&i);
+                imported.id = id;
+                imported.type_id = self.ids.get(i.type_id);
+                imported.status_id = self.ids.get(i.status_id);
+                imported.assignee_id = user_opt(self.res, i.assignee_id);
+                imported.reporter_id = user_opt(self.res, i.reporter_id);
+                imported.parent_id = None;
+                import::insert_issue(conn, self.events, project, imported).await?;
+            }
+            Record::Comments(c) => {
+                let remap = self.ids.remapped(c.issue_id);
+                let id = self.ids.own(remap, c.id);
+                let author_id = user_opt(self.res, c.author_id);
+                import::insert_comment(
+                    conn,
+                    ImportedComment {
+                        id,
+                        issue_id: self.ids.get(c.issue_id),
+                        author_id,
+                        body: c.body,
+                        created_at: c.created_at,
+                        updated_at: c.updated_at,
+                    },
+                )
+                .await?;
+            }
+            Record::Links(l) => {
+                let remap = self.ids.remapped(l.source_id);
+                let id = self.ids.own(remap, l.id);
+                sqlx::query(
+                    "INSERT INTO issue_links (id, source_id, target_id, kind, created_by, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(id)
+                .bind(self.ids.get(l.source_id))
+                .bind(self.ids.get(l.target_id))
+                .bind(l.kind)
+                .bind(user_opt(self.res, l.created_by))
+                .bind(l.created_at)
+                .execute(&mut *self.conn)
+                .await?;
+            }
+            Record::Watchers(w) => {
+                sqlx::query(
+                    "INSERT INTO issue_watchers (issue_id, user_id, added_at) VALUES ($1, $2, $3)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(self.ids.get(w.issue_id))
+                .bind(user(self.res, w.user_id))
+                .bind(w.added_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+            Record::History(h) => {
+                let mut old = h.old_value.unwrap_or(Value::Null);
+                let mut new = h.new_value.unwrap_or(Value::Null);
+                remap_value(&mut old, &self.ids, &self.res.users, &self.renamed);
+                remap_value(&mut new, &self.ids, &self.res.users, &self.renamed);
+                let actor_id = user_opt(self.res, h.actor_id);
+                import::insert_change(
+                    conn,
+                    ImportedChange {
+                        issue_id: self.ids.get(h.issue_id),
+                        actor_id,
+                        at: h.at,
+                        field: h.field,
+                        old,
+                        new,
+                    },
+                )
+                .await?;
+            }
         }
         Ok(())
     }
 }
 
-/// Run an import. `job` is the job id used for progress reports.
-pub async fn apply(
-    state: &AppState,
-    import_id: Uuid,
-    options: &ImportOptions,
-    job: Option<Uuid>,
-) -> ApiResult<Value> {
-    let mut tx = state.db.begin().await?;
-    let stored = store::lock(&mut tx, import_id)
-        .await?
-        .filter(|s| s.kind == "upload")
-        .ok_or_else(|| ApiError::not_found("import"))?;
-    if let (Some(_), Some(result)) = (stored.applied_at, &stored.result) {
-        return Ok(result.clone());
-    }
-    let bytes = store::load(&mut *tx, import_id).await?;
-    let archive = archive::read(&bytes, &LIMITS)?;
-    let (plan, res) = plan::build(
-        &mut tx,
-        upload_meta(&stored),
-        &archive,
-        scope_of(&stored),
-        options,
-    )
-    .await?;
-    if !plan.ready {
-        return Err(ApiError::conflict(format!(
-            "the import cannot be applied: {}",
-            plan.errors.join("; ")
-        )));
-    }
-    if let Some(job) = job {
-        jobs::set_progress(&state.db, job, 0.1).await?;
-    }
-    let ds = &archive.dataset;
-    let mut progress = Progress {
-        db: &state.db,
-        job,
-        total: ds.counts().values().sum(),
-        done: 0,
-    };
-    let ids = write(&mut tx, &state.events, ds, &res, plan.scope, &mut progress).await?;
-
-    let projects: Vec<Value> = ds
-        .projects
-        .iter()
-        .map(|p| json!({ "archive_key": p.key, "key": res.keys[&p.id], "id": ids.get(p.id) }))
-        .collect();
-    let user_map: BTreeMap<String, Uuid> =
-        res.users.iter().map(|(a, l)| (a.to_string(), *l)).collect();
-    let result = json!({
-        "import_id": import_id,
-        "counts": ds.counts(),
-        "projects": projects,
-        "user_map": user_map,
-        "users_created": res.creates.len(),
-    });
-    record(&mut tx, &state.events, &stored, ds, &res, &ids, plan.scope).await?;
-    sqlx::query("UPDATE portability_archives SET applied_at = now(), result = $2 WHERE id = $1")
-        .bind(import_id)
-        .bind(&result)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(result)
-}
-
-/// Audit the import (naming every account it created) and announce the
-/// new projects, inside the import transaction.
-async fn record(
+/// Replace the instance settings through the settings save path (so other
+/// pods refresh their cache) and restore the local-login switch.
+async fn restore_settings(
     conn: &mut PgConnection,
     events: &Events,
-    stored: &store::StoredArchive,
-    ds: &Dataset,
-    res: &Resolution,
-    ids: &IdMap,
-    scope: ScopeKind,
+    restored: &Settings,
+    local_login_enabled: bool,
+    actor: Uuid,
 ) -> ApiResult<()> {
-    let import_id = stored.id;
-    for p in &ds.projects {
-        let id = ids.get(p.id);
-        audit::record(
-            &mut *conn,
-            audit::Entry {
-                actor_id: Some(stored.created_by),
-                action: "project.import",
-                target_type: "project",
-                target_id: id.to_string(),
-                project_id: Some(id),
-                data: json!({ "import_id": import_id, "key": res.keys[&p.id], "archive_key": p.key }),
-            },
-        )
+    settings::load(&mut *conn, true).await?;
+    let saved = settings::save(&mut *conn, restored, &restored.to_map(), actor).await?;
+    events
+        .publish(&mut *conn, &settings::updated_event(saved.version))
         .await?;
-        publish_project(
-            conn,
-            events,
-            id,
-            "project.created",
-            json!({ "id": id, "key": res.keys[&p.id] }),
-        )
+    sqlx::query("UPDATE auth_settings SET local_login_enabled = $1, updated_at = now()")
+        .bind(local_login_enabled)
+        .execute(&mut *conn)
         .await?;
-    }
-    audit::record(
-        &mut *conn,
-        audit::Entry {
-            actor_id: Some(stored.created_by),
-            action: "import.apply",
-            target_type: "import",
-            target_id: import_id.to_string(),
-            project_id: None,
-            data: json!({
-                "scope": scope.as_str(),
-                "source": stored.source,
-                "counts": ds.counts(),
-                // Imports can create accounts (and administrators): name them.
-                "users_created": res.creates.iter().map(|(u, id)| json!({
-                    "id": id,
-                    "username": u.username,
-                    "is_admin": scope == ScopeKind::Instance && u.account.as_ref().is_some_and(|a| a.is_admin),
-                })).collect::<Vec<_>>(),
-            }),
-        },
-    )
-    .await?;
     Ok(())
 }
 
-/// Old id -> new id for records whose ids are regenerated.
-#[derive(Default)]
-struct IdMap(HashMap<Uuid, Uuid>);
-
-impl IdMap {
-    fn get(&self, id: Uuid) -> Uuid {
-        self.0.get(&id).copied().unwrap_or(id)
-    }
-    fn opt(&self, id: Option<Uuid>) -> Option<Uuid> {
-        id.map(|i| self.get(i))
-    }
-    fn fresh(&mut self, id: Uuid) {
-        self.0.insert(id, Uuid::now_v7());
-    }
-
-    fn for_remapped(ds: &Dataset, res: &Resolution) -> Self {
-        let mut m = Self::default();
-        for p in ds.projects.iter().filter(|p| res.remap.contains(&p.id)) {
-            m.fresh(p.id);
-            ds.issue_types
-                .iter()
-                .filter(|t| t.project_id == p.id)
-                .for_each(|t| m.fresh(t.id));
-            ds.statuses
-                .iter()
-                .filter(|s| s.project_id == p.id)
-                .for_each(|s| m.fresh(s.id));
-            let issues: Vec<Uuid> = ds
-                .issues
-                .iter()
-                .filter(|i| i.project_id == p.id)
-                .map(|i| i.id)
-                .collect();
-            for i in &issues {
-                m.fresh(*i);
-            }
-            ds.comments
-                .iter()
-                .filter(|c| issues.contains(&c.issue_id))
-                .for_each(|c| m.fresh(c.id));
-            ds.links
-                .iter()
-                .filter(|l| issues.contains(&l.source_id))
-                .for_each(|l| m.fresh(l.id));
-        }
-        m
-    }
-}
-
+/// Create an account. Project archives create inactive placeholders that
+/// carry only names: no email, password or sign-in identity, so an archive
+/// can never pre-claim someone's login.
 async fn insert_user(
     conn: &mut PgConnection,
     u: &UserRecord,
     id: Uuid,
     scope: ScopeKind,
 ) -> ApiResult<()> {
-    let account = u.account.as_ref().filter(|_| scope == ScopeKind::Instance);
+    let full = scope == ScopeKind::Instance;
+    let account = u.account.as_ref().filter(|_| full);
     sqlx::query(
         "INSERT INTO users (id, username, email, display_name, password_hash, auth_source, external_id,
                             is_admin, is_active, avatar_url, preferences, created_at, updated_at, last_login_at)
@@ -277,11 +500,11 @@ async fn insert_user(
     )
     .bind(id)
     .bind(&u.username)
-    .bind(&u.email)
+    .bind(u.email.as_ref().filter(|_| full))
     .bind(&u.display_name)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
-    .bind(&u.auth_source)
-    .bind(&u.external_id)
+    .bind(if full { u.auth_source.as_deref().unwrap_or("local") } else { "local" })
+    .bind(u.external_id.as_ref().filter(|_| full))
     .bind(account.is_some_and(|a| a.is_admin))
     .bind(account.is_some_and(|a| a.is_active))
     .bind(&u.avatar_url)
@@ -295,226 +518,224 @@ async fn insert_user(
     Ok(())
 }
 
-/// Insert everything. Returns the id map so callers can report new ids.
-#[allow(clippy::too_many_lines)] // one linear mapping, clearer in one place
-async fn write(
-    conn: &mut PgConnection,
-    events: &Events,
-    ds: &Dataset,
-    res: &Resolution,
-    scope: ScopeKind,
-    progress: &mut Progress<'_>,
-) -> ApiResult<IdMap> {
-    for (u, id) in &res.creates {
-        insert_user(conn, u, *id, scope).await?;
-    }
-    let user = |id: Uuid| res.users.get(&id).copied().unwrap_or(id);
-    let user_opt = |id: Option<Uuid>| id.map(user);
-    let ids = IdMap::for_remapped(ds, res);
+/// Passes records from the reader thread to the inserter.
+struct Forward(tokio::sync::mpsc::Sender<(At, Record)>);
 
-    for p in &ds.projects {
-        import::insert_project(
-            conn,
-            ImportedProject {
-                id: ids.get(p.id),
-                key: res.keys[&p.id].clone(),
-                name: p.name.clone(),
-                description: p.description.clone(),
-                lead_id: user_opt(p.lead_id),
-                visibility: p.visibility,
-                color: p.color.clone(),
-                icon: p.icon.clone(),
-                is_archived: p.is_archived,
-                transitions_restricted: p.transitions_restricted,
-                created_by: user_opt(p.created_by),
-                created_at: p.created_at,
-                updated_at: p.updated_at,
-            },
-        )
-        .await?;
-        progress.tick().await?;
+impl Visitor for Forward {
+    fn manifest(&mut self, _: &Manifest) -> Result<(), FormatError> {
+        Ok(())
     }
-
-    // Two archive users merged into one account keep the higher role.
-    let mut members: BTreeMap<(Uuid, Uuid), (ProjectRole, chrono::DateTime<chrono::Utc>)> =
-        BTreeMap::new();
-    for m in &ds.members {
-        let entry = members
-            .entry((ids.get(m.project_id), user(m.user_id)))
-            .or_insert((m.role, m.added_at));
-        entry.0 = entry.0.max(m.role);
+    fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
+        self.0
+            .blocking_send((at, record))
+            .map_err(|_| FormatError::new("the import stopped"))
     }
-    for ((project, user_id), (role, added_at)) in members {
-        import::insert_member(conn, project, user_id, role, added_at).await?;
-        progress.tick().await?;
-    }
-
-    for t in &ds.issue_types {
-        import::insert_issue_type(
-            conn,
-            ids.get(t.project_id),
-            ImportedIssueType {
-                id: ids.get(t.id),
-                name: t.name.clone(),
-                description: t.description.clone(),
-                icon: t.icon.clone(),
-                color: t.color.clone(),
-                level: t.level,
-                position: t.position,
-                created_at: t.created_at,
-            },
-        )
-        .await?;
-        progress.tick().await?;
-    }
-    for s in &ds.statuses {
-        import::insert_status(
-            conn,
-            ids.get(s.project_id),
-            ImportedStatus {
-                id: ids.get(s.id),
-                name: s.name.clone(),
-                category: s.category,
-                color: s.color.clone(),
-                position: s.position,
-                created_at: s.created_at,
-            },
-        )
-        .await?;
-        progress.tick().await?;
-    }
-    for p in &ds.projects {
-        let transitions: Vec<Transition> = ds
-            .transitions
-            .iter()
-            .filter(|t| t.project_id == p.id)
-            .map(|t| Transition {
-                from_status_id: ids.get(t.from_status_id),
-                to_status_id: ids.get(t.to_status_id),
-            })
-            .collect();
-        import::set_transitions(conn, ids.get(p.id), &transitions).await?;
-    }
-
-    // Issues first without parents, then the hierarchy.
-    for i in &ds.issues {
-        import::insert_issue(
-            conn,
-            events,
-            ids.get(i.project_id),
-            ImportedIssue {
-                id: ids.get(i.id),
-                number: i.number,
-                type_id: ids.get(i.type_id),
-                status_id: ids.get(i.status_id),
-                summary: i.summary.clone(),
-                description: i.description.clone(),
-                priority: i.priority,
-                assignee_id: user_opt(i.assignee_id),
-                reporter_id: user_opt(i.reporter_id),
-                labels: i.labels.clone(),
-                due_date: i.due_date,
-                estimate: i.estimate,
-                parent_id: None,
-                rank: Some(i.rank.clone()),
-                created_at: i.created_at,
-                updated_at: i.updated_at,
-                resolved_at: i.resolved_at,
-            },
-        )
-        .await
-        .map_err(|e| context(e, &format!("issue #{}", i.number)))?;
-        progress.tick().await?;
-    }
-    for i in ds.issues.iter().filter(|i| i.parent_id.is_some()) {
-        import::set_parent(conn, ids.get(i.id), ids.opt(i.parent_id))
-            .await
-            .map_err(|e| context(e, &format!("parent of issue #{}", i.number)))?;
-    }
-    for p in &ds.projects {
-        sqlx::query("UPDATE projects SET issue_seq = GREATEST(issue_seq, $2) WHERE id = $1")
-            .bind(ids.get(p.id))
-            .bind(p.issue_seq)
-            .execute(&mut *conn)
-            .await?;
-    }
-
-    for c in &ds.comments {
-        import::insert_comment(
-            conn,
-            ImportedComment {
-                id: ids.get(c.id),
-                issue_id: ids.get(c.issue_id),
-                author_id: user_opt(c.author_id),
-                body: c.body.clone(),
-                created_at: c.created_at,
-                updated_at: c.updated_at,
-            },
-        )
-        .await?;
-        progress.tick().await?;
-    }
-    for l in &ds.links {
-        sqlx::query(
-            "INSERT INTO issue_links (id, source_id, target_id, kind, created_by, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(ids.get(l.id))
-        .bind(ids.get(l.source_id))
-        .bind(ids.get(l.target_id))
-        .bind(l.kind)
-        .bind(user_opt(l.created_by))
-        .bind(l.created_at)
-        .execute(&mut *conn)
-        .await?;
-        progress.tick().await?;
-    }
-    for w in &ds.watchers {
-        sqlx::query(
-            "INSERT INTO issue_watchers (issue_id, user_id, added_at) VALUES ($1, $2, $3)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(ids.get(w.issue_id))
-        .bind(user(w.user_id))
-        .bind(w.added_at)
-        .execute(&mut *conn)
-        .await?;
-        progress.tick().await?;
-    }
-    for h in &ds.history {
-        import::insert_change(
-            conn,
-            ImportedChange {
-                issue_id: ids.get(h.issue_id),
-                actor_id: user_opt(h.actor_id),
-                at: h.at,
-                field: h.field.clone(),
-                old: h.old_value.clone().unwrap_or(Value::Null),
-                new: h.new_value.clone().unwrap_or(Value::Null),
-            },
-        )
-        .await?;
-        progress.tick().await?;
-    }
-    Ok(ids)
 }
 
-/// Name the record a validation error is about.
-fn context(e: ApiError, what: &str) -> ApiError {
-    match e {
-        ApiError::Validation(map) => ApiError::conflict(format!(
-            "{what}: {}",
-            map.iter()
-                .map(|(f, m)| format!("{f} {}", m.join(", ")))
+/// A short reference to a record, for failure messages.
+fn reference(record: &Record, keys: &HashMap<Uuid, String>) -> String {
+    let key = |p: &Uuid, n: i64| format!("{}-{n}", keys.get(p).map_or("?", String::as_str));
+    match record {
+        Record::Users(u) => u.username.clone(),
+        Record::Settings(_) => "settings".into(),
+        Record::Providers(p) => p.name.clone(),
+        Record::Projects(p) => p.key.clone(),
+        Record::Members(m) => format!("member {}", m.user_id),
+        Record::IssueTypes(t) => t.name.clone(),
+        Record::Statuses(s) => s.name.clone(),
+        Record::Transitions(_) => "transition".into(),
+        Record::Issues(i) => key(&i.project_id, i.number),
+        Record::Comments(c) => format!("comment {}", c.id),
+        Record::Links(l) => format!("link {}", l.id),
+        Record::Watchers(w) => format!("watcher {} of {}", w.user_id, w.issue_id),
+        Record::History(h) => format!("{} change of {}", h.field, h.issue_id),
+    }
+}
+
+/// Run an import. `beat` reports progress for a job.
+#[allow(clippy::too_many_lines)] // check, stream, record: one transaction
+pub async fn apply(
+    state: &AppState,
+    import_id: Uuid,
+    options: &ImportOptions,
+    beat: Option<&Heartbeat>,
+) -> Result<Value, ApplyError> {
+    let mut tx = state.db.begin().await?;
+    let stored = store::lock(&mut tx, import_id)
+        .await?
+        .filter(|s| s.kind == "upload")
+        .ok_or_else(|| ApiError::not_found("import"))?;
+    if let (Some(_), Some(result)) = (stored.applied_at, &stored.result) {
+        return Ok(result.clone());
+    }
+    let analysis: Analysis = stored
+        .analysis
+        .clone()
+        .and_then(|a| serde_json::from_value(a).ok())
+        .ok_or_else(|| ApiError::conflict("the upload was not analyzed; upload it again"))?;
+    let mut upload = Upload::of(&stored);
+    upload.failure = None;
+    let (plan, res) = plan::build(&mut tx, upload, &analysis, options).await?;
+    if !plan.errors.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "the import cannot be applied: {}",
+            plan.errors
+                .iter()
+                .map(|f| f.message.as_str())
                 .collect::<Vec<_>>()
                 .join("; ")
-        )),
-        ApiError::Conflict(m) => ApiError::conflict(format!("{what}: {m}")),
-        other => other,
+        ))
+        .into());
+    }
+
+    let (tx_records, mut rx) = tokio::sync::mpsc::channel::<(At, Record)>(64);
+    let source = store::ChunkReader::new(state.db.clone(), import_id);
+    let reader = tokio::task::spawn_blocking(move || {
+        codec::read(source, &LIMITS, &mut Forward(tx_records)).map(|_| ())
+    });
+    let total = analysis.counts.values().sum::<u64>().max(1);
+    let mut writer = Writer {
+        conn: &mut tx,
+        events: &state.events,
+        res: &res,
+        scope: plan.scope,
+        actor: stored.created_by,
+        ids: IdMap::default(),
+        renamed: Vec::new(),
+        issue_seq: HashMap::new(),
+        parents: Vec::new(),
+        issues_done: false,
+        members: HashMap::new(),
+        keys: HashMap::new(),
+    };
+    let mut done = 0u64;
+    while let Some((at, record)) = rx.recv().await {
+        if at.entity > Entity::Issues {
+            writer.finish_issues().await?;
+        }
+        let what = reference(&record, &writer.keys);
+        writer.record(record).await.map_err(|error| ApplyError {
+            error,
+            at: Some((at, what)),
+        })?;
+        done += 1;
+        if let Some(beat) = beat {
+            #[allow(clippy::cast_precision_loss)]
+            beat.set(0.05 + 0.9 * done as f32 / total as f32);
+        }
+    }
+    reader
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+        .map_err(|e| ApiError::conflict(format!("the archive could not be read again: {e}")))?;
+    writer.finish_issues().await?;
+    let ids = writer.ids;
+    let keys = writer.keys;
+
+    let projects: Vec<Value> = analysis
+        .projects
+        .iter()
+        .map(|p| json!({ "archive_key": p.record.key, "key": keys.get(&p.record.id), "id": ids.get(p.record.id) }))
+        .collect();
+    let user_map: BTreeMap<String, Uuid> =
+        res.users.iter().map(|(a, l)| (a.to_string(), *l)).collect();
+    let warnings: Vec<Value> = plan
+        .warnings
+        .iter()
+        .map(|w| json!({ "code": w.code, "message": w.message }))
+        .collect();
+    let result = json!({
+        "import_id": import_id,
+        "counts": analysis.counts,
+        "projects": projects,
+        "user_map": user_map,
+        "users_created": res.creates.len(),
+        "warnings": warnings,
+    });
+    let created: Vec<Value> = plan
+        .users
+        .iter()
+        .filter(|u| res.creates.contains_key(&u.archive_id))
+        .map(|u| json!({ "id": u.local_id, "username": u.username, "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
+        .collect();
+    for p in &analysis.projects {
+        let id = ids.get(p.record.id);
+        let key = keys.get(&p.record.id);
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor_id: Some(stored.created_by),
+                action: "project.import",
+                target_type: "project",
+                target_id: id.to_string(),
+                project_id: Some(id),
+                data: json!({ "import_id": import_id, "key": key, "archive_key": p.record.key }),
+            },
+        )
+        .await?;
+        publish_project(
+            &mut tx,
+            &state.events,
+            id,
+            "project.created",
+            json!({ "id": id, "key": key }),
+        )
+        .await?;
+    }
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(stored.created_by),
+            action: "import.apply",
+            target_type: "import",
+            target_id: import_id.to_string(),
+            project_id: None,
+            data: json!({
+                "scope": plan.scope.as_str(),
+                "source": stored.source,
+                "counts": analysis.counts,
+                // Imports can create accounts (and administrators): name them.
+                "users_created": created,
+                "replaced_settings": plan.privileges.replaces_settings,
+                "providers_added": plan.privileges.providers_added,
+            }),
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE portability_archives SET applied_at = now(), result = $2, failure = NULL WHERE id = $1")
+        .bind(import_id)
+        .bind(&result)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Keep a failure on the upload (after the rollback) for the dry run to show.
+pub async fn record_failure(state: &AppState, import_id: Uuid, failure: &Failure) {
+    let saved = sqlx::query("UPDATE portability_archives SET failure = $2 WHERE id = $1")
+        .bind(import_id)
+        .bind(serde_json::to_value(failure).unwrap_or_default())
+        .execute(&state.db)
+        .await;
+    if let Err(e) = saved {
+        tracing::warn!(error = %e, import = %import_id, "could not record the import failure");
     }
 }
 
 pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let req: ImportJob = serde_json::from_value(job.payload.clone())?;
-    Ok(apply(&state, req.import_id, &req.options, Some(job.id)).await?)
+    let beat = Heartbeat::start(state.db.clone(), job.id);
+    match apply(&state, req.import_id, &req.options, Some(&beat)).await {
+        Ok(result) => Ok(result),
+        Err(e) => {
+            let failure = e.failure(Some(job.id));
+            record_failure(&state, req.import_id, &failure).await;
+            if failure.permanent {
+                Err(Permanent(failure.message).into())
+            } else {
+                Err(anyhow::anyhow!(failure.message))
+            }
+        }
+    }
 }

@@ -6,318 +6,27 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
+mod portability_support;
 mod work_support;
 
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io::Write, time::Duration};
 
 use common::{TestApp, TestUser};
-use oxidocket::{
-    coord::jobs,
-    portability::{
-        Limits, apply,
-        archive::{self, sha256_hex},
-        format::{Dataset, FORMAT_VERSION},
-        plan::ImportOptions,
-        store,
-    },
+use oxidocket::portability::{
+    Limits, apply,
+    codec::{self, Collect},
+    format::{Dataset, FORMAT_VERSION},
+    plan::ImportOptions,
+    store,
+};
+use portability_support::{
+    apply_import, assert_same, comparable, drop_instance, export, fixture, fresh_instance, pack,
+    rehash, repack, run_jobs, seed_project, unpack, upload,
 };
 use serde_json::{Value, json};
-use sqlx::{
-    Connection, Executor, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{Connection, Executor, PgPool};
 use uuid::Uuid;
-use work_support::{add_member, create_issue, status_id, team, type_id};
-
-// ------------------------------------------------------------------ helpers
-
-/// Run queued jobs until none is left.
-async fn run_jobs(app: &TestApp) {
-    while jobs::run_once(&app.state, "test").await.expect("run job") {}
-}
-
-/// Start an export at `path`, run it, and download the archive.
-async fn export(app: &TestApp, user: &TestUser, path: &str) -> Vec<u8> {
-    let res = app.post(path).token(user).send().await;
-    res.assert_status(202);
-    let job = res.json["job_id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        res.json["download_url"],
-        format!("/api/v1/exports/{job}/download")
-    );
-    run_jobs(app).await;
-    let status = app
-        .get(&format!("/api/v1/jobs/{job}"))
-        .token(user)
-        .send()
-        .await;
-    assert_eq!(status.json["status"], "succeeded", "{}", status.json);
-    let dl = app
-        .get(&format!("/api/v1/exports/{job}/download"))
-        .token(user)
-        .send()
-        .await;
-    dl.assert_status(200);
-    assert_eq!(dl.header("content-type"), Some("application/zstd"));
-    assert!(
-        dl.header("content-disposition")
-            .unwrap()
-            .contains(".tar.zst")
-    );
-    assert_eq!(
-        dl.header("x-content-sha256").unwrap(),
-        sha256_hex(&dl.bytes)
-    );
-    dl.bytes.clone()
-}
-
-/// Upload an archive (raw body) and return the plan.
-async fn upload(
-    app: &TestApp,
-    user: &TestUser,
-    path: &str,
-    bytes: Vec<u8>,
-) -> common::TestResponse {
-    app.post(path)
-        .token(user)
-        .body("application/zstd", bytes)
-        .send()
-        .await
-}
-
-/// Apply an import through the API and its job; returns the job result.
-async fn apply_import(app: &TestApp, user: &TestUser, id: &str, options: Value) -> Value {
-    let res = app
-        .post(&format!("/api/v1/imports/{id}/apply"))
-        .token(user)
-        .json(options)
-        .send()
-        .await;
-    res.assert_status(202);
-    let job = res.json["job_id"].as_str().unwrap().to_owned();
-    run_jobs(app).await;
-    let status = app
-        .get(&format!("/api/v1/jobs/{job}"))
-        .token(user)
-        .send()
-        .await;
-    assert_eq!(status.json["status"], "succeeded", "{}", status.json);
-    status.json["result"].clone()
-}
-
-/// The members of a `.tar.zst`, by name, in archive order.
-fn unpack(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let tar = zstd::stream::decode_all(bytes).unwrap();
-    let mut archive = tar::Archive::new(tar.as_slice());
-    archive
-        .entries()
-        .unwrap()
-        .map(|e| {
-            let mut e = e.unwrap();
-            let name = e.path().unwrap().to_string_lossy().into_owned();
-            let mut data = Vec::new();
-            e.read_to_end(&mut data).unwrap();
-            (name, data)
-        })
-        .collect()
-}
-
-/// Re-pack members (raw names, any entry type) into a `.tar.zst`.
-fn pack(members: &[(&[u8], tar::EntryType, &[u8])]) -> Vec<u8> {
-    let mut tar = tar::Builder::new(Vec::new());
-    for (name, kind, data) in members {
-        let mut h = tar::Header::new_ustar();
-        h.as_old_mut().name[..name.len()].copy_from_slice(name);
-        h.set_size(data.len() as u64);
-        h.set_mode(0o644);
-        h.set_entry_type(*kind);
-        h.set_cksum();
-        tar.append(&h, *data).unwrap();
-    }
-    zstd::stream::encode_all(tar.into_inner().unwrap().as_slice(), 3).unwrap()
-}
-
-fn repack(members: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let owned: Vec<(&[u8], tar::EntryType, &[u8])> = members
-        .iter()
-        .map(|(n, d)| (n.as_bytes(), tar::EntryType::Regular, d.as_slice()))
-        .collect();
-    pack(&owned)
-}
-
-/// Rewrite the manifest so its hashes match `members` again (a consistent
-/// but hand-modified archive).
-fn rehash(members: &mut [(String, Vec<u8>)]) {
-    let mut manifest: Value = serde_json::from_slice(&members[0].1).unwrap();
-    for (name, data) in members.iter().skip(1) {
-        manifest["files"][name] = json!({
-            "bytes": data.len(), "records": String::from_utf8_lossy(data).lines().count(), "sha256": sha256_hex(data)
-        });
-    }
-    members[0].1 = serde_json::to_vec_pretty(&manifest).unwrap();
-}
-
-/// A second, empty, migrated database on the same server: "instance B".
-async fn fresh_instance(pool: &PgPool) -> (TestApp, String) {
-    let name = format!("portability_b_{}", Uuid::now_v7().simple());
-    pool.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .await
-        .unwrap();
-    let opts: PgConnectOptions = pool.connect_options().as_ref().clone().database(&name);
-    let pool_b = PgPoolOptions::new()
-        .max_connections(5)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    oxidocket::db::MIGRATOR.run(&pool_b).await.unwrap();
-    (TestApp::new(pool_b), name)
-}
-
-async fn drop_instance(pool: &PgPool, b: TestApp, name: &str) {
-    b.db().close().await;
-    pool.execute(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-    )))
-    .await
-    .unwrap();
-}
-
-/// A project with a realistic spread of data, built through the API.
-async fn seed_project(app: &TestApp, key: &str) -> work_support::Team {
-    let t = team(app, key).await;
-    let (admin, member) = (&t.admin, &t.member);
-    let epic = create_issue(
-        app,
-        member,
-        key,
-        json!({
-            "summary": "Checkout revamp", "type_id": type_id(app, admin, key, "Epic").await,
-            "description": "## Why\n\nBecause *speed*.", "labels": ["q3", "payments"]
-        }),
-    )
-    .await;
-    let story = create_issue(app, member, key, json!({
-        "summary": "Card form", "type_id": type_id(app, admin, key, "Story").await,
-        "parent": epic["key"], "assignee_id": member.id, "estimate": 3.5, "due_date": "2027-01-15",
-        "priority": "high"
-    }))
-    .await;
-    let sub = create_issue(app, member, key, json!({
-        "summary": "Validate CVC", "type_id": type_id(app, admin, key, "Sub-task").await, "parent": story["key"]
-    }))
-    .await;
-    let bug = create_issue(
-        app,
-        admin,
-        key,
-        json!({ "summary": "Totals off by one cent", "priority": "highest" }),
-    )
-    .await;
-    let gone = create_issue(app, admin, key, json!({ "summary": "Deleted later" })).await;
-    // History: status changes and edits.
-    let done = status_id(app, admin, key, "Done").await;
-    let doing = status_id(app, admin, key, "In Progress").await;
-    for (issue, status) in [(&sub, &doing), (&sub, &done), (&bug, &doing)] {
-        app.patch(&format!(
-            "/api/v1/issues/{}",
-            issue["key"].as_str().unwrap()
-        ))
-        .token(member)
-        .json(json!({ "status_id": status }))
-        .send()
-        .await
-        .assert_status(200);
-    }
-    app.patch(&format!("/api/v1/issues/{}", bug["key"].as_str().unwrap()))
-        .token(admin)
-        .json(json!({ "summary": "Totals off by one cent (EUR)", "labels": ["money"] }))
-        .send()
-        .await
-        .assert_status(200);
-    for (issue, body) in [
-        (&story, "Looks **good**"),
-        (&story, "Second thought"),
-        (&bug, "Repro attached"),
-    ] {
-        app.post(&format!(
-            "/api/v1/issues/{}/comments",
-            issue["key"].as_str().unwrap()
-        ))
-        .token(member)
-        .json(json!({ "body": body }))
-        .send()
-        .await
-        .assert_status(201);
-    }
-    for (from, kind, to) in [(&bug, "blocks", &story), (&story, "relates_to", &epic)] {
-        app.post(&format!(
-            "/api/v1/issues/{}/links",
-            from["key"].as_str().unwrap()
-        ))
-        .token(member)
-        .json(json!({ "kind": kind, "issue": to["key"] }))
-        .send()
-        .await
-        .assert_status(201);
-    }
-    app.post(&format!(
-        "/api/v1/issues/{}/watchers",
-        bug["key"].as_str().unwrap()
-    ))
-    .token(&t.viewer)
-    .json(json!({}))
-    .send()
-    .await
-    .assert_status(200);
-    app.delete(&format!("/api/v1/issues/{}", gone["key"].as_str().unwrap()))
-        .token(admin)
-        .send()
-        .await
-        .assert_status(204);
-    let todo = status_id(app, admin, key, "To Do").await;
-    app.put(&format!("/api/v1/projects/{key}/workflow/transitions"))
-        .token(admin)
-        .json(json!({ "restricted": true, "transitions": [
-            { "from_status_id": todo, "to_status_id": doing },
-            { "from_status_id": doing, "to_status_id": done }
-        ]}))
-        .send()
-        .await
-        .assert_status(200);
-    t
-}
-
-/// Archive members as a map, with the manifest's volatile fields removed.
-fn comparable(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    unpack(bytes)
-        .into_iter()
-        .map(|(name, data)| {
-            if name == "manifest.json" {
-                let mut m: Value = serde_json::from_slice(&data).unwrap();
-                m.as_object_mut().unwrap().remove("created_at");
-                (name, serde_json::to_vec_pretty(&m).unwrap())
-            } else {
-                (name, data)
-            }
-        })
-        .collect()
-}
-
-fn assert_same(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) {
-    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
-    for (name, data) in a {
-        assert!(
-            data == &b[name],
-            "{name} differs:\n--- A\n{}\n--- B\n{}",
-            String::from_utf8_lossy(data),
-            String::from_utf8_lossy(&b[name])
-        );
-    }
-}
+use work_support::{add_member, create_issue};
 
 // -------------------------------------------------------- round trips (5)
 
@@ -391,6 +100,24 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     let root_a = a.admin("root").await;
     seed_project(&a, "OXI").await;
     seed_project(&a, "OPS").await;
+    // Instance-wide data: an SSO user, a provider (with a secret that must not
+    // travel) and customised settings.
+    sqlx::query("UPDATE users SET auth_source = 'ldap', external_id = 'cn=ops_member,dc=example' WHERE username = 'ops_member'")
+        .execute(a.db())
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config, secrets, secret_names)
+         VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,
+    )
+    .bind(Uuid::now_v7())
+    .execute(a.db())
+    .await
+    .unwrap();
+    sqlx::query(r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme Docket"}'"#)
+        .execute(a.db())
+        .await
+        .unwrap();
     let first = export(
         &a,
         &root_a,
@@ -415,8 +142,55 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         .unwrap()
         .clone();
     assert_eq!(root_plan["action"], "match");
-    assert_eq!(root_plan["matched_by"], "username");
+    assert_eq!(root_plan["matched_by"], "email");
+    // What the import grants is spelled out before anything happens.
+    let privileges = &plan.json["privileges"];
+    assert_eq!(privileges["administrators_created"], 0, "{privileges}");
+    assert!(
+        privileges["password_logins_created"].as_u64().unwrap() >= 6,
+        "{privileges}"
+    );
+    assert_eq!(privileges["sso_logins_created"], 1, "{privileges}");
+    assert_eq!(privileges["replaces_settings"], true);
+    assert_eq!(privileges["providers_added"], 1);
+    let codes: Vec<&str> = plan.json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    for code in [
+        "creates_password_logins",
+        "creates_sso_logins",
+        "replaces_settings",
+        "provider_secrets",
+    ] {
+        assert!(codes.contains(&code), "{code} in {codes:?}");
+    }
+    let ldap = plan.json["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "ops_member")
+        .unwrap()
+        .clone();
+    assert_eq!(ldap["auth_source"], "ldap");
+    assert_eq!(ldap["is_active"], true);
+    assert_eq!(ldap["has_password"], true);
     let result = apply_import(&b, &root_b, plan.json["id"].as_str().unwrap(), json!({})).await;
+    // Providers come back without secrets; settings are replaced.
+    let (name, secrets): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT name, secrets FROM auth_providers")
+            .fetch_one(b.db())
+            .await
+            .unwrap();
+    assert_eq!((name.as_str(), secrets), ("Corp SSO", None));
+    let instance_name: Option<String> =
+        sqlx::query_scalar("SELECT settings->>'instance_name' FROM instance_settings")
+            .fetch_one(b.db())
+            .await
+            .unwrap();
+    assert_eq!(instance_name.as_deref(), Some("Acme Docket"));
 
     let second = export(
         &b,
@@ -461,7 +235,7 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     }
     // Re-canonicalise (users are sorted by id, which changed for root).
     let canon = |files: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Vec<u8>> {
-        let (mut ds, _) = Dataset::from_files(files).unwrap();
+        let mut ds = Dataset::from_files(files).unwrap();
         ds.sort();
         let mut out: BTreeMap<String, Vec<u8>> = ds
             .to_files()
@@ -501,7 +275,7 @@ async fn reimporting_into_the_source_instance_needs_a_new_key_and_new_ids(pool: 
     plan.assert_status(201);
     assert_eq!(plan.json["ready"], false);
     assert!(
-        plan.json["errors"][0]
+        plan.json["errors"][0]["message"]
             .as_str()
             .unwrap()
             .contains("already in use"),
@@ -746,10 +520,11 @@ async fn corrupted_and_hostile_archives_are_rejected(pool: PgPool) {
     let res = upload(&app, &root, "/api/v1/projects/import", repack(&future)).await;
     res.assert_status(201);
     assert!(
-        res.json["warnings"][0]
-            .as_str()
+        res.json["warnings"]
+            .as_array()
             .unwrap()
-            .contains("sprints.ndjson"),
+            .iter()
+            .any(|w| w["message"].as_str().unwrap().contains("sprints.ndjson")),
         "{}",
         res.json
     );
@@ -763,14 +538,39 @@ async fn corrupted_and_hostile_archives_are_rejected(pool: PgPool) {
     assert_eq!(uploads, 1);
 }
 
-#[test]
-fn decompression_bombs_stop_at_the_limits() {
-    let limits = Limits {
+fn bomb_limits() -> Limits {
+    Limits {
         max_upload_bytes: 1 << 20,
         max_uncompressed_bytes: 8 << 20,
         max_ratio: 50,
         ratio_floor_bytes: 1 << 20,
-    };
+        max_jira_bytes: 1 << 20,
+    }
+}
+
+/// A manifest listing `files` (hashes are never reached by a bomb).
+fn manifest_for(files: &[(&str, u64)]) -> Vec<u8> {
+    let entries: serde_json::Map<String, Value> = files
+        .iter()
+        .map(|(n, size)| {
+            (
+                (*n).to_owned(),
+                json!({ "bytes": size, "records": 0, "sha256": "00" }),
+            )
+        })
+        .collect();
+    serde_json::to_vec(&json!({
+        "format": "oxidocket-archive", "format_version": 1, "oxidocket_version": "0",
+        "scope": { "kind": "project", "project_keys": ["OXI"] },
+        "created_at": "2026-01-01T00:00:00Z", "includes": { "emails": false, "password_hashes": false },
+        "counts": {}, "files": entries
+    }))
+    .unwrap()
+}
+
+#[test]
+fn decompression_bombs_stop_at_the_limits() {
+    let limits = bomb_limits();
     // One member declaring 64 MiB of zeros (compresses to a few KiB).
     let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
     let mut h = tar::Header::new_ustar();
@@ -784,17 +584,30 @@ fn decompression_bombs_stop_at_the_limits() {
     }
     let big = enc.finish().unwrap();
     assert!(big.len() < 64 << 10, "{}", big.len());
-    let err = archive::read(&big, &limits).unwrap_err();
+    let err = codec::read(big.as_slice(), &limits, &mut Collect::default()).unwrap_err();
     assert!(err.0.contains("decompression bomb"), "{err}");
 
-    // Many small members that together exceed the cap: the streaming counter stops it.
-    let chunk = vec![b'x'; 2 << 20];
+    // Many listed members that together exceed the cap: the streaming
+    // counter stops reading part-way.
+    let line = format!("{}\n", "x".repeat(1023));
+    let chunk = line.repeat(2048);
     let names: Vec<String> = (0..10).map(|i| format!("m{i}.ndjson")).collect();
-    let members: Vec<(&[u8], tar::EntryType, &[u8])> = names
+    let listed: Vec<(&str, u64)> = names
         .iter()
-        .map(|n| (n.as_bytes(), tar::EntryType::Regular, chunk.as_slice()))
+        .map(|n| (n.as_str(), chunk.len() as u64))
         .collect();
-    let err = archive::read(&pack(&members), &limits).unwrap_err();
+    let manifest = manifest_for(&listed);
+    let mut members: Vec<(&[u8], tar::EntryType, &[u8])> = vec![(
+        b"manifest.json",
+        tar::EntryType::Regular,
+        manifest.as_slice(),
+    )];
+    members.extend(
+        names
+            .iter()
+            .map(|n| (n.as_bytes(), tar::EntryType::Regular, chunk.as_bytes())),
+    );
+    let err = codec::read(pack(&members).as_slice(), &limits, &mut Collect::default()).unwrap_err();
     assert!(err.0.contains("decompression bomb"), "{err}");
 }
 
@@ -1142,26 +955,32 @@ async fn only_instance_admins_can_import(pool: PgPool) {
             .await
             .assert_status(401);
     }
-    // Archives must match the endpoint's scope.
+    // Archives must match the endpoint's scope: refused at once, nothing stored.
     let wrong = upload(&app, &root, "/api/v1/admin/import", project.clone()).await;
-    wrong.assert_status(201);
-    assert_eq!(wrong.json["ready"], false);
+    wrong.assert_status(422);
     assert!(
-        wrong.json["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("POST /projects/import")
+        wrong.text().contains("POST /projects/import"),
+        "{}",
+        wrong.text()
     );
     let wrong = upload(&app, &root, "/api/v1/projects/import", instance).await;
+    wrong.assert_status(422);
     assert!(
-        wrong.json["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("POST /admin/import")
+        wrong.text().contains("POST /admin/import"),
+        "{}",
+        wrong.text()
     );
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM portability_archives WHERE kind = 'upload'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(stored, 0);
 
     // Imports are private to the admin who uploaded them.
-    let id = wrong.json["id"].as_str().unwrap();
+    let ok = upload(&app, &root, "/api/v1/projects/import", project.clone()).await;
+    ok.assert_status(201);
+    let id = ok.json["id"].as_str().unwrap();
     app.get(&format!("/api/v1/imports/{id}"))
         .token(&root)
         .send()
@@ -1197,14 +1016,6 @@ async fn only_instance_admins_can_import(pool: PgPool) {
 
 // -------------------------------------------------------------------- Jira
 
-fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!(
-        "{}/tests/fixtures/jira/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap()
-}
-
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
     let app = TestApp::new(pool);
@@ -1237,7 +1048,7 @@ async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().unwrap().contains("OTHER-9")),
+            .any(|w| w["message"].as_str().unwrap().contains("OTHER-9")),
         "{plan}"
     );
     let users = plan["users"].as_array().unwrap();

@@ -16,7 +16,6 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     services::{ServeDir, ServeFile},
     set_header::SetResponseHeaderLayer,
-    timeout::TimeoutLayer,
     trace::TraceLayer,
 };
 
@@ -99,10 +98,7 @@ pub fn build(state: &AppState) -> Router {
             .layer(CompressionLayer::new())
             // Inside compression, so it reads (and replaces) uncompressed bodies.
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(60),
-            ))
+            .layer(axum::middleware::from_fn(request_timeout))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -114,6 +110,22 @@ pub fn build(state: &AppState) -> Router {
         state.clone(),
         crate::metrics::track,
     ))
+}
+
+/// Requests get 60 seconds; archive uploads, which stream large bodies,
+/// get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+async fn request_timeout(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let limit = if api::portability::is_upload(req.method(), req.uri().path()) {
+        crate::portability::upload_timeout()
+    } else {
+        Duration::from_secs(60)
+    };
+    tokio::time::timeout(limit, next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
 }
 
 /// Cache policy for the static UI. Vite content-hashes everything under

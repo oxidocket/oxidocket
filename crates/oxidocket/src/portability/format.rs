@@ -3,11 +3,11 @@
 //! normative description; keep the two in sync.
 //!
 //! Determinism: records are typed structs (fixed field order), every file is
-//! sorted by [`Dataset::sort`], and JSON objects inside records come from
-//! Postgres `jsonb` (canonical key order). The same data always encodes to the
-//! same bytes.
+//! in the canonical order of [`Dataset::sort`] (exports reproduce it with
+//! `ORDER BY`), and JSON objects inside records come from Postgres `jsonb`
+//! (canonical key order). The same data always encodes to the same bytes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -42,23 +42,36 @@ impl From<FormatError> for crate::error::ApiError {
     }
 }
 
+/// Shorten text echoed back in messages (values from an archive can be
+/// arbitrarily long).
+pub fn clip(s: &str) -> String {
+    const MAX: usize = 200;
+    if s.chars().count() <= MAX {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(MAX).collect::<String>())
+    }
+}
+
 // ------------------------------------------------------------------ records
 
-/// A user. Project archives carry only what a placeholder account can
-/// reproduce; `account` (and `password_hash` inside it, on explicit opt-in)
-/// appears only in full-instance archives.
+/// A user. Project archives carry only what a placeholder account keeps (id,
+/// names, avatar) plus, on request, `email` as a hint for matching existing
+/// accounts; it is never written to a created account. Full-instance
+/// archives add `auth_source`, `external_id` and `account`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserRecord {
     pub id: Uuid,
     pub username: String,
     pub display_name: String,
-    /// Present when the exporter was an instance administrator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     pub avatar_url: Option<String>,
-    pub auth_source: String,
-    /// Present when the exporter was an instance administrator.
+    /// `local`, `ldap`, `saml` or `oidc` (instance archives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_source: Option<String>,
+    /// The identity provider's subject (instance archives).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +91,31 @@ pub struct AccountRecord {
     /// Argon2 PHC string; only with `include_password_hashes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<String>,
+}
+
+/// Instance-wide settings (full-instance archives): the administration
+/// settings document and the local-login switch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsRecord {
+    pub settings: Value,
+    pub local_login_enabled: bool,
+}
+
+/// A single sign-on provider (full-instance archives). Secrets are never
+/// exported: they must be entered again after an import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRecord {
+    pub id: Uuid,
+    /// `ldap`, `oidc` or `saml`.
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub position: i32,
+    pub config: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -206,8 +244,8 @@ pub struct WatcherRecord {
     pub added_at: DateTime<Utc>,
 }
 
-/// One recorded field change. Values are copied verbatim: they embed the
-/// names (and ids) as they were at the time of the change.
+/// One recorded field change. Values embed the names (and ids) as they were
+/// at the time of the change; imports remap the ids they change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryRecord {
@@ -219,86 +257,118 @@ pub struct HistoryRecord {
     pub new_value: Option<Value>,
 }
 
-/// Everything an archive holds, in memory.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Dataset {
-    pub users: Vec<UserRecord>,
-    pub projects: Vec<ProjectRecord>,
-    pub members: Vec<MemberRecord>,
-    pub issue_types: Vec<IssueTypeRecord>,
-    pub statuses: Vec<StatusRecord>,
-    pub transitions: Vec<TransitionRecord>,
-    pub issues: Vec<IssueRecord>,
-    pub comments: Vec<CommentRecord>,
-    pub links: Vec<LinkRecord>,
-    pub watchers: Vec<WatcherRecord>,
-    pub history: Vec<HistoryRecord>,
-}
+macro_rules! define_entities {
+    ($($variant:ident, $field:ident, $ty:ident, $file:literal;)*) => {
+        /// The entity files of format v1, in archive order.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Entity { $($variant),* }
 
-/// Calls `$m!(field, "file name")` for every entity file, in archive order.
-macro_rules! for_each_entity {
-    ($m:ident) => {
-        $m!(users, "users.ndjson");
-        $m!(projects, "projects.ndjson");
-        $m!(members, "members.ndjson");
-        $m!(issue_types, "issue_types.ndjson");
-        $m!(statuses, "statuses.ndjson");
-        $m!(transitions, "transitions.ndjson");
-        $m!(issues, "issues.ndjson");
-        $m!(comments, "comments.ndjson");
-        $m!(links, "links.ndjson");
-        $m!(watchers, "watchers.ndjson");
-        $m!(history, "history.ndjson");
+        /// One decoded record.
+        #[derive(Debug, Clone)]
+        pub enum Record { $($variant($ty)),* }
+
+        impl Entity {
+            pub const ALL: &[Entity] = &[$(Entity::$variant),*];
+
+            pub fn file(self) -> &'static str {
+                match self { $(Entity::$variant => $file),* }
+            }
+
+            /// The `counts` key in manifests and plans.
+            pub fn count_key(self) -> &'static str {
+                match self { $(Entity::$variant => stringify!($field)),* }
+            }
+
+            pub fn from_file(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|e| e.file() == name)
+            }
+
+            /// Decode one line of this entity's file.
+            pub fn parse(self, line: &[u8]) -> Result<Record, serde_json::Error> {
+                Ok(match self { $(Entity::$variant => Record::$variant(serde_json::from_slice(line)?)),* })
+            }
+
+            /// Decode a record after an upgrade rewrote it as JSON.
+            pub fn from_value(self, value: Value) -> Result<Record, serde_json::Error> {
+                Ok(match self { $(Entity::$variant => Record::$variant(serde_json::from_value(value)?)),* })
+            }
+        }
+
+        impl Record {
+            pub fn entity(&self) -> Entity {
+                match self { $(Record::$variant(_) => Entity::$variant),* }
+            }
+        }
+
+        /// Everything an archive holds, in memory (Jira conversion, tests).
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct Dataset { $(pub $field: Vec<$ty>),* }
+
+        impl Dataset {
+            /// Encode as `(file name, NDJSON bytes)` in archive order.
+            pub fn to_files(&self) -> Vec<(&'static str, Vec<u8>)> {
+                vec![$(($file, encode(&self.$field))),*]
+            }
+
+            pub fn push(&mut self, record: Record) {
+                match record { $(Record::$variant(r) => self.$field.push(r)),* }
+            }
+
+            pub fn counts(&self) -> BTreeMap<String, u64> {
+                BTreeMap::from([$((stringify!($field).to_owned(), self.$field.len() as u64)),*])
+            }
+        }
     };
 }
 
-/// The entity files of format v1, in archive order.
-pub const ENTITY_FILES: [&str; 11] = [
-    "users.ndjson",
-    "projects.ndjson",
-    "members.ndjson",
-    "issue_types.ndjson",
-    "statuses.ndjson",
-    "transitions.ndjson",
-    "issues.ndjson",
-    "comments.ndjson",
-    "links.ndjson",
-    "watchers.ndjson",
-    "history.ndjson",
-];
+define_entities! {
+    Users, users, UserRecord, "users.ndjson";
+    Settings, settings, SettingsRecord, "instance_settings.ndjson";
+    Providers, providers, ProviderRecord, "auth_providers.ndjson";
+    Projects, projects, ProjectRecord, "projects.ndjson";
+    Members, members, MemberRecord, "members.ndjson";
+    IssueTypes, issue_types, IssueTypeRecord, "issue_types.ndjson";
+    Statuses, statuses, StatusRecord, "statuses.ndjson";
+    Transitions, transitions, TransitionRecord, "transitions.ndjson";
+    Issues, issues, IssueRecord, "issues.ndjson";
+    Comments, comments, CommentRecord, "comments.ndjson";
+    Links, links, LinkRecord, "links.ndjson";
+    Watchers, watchers, WatcherRecord, "watchers.ndjson";
+    History, history, HistoryRecord, "history.ndjson";
+}
+
+/// One NDJSON line (with its newline).
+pub fn line<T: Serialize>(row: &T, out: &mut Vec<u8>) {
+    // Serializing plain structs of owned data cannot fail.
+    if serde_json::to_writer(&mut *out, row).is_ok() {
+        out.push(b'\n');
+    }
+}
 
 fn encode<T: Serialize>(rows: &[T]) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {
-        // Serializing plain structs of owned data cannot fail.
-        if serde_json::to_writer(&mut out, row).is_ok() {
-            out.push(b'\n');
-        }
+        line(row, &mut out);
     }
     out
 }
 
-fn decode<T: DeserializeOwned>(file: &str, bytes: &[u8]) -> Result<Vec<T>, FormatError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| FormatError::new(format!("{file} is not valid UTF-8")))?;
-    text.split_terminator('\n')
+/// Decode a whole NDJSON file (tests and small files).
+pub fn decode<T: DeserializeOwned>(file: &str, bytes: &[u8]) -> Result<Vec<T>, FormatError> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
         .enumerate()
         .map(|(i, line)| {
-            serde_json::from_str(line).map_err(|e| {
-                FormatError::new(format!(
-                    "{file} line {}: {}",
-                    i + 1,
-                    strip_position(&e.to_string())
-                ))
-            })
+            serde_json::from_slice(line).map_err(|e| line_error(file, i as u64 + 1, &e))
         })
         .collect()
 }
 
-fn strip_position(message: &str) -> &str {
-    message
-        .rfind(" at line ")
-        .map_or(message, |i| &message[..i])
+/// "users.ndjson line 3: …", without serde's position noise.
+pub fn line_error(file: &str, line: u64, e: &serde_json::Error) -> FormatError {
+    let msg = e.to_string();
+    let msg = msg.rfind(" at line ").map_or(msg.as_str(), |i| &msg[..i]);
+    FormatError::new(format!("{file} line {line}: {}", clip(msg)))
 }
 
 impl Dataset {
@@ -306,6 +376,7 @@ impl Dataset {
     /// with equal keys keep their (insertion) order.
     pub fn sort(&mut self) {
         self.users.sort_by_key(|u| u.id);
+        self.providers.sort_by_key(|p| p.id);
         self.projects.sort_by(|a, b| a.key.cmp(&b.key));
         self.members.sort_by_key(|m| (m.project_id, m.user_id));
         self.issue_types
@@ -322,53 +393,21 @@ impl Dataset {
         self.history.sort_by_key(|h| (h.issue_id, h.at));
     }
 
-    /// Encode as `(file name, NDJSON bytes)` in archive order.
-    pub fn to_files(&self) -> Vec<(&'static str, Vec<u8>)> {
-        let mut out = Vec::new();
-        macro_rules! push {
-            ($field:ident, $file:literal) => {
-                out.push(($file, encode(&self.$field)));
-            };
-        }
-        for_each_entity!(push);
-        out
-    }
-
-    /// Decode the known entity files. Missing files are empty; other names
-    /// are returned so the caller can warn about them.
-    pub fn from_files(
-        files: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<(Self, Vec<String>), FormatError> {
+    /// Decode in-memory files (tests).
+    pub fn from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Self, FormatError> {
         let mut ds = Self::default();
-        macro_rules! pull {
-            ($field:ident, $file:literal) => {
-                if let Some(bytes) = files.get($file) {
-                    ds.$field = decode($file, bytes)?;
+        for entity in Entity::ALL {
+            if let Some(bytes) = files.get(entity.file()) {
+                for (i, l) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+                    ds.push(
+                        entity
+                            .parse(l)
+                            .map_err(|e| line_error(entity.file(), i as u64 + 1, &e))?,
+                    );
                 }
-            };
+            }
         }
-        for_each_entity!(pull);
-        let known: BTreeSet<&str> = ENTITY_FILES.into_iter().collect();
-        let unknown = files
-            .keys()
-            .filter(|f| !known.contains(f.as_str()))
-            .cloned()
-            .collect();
-        Ok((ds, unknown))
-    }
-
-    pub fn counts(&self) -> BTreeMap<String, u64> {
-        let mut out = BTreeMap::new();
-        macro_rules! count {
-            ($field:ident, $file:literal) => {
-                out.insert(
-                    stringify!($field).to_owned(),
-                    u64::try_from(self.$field.len()).unwrap_or(u64::MAX),
-                );
-            };
-        }
-        for_each_entity!(count);
-        out
+        Ok(ds)
     }
 }
 
@@ -388,22 +427,30 @@ impl ScopeKind {
             Self::Instance => "instance",
         }
     }
+
+    pub fn parse(s: &str) -> Self {
+        if s == "instance" {
+            Self::Instance
+        } else {
+            Self::Project
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
     pub kind: ScopeKind,
-    /// The exported project's key (project scope only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_key: Option<String>,
+    /// Project scope: the keys of the exported projects at export time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_keys: Vec<String>,
 }
 
 /// What optional, sensitive data the archive carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Includes {
-    /// User emails and external (SSO) ids.
+    /// User emails (in project archives a matching hint only).
     pub emails: bool,
     /// Password hashes (full-instance archives, explicit admin opt-in).
     pub password_hashes: bool,
@@ -434,27 +481,27 @@ pub struct Manifest {
 
 // --------------------------------------------------------------- upgrading
 
-/// Upgrades an archive one format version: `UPGRADES[i]` turns version
-/// `i + 1` into `i + 2`, rewriting the manifest (as JSON) and member files in
-/// place. Format v2 adds its step here; readers then only ever see the
-/// current version. Hashes are verified before any upgrade runs.
-pub type Upgrade = fn(&mut Value, &mut BTreeMap<String, Vec<u8>>) -> Result<(), FormatError>;
+/// One format upgrade: `UPGRADES[i]` turns version `i + 1` into `i + 2`.
+/// Archives are read as a stream, so an upgrade rewrites the manifest and
+/// then each record (as JSON) of each file as it is read. Format v2 adds its
+/// step here; readers only ever see the current version. Hashes are verified
+/// on the original bytes.
+pub struct Upgrade {
+    pub manifest: fn(&mut Value) -> Result<(), FormatError>,
+    pub record: fn(&str, &mut Value) -> Result<(), FormatError>,
+}
 
 pub const UPGRADES: &[Upgrade] = &[];
 
-/// Bring an archive written in `manifest["format_version"]` up to
-/// [`FORMAT_VERSION`] using `steps` (normally [`UPGRADES`]).
-pub fn upgrade(
-    manifest: &mut Value,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    steps: &[Upgrade],
-) -> Result<(), FormatError> {
+/// Check `manifest["format"]` and bring the manifest to [`FORMAT_VERSION`]
+/// with `steps`. Returns the version the archive was written in.
+pub fn upgrade_manifest(manifest: &mut Value, steps: &[Upgrade]) -> Result<u32, FormatError> {
     if manifest["format"] != FORMAT {
         return Err(FormatError::new(
             "not an OxiDocket archive (manifest.format is wrong)",
         ));
     }
-    let mut version = manifest["format_version"]
+    let written = manifest["format_version"]
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v >= 1)
@@ -462,16 +509,27 @@ pub fn upgrade(
     let latest = u32::try_from(steps.len())
         .unwrap_or(u32::MAX)
         .saturating_add(1);
-    if version > latest {
+    if written > latest {
         return Err(FormatError::new(format!(
-            "archive format {version} is newer than this server supports ({latest}); upgrade OxiDocket first"
+            "archive format {written} is newer than this server supports ({latest}); upgrade OxiDocket first"
         )));
     }
-    while version < latest {
-        let step = steps[usize::try_from(version - 1).unwrap_or(usize::MAX)];
-        step(manifest, files)?;
-        version += 1;
-        manifest["format_version"] = Value::from(version);
+    for step in &steps[usize::try_from(written - 1).unwrap_or(0)..] {
+        (step.manifest)(manifest)?;
+    }
+    manifest["format_version"] = Value::from(latest);
+    Ok(written)
+}
+
+/// Upgrade one record written in format `written`.
+pub fn upgrade_record(
+    file: &str,
+    record: &mut Value,
+    written: u32,
+    steps: &[Upgrade],
+) -> Result<(), FormatError> {
+    for step in &steps[usize::try_from(written - 1).unwrap_or(0)..] {
+        (step.record)(file, record)?;
     }
     Ok(())
 }
@@ -480,40 +538,51 @@ pub fn upgrade(
 mod tests {
     use super::*;
 
-    #[test]
-    fn upgrades_run_in_order_and_newer_archives_are_refused() {
-        #[allow(clippy::unnecessary_wraps)] // must match `Upgrade`
-        fn v1_to_v2(
-            m: &mut Value,
-            files: &mut BTreeMap<String, Vec<u8>>,
-        ) -> Result<(), FormatError> {
-            m["upgraded"] = Value::from("v2");
-            files.insert("boards.ndjson".into(), Vec::new());
-            Ok(())
-        }
-        let steps: &[Upgrade] = &[v1_to_v2];
-        let mut m = serde_json::json!({ "format": FORMAT, "format_version": 1 });
-        let mut files = BTreeMap::new();
-        upgrade(&mut m, &mut files, steps).unwrap();
-        assert_eq!(m["format_version"], 2);
-        assert_eq!(m["upgraded"], "v2");
-        assert!(files.contains_key("boards.ndjson"));
+    #[allow(clippy::unnecessary_wraps)] // must match `Upgrade`
+    fn manifest_v2(m: &mut Value) -> Result<(), FormatError> {
+        m["upgraded"] = Value::from("v2");
+        Ok(())
+    }
 
-        let mut newer = serde_json::json!({ "format": FORMAT, "format_version": 3 });
-        let err = upgrade(&mut newer, &mut files, steps).unwrap_err();
-        assert!(err.0.contains("newer"), "{err}");
-        let mut alien = serde_json::json!({ "format": "zip", "format_version": 1 });
-        assert!(upgrade(&mut alien, &mut files, steps).is_err());
-        let mut zero = serde_json::json!({ "format": FORMAT, "format_version": 0 });
-        assert!(upgrade(&mut zero, &mut files, steps).is_err());
+    #[allow(clippy::unnecessary_wraps)] // must match `Upgrade`
+    fn record_v2(file: &str, r: &mut Value) -> Result<(), FormatError> {
+        r["file"] = Value::from(file);
+        Ok(())
     }
 
     #[test]
-    fn malformed_lines_name_the_file_and_line() {
+    fn upgrades_run_in_order_and_newer_archives_are_refused() {
+        let steps = &[Upgrade {
+            manifest: manifest_v2,
+            record: record_v2,
+        }];
+        let mut m = serde_json::json!({ "format": FORMAT, "format_version": 1 });
+        assert_eq!(upgrade_manifest(&mut m, steps).unwrap(), 1);
+        assert_eq!(m["format_version"], 2);
+        assert_eq!(m["upgraded"], "v2");
+        let mut r = serde_json::json!({});
+        upgrade_record("users.ndjson", &mut r, 1, steps).unwrap();
+        assert_eq!(r["file"], "users.ndjson");
+        let mut current = serde_json::json!({});
+        upgrade_record("users.ndjson", &mut current, 2, steps).unwrap();
+        assert_eq!(current, serde_json::json!({}));
+
+        let mut newer = serde_json::json!({ "format": FORMAT, "format_version": 3 });
+        let err = upgrade_manifest(&mut newer, steps).unwrap_err();
+        assert!(err.0.contains("newer"), "{err}");
+        let mut alien = serde_json::json!({ "format": "zip", "format_version": 1 });
+        assert!(upgrade_manifest(&mut alien, steps).is_err());
+        let mut zero = serde_json::json!({ "format": FORMAT, "format_version": 0 });
+        assert!(upgrade_manifest(&mut zero, steps).is_err());
+    }
+
+    #[test]
+    fn malformed_lines_name_the_file_and_line_and_clip_values() {
         let err = decode::<WatcherRecord>("watchers.ndjson", b"{\"issue_id\":1}\n").unwrap_err();
         assert!(err.0.starts_with("watchers.ndjson line 1:"), "{err}");
-        let err = decode::<WatcherRecord>("watchers.ndjson", b"\xff\n").unwrap_err();
-        assert!(err.0.contains("UTF-8"), "{err}");
+        let long = format!("{{\"issue_id\":\"{}\"}}\n", "x".repeat(5000));
+        let err = decode::<WatcherRecord>("watchers.ndjson", long.as_bytes()).unwrap_err();
+        assert!(err.0.len() < 400, "{}", err.0.len());
         assert_eq!(decode::<WatcherRecord>("w", b"").unwrap(), []);
     }
 }
