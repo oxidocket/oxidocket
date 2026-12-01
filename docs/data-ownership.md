@@ -35,6 +35,8 @@ The archive holds:
 - the project and its members;
 - its issue types and workflow (statuses and transitions);
 - its issues, comments, links, watchers and full change history;
+- its boards (columns, card order), sprints and the saved filters shared
+  with it (and their stars);
 - the people all of these refer to, by name.
 
 **Links to issues in other projects** cannot travel alone. The job's
@@ -54,8 +56,9 @@ accounts, never to create one.
 
 ### The whole instance
 
-Instance administrators can export everything: all users and projects, the
-instance settings, and the single sign-on providers (without their secrets).
+Instance administrators can export everything: all users and projects, every
+saved filter, the instance settings, and the single sign-on providers
+(without their secrets).
 
 ```sh
 curl -s -X POST -H "$AUTH" "$OXI/admin/export"
@@ -142,7 +145,10 @@ keep the original authors and timestamps.
 
    If the archive is the wrong kind for the endpoint, or is damaged or
    tampered with, it is refused at once (422) with the reason, and nothing is
-   kept.
+   kept. A *project* archive can never change instance-wide things: one that
+   carries instance settings, SSO providers, account state or sign-in
+   identities, or private and public filters, is refused on upload and again
+   at apply.
 
    The plan shows the record counts, each project's target key, and what
    will happen to every person in the archive:
@@ -168,7 +174,22 @@ keep the original authors and timestamps.
    - `warnings`: what will be skipped or needs attention afterwards (SSO
      secrets to re-enter, unknown files, data a Jira export could not
      provide).
-   - `last_failure`: why the last apply failed, if one did.
+   - `settings_changes` (instance archives): every setting the import
+     changes, as `{before, after}`. Settings are checked with the same rules
+     as the settings page: invalid values are errors, never silently reset.
+     Open sign-up, sessions longer than 30 days, a banner and maintenance
+     mode each get their own warning.
+   - SSO providers are always imported **disabled**. The warning for each one
+     names what to check before enabling it: whether its mapping makes
+     members of some groups administrators, whether it creates accounts on
+     first sign-in, and which secret (if any) must be entered again.
+   - A person matched to an existing **administrator** by email or username
+     is an error until you confirm it with `user_mapping` (map to that
+     account, or `"create"` a placeholder instead).
+   - `last_failure`: why the last apply failed, if one did. While the plan
+     is unchanged it stays `ready: false`, and applying the same plan again
+     is refused (409) unless you change something or pass `"retry": true`.
+   - `fingerprint`: identifies the plan's decisions.
 
 2. **Adjust (optional).** Try options without writing anything:
 
@@ -199,7 +220,8 @@ keep the original authors and timestamps.
 
 Ids, issue numbers (`OXI-42` stays `OXI-42`), ranks, timestamps, authors and
 history are preserved. If the archive's ids already exist here, the copy gets
-new ids. That happens, for example, when you copy a project within the same
+new ids; single issues, comments, links or filters whose ids happen to exist
+here get new ids too (the job result counts them as `ids_regenerated`). That happens, for example, when you copy a project within the same
 instance under a new key. Ids and issue keys inside its history follow, so
 reports on the copy stay right. Uploads you will not apply can be discarded
 with `DELETE /imports/{id}`; they also expire like exports.
@@ -225,7 +247,8 @@ exception: they are converted in memory, which is why their limit is lower.
 | `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
 | `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
-| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. A queued one shows `waiting_for` (the running job and its progress) on `GET /jobs/{id}`. |
+| `OXIDOCKET_JIRA_CONVERSIONS` | 1 | Jira files converted at once per server; further uploads wait. |
 
 Guidance:
 
@@ -250,8 +273,10 @@ Guidance:
 - **Time.**
   - Exports run at tens of megabytes per second: 8 seconds for the 200,000
     small issues above.
-  - Imports insert record by record, at about 2–3 ms each. The 3,000-issue
-    project took 50 seconds, and the 600,000 small records took 27 minutes.
+  - Imports write in multi-row batches and scale linearly. For N issues,
+    each with one comment, watcher and history entry: N = 20,000 took 3 s,
+    40,000 took 5 s, 100,000 took 8 s and 200,000 took 15 s, at about
+    100 MB peak.
   - An import holds one transaction for its whole run.
 - **Ingress.** Reverse proxies have their own limits, and ingress-nginx
   allows only 1 MB bodies by default. For uploads, set for example
@@ -269,8 +294,8 @@ Guidance:
      username, if both sign in the same way).
    - Everyone else is restored with their original ids.
    - The plan warns that the instance settings will be replaced, and that
-     each SSO provider needs its secret entered again (Admin →
-     Authentication). Until then, sign-ins through that provider fail.
+     each SSO provider arrives disabled: review it, enter its secret if it
+     needs one (Admin → Authentication), then enable it.
    - If the old instance had username/password login switched off, the
      import leaves it **on**: the providers arrive without secrets, so
      switching it off would lock everyone out. Enter the secrets, check that
@@ -350,7 +375,7 @@ the hierarchy does not allow.
 | Issue types | Issue types. Sub-tasks get level -1, epics level 1, the rest level 0. |
 | Statuses | Statuses, in the status category's column: To Do → `todo`, In Progress → `in_progress`, Done → `done`. |
 | Priorities | Highest/Blocker → highest, High/Critical → high, Medium/Major → medium, Low/Minor → low, Lowest/Trivial → lowest. |
-| Wiki markup / ADF | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes and panels, lists, tables (links in cells too), links (http, https, mailto and relative only), mentions (as `@username` of the imported person, or of the existing account they were matched to), images, rules and escapes. Raw HTML is escaped. |
+| Wiki markup / ADF | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes and panels, lists, tables (links in cells too), links (http, https, mailto and relative only), mentions (as `@username` of the imported person, or of the existing account they were matched to), web images, emoticons such as `(/)` ✅ and `(x)` ❌, rules and escapes. Attachments become `[attachment not imported: name]`. Raw HTML is escaped. |
 | Comments, labels, due dates, story points | Kept, with their authors and timestamps. |
 | Parent / Epic Link | The issue's parent, when the hierarchy allows it. Otherwise the plan warns. |
 | Links | Blocks → blocks, Duplicate → duplicates, anything else → relates. |

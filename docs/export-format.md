@@ -106,6 +106,13 @@ are an error in version 1, so adding a field requires a new format version.
 | `links.ndjson`              | `id, source_id, target_id, kind, created_by, created_at` | `id` |
 | `watchers.ndjson`           | `issue_id, user_id, added_at` | `issue_id, user_id` |
 | `history.ndjson`            | `issue_id, actor_id, at, field, old_value, new_value` | `issue_id, at`, then original order |
+| `boards.ndjson`             | `agile::import::BoardRecord`: `id, project_id, name, kind, filter, filter_oql, swimlanes, ordering, allow_parallel_sprints, hide_done_after_days, sprint_manager_role, sprint_seq, version, created_by, created_at, updated_at` | per project (by key), `created_at, id` |
+| `board_columns.ndjson`      | `id, board_id, name, position, min_wip, max_wip, wip_enforce, status_ids` | per project, board, `position` |
+| `board_ranks.ndjson`        | `board_id, issue_id, rank` | per project, board, `rank` |
+| `sprints.ndjson`            | `id, board_id, project_id, number, name, goal, state, start_date, end_date, started_at, completed_at, committed_count, committed_points, completed_count, completed_points, incomplete_count, incomplete_points, snapshot, created_by, created_at, updated_at` | per project, `board_id, number` |
+| `sprint_issues.ndjson`      | `issue_id, sprint_id, project_id, added_at` | per project, `sprint_id, issue_id` |
+| `saved_filters.ndjson`      | `id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at` | `id` |
+| `saved_filter_stars.ndjson` | `user_id, filter_id, starred_at` | `filter_id, user_id` |
 
 Field notes:
 
@@ -151,6 +158,24 @@ Field notes:
   `{"id": "...", "name": "In Review", "category": "in_progress", "color": "#a855f7"}`.
   Their object keys are in Postgres `jsonb` order, which is canonical.
 
+- **boards, columns, ranks, sprints, sprint issues:** written by the agile
+  team's `agile::import::export_project` for each exported project, in
+  project key order. Completed sprints keep their snapshot; burndown,
+  velocity and flow reports replay history by id. Copies (new ids) remap the
+  ids inside filters, snapshots and `sprint`/`status` history values, and
+  rewrite the project key in board OQL.
+- **saved filters:** project archives carry only filters shared with an
+  exported project (`visibility: project`) and their stars; instance archives
+  carry every filter. OQL is checked by the search team's validator on import,
+  project keys in it follow a renamed project, and a name that the owner
+  already uses here is imported as `… (imported)`.
+
+**Instance-only data.** A project archive must not contain instance settings,
+SSO providers, users' `account`/`auth_source`/`external_id`, or saved filters
+that are not shared with a project. An archive that does is refused on upload
+(422, naming the file and line) and again by the apply, whatever the plan
+said.
+
 Not exported: sessions, API tokens, the audit log, jobs and pending exports.
 These are operational data of one instance, not user data.
 
@@ -184,7 +209,9 @@ A reader must, before using any data:
    upgrade OxiDocket.
 5. **Parse strictly.** Malformed JSON, unknown fields or invalid enum values
    are errors that name the file and line.
-6. **Validate before writing.**
+6. **Respect the scope.** A project archive with instance-only data (see
+   above) is refused.
+7. **Validate before writing.**
    - Every record passes the same field rules as interactive edits: lengths,
      colours, icons, labels, keys, estimates.
    - Every reference resolves inside the archive, within the same project.
