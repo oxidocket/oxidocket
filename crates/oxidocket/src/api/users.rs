@@ -92,6 +92,12 @@ struct FilterArgs {
     per_account: i64,
 }
 
+/// One user with the administrator extras (for create/update responses).
+async fn admin_view(user: User, state: &AppState, viewer: &AuthUser) -> ApiResult<User> {
+    let mut one = with_admin_extras(vec![user], state, viewer).await?;
+    Ok(one.remove(0))
+}
+
 /// Administrator extras on users: how they sign in and any lockout.
 async fn with_admin_extras(
     users: Vec<User>,
@@ -176,7 +182,7 @@ async fn list_users(
         is_admin: search.is_admin,
         auth_source,
         locked: search.locked,
-        window: i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX),
+        window: limiter::window_secs(&limits),
         per_user: i64::from(limits.per_user),
         per_account: i64::from(limits.per_account),
     };
@@ -227,8 +233,7 @@ async fn get_user(
     Path(key): Path<String>,
 ) -> ApiResult<Json<User>> {
     let found = users::get_by_key(&state.db, &key).await?.visible_to(&user);
-    let mut one = with_admin_extras(vec![found], &state, &user).await?;
-    Ok(Json(one.remove(0)))
+    Ok(Json(admin_view(found, &state, &user).await?))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -303,6 +308,8 @@ async fn create_user(
     )
     .await?;
     tx.commit().await?;
+    // The same admin view as GET /users/{id}.
+    let user = admin_view(user, &state, &admin).await?;
     Ok((
         StatusCode::CREATED,
         Json(UserWithPassword {
@@ -382,7 +389,7 @@ async fn update_user(
     }
     audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
     tx.commit().await?;
-    Ok(Json(after))
+    Ok(Json(admin_view(after, &state, &admin).await?))
 }
 
 fn admin_entry<'a>(

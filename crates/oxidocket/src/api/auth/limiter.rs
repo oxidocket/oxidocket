@@ -162,7 +162,7 @@ pub async fn admit(
     key: &str,
     ip: Option<&str>,
 ) -> ApiResult<Option<Attempt>> {
-    let window = i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX);
+    let window = window_secs(limits);
     let bucket = ip.map(ip_bucket);
     let ip = bucket.as_deref();
     let mut tx = db.begin().await?;
@@ -274,7 +274,8 @@ struct LockoutRow {
     failed_attempts: i64,
 }
 
-fn window_secs(limits: &LoginLimits) -> i64 {
+/// The sliding window in whole seconds, for SQL `make_interval(secs => ...)`.
+pub fn window_secs(limits: &LoginLimits) -> i64 {
     i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX)
 }
 

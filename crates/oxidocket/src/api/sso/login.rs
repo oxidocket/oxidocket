@@ -214,7 +214,7 @@ async fn ldap_login(
     .await?
     else {
         tracing::warn!(ip = ?client.ip, "LDAP login rate limit hit");
-        return Err(ApiError::RateLimited);
+        return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
     let bind_password = provider.secret(&state.config, BIND_PASSWORD)?;
     let ident = match ldap::authenticate(

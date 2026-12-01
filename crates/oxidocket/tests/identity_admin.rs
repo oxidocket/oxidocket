@@ -7,9 +7,7 @@ mod identity_support;
 mod work_support;
 
 use common::TestApp;
-use identity_support::{
-    PASSWORD, app_with, as_token, audit_count, login, login_from, session_cookie,
-};
+use identity_support::{PASSWORD, app_with, audit_count, login, login_from, session_cookie};
 use oxidocket::bootstrap;
 use serde_json::json;
 use sqlx::PgPool;
@@ -103,6 +101,16 @@ async fn admins_see_lockouts_and_can_filter_by_them(pool: PgPool) {
     assert_eq!(res.json["lockout"]["everywhere"], false);
     assert_eq!(res.json["lockout"]["failed_attempts"], 2);
     assert!(res.json["lockout"]["until"].is_string());
+    // Editing the account answers with the same admin view, lockout included.
+    let res = app
+        .patch(&url)
+        .token(&root)
+        .json(json!({ "display_name": "Bobby" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["lockout"]["failed_attempts"], 2);
+    assert!(res.json["sign_in_method"].is_string());
     // Non-admins never see it, nor may they filter by it.
     let res = app.get(&url).token(&alice).send().await;
     assert!(res.json.get("lockout").is_none());
@@ -223,6 +231,19 @@ async fn generated_passwords_must_be_changed_at_first_sign_in(pool: PgPool) {
         .send()
         .await
         .assert_status(200);
+    // Signing out still works (it needs no authentication)...
+    let other = session_cookie(&login(&app, "newbie", &generated).await);
+    app.post("/api/v1/auth/logout")
+        .session(&other)
+        .send()
+        .await
+        .assert_status(204);
+    app.get("/api/v1/me")
+        .session(&other)
+        .send()
+        .await
+        .assert_status(401);
+    // ...and so does the change itself.
     app.post("/api/v1/me/password")
         .session(&cookie)
         .json(json!({ "current_password": generated, "new_password": "my own secret" }))
@@ -381,7 +402,6 @@ async fn admins_list_and_revoke_a_users_tokens(pool: PgPool) {
         .send()
         .await
         .assert_status(404);
-    let _ = as_token("unused");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
