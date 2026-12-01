@@ -29,6 +29,11 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
+    /// separate listener for Prometheus `/metrics`, never on the public port.
+    pub metrics_listen: Option<SocketAddr>,
+    /// `OXIDOCKET_METRICS_TOKEN`: if set, scrapes must send `Authorization: Bearer <token>`.
+    pub metrics_token: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -43,6 +48,7 @@ impl fmt::Debug for Config {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
+            .field("metrics_listen", &self.metrics_listen)
             .finish_non_exhaustive()
     }
 }
@@ -64,12 +70,30 @@ fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ConfigError>
     }
 }
 
+/// `OXIDOCKET_LISTEN`, on its own so `oxidocket healthcheck` needs no other config.
+pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
+    parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
+}
+
 impl Config {
+    /// Interpret `OXIDOCKET_METRICS_LISTEN`: `host:port` enables the listener;
+    /// unset, `off`, `false` or `disabled` leaves it off.
+    pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
+        match value.map(str::trim) {
+            None | Some("off" | "false" | "disabled") => Ok(None),
+            Some(v) => v.parse().map(Some).map_err(|_| {
+                ConfigError(format!(
+                    "OXIDOCKET_METRICS_LISTEN={v:?} must be host:port or `off`"
+                ))
+            }),
+        }
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         let database_url = var("OXIDOCKET_DATABASE_URL")
             .or_else(|| var("DATABASE_URL"))
             .ok_or_else(|| ConfigError("OXIDOCKET_DATABASE_URL is required".into()))?;
-        let listen = parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))?;
+        let listen = listen_from_env()?;
         let public_url = var("OXIDOCKET_PUBLIC_URL")
             .unwrap_or_else(|| format!("http://localhost:{}", listen.port()))
             .trim_end_matches('/')
@@ -85,6 +109,8 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
+            metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
         })
     }
 
@@ -101,6 +127,8 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
+            metrics_listen: None,
+            metrics_token: None,
         }
     }
 
