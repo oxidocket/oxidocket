@@ -11,9 +11,23 @@
 import { apiQuery, compareIssues, matchesFilters } from './issueFilters.js';
 
 /**
+ * Events other features publish that mean "this issue changed" to a list.
+ * A board move reaches the project topic as `board.card_moved` instead of
+ * `issue.updated`; its rank only matters here when it is the project rank.
+ * Returns the event to handle, or null to ignore it.
+ */
+export function defaultMapEvent(ev) {
+  if (ev.kind !== 'board.card_moved') return ev;
+  const d = ev.data ?? {};
+  const fields = (d.fields ?? []).filter((f) => f !== 'rank' || d.rank_scope === 'project');
+  if (!fields.length) return null;
+  return { kind: 'issue.updated', topic: ev.topic, data: { ...d, id: d.id ?? d.issue_id, fields } };
+}
+
+/**
  * @param {{ api: any, store: any, path: string, filters: import('./issueFilters.js').Filters, me?: string,
  *           pageSize?: number, flushMs?: number, highlightMs?: number, bulkThreshold?: number,
- *           onChange?: (s: any) => void, onActivity?: (a: { issue: any, actorId: string, kind: string, fields: string[] }) => void,
+ *           mapEvent?: (ev: any) => any, onChange?: (s: any) => void, onActivity?: (a: { issue: any, actorId: string, kind: string, fields: string[] }) => void,
  *           timers?: { setTimeout: Function, clearTimeout: Function } }} opts
  */
 export function createIssueList(opts) {
@@ -27,6 +41,7 @@ export function createIssueList(opts) {
     flushMs = 120,
     highlightMs = 6000,
     bulkThreshold = 40,
+    mapEvent,
     onChange = () => {},
     onActivity = () => {},
     timers = globalThis,
@@ -182,8 +197,15 @@ export function createIssueList(opts) {
     items = [...items].sort(compare);
   }
 
-  /** Feed an SSE event (from live.subscribe). */
-  function handle(ev) {
+  /**
+   * Feed an SSE event (from live.subscribe). `mapEvent` lets a screen turn
+   * its own events into issue changes (return undefined to use the default
+   * mapping, null to ignore).
+   */
+  function handle(raw) {
+    const custom = mapEvent?.(raw);
+    const ev = custom === undefined ? defaultMapEvent(raw) : custom;
+    if (!ev) return;
     const d = ev.data;
     switch (ev.kind) {
       case 'resync':

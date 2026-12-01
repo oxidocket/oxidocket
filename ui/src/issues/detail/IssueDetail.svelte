@@ -109,6 +109,13 @@
     return u ? u.display_name || u.username : 'Someone';
   };
 
+  /** The issue is gone: show that, and stop following its topic. */
+  function gone(why) {
+    status = why;
+    if (issue) issueStore.remove(issue.id);
+    issue = null;
+  }
+
   // Live updates for this issue.
   $effect(() => {
     const id = issue?.id;
@@ -142,15 +149,15 @@
           bump('watchers');
           break;
         case 'issue.deleted':
-          status = 'deleted';
-          issueStore.remove(id);
+          gone('deleted');
           break;
         case 'resync':
           issueStore.refresh(key).catch(() => {});
           bump('activity', 'links', 'watchers', 'subs');
           break;
         case 'revoked':
-          status = 'missing';
+          // The stream stopped: still visible? (Deleting an issue revokes its topic.)
+          issueStore.refresh(key).catch((e) => e?.status === 404 && gone('deleted'));
           break;
         default:
       }

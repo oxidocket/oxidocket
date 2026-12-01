@@ -201,6 +201,34 @@ describe('createLive', () => {
     expect(srv.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('after a revoke, resyncs everyone once a topic change brings it back', async () => {
+    const list = vi.fn();
+    live.subscribe(['project:p1'], list);
+    const stopDetail = live.subscribe(['issue:i1'], () => {});
+    await flush();
+    srv.last().send('ready', {});
+    srv.last().send('revoked', { reason: 'issue deleted' });
+    await flush();
+    stopDetail(); // the detail view drops the deleted issue's topic
+    await flush();
+    expect(srv.last().topics).toBe('project:p1');
+    srv.last().send('ready', {});
+    await flush();
+    expect(live.status).toBe('live');
+    expect(list).toHaveBeenCalledWith({ kind: 'resync' });
+  });
+
+  it('stops instead of retrying when a topic is refused at connect', async () => {
+    const h = vi.fn();
+    srv.fetch.nextStatus = 404;
+    live.subscribe(['issue:gone'], h);
+    await flush();
+    expect(live.status).toBe('revoked');
+    expect(h).toHaveBeenCalledWith({ kind: 'revoked', data: { status: 404 } });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(srv.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('stops and reports a 401 as a lost session', async () => {
     const onUnauthorized = vi.fn();
     live.close();

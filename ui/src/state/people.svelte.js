@@ -22,7 +22,8 @@ export function loadPeople() {
 
 /**
  * Assignee options: the project's members and admins first (only they can be
- * assigned), then other active users, whom a project admin can add on the fly.
+ * assigned), then everyone else: project viewers, whom an admin can make
+ * members, and other active users, whom an admin can add as members.
  * @param {any} meta ProjectMeta @param {any} me signed-in user
  */
 export function assigneeItems(meta, me) {
@@ -30,25 +31,39 @@ export function assigneeItems(meta, me) {
   const label = (u) => u.display_name || u.username;
   const byName = (a, b) => (a.id === me?.id ? -1 : b.id === me?.id ? 1 : label(a).localeCompare(label(b)));
   const members = [...meta.assignable].sort(byName).map((u) => ({ id: u.id, label: label(u), user: u, hint: u.id === me?.id ? 'you' : u.username, keywords: u.username }));
-  const others = people.users
+  const viewerIds = new Set(meta.members.filter((m) => m.role === 'viewer').map((m) => m.user.id));
+  const known = new Map([...people.users, ...meta.members.map((m) => m.user)].map((u) => [u.id, u]));
+  const others = [...known.values()]
     .filter((u) => !memberIds.has(u.id))
     .sort(byName)
-    .map((u) => ({
-      id: u.id,
-      label: label(u),
-      user: u,
-      keywords: u.username,
-      hint: meta.isAdmin ? 'add to project' : 'not a member',
-      disabled: !meta.isAdmin,
-    }));
+    .map((u) => {
+      const viewer = viewerIds.has(u.id);
+      return {
+        id: u.id,
+        label: label(u),
+        user: u,
+        keywords: u.username,
+        hint: meta.isAdmin ? (viewer ? 'make member' : 'add to project') : viewer ? 'viewer' : 'not a member',
+        disabled: !meta.isAdmin,
+      };
+    });
   return [{ id: null, label: 'Unassigned', user: null }, ...members, ...others];
 }
 
-/** Make sure `userId` can be assigned in the project, adding them as a member if you're an admin. */
+/**
+ * Make sure `userId` can be assigned in the project (admins only): a viewer
+ * becomes a member, anyone else is added as one. The success toast says so,
+ * because it changes who can edit the project.
+ */
 export async function ensureAssignable(meta, userId) {
   if (!userId || meta.assignable.some((u) => u.id === userId)) return true;
+  const base = `/projects/${encodeURIComponent(meta.key)}/members`;
+  const viewer = meta.members.find((m) => m.user.id === userId);
   try {
-    await api.post(`/projects/${encodeURIComponent(meta.key)}/members`, { user_id: userId, role: 'member' });
+    if (viewer) await api.patch(`${base}/${userId}`, { role: 'member' });
+    else await api.post(base, { user_id: userId, role: 'member' });
+    const u = viewer?.user ?? people.users.find((x) => x.id === userId);
+    toast.info(`${u?.display_name || u?.username || 'They'} ${viewer ? 'can now edit' : 'joined'} ${meta.project?.name ?? meta.key} as a member`);
     await meta.reloadMembers();
     return true;
   } catch (e) {

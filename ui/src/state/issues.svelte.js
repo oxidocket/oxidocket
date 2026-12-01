@@ -24,8 +24,11 @@ export const FIELD_LABEL = {
 
 /** The first validation message, or the error's message. */
 export function errorText(e) {
-  const msgs = Object.values(e?.fieldErrors ?? {}).flat();
-  return msgs[0] ?? e?.message ?? 'Something went wrong';
+  // Field errors are fragments ("must be between 0 and 100000"): name the field.
+  const [field, msgs] = Object.entries(e?.fieldErrors ?? {})[0] ?? [];
+  const msg = Array.isArray(msgs) ? msgs[0] : msgs;
+  if (msg) return /^[a-z]/.test(msg) ? `${String(field).replace(/_id$/, '').replace(/_/g, ' ')} ${msg}` : msg;
+  return e?.message ?? 'Something went wrong';
 }
 
 /**

@@ -18,7 +18,7 @@
    * @type {{ open?: boolean, anchor?: HTMLElement|null, label: string, items: PickerItem[], value?: any,
    *          multi?: boolean, placeholder?: string, emptyText?: string, width?: number,
    *          create?: (text: string) => PickerItem|null, onselect: (v: any) => void, onclose?: () => void,
-   *          onquery?: (q: string) => void }}
+   *          onquery?: (q: string) => void, localFilter?: boolean }}
    */
   let {
     open = $bindable(false),
@@ -34,6 +34,8 @@
     onselect,
     onclose,
     onquery,
+    /** false when `items` are already server search results for the query. */
+    localFilter = true,
   } = $props();
 
   let query = $state('');
@@ -49,7 +51,7 @@
   const selected = $derived(new Set(multi ? picked : [value]));
   const results = $derived.by(() => {
     const q = query.trim();
-    const list = q ? rank(q, items, (i) => i.label, (i) => [i.keywords, i.hint].filter(Boolean).join(' ')).map((r) => r.item) : items;
+    const list = q && localFilter ? rank(q, items, (i) => i.label, (i) => [i.keywords, i.hint].filter(Boolean).join(' ')).map((r) => r.item) : items;
     const extra = q && create ? create(q) : null;
     return extra && !items.some((i) => i.label.toLowerCase() === q.toLowerCase()) ? [...list, { ...extra, created: true }] : list;
   });

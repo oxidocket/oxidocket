@@ -33,6 +33,9 @@
   let timer;
   function search(q) {
     clearTimeout(timer);
+    // A typed key is offered at once, so Enter never picks a stale result.
+    const now = parseIssueKey(q);
+    if (now && now !== issue.key) options = [{ id: now, label: `Link ${now}`, icon: 'link' }];
     timer = setTimeout(async () => {
       const params = new URLSearchParams({ limit: '30', order: 'updated' });
       if (q) params.set('q', q);
@@ -41,8 +44,12 @@
         .filter((i) => i.id !== issue.id)
         .map((i) => ({ id: i.key, label: i.summary, hint: i.key, icon: i.type.icon, iconColor: i.type.color, keywords: i.key }));
       // Issues of other projects can be linked by typing their key.
+      // An exact key comes first; other projects' issues can be linked by key.
       const typed = parseIssueKey(q);
-      options = typed && !found.some((f) => f.id === typed) && typed !== issue.key ? [{ id: typed, label: `Link ${typed}`, icon: 'link' }, ...found] : found;
+      const exact = found.find((f) => f.id === typed);
+      const rest = found.filter((f) => f !== exact);
+      if (exact) options = [exact, ...rest];
+      else options = typed && typed !== issue.key ? [{ id: typed, label: `Link ${typed}`, icon: 'link' }, ...rest] : rest;
     }, 150);
   }
 
@@ -95,6 +102,7 @@
           placeholder="Search, or type a key like OXI-12…"
           emptyText="No matching issues"
           onquery={search}
+          localFilter={false}
           onselect={add}
           width={360}
         >

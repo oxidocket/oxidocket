@@ -28,11 +28,16 @@
     return () => ctrl.abort();
   });
 
-  // Keep rows in step with edits made elsewhere.
+  // Keep rows in step with the shared store: edits made elsewhere, new
+  // sub-issues (from the create dialog, or live from the project list) and
+  // issues moved to another parent.
   $effect(() =>
     issueStore.subscribe((id, view) => {
-      if (!children?.some((c) => c.id === id)) return;
-      children = view ? children.map((c) => (c.id === id ? view : c)) : children.filter((c) => c.id !== id);
+      if (!children) return;
+      const mine = view?.parent?.id === issue.id;
+      const known = children.some((c) => c.id === id);
+      if (mine) children = known ? children.map((c) => (c.id === id ? view : c)) : [...children, view];
+      else if (known) children = children.filter((c) => c.id !== id);
     }),
   );
 </script>

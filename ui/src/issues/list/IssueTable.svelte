@@ -24,7 +24,7 @@
 
   /**
    * @type {{ items: any[], meta: any, highlights: Map<string, any>, outOfFilter: Set<string>,
-   *          selected?: Set<string>, active?: number, openKey?: string|null, hasMore?: boolean, loadingMore?: boolean,
+   *          selected?: Set<string>, activeId?: string|null, openKey?: string|null, hasMore?: boolean, loadingMore?: boolean,
    *          onloadmore?: () => void, onopen: (key: string) => void, label: string }}
    */
   let {
@@ -33,7 +33,7 @@
     highlights,
     outOfFilter,
     selected = $bindable(new Set()),
-    active = $bindable(0),
+    activeId = $bindable(null),
     openKey = null,
     hasMore = false,
     loadingMore = false,
@@ -46,13 +46,24 @@
   let top = $state(0);
   let viewH = $state(800);
   let scrollY = $state(0);
-  let anchorIndex = 0;
+  // The keyboard cursor follows an issue, not a position, so live inserts
+  // and reorders never move it onto a different issue.
+  let anchorId = null;
+  let lastIndex = 0;
 
   const canEdit = $derived(meta.canEdit);
   const start = $derived(Math.max(0, Math.floor((scrollY - top) / ROW) - OVERSCAN));
   const end = $derived(Math.min(items.length, Math.ceil((scrollY + viewH - top) / ROW) + OVERSCAN));
   const rows = $derived(items.slice(start, end));
+  const active = $derived.by(() => {
+    const i = items.findIndex((x) => x.id === activeId);
+    return i >= 0 ? i : Math.max(0, Math.min(lastIndex, items.length - 1));
+  });
   const activeIssue = $derived(items[active]);
+  function setActive(i) {
+    lastIndex = i;
+    activeId = items[i]?.id ?? null;
+  }
 
   function measure() {
     if (!grid) return;
@@ -88,7 +99,9 @@
   });
 
   $effect(() => {
-    if (active >= items.length) active = Math.max(0, items.length - 1);
+    // The active issue left the list: the cursor stays at its position.
+    if (activeIssue && activeIssue.id !== activeId) activeId = activeIssue.id;
+    lastIndex = active;
   });
 
   /** Keep row `i` on screen (below the sticky top bar). */
@@ -102,9 +115,10 @@
 
   export function move(delta) {
     if (!items.length) return;
-    active = Math.max(0, Math.min(items.length - 1, active + delta));
-    reveal(active);
-    return items[active];
+    const i = Math.max(0, Math.min(items.length - 1, active + delta));
+    setActive(i);
+    reveal(i);
+    return items[i];
   }
 
   export function focus() {
@@ -116,12 +130,13 @@
     if (!issue) return;
     const next = new Set(selected);
     if (range) {
-      const [a, b] = [Math.min(anchorIndex, i), Math.max(anchorIndex, i)];
+      const anchor = Math.max(0, items.findIndex((x) => x.id === anchorId));
+      const [a, b] = [Math.min(anchor, i), Math.max(anchor, i)];
       const on = !selected.has(issue.id);
       for (let k = a; k <= b; k++) on ? next.add(items[k].id) : next.delete(items[k].id);
     } else {
       next.has(issue.id) ? next.delete(issue.id) : next.add(issue.id);
-      anchorIndex = i;
+      anchorId = issue.id;
     }
     selected = next;
   }
@@ -173,10 +188,14 @@
   }
 
   function onRowClick(e, i, issue) {
-    active = i;
+    setActive(i);
     if (e.target.closest('button, input, a[data-native]')) return;
     if (e.shiftKey) return toggleSelect(i, { range: true });
-    if (e.metaKey || e.ctrlKey) return window.open(`/issues/${encodeURIComponent(issue.key)}`, '_blank', 'noopener');
+    if (e.metaKey || e.ctrlKey) {
+      // On the key link the browser opens the tab itself.
+      if (!e.target.closest('a')) window.open(`/issues/${encodeURIComponent(issue.key)}`, '_blank', 'noopener');
+      return;
+    }
     e.preventDefault();
     onopen(issue.key);
   }
@@ -233,7 +252,7 @@
           onkeydown={() => {}}
         >
           <span role="gridcell" class="c-select">
-            <input type="checkbox" tabindex="-1" checked={selected.has(issue.id)} aria-label="Select {issue.key}" onclick={(e) => (e.stopPropagation(), (active = i), toggleSelect(i, { range: e.shiftKey }))} />
+            <input type="checkbox" tabindex="-1" checked={selected.has(issue.id)} aria-label="Select {issue.key}" onclick={(e) => (e.stopPropagation(), setActive(i), toggleSelect(i, { range: e.shiftKey }))} />
           </span>
           <span role="gridcell" class="c-type"><TypeIcon type={issue.type} size={16} /></span>
           <span role="gridcell" class="c-key"><a href="/issues/{encodeURIComponent(issue.key)}" tabindex="-1" class="mono">{issue.key}</a></span>

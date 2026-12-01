@@ -19,7 +19,7 @@
   import { activeCount, emptyFilters, filtersToQuery, parseFilters, toSearch } from '../lib/issueFilters.js';
   import { fieldsPhrase } from '../lib/activityText.js';
   import { ISSUE_KEYS } from '../lib/issueKeys.js';
-  import { issueStore } from '../state/issues.svelte.js';
+  import { errorText, issueStore } from '../state/issues.svelte.js';
   import { setField } from '../issues/actions.js';
   import { issueUi, openCreateIssue } from '../state/issueUi.svelte.js';
   import { live, liveState } from '../state/live.svelte.js';
@@ -42,7 +42,7 @@
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
   let list = null;
   let selected = $state.raw(new Set());
-  let active = $state(0);
+  let activeId = $state(null);
   let announce = $state('');
   /** @type {any} */ let table = $state();
   /** @type {any} */ let filterBar = $state();
@@ -77,7 +77,7 @@
     });
     list = l;
     selected = new Set();
-    active = 0;
+    activeId = null;
     l.load();
     const off = live.subscribe([`project:${project.id}`], (ev) => l.handle(ev));
     return () => {
@@ -92,8 +92,8 @@
   }
 
   function openIssue(key) {
-    const i = snap.items.findIndex((x) => x.key === key);
-    if (i >= 0) active = i;
+    const found = snap.items.find((x) => x.key === key);
+    if (found) activeId = found.id;
     navigate(`${nav.path}${toSearch({ ...nav.query, issue: key })}`, { scroll: false });
   }
 
@@ -148,7 +148,7 @@
   }
 
   function assignActiveToMe() {
-    const issue = snap.items[active];
+    const issue = snap.items.find((x) => x.id === activeId);
     if (!issue || openKey || !meta.canEdit || issue.assignee?.id === session.user?.id) return;
     setField(meta, issue, 'assignee', session.user.id);
   }
@@ -159,7 +159,7 @@
   const liveLabel = $derived({ live: 'Live: changes appear as they happen', connecting: 'Connecting for live updates…', reconnecting: 'Reconnecting… changes will catch up', revoked: 'Live updates stopped', idle: 'Live updates off' }[liveState.status]);
 </script>
 
-<div class="project-root">
+<div class="project-root" class:with-panel={!!openKey}>
 <div class="page page--wide project-page" class:with-panel={!!openKey}>
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{announce}</div>
 
@@ -221,7 +221,7 @@
     {:else if snap.status === 'invalid'}
       <div class="panel">
         <EmptyState icon="filter" title="A filter no longer exists">
-          This view filters on a status, type or person that was removed or renamed. {snap.error?.message}
+          This view filters on a status, type or person that was removed or renamed ({errorText(snap.error)}).
           {#snippet actions()}<Button onclick={() => setFilters({ ...emptyFilters(), order: filters.order })}>Clear filters</Button>{/snippet}
         </EmptyState>
       </div>
@@ -252,7 +252,7 @@
       <IssueTable
         bind:this={table}
         bind:selected
-        bind:active
+        bind:activeId
         items={snap.items}
         highlights={snap.highlights}
         outOfFilter={snap.outOfFilter}
@@ -284,6 +284,9 @@
     --panel-w: clamp(440px, 44vw, 780px);
   }
   @media (min-width: 1280px) {
+    .project-root.with-panel {
+      --bulk-offset: var(--panel-w);
+    }
     .project-page.with-panel {
       padding-right: calc(var(--panel-w) + var(--space-6));
     }

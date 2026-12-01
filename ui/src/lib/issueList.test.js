@@ -152,6 +152,36 @@ describe('issue list', () => {
     expect(t.api.calls.length).toBe(2);
   });
 
+  it('treats board moves that change the project order or the issue as issue updates', async () => {
+    const t = setup({ pageSize: 10 });
+    await t.list.load();
+    t.api.calls.length = 0;
+    t.server[0].status = done;
+    t.list.handle({ kind: 'board.card_moved', data: { id: 'i1', key: 'OXI-1', fields: ['status', 'rank'], status_id: 's2', rank: '0001', rank_scope: 'board', actor_id: 'ada' } });
+    t.list.handle({ kind: 'board.card_moved', data: { id: 'i2', key: 'OXI-2', fields: ['rank'], rank: '0009', rank_scope: 'project', actor_id: 'ada' } });
+    t.list.handle({ kind: 'board.card_moved', data: { id: 'i3', key: 'OXI-3', fields: ['rank'], rank: 'zzzz', rank_scope: 'board', actor_id: 'ada' } });
+    await settle();
+    expect(t.api.calls.sort()).toEqual(['/issues/OXI-1', '/issues/OXI-2']);
+    expect(t.snap().items[0].status.id).toBe('s2');
+  });
+
+  it('lets screens map their own events onto issue changes', async () => {
+    const api = fakeApi([1, 2].map((n) => mk(n)));
+    const store = createIssueStore({ api });
+    const list = createIssueList({
+      api,
+      store,
+      path: '/p',
+      filters: emptyFilters(),
+      mapEvent: (ev) => (ev.kind === 'sprint.issue_added' ? { kind: 'issue.updated', data: { id: ev.data.issue_id, key: ev.data.key, fields: ['sprint'] } } : undefined),
+    });
+    await list.load();
+    api.calls.length = 0;
+    list.handle({ kind: 'sprint.issue_added', data: { issue_id: 'i2', key: 'OXI-2' } });
+    await settle();
+    expect(api.calls).toEqual(['/issues/OXI-2']);
+  });
+
   it('shows edits from the shared store immediately', async () => {
     const t = setup();
     await t.list.load();

@@ -5,6 +5,7 @@
 import { api } from '../lib/api.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
+import { loadProjects } from './projects.svelte.js';
 
 const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
 
@@ -25,7 +26,13 @@ class ProjectMeta {
   canEdit = $derived(!!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member);
   isAdmin = $derived(this.role === 'admin');
   /** Assignees must be active members or admins of the project. */
-  assignable = $derived(this.members.filter((m) => m.role !== 'viewer').map((m) => m.user));
+  assignable = $derived.by(() => {
+    const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
+    // Instance admins edit every project without being members.
+    const me = session.user;
+    if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
+    return users;
+  });
 
   #loading = null;
   #followers = 0;
@@ -57,6 +64,8 @@ class ProjectMeta {
       })
       .catch((e) => {
         this.status = e?.status === 404 ? 'missing' : 'error';
+        // Gone or no longer visible: the sidebar should forget it too.
+        if (e?.status === 404) loadProjects({ force: true });
         this.error = e?.message ?? '';
       })
       .finally(() => (this.#loading = null));
@@ -110,7 +119,7 @@ class ProjectMeta {
   #subscribe() {
     this.#unsubscribe = live.subscribe([`project:${this.project.id}`], (ev) => {
       const kind = ev.kind;
-      if (kind === 'resync') this.load({ force: true });
+      if (kind === 'resync' || kind === 'revoked') this.load({ force: true });
       else if (kind.startsWith('status.') || kind === 'workflow.updated') this.reloadWorkflow().catch(() => {});
       else if (kind.startsWith('member.')) this.reloadMembers().then(() => this.reloadProject()).catch(() => {});
       else if (kind.startsWith('issue_type.') || kind.startsWith('type.')) this.reloadTypes().catch(() => {});

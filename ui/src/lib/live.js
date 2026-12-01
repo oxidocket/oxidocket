@@ -159,6 +159,8 @@ export function createLive(opts = {}) {
     if (conn === current) current = null;
     if (conn === pending) pending = null;
     stopped = true;
+    // Events are missed until a later stream starts: refetch then.
+    needResync = true;
     setStatus(why);
   }
 
@@ -185,6 +187,13 @@ export function createLive(opts = {}) {
     if (res.status === 401) {
       stop(conn, 'revoked');
       onUnauthorized();
+      return;
+    }
+    // A topic was refused (deleted issue, lost access): retrying the same
+    // topics can't help. Stop until consumers change what they follow.
+    if ([403, 404, 422].includes(res.status)) {
+      stop(conn, 'revoked');
+      broadcast({ kind: 'revoked', data: { status: res.status } });
       return;
     }
     if (!res.ok || !res.body) return lost(conn);

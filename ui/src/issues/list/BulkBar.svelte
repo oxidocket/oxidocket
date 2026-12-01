@@ -66,8 +66,10 @@
 <style>
   .bulk {
     position: fixed;
-    left: 50%;
+    /* Centred in the space left of an open issue panel (see Project.svelte). */
+    left: calc((100vw - var(--bulk-offset, 0px)) / 2);
     bottom: var(--space-6);
+    width: max-content;
     z-index: var(--z-topbar);
     translate: -50% 0;
     display: flex;

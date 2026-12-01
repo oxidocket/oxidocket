@@ -184,6 +184,7 @@
         emptyText="No issue can be its parent"
         onopen={() => loadParents()}
         onquery={onParentQuery}
+        localFilter={false}
         onselect={setParent}
         width={340}
       >
