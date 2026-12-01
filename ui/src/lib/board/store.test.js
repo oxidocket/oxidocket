@@ -75,6 +75,22 @@ describe('board store: loading', () => {
     expect(snap().model).toBe(before);
   });
 
+  it('shows a cached view at once on return, then revalidates it (304 keeps it)', async () => {
+    const cache = new Map();
+    let snap;
+    const api = fakeApi({ 'GET /boards/b1/view': () => ({ data: VIEW(), etag: 'W/"1"' }) });
+    const a = createBoardStore({ api, boardId: 'b1', cache, onChange: (s) => (snap = s) });
+    await a.load();
+    a.destroy();
+    const api2 = { get: vi.fn(async () => ({ data: null, notModified: true, etag: 'W/"1"' })) };
+    const b = createBoardStore({ api: api2, boardId: 'b1', cache, onChange: (s) => (snap = s) });
+    expect(b.snapshot.status).toBe('ready');
+    expect(b.snapshot.model.cells.get(cellKey('c1', 'all')).cards).toHaveLength(3);
+    await b.load();
+    expect(api2.get.mock.calls[0][1].headers['If-None-Match']).toBe('W/"1"');
+    expect(snap.status).toBe('ready');
+  });
+
   it('reports a missing board and a broken OQL scope', async () => {
     const missing = setup({ 'GET /boards/b1/view': () => Promise.reject(apiError(404, { title: 'Not Found' })) });
     await missing.store.load();

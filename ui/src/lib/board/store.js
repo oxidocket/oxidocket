@@ -27,6 +27,20 @@ import {
 } from './model.js';
 
 const FLASH_MS = 1800;
+const CACHED_VIEWS = 6;
+
+/**
+ * Recently seen board views with their ETags, so going back to a board
+ * shows it at once and only revalidates (304 when nothing changed).
+ * @type {Map<string, { etag: string|null, data: any }>}
+ */
+export const viewCache = new Map();
+
+function remember(cache, key, entry) {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > CACHED_VIEWS) cache.delete(cache.keys().next().value);
+}
 const OWN_MS = 5000;
 
 /** Why a request failed, in words (field errors first: they say the most). */
@@ -37,9 +51,9 @@ export function failureText(e) {
 
 /**
  * @param {{ api: any, boardId: string, sprintId?: string|null, limit?: number, me?: string|null,
- *           onChange: (snap: any) => void }} opts
+ *           cache?: Map<string, any>|null, onChange: (snap: any) => void }} opts
  */
-export function createBoardStore({ api, boardId, sprintId = null, limit = 200, me = null, onChange }) {
+export function createBoardStore({ api, boardId, sprintId = null, limit = 200, me = null, cache = null, onChange }) {
   let snap = { status: 'loading', model: null, error: null, loading: new Set(), flash: new Set() };
   let etag = null;
   let held = false;
@@ -74,6 +88,11 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
     const s = q.toString();
     return `/boards/${boardId}/view${s ? `?${s}` : ''}`;
   };
+  const cached = cache?.get(viewPath());
+  if (cached) {
+    snap = { ...snap, status: 'ready', model: fromView(cached.data) };
+    etag = cached.etag;
+  }
 
   function flash(ids) {
     const fresh = ids.filter((id) => !(own.has(id) && Date.now() - own.get(id) < OWN_MS));
@@ -100,6 +119,7 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
           const res = await api.get(viewPath(), { full: true, headers: etag ? { 'If-None-Match': etag } : {} });
           if (res.notModified) return;
           etag = res.etag ?? null;
+          if (cache) remember(cache, viewPath(), { etag, data: res.data });
           emit({ status: 'ready', model: fromView(res.data), error: null });
         } catch (e) {
           if (e?.status === 404) emit({ status: 'missing', error: e });

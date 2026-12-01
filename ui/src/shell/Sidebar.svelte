@@ -12,6 +12,8 @@
   import { baseCommands } from '../state/commands.js';
   import { session } from '../state/session.svelte.js';
   import { instance } from '../state/instance.svelte.js';
+  import { projectMeta } from '../state/projectMeta.svelte.js';
+  import { boardHref } from '../boards/links.js';
 
   const MAX_PROJECTS = 8;
   const primary = [
@@ -22,6 +24,13 @@
 
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
   const visible = $derived(projects.items.filter((p) => !p.is_archived).slice(0, MAX_PROJECTS));
+  // The project in view lists its boards beneath it.
+  const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings']);
+  const activeKey = $derived(PROJECT_ROUTES.has(nav.route?.name) && nav.params?.key ? String(nav.params.key).toUpperCase() : null);
+  const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);
+  $effect(() => {
+    if (activeKey) projectMeta(activeKey).loadBoards().catch(() => {});
+  });
   const createProject = () => baseCommands().find((c) => c.id === 'new-project')?.run();
 
   // Close the mobile drawer after navigating.
@@ -74,6 +83,19 @@
                 <span class="label">{p.name}</span>
                 <span class="key mono">{p.key}</span>
               </a>
+              {#if !collapsed && p.key === activeKey && activeBoards?.length}
+                <ul class="boards" role="list" aria-label="{p.name} boards">
+                  {#each activeBoards as b (b.id)}
+                    {@const bh = boardHref(p.key, b.id)}
+                    <li>
+                      <a href={bh} class="nav-item board" aria-current={nav.path === bh || nav.path.startsWith(`${bh}/`) ? 'page' : undefined}>
+                        <Icon name={b.kind === 'scrum' ? 'flag' : 'board'} size={14} />
+                        <span class="label">{b.name}</span>
+                      </a>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -200,6 +222,22 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .boards {
+    display: grid;
+    gap: 1px;
+    margin: 1px 0 var(--space-1) var(--space-5);
+    padding: 0 0 0 var(--space-2);
+    border-left: 1px solid var(--border);
+    list-style: none;
+  }
+  .nav-item.board {
+    height: 28px;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-regular);
+  }
+  .nav-item.board[aria-current='page']::before {
+    left: calc(-8px - var(--space-5) - var(--space-2) - 1px);
   }
   .key {
     flex-shrink: 0;

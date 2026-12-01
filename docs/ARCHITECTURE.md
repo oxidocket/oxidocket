@@ -174,6 +174,13 @@ must pass before every commit.
   single-key shortcuts and focus-visible styling. It should feel fast through
   optimistic updates and live updates over SSE, and meet WCAG AA contrast in
   both themes.
+- Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
+  (framework-free, tested logic: the board model, the live store, keyboard
+  drag, backlog, column editor). Drag and drop (pointer and keyboard) is
+  shared through `boards/dragSurface.svelte.js`. Charts are hand-drawn SVG
+  (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
+  which are validated for colour-vision deficiency in both themes; every
+  chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
 - Development: run `oxidocket serve`, then `npm run dev` in `ui/` (Vite
   proxies `/api`). Production: the server serves `ui/dist` from
   `OXIDOCKET_UI_DIR`.

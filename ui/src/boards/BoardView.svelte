@@ -15,7 +15,7 @@
   import PriorityIcon from '../issues/PriorityIcon.svelte';
   import TypeIcon from '../issues/TypeIcon.svelte';
   import { api } from '../lib/api.js';
-  import { createBoardStore } from '../lib/board/store.js';
+  import { createBoardStore, viewCache } from '../lib/board/store.js';
   import { cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
   import { describeDrop } from '../lib/board/keyboardDrag.js';
   import { matchesQuick, parseQuick } from '../lib/board/quickFilters.js';
@@ -41,8 +41,10 @@
   const me = $derived(session.user?.id ?? null);
 
   $effect(() => {
-    const s = createBoardStore({ api, boardId, sprintId, me: untrack(() => me), onChange: (v) => (snap = v) });
+    const s = createBoardStore({ api, boardId, sprintId, me: untrack(() => me), cache: viewCache, onChange: (v) => (snap = v) });
     store = s;
+    // A board seen recently shows at once (then revalidates with its ETag).
+    snap = s.snapshot;
     s.load();
     return () => {
       s.destroy();
@@ -129,6 +131,11 @@
   $effect(() =>
     registerCommands([
       { id: 'board-select-clear', title: 'Clear card selection', group: 'Board', palette: !!surface.selection.size, keywords: 'deselect', run: surface.clearSelection },
+      // Documented in the ? overlay; the cards handle these keys themselves.
+      { id: 'board-move', title: 'Pick up the card, then drop it', group: 'Board', keys: 'space', palette: false, bind: false, run: () => {} },
+      { id: 'board-arrows', title: 'Move between cards, or move a picked-up card', group: 'Board', keys: 'arrowdown', palette: false, bind: false, run: () => {} },
+      { id: 'board-select', title: 'Select the card (to move several)', group: 'Board', keys: 'x', palette: false, bind: false, run: () => {} },
+      { id: 'board-cancel', title: 'Cancel a move or clear the selection', group: 'Board', keys: 'escape', palette: false, bind: false, run: () => {} },
       { id: 'board-density', title: density.value === 'compact' ? 'Show comfortable cards' : 'Show compact cards', group: 'Board', icon: 'layers', keywords: 'density dense size', run: () => density.toggle() },
     ]),
   );

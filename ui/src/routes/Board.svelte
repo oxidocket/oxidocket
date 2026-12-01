@@ -24,7 +24,7 @@
   import { sprintDates, sprintTotals } from '../lib/board/sprints.js';
   import { formatPoints } from '../lib/format.js';
   import { tooltip } from '../lib/tooltip.js';
-  import { boardHref, rememberBoard, lastBoard } from '../boards/links.js';
+  import { boardCommands, boardHref, rememberBoard, lastBoard } from '../boards/links.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { issueStore } from '../state/issues.svelte.js';
   import { issueUi, openCreateIssue } from '../state/issueUi.svelte.js';
@@ -65,6 +65,8 @@
     if (meta.status === 'ready') meta.loadBoards().catch(() => {});
   });
   $effect(() => {
+    // Re-applied on every path change: the router clears page titles when the path changes (tabs too).
+    void nav.path;
     issueUi.contextProject = meta.key;
     page.project = project?.name ?? '';
     page.title = board?.name ?? '';
@@ -134,6 +136,7 @@
     const group = 'Board';
     const go = (id) => () => navigate(tabHref(id));
     return registerCommands([
+      ...boardCommands(meta.key, boards, board.id, navigate),
       ...tabs.filter((t) => t.id !== tab).map((t) => ({ id: `board-tab-${t.id}`, title: `Show ${t.label.toLowerCase()}`, group, icon: t.icon, keywords: `${board.name} board`, run: go(t.id) })),
       ...(meta.isAdmin ? [{ id: 'board-create', title: 'Create board', group, icon: 'plus', keywords: 'new kanban scrum', run: () => (createOpen = true) }] : []),
       ...(scrum && shownSprint && canManageSprints ? [{ id: 'sprint-complete', title: `Complete ${shownSprint.name}`, group, icon: 'check-circle', keywords: 'finish close sprint end', run: () => (completeOpen = true) }] : []),

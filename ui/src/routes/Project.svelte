@@ -32,6 +32,7 @@
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { tooltip } from '../lib/tooltip.js';
+  import { boardCommands, boardHref, lastBoard } from '../boards/links.js';
 
   /** @type {{ params: { key: string } }} */
   let { params } = $props();
@@ -73,6 +74,11 @@
     meta.load();
   });
   $effect(() => meta.follow());
+  // The project's boards: the Boards button and "Go to board …" in the palette.
+  $effect(() => {
+    if (meta.status === 'ready') meta.loadBoards().catch(() => {});
+  });
+  $effect(() => registerCommands(boardCommands(meta.key, meta.boards, null, navigate)));
   $effect(() => {
     issueUi.contextProject = meta.key;
     if (project) page.title = project.name;
@@ -242,6 +248,9 @@
         {/if}
       </div>
       <div class="actions">
+        {#if meta.boards?.length || meta.isAdmin}
+          <Button variant="secondary" icon="board" href={boardHref(project.key, meta.boards?.some((b) => b.id === lastBoard(project.key)) ? lastBoard(project.key) : undefined)} {@attach tooltip('Open board', { shortcut: 'G B' })}>Boards</Button>
+        {/if}
         {#if meta.isAdmin}
           <IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />
         {/if}
