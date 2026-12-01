@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::{audit, coord::events::Events, error::ApiResult};
 
 /// Register agile's `work::hooks`: hard WIP limits as an issue-change guard
-/// and the board update on status deletion. Called once by `app::build`
+/// and the board update on status deletion. Called by `AppState::new`
 /// (later calls are no-ops); returns whether this call installed them.
 pub fn install_hooks() -> bool {
     use std::sync::Arc;

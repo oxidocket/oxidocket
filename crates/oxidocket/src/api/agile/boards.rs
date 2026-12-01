@@ -243,8 +243,9 @@ async fn get_board_view(
 ) -> ApiResult<Response> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     let limit = view::column_limit(q.limit)?;
-    let prepared = view::prepare(&state.db, user.id, b.board, q.sprint).await?;
+    // One pooled connection for the whole view.
     let mut conn = state.db.acquire().await?;
+    let prepared = view::prepare(&state.db, &mut conn, user.id, b.board, q.sprint).await?;
     let extra = format!("{}|{limit}|{}", q.sprint.unwrap_or_default(), user.id);
     let etag = view::etag(&mut conn, &prepared, &extra).await?;
     let etag_header = HeaderValue::from_str(&etag).map_err(|e| anyhow::anyhow!(e))?;
@@ -282,8 +283,8 @@ async fn list_column_cards(
     QueryParams(q): QueryParams<CardPageQuery>,
 ) -> ApiResult<Json<CardPage>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
-    let prepared = view::prepare(&state.db, user.id, b.board, q.sprint).await?;
     let mut conn = state.db.acquire().await?;
+    let prepared = view::prepare(&state.db, &mut conn, user.id, b.board, q.sprint).await?;
     Ok(Json(
         view::column_cards(&mut conn, &prepared, &b.project.key, column_id, &q).await?,
     ))

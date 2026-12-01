@@ -262,7 +262,10 @@ macro_rules! agile_scoped {
             " FROM issues i
               JOIN statuses s ON s.id = i.status_id
          LEFT JOIN sprint_issues si ON si.issue_id = i.id
-         LEFT JOIN board_ranks br ON br.board_id = $10 AND br.issue_id = i.id
+         -- A primary-key lookup per issue, whatever the statistics say (a
+         -- freshly materialised board has none yet).
+         LEFT JOIN LATERAL (SELECT r.rank FROM board_ranks r
+                             WHERE r.board_id = $10 AND r.issue_id = i.id) br ON true
              WHERE i.project_id = $1
                AND ($2::uuid[] IS NULL OR i.type_id = ANY($2))
                AND ($3::text[] IS NULL OR i.labels && $3)

@@ -35,10 +35,7 @@ use super::{
 };
 use crate::{
     error::{ApiError, ApiResult},
-    work::{
-        hooks::{Guards, IssueChangeGuard, ProposedValues},
-        issues::Issue,
-    },
+    work::hooks::{GuardContext, Guards, IssueChangeGuard, ProposedValues},
 };
 
 /// A column that is full (or that a move took over its limit).
@@ -206,6 +203,14 @@ async fn check(
     }))
 }
 
+/// Issues joining a sprint cannot be overridden: free room first.
+fn refuse_sprint(v: &WipViolation) -> ApiError {
+    ApiError::conflict(format!(
+        "{}; move cards out of that column (or raise its limit) before adding to or starting the sprint",
+        v.message()
+    ))
+}
+
 fn refuse(v: &WipViolation) -> ApiError {
     ApiError::conflict(format!(
         "{}; a project admin can override it by moving the card on that board",
@@ -217,24 +222,44 @@ fn refuse(v: &WipViolation) -> ApiError {
 pub struct HardWipGuard;
 
 impl IssueChangeGuard for HardWipGuard {
-    fn check<'a>(
+    fn active<'a>(
         &'a self,
         conn: &'a mut PgConnection,
         project_id: Uuid,
-        before: Option<&'a Issue>,
-        after: &'a ProposedValues,
-        guards: Guards,
+    ) -> BoxFuture<'a, ApiResult<bool>> {
+        Box::pin(async move {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM board_columns c JOIN boards b ON b.id = c.board_id
+                                 WHERE b.project_id = $1 AND c.wip_enforce = 'hard'
+                                   AND c.max_wip IS NOT NULL)",
+            )
+            .bind(project_id)
+            .fetch_one(&mut *conn)
+            .await?)
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ctx: GuardContext<'a>,
     ) -> BoxFuture<'a, ApiResult<()>> {
         Box::pin(async move {
-            let before = before.map(ProposedValues::of);
-            let exempt = match guards {
+            let before = ctx.before.map(ProposedValues::of);
+            let exempt = match ctx.guards {
                 Guards::Override(board) => Some(board),
                 Guards::On => None,
             };
-            let blocking = over_limits(conn, project_id, before.as_ref(), after, Boards::Hard)
-                .await?
-                .into_iter()
-                .find(|v| Some(v.board_id) != exempt);
+            let blocking = over_limits(
+                conn,
+                ctx.project_id,
+                before.as_ref(),
+                ctx.after,
+                Boards::Hard,
+            )
+            .await?
+            .into_iter()
+            .find(|v| Some(v.board_id) != exempt);
             blocking.map_or(Ok(()), |v| Err(refuse(&v)))
         })
     }
@@ -277,7 +302,7 @@ pub async fn sprint_add(
             .find(|(c, _)| *c == column.id)
             .map_or(0, |x| x.1);
         if count + pending >= i64::from(max) {
-            return Err(refuse(&WipViolation {
+            return Err(refuse_sprint(&WipViolation {
                 board_id: board.id,
                 board: board.name.clone(),
                 column_id: column.id,

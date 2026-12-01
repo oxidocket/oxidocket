@@ -172,8 +172,17 @@ pub async fn materialize(
     sqlx::query("SET CONSTRAINTS board_ranks_rank_key IMMEDIATE")
         .execute(&mut *conn)
         .await?;
+    if n >= ANALYZE_AFTER_ROWS {
+        // Don't leave the planner guessing until autovacuum gets round to it.
+        sqlx::query("ANALYZE board_ranks")
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(n)
 }
+
+/// Refresh `board_ranks` statistics after adding at least this many rows.
+const ANALYZE_AFTER_ROWS: usize = 500;
 
 /// `[{id, rank}]` for events.
 pub fn rank_list(changes: &[(Uuid, String)], skip: Option<Uuid>) -> Vec<Value> {

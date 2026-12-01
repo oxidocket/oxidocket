@@ -613,7 +613,15 @@ pub async fn create(
     };
     // Guards (e.g. hard WIP limits) decide under the project lock taken by
     // the key allocation above.
-    hooks::check(conn, project_id, None, &proposed, hooks::Guards::On).await?;
+    if hooks::active(conn, project_id).await? {
+        let ctx = hooks::GuardContext {
+            project_id,
+            before: None,
+            after: &proposed,
+            guards: hooks::Guards::On,
+        };
+        hooks::check(conn, ctx).await?;
+    }
     let rank = next_rank(conn, events, project_id).await?;
     insert_record(
         conn,
@@ -920,14 +928,20 @@ pub async fn apply(
 ) -> ApiResult<(Issue, Vec<&'static str>)> {
     // Lock order is always project, then issue: hierarchy changes and moves
     // need the project lock, so take it before the issue row.
-    // So do changes guards look at: they decide under this lock.
-    if changes.rank.is_some() || changes.touches_guarded_fields() {
+    // So do changes an active guard looks at: it decides under this lock.
+    // Projects without active guards (e.g. no hard WIP limit) skip both.
+    let hierarchy = changes.rank.is_some() || changes.parent.is_some() || changes.type_id.is_some();
+    let mut guarded = false;
+    if hierarchy || changes.touches_guarded_fields() {
         let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(issue_id)
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| ApiError::not_found("issue"))?;
-        lock_project(conn, project_id).await?;
+        guarded = changes.touches_guarded_fields() && hooks::active(conn, project_id).await?;
+        if hierarchy || guarded {
+            lock_project(conn, project_id).await?;
+        }
     }
     let before = get_for_update(conn, issue_id).await?;
     let mut errors = FieldErrors::default();
@@ -947,15 +961,14 @@ pub async fn apply(
         labels: v.labels.clone(),
         parent_id: v.parent_id,
     };
-    if proposed != hooks::ProposedValues::of(&before) {
-        hooks::check(
-            conn,
-            before.project_id,
-            Some(&before),
-            &proposed,
-            enforce.guards,
-        )
-        .await?;
+    if guarded && proposed != hooks::ProposedValues::of(&before) {
+        let ctx = hooks::GuardContext {
+            project_id: before.project_id,
+            before: Some(&before),
+            after: &proposed,
+            guards: enforce.guards,
+        };
+        hooks::check(conn, ctx).await?;
     }
 
     sqlx::query(

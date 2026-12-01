@@ -544,7 +544,7 @@ pub async fn resolve_issues(
 }
 
 /// Add issues to an open sprint (moving them from any other open sprint).
-pub async fn add_issues(
+async fn add_issues(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,

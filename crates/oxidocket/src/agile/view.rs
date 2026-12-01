@@ -597,15 +597,17 @@ pub struct Prepared {
 }
 
 /// Resolve the scope (OQL first, then sprints) of a board for `user_id`.
+/// `conn` serves the rest of the request; `db` is only used to evaluate an
+/// OQL filter (which needs its own connection).
 pub async fn prepare(
     db: &PgPool,
+    conn: &mut PgConnection,
     user_id: Uuid,
     board: Board,
     sprint: Option<Uuid>,
 ) -> ApiResult<Prepared> {
     let (mut scope, filter_applied) = Scope::of_board(db, user_id, &board).await?;
-    let mut conn = db.acquire().await?;
-    let sprints = sprint_scope(&mut conn, &board, sprint).await?;
+    let sprints = sprint_scope(conn, &board, sprint).await?;
     scope.sprint_ids = sprints.as_ref().map(|s| s.iter().map(|s| s.id).collect());
     Ok(Prepared {
         board,
