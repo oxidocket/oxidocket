@@ -36,7 +36,10 @@
     parents: b.filter?.parent_ids ?? null,
   });
 
+  // Editing copies: they start from the board and are reset on save or discard.
+  // svelte-ignore state_referenced_locally
   let saved = $state.raw(formOf(board));
+  // svelte-ignore state_referenced_locally
   let form = $state(formOf(board));
   let busy = $state(false);
   let errors = $state.raw({});

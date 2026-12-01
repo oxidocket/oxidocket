@@ -5,13 +5,21 @@
 # public API (the same calls any client makes).
 #
 #   ruby scripts/seed_demo.rb [--url http://localhost:8080] [--user admin] [--password ...]
-#                             [--bulk 1200] [--live]
+#                             [--bulk 1200] [--live] [--backdate-db postgres://...]
 #
 # Creates a team of people, three projects (one archived-ready, one with
 # restricted workflow transitions), epics with stories and sub-tasks,
 # comments, links and labels, plus a `LOAD` project with --bulk issues for
 # performance testing. Safe to re-run: existing users and projects are kept,
 # and issues are only created in projects that have none.
+#
+# Boards: OXI gets a Kanban board and a Scrum board with four closed sprints,
+# an active one and a planned one; MOB and LOAD get Kanban boards. Reports
+# replay issue history, which the API always stamps with the current time,
+# so a fresh seed has flat charts. --backdate-db (development only: it
+# writes to the database directly with psql) spreads OXI's seeded history
+# back over the sprints' planned dates, once, so burndown, velocity, CFD and
+# cycle time look like a real team's.
 #
 # --live keeps making small changes as other people every few seconds, so you
 # can watch live updates arrive in the UI.
@@ -29,6 +37,7 @@ opts = {
   password: ENV.fetch("OXIDOCKET_ADMIN_PASSWORD", "change-me-please"),
   bulk: 1200,
   live: false,
+  backdate_db: nil,
 }
 OptionParser.new do |o|
   o.on("--url URL") { |v| opts[:url] = v }
@@ -36,6 +45,7 @@ OptionParser.new do |o|
   o.on("--password PASSWORD") { |v| opts[:password] = v }
   o.on("--bulk N", Integer) { |v| opts[:bulk] = v }
   o.on("--live") { opts[:live] = true }
+  o.on("--backdate-db URL") { |v| opts[:backdate_db] = v }
 end.parse!
 
 DEMO_PASSWORD = "demo-password-123"
@@ -353,6 +363,52 @@ if api.get("/boards/#{scrum['id']}/sprints").empty?
     api.post("/sprints/#{sprint['id']}/complete", { move_incomplete_to: "backlog" })
   end
   puts "OXI Sprints: 4 closed sprints, 1 active, 1 planned"
+end
+
+# Spread the scrum board's seeded history over the sprints' planned dates
+# (see --backdate-db above): a piecewise-linear map from when things really
+# happened (seconds apart) to when the sprints say they happened. Order is
+# kept, so every report stays consistent. Runs once: anchors only exist
+# while the sprints still carry their seed-time stamps.
+BACKDATE_SQL = <<~SQL
+  BEGIN;
+  CREATE TEMP TABLE anchors (r timestamptz PRIMARY KEY, f timestamptz NOT NULL) ON COMMIT DROP;
+  INSERT INTO anchors
+    SELECT started_at, (start_date + time '09:00') AT TIME ZONE 'UTC' FROM sprints
+     WHERE board_id = :'board' AND started_at IS NOT NULL AND started_at > (start_date + 2)::timestamptz;
+  INSERT INTO anchors
+    SELECT completed_at, (end_date + time '17:00') AT TIME ZONE 'UTC' FROM sprints
+     WHERE board_id = :'board' AND completed_at IS NOT NULL AND completed_at > (end_date + 2)::timestamptz;
+  -- Already spread (no seed-time sprint stamps left): nothing to map.
+  INSERT INTO anchors
+    SELECT min(i.created_at) - interval '1 second', now() - interval '75 days'
+      FROM issues i JOIN projects p ON p.id = i.project_id
+     WHERE p.key = 'OXI' HAVING EXISTS (SELECT 1 FROM anchors);
+  INSERT INTO anchors SELECT now(), now() WHERE EXISTS (SELECT 1 FROM anchors) ON CONFLICT DO NOTHING;
+  CREATE FUNCTION pg_temp.warp(t timestamptz) RETURNS timestamptz LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(
+      (SELECT p.f + (n.f - p.f) * (extract(epoch FROM t - p.r) / extract(epoch FROM n.r - p.r))
+         FROM (SELECT * FROM anchors WHERE r <= t ORDER BY r DESC LIMIT 1) p,
+              (SELECT * FROM anchors WHERE r > t ORDER BY r LIMIT 1) n),
+      t)
+  $$;
+  UPDATE issue_history h SET at = pg_temp.warp(h.at)
+    FROM issues i JOIN projects p ON p.id = i.project_id
+   WHERE h.issue_id = i.id AND p.key = 'OXI';
+  UPDATE issues i SET created_at = pg_temp.warp(i.created_at), updated_at = pg_temp.warp(i.updated_at),
+                      resolved_at = pg_temp.warp(i.resolved_at)
+    FROM projects p WHERE p.id = i.project_id AND p.key = 'OXI';
+  UPDATE sprints SET created_at = pg_temp.warp(created_at), started_at = pg_temp.warp(started_at),
+                     completed_at = pg_temp.warp(completed_at)
+   WHERE board_id = :'board';
+  COMMIT;
+SQL
+
+if opts[:backdate_db]
+  require "open3"
+  out, status = Open3.capture2e("psql", opts[:backdate_db], "-q", "-v", "ON_ERROR_STOP=1", "-v", "board=#{scrum['id']}", stdin_data: BACKDATE_SQL)
+  abort("Backdating failed:\n#{out}") unless status.success?
+  puts "OXI Sprints: history spread over the sprints' dates"
 end
 
 puts "Done. Sign in as #{opts[:user]}, or as any demo person with #{DEMO_PASSWORD}."

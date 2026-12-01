@@ -16,7 +16,10 @@
   /** @type {{ board: any, statuses: any[], onsaved: (board: any) => void, dirty?: boolean }} */
   let { board, statuses, onsaved, dirty = $bindable(false) } = $props();
 
+  // The version being edited, and the edits (a newer board replaces them only when unedited, below).
+  // svelte-ignore state_referenced_locally
   let base = $state.raw(board);
+  // svelte-ignore state_referenced_locally
   let layout = $state.raw(layoutOf(board));
   let saving = $state(false);
   let serverErrors = $state.raw({});

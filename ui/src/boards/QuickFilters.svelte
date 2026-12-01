@@ -1,6 +1,7 @@
 <script>
   // The board's toolbar: quick filters (in the URL, so a filtered board can
   // be shared), the selection, and card density.
+  import { untrack } from 'svelte';
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
   import Menu from '../components/Menu.svelte';
@@ -20,7 +21,13 @@
   }
   const toggle = (key, value) => set({ [key]: quick[key].includes(value) ? quick[key].filter((v) => v !== value) : [...quick[key], value] });
 
+  // The search box types ahead of the URL (debounced); it follows the URL when that changes elsewhere.
+  // svelte-ignore state_referenced_locally
   let text = $state(quick.text);
+  $effect(() => {
+    const t = quick.text;
+    if (untrack(() => text.trim()) !== t && document.activeElement?.getAttribute('type') !== 'search') text = t;
+  });
   let timer = 0;
   function onInput() {
     clearTimeout(timer);
