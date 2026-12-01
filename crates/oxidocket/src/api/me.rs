@@ -272,13 +272,115 @@ async fn put_preferences(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ChangePassword {
-    pub current_password: String,
+    /// Required, except right after signing in with an administrator-issued
+    /// temporary password (see `PROOF_CONDITION`).
+    #[serde(default)]
+    pub current_password: Option<String>,
     pub new_password: String,
     /// Also revoke all your API tokens (default false).
     #[serde(default)]
     pub revoke_tokens: bool,
 }
 
+/// Backstop on top of the one-shot marker: a sign-in older than this no
+/// longer stands in for the current password.
+const PROOF_MAX_AGE_MINUTES: i32 = 5;
+
+/// The session-proof condition, shared by the check and the consume:
+/// `$1` session token hash, `$2` user id, `$3` proof of the current hash.
+///
+/// During a forced change (`must_change_password`) the person signed in with
+/// the temporary password seconds ago, so asking for it again adds nothing.
+/// That sign-in left a one-shot marker on its session: the SHA-256 of the
+/// password hash it verified (`api::auth::finish_login_checked`, which also
+/// refuses to create the session if the hash was replaced meanwhile). The
+/// marker only counts while it matches the *current* hash (an admin reset in
+/// between invalidates it), on a password (not SSO) session, for a few
+/// minutes, and once. A cookie without it (stolen, or from an SSO sign-in)
+/// must give the current password like any other change.
+const PROOF_CONDITION: &str = "s.token_hash = $1 AND s.user_id = $2 AND NOT s.via_sso
+     AND s.proves_password = $3
+     AND s.created_at > now() - make_interval(mins => $4)
+     AND (SELECT must_change_password FROM users WHERE id = $2)";
+
+/// Does this request's session carry a usable proof for `stored`? (Read-only:
+/// lets the form ask for the current password before any work is done.)
+async fn session_proves(
+    db: impl sqlx::PgExecutor<'_>,
+    user: &AuthUser,
+    jar: &CookieJar,
+    stored: &str,
+) -> ApiResult<bool> {
+    let Some(hash) = current_session_hash(user, jar) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM sessions s WHERE {PROOF_CONDITION})"
+    )))
+    .bind(hash)
+    .bind(user.id)
+    .bind(session::password_proof(stored))
+    .bind(PROOF_MAX_AGE_MINUTES)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Store the new hash inside the change transaction. A session proof is
+/// consumed first (one-shot, valid only for the hash it proved). The update
+/// is a compare-and-swap on the verified hash: if an administrator reset the
+/// password meanwhile, this change must not override it.
+async fn swap_password(
+    tx: &mut sqlx::PgConnection,
+    user: &AuthUser,
+    jar: &CookieJar,
+    stored: &str,
+    new_hash: String,
+    proven: bool,
+) -> ApiResult<()> {
+    if proven && !consume_session_proof(tx, user, jar, stored).await? {
+        return Err(ApiError::invalid("current_password", "is required"));
+    }
+    let changed = sqlx::query(
+        "UPDATE users SET password_hash = $2, must_change_password = false, updated_at = now()
+          WHERE id = $1 AND password_hash = $3",
+    )
+    .bind(user.id)
+    .bind(new_hash)
+    .bind(stored)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(ApiError::conflict(
+            "your password was changed meanwhile; sign in again with the new one",
+        ));
+    }
+    Ok(())
+}
+
+/// Use up the proof (inside the change's transaction): true only for the
+/// first caller, and only if it still matches `stored`.
+async fn consume_session_proof(
+    tx: &mut sqlx::PgConnection,
+    user: &AuthUser,
+    jar: &CookieJar,
+    stored: &str,
+) -> ApiResult<bool> {
+    let Some(hash) = current_session_hash(user, jar) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE sessions s SET proves_password = NULL WHERE {PROOF_CONDITION}"
+    )))
+    .bind(hash)
+    .bind(user.id)
+    .bind(session::password_proof(stored))
+    .bind(PROOF_MAX_AGE_MINUTES)
+    .execute(tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
 /// The raw session token hash of this request, if it is cookie-authenticated.
 pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<Vec<u8>> {
     (user.credential == Credential::Session)
@@ -290,7 +392,11 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
 /// `revoke_tokens` also revokes all API tokens. Browser sessions only.
 ///
 /// Wrong current passwords are audited and limited per account, separately
-/// from anonymous login failures.
+/// from anonymous login failures. `current_password` may be omitted only
+/// during a forced change, once, from the session that just signed in with
+/// the temporary password (within 5 minutes, and only while that password is
+/// still current). The change applies only if the verified password is
+/// still the current one.
 #[utoipa::path(
     post, path = "/me/password", tag = "me", operation_id = "changePassword",
     request_body = ChangePassword,
@@ -321,9 +427,19 @@ async fn change_password(
             "this account signs in through an identity provider and has no local password",
         ));
     };
+    let proven =
+        req.current_password.is_none() && session_proves(&state.db, &user, &jar, &stored).await?;
+    if req.current_password.is_none() && !proven {
+        return Err(ApiError::invalid("current_password", "is required"));
+    }
     let mut errs = FieldErrors::default();
     errs.add("new_password", users::password_errors(&req.new_password));
-    if req.new_password == req.current_password {
+    let same = match &req.current_password {
+        Some(current) => *current == req.new_password,
+        // Proven by the session: compare with the stored one instead.
+        None => password::verify(req.new_password.clone(), stored.clone()).await,
+    };
+    if same {
         errs.add(
             "new_password",
             ["must differ from the current password".to_owned()],
@@ -341,9 +457,15 @@ async fn change_password(
     else {
         return Err(ApiError::RateLimited);
     };
-    let plausible =
-        req.current_password.len() <= users::MAX_PASSWORD && !users::has_nul(&req.current_password);
-    if !(plausible && password::verify(req.current_password, stored).await) {
+    let verified = match req.current_password {
+        None => proven,
+        Some(current) => {
+            current.len() <= users::MAX_PASSWORD
+                && !users::has_nul(&current)
+                && password::verify(current, stored.clone()).await
+        }
+    };
+    if !verified {
         audit::record(
             &state.db,
             audit_self(
@@ -360,11 +482,7 @@ async fn change_password(
     let new_hash = password::hash(req.new_password).await?;
     let keep = current_session_hash(&user, &jar);
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE users SET password_hash = $2, must_change_password = false, updated_at = now() WHERE id = $1")
-        .bind(user.id)
-        .bind(new_hash)
-        .execute(&mut *tx)
-        .await?;
+    swap_password(&mut tx, &user, &jar, &stored, new_hash, proven).await?;
     let sessions_revoked = sqlx::query(
         "DELETE FROM sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2)",
     )
@@ -387,6 +505,7 @@ async fn change_password(
             json!({
                 "sessions_revoked": sessions_revoked,
                 "tokens_revoked": tokens_revoked,
+                "current_password": if proven { "session" } else { "verified" },
                 "ip": client.ip,
             }),
         ),

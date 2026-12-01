@@ -2,7 +2,7 @@
 
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{SESSION_COOKIE, token};
@@ -38,21 +38,58 @@ pub async fn create_with_ttl(
     user_agent: Option<&str>,
     ip: Option<&str>,
 ) -> sqlx::Result<Cookie<'static>> {
+    let mut conn = db.acquire().await?;
+    let new = NewSession {
+        user_agent,
+        ip,
+        ..NewSession::default()
+    };
+    create_in(&mut conn, config, ttl, user_id, new).await
+}
+
+/// How a session came to be, recorded on it.
+#[derive(Debug, Default)]
+pub struct NewSession<'a> {
+    pub user_agent: Option<&'a str>,
+    pub ip: Option<&'a str>,
+    /// Started by an SSO sign-in (it never used the local password).
+    pub via_sso: bool,
+    /// [`password_proof`] of the password hash a local sign-in verified.
+    pub proves_password: Option<Vec<u8>>,
+}
+
+/// One-shot proof marker for a verified password hash (SHA-256 of it).
+pub fn password_proof(password_hash: &str) -> Vec<u8> {
+    token::hash(password_hash)
+}
+
+/// Create a session on a connection (so callers can do it inside the
+/// transaction that re-checked the credentials) and return its cookie.
+pub async fn create_in(
+    conn: &mut PgConnection,
+    config: &Config,
+    ttl: std::time::Duration,
+    user_id: Uuid,
+    new: NewSession<'_>,
+) -> sqlx::Result<Cookie<'static>> {
     let raw = token::generate("");
     let ttl = Duration::from_std(ttl).unwrap_or_else(|_| Duration::days(14));
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip, via_sso, proves_password)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(token::hash(&raw))
     .bind(user_id)
     .bind(Utc::now() + ttl)
-    .bind(user_agent)
-    .bind(ip)
-    .execute(db)
+    .bind(new.user_agent)
+    .bind(new.ip)
+    .bind(new.via_sso)
+    .bind(new.proves_password)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
         .bind(user_id)
-        .execute(db)
+        .execute(&mut *conn)
         .await?;
     Ok(cookie(config, raw, Some(ttl)))
 }
@@ -71,15 +108,6 @@ pub async fn lookup(db: &PgPool, raw: &str) -> sqlx::Result<Option<SessionUser>>
     .await
 }
 
-/// Mark a session as started by an SSO sign-in (see `api::auth::finish_login`).
-pub async fn mark_sso(db: &PgPool, raw: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE sessions SET via_sso = true WHERE token_hash = $1")
-        .bind(token::hash(raw))
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
 /// Whether this session came from an SSO sign-in.
 pub async fn is_sso(db: &PgPool, raw: &str) -> sqlx::Result<bool> {
     Ok(
@@ -91,7 +119,7 @@ pub async fn is_sso(db: &PgPool, raw: &str) -> sqlx::Result<bool> {
     )
 }
 
-pub async fn destroy(db: &PgPool, raw: &str) -> sqlx::Result<()> {
+pub async fn destroy<'e>(db: impl PgExecutor<'e>, raw: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
         .bind(token::hash(raw))
         .execute(db)

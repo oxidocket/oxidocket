@@ -183,7 +183,7 @@
             <td>
               <div class="tags">
                 {#if u.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
-                {#if u.lockout}<span title="{u.lockout.everywhere ? 'Locked out everywhere' : 'Locked out from some addresses'} until {formatDateTime(u.lockout.until)}"><Lozenge tone="warn">Locked</Lozenge></span>{/if}
+                {#if u.lockout}<span title="{u.lockout.everywhere ? 'Locked out everywhere' : 'Locked out from some addresses'} until {formatDateTime(u.lockout.until)}"><Lozenge tone="warn">Locked out</Lozenge></span>{/if}
                 {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if u.sign_in_method === 'none'}<Lozenge tone="warn">Can't sign in</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
               </div>
             </td>
