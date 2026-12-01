@@ -17,7 +17,7 @@
    * @type {{ cards: any[], col: string, lane: string, label: string, lookups: any, density: 'comfortable'|'compact',
    *          rowHeight: number, virtual?: boolean, scroll?: boolean, slot?: { index: number, cards: any[], height?: number } | null, count: number,
    *          hasMore: boolean, loadingMore: boolean, onloadmore: () => void, selection: Set<string>, openKey: string|null,
-   *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string, emptyText?: string,
+   *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string, emptyText?: string, movable?: boolean,
    *          onopen: (card: any, e: MouseEvent) => void, onkeydown: (card: any, e: KeyboardEvent) => void, onfocus: (card: any) => void }}
    */
   let {
@@ -42,6 +42,7 @@
     blocked = false,
     describedby,
     emptyText = '',
+    movable = true,
     onopen,
     onkeydown,
     onfocus,
@@ -110,6 +111,7 @@
       {lookups}
       {density}
       {describedby}
+      {movable}
       fixed={virtual}
       selected={selection.has(card.id)}
       open={openKey === card.key}
@@ -175,6 +177,8 @@
   }
   .flow {
     display: grid;
+    /* One track as wide as the column: a card's content (labels, avatar) never widens it past the edge. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     padding-bottom: 8px;
   }

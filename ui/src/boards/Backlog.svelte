@@ -165,6 +165,16 @@
   $effect(() => {
     const next = snap.lists.find((l) => canStart(l));
     return registerCommands([
+      // Documented in the ? overlay; the lists handle these keys themselves.
+      { id: 'backlog-arrows', title: canEdit ? 'Move between issues, or move a picked-up issue' : 'Move between issues', group: 'Backlog', keys: 'arrowdown', palette: false, bind: false, run: () => {} },
+      { id: 'backlog-open', title: 'Open the issue', group: 'Backlog', keys: 'enter', palette: false, bind: false, run: () => {} },
+      ...(canEdit
+        ? [
+            { id: 'backlog-move', title: 'Pick up the issue, then drop it (into a sprint or back)', group: 'Backlog', keys: 'space', palette: false, bind: false, run: () => {} },
+            { id: 'backlog-select', title: 'Select the issue (to move several)', group: 'Backlog', keys: 'x', palette: false, bind: false, run: () => {} },
+            { id: 'backlog-cancel', title: 'Cancel a move or clear the selection', group: 'Backlog', keys: 'escape', palette: false, bind: false, run: () => {} },
+          ]
+        : []),
       ...(canEdit ? [{ id: 'sprint-create', title: 'Create sprint', group: 'Board', icon: 'plus', keywords: 'new plan', run: createSprint }] : []),
       ...(next ? [{ id: 'sprint-start', title: `Start ${next.sprint.name}`, group: 'Board', icon: 'flag', keywords: 'begin sprint', run: () => openDialog('start', next) }] : []),
     ]);
@@ -175,7 +185,7 @@
 
 <div class="visually-hidden" aria-live="assertive" aria-atomic="true">{surface.announce}</div>
 <p id={instructionsId} class="visually-hidden">
-  {canEdit ? 'Press Space to pick up the issue, arrow keys to move it between lists, Space to drop, Escape to cancel. ' : ''}Enter opens the issue. X selects it.
+  {canEdit ? 'Press Space to pick up the issue, arrow keys to move it between lists, Space to drop, Escape to cancel. X selects it, to move several. ' : ''}Enter opens the issue.
 </p>
 
 {#if snap.status === 'loading'}
@@ -235,6 +245,7 @@
           flash={new Set()}
           focusId={surface.focusId}
           describedby={instructionsId}
+          movable={canEdit}
           emptyText={s ? (canEdit ? 'Drag issues here from the backlog to plan this sprint.' : 'No issues planned yet.') : 'The backlog is empty: everything is planned.'}
           onopen={surface.onCardClick}
           onkeydown={surface.onCardKey}
