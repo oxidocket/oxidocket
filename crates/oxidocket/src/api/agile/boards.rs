@@ -299,15 +299,18 @@ pub struct WipProblem {
 }
 
 fn wip_conflict(v: WipViolation) -> Response {
-    let detail = format!(
-        "{}.{}",
-        v.message(),
-        if v.can_override {
-            " Pass \"override\": true to move it anyway."
-        } else {
-            " A project admin can override the limit."
-        }
-    );
+    let detail = if v.can_override {
+        format!(
+            "{}. Pass \"override\": true to move it anyway.",
+            v.message()
+        )
+    } else {
+        format!(
+            "{}. Only a project admin moving the card on board {:?} can override it.",
+            v.message(),
+            v.board
+        )
+    };
     let body = WipProblem {
         kind: "wip_limit".to_owned(),
         title: "Conflict".to_owned(),
