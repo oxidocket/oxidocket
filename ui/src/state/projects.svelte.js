@@ -1,4 +1,5 @@
-// The projects the user can see. Shared by the sidebar, palette and Projects screen.
+// The projects the user can see, archived ones included (screens that list
+// active work leave those out). Shared by the sidebar, palette and Projects screen.
 import { api } from '../lib/api.js';
 
 export const projects = $state({
@@ -13,7 +14,7 @@ export function loadProjects({ force = false } = {}) {
   if (projects.status === 'ready' && !force) return Promise.resolve();
   if (projects.status !== 'ready') projects.status = 'loading';
   inflight = api
-    .list('/projects?limit=100')
+    .list('/projects?limit=100&archived=true')
     .then((items) => {
       projects.items = items;
       projects.status = 'ready';

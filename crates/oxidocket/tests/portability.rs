@@ -1350,3 +1350,68 @@ async fn imports_a_jira_project_from_its_csv_export(pool: PgPool) {
     .await;
     res.assert_status(422);
 }
+
+/// A copy imported under a new key can get its own name and colour (so it is
+/// not mistaken for the original), set by the import itself and part of
+/// the reviewed plan.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_copy_gets_its_own_name_and_colour(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    seed_project(&app, "OXI").await;
+    let bytes = export(&app, &root, "/api/v1/projects/OXI/export").await;
+    let plan = upload(&app, &root, "/api/v1/projects/import", bytes).await;
+    plan.assert_status(201);
+    let id = plan.json["id"].as_str().unwrap().to_owned();
+    let dry = |options: Value| {
+        let app = &app;
+        let root = &root;
+        let id = id.clone();
+        async move {
+            let res = app
+                .post(&format!("/api/v1/imports/{id}/plan"))
+                .token(root)
+                .json(options)
+                .send()
+                .await;
+            res.assert_status(200);
+            res.json.clone()
+        }
+    };
+    let plain = dry(json!({ "project_key": "OXC" })).await;
+    let options = json!({ "project_key": "OXC", "project_details": { "OXI": { "name": " OxiDocket (copy) ", "color": "#4f8fd8" } } });
+    let named = dry(options.clone()).await;
+    assert_eq!(named["ready"], true, "{named}");
+    assert_eq!(named["projects"][0]["new_name"], "OxiDocket (copy)");
+    assert_eq!(named["projects"][0]["new_color"], "#4f8fd8");
+    assert_ne!(
+        named["fingerprint"], plain["fingerprint"],
+        "the name is part of the plan"
+    );
+
+    // Invalid details are findings of the dry run, located at the project.
+    let bad = dry(json!({ "project_key": "OXC", "project_details": { "OXI": { "name": "  ", "color": "blue" }, "NOPE": { "name": "x" } } })).await;
+    assert_eq!(bad["ready"], false);
+    let codes: Vec<_> = bad["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["code"].as_str().unwrap(),
+                e["field"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(codes.contains(&("invalid_name", "name")), "{codes:?}");
+    assert!(codes.contains(&("invalid_color", "color")), "{codes:?}");
+    assert!(codes.contains(&("invalid_option", "")), "{codes:?}");
+
+    apply_import(&app, &root, &id, options).await;
+    let copy = app.get("/api/v1/projects/OXC").token(&root).send().await;
+    copy.assert_status(200);
+    assert_eq!(copy.json["name"], "OxiDocket (copy)");
+    assert_eq!(copy.json["color"], "#4f8fd8");
+    let original = app.get("/api/v1/projects/OXI").token(&root).send().await;
+    assert_ne!(original.json["name"], "OxiDocket (copy)");
+}

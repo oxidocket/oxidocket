@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyState, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 
 const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
 
@@ -269,7 +269,20 @@ describe('file sniffing', () => {
 describe('choices', () => {
   it('keep the picked accounts (for showing who), without sending them', () => {
     const c = { ...freshChoices(), mapping: { a1: 'u9' }, accounts: { a1: { id: 'u9', username: 'grace', display_name: 'Grace' } } };
-    expect(freshChoices()).toEqual({ keys: {}, mapping: {}, accounts: {} });
+    expect(freshChoices()).toEqual({ keys: {}, mapping: {}, accounts: {}, copies: {} });
     expect(optionsFor(c, 1)).toEqual({ user_mapping: { a1: 'u9' } });
+  });
+});
+
+describe('copies', () => {
+  it('sends the name and colour of a copy with its new key (part of the dry run)', () => {
+    const c = { ...freshChoices(), keys: { OXI: 'oxc', OPS: '' }, copies: { OXI: { name: ' OxiDocket (copy) ', color: '#4f8fd8' }, OPS: { name: 'Ops (copy)' } } };
+    expect(optionsFor(c, 2)).toEqual({ project_keys: { OXI: 'OXC' }, project_details: { OXI: { name: 'OxiDocket (copy)', color: '#4f8fd8' } } });
+    expect(optionsFor({ ...c, copies: { OXI: { name: '  ' } } }, 2)).toEqual({ project_keys: { OXI: 'OXC' } });
+  });
+  it('re-checks the plan when the name or colour of a copy changes', () => {
+    const a = { ...freshChoices(), keys: { OXI: 'OXC' } };
+    expect(checkedKey({ ...a, copies: { OXI: { name: 'x' } } })).not.toBe(checkedKey(a));
+    expect(checkedKey({ ...a, accounts: { a1: {} } })).toBe(checkedKey(a));
   });
 });

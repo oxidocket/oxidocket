@@ -10,6 +10,12 @@
   import { projects } from '../state/projects.svelte.js';
   import { ui } from '../state/ui.svelte.js';
   import { baseCommands } from '../state/commands.js';
+  import { openCreateIssue } from '../state/issueUi.svelte.js';
+  import { setupSteps } from '../lib/home.js';
+  import { DEFAULT_NAME, instance } from '../state/instance.svelte.js';
+  import MyWork from '../home/MyWork.svelte';
+  import StarredFilters from '../home/StarredFilters.svelte';
+  import RecentIssues from '../home/RecentIssues.svelte';
 
   const hour = new Date().getHours();
   const greeting = hour < 5 ? 'Working late' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -23,16 +29,39 @@
       .catch(() => (tokenCount = null));
   });
 
+  // Instance admins: what we know about the instance's own first steps.
+  let adminFacts = $state({ userCount: null, providerCount: null });
+  $effect(() => {
+    if (!session.user?.is_admin) return;
+    const count = (d) => (Array.isArray(d) ? d.length : (d?.items?.length ?? 0));
+    api.get('/users?limit=2').then((d) => (adminFacts.userCount = count(d)), () => {});
+    api.get('/admin/auth-providers').then((d) => (adminFacts.providerCount = count(d)), () => {});
+  });
+  const admin = $derived(
+    session.user?.is_admin ? { ...adminFacts, branded: instance.name !== DEFAULT_NAME || !!instance.logo_url } : null,
+  );
+
   const run = (id) => baseCommands().find((c) => c.id === id)?.run();
 
-  const steps = $derived([
-    { id: 'project', title: 'Create your first project', body: 'Projects hold issues, boards and sprints. Give it a short key like OXI.', done: projects.items.length > 0, action: 'Create project', run: () => run('new-project') },
-    { id: 'shortcuts', title: 'Learn three shortcuts', body: 'Press ⌘K or Ctrl-K for anything, g then p for projects, and ? for the rest.', done: !!session.prefs.seen_shortcuts, action: 'Show shortcuts', run: () => ((ui.helpOpen = true), savePrefs({ seen_shortcuts: true })) },
-    { id: 'theme', title: 'Make it yours', body: 'Dark is the default. Light and system themes are one click away.', done: !!session.prefs.picked_theme, action: 'Choose theme', href: '/settings/appearance' },
-    { id: 'token', title: 'Script it with the API', body: 'Everything in OxiDocket is an API call. Create a token to automate your workflow.', done: !!tokenCount, action: 'Create token', href: '/settings/tokens?new=1' },
-  ]);
+  // What each step's button does.
+  const ACTIONS = {
+    invite: { action: 'Manage users', href: '/admin/users' },
+    signin: { action: 'Set up sign-in', href: '/admin/auth' },
+    branding: { action: 'Edit branding', href: '/admin/settings' },
+    project: { action: 'Create project', run: () => run('new-project') },
+    shortcuts: { action: 'Show shortcuts', run: () => ((ui.helpOpen = true), savePrefs({ seen_shortcuts: true })) },
+    theme: { action: 'Choose theme', href: '/settings/appearance' },
+    token: { action: 'Create token', href: '/settings/tokens?new=1' },
+  };
+  const active = $derived(projects.items.filter((p) => !p.is_archived));
+  const steps = $derived(
+    setupSteps({ hasProjects: active.length > 0, prefs: session.prefs, tokenCount, defaultTheme: instance.default_theme, admin }).map((s) => ({ ...s, ...ACTIONS[s.id] })),
+  );
+  // Can you create issues anywhere (member or admin of an active project)?
+  const canCreate = $derived(active.some((p) => ['member', 'admin'].includes(p.my_role)));
   const doneCount = $derived(steps.filter((s) => s.done).length);
-  const showSetup = $derived(!session.prefs.onboarding_dismissed && doneCount < steps.length);
+  // Shown once projects are known (the steps depend on them), until done or hidden.
+  const showSetup = $derived(projects.status === 'ready' && !session.prefs.onboarding_dismissed && doneCount < steps.length);
   const recent = $derived([...projects.items].filter((p) => !p.is_archived).sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? '')).slice(0, 6));
 </script>
 
@@ -41,6 +70,16 @@
     <h1>{greeting}{firstName ? `, ${firstName}` : ''}</h1>
     <p>{new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</p>
   </header>
+
+  {#if active.length}
+    <div class="work">
+      <MyWork {canCreate} oncreate={() => openCreateIssue()} />
+      <div class="side">
+        <StarredFilters />
+        <RecentIssues />
+      </div>
+    </div>
+  {/if}
 
   {#if showSetup}
     <section class="setup panel" aria-labelledby="setup-title">
@@ -135,6 +174,25 @@
   .hello p {
     color: var(--text-muted);
     margin-top: var(--space-1);
+  }
+  .work {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+    gap: var(--space-6);
+    align-items: start;
+    margin-bottom: var(--space-10);
+  }
+  .side {
+    display: grid;
+    gap: var(--space-6);
+  }
+  .work :global(h2) {
+    font-size: var(--text-xl);
+  }
+  @media (max-width: 960px) {
+    .work {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .setup {
     padding: var(--space-5) var(--space-6) var(--space-3);

@@ -91,7 +91,23 @@ pub struct SearchPage {
     pub next_cursor: Option<String>,
     /// Parts of the query that work but may not do what you meant.
     pub warnings: Vec<OqlError>,
+    /// How many issues match, on the first page only (null on later pages,
+    /// or when counting took too long). Only issues you can see are counted.
+    pub total: Option<Total>,
 }
+
+/// The number of matches: exact up to [`TOTAL_CAP`], else "at least".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Total {
+    pub count: i64,
+    /// False when there are more than `count` matches.
+    pub exact: bool,
+}
+
+/// Counting stops here: beyond it the total is "10,000+".
+pub const TOTAL_CAP: i64 = 10_000;
+/// How long counting may take (after the page itself is ready).
+const TOTAL_TIMEOUT_MS: u32 = 500;
 
 /// What to search for and which page.
 pub struct Request<'a> {
@@ -128,6 +144,10 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
             items: Vec::new(),
             next_cursor: None,
             warnings,
+            total: cursor.is_none().then_some(Total {
+                count: 0,
+                exact: true,
+            }),
         });
     }
     let visible = sql.visible(scope.projects.clone());
@@ -153,6 +173,11 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         .map(|(id, _)| *id)
         .collect();
     let mut issues = work_issues::get_many(&mut *tx, &ids).await?;
+    let total = if cursor.is_none() {
+        count(&mut tx, &scope, &plan, &visible, &sql).await?
+    } else {
+        None
+    };
     tx.commit().await?;
     if !req.include_description {
         for i in &mut issues {
@@ -167,7 +192,112 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         items: issues,
         next_cursor,
         warnings,
+        total,
     })
+}
+
+/// Matches per status (statuses of the same name and category in different
+/// projects are one), most first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StatusFacet {
+    pub name: String,
+    pub category: String,
+    pub color: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StatusFacets {
+    pub items: Vec<StatusFacet>,
+    /// All matches (the sum of the counts).
+    pub total: Total,
+}
+
+/// Count a query's matches per status, with the same predicate and
+/// visibility guard as [`search`]: only issues the caller can see count.
+pub async fn status_facets(db: &PgPool, ctx: &Ctx, oql: &str) -> SearchResult<StatusFacets> {
+    let (plan, mut sql) = compile::check(oql, ctx).map_err(SearchError::oql)?;
+    let mut tx = guard::timed(db).await?;
+    let scope = guard::scope(&mut tx, ctx.user_id).await?;
+    if scope.is_empty() {
+        return Ok(StatusFacets {
+            items: Vec::new(),
+            total: Total {
+                count: 0,
+                exact: true,
+            },
+        });
+    }
+    let visible = sql.visible(scope.projects.clone());
+    let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    let from = from_clause(&format!("{filter} s.name"));
+    let filter = guard::visible_first(&visible, &format!("({filter})"), scope.restricted);
+    let text = scope.sql(&format!(
+        "SELECT min(s.name) AS name, s.category, min(s.color) AS color, count(*) AS n
+           {from} WHERE {filter}
+          GROUP BY lower(s.name), s.category
+          ORDER BY n DESC, name"
+    ));
+    let rows: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(guard::db_error)?;
+    tx.commit().await?;
+    let items = rows
+        .iter()
+        .map(|r| {
+            Ok(StatusFacet {
+                name: r.try_get("name")?,
+                category: r.try_get("category")?,
+                color: r.try_get("color")?,
+                count: r.try_get("n")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let count = items.iter().map(|i| i.count).sum();
+    Ok(StatusFacets {
+        items,
+        total: Total { count, exact: true },
+    })
+}
+
+/// Count the matches (up to [`TOTAL_CAP`] + 1) with the same predicate and
+/// visibility guard as the page, so only visible issues are ever counted.
+/// Best effort: a count that takes too long gives `None`, not an error.
+async fn count(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &guard::Scope,
+    plan: &Plan,
+    visible: &str,
+    sql: &Sql,
+) -> Result<Option<Total>, sqlx::Error> {
+    let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    let from = from_clause(&filter);
+    let filter = guard::visible_first(visible, &format!("({filter})"), scope.restricted);
+    let cap = TOTAL_CAP + 1;
+    let text = scope.sql(&format!(
+        "SELECT count(*) FROM (SELECT 1 {from} WHERE {filter} LIMIT {cap}) matches"
+    ));
+    sqlx::query("SAVEPOINT total").execute(&mut **tx).await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(TOTAL_TIMEOUT_MS.to_string())
+        .execute(&mut **tx)
+        .await?;
+    let counted = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
+        .fetch_one(&mut **tx)
+        .await
+        .and_then(|row| row.try_get::<i64, _>(0));
+    // The savepoint ends either way; a failed count only loses the total.
+    let end = if counted.is_ok() {
+        "RELEASE SAVEPOINT total"
+    } else {
+        "ROLLBACK TO SAVEPOINT total"
+    };
+    sqlx::query(end).execute(&mut **tx).await?;
+    Ok(counted.ok().map(|n| Total {
+        count: n.min(TOTAL_CAP),
+        exact: n <= TOTAL_CAP,
+    }))
 }
 
 /// The SQL text of a search page (`limit + 1` rows, to detect more), given

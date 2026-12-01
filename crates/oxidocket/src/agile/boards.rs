@@ -314,12 +314,14 @@ pub async fn list(db: &PgPool, project_id: Uuid) -> ApiResult<Vec<Uuid>> {
 pub struct ColumnSpec {
     pub id: Option<Uuid>,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub status_ids: Vec<Uuid>,
     pub min_wip: Option<i32>,
     pub max_wip: Option<i32>,
     /// `soft` (default) or `hard`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub enforce: WipEnforce,
 }
 
@@ -530,11 +532,14 @@ pub struct NewBoard {
     pub columns: Option<Vec<ColumnSpec>>,
     pub filter: Option<BoardFilter>,
     pub filter_oql: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub swimlanes: Swimlanes,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub ordering: Ordering,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub allow_parallel_sprints: bool,
     /// Kanban default: 14; `null` shows every done issue.
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]

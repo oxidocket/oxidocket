@@ -304,17 +304,17 @@ def provider_bodies
     mapping: { admin_groups: ["oxi-admins"] }
   }
   [
-    { kind: "ldap", name: "Dev LDAP (StartTLS)", position: 10,
+    { kind: "ldap", name: "Dev LDAP (StartTLS)", position: 10, enabled: true,
       config: ldap_common.merge(url: "ldap://localhost:#{LDAP_PORT}", starttls: true),
       secrets: { bind_password: LDAP_ADMIN_PW } },
     { kind: "ldap", name: "Dev LDAP (LDAPS)", position: 11, enabled: false,
       config: ldap_common.merge(url: "ldaps://localhost:#{LDAPS_PORT}"),
       secrets: { bind_password: LDAP_ADMIN_PW } },
-    { kind: "oidc", name: "Keycloak (OIDC)", position: 20,
+    { kind: "oidc", name: "Keycloak (OIDC)", position: 20, enabled: true,
       config: { issuer_url: "#{KC_URL}/realms/#{REALM}", client_id: OIDC_CLIENT,
                 mapping: { groups: "groups", admin_groups: ["oxi-admins"] } },
       secrets: { client_secret: OIDC_SECRET } },
-    { kind: "saml", name: "Keycloak (SAML)", position: 30,
+    { kind: "saml", name: "Keycloak (SAML)", position: 30, enabled: true,
       config: { idp_entity_id: "#{KC_URL}/realms/#{REALM}",
                 idp_sso_url: "#{KC_URL}/realms/#{REALM}/protocol/saml",
                 idp_certificate: keycloak_saml_cert, sp_entity_id: SAML_ENTITY,

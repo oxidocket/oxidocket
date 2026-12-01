@@ -488,3 +488,153 @@ async fn read_only_tokens_cannot_change_projects(pool: PgPool) {
         .await
         .assert_status(403);
 }
+
+/// Optional text (descriptions) may be sent as `null`: on create it means
+/// empty, on update it clears the text. (The web UI used to be refused with
+/// "invalid type: null" when a project was created without a description.)
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn optional_text_accepts_null_on_create_and_update(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let res = app
+        .post("/api/v1/projects")
+        .token(&alice)
+        .json(json!({ "key": "NUL", "name": "Nulls", "description": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "description": "Some text" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "Some text");
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "", "null clears it");
+    // A required field still refuses null.
+    let res = app
+        .patch("/api/v1/projects/NUL")
+        .token(&alice)
+        .json(json!({ "name": null }))
+        .send()
+        .await;
+    assert_invalid(&res, "name");
+
+    // Issues and issue types: the same rule.
+    let res = app
+        .post("/api/v1/projects/NUL/issues")
+        .token(&alice)
+        .json(json!({ "summary": "No description", "description": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let key = res.json["key"].as_str().unwrap().to_owned();
+    let res = app
+        .patch(&format!("/api/v1/issues/{key}"))
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["description"], "");
+    let res = app
+        .post("/api/v1/projects/NUL/issue-types")
+        .token(&alice)
+        .json(json!({ "name": "Spike", "description": null, "icon": "bolt", "color": "#4f8fd8" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["description"], "");
+    let type_id = res.json["id"].as_str().unwrap().to_owned();
+    app.patch(&format!("/api/v1/projects/NUL/issue-types/{type_id}"))
+        .token(&alice)
+        .json(json!({ "description": null }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+/// Optional lists and flags may be `null` too (the default), and a required
+/// field set to `null` is reported as required, not as a serde type error.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn null_defaults_and_required_nulls(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let res = app
+        .post("/api/v1/projects")
+        .token(&alice)
+        .json(json!({ "key": "NUL", "name": null }))
+        .send()
+        .await;
+    res.assert_status(422);
+    assert_eq!(res.json["errors"]["name"], json!(["is required"]));
+    create_project(&app, &alice, "NUL").await;
+    let res = app
+        .post("/api/v1/projects/NUL/issues")
+        .token(&alice)
+        .json(json!({ "summary": "No labels", "labels": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["labels"], json!([]));
+    let res = app
+        .post("/api/v1/projects/NUL/issue-types")
+        .token(&alice)
+        .json(json!({ "name": "Spike", "icon": "bolt", "color": "#4f8fd8", "level": null }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["level"], 0);
+    let res = app
+        .post("/api/v1/projects/NUL/boards")
+        .token(&alice)
+        .json(json!({ "name": "Team", "kind": "scrum", "allow_parallel_sprints": null, "swimlanes": null, "ordering": null,
+                      "columns": [{ "name": "All", "status_ids": null, "enforce": null }] }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["allow_parallel_sprints"], false);
+    let res = app
+        .put("/api/v1/projects/NUL/workflow/transitions")
+        .token(&alice)
+        .json(json!({ "restricted": false, "transitions": null }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["restricted"], false);
+}
+
+/// The OpenAPI document says which create fields take `null`.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn openapi_marks_nullable_create_fields(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let doc = app.get("/api/v1/openapi.json").send().await.json.clone();
+    let schemas = &doc["components"]["schemas"];
+    for (schema, field) in [
+        ("NewProject", "description"),
+        ("NewIssue", "description"),
+        ("NewIssue", "labels"),
+        ("NewIssueType", "description"),
+        ("NewIssueType", "level"),
+        ("NewSprint", "goal"),
+        ("NewFilter", "description"),
+        ("NewBoard", "allow_parallel_sprints"),
+        ("TransitionsUpdate", "transitions"),
+    ] {
+        let ty = &schemas[schema]["properties"][field]["type"];
+        assert!(
+            ty.as_array().is_some_and(|t| t.contains(&json!("null"))),
+            "{schema}.{field}: {ty}"
+        );
+    }
+}

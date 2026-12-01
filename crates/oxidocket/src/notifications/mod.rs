@@ -335,7 +335,8 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         "SELECT u.id, COALESCE(s.mentioned, true), COALESCE(s.assigned, true),
                 COALESCE(s.commented, true), COALESCE(s.updated, true), COALESCE(s.resolved, true)
            FROM users u LEFT JOIN notification_settings s ON s.user_id = u.id
-          WHERE u.id = ANY($1) AND u.is_active AND project_role_of(u.id, $2) IS NOT NULL",
+          WHERE u.id = ANY($1) AND u.is_active AND project_role_of(u.id, $2) IS NOT NULL
+          ORDER BY u.id",
     )
     .bind(&ids)
     .bind(project_id)
@@ -364,6 +365,8 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
     if users.is_empty() {
         return Ok(0);
     }
+    // `users` is in id order (above), so concurrent jobs take the unread
+    // rows' locks in the same order and cannot deadlock.
     let delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
     // One grouped count for the badges, then one round trip of events.
     let unread: Vec<(Uuid, i64)> = sqlx::query_as(

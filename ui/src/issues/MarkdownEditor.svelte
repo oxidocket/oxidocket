@@ -138,6 +138,11 @@
     <span class="hint">Markdown supported{project ? ' · @ to mention' : ''}</span>
   </div>
   {#if mode === 'write'}
+    <!-- With `project`, the textarea is an @mention combobox (role, aria-expanded,
+         aria-activedescendant into the listbox). axe's `aria-allowed-role`
+         flags role=combobox on <textarea> (ARIA in HTML lists no roles for
+         it); this is a deliberate, recorded exception: a multi-line combobox
+         is the pattern that tells screen readers suggestions are available. -->
     <textarea
       bind:this={area}
       bind:value

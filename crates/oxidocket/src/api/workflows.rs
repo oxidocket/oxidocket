@@ -3,7 +3,8 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -28,36 +29,65 @@ use crate::{
 #[utoipa::path(
     get, path = "/projects/{key}/workflow", tag = "workflows", operation_id = "getWorkflow",
     params(("key" = String, Path, description = "Project key or id")),
-    responses((status = 200, body = Workflow), (status = 404, body = Problem))
+    responses((status = 200, body = Workflow, headers(("ETag" = String, description = "The workflow version, for If-Match"))), (status = 404, body = Problem))
 )]
 async fn get_workflow(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
-) -> ApiResult<Json<Workflow>> {
+) -> ApiResult<Response> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let mut conn = state.db.acquire().await?;
-    Ok(Json(statuses::workflow(&mut conn, p.id).await?))
+    with_version(statuses::workflow(&mut conn, p.id).await?)
+}
+
+/// A workflow response with `ETag: "<version>"` (send it back as `If-Match`).
+fn with_version(w: Workflow) -> ApiResult<Response> {
+    let etag =
+        HeaderValue::from_str(&format!("\"{}\"", w.version)).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(([(header::ETAG, etag)], Json(w)).into_response())
+}
+
+/// The version from an `If-Match` header (`"v"`, `W/"v"` or `v`); `*` or
+/// none means any version.
+fn if_match(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
+    (raw != "*").then(|| raw.trim_start_matches("W/").trim_matches('"').to_owned())
 }
 
 /// Replace the transitions (project admins). `restricted: false` allows any → any.
+/// Send `If-Match: "<version>"` (from the workflow) to refuse (409) the
+/// change if someone saved it meanwhile.
 #[utoipa::path(
     put, path = "/projects/{key}/workflow/transitions", tag = "workflows", operation_id = "setWorkflowTransitions",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(
+        ("key" = String, Path, description = "Project key or id"),
+        ("If-Match" = Option<String>, Header, description = "The workflow version you edited"),
+    ),
     request_body = TransitionsUpdate,
-    responses((status = 200, body = Workflow), (status = 403, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Workflow, headers(("ETag" = String, description = "The workflow version, for If-Match"))), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
 )]
 async fn set_transitions(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<TransitionsUpdate>,
-) -> ApiResult<Json<Workflow>> {
+) -> ApiResult<Response> {
     let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    let w = statuses::set_transitions(&mut tx, &state.events, user.id, p.id, body).await?;
+    let version = if_match(&headers);
+    let w = statuses::set_transitions(
+        &mut tx,
+        &state.events,
+        user.id,
+        p.id,
+        body,
+        version.as_deref(),
+    )
+    .await?;
     tx.commit().await?;
-    Ok(Json(w))
+    with_version(w)
 }
 
 /// List a project's statuses in workflow order.

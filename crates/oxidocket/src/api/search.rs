@@ -22,22 +22,24 @@ use crate::{
         body::{JsonBody, QueryParams},
         pagination::{Page, PageParams},
     },
-    auth::AuthUser,
+    auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
     search::{
         error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
         guard::{self, Class},
-        issues::{self, Request, SearchPage},
+        issues::{self, Request, SearchPage, StatusFacets},
         names,
         oql::{
             OqlError,
             compile::{self, Ctx},
         },
         quick::{self, QuickResults},
+        recent,
         suggest::{self, Suggestions},
     },
     state::AppState,
+    work::{access, issues::Issue},
 };
 
 fn ctx(user: &AuthUser) -> Ctx {
@@ -491,8 +493,99 @@ async fn filter_issues(
     Ok(found)
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RecentView {
+    /// The issue viewed: key (`OXI-12`) or id.
+    issue: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct RecentIssues {
+    /// Most recent first; only issues you can still see.
+    items: Vec<Issue>,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct RecentQuery {
+    /// How many, 1..=20 (default 10).
+    limit: Option<u32>,
+}
+
+/// Issues you viewed recently (kept per user, on the server).
+#[utoipa::path(
+    get, path = "/search/recent", tag = "search", operation_id = "recentIssues",
+    params(RecentQuery),
+    responses((status = 200, body = RecentIssues), (status = 401, body = Problem))
+)]
+async fn recent_issues(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<RecentQuery>,
+) -> ApiResult<Json<RecentIssues>> {
+    let limit = q.limit.unwrap_or(10).clamp(1, 20);
+    Ok(Json(RecentIssues {
+        items: recent::list(&state.db, user.id, i64::from(limit)).await?,
+    }))
+}
+
+/// Record that you viewed an issue (the issue screens do this as you open one).
+#[utoipa::path(
+    post, path = "/search/recent", tag = "search", operation_id = "recordRecentIssue",
+    request_body = RecentView,
+    responses((status = 204), (status = 401, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn record_recent_issue(
+    State(state): State<AppState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<RecentView>,
+) -> ApiResult<StatusCode> {
+    let issue = access::issue(&state.db, &user, &body.issue, ProjectRole::Viewer).await?;
+    recent::record(&state.db, user.id, issue.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FacetQuery {
+    /// The OQL query (empty: every issue you can see).
+    #[serde(default)]
+    oql: String,
+    /// What to count by: `status` (the only facet so far).
+    by: String,
+}
+
+/// Count a query's matches per status (e.g. Home's "My work"), only issues you can see.
+#[utoipa::path(
+    get, path = "/search/facets", tag = "search", operation_id = "searchFacets",
+    params(FacetQuery),
+    responses(
+        (status = 200, body = StatusFacets), (status = 401, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid OQL, or an unknown `by`"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
+)]
+async fn search_facets(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<FacetQuery>,
+) -> SearchResult<Json<StatusFacets>> {
+    if q.by != "status" {
+        return Err(ApiError::invalid("by", "the only facet is \"status\"").into());
+    }
+    let (db, ctx) = (state.db.clone(), ctx(&user));
+    let facets = guard::run(&state.db, user.id, Class::Search, async move {
+        issues::status_facets(&db, &ctx, &q.oql).await
+    })
+    .await?;
+    Ok(Json(facets))
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .routes(routes!(search_facets))
+        .routes(routes!(recent_issues, record_recent_issue))
         .routes(routes!(search_issues, search_issues_get))
         .routes(routes!(validate))
         .routes(routes!(suggest_oql))

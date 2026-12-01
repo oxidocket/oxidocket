@@ -15,13 +15,14 @@
   import EmptyState from '../../components/EmptyState.svelte';
   import ProviderEditor from './parts/ProviderEditor.svelte';
   import { api, itemsOf } from '../../lib/api.js';
-  import { copyText } from '../../lib/clipboard.js';
-  import { relativeTime, formatDateTime } from '../../lib/format.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { sentence, SOURCE_LABELS } from './lib/users.js';
   import { plural } from './lib/text.js';
   import { impactVerdict } from './lib/signin.js';
   import ImpactNote from './parts/ImpactNote.svelte';
+  import TestNote from './parts/TestNote.svelte';
+  import EndpointUrls from './parts/EndpointUrls.svelte';
+  import { enableWarning, lastTest as lastTestOf, readTests, rememberTest, runTest } from './lib/providers.js';
 
   /** @type {{ features: { authProviders: boolean, authSettings?: boolean, providerImpact?: boolean } }} */
   let { features } = $props();
@@ -76,43 +77,21 @@
   }
 
   // ---- test results stay with the provider (on this device) until it changes
-  const TESTS = 'oxidocket.admin.providerTests';
-  const readTests = () => {
-    try {
-      return JSON.parse(localStorage.getItem(TESTS) ?? '{}');
-    } catch {
-      return {};
-    }
-  };
   let tests = $state(readTests());
-  function remember(id, result) {
-    tests = { ...tests, [id]: result };
-    try {
-      localStorage.setItem(TESTS, JSON.stringify(tests));
-    } catch {
-      /* storage blocked: kept for this visit */
-    }
-  }
-  const lastTest = (p) => {
-    const t = tests[p.id];
-    // A result for an older version of the provider no longer says anything.
-    return t && t.version === p.updated_at ? t : null;
-  };
+  const remember = (p, result) => (tests = rememberTest(tests, p, result));
+  const lastTest = (p) => lastTestOf(tests, p);
   async function test(p) {
     busy = `${p.id}:test`;
-    const stamp = { at: new Date().toISOString(), version: p.updated_at };
-    try {
-      const r = await api.post(`/admin/auth-providers/${encodeURIComponent(p.id)}/test`);
-      remember(p.id, { ok: r.ok, message: r.message, ...stamp });
-    } catch (e) {
-      remember(p.id, { ok: false, message: e.message, ...stamp });
-    } finally {
-      busy = '';
-    }
+    const result = await runTest(api, p);
+    remember(p, result);
+    busy = '';
+    return result;
   }
 
   // ---- turn on/off, delete (with impact)
-  /** @type {{ p: any, action: 'disable'|'delete', verdict: any, refusal: string } | null} */
+  // Turning on a provider that hasn't passed a test asks first (action
+  // 'enable', with the reason in `warning`).
+  /** @type {{ p: any, action: 'disable'|'delete'|'enable', verdict: any, refusal: string, warning?: string } | null} */
   let confirm = $state(null);
   async function ask(p, action) {
     confirm = { p, action, verdict: null, refusal: '' };
@@ -135,8 +114,23 @@
       busy = '';
     }
   }
+  function turnOn(p) {
+    const warning = enableWarning(lastTest(p));
+    if (warning) confirm = { p, action: 'enable', verdict: null, refusal: '', warning };
+    else enable(p, true);
+  }
+  async function testFromConfirm() {
+    const { p } = confirm;
+    const result = await test(p);
+    if (confirm?.p.id === p.id) confirm = { ...confirm, warning: enableWarning(lastTest(p)) ?? '' };
+    return result;
+  }
   async function confirmed() {
     const { p, action } = confirm;
+    if (action === 'enable') {
+      if (await enable(p, true)) confirm = null;
+      return;
+    }
     if (action === 'disable') {
       if (await enable(p, false)) confirm = null;
       return;
@@ -158,20 +152,14 @@
   let editorOpen = $state(false);
   let editing = $state(null);
   const openEditor = (p = null) => ((editing = p), (editorOpen = true));
-  function saved(p) {
+  /** After a save; `result` is the test run right after creating it. */
+  function saved(p, result) {
+    if (result) remember(p, result);
     providers = byPosition(providers.some((x) => x.id === p.id) ? providers.map((x) => (x.id === p.id ? p : x)) : [...providers, p]);
   }
 
   const enabledCount = $derived(providers.filter((p) => p.enabled).length);
 </script>
-
-{#snippet copyable(label, value)}
-  <div class="url">
-    <span class="k">{label}</span>
-    <code>{value}</code>
-    <IconButton icon="copy" label="Copy {label.toLowerCase()}" size="sm" onclick={() => copyText(value, `${label} copied`)} />
-  </div>
-{/snippet}
 
 <div class="adm-head">
   <div>
@@ -242,38 +230,41 @@
             <div class="acts">
               <Button size="sm" variant="ghost" loading={busy === `${p.id}:test`} onclick={() => test(p)}>Test</Button>
               <Button size="sm" variant="ghost" onclick={() => openEditor(p)}>Edit</Button>
-              <Button size="sm" loading={busy === `${p.id}:toggle`} onclick={() => (p.enabled ? ask(p, 'disable') : enable(p, true))}>{p.enabled ? 'Turn off' : 'Turn on'}</Button>
+              <Button size="sm" loading={busy === `${p.id}:toggle`} onclick={() => (p.enabled ? ask(p, 'disable') : turnOn(p))}>{p.enabled ? 'Turn off' : 'Turn on'}</Button>
               <IconButton icon="trash" label="Delete {p.name}" size="sm" onclick={() => ask(p, 'delete')} />
             </div>
           </div>
-          {#if t}
-            <p class="test" class:ok={t.ok} role="status">
-              <Icon name={t.ok ? 'check-circle' : 'alert'} size={15} />
-              <span>{t.ok ? 'Test passed' : 'Test failed'}: {t.message} <span class="muted" title={formatDateTime(t.at)}>({relativeTime(t.at)})</span></span>
-            </p>
-          {/if}
-          {#if p.callback_url}{@render copyable(p.kind === 'saml' ? 'Reply (ACS) URL' : 'Redirect URI', p.callback_url)}{/if}
-          {#if p.sp_metadata_url}{@render copyable('SP metadata URL', p.sp_metadata_url)}{/if}
-          {#if p.sp_entity_id && p.sp_entity_id !== p.sp_metadata_url}{@render copyable('SP entity ID', p.sp_entity_id)}{/if}
+          {#if t}<TestNote test={t} />{/if}
+          <EndpointUrls kind={p.kind} urls={p} />
         </li>
       {/each}
     </ul>
   {/if}
 {/if}
 
-<ProviderEditor bind:open={editorOpen} provider={editing} onsaved={saved} />
+<ProviderEditor bind:open={editorOpen} provider={editing} onsaved={saved} lastTest={editing ? lastTest(editing) : null} />
 
-<Dialog open={!!confirm} onclose={() => (confirm = null)} size="sm" title={confirm?.action === "delete" ? `Delete ${confirm?.p.name}?` : `Turn off ${confirm?.p.name}?`}>
-  {#if confirm}
+<Dialog open={!!confirm} onclose={() => (confirm = null)} size="sm" title={confirm?.action === "delete" ? `Delete ${confirm?.p.name}?` : confirm?.action === "enable" ? `Turn on ${confirm?.p.name}?` : `Turn off ${confirm?.p.name}?`}>
+  {#if confirm?.action === "enable"}
+    {@const t = lastTest(confirm.p)}
+    {#if confirm.warning}<div class="adm-note warn" role="note"><Icon name="alert" size={16} /><span>{confirm.warning}</span></div>{/if}
+    {#if t}<TestNote test={t} />{/if}
+    {#if confirm.refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{confirm.refusal}</span></div>{/if}
+  {:else if confirm}
     <ImpactNote verdict={confirm.verdict} until={confirm.action === "delete" ? "until you give them a password or link another provider" : "until you turn it back on"} />
     {#if confirm.action === "delete" && confirm.verdict}<p class="muted">Their accounts and work stay. This can't be undone.</p>{/if}
     {#if confirm.refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{confirm.refusal}</span></div>{/if}
   {/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirm = null)}>Cancel</Button>
+    {#if confirm?.action === "enable"}
+      <Button loading={busy === `${confirm.p.id}:test`} onclick={testFromConfirm}>Test now</Button>
+      <Button variant={confirm.warning ? "danger" : "primary"} loading={busy === `${confirm.p.id}:toggle`} onclick={confirmed}>{confirm.warning ? "Turn on anyway" : "Turn on"}</Button>
+    {:else}
     <Button variant="danger" disabled={!confirm?.verdict || confirm.verdict.blocked} loading={busy === `${confirm?.p.id}:toggle` || busy === `${confirm?.p.id}:delete`} onclick={confirmed}>
       {confirm?.action === "delete" ? "Delete provider" : "Turn off"}
     </Button>
+    {/if}
   {/snippet}
 </Dialog>
 
@@ -341,36 +332,6 @@
     align-items: center;
     gap: var(--space-1);
   }
-  .test {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--danger);
-  }
-  .test.ok {
-    color: var(--accent-soft-text);
-  }
-  .test :global(.icon) {
-    flex: none;
-    margin-top: 2px;
-  }
-  .url {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    font-size: var(--text-sm);
-  }
-  .url .k {
-    flex: none;
-    width: 130px;
-    color: var(--text-muted);
-  }
-  .url code {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
   .refusal {
     margin-top: var(--space-3);
   }
@@ -378,12 +339,6 @@
     margin-bottom: var(--space-3);
   }
   @media (max-width: 640px) {
-    .url {
-      flex-wrap: wrap;
-    }
-    .url .k {
-      width: 100%;
-    }
     .local {
       flex-direction: column;
       align-items: flex-start;

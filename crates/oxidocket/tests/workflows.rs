@@ -430,3 +430,98 @@ async fn last_status_and_type_cannot_be_deleted(pool: PgPool) {
     .await
     .assert_status(409);
 }
+
+/// Saving transitions can be made conditional (`If-Match` with the
+/// workflow version from `GET …/workflow`), so two admins editing at once
+/// do not silently overwrite each other. Anyone in the project can read it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn transitions_are_saved_only_over_the_version_you_saw(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WFV").await;
+    let path = "/api/v1/projects/WFV/workflow";
+    let seen = app.get(path).token(&t.viewer).send().await;
+    seen.assert_status(200);
+    let version = seen.json["version"].as_str().unwrap().to_owned();
+    assert_eq!(seen.header("etag"), Some(format!("\"{version}\"").as_str()));
+    let todo = status_id(&app, &t.admin, "WFV", "To Do").await;
+    let done = status_id(&app, &t.admin, "WFV", "Done").await;
+    let body = json!({ "restricted": true, "transitions": [{ "from_status_id": todo, "to_status_id": done }] });
+    let put = |if_match: Option<String>, body: serde_json::Value| {
+        let app = &app;
+        let admin = &t.admin;
+        async move {
+            let mut req = app
+                .put(&format!("{path}/transitions"))
+                .token(admin)
+                .json(body);
+            if let Some(v) = if_match {
+                req = req.header("if-match", &v);
+            }
+            req.send().await
+        }
+    };
+    let saved = put(Some(format!("\"{version}\"")), body.clone()).await;
+    saved.assert_status(200);
+    let newer = saved.json["version"].as_str().unwrap().to_owned();
+    assert_ne!(newer, version);
+    // Another admin still holding the old version is refused, and nothing changes.
+    let stale = put(
+        Some(format!("\"{version}\"")),
+        json!({ "restricted": false }),
+    )
+    .await;
+    stale.assert_status(409);
+    let now = app.get(path).token(&t.admin).send().await;
+    assert_eq!(now.json["restricted"], true);
+    assert_eq!(now.json["version"], newer.as_str());
+    // Without If-Match the last write wins, as before.
+    put(None, json!({ "restricted": false }))
+        .await
+        .assert_status(200);
+    // Viewers read it, but cannot change it.
+    app.put(&format!("{path}/transitions"))
+        .token(&t.viewer)
+        .json(json!({ "restricted": false }))
+        .send()
+        .await
+        .assert_status(403);
+}
+
+/// Reordering statuses is not a workflow change: the version stays, so an
+/// admin editing transitions meanwhile is not told about a conflict.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn reordering_statuses_keeps_the_workflow_version(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WFO").await;
+    let path = "/api/v1/projects/WFO/workflow";
+    let before = app.get(path).token(&t.admin).send().await.json.clone();
+    let mut ids: Vec<_> = before["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].clone())
+        .collect();
+    ids.reverse();
+    app.put("/api/v1/projects/WFO/statuses/order")
+        .token(&t.admin)
+        .json(json!({ "status_ids": ids }))
+        .send()
+        .await
+        .assert_status(200);
+    let after = app.get(path).token(&t.admin).send().await.json.clone();
+    assert_ne!(
+        after["statuses"][0]["id"], before["statuses"][0]["id"],
+        "reordered"
+    );
+    assert_eq!(after["version"], before["version"]);
+    app.put(&format!("{path}/transitions"))
+        .token(&t.admin)
+        .header(
+            "if-match",
+            &format!("\"{}\"", before["version"].as_str().unwrap()),
+        )
+        .json(json!({ "restricted": false }))
+        .send()
+        .await
+        .assert_status(200);
+}

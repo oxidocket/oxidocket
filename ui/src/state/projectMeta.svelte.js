@@ -16,6 +16,8 @@ class ProjectMeta {
   statuses = $state.raw([]);
   transitions = $state.raw([]);
   restricted = $state(false);
+  /** The workflow version (send as If-Match when saving transitions). */
+  workflowVersion = $state(null);
   types = $state.raw([]);
   members = $state.raw([]);
   /** The project's boards (`loadBoards`); null until loaded. */
@@ -99,6 +101,7 @@ class ProjectMeta {
     this.statuses = [...w.statuses].sort((a, b) => a.position - b.position);
     this.transitions = w.transitions;
     this.restricted = w.restricted;
+    this.workflowVersion = w.version ?? null;
   }
 
   async reloadWorkflow() {
