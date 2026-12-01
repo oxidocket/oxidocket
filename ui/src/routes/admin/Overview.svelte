@@ -196,7 +196,10 @@
             <li><Lozenge tone={system.subsystems.signup.enabled ? 'info' : 'neutral'}>Sign-up {system.subsystems.signup.enabled ? system.subsystems.signup.mode : 'off'}</Lozenge></li>
             <li><Lozenge tone={system.subsystems.maintenance_mode ? 'warn' : 'neutral'}>Maintenance {system.subsystems.maintenance_mode ? 'on' : 'off'}</Lozenge></li>
             <li><Lozenge tone="neutral">{system.subsystems.workers_per_pod} workers per pod</Lozenge></li>
-            {#if system.subsystems.sso_providers}<li><Lozenge tone="info">SSO providers configured</Lozenge></li>{/if}
+            {#if system.subsystems.sso_providers?.total > 0}
+              {@const sso = system.subsystems.sso_providers}
+              <li><Lozenge tone={sso.enabled ? 'info' : 'neutral'}>{sso.enabled ? `${sso.enabled} of ${sso.total}` : `${sso.total}`} SSO {sso.total === 1 ? 'provider' : 'providers'}{sso.enabled ? ' on' : ', all off'}</Lozenge></li>
+            {/if}
           </ul>
         </div>
       </div>

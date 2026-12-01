@@ -973,8 +973,15 @@ async fn audit_log_browser_filters_resolves_actors_and_paginates(pool: PgPool) {
         res.assert_status(422);
         assert_eq!(error_fields(&res), [field], "{q}");
     }
-    get("?from=yesterday").await.assert_status(400);
-    get("?project_id=nope").await.assert_status(400);
+    // Unparsable values are field errors too (plain words, no serde text).
+    for (q, field) in [
+        ("?from=yesterday", "from"),
+        ("?project_id=nope", "project_id"),
+    ] {
+        let res = get(q).await;
+        res.assert_status(422);
+        assert_eq!(error_fields(&res), [field], "{q}");
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1050,7 +1057,7 @@ async fn audit_export_streams_ndjson_and_csv_with_the_same_filters(pool: PgPool)
         .token(&root)
         .send()
         .await
-        .assert_status(400);
+        .assert_status(422);
 
     // Each export is itself audited, with its filter.
     let exports = audit_rows(&app, "audit.export").await;

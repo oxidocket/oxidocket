@@ -88,11 +88,13 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, project_id: Uuid, id: Uuid) -> Api
 #[serde(deny_unknown_fields)]
 pub struct NewIssueType {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub description: String,
     pub icon: String,
     pub color: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub level: i16,
     /// Defaults to after the last type.
     pub position: Option<i32>,
@@ -103,7 +105,7 @@ pub struct NewIssueType {
 pub struct IssueTypePatch {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub icon: Option<String>,

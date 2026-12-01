@@ -511,6 +511,11 @@ impl<'a> Writer<'a> {
                 let mut imported = project_import(&p);
                 imported.id = id;
                 imported.key = key;
+                // A copy's own name and colour (`project_details`), if chosen.
+                if let Some(d) = self.res.details.get(&p.id) {
+                    imported.name = d.name.clone().unwrap_or(imported.name);
+                    imported.color = d.color.clone().or(imported.color);
+                }
                 imported.lead_id = user_opt(self.res, p.lead_id);
                 imported.created_by = user_opt(self.res, p.created_by);
                 import::insert_project(conn, imported).await?;

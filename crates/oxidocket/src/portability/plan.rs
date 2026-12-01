@@ -61,15 +61,33 @@ pub struct ImportOptions {
     #[serde(default)]
     pub project_key: Option<String>,
     /// New keys by archive key, for archives with several projects.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub project_keys: BTreeMap<String, String>,
+    /// A name and colour by archive key: for a copy imported under a new
+    /// key, so it is not mistaken for the original.
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
+    pub project_details: BTreeMap<String, ProjectDetails>,
     /// Overrides by archive user id: a local user id, or `"create"`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     #[schema(value_type = BTreeMap<String, String>)]
     pub user_mapping: BTreeMap<Uuid, UserChoice>,
     /// Apply again although the last apply of this same plan failed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub retry: bool,
+}
+
+/// A project's name and colour here, instead of the archive's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDetails {
+    /// 1-80 characters.
+    pub name: Option<String>,
+    /// `#rrggbb`.
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -78,6 +96,10 @@ pub struct ProjectPlan {
     /// The key the project will have here.
     pub key: String,
     pub name: String,
+    /// The name it gets here, when `project_details` sets one.
+    pub new_name: Option<String>,
+    /// The colour it gets here, when `project_details` sets one.
+    pub new_color: Option<String>,
     pub issues: u64,
     /// `true` when the archive's ids are kept; `false` when they already
     /// exist here (e.g. re-importing into the source instance) and every id
@@ -215,6 +237,8 @@ pub struct Resolution {
     pub usernames: HashMap<Uuid, String>,
     /// Archive project id -> target key.
     pub keys: HashMap<Uuid, String>,
+    /// Archive project id -> the name and colour it gets here (validated).
+    pub details: HashMap<Uuid, ProjectDetails>,
     /// Projects whose ids are regenerated.
     pub remap: HashSet<Uuid>,
     /// Providers to create (ids not configured here yet).
@@ -788,25 +812,81 @@ async fn plan_projects(
             res.remap.insert(p.id);
         }
         res.keys.insert(p.id, key.clone());
+        let details = plan_details(options.project_details.get(&p.key), &shown, errors);
+        res.details.insert(p.id, details.clone());
         plans.push(ProjectPlan {
             archive_key: p.key.clone(),
             key,
             name: p.name.clone(),
+            new_name: details.name,
+            new_color: details.color,
             issues: summary.issues,
             ids_preserved: !collides,
         });
     }
-    if let Some(k) = options
-        .project_keys
-        .keys()
-        .find(|k| !analysis.projects.iter().any(|p| &p.record.key == *k))
-    {
-        errors.push(Finding::new(
-            "invalid_option",
-            format!("project_keys: {k} is not a project in the archive"),
-        ));
+    let in_archive = |k: &String| analysis.projects.iter().any(|p| &p.record.key == k);
+    for (option, keys) in [
+        (
+            "project_keys",
+            options.project_keys.keys().collect::<Vec<_>>(),
+        ),
+        ("project_details", options.project_details.keys().collect()),
+    ] {
+        if let Some(k) = keys.into_iter().find(|k| !in_archive(k)) {
+            errors.push(Finding::new(
+                "invalid_option",
+                format!(
+                    "{option}: {} is not a project in the archive",
+                    super::format::clip(k)
+                ),
+            ));
+        }
     }
     Ok(plans)
+}
+
+/// A project's name and colour from the options, trimmed and checked with
+/// the project rules; problems are findings located at the project.
+fn plan_details(
+    details: Option<&ProjectDetails>,
+    shown: &str,
+    errors: &mut Vec<Finding>,
+) -> ProjectDetails {
+    let Some(d) = details else {
+        return ProjectDetails::default();
+    };
+    let mut problem = |code: &str, field: &str, msg: String| {
+        let mut finding = Finding::new(code, msg);
+        finding.record = Some(shown.to_owned());
+        finding.field = Some(field.into());
+        errors.push(finding);
+    };
+    let name = d.name.as_deref().map(str::trim).map(str::to_owned);
+    if let Some(n) = &name {
+        let len = n.chars().count();
+        if !(1..=80).contains(&len) || n.contains(char::from(0)) {
+            problem(
+                "invalid_name",
+                "name",
+                format!("project {shown}: the name must be 1-80 characters"),
+            );
+        }
+    }
+    if let Some(c) = &d.color {
+        let mut check = crate::work::FieldErrors::default();
+        check.color("color", c);
+        if check.finish().is_err() {
+            problem(
+                "invalid_color",
+                "color",
+                format!("project {shown}: the colour must be a hex colour like #22c55e"),
+            );
+        }
+    }
+    ProjectDetails {
+        name,
+        color: d.color.clone(),
+    }
 }
 
 /// Instance-wide parts: providers to add, and what their admins must redo.
@@ -821,6 +901,7 @@ fn fingerprint(
     let decisions = serde_json::json!({
         "project_key": options.project_key,
         "project_keys": options.project_keys,
+        "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
         "user_mapping": options.user_mapping,
         "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
         "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),

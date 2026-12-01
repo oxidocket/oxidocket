@@ -83,6 +83,11 @@ pub struct Impact {
     /// No active administrator could sign in afterwards (while one can now);
     /// such a change is refused.
     pub locks_out_all_admins: bool,
+    /// Provider dry runs only: every user (active or not) whose identity is
+    /// linked to the provider. Their identities stop matching if the
+    /// provider's issuer, entity ID or directory changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_users: Option<i64>,
 }
 
 /// The effect of `assume` compared with the current state.
@@ -111,6 +116,7 @@ pub async fn impact(conn: &mut PgConnection, assume: Assume) -> sqlx::Result<Imp
         affected_users,
         affected_admins,
         locks_out_all_admins: !now.is_empty() && after.is_empty(),
+        linked_users: None,
     })
 }
 
@@ -123,6 +129,17 @@ pub async fn provider_impact(conn: &mut PgConnection, provider_id: Uuid) -> sqlx
             ..Assume::default()
         },
     )
+    .await
+}
+
+/// Users (active or not) linked to provider `provider_id`.
+pub async fn linked_users(conn: &mut PgConnection, provider_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM users
+          WHERE auth_source <> 'local' AND starts_with(external_id, $1::text || ':')",
+    )
+    .bind(provider_id)
+    .fetch_one(conn)
     .await
 }
 

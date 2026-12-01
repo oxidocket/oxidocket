@@ -246,7 +246,8 @@ fn event_data(s: &Sprint) -> Value {
 pub struct NewSprint {
     /// Defaults to "Sprint <number>".
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
     pub goal: String,
     pub start_date: Option<NaiveDate>,
     pub end_date: Option<NaiveDate>,
@@ -258,7 +259,7 @@ pub struct NewSprint {
 pub struct SprintChanges {
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
     pub goal: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<NaiveDate>)]

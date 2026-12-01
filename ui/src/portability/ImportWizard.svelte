@@ -16,11 +16,12 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, checkedKey, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import { loadProjects } from '../state/projects.svelte.js';
 
   /** @type {{ importId: string|null, jobId: string|null, go: (href: string, opts?: any) => void }} */
   let { importId, jobId, go } = $props();
@@ -52,9 +53,9 @@
   let choices = $state(freshChoices());
   // The choices the shown plan was checked with: Import waits until the
   // current ones have been dry-run (a key still being typed is not checked).
-  const EMPTY = JSON.stringify(freshChoices());
+  const EMPTY = checkedKey(freshChoices());
   let checked = $state(EMPTY);
-  const unchecked = $derived(JSON.stringify(choices) !== checked);
+  const unchecked = $derived(checkedKey(choices) !== checked);
   let job = $state(null);
   let applying = $state(false);
   let applyError = $state('');
@@ -167,7 +168,7 @@
   async function replan() {
     if (!plan) return;
     const seq = ++replanSeq;
-    const sent = JSON.stringify(choices);
+    const sent = checkedKey(choices);
     checking = true;
     optionError = '';
     try {
@@ -203,7 +204,10 @@
     watcher = watchJob({ api, id, onUpdate: (j) => (job = j) });
     watcher.promise.then(
       async (j) => {
-        if (j.status === 'succeeded') return focusHeading();
+        if (j.status === 'succeeded') {
+          loadProjects({ force: true });
+          return focusHeading();
+        }
         // Failed: back to the review of the same choices, which shows why
         // (last_failure) and what to change, or offers a retry.
         job = null;

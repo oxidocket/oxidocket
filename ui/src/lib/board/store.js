@@ -256,7 +256,8 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
   /**
    * Move cards (in this order) to a drop target. `index` counts positions in
    * the target cell without the moving cards.
-   * @returns {Promise<{ ok: boolean, moved: string[], failed: string[], wip?: any, message?: string, warning?: string }>}
+   * `wipWarning` is the server's structured soft-WIP warning (`wip_warning`) of the last move that took a column over its limit.
+   * @returns {Promise<{ ok: boolean, moved: string[], failed: string[], wip?: any, message?: string, warning?: string, wipWarning?: any }>}
    */
   async function move(ids, target, { override = false } = {}) {
     const m0 = snap.model;
@@ -288,6 +289,7 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
     });
     const done = [];
     let warning = null;
+    let wipWarning = null;
     try {
       if (sameCell) {
         const ranks = await track(api.post(`/boards/${boardId}/rank`, { issues: keys, ...place }));
@@ -307,10 +309,11 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
           const res = await track(api.post(`/boards/${boardId}/move`, body));
           setModel(applyMoved(snap.model, res));
           if (res.warning) warning = res.warning;
+          if (res.wip_warning) wipWarning = res.wip_warning;
           done.push(c.key);
         }
       }
-      return { ok: true, moved: done, failed: [], warning };
+      return { ok: true, moved: done, failed: [], warning, wipWarning };
     } catch (e) {
       const failed = cards.filter((c) => !done.includes(c.key));
       rollback(failed, origin);
@@ -322,6 +325,7 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
         message: failureText(e),
         error: e,
         warning,
+        wipWarning,
       };
     } finally {
       ids.forEach((id) => inflight.delete(id));

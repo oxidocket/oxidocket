@@ -453,13 +453,23 @@ pub async fn test_connection(
         .get(&config.idp_sso_url)
         .send()
         .await
-        .map_err(|e| SamlError::Config(format!("IdP SSO URL unreachable: {e}")))?
+        .map_err(|e| {
+            SamlError::Config(format!(
+                "IdP SSO URL unreachable: {}",
+                super::error_chain(&e)
+            ))
+        })?
         .status();
     Ok(format!(
-        "configuration valid ({} IdP certificate{}); IdP SSO URL answered HTTP {}",
+        "configuration valid ({} IdP certificate{}); IdP SSO URL answered HTTP {}{}",
         certs.len(),
         if certs.len() == 1 { "" } else { "s" },
-        status.as_u16()
+        status.as_u16(),
+        if status.is_client_error() {
+            " (expected: a bare request without a SAML message is refused, so the URL is reachable)"
+        } else {
+            ""
+        }
     ))
 }
 
