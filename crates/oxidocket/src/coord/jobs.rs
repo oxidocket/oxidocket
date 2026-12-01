@@ -141,6 +141,23 @@ async fn claim(db: &PgPool, worker: &str) -> sqlx::Result<Option<Job>> {
     .await
 }
 
+/// Undo a claim for a job that never started (the attempt is not counted) and
+/// wake workers on other pods so it is picked up without waiting for a poll.
+async fn release(db: &PgPool, job: &Job, worker: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH r AS (UPDATE jobs SET status = 'queued', attempts = attempts - 1,
+                           locked_by = NULL, locked_until = NULL
+                     WHERE id = $1 AND status = 'running' AND locked_by = $2)
+         SELECT pg_notify($3, '')",
+    )
+    .bind(job.id)
+    .bind(worker)
+    .bind(CHANNEL)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Re-queue jobs whose worker died mid-run.
 async fn reap_expired(db: &PgPool) -> sqlx::Result<u64> {
     Ok(sqlx::query(
@@ -192,6 +209,13 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
     let Some(job) = claim(&state.db, worker).await? else {
         return Ok(false);
     };
+    // The worker loop checks for shutdown before claiming, but a claim already
+    // under way when SIGTERM arrives can still land. Never *start* a job once
+    // shutdown has begun: hand it back untouched for another pod.
+    if state.shutdown.is_triggered() {
+        release(&state.db, &job, worker).await?;
+        return Ok(false);
+    }
     let outcome = match state.jobs.get(&job.kind) {
         Some(handler) => {
             // Run in its own task so a panicking handler fails the job, not the worker.
