@@ -61,6 +61,55 @@ fn admin_entry<'a>(
     }
 }
 
+/// OpenAPI modifier: every write operation can answer 503 in maintenance
+/// mode (see `admin::maintenance`), except the exempt sign-in flows.
+pub struct MaintenanceResponses;
+
+impl utoipa::Modify for MaintenanceResponses {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{
+            ContentBuilder, Ref, ResponseBuilder, header::HeaderBuilder, schema::Type,
+        };
+        let response = ResponseBuilder::new()
+            .description("Maintenance mode: only administrators can make changes; retry later")
+            .content(
+                "application/problem+json",
+                ContentBuilder::new()
+                    .schema(Some(Ref::from_schema_name("Problem")))
+                    .build(),
+            )
+            .header(
+                "Retry-After",
+                HeaderBuilder::new()
+                    .schema(Some(
+                        utoipa::openapi::ObjectBuilder::new().schema_type(Type::Integer),
+                    ))
+                    .description(Some("Seconds until the expected end of maintenance"))
+                    .build(),
+            )
+            .build();
+        for (path, item) in &mut openapi.paths.paths {
+            if crate::admin::maintenance::is_exempt(path) {
+                continue;
+            }
+            for op in [
+                &mut item.post,
+                &mut item.put,
+                &mut item.patch,
+                &mut item.delete,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                op.responses
+                    .responses
+                    .entry("503".to_owned())
+                    .or_insert_with(|| response.clone().into());
+            }
+        }
+    }
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(settings::router())

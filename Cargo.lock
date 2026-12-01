@@ -1208,6 +1208,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "idna",
  "prometheus-client",
  "rand",
  "serde",

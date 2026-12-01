@@ -62,11 +62,22 @@ fn row_sql(where_clause: &str) -> String {
 
 fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     let j = &r.job;
-    if !registered && matches!(j.status.as_str(), "queued" | "running") {
-        return format!(
-            "No handler for {:?} is registered on this pod, so it will fail. Deploy a release that provides it, or cancel the job.",
-            j.kind
-        );
+    if !registered {
+        match j.status.as_str() {
+            "queued" => {
+                return format!(
+                    "No handler for {:?} in this release, so it will fail. Deploy a release that provides it, or cancel the job.",
+                    j.kind
+                );
+            }
+            "running" => {
+                return format!(
+                    "No handler for {:?} in this release; this attempt will fail. Once a release provides it, retry the job.",
+                    j.kind
+                );
+            }
+            _ => {}
+        }
     }
     match j.status.as_str() {
         "queued" if r.run_at > now && j.attempts > 0 => format!(
@@ -159,7 +170,7 @@ impl JobFilter {
         {
             return Err(ApiError::invalid(
                 "kind",
-                format!("must be at most {MAX_KIND} characters"),
+                format!("must be at most {MAX_KIND} characters, without control characters"),
             ));
         }
         Ok((status, kind))
@@ -254,18 +265,19 @@ async fn retry_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     let mut tx = state.db.begin().await?;
-    // Attempts restart at 0: `finish` retries only while attempts < max.
-    let previous: Option<String> = sqlx::query_scalar(
+    // Attempts restart at 0 (`finish` retries only while attempts < max).
+    // The old error is cleared from the job and kept in the audit log.
+    let previous: Option<(String, String, Option<String>, i32)> = sqlx::query_as(
         "UPDATE jobs j SET status = 'queued', attempts = 0, progress = 0, run_at = now(),
-                finished_at = NULL, locked_by = NULL, locked_until = NULL
-           FROM (SELECT id, status FROM jobs WHERE id = $1 FOR UPDATE) old
+                finished_at = NULL, locked_by = NULL, locked_until = NULL, last_error = NULL
+           FROM (SELECT id, status, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
           WHERE j.id = old.id AND old.status IN ('failed', 'cancelled')
-      RETURNING old.status",
+      RETURNING old.status, j.kind, old.last_error, old.attempts",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(previous) = previous else {
+    let Some((previous, kind, last_error, attempts)) = previous else {
         let status = status_of(&state, id).await?;
         return Err(ApiError::conflict(format!(
             "job is {status}; only failed or cancelled jobs can be retried"
@@ -282,7 +294,12 @@ async fn retry_job(
             "job.retry",
             "job",
             &id,
-            json!({ "previous_status": previous }),
+            json!({
+                "kind": kind,
+                "previous_status": previous,
+                "previous_attempts": attempts,
+                "previous_error": last_error,
+            }),
         ),
     )
     .await?;
@@ -315,9 +332,13 @@ async fn cancel_job(
         };
         return Err(ApiError::conflict(why));
     }
+    let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     audit::record(
         &mut *tx,
-        admin_entry(&admin, "job.cancel", "job", &id, json!({})),
+        admin_entry(&admin, "job.cancel", "job", &id, json!({ "kind": kind })),
     )
     .await?;
     tx.commit().await?;

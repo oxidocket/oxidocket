@@ -1,5 +1,5 @@
 //! Maintenance mode: while it is on, API writes from anyone but an
-//! administrator get `503` with a problem body and `Retry-After`. Reads keep
+//! administrator (with the `admin` scope, for API tokens) get `503` with a problem body and `Retry-After`. Reads keep
 //! working, and the sign-in flows under `/auth/` (except signup) stay open
 //! so an administrator can always get in to switch it off.
 //!
@@ -9,26 +9,26 @@
 use axum::{
     Json,
     extract::{OptionalFromRequestParts, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 
 use super::settings::{self, Maintenance};
-use crate::{auth::AuthUser, error::Problem, state::AppState};
+use crate::{
+    auth::{AuthUser, is_safe},
+    error::Problem,
+    state::AppState,
+};
 
 /// `Retry-After` when no end time is set.
 pub const DEFAULT_RETRY_AFTER_SECS: i64 = 300;
 const DEFAULT_MESSAGE: &str =
     "OxiDocket is undergoing maintenance. Changes are paused; you can keep reading.";
 
-fn is_write(method: &Method) -> bool {
-    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-}
-
 /// Sign-in and sign-out stay open; creating accounts does not.
-fn is_exempt(path: &str) -> bool {
+pub fn is_exempt(path: &str) -> bool {
     path.starts_with("/api/v1/auth/") && path != "/api/v1/auth/signup"
 }
 
@@ -62,7 +62,7 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
         state.instance.note_forwarded_for();
     }
     let path = req.uri().path();
-    if !is_write(req.method()) || !path.starts_with("/api/") || is_exempt(path) {
+    if is_safe(req.method()) || !path.starts_with("/api/") || is_exempt(path) {
         return next.run(req).await;
     }
     let maintenance = match settings::current(&state).await {
@@ -80,7 +80,9 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     let caller =
         <AuthUser as OptionalFromRequestParts<AppState>>::from_request_parts(&mut parts, &state)
             .await;
-    if matches!(caller, Ok(Some(ref u)) if u.is_admin) {
+    // The same test as `AdminUser`: an administrator, and for API tokens the
+    // `admin` scope.
+    if matches!(caller, Ok(Some(ref u)) if u.is_admin && u.has_scope("admin")) {
         return next.run(Request::from_parts(parts, body)).await;
     }
     unavailable(&maintenance)
@@ -96,7 +98,6 @@ mod tests {
         assert!(is_exempt("/api/v1/auth/ldap/x/login"));
         assert!(!is_exempt("/api/v1/auth/signup"));
         assert!(!is_exempt("/api/v1/users"));
-        assert!(!is_write(&Method::GET) && is_write(&Method::DELETE));
 
         let mut m = Maintenance::default();
         assert_eq!(retry_after(&m), DEFAULT_RETRY_AFTER_SECS);

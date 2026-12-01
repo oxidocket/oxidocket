@@ -69,6 +69,8 @@ pub struct Facts {
     pub failed_migrations: Vec<i64>,
     pub maintenance: bool,
     pub signup_open_to_anyone: bool,
+    /// Stored settings that could not be used (`key: reason`).
+    pub settings_problems: Vec<String>,
 }
 
 /// Queue waits above these are suspicious / alarming.
@@ -165,19 +167,31 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             f.expired_leases
         ));
     }
-    if !f.unhandled_kinds.is_empty() {
-        job_problems.push(format!(
-            "no handler is registered for queued kind(s) {}",
-            f.unhandled_kinds.join(", ")
-        ));
-    }
     out.push(if job_problems.is_empty() {
         check("jobs_stuck", "Background jobs flowing", Ok, "The job queue is moving.", "operations.md#metrics")
     } else {
-        let status = if age >= STUCK_FAIL_SECS || !f.unhandled_kinds.is_empty() { Fail } else { Warn };
+        let status = if age >= STUCK_FAIL_SECS { Fail } else { Warn };
         check("jobs_stuck", "Background jobs flowing", status,
             format!("{}. Check that pods are running workers (OXIDOCKET_WORKERS) and see Administration > Jobs.", capitalize(&job_problems.join("; "))),
             "operations.md#metrics")
+    });
+
+    out.push(if f.unhandled_kinds.is_empty() {
+        check("jobs_unhandled", "Every queued job can run", Ok,
+            "This release has a handler for every queued kind of job.", "operations.md#administration")
+    } else {
+        check("jobs_unhandled", "Every queued job can run", Fail,
+            format!("No handler in this release for queued job kind(s) {}; they will fail. Deploy a release that provides them (then retry any that failed), or cancel those queued jobs in Administration > Jobs.", f.unhandled_kinds.join(", ")),
+            "operations.md#administration")
+    });
+
+    out.push(if f.settings_problems.is_empty() {
+        check("settings_readable", "Stored settings are valid", Ok,
+            "Every stored instance setting is readable and valid.", "operations.md#administration")
+    } else {
+        check("settings_readable", "Stored settings are valid", Warn,
+            format!("Some stored settings could not be used and act as their defaults: {}. They were written by a newer release or edited outside the API. Set them again in the instance settings.", f.settings_problems.join("; ")),
+            "operations.md#administration")
     });
 
     out.push(if f.failed_jobs_24h > 0 {
@@ -251,6 +265,7 @@ mod tests {
             failed_migrations: vec![],
             maintenance: false,
             signup_open_to_anyone: false,
+            settings_problems: vec![],
         }
     }
 
@@ -295,6 +310,18 @@ mod tests {
         assert_eq!(status(&f, "jobs_stuck"), Status::Warn);
         f.oldest_queued_secs = 4000.0;
         assert_eq!(status(&f, "jobs_stuck"), Status::Fail);
+
+        f.unhandled_kinds = vec!["orphan.kind".into()];
+        assert_eq!(status(&f, "jobs_unhandled"), Status::Fail);
+        let hint = &checks(&f)
+            .into_iter()
+            .find(|c| c.id == "jobs_unhandled")
+            .unwrap()
+            .hint;
+        assert!(hint.contains("Deploy a release") && !hint.contains("OXIDOCKET_WORKERS"));
+
+        f.settings_problems = vec!["default_theme: must be one of dark, light, system".into()];
+        assert_eq!(status(&f, "settings_readable"), Status::Warn);
 
         f.unknown_migrations = vec![900];
         assert_eq!(status(&f, "migrations"), Status::Warn);

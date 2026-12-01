@@ -3,6 +3,7 @@
 //! doctor, and session administration.
 
 mod common;
+mod work_support;
 
 use std::time::Duration;
 
@@ -261,8 +262,21 @@ async fn settings_updates_are_validated_audited_and_diffed(pool: PgPool) {
     )
     .await;
     bad.assert_status(422);
-    // Type errors are reported first; value checks run once shapes are right.
-    assert_eq!(error_fields(&bad), ["default_theme", "wat"]);
+    // Type and value errors are reported together, in plain words.
+    assert_eq!(
+        error_fields(&bad),
+        [
+            "default_theme",
+            "instance_name",
+            "logo_url",
+            "session_ttl_hours",
+            "wat"
+        ]
+    );
+    assert_eq!(
+        bad.json["errors"]["default_theme"],
+        json!(["must be one of dark, light, system"])
+    );
     let bad = patch_settings(
         &app,
         &root,
@@ -765,7 +779,7 @@ async fn audit_log_browser_filters_resolves_actors_and_paginates(pool: PgPool) {
     );
     assert_eq!(items[1]["action"], "auth.login_failed");
     assert!(items[1]["actor"].is_null());
-    assert_eq!(items[1]["summary"], "Someone failed to sign in");
+    assert_eq!(items[1]["summary"], "Someone failed to sign in as alice");
 
     // Filters: actor (by id or username), action prefix, target, time range.
     let by_id = get(&format!("?actor={}", alice.id)).await;
@@ -1271,7 +1285,8 @@ async fn doctor_flags_configuration_problems_with_hints(pool: PgPool) {
     let m = check(r, "migrations");
     assert_eq!(m["status"], "warn");
     assert!(m["hint"].as_str().unwrap().contains("99999999"));
-    let j = check(r, "jobs_stuck");
+    assert_eq!(check(r, "jobs_stuck")["status"], "fail", "waited 2 hours");
+    let j = check(r, "jobs_unhandled");
     assert_eq!(j["status"], "fail");
     assert!(j["hint"].as_str().unwrap().contains("orphan.kind"));
     assert_eq!(check(r, "maintenance_mode")["status"], "warn");
@@ -1426,4 +1441,381 @@ async fn admins_list_and_revoke_sessions_across_users(pool: PgPool) {
     let everywhere = audit_rows(&app, "user.sessions_revoke").await;
     assert_eq!(everywhere.len(), 2);
     assert_eq!(everywhere[0]["sessions_revoked"], 2);
+}
+
+// ---------------------------------------------------------------------------
+// Round 2: concurrency, project defaults, scopes, resilience, facets, SSE
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn concurrent_settings_edits_cannot_silently_overwrite_each_other(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let one = app.admin("one").await;
+    let two = app.admin("two").await;
+    patch_settings(
+        &app,
+        &one,
+        json!({ "banner": { "message": "Deploy at 5pm", "severity": "info" } }),
+    )
+    .await
+    .assert_status(200);
+    let base = app.get("/api/v1/admin/settings").token(&one).send().await;
+    let version = base.json["version"].as_i64().unwrap();
+    assert_eq!(base.header("etag"), Some(format!("\"{version}\"").as_str()));
+    let banner = base.json["banner"].clone();
+
+    // One fixes the message, starting from `version`.
+    let mut fixed = banner.clone();
+    fixed["message"] = json!("Deploy at 6pm");
+    let res = app
+        .patch("/api/v1/admin/settings")
+        .token(&one)
+        .header("if-match", &format!("\"{version}\""))
+        .json(json!({ "banner": fixed }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.header("etag"),
+        Some(format!("\"{}\"", version + 1).as_str())
+    );
+
+    // Two edits a stale form: both precondition styles are refused, with the
+    // current document so the console can show what changed.
+    let mut stale = banner.clone();
+    stale["severity"] = json!("critical");
+    let by_body = patch_settings(
+        &app,
+        &two,
+        json!({ "banner": stale, "expected_version": version }),
+    )
+    .await;
+    by_body.assert_status(409);
+    assert_eq!(
+        by_body.header("content-type"),
+        Some("application/problem+json")
+    );
+    assert_eq!(by_body.json["type"], "version_conflict");
+    assert_eq!(
+        by_body.json["current"]["banner"]["message"],
+        "Deploy at 6pm"
+    );
+    assert_eq!(by_body.json["current"]["version"], version + 1);
+    assert_eq!(
+        by_body.header("etag"),
+        Some(format!("\"{}\"", version + 1).as_str())
+    );
+    let by_header = app
+        .patch("/api/v1/admin/settings")
+        .token(&two)
+        .header("if-match", &format!("W/\"{version}\""))
+        .json(json!({ "banner": stale }))
+        .send()
+        .await;
+    by_header.assert_status(409);
+    assert_eq!(audit_rows(&app, "instance.settings_update").await.len(), 2);
+
+    // Malformed preconditions.
+    app.patch("/api/v1/admin/settings")
+        .token(&two)
+        .header("if-match", "yesterday")
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(400);
+    let bad = patch_settings(&app, &two, json!({ "expected_version": "3" })).await;
+    bad.assert_status(422);
+    assert_eq!(error_fields(&bad), ["expected_version"]);
+
+    // With the current version (or `*`), Two's edit applies on top of One's.
+    let mut merged = by_body.json["current"]["banner"].clone();
+    merged["severity"] = json!("critical");
+    let res = app
+        .patch("/api/v1/admin/settings")
+        .token(&two)
+        .header("if-match", &format!("\"{}\"", version + 1))
+        .json(json!({ "banner": merged }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["banner"]["message"], "Deploy at 6pm");
+    assert_eq!(res.json["banner"]["severity"], "critical");
+    app.patch("/api/v1/admin/settings")
+        .token(&two)
+        .header("if-match", "*")
+        .json(json!({ "instance_name": "Any version" }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn new_projects_use_the_instance_default_visibility(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let create = |key: &str, visibility: Option<&str>| {
+        let mut body = json!({ "key": key, "name": key });
+        if let Some(v) = visibility {
+            body["visibility"] = json!(v);
+        }
+        app.post("/api/v1/projects").token(&alice).json(body).send()
+    };
+    let res = create("ONE", None).await;
+    res.assert_status(201);
+    assert_eq!(res.json["visibility"], "private");
+    let info = app.get("/api/v1/instance").send().await;
+    assert_eq!(info.json["default_project_visibility"], "private");
+
+    patch_settings(
+        &app,
+        &root,
+        json!({ "default_project_visibility": "internal" }),
+    )
+    .await
+    .assert_status(200);
+    let info = app.get("/api/v1/instance").send().await;
+    assert_eq!(info.json["default_project_visibility"], "internal");
+    let res = create("TWO", None).await;
+    res.assert_status(201);
+    assert_eq!(res.json["visibility"], "internal");
+    let res = create("THREE", Some("private")).await;
+    res.assert_status(201);
+    assert_eq!(res.json["visibility"], "private", "an explicit choice wins");
+    create("FOUR", Some("public")).await.assert_status(422);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn maintenance_exempts_only_admin_scoped_credentials(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let write_only = scoped_admin(&app, "wo", &["write"]).await;
+    let full = scoped_admin(&app, "full", &["write", "admin"]).await;
+    patch_settings(&app, &root, json!({ "maintenance": { "enabled": true } }))
+        .await
+        .assert_status(200);
+    let res = app
+        .patch("/api/v1/me")
+        .token(&write_only)
+        .json(json!({ "display_name": "Edited" }))
+        .send()
+        .await;
+    res.assert_status(503);
+    assert_eq!(res.json["type"], "maintenance");
+    app.patch("/api/v1/me")
+        .token(&full)
+        .json(json!({ "display_name": "Edited" }))
+        .send()
+        .await
+        .assert_status(200);
+    // An administrator's browser session is full access.
+    let cookie = app.session(&write_only).await;
+    app.patch("/api/v1/me")
+        .session(&cookie)
+        .json(json!({ "display_name": "Edited" }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn settings_are_served_stale_when_the_database_cannot_be_read(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    patch_settings(
+        &app,
+        &root,
+        json!({ "instance_name": "Cached", "maintenance": { "enabled": true } }),
+    )
+    .await
+    .assert_status(200);
+    sqlx::query("ALTER TABLE instance_settings RENAME TO instance_settings_away")
+        .execute(app.db())
+        .await
+        .unwrap();
+    // Invalidate, so the next read must go to the (failing) database.
+    app.state
+        .events
+        .deliver_local(Event::new(TOPIC, UPDATED, json!({})));
+    let res = app.get("/api/v1/instance").send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["name"], "Cached");
+    // Maintenance stays in force rather than failing open.
+    app.patch("/api/v1/me")
+        .token(&alice)
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(503);
+    sqlx::query("ALTER TABLE instance_settings_away RENAME TO instance_settings")
+        .execute(app.db())
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unreadable_stored_settings_are_reported_by_the_doctor(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    sqlx::query(
+        "UPDATE instance_settings SET settings =
+           '{\"default_theme\": \"neon\", \"session_ttl_hours\": -5, \"instance_name\": \"Fine\"}'",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let info = app.get("/api/v1/instance").send().await;
+    assert_eq!(info.json["name"], "Fine");
+    assert_eq!(
+        info.json["default_theme"], "dark",
+        "falls back to the default"
+    );
+    let res = app
+        .get("/api/v1/admin/system/health-checks")
+        .token(&root)
+        .send()
+        .await;
+    let c = check(&res.json, "settings_readable");
+    assert_eq!(c["status"], "warn");
+    let hint = c["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("default_theme") && hint.contains("session_ttl_hours"),
+        "{hint}"
+    );
+    // Saving them again clears the warning.
+    patch_settings(
+        &app,
+        &root,
+        json!({ "default_theme": "dark", "session_ttl_hours": null }),
+    )
+    .await
+    .assert_status(200);
+    let res = app
+        .get("/api/v1/admin/system/health-checks")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(check(&res.json, "settings_readable")["status"], "ok");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn signup_domains_support_idna_and_subdomain_rules(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bad = patch_settings(
+        &app,
+        &root,
+        json!({ "signup": { "mode": "domains", "allowed_domains": ["10.0.0.1", "acme.123"] } }),
+    )
+    .await;
+    bad.assert_status(422);
+    assert_eq!(error_fields(&bad), ["signup.allowed_domains"]);
+    let res = patch_settings(
+        &app,
+        &root,
+        json!({ "signup": { "mode": "domains", "allowed_domains": ["Bücher.Example", "*.Corp.Test"] } }),
+    )
+    .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json["signup"]["allowed_domains"],
+        json!(["*.corp.test", "xn--bcher-kva.example"])
+    );
+    signup(&app, "reader", Some("r@bücher.example"))
+        .await
+        .assert_status(201);
+    signup(&app, "dev", Some("d@eu.corp.test"))
+        .await
+        .assert_status(201);
+    signup(&app, "apex", Some("a@corp.test"))
+        .await
+        .assert_status(422);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn audit_facets_and_summaries_name_the_target(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bob = app.user("bob").await;
+    login(&app, "bob").await.assert_status(200);
+    login(&app, "bob").await.assert_status(200);
+    app.delete(&format!("/api/v1/admin/users/{}/sessions", bob.id))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+
+    let res = app
+        .get("/api/v1/admin/audit/facets")
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json["actions"][0],
+        json!({ "value": "auth.login", "count": 2 })
+    );
+    assert!(
+        res.json["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["value"] == "user.sessions_revoke")
+    );
+    assert_eq!(
+        res.json["target_types"],
+        json!([{ "value": "user", "count": 3 }])
+    );
+    app.get("/api/v1/admin/audit/facets")
+        .token(&bob)
+        .send()
+        .await
+        .assert_status(403);
+
+    let log = app
+        .get("/api/v1/admin/audit?action=user.")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        log.json["items"][0]["summary"],
+        "root signed bob out everywhere"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn instance_changes_can_be_followed_over_sse(pool: PgPool) {
+    let app = TestApp::new(pool);
+    work_support::listen(&app).await;
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let (status, mut sse, _) = work_support::open(&app, Some(&alice), "instance").await;
+    assert_eq!(status, 200);
+    assert_eq!(sse.next().await.0, "ready");
+    patch_settings(
+        &app,
+        &root,
+        json!({ "banner": { "message": "Hi", "severity": "info" } }),
+    )
+    .await
+    .assert_status(200);
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "settings.updated");
+    assert_eq!(ev["topic"], "instance");
+    assert_eq!(ev["data"]["version"], 1);
+    // Anonymous callers cannot open streams.
+    let (status, _, _) = work_support::open(&app, None, "instance").await;
+    assert_eq!(status, 401);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn writes_document_maintenance_in_openapi(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let doc = app.get("/api/v1/openapi.json").send().await.json;
+    let patch = &doc["paths"]["/api/v1/admin/settings"]["patch"]["responses"]["503"];
+    assert!(patch["headers"]["Retry-After"].is_object(), "{patch}");
+    assert!(doc["paths"]["/api/v1/projects"]["post"]["responses"]["503"].is_object());
+    assert!(doc["paths"]["/api/v1/admin/settings"]["get"]["responses"]["503"].is_null());
+    assert!(doc["paths"]["/api/v1/auth/login"]["post"]["responses"]["503"].is_null());
 }

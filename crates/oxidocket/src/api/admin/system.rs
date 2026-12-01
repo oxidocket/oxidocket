@@ -273,9 +273,16 @@ async fn bootstrap_state(state: &AppState) -> ApiResult<Bootstrap> {
     )
     .fetch_optional(&state.db)
     .await?;
-    let still = match hash.flatten() {
-        Some(h) => password::verify(pw, h).await,
-        None => false,
+    let Some(hash) = hash.flatten() else {
+        return Ok(Bootstrap::Changed);
+    };
+    // Argon2 is slow on purpose: remember the verdict for this hash.
+    let still = if let Some(v) = state.instance.bootstrap_verdict(&hash) {
+        v
+    } else {
+        let v = password::verify(pw, hash.clone()).await;
+        state.instance.remember_bootstrap_verdict(hash, v);
+        v
     };
     Ok(if still {
         Bootstrap::StillInUse
@@ -322,7 +329,8 @@ async fn health_checks(
         .map(|k| k.kind.clone())
         .collect();
     let m = migrations(db).await?;
-    let current = settings::current(&state).await?;
+    // Read the database: the doctor must not judge a stale copy.
+    let current = settings::load(db, false).await?;
     let signup = current.settings.effective_signup(state.config.allow_signup);
     let recent = state
         .instance
@@ -354,6 +362,11 @@ async fn health_checks(
             .collect(),
         maintenance: current.settings.maintenance.enabled,
         signup_open_to_anyone: signup.enabled && signup.mode == SignupMode::Open,
+        settings_problems: current
+            .problems
+            .iter()
+            .map(|(k, why)| format!("{k}: {why}"))
+            .collect(),
     };
     let mut checks = doctor::checks(&facts);
     // Worst first; stable within a status.

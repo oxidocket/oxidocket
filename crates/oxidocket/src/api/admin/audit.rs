@@ -144,7 +144,8 @@ async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> Ap
         "SELECT id, at, actor_id, action, target_type, target_id, project_id, data
            FROM audit_log
           WHERE ($1::uuid IS NULL OR actor_id = $1)
-            AND ($2::text IS NULL OR starts_with(action, $2))
+            AND ($2::text IS NULL OR (action ~>=~ $2 AND ($10::text IS NULL OR action ~<~ $10)
+                                      AND starts_with(action, $2)))
             AND ($3::text IS NULL OR target_type = $3)
             AND ($4::text IS NULL OR target_id = $4)
             AND ($5::uuid IS NULL OR project_id = $5)
@@ -163,13 +164,42 @@ async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> Ap
     .bind(f.to)
     .bind(before)
     .bind(limit)
+    .bind(f.action.as_deref().and_then(prefix_upper_bound))
     .fetch_all(db)
     .await?)
 }
 
-/// Resolve actors in one query and build API entries.
+/// The smallest string greater than every string starting with `prefix`,
+/// so a prefix filter is a range scan on the `text_pattern_ops` index
+/// (byte order, which for UTF-8 is code point order).
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    let last = chars.pop()?;
+    let next = (u32::from(last) + 1..=0x0010_FFFF).find_map(char::from_u32)?;
+    chars.push(next);
+    Some(chars.into_iter().collect())
+}
+
+/// The user an entry is about: its target when that is a user, else the
+/// `user_id` in its data (e.g. whose session was revoked).
+fn subject_id(r: &Row) -> Option<Uuid> {
+    if r.target_type == "user" {
+        r.target_id.parse().ok()
+    } else {
+        r.data
+            .get("user_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+    }
+}
+
+/// Resolve actors and subjects in one query and build API entries.
 async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
-    let mut ids: Vec<Uuid> = rows.iter().filter_map(|r| r.actor_id).collect();
+    let mut ids: Vec<Uuid> = rows
+        .iter()
+        .flat_map(|r| [r.actor_id, subject_id(r)])
+        .flatten()
+        .collect();
     ids.sort_unstable();
     ids.dedup();
     let refs = users::refs_by_ids(db, &ids).await?;
@@ -177,13 +207,15 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
         .into_iter()
         .map(|r| {
             let actor = r.actor_id.and_then(|id| refs.get(&id).cloned());
-            let own = r.actor_id.is_some_and(|a| a.to_string() == r.target_id);
-            let action = if own && r.action == "user.update" {
-                "user.update_self"
-            } else {
-                &r.action
-            };
-            let summary = summarize(actor.as_ref(), action, &r.data);
+            let subject_id = subject_id(&r);
+            let subject = subject_id.and_then(|id| refs.get(&id));
+            let summary = summarize(&Summary {
+                actor: actor.as_ref(),
+                subject: subject.map(|u| u.username.as_str()),
+                about_self: subject_id.is_some() && subject_id == r.actor_id,
+                action: &r.action,
+                data: &r.data,
+            });
             AuditEntry {
                 id: r.id,
                 at: r.at,
@@ -200,37 +232,60 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
         .collect())
 }
 
-/// Verb phrases for known actions; unknown actions fall back to their name.
-fn describe(action: &str) -> Option<&'static str> {
+/// Verb phrases for known actions. `{user}` is the entry's subject and
+/// `{kind}` a job kind. Unknown actions fall back to their name.
+fn describe(action: &str, about_self: bool) -> Option<&'static str> {
     Some(match action {
         "auth.login" => "signed in",
-        "auth.login_failed" => "failed to sign in",
+        "auth.login_failed" => "failed to sign in as {user}",
         "auth.logout" => "signed out",
         "auth.session_revoke" => "revoked one of their sessions",
         "user.signup" => "signed up",
-        "user.create" => "created a user",
-        "user.update" => "updated a user",
-        "user.update_self" => "updated their profile",
-        "user.password_reset" => "reset a user's password",
+        "user.create" => "created {user}",
+        "user.update" if about_self => "updated their profile",
+        "user.update" => "updated {user}",
+        "user.password_reset" => "reset {user}'s password",
         "user.password_change" => "changed their password",
-        "user.unlock" => "unlocked a user",
-        "user.sessions_revoke" => "signed a user out everywhere",
-        "session.revoke" => "revoked a user's session",
+        "user.password_change_failed" => "entered a wrong current password",
+        "user.unlock" => "unlocked {user}",
+        "user.sessions_revoke" if about_self => "signed out everywhere",
+        "user.sessions_revoke" => "signed {user} out everywhere",
+        "session.revoke" => "revoked a session of {user}",
         "token.create" => "created an API token",
         "token.revoke" => "revoked an API token",
         "token.revoke_all" => "revoked all their API tokens",
-        "user.password_change_failed" => "entered a wrong current password",
         "instance.settings_update" => "changed instance settings",
         "audit.export" => "exported the audit log",
-        "job.retry" => "retried a job",
-        "job.cancel" => "cancelled a job",
+        "job.retry" => "retried a job ({kind})",
+        "job.cancel" => "cancelled a job ({kind})",
         _ => return None,
     })
 }
 
-fn summarize(actor: Option<&UserRef>, action: &str, data: &Value) -> String {
+struct Summary<'a> {
+    actor: Option<&'a UserRef>,
+    /// Username of the user the entry is about, if resolvable.
+    subject: Option<&'a str>,
+    about_self: bool,
+    action: &'a str,
+    data: &'a Value,
+}
+
+fn summarize(s: &Summary<'_>) -> String {
+    let (actor, action, data) = (s.actor, s.action, s.data);
     let who = actor.map_or("Someone", |a| a.username.as_str());
-    let what = describe(action).map_or_else(|| format!("performed {action}"), str::to_owned);
+    let what = describe(action, s.about_self).map_or_else(
+        || format!("performed {action}"),
+        |t| {
+            t.replace("{user}", s.subject.unwrap_or("an unknown account"))
+                .replace(
+                    "{kind}",
+                    data.get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown kind"),
+                )
+        },
+    );
     let detail = data
         .get("changes")
         .and_then(Value::as_object)
@@ -293,10 +348,16 @@ pub struct ExportParams {
 const CSV_HEADER: &str =
     "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data\r\n";
 
-/// One CSV cell: always quoted, quotes doubled, and a leading `= + - @`
-/// (or tab/CR) neutralised so spreadsheets do not evaluate it as a formula.
+/// Leading characters that make spreadsheets evaluate a cell as a formula,
+/// including the full-width forms some of them normalise.
+const FORMULA_STARTS: [char; 11] = [
+    '=', '+', '-', '@', '\t', '\r', '\n', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
+];
+
+/// One CSV cell: always quoted, quotes doubled, and a leading formula
+/// character neutralised with `'`.
 fn csv_cell(s: &str) -> String {
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let guarded = if s.starts_with(FORMULA_STARTS) {
         format!("'{s}")
     } else {
         s.to_owned()
@@ -417,7 +478,53 @@ async fn export_audit(
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_audit))
+        .routes(routes!(audit_facets))
         .routes(routes!(export_audit))
+}
+
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct Facet {
+    pub value: String,
+    pub count: i64,
+}
+
+/// Values to offer in the audit filters, most frequent first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditFacets {
+    pub actions: Vec<Facet>,
+    pub target_types: Vec<Facet>,
+}
+
+/// Distinct actions and target types in the audit log, with counts, for the
+/// console's filter dropdowns.
+#[utoipa::path(
+    get, path = "/admin/audit/facets", tag = "admin", operation_id = "getAuditFacets",
+    responses(
+        (status = 200, body = AuditFacets),
+        (status = 401, body = Problem), (status = 403, body = Problem),
+    )
+)]
+async fn audit_facets(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> ApiResult<Json<AuditFacets>> {
+    // Both columns are indexed, so these are index-only scans.
+    let actions = sqlx::query_as(
+        "SELECT action AS value, count(*) AS count FROM audit_log
+          GROUP BY action ORDER BY count(*) DESC, action",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let target_types = sqlx::query_as(
+        "SELECT target_type AS value, count(*) AS count FROM audit_log
+          GROUP BY target_type ORDER BY count(*) DESC, target_type",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(AuditFacets {
+        actions,
+        target_types,
+    }))
 }
 
 #[cfg(test)]
@@ -428,32 +535,99 @@ mod tests {
     fn csv_cells_are_quoted_and_formula_safe() {
         assert_eq!(csv_cell("plain"), "\"plain\"");
         assert_eq!(csv_cell("a\"b,c"), "\"a\"\"b,c\"");
-        assert_eq!(csv_cell("=HYPERLINK(1)"), "\"'=HYPERLINK(1)\"");
-        assert_eq!(csv_cell("-1+1"), "\"'-1+1\"");
+        for formula in [
+            "=HYPERLINK(1)",
+            "-1+1",
+            "+1",
+            "@SUM(A1)",
+            "\tx",
+            "\rx",
+            "\nx",
+            "＝1+1",
+            "＋1",
+            "－1",
+            "＠x",
+        ] {
+            assert_eq!(csv_cell(formula), format!("\"'{formula}\""), "{formula:?}");
+        }
     }
 
     #[test]
-    fn summaries_are_human() {
+    fn prefix_bounds() {
+        assert_eq!(prefix_upper_bound("auth."), Some("auth/".into()));
+        assert_eq!(prefix_upper_bound("user"), Some("uses".into()));
+        assert_eq!(prefix_upper_bound("\u{D7FF}"), Some("\u{E000}".into()));
+        assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
+        assert_eq!(prefix_upper_bound(""), None);
+    }
+
+    #[test]
+    fn summaries_name_who_and_whom() {
         let alice = UserRef {
             id: Uuid::nil(),
             username: "alice".into(),
             display_name: "Alice".into(),
             avatar_url: None,
         };
+        let say = |actor, subject, about_self, action, data: Value| {
+            summarize(&Summary {
+                actor,
+                subject,
+                about_self,
+                action,
+                data: &data,
+            })
+        };
         assert_eq!(
-            summarize(
+            say(
                 Some(&alice),
+                None,
+                false,
                 "instance.settings_update",
-                &json!({"changes": {"banner": {}, "logo_url": {}}})
+                json!({"changes": {"banner": {}, "logo_url": {}}})
             ),
             "alice changed instance settings (banner, logo_url)"
         );
         assert_eq!(
-            summarize(None, "auth.login_failed", &json!({})),
-            "Someone failed to sign in"
+            say(
+                Some(&alice),
+                Some("bob"),
+                false,
+                "user.sessions_revoke",
+                json!({})
+            ),
+            "alice signed bob out everywhere"
         );
         assert_eq!(
-            summarize(Some(&alice), "widget.frob", &json!({})),
+            say(
+                Some(&alice),
+                Some("alice"),
+                true,
+                "user.update",
+                json!({"changes": {"display_name": 1}})
+            ),
+            "alice updated their profile (display_name)"
+        );
+        assert_eq!(
+            say(None, Some("bob"), false, "auth.login_failed", json!({})),
+            "Someone failed to sign in as bob"
+        );
+        assert_eq!(
+            say(None, None, false, "auth.login_failed", json!({})),
+            "Someone failed to sign in as an unknown account"
+        );
+        assert_eq!(
+            say(
+                Some(&alice),
+                None,
+                false,
+                "job.retry",
+                json!({"kind": "export.project"})
+            ),
+            "alice retried a job (export.project)"
+        );
+        assert_eq!(
+            say(Some(&alice), None, false, "widget.frob", json!({})),
             "alice performed widget.frob"
         );
     }

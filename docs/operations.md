@@ -257,8 +257,11 @@ Compose: `podman compose -f deploy/compose.yaml up -d --build`.
 ## Administration
 
 Administrators manage the running instance through `/api/v1/admin/*`
-(admin accounts only; API tokens need both the `write` and `admin` scopes
-to change anything, and `admin` to read).
+(admin accounts only; an API token needs the `admin` scope, which
+`POST /me/tokens` grants together with `read` and `write`). Settings edits
+carry optimistic concurrency: send the `ETag` from `GET /admin/settings`
+back as `If-Match`, and a `409` with the current document means someone
+else saved first.
 
 **Instance settings** (`GET/PATCH /admin/settings`) live in the database
 and take effect on every pod within seconds, without a redeploy: instance
