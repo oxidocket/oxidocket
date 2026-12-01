@@ -11,13 +11,22 @@ export const DEFAULT_NAME = 'OxiDocket';
 // The last name we saw, so the tab title and brand are right from the first
 // frame instead of flipping from the default once GET /instance returns.
 const NAME_KEY = 'oxidocket.instanceName';
-function cachedName() {
+function storedName() {
   try {
-    return localStorage.getItem(NAME_KEY) || DEFAULT_NAME;
+    return localStorage.getItem(NAME_KEY) || null;
   } catch {
-    return DEFAULT_NAME;
+    return null;
   }
 }
+const cachedName = () => storedName() ?? DEFAULT_NAME;
+const HAD_CACHED_NAME = storedName() !== null;
+
+/**
+ * The instance status as far as the tab title cares: a cached name counts as
+ * known, so titles are written at once instead of after GET /instance (a
+ * rename is rare and corrects itself when the answer arrives).
+ */
+export const titleNameStatus = () => (HAD_CACHED_NAME ? 'ready' : instance.status);
 
 export const instance = $state({
   /** @type {'idle'|'loading'|'ready'|'error'} */ status: 'idle',

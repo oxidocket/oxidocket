@@ -71,6 +71,7 @@
     issueUi.contextProject = meta.key;
     page.project = project?.name ?? '';
     page.title = board?.name ?? '';
+    page.missing = meta.status === 'missing';
   });
 
   // `/boards` alone: open the last board used here, or the first.

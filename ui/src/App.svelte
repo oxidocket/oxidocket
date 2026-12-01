@@ -8,7 +8,8 @@
   import Button from './components/Button.svelte';
   import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
   import { session, loadSession } from './state/session.svelte.js';
-  import { instance, loadInstance } from './state/instance.svelte.js';
+  import { instance, loadInstance, titleNameStatus } from './state/instance.svelte.js';
+  import { rememberTitle } from './lib/tabTitle.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { boundCommands } from './state/commands.js';
@@ -54,13 +55,17 @@
   // One writer for the tab title, and only once it is final (see titlePlan):
   // no "OxiDocket" -> instance name or key -> project name flips. Nothing is
   // written before the instance name is known; pages that never report their
-  // name (a missing project) get the interim title after a moment.
+  // name (a failed load) get the interim title after a moment. Final titles
+  // are remembered per path, so a reload starts with them (theme-boot.js).
   let titleTimer;
   $effect(() => {
     const title = documentTitle(crumbsFor(nav, page), instance.name);
     clearTimeout(titleTimer);
-    const plan = titlePlan(nav, page, instance.status);
-    if (plan === 'write') document.title = title;
+    const plan = titlePlan(nav, page, titleNameStatus());
+    if (plan === 'write') {
+      document.title = title;
+      if (session.status === 'authed') rememberTitle(nav.path, title);
+    }
     else if (plan === 'fallback') titleTimer = setTimeout(() => (document.title = title), 2500);
   });
 

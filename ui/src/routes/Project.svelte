@@ -82,7 +82,9 @@
   $effect(() => registerCommands(boardCommands(meta.key, meta.boards, null, navigate)));
   $effect(() => {
     issueUi.contextProject = meta.key;
+    void nav.path; // the router clears page titles on every path change
     if (project) page.title = project.name;
+    page.missing = meta.status === 'missing';
   });
 
   // Build the list for the current filters. It loads at once, in parallel
