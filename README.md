@@ -42,12 +42,18 @@ OxiDocket is under active development; nothing is released yet.
 | Area | Status |
 |------|--------|
 | Platform: API framework, background jobs, deployment (image, Helm, Compose, metrics) | ready |
-| Local accounts, API tokens, issues and workflows | in progress |
-| LDAP, OIDC and SAML sign-in | in progress |
-| Boards, sprints and backlog | in progress |
-| Search and saved filters | in progress |
-| Import and export | in progress |
-| Command palette | in progress |
+| Local accounts, sessions, API tokens, user management | ready |
+| LDAP, OIDC and SAML sign-in (stateless flows, admin-only identity linking) | ready |
+| Projects, workflows, issues, comments, links, history, live updates (API) | ready |
+| Administration: live settings, maintenance mode, audit log, jobs console, health checks (API) | ready |
+| Web UI: design system, command palette, settings, API explorer | ready |
+| Web UI: issue screens, admin console | in review |
+| Boards, sprints, backlog and reports | in review |
+| Search (OQL) and saved filters | in review |
+| Import and export (incl. Jira) | in review |
+
+"Ready" means merged after independent validation; "in review" means built
+and going through validation rounds.
 
 ## Quick start
 
