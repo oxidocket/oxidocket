@@ -1,0 +1,192 @@
+{
+  "expand": "names,schema",
+  "startAt": 0,
+  "maxResults": 50,
+  "total": 6,
+  "names": {
+    "summary": "Summary",
+    "customfield_10014": "Epic Link",
+    "customfield_10016": "Story Points",
+    "customfield_10019": "Rank"
+  },
+  "issues": [
+    {
+      "id": "10001",
+      "key": "LEG-1",
+      "self": "https://legacy.atlassian.example/rest/api/2/issue/10001",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Payments revamp",
+        "description": "h2. Goal\nReplace the *old* gateway with the new one.\n* PCI scope review\n* Migrate stored cards\n** tokenise first\n{code:sql}\nSELECT * FROM cards;\n{code}",
+        "issuetype": { "id": "10000", "name": "Epic", "subtask": false, "hierarchyLevel": 1 },
+        "status": { "name": "In Progress", "statusCategory": { "key": "indeterminate", "name": "In Progress" } },
+        "priority": { "name": "High" },
+        "assignee": null,
+        "reporter": { "accountId": "5b10a2844c20165700ede21g", "emailAddress": "Alice@Corp.example", "displayName": "Alice Archer" },
+        "labels": ["payments"],
+        "created": "2024-01-10T09:00:00.000+0000",
+        "updated": "2024-03-01T12:30:00.000+0000",
+        "resolutiondate": null,
+        "duedate": null,
+        "issuelinks": [],
+        "comment": { "comments": [], "maxResults": 0, "total": 0, "startAt": 0 },
+        "customfield_10019": "0|i0000b:"
+      }
+    },
+    {
+      "id": "10002",
+      "key": "LEG-2",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Tokenise stored cards",
+        "description": "As a merchant I want cards tokenised so that we leave PCI scope.\n\nSee [the design doc|https://wiki.example/tokenise] and ask [~bob].",
+        "issuetype": { "id": "10001", "name": "Story", "subtask": false, "hierarchyLevel": 0 },
+        "status": { "name": "Done", "statusCategory": { "key": "done", "name": "Done" } },
+        "priority": { "name": "Critical" },
+        "assignee": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+        "reporter": { "accountId": "5b10a2844c20165700ede21g", "emailAddress": "Alice@Corp.example", "displayName": "Alice Archer" },
+        "labels": ["backend", "q3", "backend"],
+        "created": "2024-01-11T10:00:00.000+0000",
+        "updated": "2024-02-20T16:45:10.123+0000",
+        "resolutiondate": "2024-02-20T16:45:10.000+0000",
+        "duedate": "2024-02-28",
+        "customfield_10014": "LEG-1",
+        "customfield_10016": 5.0,
+        "customfield_10019": "0|i0000d:",
+        "issuelinks": [
+          { "id": "20001", "type": { "name": "Blocks", "inward": "is blocked by", "outward": "blocks" }, "outwardIssue": { "key": "LEG-3" } }
+        ],
+        "comment": {
+          "comments": [
+            {
+              "id": "30001",
+              "author": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+              "body": "Started on this. _Vault_ integration needs {{token_ttl}} set.",
+              "created": "2024-01-15T08:00:00.000+0000",
+              "updated": "2024-01-15T08:05:00.000+0000"
+            },
+            {
+              "id": "30002",
+              "author": { "accountId": "5b10a2844c20165700ede21g", "emailAddress": "Alice@Corp.example", "displayName": "Alice Archer" },
+              "body": "bq. Ship it\n\nApproved -for real-.",
+              "created": "2024-02-20T16:40:00.000+0000",
+              "updated": "2024-02-20T16:40:00.000+0000"
+            }
+          ],
+          "maxResults": 2, "total": 2, "startAt": 0
+        }
+      },
+      "changelog": {
+        "startAt": 0, "maxResults": 2, "total": 2,
+        "histories": [
+          {
+            "id": "40001",
+            "author": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+            "created": "2024-01-15T08:00:00.000+0000",
+            "items": [ { "field": "status", "fieldtype": "jira", "fromString": "To Do", "toString": "In Progress" } ]
+          },
+          {
+            "id": "40002",
+            "author": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+            "created": "2024-02-20T16:45:10.000+0000",
+            "items": [
+              { "field": "status", "fieldtype": "jira", "fromString": "In Progress", "toString": "Done" },
+              { "field": "resolution", "fieldtype": "jira", "fromString": null, "toString": "Done" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "10003",
+      "key": "LEG-3",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Gateway times out on refunds",
+        "description": "||Env||Rate||\n|prod|3%|\n\nSteps:\n# refund\n# wait",
+        "issuetype": { "id": "10004", "name": "Bug", "subtask": false, "hierarchyLevel": 0 },
+        "status": { "name": "Open", "statusCategory": { "key": "new", "name": "To Do" } },
+        "priority": { "name": "Blocker" },
+        "assignee": null,
+        "reporter": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+        "labels": [],
+        "created": "2024-01-20T11:00:00.000+0000",
+        "updated": "2024-01-20T11:00:00.000+0000",
+        "customfield_10019": "0|i0000a:",
+        "issuelinks": [
+          { "id": "20001", "type": { "name": "Blocks", "inward": "is blocked by", "outward": "blocks" }, "inwardIssue": { "key": "LEG-2" } },
+          { "id": "20002", "type": { "name": "Relates", "inward": "relates to", "outward": "relates to" }, "outwardIssue": { "key": "LEG-4" } },
+          { "id": "20003", "type": { "name": "Cloners", "inward": "is cloned by", "outward": "clones" }, "outwardIssue": { "key": "OTHER-9" } }
+        ],
+        "comment": { "comments": [] }
+      }
+    },
+    {
+      "id": "10004",
+      "key": "LEG-4",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Update refund runbook",
+        "description": null,
+        "issuetype": { "id": "10002", "name": "Task", "subtask": false, "hierarchyLevel": 0 },
+        "status": { "name": "Selected for Development", "statusCategory": { "key": "new", "name": "To Do" } },
+        "priority": { "name": "Minor" },
+        "assignee": { "accountId": "70121:5e8c", "displayName": "Carol Danvers" },
+        "reporter": { "accountId": "5b10a2844c20165700ede21g", "emailAddress": "Alice@Corp.example", "displayName": "Alice Archer" },
+        "labels": ["docs"],
+        "created": "2024-01-21T11:00:00.000+0000",
+        "updated": "2024-01-22T11:00:00.000+0000",
+        "duedate": "2024-04-01",
+        "customfield_10019": "0|i0000c:",
+        "issuelinks": [
+          { "id": "20002", "type": { "name": "Relates", "inward": "relates to", "outward": "relates to" }, "inwardIssue": { "key": "LEG-3" } }
+        ],
+        "comment": { "comments": [] }
+      }
+    },
+    {
+      "id": "10005",
+      "key": "LEG-5",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Write migration script",
+        "description": "",
+        "issuetype": { "id": "10003", "name": "Sub-task", "subtask": true, "hierarchyLevel": -1 },
+        "parent": { "id": "10002", "key": "LEG-2" },
+        "status": { "name": "Done", "statusCategory": { "key": "done", "name": "Done" } },
+        "priority": { "name": "Medium" },
+        "assignee": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+        "reporter": { "accountId": "5b10ac8d82e05b22cc7d4ef5", "emailAddress": "bob@corp.example", "displayName": "Bob Builder" },
+        "labels": [],
+        "created": "2024-01-16T09:00:00.000+0000",
+        "updated": "2024-02-01T09:00:00.000+0000",
+        "resolutiondate": "2024-02-01T09:00:00.000+0000",
+        "customfield_10019": "0|i0000e:",
+        "issuelinks": [],
+        "comment": { "comments": [] }
+      }
+    },
+    {
+      "id": "10007",
+      "key": "LEG-7",
+      "fields": {
+        "project": { "id": "10000", "key": "LEG", "name": "Legacy Payments" },
+        "summary": "Duplicate runbook request",
+        "description": "Same as the other one.",
+        "issuetype": { "id": "10002", "name": "Task", "subtask": false, "hierarchyLevel": 0 },
+        "status": { "name": "Closed", "statusCategory": { "key": "done", "name": "Done" } },
+        "priority": { "name": "Trivial" },
+        "assignee": null,
+        "reporter": { "accountId": "70121:5e8c", "displayName": "Carol Danvers" },
+        "labels": [],
+        "created": "2024-01-25T11:00:00.000+0000",
+        "updated": "2024-01-26T11:00:00.000+0000",
+        "resolutiondate": "2024-01-26T11:00:00.000+0000",
+        "issuelinks": [
+          { "id": "20004", "type": { "name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates" }, "outwardIssue": { "key": "LEG-4" } }
+        ],
+        "comment": { "comments": [] }
+      }
+    }
+  ]
+}
