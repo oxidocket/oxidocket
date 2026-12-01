@@ -11,7 +11,7 @@
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused } from '../../state/instance.svelte.js';
 
-  const SOURCE = { local: 'OxiDocket account', ldap: 'Directory (LDAP)', oidc: 'Single sign-on (OIDC)', saml: 'Single sign-on (SAML)' };
+  const SOURCE = { local: 'Password sign-in', ldap: 'Directory (LDAP)', oidc: 'Single sign-on (OIDC)', saml: 'Single sign-on (SAML)' };
 
   const initial = () => ({ display_name: session.user?.display_name ?? '', email: session.user?.email ?? '', avatar_url: session.user?.avatar_url ?? '' });
   let form = $state(initial());

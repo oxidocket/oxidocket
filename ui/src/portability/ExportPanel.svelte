@@ -9,7 +9,7 @@
   import JobProgress from './JobProgress.svelte';
   import { api } from '../lib/api.js';
   import { formatDateTime } from '../lib/format.js';
-  import { recallExport, rememberExport, watchJob } from '../lib/portability/jobs.js';
+  import { localStore, recallExport, rememberExport, watchJob } from '../lib/portability/jobs.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
   import { errorText } from '../state/issues.svelte.js';
   import { session } from '../state/session.svelte.js';
@@ -31,19 +31,10 @@
   let starting = $state(false);
   let watcher = null;
 
-  // Reading `localStorage` itself throws where site data is blocked; the
-  // helpers treat a null store as nothing remembered.
-  const storage = () => {
-    try {
-      return localStorage;
-    } catch {
-      return null;
-    }
-  };
   let saved = null;
   const remember = (v) => {
     saved = v;
-    rememberExport(storage(), userId, storageKey, v);
+    rememberExport(localStore(), userId, storageKey, v);
   };
 
   // Start the browser download (the Download button does the same).
@@ -81,7 +72,7 @@
   $effect(() => {
     const [who, key] = [userId, storageKey];
     untrack(() => {
-      const last = recallExport(storage(), who, key);
+      const last = recallExport(localStore(), who, key);
       if (last) {
         saved = last;
         follow(last.job_id, last.download_url);

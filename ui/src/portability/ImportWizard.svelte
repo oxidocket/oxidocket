@@ -16,7 +16,7 @@
   import PlanReview from './PlanReview.svelte';
   import { api } from '../lib/api.js';
   import { watchJob } from '../lib/portability/jobs.js';
-  import { applyState, freshChoices, optionsFor, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
+  import { applyState, freshChoices, optionsFor, plainMessage, resultRows, sniffMismatch, uploadErrorText } from '../lib/portability/plan.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
@@ -271,7 +271,7 @@
   </ol>
 
   {#if step === 'upload'}
-    <h3 bind:this={heading} tabindex="-1">What are you importing?</h3>
+    <h4 bind:this={heading} tabindex="-1">What are you importing?</h4>
     <div class="kinds" role="radiogroup" aria-label="Kind of import">
       {#each KINDS as k (k.id)}
         <label class="kind" class:on={kind === k.id}>
@@ -304,7 +304,7 @@
       {/if}
     </div>
   {:else if step === 'review'}
-    <h3 bind:this={heading} tabindex="-1">Review the plan</h3>
+    <h4 bind:this={heading} tabindex="-1">Review the plan</h4>
     {#if loadError}
       <EmptyState compact icon="alert" title={loadError.status === 404 ? 'This upload is gone' : 'The plan didn’t load'}>
         {loadError.status === 404 ? 'It may have expired or been discarded. Upload the file again.' : errorText(loadError)}
@@ -327,18 +327,18 @@
       </div>
     {/if}
   {:else if step === 'applying'}
-    <h3 bind:this={heading} tabindex="-1">Importing</h3>
+    <h4 bind:this={heading} tabindex="-1">Importing</h4>
     <p class="muted">It runs in one transaction: everything is imported, or nothing. You can leave this page; the import continues.</p>
     <JobProgress {job} label="Import progress" />
   {:else if result}
-    <h3 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h3>
+    <h4 bind:this={heading} tabindex="-1"><Icon name="check-circle" size={18} /> Imported</h4>
     <dl class="result">
       {#each resultRows(result) as r (r.label)}
         <div><dt>{r.label}</dt><dd>{r.value}{#if r.hint}<span class="muted"> · {r.hint}</span>{/if}{#if r.detail}<ul class="names">{#each r.detail as d (d)}<li>{d}</li>{/each}</ul>{/if}</dd></div>
       {/each}
     </dl>
     {#if result.warnings?.length}
-      <ul class="notes">{#each result.warnings as w, i (i)}<li><Icon name="info" size={13} />{w.message}</li>{/each}</ul>
+      <ul class="notes">{#each result.warnings as w, i (i)}<li><Icon name="info" size={13} /><span>{plainMessage(w.message)}</span></li>{/each}</ul>
     {/if}
     <div class="actions">
       {#each result.projects ?? [] as p (p.id ?? p.key)}<Button href="/projects/{encodeURIComponent(p.key)}" icon="arrow-right">Open {p.key}</Button>{/each}
@@ -387,14 +387,14 @@
     background: var(--accent-soft);
     color: var(--accent-soft-text);
   }
-  h3 {
+  h4 {
     display: flex;
     align-items: center;
     gap: var(--space-2);
     margin: 0;
     font-size: var(--text-lg);
   }
-  h3:focus {
+  h4:focus {
     outline: none;
   }
   .kinds {

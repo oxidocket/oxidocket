@@ -246,6 +246,13 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
         "{banner}"
     );
     assert!(!banner.contains('{'), "no raw JSON: {banner}");
+    // Notes are for people: no API field names or "(s)" plurals.
+    for w in plan["warnings"].as_array().unwrap() {
+        let m = w["message"].as_str().unwrap();
+        for jargon in ["(s)", "is_admin", "local-login switch"] {
+            assert!(!m.contains(jargon), "{jargon} in {m}");
+        }
+    }
     assert_eq!(
         plan["settings_changes"]["instance_name"]["after"], "Acme",
         "{plan}"

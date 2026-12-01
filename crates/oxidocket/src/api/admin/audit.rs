@@ -138,10 +138,14 @@ pub struct AuditEntry {
     pub data: Value,
     /// Human-readable sentence, e.g. "alice deactivated bob".
     pub summary: String,
-    /// The target's display name (a board's or token's name, an issue key,
-    /// `Name (KEY)` for projects, a username), from its current row or what
-    /// the entry recorded. `null` when unknown, e.g. a deleted target.
+    /// The target's display name at the time (a board's or token's name, an
+    /// issue key, `Name (KEY)` for projects, a username): what the entry
+    /// recorded, else its current name. `null` when unknown, e.g. a deleted
+    /// target that recorded no name.
     pub target_name: Option<String>,
+    /// The target's name now, when it was renamed since (differs from
+    /// `target_name`).
+    pub target_current_name: Option<String>,
     /// Key of the project the entry belongs to, if it still exists.
     pub project_key: Option<String>,
 }
@@ -278,27 +282,49 @@ async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, S
     Ok(out)
 }
 
-/// What an entry recorded about its target, for targets that are gone.
-fn recorded_name(data: &Value) -> Option<String> {
+/// The target's name as the entry recorded it, in the same form as the
+/// current-name lookups (`Name (KEY)` for projects).
+fn recorded_name(target_type: &str, data: &Value) -> Option<String> {
+    let field = |k: &str| data.get(k).and_then(Value::as_str);
+    if target_type == "project" {
+        return Some(format!("{} ({})", field("name")?, field("key")?));
+    }
     ["name", "key", "username"]
-        .iter()
-        .find_map(|k| data.get(*k).and_then(Value::as_str))
+        .into_iter()
+        .find_map(field)
         .map(str::to_owned)
+}
+
+/// How much of an entry to resolve: everything for the browser, only
+/// actors for the export (it emits neither names nor summaries).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    Full,
+    ActorsOnly,
 }
 
 /// Resolve actors, subjects, targets and projects in a few queries and
 /// build API entries.
-async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
+async fn entries(db: &PgPool, rows: Vec<Row>, resolve: Resolve) -> ApiResult<Vec<AuditEntry>> {
+    let full = resolve == Resolve::Full;
     let mut ids: Vec<Uuid> = rows
         .iter()
-        .flat_map(|r| [r.actor_id, subject_id(r)])
+        .flat_map(|r| [r.actor_id, subject_id(r).filter(|_| full)])
         .flatten()
         .collect();
     ids.sort_unstable();
     ids.dedup();
     let refs = users::refs_by_ids(db, &ids).await?;
-    let names = target_names(db, &rows).await?;
-    let mut project_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.project_id).collect();
+    let names = if full {
+        target_names(db, &rows).await?
+    } else {
+        HashMap::new()
+    };
+    let mut project_ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|_| full)
+        .filter_map(|r| r.project_id)
+        .collect();
     project_ids.sort_unstable();
     project_ids.dedup();
     let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
@@ -317,14 +343,20 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
             let actor = r.actor_id.and_then(|id| refs.get(&id).cloned());
             let subject_id = subject_id(&r);
             let subject = subject_id.and_then(|id| refs.get(&id));
-            let target_name = if r.target_type == "user" {
+            let current = if r.target_type == "user" {
                 subject.map(|u| u.username.clone())
             } else {
                 names
                     .get(&(r.target_type.clone(), r.target_id.clone()))
                     .cloned()
-                    .or_else(|| recorded_name(&r.data))
             };
+            // History keeps the name at the time; a rename since is extra.
+            let recorded =
+                recorded_name(&r.target_type, &r.data).filter(|_| r.target_type != "user");
+            let target_current_name = current
+                .clone()
+                .filter(|c| recorded.as_ref().is_some_and(|n| n != c));
+            let target_name = recorded.or(current);
             let project_key = r.project_id.and_then(|id| keys.get(&id).cloned());
             let summary = audit_text::summarize(&audit_text::Context {
                 actor: actor.as_ref().map(|a| a.username.as_str()),
@@ -348,6 +380,7 @@ async fn entries(db: &PgPool, rows: Vec<Row>) -> ApiResult<Vec<AuditEntry>> {
                 data: r.data,
                 summary,
                 target_name,
+                target_current_name,
                 project_key,
             }
         })
@@ -379,7 +412,7 @@ async fn list_audit(
     .await?;
     let page_rows = Page::from_rows(rows, page.limit(), |r| r.id);
     Ok(Json(Page {
-        items: entries(&state.db, page_rows.items).await?,
+        items: entries(&state.db, page_rows.items, Resolve::Full).await?,
         next_cursor: page_rows.next_cursor,
     }))
 }
@@ -506,7 +539,7 @@ async fn export_audit(
             let Some(last) = rows.last().map(|r| r.id) else {
                 return Ok(None);
             };
-            let chunk = render(format, &entries(&db, rows).await?);
+            let chunk = render(format, &entries(&db, rows, Resolve::ActorsOnly).await?);
             Ok(Some((Bytes::from(chunk), (Some(last), finished))))
         }
     });

@@ -147,5 +147,10 @@
       gap: var(--space-1);
       padding: 0 var(--space-2) var(--space-2);
     }
+    /* Scrolling flex rows drop their end padding: a spacer keeps the last tab off the edge. */
+    ul::after {
+      content: '';
+      flex: 0 0 var(--space-2);
+    }
   }
 </style>

@@ -149,13 +149,17 @@ function fieldValue(f, path) {
   return JSON.stringify(path in map ? map[path] : f[path]);
 }
 
+/** A section switched off makes its fields' errors moot (nothing of it is saved). */
+const switchedOff = (path, f) => (path.startsWith('banner.') && !f.banner_on) || (path.startsWith('maintenance.') && path !== 'maintenance.enabled' && !f.maintenance.enabled);
+
 /**
  * The errors that still apply: a field's error goes away as soon as its
- * value differs from the one the server rejected (`atSave`).
+ * value differs from the one the server rejected (`atSave`), or its section
+ * is switched off.
  */
 export function currentErrors(byField, atSave, now) {
   if (!atSave) return byField;
-  return Object.fromEntries(Object.entries(byField).filter(([path]) => fieldValue(atSave, path) === fieldValue(now, path)));
+  return Object.fromEntries(Object.entries(byField).filter(([path]) => !switchedOff(path, now) && fieldValue(atSave, path) === fieldValue(now, path)));
 }
 
 /** Is a field on screen for this form state? (Nested fields hide with their section.) */

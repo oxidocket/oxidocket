@@ -71,8 +71,8 @@
   <div class="splash">
     <div class="down">
       <Logo size={32} />
-      <h1>Can't reach the OxiDocket server</h1>
-      <p>The server didn't respond. Check your connection, or ask your administrator whether OxiDocket is running.</p>
+      <h1>Can't reach the server</h1>
+      <p>The server didn't respond. Check your connection, or ask your administrator whether the server is running.</p>
       <Button variant="primary" icon="refresh" onclick={() => ((session.status = 'loading'), loadSession())}>Try again</Button>
     </div>
   </div>

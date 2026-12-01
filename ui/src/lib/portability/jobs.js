@@ -74,6 +74,27 @@ export function watchJob({ api, id, onUpdate, interval = 700 }) {
 // its archive expires. A convenience: blocked storage just means no reminder.
 const exportKey = (userId, key) => `oxidocket.export.${userId}.${key}`;
 
+/** `localStorage`, or null where reading it throws (site data blocked). */
+export function localStore() {
+  try {
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Forget every export remembered for a user (on sign-out: shared computers). */
+export function forgetExports(storage, userId) {
+  try {
+    const prefix = exportKey(userId, '');
+    const keys = [];
+    for (let i = 0; i < storage.length; i++) if (storage.key(i)?.startsWith(prefix)) keys.push(storage.key(i));
+    for (const k of keys) storage.removeItem(k);
+  } catch {
+    /* nothing to forget */
+  }
+}
+
 /** Remember (or with `null`, forget) the export a panel started. */
 export function rememberExport(storage, userId, key, value) {
   try {

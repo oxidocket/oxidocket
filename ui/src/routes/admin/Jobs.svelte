@@ -76,7 +76,7 @@
     try {
       const updated = await api.post(`/admin/jobs/${encodeURIComponent(job.id)}/${action}`);
       pager.update((j) => (j.id === updated.id ? updated : j));
-      toast.success(action === 'retry' ? `Queued “${jobKind(job.kind)}” to run again` : `Cancelled “${jobKind(job.kind)}”`);
+      toast.success(action === 'retry' ? `Queued “${jobKind(job)}” to run again` : `Cancelled “${jobKind(job)}”`);
       loadStats();
       return updated;
     } catch (e) {
@@ -116,7 +116,7 @@
 {#if unhandled.length}
   <div class="adm-note warn unhandled" role="note">
     <Icon name="alert" size={16} />
-    <span>This server version can't run {unhandled.map((k) => jobKind(k.kind)).join(', ')}. Those jobs wait until a server that can picks them up, or until you cancel them.</span>
+    <span>This server version can't run {unhandled.map((k) => jobKind(k)).join(', ')}. Those jobs wait until a server that can picks them up, or until you cancel them.</span>
   </div>
 {/if}
 
@@ -128,7 +128,7 @@
     {/each}
   </div>
   <div class="kind">
-    <Select label="Kind" hideLabel value={filters.kind} onchange={(e) => setFilter({ kind: e.currentTarget.value })} options={[{ value: '', label: 'Every kind' }, ...kinds.map((k) => ({ value: k.kind, label: `${jobKind(k.kind)} (${k.total})` })), ...(filters.kind && !kinds.some((k) => k.kind === filters.kind) ? [{ value: filters.kind, label: filters.kind }] : [])]} />
+    <Select label="Kind" hideLabel value={filters.kind} onchange={(e) => setFilter({ kind: e.currentTarget.value })} options={[{ value: '', label: 'Every kind' }, ...kinds.map((k) => ({ value: k.kind, label: `${jobKind(k)} (${k.total})` })), ...(filters.kind && !kinds.some((k) => k.kind === filters.kind) ? [{ value: filters.kind, label: filters.kind }] : [])]} />
   </div>
 </div>
 
@@ -153,47 +153,47 @@
   <div class="adm-table-wrap">
     <table class="adm-table">
       <caption class="visually-hidden">Jobs</caption>
-<thead>
-  <tr>
-    <th scope="col">Job</th>
-    <th scope="col">Status</th>
-    <th scope="col" class="hide-md">Progress</th>
-    <th scope="col" class="hide-sm">Created</th>
-    <th scope="col" class="actions"><span class="visually-hidden">Actions</span></th>
-  </tr>
-</thead>
-<tbody>
-  {#each pager.state.items as j (j.id)}
-    {@const pct = progressPercent(j)}
-    {@const st = jobState(j, clock)}
-    <tr class:selected={openId === j.id}>
-      <td>
-        <a class="adm-rowlink" href={href(filters, { job: j.id })}>{jobKind(j.kind)}</a>
-        <span class="adm-sub">
-          {j.creator ? `by ${j.creator.display_name || j.creator.username}` : "System"}{j.attempts > 1 || j.status === "failed" ? `, attempt ${j.attempts} of ${j.max_attempts}` : ""}
-        </span>
-      </td>
-      <td>
-        <Lozenge tone={st.tone}>{st.label}</Lozenge>
-        {#if st.note}<span class="adm-sub">{st.note}</span>{/if}
-      </td>
-      <td class="prog-cell hide-md">
-        {#if pct != null}
-          <div class="prog" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100" aria-label="{jobKind(j.kind)} progress">
-            <span class="bar {j.status}" style:width="{pct}%"></span>
-          </div>
-          <span class="pct">{pct}%</span>
-        {:else}
-          <span class="muted">–</span>
-        {/if}
-      </td>
-      <td class="hide-sm nowrap" title={formatDateTime(j.created_at)}>{relativeTime(j.created_at)}</td>
-      <td class="actions">
-        {#if canRetry(j)}<Button size="sm" icon="refresh" loading={busy === `${j.id}:retry`} onclick={() => act(j, "retry")} aria-label="Retry {jobKind(j.kind)}">Retry</Button>{/if}
-        {#if canCancel(j)}<Button size="sm" variant="ghost" loading={busy === `${j.id}:cancel`} onclick={() => act(j, "cancel")} aria-label="Cancel {jobKind(j.kind)}">Cancel</Button>{/if}
-      </td>
-    </tr>
-  {/each}
+      <thead>
+        <tr>
+          <th scope="col">Job</th>
+          <th scope="col">Status</th>
+          <th scope="col" class="hide-md">Progress</th>
+          <th scope="col" class="hide-sm">Created</th>
+          <th scope="col" class="actions"><span class="visually-hidden">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each pager.state.items as j (j.id)}
+          {@const pct = progressPercent(j)}
+          {@const st = jobState(j, clock)}
+          <tr class:selected={openId === j.id}>
+            <td class="kind">
+              <a class="adm-rowlink" href={href(filters, { job: j.id })}>{jobKind(j)}</a>
+              <span class="adm-sub">
+                {j.creator ? `by ${j.creator.display_name || j.creator.username}` : 'System'}{j.attempts > 1 || j.status === 'failed' ? `, attempt ${j.attempts} of ${j.max_attempts}` : ''}
+              </span>
+            </td>
+            <td>
+              <Lozenge tone={st.tone}>{st.label}</Lozenge>
+              {#if st.note}<span class="adm-sub">{st.note}</span>{/if}
+            </td>
+            <td class="prog-cell hide-md">
+              {#if pct != null}
+                <div class="prog" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100" aria-label="{jobKind(j)} progress">
+                  <span class="bar {j.status}" style:width="{pct}%"></span>
+                </div>
+                <span class="pct">{pct}%</span>
+              {:else}
+                <span class="muted">–</span>
+              {/if}
+            </td>
+            <td class="hide-sm nowrap" title={formatDateTime(j.created_at)}>{relativeTime(j.created_at)}</td>
+            <td class="actions">
+              {#if canRetry(j)}<Button size="sm" icon="refresh" loading={busy === `${j.id}:retry`} onclick={() => act(j, 'retry')} aria-label="Retry {jobKind(j)}">Retry</Button>{/if}
+              {#if canCancel(j)}<Button size="sm" variant="ghost" loading={busy === `${j.id}:cancel`} onclick={() => act(j, 'cancel')} aria-label="Cancel {jobKind(j)}">Cancel</Button>{/if}
+            </td>
+          </tr>
+        {/each}
       </tbody>
     </table>
   </div>
@@ -323,7 +323,10 @@
       border-top: 1px solid var(--border);
     }
   }
-  @media (max-width: 1100px) {
+  .kind {
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 1140px) {
     .hide-md {
       display: none;
     }

@@ -183,6 +183,8 @@ async fn audit_and_publish(
     project_id: Uuid,
     action: &str,
     target: String,
+    // The status's name, so the audit log keeps it after renames and deletes.
+    name: Option<&str>,
 ) -> ApiResult<()> {
     audit::record(
         &mut *conn,
@@ -192,7 +194,7 @@ async fn audit_and_publish(
             target_type: "workflow",
             target_id: target.clone(),
             project_id: Some(project_id),
-            data: json!({}),
+            data: name.map_or_else(|| json!({}), |n| json!({ "name": n })),
         },
     )
     .await?;
@@ -225,7 +227,7 @@ pub async fn create(
     )
     .bind(id)
     .bind(project_id)
-    .bind(name)
+    .bind(&name)
     .bind(new.category)
     .bind(&new.color)
     .bind(new.position)
@@ -239,6 +241,7 @@ pub async fn create(
         project_id,
         "status.created",
         id.to_string(),
+        Some(&name),
     )
     .await?;
     get(&mut *conn, project_id, id).await
@@ -266,7 +269,7 @@ pub async fn update(
     )
     .bind(project_id)
     .bind(id)
-    .bind(name)
+    .bind(&name)
     .bind(patch.category)
     .bind(&patch.color)
     .bind(patch.position)
@@ -299,6 +302,7 @@ pub async fn update(
         project_id,
         "status.updated",
         id.to_string(),
+        Some(name.as_deref().unwrap_or(&before.name)),
     )
     .await?;
     get(&mut *conn, project_id, id).await
@@ -340,6 +344,7 @@ pub async fn reorder(
         project_id,
         "workflow.updated",
         project_id.to_string(),
+        None,
     )
     .await?;
     list(&mut *conn, project_id).await
@@ -411,6 +416,7 @@ pub async fn set_transitions(
         project_id,
         "workflow.updated",
         project_id.to_string(),
+        None,
     )
     .await?;
     workflow(conn, project_id).await
@@ -429,7 +435,7 @@ pub async fn delete(
     // Project lock first (lock order: project, then rows), so this serialises
     // with bulk updates, which lock the same issue rows in another order.
     lock_project(conn, project_id).await?;
-    get(&mut *conn, project_id, id).await?;
+    let gone = get(&mut *conn, project_id, id).await?;
     // Then the status: moves into it (which need a key-share lock on it
     // for the foreign key) wait, then fail cleanly once it is gone, instead of
     // committing after the scan below and leaving issues in a deleted status.
@@ -490,6 +496,7 @@ pub async fn delete(
         project_id,
         "status.deleted",
         id.to_string(),
+        Some(&gone.name),
     )
     .await
 }

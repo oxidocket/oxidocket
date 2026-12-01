@@ -4,6 +4,8 @@
 
 use serde_json::{Map, Value};
 
+use super::jobs::kind_label;
+
 /// Everything a sentence may mention, already resolved to display text.
 pub struct Context<'a> {
     /// The actor's username, `None` for anonymous events.
@@ -19,17 +21,6 @@ pub struct Context<'a> {
     /// Key of the project the entry belongs to.
     pub project: Option<&'a str>,
     pub data: &'a Value,
-}
-
-/// A user-facing name for a background job kind.
-pub fn job_kind(kind: &str) -> &str {
-    match kind {
-        "portability.export" => "export",
-        "portability.import" => "import",
-        "portability.cleanup" => "cleanup",
-        "export.project" => "project export",
-        other => other,
-    }
 }
 
 /// Instance setting keys as people say them.
@@ -81,14 +72,27 @@ fn noun(target_type: &str) -> &'static str {
     }
 }
 
+/// "a board", "an issue".
+fn a(noun: &str) -> String {
+    if noun.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']) {
+        format!("an {noun}")
+    } else {
+        format!("a {noun}")
+    }
+}
+
+/// “name”, with quotes inside the name turned to single ones so the outer
+/// pair still reads as one.
+fn quoted(name: &str) -> String {
+    let inner = name.replace('“', "‘").replace('”', "’");
+    format!("“{inner}”")
+}
+
 /// "the board “Roadmap”", or "a board" when the name is unknown (deleted).
 fn the(noun: &str, name: Option<&str>) -> String {
     match name {
-        Some(n) => format!("the {noun} “{n}”"),
-        None if noun.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']) => {
-            format!("an {noun}")
-        }
-        None => format!("a {noun}"),
+        Some(n) => format!("the {noun} {}", quoted(n)),
+        None => a(noun),
     }
 }
 
@@ -173,11 +177,11 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         "project.unarchive" => format!("restored {}", t("project")),
         "project.import" => format!("imported {}", t("project")),
         "project.member_added" => match role {
-            Some(r) => format!("added {user} to {project} as {r}"),
+            Some(r) => format!("added {user} to {project} as {}", a(r)),
             None => format!("added {user} to {project}"),
         },
         "project.member_updated" => match role {
-            Some(r) => format!("made {user} {r} in {project}"),
+            Some(r) => format!("made {user} {} in {project}", a(r)),
             None => format!("changed {user}'s role in {project}"),
         },
         "project.member_removed" => format!("removed {user} from {project}"),
@@ -214,11 +218,9 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
 /// Phrases about the actor's own things and the instance.
 fn about_instance(c: &Context<'_>) -> Option<String> {
     let t = |noun: &str| the(noun, c.target);
-    let kind = job_kind(
-        c.data
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("background"),
+    let job = c.data.get("kind").and_then(Value::as_str).map_or_else(
+        || "a job".to_owned(),
+        |k| format!("the job {}", quoted(kind_label(k))),
     );
     Some(match c.action {
         "auth.login" => "signed in".into(),
@@ -243,8 +245,8 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "auth_provider.update" => format!("changed {}", t("sign-in provider")),
         "auth_provider.delete" => format!("deleted {}", t("sign-in provider")),
         "audit.export" => "exported the audit log".into(),
-        "job.retry" => format!("retried a {kind} job"),
-        "job.cancel" => format!("cancelled a {kind} job"),
+        "job.retry" => format!("retried {job}"),
+        "job.cancel" => format!("cancelled {job}"),
         "filter.create" => format!("saved {}", t("filter")),
         "filter.update" => format!("changed {}", t("filter")),
         "filter.delete" => format!("deleted {}", t("filter")),
@@ -267,8 +269,8 @@ pub fn summarize(c: &Context<'_>) -> String {
         // A newer release's action this one doesn't know yet.
         .unwrap_or_else(|| {
             format!(
-                "did “{}” on {}",
-                c.action,
+                "did {} on {}",
+                quoted(c.action),
                 the(noun(c.target_type), c.target)
             )
         });
@@ -362,7 +364,30 @@ mod tests {
                 Some("WR"),
                 &json!({"role": "member"})
             ),
-            "admin added jane.doe to WR as member"
+            "admin added jane.doe to WR as a member"
+        );
+        assert_eq!(
+            say(
+                admin,
+                Some("jane.doe"),
+                "project.member_updated",
+                None,
+                Some("WR"),
+                &json!({"role": "admin"})
+            ),
+            "admin made jane.doe an admin in WR"
+        );
+        // A name with its own quotes keeps the outer ones readable.
+        assert_eq!(
+            say(
+                admin,
+                None,
+                "sprint.start",
+                Some("Q1 “Launch”"),
+                None,
+                &none
+            ),
+            "admin started the sprint “Q1 ‘Launch’”"
         );
         assert_eq!(
             say(
@@ -417,7 +442,18 @@ mod tests {
                 None,
                 &json!({"kind": "portability.cleanup"})
             ),
-            "root cancelled a cleanup job"
+            "root cancelled the job “Clean up expired archives”"
+        );
+        assert_eq!(
+            say(
+                root,
+                None,
+                "job.retry",
+                None,
+                None,
+                &json!({"kind": "portability.export"})
+            ),
+            "root retried the job “Export”"
         );
         assert_eq!(
             say(

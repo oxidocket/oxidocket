@@ -45,7 +45,7 @@
   const pct = $derived(job ? progressPercent(job) : null);
 </script>
 
-<Drawer bind:open title={job ? jobKind(job.kind) : 'Job'} {onclose} width={600}>
+<Drawer bind:open title={job ? jobKind(job) : 'Job'} {onclose} width={600}>
   {#if status === 'loading'}
     <Skeleton lines={6} />
   {:else if status === 'missing'}

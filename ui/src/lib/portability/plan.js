@@ -227,7 +227,10 @@ export function plainMessage(text = '') {
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
       .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
-      .replace(/ \(or pass "retry": true\)/, ''),
+      .replace(/ \(or pass "retry": true\)/, '')
+      // Banner text is Markdown: keep the words, drop the markup.
+      .replace(/(\*\*|__)(.+?)/g, '$2')
+      .replace(/`([^`]+)`/g, '$1'),
   );
 }
 

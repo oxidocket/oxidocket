@@ -304,35 +304,7 @@ pub async fn build(
         replaces_settings: analysis.settings.is_some(),
         providers_added: res.providers.len() as u64,
     };
-    let mut notices = Vec::new();
-    if privileges.administrators_created > 0 {
-        notices.push(Finding::new("creates_administrators", format!(
-            "This import creates {} administrator account(s) with full control of this instance. Review the users marked is_admin.",
-            privileges.administrators_created
-        )).count(privileges.administrators_created));
-    }
-    if privileges.password_logins_created > 0 {
-        notices.push(Finding::new("creates_password_logins", format!(
-            "This import creates {} active account(s) that can sign in with passwords from the archive.",
-            privileges.password_logins_created
-        )).count(privileges.password_logins_created));
-    }
-    if privileges.sso_logins_created > 0 {
-        notices.push(
-            Finding::new(
-                "creates_sso_logins",
-                format!(
-                    "This import creates {} active account(s) that sign in through single sign-on.",
-                    privileges.sso_logins_created
-                ),
-            )
-            .count(privileges.sso_logins_created),
-        );
-    }
-    if privileges.replaces_settings {
-        notices.push(Finding::new("replaces_settings", "This import replaces the instance settings (name, banner, sign-up policy, maintenance mode, ...) and the local-login switch."));
-    }
-    warnings.splice(0..0, notices);
+    warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
     let fingerprint = fingerprint(options, &projects, &users, &settings_changes);
@@ -398,6 +370,54 @@ async fn candidates(
 }
 
 /// How an archive user signs in ("local" when the archive does not say).
+/// What an import grants, as notes that lead the review.
+fn privilege_notices(privileges: &Privileges) -> Vec<Finding> {
+    let mut notices = Vec::new();
+    if privileges.administrators_created > 0 {
+        notices.push(Finding::new("creates_administrators", format!(
+            "This import creates {} with full control of this instance. Review the people marked as administrators.",
+            accounts(privileges.administrators_created, "administrator account")
+        )).count(privileges.administrators_created));
+    }
+    if privileges.password_logins_created > 0 {
+        notices.push(
+            Finding::new(
+                "creates_password_logins",
+                format!(
+                    "This import creates {} that can sign in with passwords from the archive.",
+                    accounts(privileges.password_logins_created, "active account")
+                ),
+            )
+            .count(privileges.password_logins_created),
+        );
+    }
+    if privileges.sso_logins_created > 0 {
+        notices.push(
+            Finding::new(
+                "creates_sso_logins",
+                format!(
+                    "This import creates {} that sign in through single sign-on.",
+                    accounts(privileges.sso_logins_created, "active account")
+                ),
+            )
+            .count(privileges.sso_logins_created),
+        );
+    }
+    if privileges.replaces_settings {
+        notices.push(Finding::new("replaces_settings", "This import replaces the instance settings (name, banner, sign-up policy, maintenance mode and more) and whether people can sign in with a password."));
+    }
+    notices
+}
+
+/// "1 active account", "3 active accounts".
+fn accounts(n: u64, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
 fn source_of(u: &UserRecord) -> &str {
     u.auth_source.as_deref().unwrap_or("local")
 }

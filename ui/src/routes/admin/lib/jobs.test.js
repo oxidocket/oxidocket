@@ -10,11 +10,9 @@ describe('job actions', () => {
 });
 
 describe('jobKind', () => {
-  it('names known kinds in words and keeps unknown ones', () => {
-    expect(jobKind('portability.export')).toBe('Export');
-    expect(jobKind('portability.import')).toBe('Import');
-    expect(jobKind('portability.cleanup')).toBe('Clean up expired archives');
-    expect(jobKind('ldap.sync')).toBe('ldap.sync');
+  it('uses the server’s words for the kind, else the kind itself', () => {
+    expect(jobKind({ kind: 'portability.cleanup', kind_label: 'Clean up expired archives' })).toBe('Clean up expired archives');
+    expect(jobKind({ kind: 'ldap.sync' })).toBe('ldap.sync');
   });
 });
 

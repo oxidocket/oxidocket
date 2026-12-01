@@ -144,14 +144,13 @@
             <li class="entry" class:open>
               <time datetime={e.at} title={formatDateTime(e.at)}>{time(e.at)}</time>
               <span class="who">
-                {#if e.actor}<Avatar user={e.actor} size={24} decorative />{:else}<span class="anon" aria-hidden="true"><Icon name="user" size={14} /></span>{/if}
+                {#if e.actor}<button type="button" class="who-btn" onclick={() => ((actor = e.actor.username), setFilter({ actor: e.actor.username }))} aria-label="Show everything {actorName(e)} did" title="Show everything {actorName(e)} did"><Avatar user={e.actor} size={24} decorative /></button>{:else}<span class="anon" aria-hidden="true"><Icon name="user" size={14} /></span>{/if}
               </span>
               <div class="what">
                 <p class="summary">{e.summary}</p>
                 <div class="meta">
                   <button type="button" class="chip mono" onclick={() => setFilter({ action: e.action })} title="Show only {e.action}">{e.action}</button>
-                  <button type="button" class="chip" onclick={() => ((targetId = e.target_id), setFilter({ target_type: e.target_type, target_id: e.target_id }))} title="Show everything about this {e.target_type}">{targetLabel(e)}</button>
-                  {#if e.actor}<button type="button" class="chip" onclick={() => ((actor = e.actor.username), setFilter({ actor: e.actor.username }))} title="Show everything {actorName(e)} did">by {actorName(e)}</button>{/if}
+                  <button type="button" class="chip" onclick={() => ((targetId = e.target_id), setFilter({ target_type: e.target_type, target_id: e.target_id }))} title="Show everything about this {e.target_type.replace(/_/g, ' ')} (id {e.target_id})">{targetLabel(e)}</button>
                   {#if e.data?.ip}<span class="ip mono">{e.data.ip}</span>{/if}
                 </div>
                 {#if open}
@@ -261,6 +260,18 @@
   }
   .who {
     padding-top: 1px;
+  }
+  .who-btn {
+    display: block;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    cursor: pointer;
+  }
+  .who-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .anon {
     display: grid;

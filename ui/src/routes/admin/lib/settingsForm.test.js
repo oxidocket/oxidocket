@@ -168,6 +168,16 @@ describe('currentErrors', () => {
     now.banner.message = 'Upgrade tonight';
     expect(currentErrors(byField, atSave, now)).toEqual({ instance_name: ['is required'] });
   });
+  it('drops errors for a section that has been switched off', () => {
+    const atSave = toForm(base);
+    atSave.banner_on = true;
+    atSave.maintenance.enabled = true;
+    const byField = { 'banner.message': ['x'], 'maintenance.message': ['y'], 'maintenance.expected_end_at': ['z'] };
+    const now = structuredClone(atSave);
+    now.banner_on = false;
+    now.maintenance.enabled = false;
+    expect(currentErrors(byField, atSave, now)).toEqual({});
+  });
 });
 
 describe('conflictRows', () => {

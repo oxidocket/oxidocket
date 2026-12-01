@@ -145,6 +145,8 @@ async fn audit_and_publish(
     project_id: Uuid,
     id: Uuid,
     verb: &str,
+    // The type's name, so the audit log keeps it after renames and deletes.
+    name: &str,
 ) -> ApiResult<()> {
     audit::record(
         &mut *conn,
@@ -154,7 +156,7 @@ async fn audit_and_publish(
             target_type: "issue_type",
             target_id: id.to_string(),
             project_id: Some(project_id),
-            data: json!({}),
+            data: json!({ "name": name }),
         },
     )
     .await?;
@@ -203,7 +205,7 @@ pub async fn create(
     )
     .bind(id)
     .bind(project_id)
-    .bind(name)
+    .bind(&name)
     .bind(new.description.trim())
     .bind(&new.icon)
     .bind(&new.color)
@@ -212,7 +214,16 @@ pub async fn create(
     .execute(&mut *conn)
     .await
     .map_err(name_conflict)?;
-    audit_and_publish(conn, events, actor, project_id, id, "created").await?;
+    audit_and_publish(
+        conn,
+        events,
+        actor,
+        project_id,
+        id,
+        "created",
+        name.as_deref().unwrap_or_default(),
+    )
+    .await?;
     get(&mut *conn, project_id, id).await
 }
 
@@ -264,7 +275,7 @@ pub async fn update(
     )
     .bind(project_id)
     .bind(id)
-    .bind(name)
+    .bind(&name)
     .bind(patch.description.as_deref().map(str::trim))
     .bind(&patch.icon)
     .bind(&patch.color)
@@ -273,7 +284,16 @@ pub async fn update(
     .execute(&mut *conn)
     .await
     .map_err(name_conflict)?;
-    audit_and_publish(conn, events, actor, project_id, id, "updated").await?;
+    audit_and_publish(
+        conn,
+        events,
+        actor,
+        project_id,
+        id,
+        "updated",
+        name.as_deref().unwrap_or(&current.name),
+    )
+    .await?;
     get(&mut *conn, project_id, id).await
 }
 
@@ -289,7 +309,7 @@ pub async fn delete(
 ) -> ApiResult<()> {
     // Moving issues changes their type: take the project lock first (lock order).
     lock_project(conn, project_id).await?;
-    get(&mut *conn, project_id, id).await?;
+    let gone = get(&mut *conn, project_id, id).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM issue_types WHERE project_id = $1")
         .bind(project_id)
         .fetch_one(&mut *conn)
@@ -338,5 +358,5 @@ pub async fn delete(
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    audit_and_publish(conn, events, actor, project_id, id, "deleted").await
+    audit_and_publish(conn, events, actor, project_id, id, "deleted", &gone.name).await
 }

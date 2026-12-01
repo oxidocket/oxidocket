@@ -233,6 +233,8 @@ describe('plain language', () => {
   it('turns API instructions into what to do in the review', () => {
     expect(plainMessage('users.ndjson (root): matches the administrator account root by username: confirm with user_mapping (map it to that account, or "create" a placeholder instead), since the import would attribute work to an administrator')).toBe('Matches the administrator account root by username: choose whether this is the same person, since the import would attribute work to an administrator.');
     expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
+    // Markdown from a banner reads as plain text; notes end as sentences.
+    expect(plainMessage('the archived settings show an info banner to every user: “Hello **all**, see `docs`”')).toBe('The archived settings show an info banner to every user: “Hello all, see docs”.');
     expect(plainMessage('project OXI: the key OXI is already in use here; choose a new key (option project_key or project_keys)')).toBe('Project OXI: the key OXI is already in use here; choose a new key.');
   });
   it('words the username-only and email checks without option names', () => {

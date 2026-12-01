@@ -56,6 +56,20 @@ pub struct AdminJob {
     pub hint: String,
     /// Whether `POST …/cancel` would succeed: queued, and not housekeeping.
     pub cancellable: bool,
+    /// The kind in words ("Export"); the kind itself when it has none.
+    pub kind_label: String,
+}
+
+/// Job kinds in words: the one vocabulary for the jobs console and the
+/// audit log. Unknown kinds are shown as they are.
+pub fn kind_label(kind: &str) -> &str {
+    match kind {
+        "portability.export" => "Export",
+        "portability.import" => "Import",
+        crate::portability::CLEANUP_JOB => "Clean up expired archives",
+        "export.project" => "Project export",
+        other => other,
+    }
 }
 
 /// What a housekeeping job does. The server schedules these itself; they
@@ -73,9 +87,9 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
     let j = &r.job;
     if let (Some(what), "queued") = (housekeeping(&j.kind), j.status.as_str()) {
         let when = if r.run_at > now {
-            format!("runs at {}", r.run_at.to_rfc3339())
+            "runs on its own schedule"
         } else {
-            "runs as soon as a worker is free".to_owned()
+            "runs as soon as a worker is free"
         };
         return format!("Housekeeping: {what}. It {when} and can't be cancelled.");
     }
@@ -141,6 +155,7 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
             AdminJob {
                 hint: hint(&r, registered, now),
                 cancellable: r.job.status == "queued" && housekeeping(&r.job.kind).is_none(),
+                kind_label: kind_label(&r.job.kind).to_owned(),
                 creator: r.job.created_by.and_then(|id| refs.get(&id).cloned()),
                 handler_registered: registered,
                 run_at: r.run_at,
@@ -375,6 +390,8 @@ async fn cancel_job(
 #[derive(Debug, Default, Serialize, ToSchema)]
 pub struct KindStats {
     pub kind: String,
+    /// The kind in words, as on each job.
+    pub kind_label: String,
     /// Count per status (every status present, possibly 0).
     pub by_status: BTreeMap<String, i64>,
     pub total: i64,
@@ -412,6 +429,7 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
         *by_status.entry(status.clone()).or_default() += n;
         let k = by_kind.entry(kind.clone()).or_insert_with(|| KindStats {
             handler_registered: state.jobs.kinds().any(|r| *r == kind),
+            kind_label: kind_label(&kind).to_owned(),
             kind,
             by_status: zeroed(),
             total: 0,

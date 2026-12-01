@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { jobView, recallExport, rememberExport, watchJob } from './jobs.js';
+import { forgetExports, jobView, recallExport, rememberExport, watchJob } from './jobs.js';
 
 describe('remembered exports', () => {
   const store = () => {
@@ -20,6 +20,19 @@ describe('remembered exports', () => {
     rememberExport(s, 'u1', 'instance', { job_id: 'j1', download_url: '/d/j1', expires_at: '2026-12-01T09:00:00Z' });
     expect(recallExport(s, 'u1', 'instance', now)).toBeNull();
     expect(s.m.size).toBe(0);
+  });
+
+  it('forgets every export of a user who signs out (shared computers)', () => {
+    const s = store();
+    Object.defineProperty(s, 'length', { get: () => s.m.size });
+    s.key = (i) => [...s.m.keys()][i] ?? null;
+    rememberExport(s, 'u1', 'instance', { job_id: 'a' });
+    rememberExport(s, 'u1', 'project-p', { job_id: 'b' });
+    rememberExport(s, 'u2', 'instance', { job_id: 'c' });
+    s.m.set('other', 'x');
+    forgetExports(s, 'u1');
+    expect([...s.m.keys()].sort()).toEqual(['other', 'oxidocket.export.u2.instance']);
+    expect(() => forgetExports(null, 'u1')).not.toThrow();
   });
 
   it('forgets on request and survives blocked storage', () => {

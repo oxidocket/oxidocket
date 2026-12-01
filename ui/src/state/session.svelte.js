@@ -1,6 +1,7 @@
 // The signed-in user and their preferences.
 import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
 import { setDraftOwner } from '../lib/drafts.js';
+import { forgetExports, localStore } from '../lib/portability/jobs.js';
 import { createSessionSync, noteSignedInUser } from '../lib/sessionSync.js';
 import { adoptTheme, onThemePersist } from './theme.svelte.js';
 import { toast } from './toasts.svelte.js';
@@ -68,6 +69,7 @@ export async function logout() {
   try {
     await api.post('/auth/logout', undefined, { auth: false });
   } finally {
+    forgetExports(localStore(), session.user?.id);
     session.status = 'anon';
     session.user = null;
     session.prefs = {};

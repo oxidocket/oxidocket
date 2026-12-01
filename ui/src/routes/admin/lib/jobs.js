@@ -15,14 +15,8 @@ export const canRetry = (job) => job?.status === 'failed' || job?.status === 'ca
 /** The server says (`cancellable`: queued and not housekeeping); older servers: queued. */
 export const canCancel = (job) => (typeof job?.cancellable === 'boolean' ? job.cancellable : job?.status === 'queued');
 
-const KINDS = {
-  'portability.export': 'Export',
-  'portability.import': 'Import',
-  'portability.cleanup': 'Clean up expired archives',
-  'export.project': 'Project export',
-};
-/** A job kind in words (unknown kinds as they are). */
-export const jobKind = (kind) => KINDS[kind] ?? kind;
+/** A job (or kind stats row) in words: the server's `kind_label`, else the kind. */
+export const jobKind = (j) => j?.kind_label || j?.kind || '';
 
 /** "in 24 h", "in 5 min", "in 30 s". */
 function soon(ms) {

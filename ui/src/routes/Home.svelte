@@ -29,7 +29,7 @@
     { id: 'project', title: 'Create your first project', body: 'Projects hold issues, boards and sprints. Give it a short key like OXI.', done: projects.items.length > 0, action: 'Create project', run: () => run('new-project') },
     { id: 'shortcuts', title: 'Learn three shortcuts', body: 'Press ⌘K or Ctrl-K for anything, g then p for projects, and ? for the rest.', done: !!session.prefs.seen_shortcuts, action: 'Show shortcuts', run: () => ((ui.helpOpen = true), savePrefs({ seen_shortcuts: true })) },
     { id: 'theme', title: 'Make it yours', body: 'Dark is the default. Light and system themes are one click away.', done: !!session.prefs.picked_theme, action: 'Choose theme', href: '/settings/appearance' },
-    { id: 'token', title: 'Script it with the API', body: 'Everything in OxiDocket is an API call. Create a token to automate your workflow.', done: !!tokenCount, action: 'Create token', href: '/settings/tokens?new=1' },
+    { id: 'token', title: 'Script it with the API', body: 'Everything here is an API call. Create a token to automate your workflow.', done: !!tokenCount, action: 'Create token', href: '/settings/tokens?new=1' },
   ]);
   const doneCount = $derived(steps.filter((s) => s.done).length);
   const showSetup = $derived(!session.prefs.onboarding_dismissed && doneCount < steps.length);
