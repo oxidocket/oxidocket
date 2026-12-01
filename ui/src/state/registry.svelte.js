@@ -10,25 +10,37 @@
 
 import { untrack } from 'svelte';
 
-const state = $state({ /** @type {Array<{ token: number, commands: any[] }>} */ groups: [] });
+// The registrations live in a plain array, changed in place; a reactive
+// counter tells readers (palette, `?` overlay, keymap) to look again.
+// Rebuilding a reactive array from its current value lost registrations:
+// screens register from effects, and an effect re-running in the same
+// flush (the board route) could read a stale copy and write it back
+// without the board's own commands.
+/** @type {Array<{ token: number, commands: any[] }>} */
+const groups = [];
+const changes = $state({ n: 0 });
 let seq = 0;
+
+const changed = () => untrack(() => changes.n++);
 
 /** @param {import('./commands.js').Command[]} commands @returns {() => void} unregister */
 export function registerCommands(commands) {
   const token = ++seq;
+  groups.push({ token, commands });
   // Called from components' effects: don't make them depend on the registry.
-  untrack(() => {
-    state.groups = [...state.groups, { token, commands }];
-  });
-  return () =>
-    untrack(() => {
-      state.groups = state.groups.filter((g) => g.token !== token);
-    });
+  changed();
+  return () => {
+    const i = groups.findIndex((g) => g.token === token);
+    if (i < 0) return;
+    groups.splice(i, 1);
+    changed();
+  };
 }
 
 /** Registered commands; later registrations win on id clashes (the most specific screen). */
 export function contextCommands() {
+  void changes.n; // re-read when screens register or leave
   const byId = new Map();
-  for (const g of state.groups) for (const c of g.commands) byId.set(c.id, c);
+  for (const g of groups) for (const c of g.commands) byId.set(c.id, c);
   return [...byId.values()];
 }
