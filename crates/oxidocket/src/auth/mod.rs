@@ -1,0 +1,214 @@
+//! Request authentication (who is calling) — the shared core every feature uses.
+//!
+//! Two credentials are accepted:
+//! * `Authorization: Bearer odk_...` — personal access tokens (API clients, CLI).
+//! * `oxidocket_session` cookie — browser sessions, issued by the login flows.
+//!
+//! Cookie-authenticated requests with unsafe methods must carry the
+//! `X-Requested-With: oxidocket` header. Browsers cannot attach custom headers
+//! cross-origin without a CORS preflight (which we never grant), so this blocks
+//! CSRF on top of `SameSite=Lax`.
+//!
+//! Login flows (local, LDAP, SAML, OIDC) live in `crate::api::auth` and its
+//! submodules; they all end by calling [`session::create`].
+
+pub mod authz;
+pub mod password;
+pub mod session;
+pub mod token;
+
+use axum::{
+    extract::{FromRequestParts, OptionalFromRequestParts},
+    http::{Method, header, request::Parts},
+};
+use axum_extra::extract::CookieJar;
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{error::ApiError, state::AppState};
+
+pub const SESSION_COOKIE: &str = "oxidocket_session";
+pub const CSRF_HEADER: &str = "x-requested-with";
+pub const CSRF_VALUE: &str = "oxidocket";
+
+/// How the current request authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Credential {
+    Session,
+    ApiToken,
+}
+
+/// The authenticated caller. Add it as a handler argument to require auth;
+/// use `Option<AuthUser>` for endpoints that also serve anonymous callers.
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub credential: Credential,
+    /// Scopes of the API token (empty = full access of the user). Sessions
+    /// always have full access.
+    pub scopes: Vec<String>,
+}
+
+impl AuthUser {
+    pub fn require_admin(&self) -> Result<(), ApiError> {
+        if self.is_admin {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden("administrator privileges required"))
+        }
+    }
+
+    /// Token scopes: `read` allows only safe methods; empty scopes or `write`
+    /// allow everything the user can do; `admin` is needed for admin APIs via token.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.credential == Credential::Session
+            || self.scopes.is_empty()
+            || self.scopes.iter().any(|s| s == scope)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    is_admin: bool,
+    scopes: Vec<String>,
+}
+
+fn bearer(parts: &Parts) -> Option<&str> {
+    parts
+        .headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+}
+
+fn is_safe(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
+    if let Some(raw) = bearer(parts) {
+        let hash = token::hash(raw);
+        let row: Option<Row> = sqlx::query_as(
+            "UPDATE api_tokens t SET last_used_at = now()
+               FROM users u
+              WHERE t.token_hash = $1 AND u.id = t.user_id AND u.is_active
+                AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())
+          RETURNING u.id, u.username, u.display_name, u.is_admin, t.scopes",
+        )
+        .bind(hash)
+        .fetch_optional(&state.db)
+        .await?;
+        let Some(row) = row else {
+            // A presented-but-invalid token is an error, never a silent anonymous fallback.
+            return Err(ApiError::Unauthenticated);
+        };
+        let user = AuthUser {
+            id: row.id,
+            username: row.username,
+            display_name: row.display_name,
+            is_admin: row.is_admin,
+            credential: Credential::ApiToken,
+            scopes: row.scopes,
+        };
+        if !is_safe(&parts.method) && !user.has_scope("write") {
+            return Err(ApiError::forbidden("this token is read-only"));
+        }
+        return Ok(Some(user));
+    }
+
+    let jar = CookieJar::from_headers(&parts.headers);
+    let Some(cookie) = jar.get(SESSION_COOKIE) else {
+        return Ok(None);
+    };
+    let Some(row) = session::lookup(&state.db, cookie.value()).await? else {
+        return Ok(None);
+    };
+    if !is_safe(&parts.method)
+        && parts.headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some(CSRF_VALUE)
+    {
+        return Err(ApiError::forbidden(
+            "missing X-Requested-With: oxidocket header (CSRF protection)",
+        ));
+    }
+    Ok(Some(AuthUser {
+        id: row.id,
+        username: row.username,
+        display_name: row.display_name,
+        is_admin: row.is_admin,
+        credential: Credential::Session,
+        scopes: Vec::new(),
+    }))
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(user) = parts.extensions.get::<Self>() {
+            return Ok(user.clone());
+        }
+        let user = authenticate(parts, state)
+            .await?
+            .ok_or(ApiError::Unauthenticated)?;
+        parts.extensions.insert(user.clone());
+        Ok(user)
+    }
+}
+
+impl OptionalFromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        if let Some(user) = parts.extensions.get::<Self>() {
+            return Ok(Some(user.clone()));
+        }
+        let user = authenticate(parts, state).await?;
+        if let Some(u) = &user {
+            parts.extensions.insert(u.clone());
+        }
+        Ok(user)
+    }
+}
+
+/// Extractor that requires an administrator (and, for tokens, the `admin` scope).
+#[derive(Debug, Clone)]
+pub struct AdminUser(pub AuthUser);
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user =
+            <AuthUser as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        user.require_admin()?;
+        if !user.has_scope("admin") {
+            return Err(ApiError::forbidden("this token lacks the admin scope"));
+        }
+        Ok(Self(user))
+    }
+}
+
+impl std::ops::Deref for AdminUser {
+    type Target = AuthUser;
+    fn deref(&self) -> &AuthUser {
+        &self.0
+    }
+}

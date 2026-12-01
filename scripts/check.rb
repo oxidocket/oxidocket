@@ -1,0 +1,35 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The quality gate. Every change must pass this before it is committed/merged.
+#   ruby scripts/check.rb          # everything
+#   ruby scripts/check.rb --fast   # skip UI build and age gate
+
+ROOT = File.expand_path("..", __dir__)
+fast = ARGV.include?("--fast")
+
+steps = [
+  ["rustfmt", "cargo fmt --all --check"],
+  ["clippy", "cargo clippy --all-targets --locked -- -D warnings"],
+  ["rust tests", "cargo test --locked"],
+]
+unless fast
+  steps << ["ui install", "npm ci --prefix ui --no-audit --no-fund"] unless Dir.exist?(File.join(ROOT, "ui/node_modules"))
+  steps << ["ui tests", "npm test --prefix ui -- --passWithNoTests"]
+  steps << ["ui build", "npm run build --prefix ui"]
+  steps << ["age gate", "ruby scripts/age_gate.rb"]
+end
+
+failed = steps.reject do |name, cmd|
+  puts "\n==> #{name}: #{cmd}"
+  ok = system(cmd, chdir: ROOT)
+  puts(ok ? "    ok" : "    FAILED")
+  ok
+end
+
+if failed.empty?
+  puts "\nAll checks passed."
+else
+  puts "\nFailed: #{failed.map(&:first).join(', ')}"
+  exit 1
+end

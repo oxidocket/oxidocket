@@ -1,0 +1,192 @@
+//! Foundation behaviour: probes, errors, auth extractor, CSRF, jobs, events, OpenAPI.
+
+mod common;
+
+use common::TestApp;
+use oxidocket::coord::{events::Event, jobs};
+use serde_json::json;
+use sqlx::PgPool;
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn health_and_readiness(pool: PgPool) {
+    let app = TestApp::new(pool);
+    app.get("/healthz").send().await.assert_status(200);
+    app.get("/readyz").send().await.assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn meta_is_public_and_security_headers_are_set(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let res = app.get("/api/v1/meta").send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["name"], "OxiDocket");
+    assert!(
+        res.header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+    assert!(res.header("x-request-id").is_some());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unknown_api_paths_are_problem_json_404(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let res = app.get("/api/v1/nope").send().await;
+    res.assert_status(404);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    assert_eq!(res.json["type"], "not_found");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn bearer_tokens_authenticate_and_bad_tokens_are_rejected(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let job_id = jobs::enqueue(app.db(), "noop", json!({}), Some(alice.id))
+        .await
+        .unwrap();
+
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(200);
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .send()
+        .await
+        .assert_status(401);
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .header("authorization", "Bearer odk_bogus")
+        .send()
+        .await
+        .assert_status(401);
+
+    // Other users cannot see Alice's job; admins can.
+    let bob = app.user("bob").await;
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .token(&bob)
+        .send()
+        .await
+        .assert_status(404);
+    let root = app.admin("root").await;
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sessions_authenticate_and_unsafe_methods_require_csrf_header(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let cookie = app.session(&alice).await;
+    let job_id = jobs::enqueue(app.db(), "noop", json!({}), Some(alice.id))
+        .await
+        .unwrap();
+
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .session_without_csrf(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+    let cancel = format!("/api/v1/jobs/{job_id}/cancel");
+    let res = app.post(&cancel).session_without_csrf(&cookie).send().await;
+    res.assert_status(403);
+    assert!(res.text().contains("CSRF"));
+    let res = app.post(&cancel).session(&cookie).send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["status"], "cancelled");
+    app.post(&cancel)
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(409);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn read_only_tokens_cannot_mutate(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let reader = app.user_with_scopes("reader", &["read"]).await;
+    let job_id = jobs::enqueue(app.db(), "noop", json!({}), Some(reader.id))
+        .await
+        .unwrap();
+    app.get(&format!("/api/v1/jobs/{job_id}"))
+        .token(&reader)
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/jobs/{job_id}/cancel"))
+        .token(&reader)
+        .send()
+        .await
+        .assert_status(403);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn jobs_run_retry_and_fail(pool: PgPool) {
+    let app = TestApp::new(pool);
+    // No handler registered for "noop": attempts until max_attempts then fails.
+    let id = jobs::enqueue(app.db(), "noop", json!({"x": 1}), None)
+        .await
+        .unwrap();
+    assert!(jobs::run_once(&app.state, "t").await.unwrap());
+    let job = jobs::get(app.db(), id).await.unwrap().unwrap();
+    assert_eq!(job.status, "queued");
+    assert_eq!(job.attempts, 1);
+    assert!(job.last_error.unwrap().contains("no handler"));
+    // Not yet due (backoff), so nothing to claim.
+    assert!(!jobs::run_once(&app.state, "t").await.unwrap());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn events_reach_local_subscribers(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let mut rx = app.state.events.subscribe();
+    app.state
+        .events
+        .deliver_local(Event::new("project:1", "issue.created", json!({"id": 7})));
+    let ev = rx.recv().await.unwrap();
+    assert_eq!(ev.kind, "issue.created");
+    // publish() round-trips through Postgres without error.
+    app.state.events.publish(app.db(), &ev).await.unwrap();
+}
+
+/// Every operation must be documented well enough to drive a client: an
+/// operation id, a tag, a summary, and at least one response. Operation ids
+/// must be unique. This keeps "everything is in the API" honest.
+#[test]
+fn openapi_operations_are_complete_and_unique() {
+    let spec = serde_json::to_value(oxidocket::api::openapi()).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    let paths = spec["paths"].as_object().expect("paths");
+    assert!(!paths.is_empty());
+    for (path, item) in paths {
+        assert!(path.starts_with("/api/v1/"), "{path} is outside /api/v1");
+        for (method, op) in item.as_object().unwrap() {
+            if !matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                continue;
+            }
+            let where_ = format!("{} {path}", method.to_uppercase());
+            let id = op["operationId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{where_}: no operationId"));
+            assert!(
+                ids.insert(id.to_owned()),
+                "{where_}: duplicate operationId {id}"
+            );
+            assert!(
+                op["tags"].as_array().is_some_and(|t| !t.is_empty()),
+                "{where_}: no tag"
+            );
+            assert!(
+                op["summary"].as_str().is_some_and(|s| !s.is_empty()),
+                "{where_}: no doc comment/summary"
+            );
+            assert!(
+                op["responses"].as_object().is_some_and(|r| !r.is_empty()),
+                "{where_}: no responses"
+            );
+        }
+    }
+}

@@ -1,0 +1,15 @@
+//! OxiDocket: open-source, API-first project management.
+//!
+//! See `docs/ARCHITECTURE.md` for the big picture.
+
+pub mod api;
+pub mod app;
+pub mod audit;
+pub mod auth;
+pub mod bootstrap;
+pub mod config;
+pub mod coord;
+pub mod db;
+pub mod error;
+pub mod state;
+pub mod telemetry;

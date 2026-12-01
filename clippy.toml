@@ -1,0 +1,3 @@
+doc-valid-idents = ["OxiDocket", "OpenAPI", "PgListener", "PostgreSQL", "OAuth", "OIDC", "SAML", "LDAP", "JSON", "..", "GitHub", "Kubernetes"]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

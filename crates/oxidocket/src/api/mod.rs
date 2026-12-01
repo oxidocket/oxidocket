@@ -1,0 +1,74 @@
+//! The public HTTP API. **Every** feature is reachable here; the web UI uses
+//! nothing else. All `/api/v1` routes are registered with `utoipa_axum::routes!`,
+//! which puts them in the OpenAPI document automatically (served at
+//! `/api/v1/openapi.json`, browsable at `/api/docs`).
+//!
+//! Adding a feature: create `api/<feature>.rs` (or a directory) exposing
+//! `pub fn router() -> OpenApiRouter<AppState>`, then add ONE `.merge(...)`
+//! line in [`v1`].
+
+pub mod jobs;
+pub mod meta;
+pub mod pagination;
+pub mod serde_util;
+
+use utoipa::{
+    Modify, OpenApi,
+    openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
+};
+use utoipa_axum::router::OpenApiRouter;
+
+use crate::{error::Problem, state::AppState};
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "OxiDocket API",
+        description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie.",
+        license(name = "AGPL-3.0-or-later"),
+    ),
+    modifiers(&Security),
+    components(schemas(Problem)),
+    security(("token" = []), ("session" = [])),
+)]
+pub struct ApiDoc;
+
+struct Security;
+
+impl Modify for Security {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "token",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("odk_...")
+                    .build(),
+            ),
+        );
+        components.add_security_scheme(
+            "session",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
+                crate::auth::SESSION_COOKIE,
+            ))),
+        );
+    }
+}
+
+/// Version 1 of the API. One `.merge` per feature module.
+fn v1() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .merge(meta::router())
+        .merge(jobs::router())
+    // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::with_openapi(ApiDoc::openapi()).nest("/api/v1", v1())
+}
+
+/// The full OpenAPI document (also used by `oxidocket openapi`).
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    router().split_for_parts().1
+}

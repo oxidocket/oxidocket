@@ -1,0 +1,4 @@
+# Local development defaults. sqlx::test creates a throwaway database per test
+# using this role (which needs CREATEDB). Override by exporting DATABASE_URL.
+[env]
+DATABASE_URL = { value = "postgres://oxidocket:oxidocket@localhost/oxidocket", force = false }

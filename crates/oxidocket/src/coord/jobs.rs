@@ -1,0 +1,234 @@
+//! Durable background jobs (imports, exports, notifications, LDAP sync, ...).
+//!
+//! * Enqueue inside your transaction with [`enqueue`]; the job becomes
+//!   visible on commit and wakes workers on every pod via NOTIFY.
+//! * Handlers are registered by `kind` in [`crate::app::job_registry`].
+//! * Claims use `FOR UPDATE SKIP LOCKED`; a crashed pod's jobs are re-queued
+//!   once their lease (`locked_until`) expires. Handlers must be idempotent.
+
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{PgExecutor, PgPool};
+use tokio::sync::Notify;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+pub const CHANNEL: &str = "oxidocket_jobs";
+const LEASE: Duration = Duration::from_secs(300);
+const POLL: Duration = Duration::from_secs(5);
+
+static WAKE: Notify = Notify::const_new();
+
+pub(crate) fn wake() {
+    WAKE.notify_waiters();
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
+pub struct Job {
+    pub id: Uuid,
+    pub kind: String,
+    pub payload: Value,
+    /// `queued` | `running` | `succeeded` | `failed` | `cancelled`
+    pub status: String,
+    pub progress: f32,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub last_error: Option<String>,
+    pub result: Option<Value>,
+    pub created_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
+
+pub type HandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
+pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
+
+#[derive(Default, Clone)]
+pub struct JobRegistry {
+    handlers: HashMap<&'static str, Handler>,
+}
+
+impl JobRegistry {
+    pub fn register<F, Fut>(&mut self, kind: &'static str, f: F) -> &mut Self
+    where
+        F: Fn(AppState, Job) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Value>> + Send + 'static,
+    {
+        self.handlers
+            .insert(kind, Arc::new(move |s, j| Box::pin(f(s, j))));
+        self
+    }
+
+    pub fn kinds(&self) -> impl Iterator<Item = &&'static str> {
+        self.handlers.keys()
+    }
+
+    fn get(&self, kind: &str) -> Option<Handler> {
+        self.handlers.get(kind).cloned()
+    }
+}
+
+/// Queue a job. Pass a transaction to make it atomic with your change.
+pub async fn enqueue<'e>(
+    db: impl PgExecutor<'e>,
+    kind: &str,
+    payload: Value,
+    created_by: Option<Uuid>,
+) -> sqlx::Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by) VALUES ($1, $2, $3, $4))
+         SELECT pg_notify($5, '')",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(payload)
+    .bind(created_by)
+    .bind(CHANNEL)
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
+pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<Job>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Cancel a job that has not started yet. Returns whether it was cancelled.
+pub async fn cancel(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'queued'")
+        .bind(id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// Report progress (0..=1) from inside a handler; drives UI progress bars.
+pub async fn set_progress(db: &PgPool, id: Uuid, progress: f32) -> sqlx::Result<()> {
+    sqlx::query("UPDATE jobs SET progress = $2, locked_until = now() + make_interval(secs => $3) WHERE id = $1")
+        .bind(id)
+        .bind(progress.clamp(0.0, 1.0))
+        .bind(LEASE.as_secs_f64())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn claim(db: &PgPool, worker: &str) -> sqlx::Result<Option<Job>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
+                locked_until = now() + make_interval(secs => $2)
+          WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= now()
+                       ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT 1)
+      RETURNING {JOB_COLUMNS}"
+    )))
+    .bind(worker)
+    .bind(LEASE.as_secs_f64())
+    .fetch_optional(db)
+    .await
+}
+
+/// Re-queue jobs whose worker died mid-run.
+async fn reap_expired(db: &PgPool) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE jobs SET status = 'queued', locked_by = NULL, locked_until = NULL
+          WHERE status = 'running' AND locked_until < now()",
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+async fn finish(db: &PgPool, job: &Job, outcome: anyhow::Result<Value>) -> sqlx::Result<()> {
+    match outcome {
+        Ok(result) => {
+            sqlx::query(
+                "UPDATE jobs SET status = 'succeeded', progress = 1, result = $2, finished_at = now(),
+                        locked_by = NULL, locked_until = NULL WHERE id = $1",
+            )
+            .bind(job.id)
+            .bind(result)
+            .execute(db)
+            .await?;
+        }
+        Err(err) => {
+            let retry = job.attempts < job.max_attempts;
+            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
+            // Exponential backoff: 10s, 40s, 90s, ...
+            let backoff = 10.0 * f64::from(job.attempts.pow(2));
+            sqlx::query(
+                "UPDATE jobs SET status = CASE WHEN $2 THEN 'queued' ELSE 'failed' END,
+                        last_error = $3, run_at = now() + make_interval(secs => $4),
+                        finished_at = CASE WHEN $2 THEN NULL ELSE now() END,
+                        locked_by = NULL, locked_until = NULL
+                  WHERE id = $1",
+            )
+            .bind(job.id)
+            .bind(retry)
+            .bind(format!("{err:#}"))
+            .bind(backoff)
+            .execute(db)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Claim and run one job if available. Returns whether a job ran.
+pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
+    let Some(job) = claim(&state.db, worker).await? else {
+        return Ok(false);
+    };
+    let outcome = match state.jobs.get(&job.kind) {
+        Some(handler) => {
+            // Run in its own task so a panicking handler fails the job, not the worker.
+            match tokio::spawn(handler(state.clone(), job.clone())).await {
+                Ok(res) => res,
+                Err(e) => Err(anyhow::anyhow!("job handler panicked: {e}")),
+            }
+        }
+        None => Err(anyhow::anyhow!(
+            "no handler registered for job kind {:?}",
+            job.kind
+        )),
+    };
+    finish(&state.db, &job, outcome).await?;
+    Ok(true)
+}
+
+/// Spawn `n` workers for this pod.
+pub fn spawn_workers(state: &AppState, n: usize) {
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
+    for i in 0..n {
+        let state = state.clone();
+        let worker = format!("{host}#{i}");
+        tokio::spawn(async move {
+            loop {
+                if i == 0
+                    && let Err(e) = reap_expired(&state.db).await
+                {
+                    tracing::warn!(error = %e, "job reaper failed");
+                }
+                match run_once(&state, &worker).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(error = %e, "job worker error"),
+                }
+                let _ = tokio::time::timeout(POLL, WAKE.notified()).await;
+            }
+        });
+    }
+}

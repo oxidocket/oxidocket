@@ -1,0 +1,89 @@
+//! Browser sessions backed by Postgres (works across any number of pods).
+
+use axum_extra::extract::cookie::{Cookie, SameSite};
+use chrono::{Duration, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{SESSION_COOKIE, token};
+use crate::config::Config;
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct SessionUser {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+/// Create a session for `user_id` and return the cookie to set.
+pub async fn create(
+    db: &PgPool,
+    config: &Config,
+    user_id: Uuid,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> sqlx::Result<Cookie<'static>> {
+    let raw = token::generate("");
+    let ttl = Duration::from_std(config.session_ttl).unwrap_or_else(|_| Duration::days(14));
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(token::hash(&raw))
+    .bind(user_id)
+    .bind(Utc::now() + ttl)
+    .bind(user_agent)
+    .bind(ip)
+    .execute(db)
+    .await?;
+    sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(cookie(config, raw, Some(ttl)))
+}
+
+/// Resolve a raw session token to its active user, sliding `last_seen_at`.
+pub async fn lookup(db: &PgPool, raw: &str) -> sqlx::Result<Option<SessionUser>> {
+    sqlx::query_as(
+        "UPDATE sessions s SET last_seen_at = now()
+           FROM users u
+          WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.is_active
+      RETURNING u.id, u.username, u.display_name, u.is_admin",
+    )
+    .bind(token::hash(raw))
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn destroy(db: &PgPool, raw: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(token::hash(raw))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Revoke every session of a user (password change, deactivation).
+pub async fn destroy_all_for_user(db: &PgPool, user_id: Uuid) -> sqlx::Result<u64> {
+    Ok(sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(db)
+        .await?
+        .rows_affected())
+}
+
+/// Build the session cookie; `ttl = None` produces a removal cookie.
+pub fn cookie(config: &Config, value: String, ttl: Option<Duration>) -> Cookie<'static> {
+    let mut c = Cookie::build((SESSION_COOKIE, value))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(config.secure_cookies())
+        .build();
+    match ttl.map(|t| time::Duration::seconds(t.num_seconds())) {
+        Some(max_age) => c.set_max_age(max_age),
+        None => c.make_removal(),
+    }
+    c
+}
