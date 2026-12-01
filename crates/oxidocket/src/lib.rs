@@ -13,6 +13,7 @@ pub mod db;
 pub mod error;
 pub mod healthcheck;
 pub mod metrics;
+pub mod portability;
 pub mod state;
 pub mod telemetry;
 pub mod users;

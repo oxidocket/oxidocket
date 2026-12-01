@@ -30,6 +30,7 @@ pub fn job_registry() -> JobRegistry {
     #[allow(unused_mut)]
     let mut reg = JobRegistry::default();
     // JOB HANDLERS (one per line): reg.register("kind", feature::handler);
+    crate::portability::register_jobs(&mut reg);
     reg
 }
 
