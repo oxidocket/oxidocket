@@ -16,7 +16,7 @@
   import { formatDate, relativeTime } from '../../lib/format.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
@@ -94,6 +94,7 @@
       // on the one thing to do next.
       tick().then(() => document.querySelector('dialog[open] .secret button')?.focus());
       tokens = [meta, ...tokens];
+      saved(`Token “${meta.name}”`, { verb: 'created', detail: 'Copy it now: it is shown only once.' });
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;
@@ -117,7 +118,7 @@
     try {
       await api.delete(`/me/tokens/${encodeURIComponent(revokeTarget.id)}`);
       tokens = tokens.filter((t) => t.id !== revokeTarget.id);
-      toast.success(`Revoked ${revokeTarget.name}`);
+      saved(`Token “${revokeTarget.name}”`, { verb: 'revoked' });
       revokeTarget = null;
     } catch (e) {
       toast.error(e.message);

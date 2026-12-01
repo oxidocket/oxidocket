@@ -200,6 +200,14 @@ must pass before every commit.
   Import & export section hosts the import wizard (upload with progress,
   dry-run review, apply). Uploads use `api.upload`, which reports progress
   and shares the write guard, headers and errors of every other request.
+- **Saving: one confirmation pattern.** Every successful save, create,
+  delete or state change the user asked for confirms with a toast from
+  `saved(what, { verb, detail, undo })` in `ui/src/state/toasts.svelte.js`
+  ("Profile saved", "Mia deactivated"). When the change can be reverted, pass
+  `undo`: the Undo button appears **in that toast only**, never inline as
+  well. Failures use `toast.error` (or `failToast`) and leave the form as it
+  was. No silent saves. The one exception is a change that shows itself
+  at once across the whole screen (switching the theme).
 - Development: run `oxidocket serve`, then `npm run dev` in `ui/` (Vite
   proxies `/api`). Production: the server serves `ui/dist` from
   `OXIDOCKET_UI_DIR`.
