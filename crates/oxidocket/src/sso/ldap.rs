@@ -279,17 +279,34 @@ pub async fn authenticate(
         .search(&config.user_base_dn, Scope::Subtree, &filter, attrs)
         .await?
         .success()?;
-    if entries.len() != 1 {
-        if entries.len() > 1 {
-            tracing::warn!(
-                count = entries.len(),
-                "LDAP user filter matched more than one entry; refusing login"
-            );
-        }
+    if entries.len() > 1 {
+        tracing::warn!(
+            count = entries.len(),
+            "LDAP user filter matched more than one entry; refusing login"
+        );
+    }
+    let entry = (entries.len() == 1)
+        .then(|| SearchEntry::construct(entries.into_iter().next().expect("one entry")));
+
+    // Prove the password by binding as the user before anything else, and
+    // bind as a DN that cannot exist when the name matched nothing: a failed
+    // sign-in then does the same work (search + one refused bind) whether
+    // or not the name is in the directory, so its timing doesn't tell.
+    let dn = entry.as_ref().map_or_else(
+        || {
+            format!(
+                "cn=oxidocket-absent-{},{}",
+                uuid::Uuid::new_v4().simple(),
+                config.user_base_dn
+            )
+        },
+        |e| e.dn.clone(),
+    );
+    let bound = ldap.simple_bind(&dn, password).await?.success();
+    let (Some(entry), Ok(_)) = (entry, bound) else {
         let _ = ldap.unbind().await;
         return Err(LdapError::InvalidCredentials);
-    }
-    let entry = SearchEntry::construct(entries.into_iter().next().expect("one entry"));
+    };
 
     let mut groups = m
         .groups
@@ -297,6 +314,8 @@ pub async fn authenticate(
         .map(|a| all(&entry, a))
         .unwrap_or_default();
     if let Some(base) = &config.group_base_dn {
+        // Group lookups run as the service account again, as before.
+        service_bind(&mut ldap, config, bind_password).await?;
         let filter = fill_filter(
             &config.group_filter,
             &[("dn", &entry.dn), ("username", username)],
@@ -315,13 +334,7 @@ pub async fn authenticate(
             if names.is_empty() { vec![g.dn] } else { names }
         }));
     }
-
-    // Finally prove the password by binding as the user.
-    let bound = ldap.simple_bind(&entry.dn, password).await?.success();
     let _ = ldap.unbind().await;
-    if bound.is_err() {
-        return Err(LdapError::InvalidCredentials);
-    }
 
     identity(config, &entry, username, groups)
 }

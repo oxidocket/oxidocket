@@ -130,3 +130,38 @@ async fn oidc_discovery_and_authorization_url() {
             .is_err()
     );
 }
+
+/// A failed sign-in must not reveal whether the name exists in the
+/// directory: same work, so about the same time, for both. Interleaved
+/// samples; prints the medians.
+#[tokio::test]
+#[ignore = "needs live IdPs: ruby scripts/sso_dev.rb up"]
+async fn ldap_failures_take_the_same_time_for_known_and_unknown_names() {
+    use std::time::Instant;
+    let config = ldap_config(&env("SSO_LDAP_URL"), true);
+    let pw = env("SSO_LDAP_BIND_PASSWORD");
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let time = async |user: &str| {
+        let start = Instant::now();
+        let r = ldap::authenticate(&config, Some(&pw), user, "wrong-password").await;
+        assert!(matches!(r, Err(LdapError::InvalidCredentials)), "{user}");
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    for _ in 0..10 {
+        time("alice").await; // warm up
+    }
+    let (mut known, mut unknown) = (Vec::new(), Vec::new());
+    for _ in 0..80 {
+        known.push(time("alice").await);
+        unknown.push(time("nobody-here").await);
+    }
+    let (k, u) = (median(known), median(unknown));
+    println!("median failed sign-in: known {k:.2} ms, unknown {u:.2} ms");
+    assert!(
+        (k - u).abs() <= (0.05 * k.max(u)).max(0.3),
+        "known {k:.2} ms vs unknown {u:.2} ms"
+    );
+}
