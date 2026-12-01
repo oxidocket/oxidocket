@@ -1,0 +1,322 @@
+//! Realtime: events published on changes, and the SSE stream.
+
+mod common;
+mod work_support;
+
+use std::time::Duration;
+
+use axum::{
+    body::Body,
+    http::{Request, header},
+};
+use common::{TestApp, TestUser};
+use http_body_util::BodyExt;
+use oxidocket::coord::events::Event;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use work_support::{issue, team};
+
+/// Reads `event:`/`data:` blocks from a streaming SSE body.
+struct SseReader {
+    body: Body,
+    buf: String,
+}
+
+impl SseReader {
+    /// The next event as (kind, data), skipping heartbeat comments.
+    async fn next(&mut self) -> (String, Value) {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                let mut kind = String::from("message");
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(k) = line.strip_prefix("event: ") {
+                        k.clone_into(&mut kind);
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data.push_str(d);
+                    }
+                }
+                if data.is_empty() {
+                    continue; // comment-only block (heartbeat)
+                }
+                return (kind, serde_json::from_str(&data).expect("json data"));
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.body.frame())
+                .await
+                .expect("timed out waiting for an SSE event")
+                .expect("stream ended")
+                .expect("body error");
+            if let Ok(bytes) = frame.into_data() {
+                self.buf
+                    .push_str(std::str::from_utf8(&bytes).expect("utf-8"));
+            }
+        }
+    }
+}
+
+async fn open(app: &TestApp, user: Option<&TestUser>, topics: &str) -> (u16, SseReader, String) {
+    let mut req = Request::get(format!("/api/v1/events/stream?topics={topics}"));
+    if let Some(u) = user {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {}", u.token));
+    }
+    let res = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::empty()).expect("request"))
+        .await
+        .expect("infallible");
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().expect("ascii").to_owned())
+        .unwrap_or_default();
+    (
+        status,
+        SseReader {
+            body: res.into_body(),
+            buf: String::new(),
+        },
+        content_type,
+    )
+}
+
+/// Start the NOTIFY listener and wait until it relays events.
+async fn listen(app: &TestApp) {
+    app.state.events.spawn_listener(app.db().clone());
+    let mut rx = app.state.events.subscribe();
+    let probe = Event::new("probe:0", "probe", json!({}));
+    for _ in 0..100 {
+        app.state
+            .events
+            .publish(app.db(), &probe)
+            .await
+            .expect("publish");
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && ev.kind == "probe"
+        {
+            return;
+        }
+    }
+    panic!("event listener did not start");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn stream_authorizes_every_topic(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SSE").await;
+    let i = issue(&app, &t.admin, "SSE", "x").await;
+    let project = format!("project:{}", t.id());
+    let issue_topic = format!("issue:{}", i["id"].as_str().unwrap());
+
+    assert_eq!(open(&app, None, &project).await.0, 401);
+    assert_eq!(open(&app, Some(&t.outsider), &project).await.0, 404);
+    assert_eq!(open(&app, Some(&t.outsider), &issue_topic).await.0, 404);
+    // A missing project looks the same as a hidden one.
+    assert_eq!(
+        open(
+            &app,
+            Some(&t.outsider),
+            &format!("project:{}", uuid::Uuid::now_v7())
+        )
+        .await
+        .0,
+        404
+    );
+    // Only your own user topic.
+    assert_eq!(
+        open(&app, Some(&t.viewer), &format!("user:{}", t.admin.id))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(open(&app, Some(&t.viewer), "project:nope").await.0, 422);
+    assert_eq!(open(&app, Some(&t.viewer), "").await.0, 422);
+    // One hidden topic rejects the whole subscription.
+    let other = team(&app, "OTH").await;
+    let mixed = format!("{project},project:{}", other.id());
+    assert_eq!(open(&app, Some(&t.viewer), &mixed).await.0, 404);
+
+    let (status, mut sse, content_type) = open(
+        &app,
+        Some(&t.viewer),
+        &format!("{project},{issue_topic},user:{}", t.viewer.id),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("text/event-stream"));
+    let (kind, data) = sse.next().await;
+    assert_eq!(kind, "ready");
+    assert_eq!(data["topics"].as_array().unwrap().len(), 3);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "LIVE").await;
+    let other = team(&app, "OTH").await;
+    let (status, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
+    assert_eq!(status, 200);
+    assert_eq!(sse.next().await.0, "ready");
+
+    issue(&app, &other.admin, "OTH", "not for you").await;
+    let created = issue(&app, &t.member, "LIVE", "for you").await;
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "issue.created");
+    assert_eq!(ev["topic"], format!("project:{}", t.id()));
+    assert_eq!(ev["kind"], "issue.created");
+    assert_eq!(ev["data"]["key"], "LIVE-1");
+    assert_eq!(ev["data"]["id"], created["id"]);
+
+    app.patch("/api/v1/issues/LIVE-1")
+        .token(&t.member)
+        .json(json!({ "summary": "renamed", "priority": "high" }))
+        .send()
+        .await
+        .assert_status(200);
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "issue.updated");
+    assert_eq!(ev["data"]["fields"], json!(["summary", "priority"]));
+
+    // Rolled-back changes publish nothing: the next event is the comment.
+    app.patch("/api/v1/issues/LIVE-1")
+        .token(&t.member)
+        .json(json!({ "summary": "" }))
+        .send()
+        .await
+        .assert_status(422);
+    app.post("/api/v1/issues/LIVE-1/comments")
+        .token(&t.member)
+        .json(json!({ "body": "hello" }))
+        .send()
+        .await
+        .assert_status(201);
+    assert_eq!(sse.next().await.0, "comment.created");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_change_publishes_an_event(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let mut rx = app.state.events.subscribe();
+    let t = team(&app, "EVT").await;
+    let project_topic = format!("project:{}", t.id());
+
+    let i = issue(&app, &t.member, "EVT", "one").await;
+    issue(&app, &t.member, "EVT", "two").await;
+    let key = "EVT-1";
+    app.patch(&format!("/api/v1/issues/{key}"))
+        .token(&t.member)
+        .json(json!({ "summary": "uno" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/issues/{key}/rank"))
+        .token(&t.member)
+        .json(json!({ "after": "EVT-2" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/issues/{key}/comments"))
+        .token(&t.member)
+        .json(json!({ "body": "c" }))
+        .send()
+        .await
+        .assert_status(201);
+    app.post(&format!("/api/v1/issues/{key}/links"))
+        .token(&t.member)
+        .json(json!({ "kind": "blocks", "issue": "EVT-2" }))
+        .send()
+        .await
+        .assert_status(201);
+    app.post(&format!("/api/v1/issues/{key}/watchers"))
+        .token(&t.viewer)
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(200);
+    app.patch("/api/v1/projects/EVT")
+        .token(&t.admin)
+        .json(json!({ "name": "Events" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post("/api/v1/projects/EVT/statuses")
+        .token(&t.admin)
+        .json(json!({ "name": "QA", "category": "in_progress", "color": "#123456" }))
+        .send()
+        .await
+        .assert_status(201);
+    app.delete(&format!("/api/v1/issues/{key}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+
+    let mut project_kinds = Vec::new();
+    let mut issue_kinds = Vec::new();
+    let issue_topic = format!("issue:{}", i["id"].as_str().unwrap());
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+        if ev.topic == project_topic {
+            project_kinds.push(ev.kind.clone());
+        }
+        if ev.topic == issue_topic {
+            issue_kinds.push(ev.kind);
+        }
+    }
+    assert_eq!(
+        project_kinds,
+        [
+            "project.created",
+            "member.added",
+            "member.added",
+            "issue.created",
+            "issue.created",
+            "issue.updated",
+            "issue.ranked",
+            "comment.created",
+            "link.created",
+            "link.created",
+            "watcher.added",
+            "project.updated",
+            "status.created",
+            "issue.deleted",
+        ]
+    );
+    assert_eq!(
+        issue_kinds,
+        [
+            "issue.created",
+            "issue.updated",
+            "issue.ranked",
+            "comment.created",
+            "link.created",
+            "watcher.added",
+            "issue.deleted"
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn slow_consumers_are_told_to_resync(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SLOW").await;
+    let topic = format!("project:{}", t.id());
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &topic).await;
+    assert_eq!(sse.next().await.0, "ready");
+    // Overflow the subscriber's buffer before it reads anything else.
+    for n in 0..1500 {
+        app.state
+            .events
+            .deliver_local(Event::new(&topic, "issue.updated", json!({ "n": n })));
+    }
+    let (kind, data) = sse.next().await;
+    assert_eq!(kind, "resync");
+    assert!(data["missed"].as_u64().unwrap() > 0);
+    // The stream keeps going afterwards.
+    let (kind, _) = sse.next().await;
+    assert_eq!(kind, "issue.updated");
+}
