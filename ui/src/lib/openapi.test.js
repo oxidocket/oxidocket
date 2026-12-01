@@ -188,6 +188,8 @@ describe("plainText / opTitle", () => {
     const long = opTitle({ id: "x", summary: "a".repeat(120) });
     expect(long.length).toBeLessThanOrEqual(72);
     expect(long.endsWith("…")).toBe(true);
+    const words = opTitle({ id: "x", summary: "Export the audit log for compliance, newest first, honouring the same\nfilters as `GET /admin/audit`. Streams NDJSON." });
+    expect(words).toBe("Export the audit log for compliance, newest first, honouring the same…");
   });
 });
 

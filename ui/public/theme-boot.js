@@ -17,4 +17,12 @@
   root.dataset.theme = theme;
   root.dataset.themePref = pref;
   root.style.colorScheme = theme;
+  // The instance's name (cached by state/instance.svelte.js), so the tab
+  // doesn't show the default brand before the app writes the real title.
+  try {
+    var name = localStorage.getItem('oxidocket.instanceName');
+    if (name) document.title = name;
+  } catch (e) {
+    /* storage blocked: keep the default title */
+  }
 })();

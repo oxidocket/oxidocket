@@ -13,7 +13,7 @@
   import { BASE } from '../lib/api.js';
   import { reasonPhrase } from '../lib/http.js';
   import { filterList } from '../lib/fuzzy.js';
-  import { exampleFor, groupByTag, operations, opTitle, refName } from '../lib/openapi.js';
+  import { exampleFor, groupByTag, operations, opTitle, refName, typeLabel } from '../lib/openapi.js';
   import { loadOpenApi } from '../lib/openapiDoc.js';
   import { navigate, page } from '../state/nav.svelte.js';
 
@@ -146,7 +146,7 @@
                   <li>
                     <code class="pname">{p.name}</code>
                     <span class="pin">{p.in}</span>
-                    <span class="ptype mono">{p.schema?.type ?? ''}{p.schema?.format ? ` (${p.schema.format})` : ''}</span>
+                    <span class="ptype mono">{typeLabel(doc, p.schema)}</span>
                     {#if p.required}<span class="req">required</span>{/if}
                     {#if p.description}<div class="muted pdesc"><Markdown source={p.description} compact /></div>{/if}
                   </li>

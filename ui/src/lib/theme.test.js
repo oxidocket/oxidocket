@@ -99,6 +99,14 @@ describe('public/theme-boot.js', () => {
     expect(doc.documentElement.dataset.theme).toBe(resolveTheme(readCached(storage), light));
     expect(doc.documentElement.style.colorScheme).toBe(doc.documentElement.dataset.theme);
   });
+  it('titles the tab with the cached instance name before the app loads', () => {
+    const doc = { ...fakeDoc(), title: 'OxiDocket' };
+    runInNewContext(src, { document: doc, localStorage: memoryStorage({ 'oxidocket.instanceName': 'Acme Tracker' }), matchMedia: media(false) });
+    expect(doc.title).toBe('Acme Tracker');
+    const fresh = { ...fakeDoc(), title: 'OxiDocket' };
+    runInNewContext(src, { document: fresh, localStorage: memoryStorage(), matchMedia: media(false) });
+    expect(fresh.title).toBe('OxiDocket');
+  });
   it('defaults to dark when storage is blocked', () => {
     const doc = fakeDoc();
     runInNewContext(src, { document: doc, get localStorage() { throw new Error('blocked'); }, matchMedia: media(true) });

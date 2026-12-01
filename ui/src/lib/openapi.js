@@ -155,7 +155,11 @@ export function opTitle(op) {
   const text = plainText(op?.summary);
   if (!text) return op?.id ?? '';
   const first = text.split(/(?<=\.)\s+(?=[A-Z])/)[0].replace(/\.$/, '');
-  return first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 1).trimEnd()}…` : first;
+  if (first.length <= TITLE_MAX) return first;
+  // Cut at a word boundary when there is one in the second half of the limit.
+  const cut = first.slice(0, TITLE_MAX - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > TITLE_MAX / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:]+$/, '')}…`;
 }
 
 /** A short human label for a schema's type: `string (uuid)`, `Project[]`, `UserRef | null`. */
