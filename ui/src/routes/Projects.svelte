@@ -52,7 +52,9 @@
       <h1>Projects</h1>
       <p>Every project you can see. Open one to work on its issues.</p>
     </div>
-    <Button variant="primary" icon="plus" onclick={() => (creating = true)}>Create project</Button>
+    {#if projects.status !== 'ready' || projects.items.length}
+      <Button variant="primary" icon="plus" onclick={() => (creating = true)}>Create project</Button>
+    {/if}
   </header>
 
   {#if projects.status === 'error'}
