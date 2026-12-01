@@ -6,6 +6,7 @@
   import { api, ApiError } from '../lib/api.js';
   import { isSafeUrl } from '../lib/format.js';
   import { login, session } from '../state/session.svelte.js';
+  import InstanceBanner from '../components/InstanceBanner.svelte';
   import { instance, loadInstance, DEFAULT_NAME } from '../state/instance.svelte.js';
 
   $effect(() => {
@@ -81,6 +82,8 @@
       <h1>Sign in</h1>
       <p>{instance.name === DEFAULT_NAME ? 'Pick up where your team left off.' : `Pick up where your team left off in ${instance.name}.`}</p>
     </div>
+
+    {#if instance.banner?.message}<InstanceBanner preview banner={instance.banner} />{/if}
 
     {#if instance.maintenance?.enabled}
       <div class="notice maint" role="status"><Icon name="wrench" size={16} /> {instance.maintenance.message || 'Maintenance in progress. You can sign in and read; changes are paused for now.'}</div>

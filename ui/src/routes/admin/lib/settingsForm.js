@@ -91,7 +91,8 @@ export function formValues(f) {
     default_theme: f.default_theme,
     default_project_visibility: f.default_project_visibility,
     banner: f.banner_on ? { message: f.banner.message, severity: f.banner.severity, expires_at: localToIso(f.banner.expires) } : null,
-    signup: f.signup_source === 'settings' ? { mode: f.signup.mode, allowed_domains: parseDomains(f.signup.domains) } : null,
+    // The list is only edited (and shown) in `domains` mode.
+    signup: f.signup_source === 'settings' ? { mode: f.signup.mode, allowed_domains: f.signup.mode === 'domains' ? parseDomains(f.signup.domains) : [] } : null,
     // A non-number goes to the server as typed, so its message shows inline.
     session_ttl_hours: f.ttl_source === 'settings' ? (/^\d+$/.test(ttl) ? Number(ttl) : ttl) : null,
     maintenance: { enabled: !!f.maintenance.enabled, message: f.maintenance.message.trim() || null, expected_end_at: localToIso(f.maintenance.end) },
@@ -118,6 +119,21 @@ export function fieldErrors(errors = {}) {
     else other.push({ path, label: FIELD_LABELS[path] ?? path, messages });
   }
   return { byField, other };
+}
+
+/** Is a field on screen for this form state? (Nested fields hide with their section.) */
+function shown(path, f) {
+  if (path.startsWith('banner.')) return f.banner_on;
+  if (path === 'signup.allowed_domains') return f.signup_source === 'settings' && f.signup.mode === 'domains';
+  if (path.startsWith('signup.')) return f.signup_source === 'settings';
+  return true;
+}
+
+/** Field errors whose field isn't on screen, for the form-level summary. */
+export function hiddenFieldErrors(byField, f) {
+  return Object.entries(byField)
+    .filter(([path]) => !shown(path, f))
+    .map(([path, messages]) => ({ path, label: FIELD_LABELS[path] ?? path, messages }));
 }
 
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);

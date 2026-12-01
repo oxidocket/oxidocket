@@ -21,7 +21,7 @@
   import { live } from '../../state/live.svelte.js';
   import { THEME_META } from '../../state/theme.svelte.js';
   import { conflictOf, fetchSettings, saveSettings, setMaintenance } from './lib/adminApi.js';
-  import { conflictRows, fieldErrors, isoToLocal, toForm, toPatch } from './lib/settingsForm.js';
+  import { conflictRows, fieldErrors, hiddenFieldErrors, isoToLocal, toForm, toPatch } from './lib/settingsForm.js';
 
   /** @type {{ query: Record<string,string> }} */
   let { query } = $props();
@@ -35,7 +35,7 @@
   const SIGNUP_MODES = [
     { id: 'off', label: 'Off', body: 'Administrators create every account.' },
     { id: 'open', label: 'Anyone', body: 'Anyone who can reach this server can register.' },
-    { id: 'domains', label: 'Allowed domains', body: 'Only email addresses at the domains you list.' },
+    { id: 'domains', label: 'Some email domains', body: 'Only addresses at the domains you list.' },
   ];
   const VISIBILITY = [
     { id: 'private', label: 'Private', body: 'Only project members can see it.' },
@@ -74,6 +74,8 @@
   const patch = $derived(form && base ? toPatch(form, base) : {});
   const dirty = $derived(Object.keys(patch).length > 0);
   const err = (path) => errors.byField[path];
+  // Errors with no visible field to sit on (unknown keys, hidden sections) go in a summary.
+  const unplaced = $derived(form ? [...errors.other, ...hiddenFieldErrors(errors.byField, form)] : errors.other);
 
   // Someone else saved meanwhile: refresh silently, or flag it if we have edits.
   $effect(() =>
@@ -224,12 +226,12 @@
   {/if}
 
   <form bind:this={formEl} onsubmit={save} novalidate {@attach submitOnModEnter}>
-    {#if errors.other.length}
+    {#if unplaced.length}
       <div class="adm-note danger summary" role="alert">
         <Icon name="alert" size={16} />
         <div>
           <strong>Some settings weren't accepted.</strong>
-          <ul>{#each errors.other as o}<li><span class="mono">{o.label}</span> {o.messages.join(' ')}</li>{/each}</ul>
+          <ul>{#each unplaced as o}<li><strong>{o.label}</strong> {o.messages.join(' ')}</li>{/each}</ul>
         </div>
       </div>
     {/if}
@@ -573,6 +575,7 @@
   .choice {
     position: relative;
     display: grid;
+    align-content: start;
     gap: 2px;
     padding: var(--space-2-5) var(--space-3) var(--space-2-5) var(--space-8);
     border: 1px solid var(--border-strong);

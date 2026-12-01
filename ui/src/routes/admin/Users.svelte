@@ -1,6 +1,7 @@
 <script>
   // Users: search, filter and page through accounts; a drawer (?user=<id>)
   // holds everything you can do to one account.
+  import { untrack } from 'svelte';
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';
   import Select from '../../components/Select.svelte';
@@ -42,17 +43,28 @@
   const pager = createPager((cursor) => fetchPage('/users', apiParams(filters, SCHEMA), { cursor, limit: PAGE }));
   const rows = $derived(pager.state.items.filter(keep));
 
-  // Client-side filters can leave a page nearly empty: keep fetching a few pages.
+  // Client-side filters can leave a page nearly empty: fetch up to FILL_PAGES
+  // more pages per request for rows (never from inside a tracking context).
+  let filling = false;
   async function fill() {
-    for (let i = 0; i < FILL_PAGES && clientFiltered && rows.length < PAGE && pager.state.cursor; i++) await pager.more();
+    if (filling) return;
+    filling = true;
+    try {
+      for (let i = 0; i < FILL_PAGES && untrack(() => clientFiltered && rows.length < PAGE && pager.state.cursor); i++) await pager.more();
+    } finally {
+      filling = false;
+    }
   }
   let apiKey = $derived(`${filters.q}|${filters.status}`);
   $effect(() => {
     apiKey;
     pager.reset().then(fill);
   });
+  // Narrowing by role or sign-in on loaded rows may need more of them.
   $effect(() => {
-    if (clientFiltered && pager.state.status === 'ready') fill();
+    filters.role;
+    filters.source;
+    untrack(() => pager.state.status === 'ready' && fill());
   });
 
   // ---- search box (debounced into the URL)

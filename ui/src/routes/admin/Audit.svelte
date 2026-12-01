@@ -65,7 +65,9 @@
   });
 
   const time = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  const today = new Date().toISOString().slice(0, 10);
+  // The local calendar date (date inputs and the filters are local days, not UTC).
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const targetLabel = (e) => (e.target_type === 'instance' ? 'Instance settings' : `${e.target_type} ${e.target_id.length > 12 ? e.target_id.slice(0, 8) + '…' : e.target_id}`);
 </script>
 

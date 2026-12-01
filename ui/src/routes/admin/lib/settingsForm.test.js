@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { conflictRows, describeValue, fieldErrors, isoToLocal, localToIso, parseDomains, toForm, toPatch } from './settingsForm.js';
+import { conflictRows, describeValue, fieldErrors, hiddenFieldErrors, isoToLocal, localToIso, parseDomains, toForm, toPatch } from './settingsForm.js';
 
 const base = {
   instance_name: 'OxiDocket',
@@ -66,6 +66,14 @@ describe('toPatch', () => {
     expect(toPatch(f, base)).toEqual({ signup: { mode: 'domains', allowed_domains: ['acme.com', '*.acme.com'] } });
   });
 
+  it('sends allowed domains only in domains mode, so a hidden list cannot fail validation', () => {
+    const f = toForm(base);
+    f.signup_source = 'settings';
+    f.signup.mode = 'open';
+    f.signup.domains = 'not a domain';
+    expect(toPatch(f, base)).toEqual({ signup: { mode: 'open', allowed_domains: [] } });
+  });
+
   it('does not resend an untouched banner whose expiry has passed', () => {
     const withBanner = { ...base, banner: { message: 'Hi', severity: 'info', expires_at: '2020-01-01T00:00:00Z' } };
     const f = toForm(withBanner);
@@ -103,6 +111,18 @@ describe('fieldErrors', () => {
     expect(byField['signup.allowed_domains']).toEqual(['"x" is not a domain name']);
     expect(byField['banner.message']).toEqual(['must be an object']);
     expect(other).toEqual([{ path: 'mystery.key', label: 'mystery.key', messages: ['is not a known setting'] }]);
+  });
+});
+
+describe('hiddenFieldErrors', () => {
+  it('collects errors for fields the form is not showing', () => {
+    const f = toForm(base);
+    const byField = { 'banner.expires_at': ['must be in the future'], instance_name: ['x'], 'signup.allowed_domains': ['bad'] };
+    expect(hiddenFieldErrors(byField, f).map((e) => e.path)).toEqual(['banner.expires_at', 'signup.allowed_domains']);
+    f.banner_on = true;
+    f.signup_source = 'settings';
+    f.signup.mode = 'domains';
+    expect(hiddenFieldErrors(byField, f)).toEqual([]);
   });
 });
 

@@ -295,11 +295,17 @@
       <h3 id="ud-security">Sign-in and security</h3>
       <ul class="acts" role="list">
         <li>
-          <div>
-            <strong>Reset password</strong>
-            <p>{local ? 'Sets a new password and signs them out everywhere. Their API tokens are revoked.' : `Their password is managed by ${SOURCE_LABELS[user.auth_source] ?? user.auth_source}, not here.`}</p>
-          </div>
-          <Button size="sm" icon="key" disabled={!local} onclick={openReset}>Reset</Button>
+          {#if isSelf}
+            <!-- A reset signs the account out everywhere, this browser included: use the normal flow. -->
+            <div><strong>Your password</strong><p>Change it in your own settings, which keeps you signed in here.</p></div>
+            <Button size="sm" icon="key" href="/settings/security">Change</Button>
+          {:else}
+            <div>
+              <strong>Reset password</strong>
+              <p>{local ? 'Sets a new password and signs them out everywhere. Their API tokens are revoked.' : `Their password is managed by ${SOURCE_LABELS[user.auth_source] ?? user.auth_source}, not here.`}</p>
+            </div>
+            <Button size="sm" icon="key" disabled={!local} onclick={openReset}>Reset</Button>
+          {/if}
         </li>
         <li>
           <div><strong>Unlock sign-in</strong><p>Clears failed sign-in attempts, for someone locked out after too many wrong passwords.</p></div>
