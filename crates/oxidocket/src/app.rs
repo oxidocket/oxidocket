@@ -92,6 +92,7 @@ pub fn build(state: &AppState) -> Router {
             .layer(TraceLayer::new_for_http())
             .layer(PropagateRequestIdLayer::new(REQUEST_ID))
             .layer(security_headers)
+            .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(CompressionLayer::new())
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,

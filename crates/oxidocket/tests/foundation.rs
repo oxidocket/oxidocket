@@ -190,3 +190,22 @@ fn openapi_operations_are_complete_and_unique() {
         }
     }
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn framework_rejections_are_problem_json(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    // Malformed path parameter (not a UUID).
+    let res = app
+        .get("/api/v1/jobs/not-a-uuid")
+        .token(&alice)
+        .send()
+        .await;
+    res.assert_status(400);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    assert_eq!(res.json["type"], "bad_request");
+    // Wrong method on an existing route.
+    let res = app.delete("/api/v1/meta").send().await;
+    res.assert_status(405);
+    assert_eq!(res.json["type"], "method_not_allowed");
+}
