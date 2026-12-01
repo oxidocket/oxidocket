@@ -121,7 +121,7 @@ async fn oidc_login_works_and_a_replayed_callback_is_refused(pool: PgPool) {
         .post("/api/v1/admin/auth-providers")
         .token(&root)
         .json(json!({
-            "kind": "oidc", "name": "Mock",
+            "kind": "oidc", "name": "Mock", "enabled": true,
             "config": { "issuer_url": mock.base, "client_id": CLIENT,
                         "mapping": { "groups": "groups" } },
             "secrets": { "client_secret": "s" },

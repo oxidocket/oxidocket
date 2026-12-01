@@ -7,6 +7,7 @@
   import { isSafeUrl } from '../lib/format.js';
   import { login, session } from '../state/session.svelte.js';
   import InstanceBanner from '../components/InstanceBanner.svelte';
+  import SsoError from '../components/SsoError.svelte';
   import { instance, loadInstance, DEFAULT_NAME } from '../state/instance.svelte.js';
 
   $effect(() => {
@@ -88,6 +89,8 @@
     {#if instance.maintenance?.enabled}
       <div class="notice maint" role="status"><Icon name="wrench" size={16} /> {instance.maintenance.message || 'Maintenance in progress. You can sign in and read; changes are paused for now.'}</div>
     {/if}
+
+    <SsoError />
 
     {#if session.expired}
       <div class="notice" role="status"><Icon name="clock" size={16} /> Your session ended. Sign in again to continue.</div>

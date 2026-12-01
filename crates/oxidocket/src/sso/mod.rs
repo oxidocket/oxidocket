@@ -45,6 +45,15 @@ impl ProviderKind {
         }
     }
 
+    /// Settings a provider of this kind cannot work without.
+    pub fn required_settings(self) -> &'static [&'static str] {
+        match self {
+            Self::Ldap => &["url", "user_base_dn"],
+            Self::Oidc => &["issuer_url", "client_id"],
+            Self::Saml => &["idp_entity_id", "idp_sso_url", "idp_certificate"],
+        }
+    }
+
     /// Names of the write-only secrets this kind accepts.
     pub fn secret_names(self) -> &'static [&'static str] {
         match self {
@@ -178,8 +187,86 @@ impl ProviderConfig {
     /// Parse, normalise (apply defaults) and validate `value` for `kind`.
     /// Validation errors are keyed `config.<field>`.
     pub fn parse(kind: ProviderKind, value: serde_json::Value) -> Result<Self, ApiError> {
-        fn de<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, ApiError> {
-            serde_json::from_value(v).map_err(|e| ApiError::invalid("config", e.to_string()))
+        /// Serde errors become field errors on the offending input
+        /// (`config.issuer_url`, `config.mapping.groups`, …). Serde stops at
+        /// the first one, so the offending key is dropped and parsing retried
+        /// to report every bad setting at once.
+        fn de<T: serde::de::DeserializeOwned>(mut v: serde_json::Value) -> Result<T, ApiError> {
+            let mut errors = Errors::default();
+            for _ in 0..32 {
+                let e = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
+                    Ok(parsed) if errors.0.is_empty() => return Ok(parsed),
+                    Ok(_) => break,
+                    Err(e) => e,
+                };
+                let path = e.path().to_string();
+                let raw = e.inner().to_string();
+                let mut segments: Vec<String> = if path == "." || path.is_empty() {
+                    Vec::new()
+                } else {
+                    path.split('.').map(str::to_owned).collect()
+                };
+                let quoted = |prefix: &str| {
+                    raw.strip_prefix(prefix)
+                        .and_then(|r| r.split_once('`'))
+                        .map(|(name, _)| name.to_owned())
+                };
+                let message = if let Some(name) = quoted("missing field `") {
+                    segments.push(name);
+                    "is required".to_owned()
+                } else if let Some(name) = quoted("unknown field `") {
+                    if segments.last() != Some(&name) {
+                        segments.push(name);
+                    }
+                    "is not a setting for this kind of provider".to_owned()
+                } else if segments.last().is_some_and(|k| k == "timeout_seconds") {
+                    "must be between 1 and 120".to_owned()
+                } else {
+                    crate::api::body::plain_message(&raw)
+                };
+                errors.add(&segments.join("."), message);
+                // Drop the offending key and try again; stop if it can't be.
+                let Some((last, parents)) = segments.split_last() else {
+                    break;
+                };
+                let parent = parents
+                    .iter()
+                    .try_fold(&mut v, |node, key| node.get_mut(key.as_str()));
+                if parent
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|o| o.remove(last.as_str()))
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            Err(errors
+                .into_result()
+                .err()
+                .unwrap_or_else(|| ApiError::invalid("config", "is not valid")))
+        }
+        // Report every missing required setting at once, before serde stops
+        // at the first one.
+        let Some(object) = value.as_object() else {
+            return Err(ApiError::invalid("config", "must be an object"));
+        };
+        // Absent settings stop deserialization, so report them (and any blank
+        // ones) together; if none is absent, blank ones are reported with the
+        // rest of the validation below.
+        let absent = |key: &str| object.get(key).is_none_or(serde_json::Value::is_null);
+        let blank = |key: &str| {
+            absent(key)
+                || object
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.trim().is_empty())
+        };
+        if kind.required_settings().iter().any(|k| absent(k)) {
+            let mut missing = Errors::default();
+            for key in kind.required_settings().iter().filter(|k| blank(k)) {
+                missing.add(key, "is required");
+            }
+            missing.into_result()?;
         }
         let config = match kind {
             ProviderKind::Ldap => Self::Ldap(de::<ldap::LdapConfig>(value)?.normalized()),
@@ -306,10 +393,12 @@ pub struct Errors(BTreeMap<String, Vec<String>>);
 
 impl Errors {
     pub fn add(&mut self, field: &str, message: impl Into<String>) {
-        self.0
-            .entry(format!("config.{field}"))
-            .or_default()
-            .push(message.into());
+        let key = if field.is_empty() {
+            "config".to_owned()
+        } else {
+            format!("config.{field}")
+        };
+        self.0.entry(key).or_default().push(message.into());
     }
 
     /// Require a non-blank value.
@@ -445,28 +534,29 @@ impl Provider {
 
     /// OIDC redirect URI to register at the identity provider.
     pub fn oidc_redirect_url(&self, config: &Config) -> String {
-        format!(
-            "{}/api/v1/auth/oidc/{}/callback",
-            config.public_url, self.id
-        )
+        endpoint_urls(config, ProviderKind::Oidc, self.id, None)
+            .callback_url
+            .unwrap_or_default()
     }
 
     /// SAML metadata URL (also the default SP entity ID).
     pub fn saml_metadata_url(&self, config: &Config) -> String {
-        format!(
-            "{}/api/v1/auth/saml/{}/metadata",
-            config.public_url, self.id
-        )
+        endpoint_urls(config, ProviderKind::Saml, self.id, None)
+            .sp_metadata_url
+            .unwrap_or_default()
     }
 
     /// Our SAML entity ID and ACS URL for this provider.
     pub fn saml_urls(&self, config: &Config, saml: &saml::SamlConfig) -> saml::SpUrls {
+        let urls = endpoint_urls(
+            config,
+            ProviderKind::Saml,
+            self.id,
+            saml.sp_entity_id.as_deref(),
+        );
         saml::SpUrls {
-            entity_id: saml
-                .sp_entity_id
-                .clone()
-                .unwrap_or_else(|| self.saml_metadata_url(config)),
-            acs_url: format!("{}/api/v1/auth/saml/{}/acs", config.public_url, self.id),
+            entity_id: urls.sp_entity_id.unwrap_or_default(),
+            acs_url: urls.callback_url.unwrap_or_default(),
         }
     }
 
@@ -513,6 +603,48 @@ pub async fn enabled_provider(
         .await?
         .filter(|p| p.enabled && p.kind == kind)
         .ok_or_else(|| ApiError::not_found("identity provider"))
+}
+
+/// The URLs an identity-provider administrator must register for a provider
+/// of `kind` with `id`. Known before the provider is saved (the admin UI
+/// picks the id), because the IdP client usually has to exist first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct EndpointUrls {
+    /// OIDC redirect URI or SAML assertion consumer service (ACS) URL.
+    pub callback_url: Option<String>,
+    /// SAML only: our entity ID (the metadata URL unless configured).
+    pub sp_entity_id: Option<String>,
+    /// SAML only: where our SP metadata is served.
+    pub sp_metadata_url: Option<String>,
+}
+
+pub fn endpoint_urls(
+    config: &Config,
+    kind: ProviderKind,
+    id: Uuid,
+    sp_entity_id: Option<&str>,
+) -> EndpointUrls {
+    let base = &config.public_url;
+    match kind {
+        ProviderKind::Ldap => EndpointUrls::default(),
+        ProviderKind::Oidc => EndpointUrls {
+            callback_url: Some(format!("{base}/api/v1/auth/oidc/{id}/callback")),
+            ..EndpointUrls::default()
+        },
+        ProviderKind::Saml => {
+            let metadata = format!("{base}/api/v1/auth/saml/{id}/metadata");
+            EndpointUrls {
+                callback_url: Some(format!("{base}/api/v1/auth/saml/{id}/acs")),
+                sp_entity_id: Some(
+                    sp_entity_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| metadata.clone(), str::to_owned),
+                ),
+                sp_metadata_url: Some(metadata),
+            }
+        }
+    }
 }
 
 /// Whether username/password login against local accounts is allowed.
@@ -582,6 +714,93 @@ pub fn http_client() -> &'static openidconnect::reqwest::Client {
     &CLIENT
 }
 
+/// The admin UI's label for a configuration setting, for messages.
+pub fn setting_label(key: &str) -> &str {
+    match key {
+        "url" => "Server URL",
+        "starttls" => "StartTLS",
+        "bind_dn" => "Service account DN",
+        "user_base_dn" => "User search base",
+        "issuer_url" => "Issuer URL",
+        "client_id" => "Client ID",
+        "idp_entity_id" => "Identity provider entity ID",
+        "idp_sso_url" => "Single sign-on URL",
+        "idp_certificate" => "Identity provider signing certificate",
+        other => other,
+    }
+}
+
+/// An error with its sources ("a: b: c"), for logs and test details.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
+/// A short, plain-language cause for a failed connectivity test against
+/// `target` (the URL the administrator typed), from the technical error
+/// chain. The chain itself is still returned as the details.
+pub fn explain_failure(target: &str, technical: &str) -> String {
+    let t = technical.to_lowercase();
+    let host = url::Url::parse(target)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| target.to_owned());
+    let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
+    if has(&["oxidocket_secret_key"]) {
+        return "The stored secret can't be decrypted (was OXIDOCKET_SECRET_KEY changed?). Enter it again."
+            .into();
+    }
+    if has(&["connection refused"]) {
+        return format!("Couldn't reach {target} (connection refused).");
+    }
+    if has(&[
+        "dns error",
+        "failed to lookup address",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host",
+    ]) {
+        return format!("Couldn't find the server {host} (the name doesn't resolve).");
+    }
+    if has(&["timed out", "timeout", "deadline"]) {
+        return format!("Couldn't reach {target} (no answer in time).");
+    }
+    if has(&["certificate", "unknownissuer", "tls", "handshake"]) {
+        return format!(
+            "Couldn't verify the TLS certificate of {host}. Add its CA certificate or fix the server's certificate."
+        );
+    }
+    if has(&["unexpected issuer", "issuer mismatch"]) {
+        return "The issuer in the discovery document doesn't match the Issuer URL exactly (host, port and trailing slash must be identical)."
+            .into();
+    }
+    if has(&["404", "not found"]) && has(&["openid-configuration", "discovery"]) {
+        return format!(
+            "{target}/.well-known/openid-configuration was not found. Check the Issuer URL."
+        );
+    }
+    if has(&[
+        "service account bind failed",
+        "invalidcredentials",
+        "invalid credentials",
+    ]) {
+        return "The directory rejected the service account. Check its DN and password.".into();
+    }
+    if has(&["user_base_dn"]) {
+        return "Connected, but the user search base wasn't found. Check the DN.".into();
+    }
+    if has(&["bind_password secret is empty"]) {
+        return "A service account DN is set but its password isn't.".into();
+    }
+    "The test failed. See the details.".into()
+}
+
 /// Case-insensitive de-duplication helper for multi-valued attributes.
 pub fn dedup(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -595,6 +814,78 @@ pub fn dedup(values: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field_errors(kind: ProviderKind, v: serde_json::Value) -> BTreeMap<String, Vec<String>> {
+        match ProviderConfig::parse(kind, v) {
+            Err(ApiError::Validation(map)) => map,
+            other => panic!("expected field errors, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_failures_are_explained_plainly() {
+        let t = "https://id.invalid.example/realms/acme";
+        assert_eq!(
+            explain_failure(
+                t,
+                "identity provider discovery failed: Request failed: client error (Connect): dns error: failed to lookup address information: nodename nor servname provided, or not known"
+            ),
+            "Couldn't find the server id.invalid.example (the name doesn't resolve)."
+        );
+        assert_eq!(
+            explain_failure(
+                "ldap://ad:389",
+                "directory error: I/O error: Connection refused (os error 61)"
+            ),
+            "Couldn't reach ldap://ad:389 (connection refused)."
+        );
+        assert!(
+            explain_failure(
+                "ldaps://ad",
+                "I/O error: invalid peer certificate: UnknownIssuer"
+            )
+            .contains("TLS certificate of ad")
+        );
+        assert!(
+            explain_failure("ldap://ad", "service account bind failed: rc=49")
+                .contains("service account")
+        );
+        assert_eq!(
+            explain_failure(t, "something odd"),
+            "The test failed. See the details."
+        );
+    }
+
+    #[test]
+    fn config_errors_land_on_the_right_fields() {
+        use serde_json::json;
+        // Every missing required setting at once, as "is required".
+        let e = field_errors(ProviderKind::Oidc, json!({}));
+        assert_eq!(e["config.issuer_url"], ["is required"]);
+        assert_eq!(e["config.client_id"], ["is required"]);
+        let e = field_errors(ProviderKind::Saml, json!({ "idp_entity_id": " " }));
+        assert_eq!(
+            e.keys().collect::<Vec<_>>(),
+            [
+                "config.idp_certificate",
+                "config.idp_entity_id",
+                "config.idp_sso_url"
+            ]
+        );
+        // Wrong types and unknown keys name their path; no Rust type names.
+        let e = field_errors(
+            ProviderKind::Ldap,
+            json!({ "url": "ldap://x", "user_base_dn": "dc=x", "timeout_seconds": "abc" }),
+        );
+        assert_eq!(e["config.timeout_seconds"], ["must be between 1 and 120"]);
+        let e = field_errors(
+            ProviderKind::Oidc,
+            json!({ "issuer_url": "https://x", "client_id": "c", "mapping": { "usrname": "u" } }),
+        );
+        assert!(e.contains_key("config.mapping.usrname"), "{e:?}");
+        let e = field_errors(ProviderKind::Oidc, json!("nope"));
+        assert_eq!(e["config"], ["must be an object"]);
+    }
 
     #[test]
     fn mapping_defaults_fill_only_unset_names() {

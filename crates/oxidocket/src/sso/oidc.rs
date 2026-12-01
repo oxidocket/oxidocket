@@ -201,16 +201,7 @@ async fn metadata(
     m.map_err(OidcError::Discovery)
 }
 
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut out = e.to_string();
-    let mut src = e.source();
-    while let Some(s) = src {
-        out.push_str(": ");
-        out.push_str(&s.to_string());
-        src = s.source();
-    }
-    out
-}
+use super::error_chain;
 
 /// What [`Oidc::authorize`] hands back to the caller to persist.
 pub struct Authorization {
