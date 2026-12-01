@@ -154,6 +154,7 @@ pub async fn transition_allowed(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewStatus {
     pub name: String,
     pub category: StatusCategory,
@@ -163,10 +164,15 @@ pub struct NewStatus {
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StatusPatch {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub category: Option<StatusCategory>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub color: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub position: Option<i32>,
 }
 
@@ -337,6 +343,7 @@ pub async fn reorder(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TransitionsUpdate {
     /// `false` allows any status → any status.
     pub restricted: bool,
@@ -417,6 +424,13 @@ pub async fn delete(
     replacement: Option<Uuid>,
 ) -> ApiResult<()> {
     get(&mut *conn, project_id, id).await?;
+    // Lock the status first: moves into it (which need a key-share lock on it
+    // for the foreign key) wait, then fail cleanly once it is gone, instead of
+    // committing after the scan below and leaving issues in a deleted status.
+    sqlx::query("SELECT 1 FROM statuses WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM statuses WHERE project_id = $1")
         .bind(project_id)
         .fetch_one(&mut *conn)

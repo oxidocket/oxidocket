@@ -10,11 +10,13 @@
 pub mod access;
 pub mod comments;
 pub mod history;
+pub mod import;
 pub mod issue_types;
 pub mod issues;
 pub mod links;
 pub mod members;
 pub mod projects;
+pub mod rank;
 pub mod statuses;
 pub mod watchers;
 
@@ -41,8 +43,16 @@ impl FieldErrors {
             .push(message.into());
     }
 
+    /// Reject NUL characters, which Postgres text cannot store.
+    pub fn no_nul(&mut self, field: &str, value: &str) {
+        if value.contains('\0') {
+            self.add(field, "must not contain NUL characters");
+        }
+    }
+
     /// Validate a trimmed, length-bounded text field; returns the trimmed value.
     pub fn text(&mut self, field: &str, value: &str, min: usize, max: usize) -> String {
+        self.no_nul(field, value);
         let v = value.trim();
         let len = v.chars().count();
         if len < min {

@@ -119,7 +119,7 @@ impl From<Row> for Link {
     }
 }
 
-/// Links of an issue whose other end `viewer` can see (`$2`/`$3`).
+/// Links of issue `$1` whose other end user `$2` can see.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
@@ -132,9 +132,7 @@ macro_rules! select {
                JOIN projects op ON op.id = o.project_id
                JOIN statuses s ON s.id = o.status_id
               WHERE (l.source_id = $1 OR l.target_id = $1)
-                AND ($2 OR op.visibility = 'internal'
-                     OR EXISTS (SELECT 1 FROM project_members m
-                                 WHERE m.project_id = op.id AND m.user_id = $3)) ",
+                AND project_role_of($2, op.id) IS NOT NULL ",
             $rest
         )
     };
@@ -147,7 +145,6 @@ pub async fn list<'e>(
 ) -> ApiResult<Vec<Link>> {
     let rows: Vec<Row> = sqlx::query_as(select!("ORDER BY l.created_at, l.id"))
         .bind(issue_id)
-        .bind(viewer.is_admin)
         .bind(viewer.user_id)
         .fetch_all(db)
         .await?;
@@ -155,9 +152,8 @@ pub async fn list<'e>(
 }
 
 async fn get(conn: &mut PgConnection, viewer: Viewer, issue_id: Uuid, id: Uuid) -> ApiResult<Link> {
-    let row: Row = sqlx::query_as(select!("AND l.id = $4"))
+    let row: Row = sqlx::query_as(select!("AND l.id = $3"))
         .bind(issue_id)
-        .bind(viewer.is_admin)
         .bind(viewer.user_id)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -220,6 +216,26 @@ pub async fn create(
         return Err(ApiError::invalid("issue", "an issue cannot link to itself"));
     }
     let (stored, outgoing) = kind.stored();
+    if stored == "blocks" {
+        let (source_id, target_id) = if outgoing {
+            (this.id, other.id)
+        } else {
+            (other.id, this.id)
+        };
+        let mutual: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM issue_links
+                         WHERE kind = 'blocks' AND source_id = $1 AND target_id = $2)",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if mutual {
+            return Err(ApiError::conflict(
+                "the other issue already blocks this one",
+            ));
+        }
+    }
     let (source, target) = if outgoing {
         (this, other)
     } else {

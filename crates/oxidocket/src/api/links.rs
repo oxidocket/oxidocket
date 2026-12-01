@@ -50,6 +50,7 @@ async fn list_links(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct NewLink {
     /// The relation from this issue to `issue`.
     kind: LinkKind,
@@ -132,6 +133,7 @@ async fn list_watchers(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct NewWatcher {
     /// Defaults to yourself. Adding someone else requires the Member role.
     user_id: Option<Uuid>,
@@ -156,7 +158,8 @@ async fn add_watcher(
     } else {
         ProjectRole::Member
     };
-    let i = access::issue(&state.db, &user, &issue_key, min).await?;
+    // No new watchers on archived projects (unwatching stays possible).
+    let i = access::active_issue(&state.db, &user, &issue_key, min).await?;
     if target != user.id
         && access::role_of(&state.db, target, i.project.id)
             .await?

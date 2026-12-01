@@ -107,7 +107,10 @@ async fn record(
         events,
         project_id,
         &format!("member.{action}"),
-        json!({ "user_id": user_id, "role": role }),
+        match role {
+            Some(role) => json!({ "user_id": user_id, "role": role }),
+            None => json!({ "user_id": user_id }),
+        },
     )
     .await
 }

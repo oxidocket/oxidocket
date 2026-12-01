@@ -9,8 +9,10 @@ use std::{collections::HashSet, convert::Infallible, sync::LazyLock, time::Durat
 
 use axum::{
     extract::State,
+    http::{HeaderMap, header},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
+use axum_extra::extract::CookieJar;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
@@ -26,7 +28,7 @@ use uuid::Uuid;
 use crate::{
     api::body::QueryParams,
     auth::{
-        AuthUser,
+        self, AuthUser,
         authz::{self, ProjectRole},
     },
     coord::events::Event,
@@ -83,6 +85,55 @@ async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiRes
     }
 }
 
+/// The credential a stream was opened with, so it can be re-validated: a
+/// revoked token or expired session ends the stream.
+#[derive(Clone)]
+enum Credential {
+    /// SHA-256 of the API token.
+    Token(Vec<u8>),
+    /// Raw session cookie value.
+    Session(String),
+}
+
+impl Credential {
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        if let Some(raw) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            return Some(Self::Token(auth::token::hash(raw.trim())));
+        }
+        CookieJar::from_headers(headers)
+            .get(auth::SESSION_COOKIE)
+            .map(|c| Self::Session(c.value().to_owned()))
+    }
+
+    async fn is_valid(&self, db: &PgPool) -> ApiResult<bool> {
+        Ok(match self {
+            Self::Token(hash) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE token_hash = $1
+                                   AND revoked_at IS NULL
+                                   AND (expires_at IS NULL OR expires_at > now()))",
+                )
+                .bind(hash)
+                .fetch_one(db)
+                .await?
+            }
+            Self::Session(raw) => auth::session::lookup(db, raw).await?.is_some(),
+        })
+    }
+}
+
+/// Events that can change who may see what: re-check access at once.
+const ACCESS_EVENTS: [&str; 4] = [
+    "member.removed",
+    "member.updated",
+    "project.updated",
+    "issue.deleted",
+];
+
 async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) -> ApiResult<()> {
     let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
         .bind(user.id)
@@ -121,11 +172,37 @@ struct Subscription {
     parsed: Vec<(String, Uuid)>,
     db: PgPool,
     user: AuthUser,
+    credential: Option<Credential>,
     recheck: tokio::time::Interval,
     done: bool,
 }
 
 impl Subscription {
+    /// Could `ev` change what this subscriber may see? (A membership change
+    /// of this user anywhere, or an access-relevant change on a followed topic.)
+    fn affects_access(&self, ev: &Event) -> bool {
+        ACCESS_EVENTS.contains(&ev.kind.as_str())
+            && (self.topics.contains(&ev.topic)
+                || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
+    }
+
+    /// Still allowed? Otherwise the `revoked` event that ends the stream.
+    async fn still_allowed(&mut self) -> Option<SseEvent> {
+        let credential_ok = match &self.credential {
+            Some(c) => c.is_valid(&self.db).await.unwrap_or(false),
+            None => true,
+        };
+        let result = if credential_ok {
+            authorize_all(&self.db, &self.user, &self.parsed).await
+        } else {
+            Err(ApiError::Unauthenticated)
+        };
+        result.err().map(|e| {
+            self.done = true;
+            sse_event("revoked", &json!({ "reason": e.to_string() }))
+        })
+    }
+
     async fn next(mut self) -> Option<(Result<SseEvent, Infallible>, Self)> {
         if self.done {
             return None;
@@ -136,30 +213,34 @@ impl Subscription {
         }
         loop {
             tokio::select! {
-            _ = self.shutdown.changed() => {
-                self.done = true;
-                return Some((Ok(sse_event("shutdown", &json!({}))), self));
-            }
-                    msg = self.rx.recv() => match msg {
-                        Ok(ev) if self.topics.contains(&ev.topic) => {
+                _ = self.shutdown.changed() => {
+                    self.done = true;
+                    return Some((Ok(sse_event("shutdown", &json!({}))), self));
+                }
+                msg = self.rx.recv() => match msg {
+                    Ok(ev) => {
+                        if self.affects_access(&ev)
+                            && let Some(revoked) = self.still_allowed().await
+                        {
+                            return Some((Ok(revoked), self));
+                        }
+                        if self.topics.contains(&ev.topic) {
                             let data = serde_json::to_value(&ev).unwrap_or_default();
                             return Some((Ok(sse_event(&ev.kind, &data)), self));
                         }
-                        Ok(_) => {}
-                        Err(RecvError::Lagged(missed)) => {
-                            let data = json!({ "missed": missed });
-                            return Some((Ok(sse_event("resync", &data)), self));
-                        }
-                        Err(RecvError::Closed) => return None,
-                    },
-                    _ = self.recheck.tick() => {
-                        if let Err(e) = authorize_all(&self.db, &self.user, &self.parsed).await {
-                            self.done = true;
-                            let data = json!({ "reason": e.to_string() });
-                            return Some((Ok(sse_event("revoked", &data)), self));
-                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        let data = json!({ "missed": missed });
+                        return Some((Ok(sse_event("resync", &data)), self));
+                    }
+                    Err(RecvError::Closed) => return None,
+                },
+                _ = self.recheck.tick() => {
+                    if let Some(revoked) = self.still_allowed().await {
+                        return Some((Ok(revoked), self));
                     }
                 }
+            }
         }
     }
 }
@@ -180,6 +261,7 @@ impl Subscription {
 async fn stream_events(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     QueryParams(params): QueryParams<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
@@ -197,6 +279,7 @@ async fn stream_events(
         parsed,
         db: state.db.clone(),
         user,
+        credential: Credential::from_headers(&headers),
         recheck,
         done: false,
     };

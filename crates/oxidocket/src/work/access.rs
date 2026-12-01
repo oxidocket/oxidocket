@@ -190,24 +190,11 @@ pub async fn role_of(
     user_id: Uuid,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    let row: Option<(bool, String, Option<ProjectRole>)> = sqlx::query_as(
-        "SELECT u.is_admin, p.visibility, m.role
-           FROM users u
-           JOIN projects p ON p.id = $2
-      LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = u.id
-          WHERE u.id = $1 AND u.is_active",
-    )
-    .bind(user_id)
-    .bind(project_id)
-    .fetch_optional(db)
-    .await?;
-    Ok(row.and_then(|(is_admin, visibility, role)| {
-        if is_admin {
-            Some(ProjectRole::Admin)
-        } else {
-            role.or((visibility == "internal").then_some(ProjectRole::Viewer))
-        }
-    }))
+    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+        .bind(user_id)
+        .bind(project_id)
+        .fetch_one(db)
+        .await?)
 }
 
 #[cfg(test)]

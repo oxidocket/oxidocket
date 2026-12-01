@@ -236,9 +236,9 @@ async fn links_are_shown_from_both_sides(pool: PgPool) {
         .token(&t.viewer)
         .send()
         .await;
-    assert_eq!(activity.json["items"][0]["field"], "links");
+    assert_eq!(activity.json["items"][1]["field"], "links");
     assert_eq!(
-        activity.json["items"][0]["new"],
+        activity.json["items"][1]["new"],
         json!({ "kind": "is_blocked_by", "issue": "LNK-1", "issue_id": theirs.json[0]["issue"]["id"] })
     );
 
@@ -410,4 +410,42 @@ async fn watchers(pool: PgPool) {
         names(&app.get(path).token(&t.viewer).send().await.json),
         ["wat_member"]
     );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn mutual_blocks_and_watching_archived_projects_are_refused(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MUT").await;
+    issue(&app, &t.member, "MUT", "a").await;
+    issue(&app, &t.member, "MUT", "b").await;
+    let link = |from: &str, kind: &str, to: &str| {
+        app.post(&format!("/api/v1/issues/{from}/links"))
+            .token(&t.member)
+            .json(json!({ "kind": kind, "issue": to }))
+            .send()
+    };
+    link("MUT-1", "blocks", "MUT-2").await.assert_status(201);
+    link("MUT-2", "blocks", "MUT-1").await.assert_status(409);
+    link("MUT-1", "is_blocked_by", "MUT-2")
+        .await
+        .assert_status(409);
+
+    app.delete("/api/v1/projects/MUT")
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    let path = "/api/v1/issues/MUT-1/watchers";
+    app.post(path)
+        .token(&t.viewer)
+        .json(json!({}))
+        .send()
+        .await
+        .assert_status(409);
+    // Unwatching is still possible.
+    app.delete(&format!("{path}/{}", t.member.id))
+        .token(&t.member)
+        .send()
+        .await
+        .assert_status(204);
 }

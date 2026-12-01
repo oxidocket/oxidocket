@@ -151,7 +151,7 @@ async fn deleting_a_used_type_requires_a_replacement(pool: PgPool) {
         .token(&t.admin)
         .send()
         .await;
-    let change = &activity.json["items"][0];
+    let change = &activity.json["items"][1];
     assert_eq!(change["field"], "type");
     assert_eq!(change["old"]["name"], "Bug");
     assert_eq!(change["new"]["name"], "Task");
@@ -297,7 +297,7 @@ async fn deleting_a_used_status_requires_a_replacement(pool: PgPool) {
         .token(&t.admin)
         .send()
         .await;
-    assert_eq!(activity.json["items"][0]["field"], "status");
+    assert_eq!(activity.json["items"][1]["field"], "status");
 
     let wf = app
         .get("/api/v1/projects/DEL/workflow")

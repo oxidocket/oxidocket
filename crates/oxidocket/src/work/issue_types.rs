@@ -85,6 +85,7 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, project_id: Uuid, id: Uuid) -> Api
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewIssueType {
     pub name: String,
     #[serde(default)]
@@ -98,17 +99,27 @@ pub struct NewIssueType {
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssueTypePatch {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub icon: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub color: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub level: Option<i16>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub position: Option<i32>,
 }
 
 fn validate(errors: &mut FieldErrors, p: &IssueTypePatch) -> Option<String> {
     let name = p.name.as_deref().map(|n| errors.text("name", n, 1, 60));
+    if let Some(d) = &p.description {
+        errors.no_nul("description", d);
+    }
     if p.description
         .as_deref()
         .is_some_and(|d| d.chars().count() > 1000)

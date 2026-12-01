@@ -143,6 +143,7 @@ async fn delete_status(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct StatusOrder {
     /// Every status id of the project, in the new order.
     status_ids: Vec<Uuid>,

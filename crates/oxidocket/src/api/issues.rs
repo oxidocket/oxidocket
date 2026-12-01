@@ -53,6 +53,8 @@ struct IssueQuery {
     parent: Option<String>,
     /// `rank` (default), `created` or `updated` (newest first).
     order: Option<Order>,
+    /// `description` to include issue descriptions (left out of lists by default).
+    include: Option<String>,
 }
 
 fn split(list: &str) -> impl Iterator<Item = &str> {
@@ -116,24 +118,34 @@ async fn build_filter(
     }
     if let Some(list) = q.assignee.as_deref() {
         let mut ids = Vec::new();
-        let mut names = Vec::new();
+        let mut others: Vec<String> = Vec::new();
         for v in split(list) {
             match v {
                 "me" => ids.push(user.id),
                 "unassigned" => filter.unassigned = true,
-                _ => match Uuid::try_parse(v) {
-                    Ok(id) => ids.push(id),
-                    Err(_) => names.push(v.to_lowercase()),
-                },
+                _ => others.push(v.to_lowercase()),
             }
         }
-        if !names.is_empty() {
-            let found: Vec<Uuid> =
-                sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = ANY($1)")
-                    .bind(&names)
-                    .fetch_all(&state.db)
-                    .await?;
-            ids.extend(found);
+        if !others.is_empty() {
+            // User ids or usernames; unknown ones are an error, like unknown statuses.
+            let found: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, lower(username) FROM users
+              WHERE id::text = ANY($1) OR lower(username) = ANY($1)",
+            )
+            .bind(&others)
+            .fetch_all(&state.db)
+            .await?;
+            if let Some(unknown) = others.iter().find(|o| {
+                !found
+                    .iter()
+                    .any(|(id, name)| id.to_string() == **o || name == *o)
+            }) {
+                return Err(ApiError::invalid(
+                    "assignee",
+                    format!("unknown user {unknown:?}"),
+                ));
+            }
+            ids.extend(found.into_iter().map(|(id, _)| id));
         }
         filter.assignees = Some(ids);
     }
@@ -166,6 +178,10 @@ async fn list_issues(
 ) -> ApiResult<Json<Page<Issue>>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
+    let with_description = q
+        .include
+        .as_deref()
+        .is_some_and(|i| split(i).any(|f| f == "description"));
     let filter = build_filter(&state, &user, &p, q).await?;
     let rows = issues::list(
         &state.db,
@@ -177,6 +193,16 @@ async fn list_issues(
         page.limit(),
     )
     .await?;
+    let rows = if with_description {
+        rows
+    } else {
+        rows.into_iter()
+            .map(|i| Issue {
+                description: None,
+                ..i
+            })
+            .collect()
+    };
     Ok(Json(Page::from_rows(rows, page.limit(), |i| {
         order.cursor_of(i)
     })))
@@ -203,6 +229,7 @@ async fn create_issue(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct BulkUpdate {
     /// Issue keys or ids in this project (at most 500).
     issues: Vec<String>,
@@ -332,6 +359,7 @@ async fn delete_issue(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct RankRequest {
     /// Place immediately before this issue (key or id).
     before: Option<String>,

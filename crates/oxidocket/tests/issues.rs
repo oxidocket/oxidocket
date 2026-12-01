@@ -338,11 +338,18 @@ async fn patch_records_history_and_activity(pool: PgPool) {
     let items = activity.json["items"].as_array().unwrap();
     let fields: Vec<&str> = items
         .iter()
-        .map(|a| a["field"].as_str().unwrap_or("<comment>"))
+        .map(|a| {
+            a["field"].as_str().unwrap_or(if a["kind"] == "created" {
+                "<created>"
+            } else {
+                "<comment>"
+            })
+        })
         .collect();
     assert_eq!(
         fields,
         [
+            "<created>",
             "summary",
             "status",
             "priority",
@@ -360,15 +367,17 @@ async fn patch_records_history_and_activity(pool: PgPool) {
         .filter(|f| *f != "priority")
         .collect::<Vec<_>>()
     );
-    let summary = &items[0];
+    assert_eq!(items[0]["kind"], "created");
+    assert_eq!(items[0]["actor"]["username"], "his_admin");
+    let summary = &items[1];
     assert_eq!(summary["kind"], "change");
     assert_eq!(summary["old"], "Original");
     assert_eq!(summary["new"], "Renamed");
     assert_eq!(summary["actor"]["username"], "his_member");
-    let status = &items[1];
+    let status = &items[2];
     assert_eq!(status["old"]["name"], "To Do");
     assert_eq!(status["new"]["name"], "In Progress");
-    let comment = &items[5];
+    let comment = &items[6];
     assert_eq!(comment["kind"], "comment");
     assert_eq!(comment["body"], "on it");
 
@@ -760,7 +769,229 @@ async fn concurrent_hierarchy_rank_and_bulk_changes_do_not_deadlock(pool: PgPool
             requests.push(app.request(method, path).token(&t.member).json(body).send());
         }
     }
+    // Every request must succeed: no deadlocks (500) and no spurious 404s.
     for res in join_all(requests).await {
-        assert!(res.status.as_u16() < 500, "{}", res.text());
+        res.assert_status(200);
     }
+}
+
+/// Run `request` while another transaction holds an uncommitted change to the
+/// same rows (via `sql`), committing it after a short delay.
+async fn with_concurrent_change(
+    app: &TestApp,
+    sql: &str,
+    request: impl std::future::Future<Output = TestResponse>,
+) -> TestResponse {
+    let mut tx = app.db().begin().await.expect("begin");
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&mut *tx)
+        .await
+        .expect("concurrent change");
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.expect("commit");
+    };
+    let (res, ()) = tokio::join!(request, commit);
+    res
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn edits_racing_a_concurrent_status_change_do_not_404(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "EPQ").await;
+    let i = issue(&app, &t.member, "EPQ", "race").await;
+    let doing = status_id(&app, &t.admin, "EPQ", "In Progress").await;
+    let id = i["id"].as_str().unwrap();
+    let sql = format!("UPDATE issues SET status_id = '{doing}' WHERE id = '{id}'");
+    let res = with_concurrent_change(
+        &app,
+        &sql,
+        app.patch("/api/v1/issues/EPQ-1")
+            .token(&t.member)
+            .json(json!({ "priority": "lowest" }))
+            .send(),
+    )
+    .await;
+    res.assert_status(200);
+    assert_eq!(res.json["priority"], "lowest");
+    assert_eq!(res.json["status"]["name"], "In Progress");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_a_status_waits_for_moves_into_it(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SDR").await;
+    let i = issue(&app, &t.member, "SDR", "race").await;
+    let review = status_id(&app, &t.admin, "SDR", "In Review").await;
+    let todo = status_id(&app, &t.admin, "SDR", "To Do").await;
+    // A move into "In Review" is in flight while the admin deletes it: the
+    // delete waits, then moves the issue to the replacement.
+    let id = i["id"].as_str().unwrap();
+    let sql = format!("UPDATE issues SET status_id = '{review}' WHERE id = '{id}'");
+    let res = with_concurrent_change(
+        &app,
+        &sql,
+        app.delete(&format!(
+            "/api/v1/projects/SDR/statuses/{review}?replacement={todo}"
+        ))
+        .token(&t.admin)
+        .send(),
+    )
+    .await;
+    res.assert_status(204);
+    let got = app
+        .get("/api/v1/issues/SDR-1")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(got.json["status"]["name"], "To Do");
+
+    // The other order: a delete is in flight while a member moves an issue
+    // into the doomed status. The move fails cleanly as a field error.
+    let doing = status_id(&app, &t.admin, "SDR", "In Progress").await;
+    let sql = format!(
+        "SELECT 1 FROM statuses WHERE id = '{doing}' FOR UPDATE; DELETE FROM statuses WHERE id = '{doing}'"
+    );
+    let mut tx = app.db().begin().await.unwrap();
+    for stmt in sql.split("; ") {
+        sqlx::query(sqlx::AssertSqlSafe(stmt.to_owned()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let move_in = app
+        .patch("/api/v1/issues/SDR-1")
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+    };
+    let (res, ()) = tokio::join!(move_in, commit);
+    assert_invalid(&res, "status_id");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn text_with_nul_is_a_field_error(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "NUL").await;
+    let post = |body: Value| {
+        app.post("/api/v1/projects/NUL/issues")
+            .token(&t.member)
+            .json(body)
+            .send()
+    };
+    assert_invalid(&post(json!({ "summary": "a\0b" })).await, "summary");
+    assert_invalid(
+        &post(json!({ "summary": "ok", "description": "x\0" })).await,
+        "description",
+    );
+    assert_invalid(
+        &post(json!({ "summary": "ok", "labels": ["a\0"] })).await,
+        "labels",
+    );
+    issue(&app, &t.member, "NUL", "fine").await;
+    let res = app
+        .post("/api/v1/issues/NUL-1/comments")
+        .token(&t.member)
+        .json(json!({ "body": "\0" }))
+        .send()
+        .await;
+    assert_invalid(&res, "body");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn request_shapes_are_strict(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "STR").await;
+    issue(&app, &t.member, "STR", "x").await;
+    // Unknown fields are rejected rather than silently ignored.
+    let res = app
+        .patch("/api/v1/issues/STR-1")
+        .token(&t.member)
+        .json(json!({ "summery": "typo" }))
+        .send()
+        .await;
+    res.assert_status(422);
+    assert!(res.text().contains("summery"), "{}", res.text());
+    // Null is only allowed for clearable fields.
+    for field in ["summary", "status_id", "priority", "labels"] {
+        let res = app
+            .patch("/api/v1/issues/STR-1")
+            .token(&t.member)
+            .json(json!({ field: null }))
+            .send()
+            .await;
+        assert_invalid(&res, field);
+    }
+    app.patch("/api/v1/issues/STR-1")
+        .token(&t.member)
+        .json(json!({ "assignee_id": null, "due_date": null }))
+        .send()
+        .await
+        .assert_status(200);
+    // Nested paths are named.
+    let res = app
+        .post("/api/v1/projects/STR/issues/bulk-update")
+        .token(&t.member)
+        .json(json!({ "issues": ["STR-1"], "changes": { "priority": "urgent" } }))
+        .send()
+        .await;
+    assert_invalid(&res, "changes.priority");
+    // Non-422 rejections keep their status (rendered as problem+json).
+    let res = app
+        .patch("/api/v1/issues/STR-1")
+        .token(&t.member)
+        .body("text/plain", "summary=x")
+        .send()
+        .await;
+    res.assert_status(415);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    let res = app
+        .patch("/api/v1/issues/STR-1")
+        .token(&t.member)
+        .body("application/json", "{\"summary\": ")
+        .send()
+        .await;
+    res.assert_status(400);
+    assert!(!res.text().contains("line 1"), "{}", res.text());
+    // Unknown assignees are an error, like unknown statuses.
+    let res = app
+        .get("/api/v1/projects/STR/issues?assignee=nobody")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_invalid(&res, "assignee");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn lists_leave_out_descriptions_unless_asked(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SLM").await;
+    create_issue(
+        &app,
+        &t.member,
+        "SLM",
+        json!({ "summary": "x", "description": "long text" }),
+    )
+    .await;
+    let slim = app
+        .get("/api/v1/projects/SLM/issues")
+        .token(&t.member)
+        .send()
+        .await;
+    assert!(slim.json["items"][0].get("description").is_none());
+    let full = app
+        .get("/api/v1/projects/SLM/issues?include=description")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(full.json["items"][0]["description"], "long text");
+    let one = app
+        .get("/api/v1/issues/SLM-1")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(one.json["description"], "long text");
 }

@@ -20,7 +20,7 @@ pub struct Comment {
     pub id: Uuid,
     pub issue_id: Uuid,
     pub author: Option<UserRef>,
-    /// Markdown.
+    /// Markdown, stored raw: clients must render it sanitized.
     pub body: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -99,8 +99,9 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, issue_id: Uuid, id: Uuid) -> ApiRe
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CommentBody {
-    /// Markdown, 1-50000 characters.
+    /// Markdown, 1-50000 characters, stored raw: clients must render it sanitized.
     pub body: String,
 }
 

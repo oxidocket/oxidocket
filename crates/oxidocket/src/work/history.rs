@@ -74,6 +74,8 @@ pub async fn record_changes(
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum ActivityKind {
+    /// The issue was created (`actor` is the reporter).
+    Created,
     Change,
     Comment,
 }
@@ -82,7 +84,7 @@ pub enum ActivityKind {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Activity {
     pub kind: ActivityKind,
-    /// History entry id or comment id.
+    /// Opaque: history entry id, comment id, or all zeros for `created`.
     pub id: String,
     pub at: DateTime<Utc>,
     pub actor: Option<UserRef>,
@@ -128,35 +130,40 @@ pub async fn activity<'e>(
     let (after_at, after_id) = after.unzip();
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT * FROM (
-             SELECT 'change' AS kind, lpad(h.id::text, 20, '0') AS id, h.at, h.actor_id,
-                    u.username AS actor_username, u.display_name AS actor_display_name,
-                    u.avatar_url AS actor_avatar_url,
-                    h.field, h.old_value, h.new_value, NULL::text AS body, NULL::timestamptz AS updated_at
-               FROM issue_history h LEFT JOIN users u ON u.id = h.actor_id
-    WHERE h.issue_id = $1
-      -- Link entries name another issue: hide those the viewer cannot see.
-      AND (h.field <> 'links' OR EXISTS (
-           SELECT 1 FROM issues o JOIN projects op ON op.id = o.project_id
-            WHERE o.id = (COALESCE(NULLIF(h.new_value, 'null'::jsonb), h.old_value)->>'issue_id')::uuid
-              AND ($5 OR op.visibility = 'internal'
-                   OR EXISTS (SELECT 1 FROM project_members m
-                               WHERE m.project_id = op.id AND m.user_id = $6))))
-UNION ALL
-             SELECT 'comment', c.id::text, c.created_at, c.author_id,
-                    u.username, u.display_name, u.avatar_url,
-                    NULL, NULL, NULL, c.body, c.updated_at
-               FROM comments c LEFT JOIN users u ON u.id = c.author_id
-              WHERE c.issue_id = $1
-         ) a
-         WHERE $2::timestamptz IS NULL OR (a.at, a.id) > ($2, $3)
-         ORDER BY a.at, a.id
-         LIMIT $4",
+         SELECT 'created' AS kind, lpad('0', 20, '0') AS id, i.created_at AS at,
+                i.reporter_id AS actor_id, u.username AS actor_username,
+                u.display_name AS actor_display_name, u.avatar_url AS actor_avatar_url,
+                NULL::text AS field, NULL::jsonb AS old_value, NULL::jsonb AS new_value,
+                NULL::text AS body, NULL::timestamptz AS updated_at
+           FROM issues i LEFT JOIN users u ON u.id = i.reporter_id
+          WHERE i.id = $1
+      UNION ALL
+         SELECT 'change', lpad(h.id::text, 20, '0'), h.at, h.actor_id,
+                u.username, u.display_name, u.avatar_url,
+                h.field, h.old_value, h.new_value, NULL, NULL
+           FROM issue_history h LEFT JOIN users u ON u.id = h.actor_id
+          WHERE h.issue_id = $1
+            -- Link entries name another issue: hide those the viewer cannot see.
+            AND (h.field <> 'links' OR EXISTS (
+                 SELECT 1 FROM issues o
+                  WHERE o.id = (COALESCE(NULLIF(h.new_value, 'null'::jsonb), h.old_value)
+                                ->> 'issue_id')::uuid
+                    AND project_role_of($5, o.project_id) IS NOT NULL))
+      UNION ALL
+         SELECT 'comment', c.id::text, c.created_at, c.author_id,
+                u.username, u.display_name, u.avatar_url,
+                NULL, NULL, NULL, c.body, c.updated_at
+           FROM comments c LEFT JOIN users u ON u.id = c.author_id
+          WHERE c.issue_id = $1
+     ) a
+     WHERE $2::timestamptz IS NULL OR (a.at, a.id) > ($2, $3)
+     ORDER BY a.at, a.id
+     LIMIT $4",
     )
     .bind(issue_id)
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
-    .bind(viewer.is_admin)
     .bind(viewer.user_id)
     .fetch_all(db)
     .await?;

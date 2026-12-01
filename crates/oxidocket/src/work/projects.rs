@@ -91,20 +91,19 @@ impl From<Row> for Project {
     }
 }
 
-/// Projects as seen by user `$1` (`$2` = is system admin), with `my_role`.
+/// Projects with the role of user `$1` in each (`my_role`, null if hidden).
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT p.id, p.key, p.name, p.description, p.visibility, p.color, p.icon,
-                    p.is_archived, p.transitions_restricted, p.created_at, p.updated_at,
-                    l.id AS lead_id, l.username AS lead_username,
-                    l.display_name AS lead_display_name, l.avatar_url AS lead_avatar_url,
-                    CASE WHEN $2 THEN 'admin'
-                         ELSE COALESCE(m.role, CASE WHEN p.visibility = 'internal' THEN 'viewer' END)
-                    END AS my_role
-               FROM projects p
-          LEFT JOIN users l ON l.id = p.lead_id
-          LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = $1 ",
+            "SELECT * FROM (
+                 SELECT p.id, p.key, p.name, p.description, p.visibility, p.color, p.icon,
+                        p.is_archived, p.transitions_restricted, p.created_at, p.updated_at,
+                        l.id AS lead_id, l.username AS lead_username,
+                        l.display_name AS lead_display_name, l.avatar_url AS lead_avatar_url,
+                        project_role_of($1, p.id) AS my_role
+                   FROM projects p
+              LEFT JOIN users l ON l.id = p.lead_id
+             ) p ",
             $rest
         )
     };
@@ -114,22 +113,17 @@ macro_rules! select {
 #[derive(Debug, Clone, Copy)]
 pub struct Viewer {
     pub user_id: Uuid,
-    pub is_admin: bool,
 }
 
 impl From<&crate::auth::AuthUser> for Viewer {
     fn from(u: &crate::auth::AuthUser) -> Self {
-        Self {
-            user_id: u.id,
-            is_admin: u.is_admin,
-        }
+        Self { user_id: u.id }
     }
 }
 
 pub async fn get<'e>(db: impl PgExecutor<'e>, viewer: Viewer, id: Uuid) -> ApiResult<Project> {
-    let row: Row = sqlx::query_as(select!("WHERE p.id = $3"))
+    let row: Row = sqlx::query_as(select!("WHERE p.id = $2"))
         .bind(viewer.user_id)
-        .bind(viewer.is_admin)
         .bind(id)
         .fetch_optional(db)
         .await?
@@ -146,13 +140,12 @@ pub async fn list<'e>(
     limit: u32,
 ) -> ApiResult<Vec<Project>> {
     let rows: Vec<Row> = sqlx::query_as(select!(
-        "WHERE ($2 OR m.role IS NOT NULL OR p.visibility = 'internal')
-           AND ($3 OR NOT p.is_archived)
-           AND ($4::text IS NULL OR p.key > $4)
-         ORDER BY p.key LIMIT $5"
+        "WHERE p.my_role IS NOT NULL
+           AND ($2 OR NOT p.is_archived)
+           AND ($3::text IS NULL OR p.key > $3)
+         ORDER BY p.key LIMIT $4"
     ))
     .bind(viewer.user_id)
-    .bind(viewer.is_admin)
     .bind(include_archived)
     .bind(after_key)
     .bind(i64::from(limit) + 1)
@@ -162,6 +155,7 @@ pub async fn list<'e>(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewProject {
     /// 2-10 characters: an uppercase letter, then uppercase letters or digits.
     pub key: String,
@@ -194,6 +188,9 @@ fn check_common(
     color: Option<&str>,
     icon: Option<&str>,
 ) {
+    if let Some(d) = description {
+        errors.no_nul("description", d);
+    }
     if description.is_some_and(|d| d.chars().count() > 10_000) {
         errors.add("description", "must be at most 10000 characters");
     }
@@ -305,12 +302,16 @@ pub async fn create(
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectPatch {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<Uuid>)]
     pub lead_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub visibility: Option<Visibility>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<String>)]
@@ -319,6 +320,7 @@ pub struct ProjectPatch {
     #[schema(value_type = Option<String>)]
     pub icon: Option<Option<String>>,
     /// `false` unarchives the project.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub is_archived: Option<bool>,
 }
 

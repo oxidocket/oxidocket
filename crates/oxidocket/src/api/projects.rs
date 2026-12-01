@@ -146,12 +146,14 @@ async fn list_members(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct NewMember {
     user_id: Uuid,
     role: ProjectRole,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct MemberPatch {
     role: ProjectRole,
 }

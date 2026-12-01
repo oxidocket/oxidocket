@@ -228,3 +228,65 @@ async fn slow_consumers_are_told_to_resync(pool: PgPool) {
     let (kind, _) = sse.next().await;
     assert_eq!(kind, "issue.updated");
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn losing_membership_ends_the_stream_at_once(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "GONE").await;
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
+    assert_eq!(sse.next().await.0, "ready");
+    app.delete(&format!("/api/v1/projects/GONE/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    let (kind, _) = sse.next().await;
+    assert_eq!(kind, "revoked");
+    assert!(sse.ended().await);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn member_removed_events_name_the_user(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "MRM").await;
+    let mut rx = app.state.events.subscribe();
+    app.delete(&format!("/api/v1/projects/MRM/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if ev.kind == "member.removed" {
+            assert_eq!(ev.data, json!({ "user_id": t.viewer.id }));
+            break;
+        }
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_revoked_token_ends_the_stream_on_the_next_check(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "TOK").await;
+    let topic = format!("project:{}", t.id());
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &topic).await;
+    assert_eq!(sse.next().await.0, "ready");
+    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1")
+        .bind(t.viewer.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    // Any access-relevant event on a followed topic triggers the check (the
+    // periodic one runs every minute).
+    app.state
+        .events
+        .deliver_local(Event::new(&topic, "project.updated", json!({})));
+    let (kind, data) = sse.next().await;
+    assert_eq!(kind, "revoked");
+    assert!(data["reason"].as_str().unwrap().contains("authentication"));
+}

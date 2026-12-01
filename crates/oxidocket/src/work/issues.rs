@@ -9,8 +9,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    FieldErrors, access, history, lock_project, publish_issue, statuses, statuses::StatusCategory,
-    watchers,
+    FieldErrors, access, history, lock_project, publish_issue, publish_project, rank, statuses,
+    statuses::StatusCategory, watchers,
 };
 use crate::{
     audit,
@@ -63,8 +63,10 @@ pub struct Issue {
     pub project_key: String,
     pub number: i64,
     pub summary: String,
-    /// Markdown.
-    pub description: String,
+    /// Markdown, stored raw: clients must render it sanitized. Left out of
+    /// list responses unless asked for (`include=description`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(rename = "type")]
     pub issue_type: IssueTypeRef,
     pub status: StatusRef,
@@ -76,8 +78,8 @@ pub struct Issue {
     /// Story points.
     pub estimate: Option<f64>,
     pub parent: Option<IssueRef>,
-    /// Fractional rank (exact decimal as a string). Order by it ascending;
-    /// compare numerically, not as text.
+    /// Opaque, fixed-width rank: order issues by plain string comparison
+    /// (ascending). See `work::rank`.
     pub rank: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -140,7 +142,7 @@ impl From<Row> for Issue {
             project_key: r.project_key,
             number: r.number,
             summary: r.summary,
-            description: r.description,
+            description: Some(r.description),
             issue_type: IssueTypeRef {
                 id: r.type_id,
                 name: r.type_name,
@@ -213,13 +215,32 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Issue> {
     Ok(row.into())
 }
 
+/// Lock the bare issue row, then read it. (Locking through the joined SELECT
+/// would make Postgres re-evaluate the joins after waiting for a concurrent
+/// change of status, type or parent, and report a spurious "not found".)
 async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Issue> {
-    let row: Row = sqlx::query_as(select!("WHERE i.id = $1 FOR NO KEY UPDATE OF i"))
+    sqlx::query("SELECT 1 FROM issues WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("issue"))?;
-    Ok(row.into())
+    get(&mut *conn, id).await
+}
+
+/// Foreign-key violations on issue writes (e.g. a status deleted concurrently)
+/// are validation errors on the field that referenced it.
+fn reference_error(e: sqlx::Error) -> ApiError {
+    if let sqlx::Error::Database(db) = &e
+        && db.is_foreign_key_violation()
+    {
+        let constraint = db.constraint().unwrap_or_default();
+        let field = ["status_id", "type_id", "parent_id", "assignee_id"]
+            .into_iter()
+            .find(|f| constraint.contains(f))
+            .map_or("body", |f| if f == "parent_id" { "parent" } else { f });
+        return ApiError::invalid(field, "refers to something that no longer exists");
+    }
+    e.into()
 }
 
 // ---------------------------------------------------------------- validation
@@ -233,7 +254,7 @@ fn normalize_labels(errors: &mut FieldErrors, field: &str, labels: &[String]) ->
         let l = label.trim();
         if l.is_empty()
             || l.chars().count() > 50
-            || l.contains(|c: char| c.is_whitespace() || c == ',')
+            || l.contains(|c: char| c.is_whitespace() || c.is_control() || c == ',')
         {
             errors.add(
                 field,
@@ -256,6 +277,7 @@ fn check_estimate(errors: &mut FieldErrors, estimate: Option<f64>) {
 }
 
 fn check_description(errors: &mut FieldErrors, description: &str) {
+    errors.no_nul("description", description);
     if description.chars().count() > 100_000 {
         errors.add("description", "must be at most 100000 characters");
     }
@@ -275,35 +297,46 @@ async fn check_assignee(
     Ok(())
 }
 
-/// Resolve a parent reference (key or id) inside the project.
+/// Resolve an issue reference (key or id) to an issue of this project.
+pub async fn resolve_in_project(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    ident: &str,
+) -> ApiResult<Option<Uuid>> {
+    Ok(if let Ok(id) = Uuid::try_parse(ident) {
+        sqlx::query_scalar("SELECT id FROM issues WHERE id = $1 AND project_id = $2")
+            .bind(id)
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    } else if let Some((key, number)) = access::parse_issue_key(ident) {
+        sqlx::query_scalar(
+            "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id
+              WHERE p.key = $1 AND i.number = $2 AND i.project_id = $3",
+        )
+        .bind(key)
+        .bind(number)
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    })
+}
+
+/// Resolve a parent reference (key or id) inside the project, with its type level.
 async fn resolve_parent(
     conn: &mut PgConnection,
     project_id: Uuid,
     ident: &str,
 ) -> ApiResult<Option<(Uuid, i16)>> {
-    let id = match Uuid::try_parse(ident) {
-        Ok(id) => Some(id),
-        Err(_) => match access::parse_issue_key(ident) {
-            Some((key, number)) => {
-                sqlx::query_scalar(
-                    "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id
-                  WHERE p.key = $1 AND i.number = $2",
-                )
-                .bind(key)
-                .bind(number)
-                .fetch_optional(&mut *conn)
-                .await?
-            }
-            None => None,
-        },
+    let Some(id) = resolve_in_project(conn, project_id, ident).await? else {
+        return Ok(None);
     };
-    let Some(id) = id else { return Ok(None) };
     Ok(sqlx::query_as(
-        "SELECT i.id, t.level FROM issues i JOIN issue_types t ON t.id = i.type_id
-          WHERE i.id = $1 AND i.project_id = $2",
+        "SELECT i.id, t.level FROM issues i JOIN issue_types t ON t.id = i.type_id WHERE i.id = $1",
     )
     .bind(id)
-    .bind(project_id)
     .fetch_optional(&mut *conn)
     .await?)
 }
@@ -379,9 +412,10 @@ async fn check_hierarchy(
 // ------------------------------------------------------------------- create
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewIssue {
     pub summary: String,
-    /// Markdown.
+    /// Markdown, stored raw: clients must render it sanitized.
     #[serde(default)]
     pub description: String,
     /// Defaults to the project's first standard (level 0) type.
@@ -396,6 +430,67 @@ pub struct NewIssue {
     pub estimate: Option<f64>,
     /// Parent issue key (`KEY-1`) or id, in the same project.
     pub parent: Option<String>,
+}
+
+/// Every stored column of an issue, for the single INSERT shared by `create`
+/// and the import primitives (`work::import`).
+pub(super) struct IssueRecord {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub number: i64,
+    pub type_id: Uuid,
+    pub status_id: Uuid,
+    pub summary: String,
+    pub description: String,
+    pub priority: Priority,
+    pub assignee_id: Option<Uuid>,
+    pub reporter_id: Option<Uuid>,
+    pub labels: Vec<String>,
+    pub due_date: Option<NaiveDate>,
+    pub estimate: Option<f64>,
+    pub parent_id: Option<Uuid>,
+    pub rank: String,
+    /// `None`: now.
+    pub created_at: Option<DateTime<Utc>>,
+    /// `None`: same as `created_at`.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// `None`: now if the status is in the `done` category.
+    pub resolved_at: Option<Option<DateTime<Utc>>>,
+}
+
+pub(super) async fn insert_record(conn: &mut PgConnection, r: &IssueRecord) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
+                             priority, assignee_id, reporter_id, labels, due_date, estimate,
+                             parent_id, rank, created_at, updated_at, resolved_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 COALESCE($16, now()), COALESCE($17, $16, now()),
+                 CASE WHEN $18 THEN $19
+                      WHEN (SELECT category FROM statuses WHERE id = $5) = 'done' THEN now() END)",
+    )
+    .bind(r.id)
+    .bind(r.project_id)
+    .bind(r.number)
+    .bind(r.type_id)
+    .bind(r.status_id)
+    .bind(&r.summary)
+    .bind(&r.description)
+    .bind(r.priority)
+    .bind(r.assignee_id)
+    .bind(r.reporter_id)
+    .bind(&r.labels)
+    .bind(r.due_date)
+    .bind(r.estimate)
+    .bind(r.parent_id)
+    .bind(&r.rank)
+    .bind(r.created_at)
+    .bind(r.updated_at)
+    .bind(r.resolved_at.is_some())
+    .bind(r.resolved_at.flatten())
+    .execute(&mut *conn)
+    .await
+    .map_err(reference_error)?;
+    Ok(())
 }
 
 /// Resolve a parent reference, reporting unknown ones as a field error.
@@ -503,29 +598,30 @@ pub async fn create(
     };
 
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
-                             priority, assignee_id, reporter_id, labels, due_date, estimate,
-                             parent_id, rank, resolved_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 rank_between((SELECT max(rank) FROM issues WHERE project_id = $2), NULL),
-                 CASE WHEN (SELECT category FROM statuses WHERE id = $5) = 'done' THEN now() END)",
+    let rank = next_rank(conn, events, project_id).await?;
+    insert_record(
+        conn,
+        &IssueRecord {
+            id,
+            project_id,
+            number,
+            type_id,
+            status_id,
+            summary,
+            description: new.description.trim_end().to_owned(),
+            priority: new.priority.unwrap_or(Priority::Medium),
+            assignee_id: new.assignee_id,
+            reporter_id: Some(actor),
+            labels,
+            due_date: new.due_date,
+            estimate: new.estimate,
+            parent_id: parent.map(|p| p.0),
+            rank,
+            created_at: None,
+            updated_at: None,
+            resolved_at: None,
+        },
     )
-    .bind(id)
-    .bind(project_id)
-    .bind(number)
-    .bind(type_id)
-    .bind(status_id)
-    .bind(&summary)
-    .bind(new.description.trim_end())
-    .bind(new.priority.unwrap_or(Priority::Medium))
-    .bind(new.assignee_id)
-    .bind(actor)
-    .bind(&labels)
-    .bind(new.due_date)
-    .bind(new.estimate)
-    .bind(parent.map(|p| p.0))
-    .execute(&mut *conn)
     .await?;
 
     watchers::add_silently(conn, id, actor).await?;
@@ -540,22 +636,44 @@ pub async fn create(
 
 // ------------------------------------------------------------------- update
 
-/// A partial update. Absent fields are unchanged; `null` clears nullable ones.
+/// Where to put an issue relative to another issue of the same project
+/// (give exactly one).
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RankPlacement {
+    /// Place immediately before this issue (key or id).
+    pub before: Option<String>,
+    /// Place immediately after this issue (key or id).
+    pub after: Option<String>,
+}
+
+/// A partial update. Absent fields are unchanged; `null` clears nullable
+/// fields and is rejected for the others.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssueChanges {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub summary: Option<String>,
+    /// Markdown, stored raw: clients must render it sanitized.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub type_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub status_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub priority: Option<Priority>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<Uuid>)]
     pub assignee_id: Option<Option<Uuid>>,
     /// Replace all labels.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub labels: Option<Vec<String>>,
     /// Add these labels (applied after `labels`).
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub add_labels: Option<Vec<String>>,
     /// Remove these labels (applied last).
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub remove_labels: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<NaiveDate>)]
@@ -567,6 +685,10 @@ pub struct IssueChanges {
     #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
     #[schema(value_type = Option<String>)]
     pub parent: Option<Option<String>>,
+    /// Also move the issue (e.g. a board drag into another column): one
+    /// atomic change and one `issue.updated` event listing `rank`.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub rank: Option<RankPlacement>,
 }
 
 /// Which rules an update enforces.
@@ -602,10 +724,10 @@ fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges)
         || before.summary.clone(),
         |s| errors.text("summary", s, 1, 255),
     );
-    let description = changes
-        .description
-        .as_deref()
-        .map_or_else(|| before.description.clone(), |d| d.trim_end().to_owned());
+    let description = changes.description.as_deref().map_or_else(
+        || before.description.clone().unwrap_or_default(),
+        |d| d.trim_end().to_owned(),
+    );
     check_description(errors, &description);
     let mut labels = match &changes.labels {
         Some(l) => normalize_labels(errors, "labels", l),
@@ -690,6 +812,29 @@ async fn check_references(
     Ok(())
 }
 
+/// Resolve a rank placement (keys or ids) to anchors in the issue's project.
+async fn resolve_placement(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    p: &RankPlacement,
+) -> ApiResult<Option<Placement>> {
+    let (field, ident, make): (&str, &str, fn(Uuid) -> Placement) =
+        match (p.before.as_deref(), p.after.as_deref()) {
+            (Some(b), None) => ("before", b, Placement::Before),
+            (None, Some(a)) => ("after", a, Placement::After),
+            _ => {
+                errors.add("rank", "give exactly one of before or after");
+                return Ok(None);
+            }
+        };
+    let anchor = resolve_in_project(conn, project_id, ident).await?;
+    if anchor.is_none() {
+        errors.add(&format!("rank.{field}"), "no such issue in this project");
+    }
+    Ok(anchor.map(make))
+}
+
 /// Apply changes to an issue: validates, writes, records history, auto-watches
 /// a new assignee and publishes `issue.updated`. A no-op change writes nothing.
 pub async fn update(
@@ -700,9 +845,9 @@ pub async fn update(
     changes: IssueChanges,
     enforce: Enforce,
 ) -> ApiResult<Issue> {
-    // Lock order is always project, then issue: hierarchy changes need the
-    // project lock, so take it before the issue row (as create and rank do).
-    if changes.parent.is_some() || changes.type_id.is_some() {
+    // Lock order is always project, then issue: hierarchy changes and moves
+    // need the project lock, so take it before the issue row.
+    if changes.parent.is_some() || changes.type_id.is_some() || changes.rank.is_some() {
         let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(issue_id)
             .fetch_optional(&mut *conn)
@@ -714,6 +859,10 @@ pub async fn update(
     let mut errors = FieldErrors::default();
     let mut v = apply_plain(&mut errors, &before, &changes);
     check_references(conn, &mut errors, &before, &changes, &mut v, enforce).await?;
+    let placement = match &changes.rank {
+        Some(p) => resolve_placement(conn, &mut errors, before.project_id, p).await?,
+        None => None,
+    };
     errors.finish()?;
 
     sqlx::query(
@@ -742,17 +891,27 @@ pub async fn update(
     .bind(v.estimate)
     .bind(v.parent_id)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(reference_error)?;
+    if let Some(p) = placement {
+        place(conn, events, before.project_id, issue_id, p).await?;
+    }
 
     let after = get(&mut *conn, issue_id).await?;
-    let fields = history::record_changes(conn, actor, &before, &after).await?;
+    let mut fields = history::record_changes(conn, actor, &before, &after).await?;
+    if after.rank != before.rank {
+        fields.push("rank"); // ordering is not history, but clients need to know
+    }
     if fields.is_empty() {
         return Ok(after);
     }
     if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
         watchers::add_silently(conn, issue_id, a).await?;
     }
-    let data = json!({ "id": issue_id, "key": after.key, "fields": fields });
+    let mut data = json!({ "id": issue_id, "key": after.key, "fields": fields });
+    if fields.contains(&"rank") {
+        data["rank"] = json!(after.rank);
+    }
     publish_issue(
         conn,
         events,
@@ -774,6 +933,12 @@ pub async fn bulk_update(
     issue_ids: &[Uuid],
     changes: &IssueChanges,
 ) -> ApiResult<Vec<Issue>> {
+    if changes.rank.is_some() {
+        return Err(ApiError::invalid(
+            "changes.rank",
+            "cannot rank issues in bulk",
+        ));
+    }
     // Project before issue rows, as everywhere else (see `update`).
     lock_project(conn, project_id).await?;
     let mut out = Vec::with_capacity(issue_ids.len());
@@ -816,39 +981,85 @@ pub enum Placement {
     After(Uuid),
 }
 
-/// Move an issue immediately before or after another issue of the same
-/// project. Only the moved issue's rank changes.
-pub async fn rank(
+/// The rank for a new last issue of the project (caller holds the project lock).
+pub(super) async fn next_rank(
     conn: &mut PgConnection,
     events: &Events,
+    project_id: Uuid,
+) -> ApiResult<String> {
+    for _ in 0..2 {
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT max(rank) FROM issues WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if let Some(r) = rank::between(last.as_deref(), None) {
+            return Ok(r);
+        }
+        rebalance(conn, events, project_id).await?;
+    }
+    Err(anyhow::anyhow!("no rank available after rebalancing").into())
+}
+
+/// Give the project's issues evenly spaced ranks, keeping their order, and
+/// publish one `issues.reranked` event (clients refetch ranks). The caller
+/// holds the project lock.
+pub async fn rebalance(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+) -> ApiResult<()> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1 ORDER BY rank, id")
+            .bind(project_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let ranks = rank::spread(ids.len());
+    sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE issues i SET rank = x.rank
+           FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
+          WHERE i.id = x.id",
+    )
+    .bind(&ids)
+    .bind(&ranks)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
+        .execute(&mut *conn)
+        .await?;
+    publish_project(
+        conn,
+        events,
+        project_id,
+        "issues.reranked",
+        json!({ "project_id": project_id }),
+    )
+    .await
+}
+
+/// Set `issue_id`'s rank next to its anchor, rebalancing the project when the
+/// gap is exhausted. The caller holds the project lock. Returns the new rank.
+async fn place(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
     issue_id: Uuid,
     placement: Placement,
-) -> ApiResult<Issue> {
-    let issue = get(&mut *conn, issue_id).await?;
-    lock_project(conn, issue.project_id).await?;
-    let (anchor, sql) = match placement {
+) -> ApiResult<String> {
+    let (field, anchor, neighbour) = match placement {
         Placement::Before(a) => (
+            "before",
             a,
-            "UPDATE issues i SET rank = rank_between(
-                    (SELECT max(o.rank) FROM issues o
-                      WHERE o.project_id = x.project_id AND o.rank < x.rank AND o.id <> i.id),
-                    x.rank)
-               FROM issues x
-              WHERE i.id = $1 AND x.id = $2 AND x.project_id = i.project_id",
+            "SELECT max(rank) FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3",
         ),
         Placement::After(a) => (
+            "after",
             a,
-            "UPDATE issues i SET rank = rank_between(
-                    x.rank,
-                    (SELECT min(o.rank) FROM issues o
-                      WHERE o.project_id = x.project_id AND o.rank > x.rank AND o.id <> i.id))
-               FROM issues x
-              WHERE i.id = $1 AND x.id = $2 AND x.project_id = i.project_id",
+            "SELECT min(rank) FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3",
         ),
-    };
-    let field = match placement {
-        Placement::Before(_) => "before",
-        Placement::After(_) => "after",
     };
     if anchor == issue_id {
         return Err(ApiError::invalid(
@@ -856,25 +1067,52 @@ pub async fn rank(
             "cannot rank an issue relative to itself",
         ));
     }
-    let moved = sqlx::query(sql)
-        .bind(issue_id)
-        .bind(anchor)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-    if moved == 0 {
-        return Err(ApiError::invalid(field, "no such issue in this project"));
+    for _ in 0..2 {
+        let anchor_rank: String =
+            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
+                .bind(anchor)
+                .bind(project_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
+        let other: Option<String> = sqlx::query_scalar(neighbour)
+            .bind(project_id)
+            .bind(&anchor_rank)
+            .bind(issue_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let (lo, hi) = match placement {
+            Placement::Before(_) => (other.as_deref(), Some(anchor_rank.as_str())),
+            Placement::After(_) => (Some(anchor_rank.as_str()), other.as_deref()),
+        };
+        if let Some(r) = rank::between(lo, hi) {
+            sqlx::query("UPDATE issues SET rank = $2 WHERE id = $1")
+                .bind(issue_id)
+                .bind(&r)
+                .execute(&mut *conn)
+                .await?;
+            return Ok(r);
+        }
+        rebalance(conn, events, project_id).await?;
     }
+    Err(anyhow::anyhow!("no rank available after rebalancing").into())
+}
+
+/// Move an issue immediately before or after another issue of the same
+/// project and publish `issue.ranked`. Only the moved issue's rank changes
+/// (unless the project needs a rebalance, announced as `issues.reranked`).
+pub async fn rank(
+    conn: &mut PgConnection,
+    events: &Events,
+    issue_id: Uuid,
+    placement: Placement,
+) -> ApiResult<Issue> {
+    let project_id = get(&mut *conn, issue_id).await?.project_id;
+    lock_project(conn, project_id).await?;
+    let new_rank = place(conn, events, project_id, issue_id, placement).await?;
     let after = get(&mut *conn, issue_id).await?;
-    publish_issue(
-        conn,
-        events,
-        after.project_id,
-        issue_id,
-        "issue.ranked",
-        json!({ "id": issue_id, "key": after.key, "rank": after.rank }),
-    )
-    .await?;
+    let data = json!({ "id": issue_id, "key": after.key, "rank": new_rank });
+    publish_issue(conn, events, project_id, issue_id, "issue.ranked", data).await?;
     Ok(after)
 }
 
@@ -1019,14 +1257,11 @@ pub async fn list<'e>(
     let (after_value, after_id) = after.unzip();
     let sql = match order {
         Order::Rank => {
-            if after_value
-                .as_deref()
-                .is_some_and(|v| v.parse::<f64>().is_err())
-            {
+            if after_value.as_deref().is_some_and(|v| !rank::is_valid(v)) {
                 return Err(invalid_cursor());
             }
             list_sql!(
-                "($11::text IS NULL OR (i.rank, i.id) > ($11::numeric, $12::uuid))",
+                "($11::text IS NULL OR (i.rank, i.id) > ($11, $12::uuid))",
                 "i.rank, i.id"
             )
         }
