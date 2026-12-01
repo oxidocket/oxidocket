@@ -2,6 +2,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the big picture.
 
+pub mod admin;
 pub mod api;
 pub mod app;
 pub mod audit;

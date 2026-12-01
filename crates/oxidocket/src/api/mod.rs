@@ -7,6 +7,7 @@
 //! `pub fn router() -> OpenApiRouter<AppState>`, then add ONE `.merge(...)`
 //! line in [`v1`].
 
+pub mod admin;
 pub mod auth;
 pub mod body;
 pub mod comments;
@@ -72,6 +73,7 @@ fn v1() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(meta::router())
         .merge(jobs::router())
+        .merge(admin::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())
@@ -86,7 +88,10 @@ fn v1() -> OpenApiRouter<AppState> {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::with_openapi(ApiDoc::openapi()).nest("/api/v1", v1())
+    let mut router = OpenApiRouter::with_openapi(ApiDoc::openapi()).nest("/api/v1", v1());
+    // Needs the finished paths, so it runs after routing, not as a derive modifier.
+    Modify::modify(&admin::MaintenanceResponses, router.get_openapi_mut());
+    router
 }
 
 /// The full OpenAPI document (also used by `oxidocket openapi`).

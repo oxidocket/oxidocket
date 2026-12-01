@@ -29,6 +29,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    admin::settings::{EffectiveSignup, signup_policy},
     audit,
     auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
     error::{ApiError, ApiResult, Problem},
@@ -129,9 +130,10 @@ pub async fn finish_login(
     if let Some(old) = jar.get(SESSION_COOKIE) {
         session::destroy(&state.db, old.value()).await?;
     }
-    let cookie = session::create(
+    let cookie = session::create_with_ttl(
         &state.db,
         &state.config,
+        crate::admin::settings::session_ttl(state).await?,
         user_id,
         client.user_agent.as_deref(),
         client.ip.as_deref(),
@@ -323,22 +325,15 @@ async fn logout(
     Ok((jar.add(removal), StatusCode::NO_CONTENT))
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct SignupSettings {
-    /// Whether `POST /auth/signup` is open (`OXIDOCKET_ALLOW_SIGNUP`).
-    pub enabled: bool,
-}
-
-/// Whether self-registration is enabled. Public.
+/// Whether self-registration is enabled. Public. The policy comes from the
+/// instance settings, else `OXIDOCKET_ALLOW_SIGNUP`.
 #[utoipa::path(
     get, path = "/auth/signup", tag = "auth", operation_id = "getSignupSettings",
     security(()),
-    responses((status = 200, body = SignupSettings))
+    responses((status = 200, body = EffectiveSignup))
 )]
-async fn signup_settings(State(state): State<AppState>) -> Json<SignupSettings> {
-    Json(SignupSettings {
-        enabled: state.config.allow_signup,
-    })
+async fn signup_settings(State(state): State<AppState>) -> ApiResult<Json<EffectiveSignup>> {
+    Ok(Json(signup_policy(&state).await?))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -370,12 +365,14 @@ async fn signup(
     jar: CookieJar,
     Json(req): Json<SignupRequest>,
 ) -> ApiResult<(StatusCode, CookieJar, Json<LoginResponse>)> {
-    if !state.config.allow_signup {
+    let policy = signup_policy(&state).await?;
+    if !policy.enabled {
         return Err(ApiError::forbidden("self-registration is disabled"));
     }
     require_csrf(&headers)?;
     let username = req.username.trim().to_owned();
     let email = users::normalize_email(req.email);
+    policy.check(email.as_deref())?;
     NewUser::validate(
         &username,
         email.as_deref(),

@@ -102,7 +102,11 @@ pub fn build(state: &AppState) -> Router {
                 StatusCode::REQUEST_TIMEOUT,
                 Duration::from_secs(60),
             ))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::admin::maintenance::guard,
+            )),
     )
     // Outermost, so timeouts and other middleware responses are counted too.
     .layer(axum::middleware::from_fn_with_state(
