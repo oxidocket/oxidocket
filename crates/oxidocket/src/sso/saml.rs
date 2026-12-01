@@ -223,21 +223,18 @@ pub fn service_provider(
         .map_err(|e| SamlError::Config(e.to_string()))
 }
 
-/// A fresh request id: `id-` + 128 random bits (samael's default is 32 bits).
-fn request_id() -> String {
-    format!("id-{}", hex::encode(rand::random::<[u8; 16]>()))
-}
-
-/// Build the HTTP-Redirect URL for a new AuthnRequest. Returns `(url, request id)`.
+/// Build the HTTP-Redirect URL for a new AuthnRequest with the given ID
+/// (see `flow::saml_relay`; samael's own IDs carry only 32 random bits).
 pub fn authn_redirect(
     sp: &ServiceProvider,
     config: &SamlConfig,
     relay_state: &str,
-) -> Result<(url::Url, String), SamlError> {
+    request_id: &str,
+) -> Result<url::Url, SamlError> {
     let mut req = sp
         .make_authentication_request(&config.idp_sso_url)
         .map_err(|e| SamlError::Config(e.to_string()))?;
-    req.id = request_id();
+    request_id.clone_into(&mut req.id);
     let url = match (&sp.key, config.sign_requests) {
         (Some(key), true) => req.signed_redirect(relay_state, key),
         (None, true) => {
@@ -249,7 +246,7 @@ pub fn authn_redirect(
     }
     .map_err(|e| SamlError::Config(e.to_string()))?
     .ok_or_else(|| SamlError::Config("idp_sso_url missing".into()))?;
-    Ok((url, req.id))
+    Ok(url)
 }
 
 /// A verified assertion, reduced to what we need.
@@ -410,8 +407,6 @@ pub fn identity(assertion: &Assertion, mapping: &Mapping) -> Result<ExternalIden
     Ok(ExternalIdentity {
         username: one(mapping.username.as_deref()).or_else(|| Some(name_id.clone())),
         email: one(mapping.email.as_deref()),
-        // SAML has no standard "verified" flag: the administrator decides.
-        email_verified: mapping.trust_email,
         display_name: one(mapping.display_name.as_deref()),
         groups: dedup(values(assertion, mapping.groups.as_deref())),
         subject: name_id,
@@ -452,7 +447,7 @@ pub async fn test_connection(
     sp_private_key_pem: Option<&str>,
 ) -> Result<String, SamlError> {
     let sp = service_provider(config, urls, sp_private_key_pem)?;
-    authn_redirect(&sp, config, "test")?;
+    authn_redirect(&sp, config, "test", "id-test")?;
     let certs = der_certs(&config.idp_certificate)?;
     let status = super::http_client()
         .get(&config.idp_sso_url)
@@ -815,7 +810,7 @@ mod tests {
         let idp = TestIdp::new();
         let config = idp.config(SP_ENTITY);
         let sp = service_provider(&config, &urls(), None).unwrap();
-        let (url, id) = authn_redirect(&sp, &config, "relay-123").unwrap();
+        let url = authn_redirect(&sp, &config, "relay-123", "id-0123456789abcdef").unwrap();
         assert!(
             url.as_str()
                 .starts_with("https://idp.example/sso?SAMLRequest=")
@@ -824,7 +819,6 @@ mod tests {
             url.query_pairs()
                 .any(|(k, v)| k == "RelayState" && v == "relay-123")
         );
-        assert_eq!(id.len(), 3 + 32);
 
         let xml = sp_metadata(&sp, &config).unwrap();
         assert!(xml.contains(SP_ENTITY) && xml.contains(ACS));
@@ -833,7 +827,7 @@ mod tests {
         let mut signing = config;
         signing.sign_requests = true;
         assert!(
-            authn_redirect(&sp, &signing, "r").is_err(),
+            authn_redirect(&sp, &signing, "r", "id-r").is_err(),
             "no key -> refuse"
         );
     }

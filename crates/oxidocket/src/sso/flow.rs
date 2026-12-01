@@ -1,68 +1,80 @@
-//! In-flight browser logins (OIDC and SAML), stored in Postgres so any pod
-//! can finish a login another pod started.
+//! In-flight browser logins (OIDC and SAML) without server-side state.
 //!
-//! Each flow is bound to the browser that started it by a cookie holding a
-//! fresh random value (only its SHA-256 is stored), and is single-use
-//! (`DELETE ... RETURNING`). This stops login CSRF: an attacker cannot make
-//! a victim's browser complete a login the attacker started, because the
-//! victim's browser does not hold the attacker's cookie. The value is never
-//! taken from the request, so a planted cookie cannot pre-bind a flow.
+//! Starting a login is anonymous, so it must not create database rows (an
+//! attacker could otherwise flood the table or exhaust a global cap and block
+//! everyone's SSO). Instead the flow state (OIDC `state`, `nonce` and PKCE
+//! verifier, the SAML RelayState, `return_to`, expiry) is sealed with the
+//! instance key (XChaCha20-Poly1305) into a short-lived, `HttpOnly`,
+//! `SameSite=Lax` cookie in the browser that started the login. Any pod can
+//! open it, it cannot be read or altered by the browser, and it binds the
+//! callback to that browser (login CSRF protection): a callback without the
+//! matching cookie is refused.
 //!
-//! Every flow gets its own cookie, `oxidocket_sso_<tag>`, where the tag is
-//! derived from the flow's public state. Logins in several tabs therefore do
-//! not overwrite each other's binding.
+//! Every flow has its own cookie, named after a tag derived from its public
+//! state, so parallel logins in several tabs do not interfere. Over https the
+//! name carries the `__Host-` prefix (Secure, `Path=/`, no `Domain`), so
+//! neither a sibling subdomain nor a network attacker can plant one.
 //!
-//! SAML needs one extra hop: the IdP returns the assertion with a cross-site
-//! POST, and browsers do not send `SameSite=Lax` cookies on cross-site POSTs.
-//! The ACS therefore validates the assertion, swaps the flow for a one-time
-//! *ticket* row (keeping the browser binding), and 303-redirects to
-//! [`COMPLETE_PATH`]. That top-level GET does carry the cookie, so the binding
-//! is checked there before the session is created.
+//! **SAML** returns with a cross-site POST that carries no `SameSite=Lax`
+//! cookie. The ACS therefore cannot read the flow cookie, so the SAML
+//! AuthnRequest ID is not random but `HMAC(instance key, RelayState)`, and the
+//! RelayState carries its own expiry: the ACS recomputes the ID it must see
+//! in `InResponseTo` from the RelayState alone. After verifying the
+//! assertion (so only an IdP-authenticated user can create a row) it stores a
+//! one-time *ticket* and 303-redirects to [`COMPLETE_PATH`]; that top-level
+//! GET does carry the cookie, which must contain the same RelayState.
 
 use axum::http::HeaderMap;
 use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{auth::token, config::Config};
 
 pub const COOKIE_PREFIX: &str = "oxidocket_sso_";
+pub const SECURE_COOKIE_PREFIX: &str = "__Host-oxidocket_sso_";
 pub const COOKIE_PATH: &str = "/api/v1/auth";
 pub const COMPLETE_PATH: &str = "/api/v1/auth/sso/complete";
 /// How long a user may spend at the identity provider.
 pub const FLOW_TTL_MINUTES: i64 = 10;
 /// How long the SAML ticket hop may take.
 const TICKET_TTL_SECONDS: i64 = 120;
-const MAX_RETURN_TO: usize = 2048;
-/// Anonymous login starts create rows; refuse new ones beyond this many
-/// unexpired flows so a flood cannot grow the table without bound.
-pub const MAX_ACTIVE_FLOWS: i64 = 10_000;
+/// Keeps the sealed cookie well under the 4 KB browser limit.
+const MAX_RETURN_TO: usize = 1024;
 const TAG_LEN: usize = 16;
+const SEAL_AAD: &[u8] = b"oxidocket:sso_flow:v1";
+const SAML_REQUEST_ID_CONTEXT: &str = "saml-authn-request-id";
 
 /// What a flow remembers between the redirect to the IdP and the callback.
-#[derive(Debug, Clone, Default, sqlx::FromRow)]
-pub struct Flow {
-    pub id: Uuid,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowState {
+    #[serde(rename = "p")]
     pub provider_id: Uuid,
-    pub request_id: Option<String>,
+    /// The opaque value the IdP echoes back (OIDC `state`, SAML `RelayState`).
+    #[serde(rename = "s")]
+    pub state: String,
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    #[serde(rename = "k", default, skip_serializing_if = "Option::is_none")]
     pub pkce_verifier: Option<String>,
+    #[serde(rename = "r")]
     pub return_to: String,
-    pub user_id: Option<Uuid>,
-    browser_hash: Vec<u8>,
+    /// Unix seconds.
+    #[serde(rename = "e")]
+    expires: i64,
 }
 
 /// Parameters for a new flow.
 #[derive(Debug, Default)]
 pub struct NewFlow<'a> {
     pub provider_id: Uuid,
-    /// The opaque value the IdP echoes back (OIDC `state`, SAML `RelayState`).
     pub state: &'a str,
-    pub request_id: Option<&'a str>,
     pub nonce: Option<&'a str>,
     pub pkce_verifier: Option<&'a str>,
     pub return_to: &'a str,
@@ -74,8 +86,8 @@ pub enum FlowError {
     Expired,
     #[error("this login was started in a different browser; please try again")]
     WrongBrowser,
-    #[error("too many logins are in progress; please try again shortly")]
-    Busy,
+    #[error("single sign-on needs OXIDOCKET_SECRET_KEY to be configured")]
+    NoKey,
 }
 
 impl FlowError {
@@ -83,7 +95,7 @@ impl FlowError {
         match self {
             Self::Expired => "login_expired",
             Self::WrongBrowser => "login_wrong_browser",
-            Self::Busy => "login_busy",
+            Self::NoKey => "idp_misconfigured",
         }
     }
 }
@@ -97,15 +109,24 @@ fn valid_tag(tag: &str) -> bool {
     tag.len() == TAG_LEN && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn cookie_name(tag: &str) -> String {
-    format!("{COOKIE_PREFIX}{tag}")
+fn cookie_name(config: &Config, tag: &str) -> String {
+    if config.secure_cookies() {
+        format!("{SECURE_COOKIE_PREFIX}{tag}")
+    } else {
+        format!("{COOKIE_PREFIX}{tag}")
+    }
 }
 
 fn cookie(config: &Config, tag: &str, value: String) -> Cookie<'static> {
-    // SameSite=Lax: sent on the top-level GET navigations back from the IdP
-    // (OIDC callback, SAML ticket hop) only.
-    Cookie::build((cookie_name(tag), value))
-        .path(COOKIE_PATH)
+    // `__Host-` requires Secure and Path=/; over plain http (development)
+    // the cookie is scoped to the auth endpoints instead.
+    let path = if config.secure_cookies() {
+        "/"
+    } else {
+        COOKIE_PATH
+    };
+    Cookie::build((cookie_name(config, tag), value))
+        .path(path)
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(config.secure_cookies())
@@ -113,162 +134,188 @@ fn cookie(config: &Config, tag: &str, value: String) -> Cookie<'static> {
         .build()
 }
 
-/// A cookie that deletes a flow's binding cookie once it has been used.
+/// A cookie that deletes a flow's cookie once it has been used.
 pub fn clear_cookie(config: &Config, tag: &str) -> Cookie<'static> {
     let mut c = cookie(config, tag, String::new());
     c.make_removal();
     c
 }
 
-/// Store a new flow and return the cookie that binds it to this browser.
-pub async fn start(
-    db: &PgPool,
+fn key(config: &Config) -> Result<&super::secrets::SecretKey, FlowError> {
+    config.secret_key.as_ref().ok_or(FlowError::NoKey)
+}
+
+/// Seal a new flow into the cookie that carries it. No server-side state.
+pub fn start(config: &Config, new: &NewFlow<'_>) -> Result<Cookie<'static>, FlowError> {
+    let state = FlowState {
+        provider_id: new.provider_id,
+        state: new.state.to_owned(),
+        nonce: new.nonce.map(str::to_owned),
+        pkce_verifier: new.pkce_verifier.map(str::to_owned),
+        return_to: safe_return_to(Some(new.return_to)),
+        expires: (Utc::now() + Duration::minutes(FLOW_TTL_MINUTES)).timestamp(),
+    };
+    let json = serde_json::to_vec(&state).expect("flow state serializes");
+    let sealed = URL_SAFE_NO_PAD.encode(key(config)?.seal(SEAL_AAD, &json));
+    Ok(cookie(config, &tag(new.state), sealed))
+}
+
+/// Open the flow cookie for `tag` and check it belongs to `provider_id`,
+/// carries `state` and has not expired.
+fn open(
     config: &Config,
-    new: NewFlow<'_>,
-) -> Result<Cookie<'static>, FlowError> {
-    let binding = token::generate("");
-    insert(db, &binding, &new).await.map_err(|e| match e {
-        Some(e) => {
-            tracing::error!(error = %e, "failed to store SSO flow");
-            FlowError::Expired
-        }
-        None => FlowError::Busy,
-    })?;
-    Ok(cookie(config, &tag(new.state), binding))
-}
-
-/// `Err(None)` when too many flows are active.
-async fn insert(db: &PgPool, binding: &str, new: &NewFlow<'_>) -> Result<(), Option<sqlx::Error>> {
-    // Opportunistic cleanup keeps both tables small without a scheduler.
-    sqlx::query("DELETE FROM sso_flows WHERE expires_at < now()")
-        .execute(db)
-        .await?;
-    sqlx::query("DELETE FROM saml_assertion_ids WHERE expires_at < now()")
-        .execute(db)
-        .await?;
-    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM sso_flows")
-        .fetch_one(db)
-        .await?;
-    if active >= MAX_ACTIVE_FLOWS {
-        return Err(None);
-    }
-    sqlx::query(
-        "INSERT INTO sso_flows (id, provider_id, state_hash, browser_hash, request_id, nonce,
-                                pkce_verifier, return_to, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(new.provider_id)
-    .bind(token::hash(new.state))
-    .bind(token::hash(binding))
-    .bind(new.request_id)
-    .bind(new.nonce)
-    .bind(new.pkce_verifier)
-    .bind(new.return_to)
-    .bind(Utc::now() + Duration::minutes(FLOW_TTL_MINUTES))
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-const FLOW_COLUMNS: &str =
-    "id, provider_id, request_id, nonce, pkce_verifier, return_to, user_id, browser_hash";
-
-async fn take(
-    db: &PgPool,
-    provider_id: Option<Uuid>,
-    state: &str,
-    ticket: bool,
-) -> Result<Flow, FlowError> {
-    let flow: Option<Flow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM sso_flows
-          WHERE state_hash = $1 AND ($2::uuid IS NULL OR provider_id = $2)
-            AND (user_id IS NOT NULL) = $3 AND expires_at > now()
-      RETURNING {FLOW_COLUMNS}"
-    )))
-    .bind(token::hash(state))
-    .bind(provider_id)
-    .bind(ticket)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "failed to load SSO flow");
-        FlowError::Expired
-    })?;
-    flow.ok_or(FlowError::Expired)
-}
-
-fn check_binding(flow: &Flow, tag: &str, headers: &HeaderMap) -> Result<(), FlowError> {
-    let presented = valid_tag(tag)
-        .then(|| {
-            CookieJar::from_headers(headers)
-                .get(&cookie_name(tag))
-                .cloned()
-        })
-        .flatten();
-    match presented {
-        Some(c) if token::hash(c.value()) == flow.browser_hash => Ok(()),
-        _ => Err(FlowError::WrongBrowser),
-    }
-}
-
-/// Consume a flow on a callback that carries the browser cookie (OIDC).
-pub async fn finish(
-    db: &PgPool,
+    headers: &HeaderMap,
+    tag: &str,
     provider_id: Uuid,
     state: &str,
-    headers: &HeaderMap,
-) -> Result<Flow, FlowError> {
-    let flow = take(db, Some(provider_id), state, false).await?;
-    check_binding(&flow, &tag(state), headers)?;
+) -> Result<FlowState, FlowError> {
+    let key = key(config)?;
+    let raw = valid_tag(tag)
+        .then(|| {
+            CookieJar::from_headers(headers)
+                .get(&cookie_name(config, tag))
+                .map(|c| c.value().to_owned())
+        })
+        .flatten()
+        .ok_or(FlowError::WrongBrowser)?;
+    let flow: FlowState = URL_SAFE_NO_PAD
+        .decode(raw)
+        .ok()
+        .and_then(|b| key.open(SEAL_AAD, &b).ok())
+        .and_then(|j| serde_json::from_slice(&j).ok())
+        .ok_or(FlowError::WrongBrowser)?;
+    // Compare the state in constant time; it is a bearer value.
+    let same_state: bool =
+        subtle::ConstantTimeEq::ct_eq(flow.state.as_bytes(), state.as_bytes()).into();
+    if flow.provider_id != provider_id || !same_state {
+        return Err(FlowError::WrongBrowser);
+    }
+    if flow.expires < Utc::now().timestamp() {
+        return Err(FlowError::Expired);
+    }
     Ok(flow)
 }
 
-/// Consume a flow at the SAML ACS, which cannot see the browser cookie.
-/// The caller must then call [`issue_ticket`] for the authenticated user.
-pub async fn take_for_acs(db: &PgPool, provider_id: Uuid, state: &str) -> Result<Flow, FlowError> {
-    take(db, Some(provider_id), state, false).await
+/// The OIDC callback: the cookie named after `state` must hold this flow.
+pub fn finish(
+    config: &Config,
+    provider_id: Uuid,
+    state: &str,
+    headers: &HeaderMap,
+) -> Result<FlowState, FlowError> {
+    open(config, headers, &tag(state), provider_id, state)
 }
 
-/// Replace a consumed ACS flow by a one-time ticket for `user_id`. Returns
-/// the [`COMPLETE_PATH`] URL (ticket plus the tag naming the flow's cookie).
+/// A fresh SAML `RelayState` (`<expiry>.<random>`, 54 bytes, within SAML's
+/// 80-byte limit) and the AuthnRequest ID derived from it.
+pub fn saml_relay(config: &Config) -> Result<(String, String), FlowError> {
+    let expires = (Utc::now() + Duration::minutes(FLOW_TTL_MINUTES)).timestamp();
+    let relay = format!("{expires}.{}", token::generate(""));
+    let id = saml_request_id(config, &relay)?;
+    Ok((relay, id))
+}
+
+/// The AuthnRequest ID a response to `relay` must answer (`InResponseTo`),
+/// or an error if the RelayState is malformed or expired.
+pub fn saml_request_id(config: &Config, relay: &str) -> Result<String, FlowError> {
+    let key = key(config)?;
+    let expires: i64 = relay
+        .split_once('.')
+        .and_then(|(e, rest)| (rest.len() >= 32 && relay.len() <= 80).then_some(e))
+        .and_then(|e| e.parse().ok())
+        .ok_or(FlowError::Expired)?;
+    if expires < Utc::now().timestamp() {
+        return Err(FlowError::Expired);
+    }
+    let mac = key.mac(SAML_REQUEST_ID_CONTEXT, relay.as_bytes());
+    // An XML ID must not start with a digit; 128 bits of the MAC suffice.
+    Ok(format!("id-{}", hex::encode(&mac[..16])))
+}
+
+/// After a verified assertion: store a one-time ticket for `user_id` bound to
+/// the RelayState, and return the [`COMPLETE_PATH`] URL.
 pub async fn issue_ticket(
     db: &PgPool,
-    flow: &Flow,
-    relay_state: &str,
+    provider_id: Uuid,
+    relay: &str,
     user_id: Uuid,
 ) -> sqlx::Result<String> {
+    sqlx::query("DELETE FROM sso_flows WHERE expires_at < now()")
+        .execute(db)
+        .await?;
     let ticket = token::generate("");
     sqlx::query(
-        "INSERT INTO sso_flows (id, provider_id, state_hash, browser_hash, return_to, user_id, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO sso_flows (id, provider_id, state_hash, browser_hash, user_id, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(Uuid::now_v7())
-    .bind(flow.provider_id)
+    .bind(provider_id)
     .bind(token::hash(&ticket))
-    .bind(&flow.browser_hash)
-    .bind(&flow.return_to)
+    .bind(token::hash(relay))
     .bind(user_id)
     .bind(Utc::now() + Duration::seconds(TICKET_TTL_SECONDS))
     .execute(db)
     .await?;
-    Ok(format!(
-        "{COMPLETE_PATH}?ticket={ticket}&b={}",
-        tag(relay_state)
-    ))
+    Ok(format!("{COMPLETE_PATH}?ticket={ticket}&b={}", tag(relay)))
 }
 
-/// Redeem a ticket in the browser that started the login. Returns the flow,
-/// whose `user_id` is set.
+/// A redeemed ticket.
+#[derive(Debug)]
+pub struct Ticket {
+    pub provider_id: Uuid,
+    pub user_id: Uuid,
+    pub return_to: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct TicketRow {
+    provider_id: Uuid,
+    user_id: Uuid,
+    browser_hash: Vec<u8>,
+}
+
+/// Redeem a ticket (single use) in the browser that started the login.
 pub async fn redeem_ticket(
     db: &PgPool,
+    config: &Config,
     ticket: &str,
     tag: &str,
     headers: &HeaderMap,
-) -> Result<Flow, FlowError> {
-    let flow = take(db, None, ticket, true).await?;
-    check_binding(&flow, tag, headers)?;
-    Ok(flow)
+) -> Result<Ticket, FlowError> {
+    let row: Option<TicketRow> = sqlx::query_as(
+        "DELETE FROM sso_flows
+          WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()
+      RETURNING provider_id, user_id, browser_hash",
+    )
+    .bind(token::hash(ticket))
+    .fetch_optional(db)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "failed to redeem SSO ticket");
+        FlowError::Expired
+    })?;
+    let row = row.ok_or(FlowError::Expired)?;
+    // The flow cookie must hold the very RelayState the ticket was issued for.
+    let key = key(config)?;
+    let flow: FlowState = valid_tag(tag)
+        .then(|| {
+            CookieJar::from_headers(headers)
+                .get(&cookie_name(config, tag))
+                .map(|c| c.value().to_owned())
+        })
+        .flatten()
+        .and_then(|raw| URL_SAFE_NO_PAD.decode(raw).ok())
+        .and_then(|b| key.open(SEAL_AAD, &b).ok())
+        .and_then(|j| serde_json::from_slice(&j).ok())
+        .ok_or(FlowError::WrongBrowser)?;
+    if flow.provider_id != row.provider_id || token::hash(&flow.state) != row.browser_hash {
+        return Err(FlowError::WrongBrowser);
+    }
+    Ok(Ticket {
+        provider_id: row.provider_id,
+        user_id: row.user_id,
+        return_to: flow.return_to,
+    })
 }
 
 /// Accept only same-origin absolute paths as a post-login destination.
@@ -289,6 +336,36 @@ pub fn safe_return_to(raw: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header::COOKIE;
+
+    fn config(https: bool) -> Config {
+        let mut c = Config::for_tests("postgres://unused");
+        if https {
+            c.public_url = "https://oxi.example".into();
+        }
+        c
+    }
+
+    fn headers(cookie: &Cookie<'_>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            COOKIE,
+            format!("{}={}", cookie.name(), cookie.value())
+                .parse()
+                .unwrap(),
+        );
+        h
+    }
+
+    fn new_flow(state: &str) -> NewFlow<'_> {
+        NewFlow {
+            provider_id: Uuid::nil(),
+            state,
+            nonce: Some("n"),
+            pkce_verifier: Some("v"),
+            return_to: "/projects",
+        }
+    }
 
     #[test]
     fn return_to_only_allows_local_paths() {
@@ -313,37 +390,87 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_stable_hex_and_validated() {
-        assert_eq!(tag("abc"), tag("abc"));
-        assert_ne!(tag("abc"), tag("abd"));
-        assert!(valid_tag(&tag("abc")));
-        assert!(!valid_tag("zz"));
-        assert!(!valid_tag("../../etc/passwd"));
+    fn sealed_cookie_round_trips_and_binds_state_and_provider() {
+        let c = config(false);
+        let cookie = start(&c, &new_flow("state-1")).unwrap();
+        assert!(cookie.name().starts_with(COOKIE_PREFIX));
+        assert_eq!(cookie.path(), Some(COOKIE_PATH));
+        assert!(!cookie.value().contains("state-1"), "sealed, not plain");
+        let h = headers(&cookie);
+        let flow = finish(&c, Uuid::nil(), "state-1", &h).unwrap();
+        assert_eq!(flow.nonce.as_deref(), Some("n"));
+        assert_eq!(flow.return_to, "/projects");
+        assert_eq!(
+            finish(&c, Uuid::now_v7(), "state-1", &h),
+            Err(FlowError::WrongBrowser),
+            "other provider"
+        );
+        assert_eq!(
+            finish(&c, Uuid::nil(), "state-2", &h),
+            Err(FlowError::WrongBrowser),
+            "other state (and cookie name)"
+        );
+        assert_eq!(
+            finish(&c, Uuid::nil(), "state-1", &HeaderMap::new()),
+            Err(FlowError::WrongBrowser)
+        );
     }
 
     #[test]
-    fn binding_requires_the_flows_own_cookie() {
-        let binding = "v".repeat(43);
-        let flow = Flow {
-            browser_hash: token::hash(&binding),
-            ..Flow::default()
-        };
-        let t = tag("state-1");
-        let mut h = HeaderMap::new();
-        h.insert(
-            axum::http::header::COOKIE,
-            format!("{}={binding}", cookie_name(&t)).parse().unwrap(),
-        );
-        assert_eq!(check_binding(&flow, &t, &h), Ok(()));
-        // Same value under another flow's name, or a different value: refused.
+    fn forged_or_foreign_cookies_are_refused() {
+        let c = config(false);
+        let cookie = start(&c, &new_flow("s")).unwrap();
+        let mut forged = cookie.clone();
+        forged.set_value("AAAA");
         assert_eq!(
-            check_binding(&flow, &tag("state-2"), &h),
+            finish(&c, Uuid::nil(), "s", &headers(&forged)),
             Err(FlowError::WrongBrowser)
         );
-        h.insert(
-            axum::http::header::COOKIE,
-            format!("{}=planted", cookie_name(&t)).parse().unwrap(),
+        // Sealed under another instance key.
+        let mut other = config(false);
+        other.secret_key = Some(crate::sso::secrets::SecretKey::from_bytes([9; 32]));
+        let foreign = start(&other, &new_flow("s")).unwrap();
+        assert_eq!(
+            finish(&c, Uuid::nil(), "s", &headers(&foreign)),
+            Err(FlowError::WrongBrowser)
         );
-        assert_eq!(check_binding(&flow, &t, &h), Err(FlowError::WrongBrowser));
+        let mut no_key = config(false);
+        no_key.secret_key = None;
+        assert_eq!(start(&no_key, &new_flow("s")).err(), Some(FlowError::NoKey));
+    }
+
+    #[test]
+    fn https_uses_host_prefixed_cookies() {
+        let c = config(true);
+        let cookie = start(&c, &new_flow("s")).unwrap();
+        assert!(cookie.name().starts_with("__Host-"));
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.secure(), Some(true));
+        assert!(cookie.domain().is_none());
+        assert!(finish(&c, Uuid::nil(), "s", &headers(&cookie)).is_ok());
+        // The non-prefixed name is ignored over https.
+        let mut plain = cookie.clone();
+        plain.set_name(format!("{COOKIE_PREFIX}{}", tag("s")));
+        assert_eq!(
+            finish(&c, Uuid::nil(), "s", &headers(&plain)),
+            Err(FlowError::WrongBrowser)
+        );
+    }
+
+    #[test]
+    fn saml_request_ids_derive_from_relay_state() {
+        let c = config(false);
+        let (relay, id) = saml_relay(&c).unwrap();
+        assert!(relay.len() <= 80);
+        assert_eq!(saml_request_id(&c, &relay).unwrap(), id);
+        assert!(id.starts_with("id-") && id.len() == 35);
+        let (relay2, id2) = saml_relay(&c).unwrap();
+        assert_ne!((relay.clone(), id.clone()), (relay2, id2));
+        // Tampered, expired or malformed relay states are refused.
+        let tampered = format!("{}x", &relay[..relay.len() - 1]);
+        assert_ne!(saml_request_id(&c, &tampered).ok(), Some(id));
+        let past = format!("{}.{}", Utc::now().timestamp() - 1, "a".repeat(43));
+        assert_eq!(saml_request_id(&c, &past), Err(FlowError::Expired));
+        assert_eq!(saml_request_id(&c, "nope"), Err(FlowError::Expired));
     }
 }

@@ -51,8 +51,8 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message}` |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
 | `GET /admin/users/{id}/identities` | the external identity linked to a user (`[{provider_id, provider_name, kind, subject}]`) |
-| `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked) |
-| `DELETE /admin/users/{id}/identities/{provider_id}` | unlink; the account becomes local again |
+| `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked). **Removes the local password and revokes all of the user's sessions and API tokens**: from then on the IdP is the only way in. |
+| `DELETE /admin/users/{id}/identities/{provider_id}` | unlink; the account becomes local again, without a password (reset it with `POST /users/{id}/reset-password`) |
 
 Each provider response includes `callback_url`, which you register at the
 IdP (the OIDC redirect URI or the SAML ACS). SAML providers also include
@@ -72,7 +72,7 @@ Public endpoints used by the login screen:
 
 A failed browser flow ends at `/login?sso_error=<code>`. The codes are
 `idp_unavailable`, `idp_denied`, `idp_error`, `idp_misconfigured`,
-`saml_rejected`, `saml_replayed`, `login_expired`, `login_wrong_browser`, `login_busy`,
+`saml_rejected`, `saml_replayed`, `login_expired`, `login_wrong_browser`,
 `email_conflict`, `not_provisioned` and `account_inactive`. The details are
 written to the server log only.
 
@@ -87,9 +87,7 @@ Every provider has a `config.mapping`:
   "display_name": "cn",
   "groups": "memberOf",        // optional
   "admin_groups": ["oxi-admins"],
-  "auto_create": true,          // default true, also when `mapping` is omitted
-  "link_by_email": false,
-  "trust_email": false
+  "auto_create": true           // default true, also when `mapping` is omitted
 }
 ```
 
@@ -109,19 +107,14 @@ Every provider has a `config.mapping`:
   IdP's usernames can change). Because the id is scoped to the provider,
   two IdPs can never merge different people.
 * **E-mail clashes.** A first login whose e-mail address already belongs to
-  another account is refused with `email_conflict`. OxiDocket never takes
-over a local account silently. An administrator can link the identity by
-hand (`POST /admin/users/{id}/identities`). If you set
-`link_by_email: true` on a provider, a first login is linked to an
-existing *local, non-administrator* account with that address, but only
-if the address counts as verified:
-* OIDC: the ID token says `email_verified: true` (or `trust_email` is on,
-  for IdPs that omit the claim);
-* LDAP and SAML: only when `trust_email: true`. Neither protocol has a
-  standard "verified" flag, and many IdPs let users edit their own
-  address. Turn it on only if the directory or IdP controls addresses.
-
-Administrator accounts are never linked automatically.
+  another account is refused with `email_conflict`. OxiDocket never links a
+  login to an existing account by e-mail address: local addresses are not
+  verified (any user can set their own with `PATCH /me`), so automatic
+  linking would let a squatter pre-claim a colleague's address and inherit
+  their SSO login. An administrator links the identity explicitly with
+  `POST /admin/users/{id}/identities`. That removes the account's local
+  password and revokes its sessions and API tokens, so nothing the previous
+  holder of the account set up survives the link.
 * **New accounts.** Usernames are sanitised. On a clash a suffix is added
   (`alice-2`). Set `auto_create: false` to allow only accounts that are
   already linked.
@@ -163,7 +156,8 @@ text — only use it on a trusted network. Empty passwords are rejected before
 any bind (an empty simple bind is an anonymous bind on most servers).
 Failed logins are audited (`auth.login_failed`, with the client address) and
 go through the same brute-force limiter as local login (`api::auth::limiter`,
-keyed by the login name): per name and client address (IPv6 per /64), per
+keyed like local login: the account whose username matches, else the name, so
+`POST /users/{id}/unlock` also clears LDAP lockouts): per key and client address (IPv6 per /64), per
 address across names, and a hard per-account ceiling
 (`OXIDOCKET_LOGIN_MAX_*`, see the operations guide). The 401 body is the same
 generic one as `/auth/login`.
@@ -246,27 +240,39 @@ and a Group list mapper `groups` with full path off.
 
 ## Browser security design
 
-* **No state in pods.** OIDC `state`/`nonce`/PKCE verifier and the SAML
-  request ID live in `sso_flows`, so any pod can finish a login. Each flow
-  is single-use (`DELETE … RETURNING`) and expires after 10 minutes.
-* **Login CSRF.** Each flow is bound to the browser that started it by its
-  own cookie, `oxidocket_sso_<tag>` (HttpOnly, `SameSite=Lax`,
-  `Path=/api/v1/auth`), holding a fresh random value. A value sent by the
-  browser is never adopted, so a planted cookie cannot pre-bind a flow. The
-  tag is derived from the flow's public state, so logins in parallel tabs
-  do not interfere. Only the value's SHA-256 is stored. A callback without
-  the matching cookie is refused (`login_wrong_browser`), and the cookie is
-  cleared after use.
-* **Flood protection.** Login starts are anonymous and create rows; expired
-  flows are swept on every start, and beyond 10 000 active flows new starts
-  are refused (`login_busy`).
+* **No server-side state until the IdP has answered.** Starting a login is
+  anonymous, so it writes nothing to the database: the flow state (OIDC
+  `state`, `nonce` and PKCE verifier, the SAML RelayState, `return_to`,
+  a 10-minute expiry) is sealed with `OXIDOCKET_SECRET_KEY`
+  (XChaCha20-Poly1305) into a cookie in the browser that started the login.
+  Any pod can open it; the browser can neither read nor alter it. A flood
+  of login starts therefore costs the server nothing and cannot crowd out
+  anyone else's login. (Rows are only written after an IdP-signed answer:
+  SAML assertion IDs for replay protection and the SAML ticket below.)
+* **Login CSRF.** The callback must arrive in the browser holding the
+  flow's cookie, `oxidocket_sso_<tag>` (HttpOnly, `SameSite=Lax`), whose
+  sealed state must match the callback's `state`/RelayState and provider;
+  otherwise it is refused (`login_wrong_browser`). The tag is derived from
+  the public state, so logins in parallel tabs do not interfere, and the
+  cookie is cleared after use. Over https the cookie is named
+  `__Host-oxidocket_sso_<tag>` (Secure, `Path=/`, no `Domain`), which
+  neither a sibling subdomain nor a network attacker can set. Over plain
+  http (development only) it is scoped to `Path=/api/v1/auth`.
+  *Residual risk:* an attacker who can write cookies into the victim's
+  browser for our origin (a cookie-injection bug on the same host, or plain
+  http on a hostile network) could plant their own flow cookie and make the
+  victim finish the attacker's login. Serve OxiDocket over https only.
 * **SAML ACS and `SameSite=Lax`.** The IdP returns the assertion with an
   auto-submitted, *cross-site* POST. Browsers do not send `SameSite=Lax`
   cookies on it, so the ACS cannot see the binding cookie. The ACS
-  therefore verifies the assertion, consumes the flow, records the user
-  under a one-time ticket (valid for 2 minutes), and answers
+  therefore derives the AuthnRequest ID it must see in `InResponseTo` from
+  the RelayState itself (`HMAC(instance key, RelayState)`; the RelayState
+  carries its own expiry and stays under SAML's 80-byte limit), verifies the
+  assertion, records the user under a one-time ticket (valid for 2
+  minutes), and answers
   `303 See Other` to `/api/v1/auth/sso/complete?ticket=…&b=<tag>`. That top-level
-  GET *does* carry the Lax cookie. The binding is checked there before the
+  GET *does* carry the Lax cookie, which must hold the same RelayState. The
+  binding is checked there before the
   session cookie is set, followed by a 303 into the UI. No cookie is ever
   set on the cross-site POST response, and the session cookie stays
   `SameSite=Lax`. This works on plain http, too (no `SameSite=None` needed).

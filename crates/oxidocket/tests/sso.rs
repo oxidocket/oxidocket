@@ -510,7 +510,7 @@ async fn oidc_login_with_unreachable_issuer_redirects_with_error(pool: PgPool) {
     res.assert_status(303);
     assert_eq!(
         res.header("location"),
-        Some("/login?sso_error=login_expired")
+        Some("/login?sso_error=login_wrong_browser")
     );
     let res = app
         .post(&format!("{PROVIDERS}/{id}/test"))
@@ -609,13 +609,8 @@ async fn start_saml(app: &TestApp, s: &Saml, return_to: &str) -> Browser {
         .find(|c| c.starts_with("oxidocket_sso_"))
         .map(|c| c.split(';').next().unwrap().to_owned())
         .unwrap();
-    let request_id: String = sqlx::query_scalar(
-        "SELECT request_id FROM sso_flows WHERE provider_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(s.id)
-    .fetch_one(app.db())
-    .await
-    .unwrap();
+    // No server-side state: the request ID is derived from the RelayState.
+    let request_id = oxidocket::sso::flow::saml_request_id(&app.state.config, &relay).unwrap();
     Browser {
         cookie,
         relay,
@@ -775,11 +770,27 @@ async fn saml_rejects_bad_responses_and_replays(pool: PgPool) {
         Some("/login?sso_error=saml_rejected")
     );
 
-    // The flow was consumed by the failed attempt: a retry needs a new login.
+    // A forged response burns nothing: the genuine one for the same request
+    // still works (replays are stopped by the assertion-id check below).
     let res = post_acs(&app, &s, &b, &signed(&s, &b, "alice", ALICE)).await;
+    assert!(
+        res.header("location")
+            .unwrap()
+            .starts_with("/api/v1/auth/sso/complete?ticket=")
+    );
+    // A RelayState we did not issue (or one past its expiry) is refused.
+    let forged_relay = Browser {
+        relay: format!(
+            "{}.{}",
+            chrono::Utc::now().timestamp() + 600,
+            "x".repeat(43)
+        ),
+        ..start_saml(&app, &s, "/").await
+    };
+    let res = post_acs(&app, &s, &forged_relay, &signed(&s, &b, "alice", ALICE)).await;
     assert_eq!(
         res.header("location"),
-        Some("/login?sso_error=login_expired")
+        Some("/login?sso_error=saml_rejected")
     );
 
     // Wrong ACS (recipient/destination).
@@ -838,7 +849,7 @@ async fn saml_rejects_bad_responses_and_replays(pool: PgPool) {
         .fetch_one(app.db())
         .await
         .unwrap();
-    assert_eq!(users, 0);
+    assert_eq!(users, 1, "only the genuine response provisioned a user");
 }
 
 fn urlencode(s: &str) -> String {
@@ -846,72 +857,82 @@ fn urlencode(s: &str) -> String {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn saml_never_takes_over_local_accounts_unless_linking_is_enabled(pool: PgPool) {
+async fn sso_never_links_by_email_and_admin_links_revoke_local_credentials(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
-    // A local account already owns alice@example.org (TestApp uses <name>@example.com).
-    let local = app.user("alice").await;
+    // A squatter sets a colleague's address on their own local account
+    // (`PATCH /me` does not verify e-mail addresses).
+    let squatter = app.user("squatter").await;
+    let squatter_session = app.session(&squatter).await;
     sqlx::query("UPDATE users SET email = 'alice@example.org' WHERE id = $1")
-        .bind(local.id)
+        .bind(squatter.id)
         .execute(app.db())
         .await
         .unwrap();
 
+    // The real Alice signs in through the IdP: never linked into that account.
     let s = saml_provider(&app, &root, default_mapping()).await;
     let err = saml_login(&app, &s, "alice-idp", ALICE).await.unwrap_err();
     assert_eq!(err, "/login?sso_error=email_conflict");
+    let (source, has_password): (String, bool) =
+        sqlx::query_as("SELECT auth_source, password_hash IS NOT NULL FROM users WHERE id = $1")
+            .bind(squatter.id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!((source.as_str(), has_password), ("local", true));
+    // Unknown linking settings from older configurations are rejected.
+    let mut config = serde_json::to_value(s.idp.config(&s.sp_entity)).unwrap();
+    config["mapping"] = json!({ "link_by_email": true });
+    app.patch(&format!("{PROVIDERS}/{}", s.id))
+        .token(&root)
+        .json(json!({ "config": config }))
+        .send()
+        .await
+        .assert_status(422);
 
-    // Linking alone is not enough: SAML carries no "verified" flag, so the
-    // administrator must also trust the IdP's e-mail addresses.
-    set_mapping(&app, &root, &s, json!({ "link_by_email": true })).await;
-    let err = saml_login(&app, &s, "alice-idp", ALICE).await.unwrap_err();
-    assert_eq!(err, "/login?sso_error=email_conflict");
-
-    set_mapping(
-        &app,
-        &root,
-        &s,
-        json!({ "link_by_email": true, "trust_email": true }),
+    // An administrator links the account deliberately: from then on the IdP
+    // is the only way in. Password, sessions and tokens are revoked.
+    app.post(&format!("/api/v1/admin/users/{}/identities", squatter.id))
+        .token(&root)
+        .json(json!({ "provider_id": s.id, "subject": "alice-idp" }))
+        .send()
+        .await
+        .assert_status(201);
+    let has_password: bool =
+        sqlx::query_scalar("SELECT password_hash IS NOT NULL FROM users WHERE id = $1")
+            .bind(squatter.id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert!(!has_password, "local password removed");
+    app.get(&format!("/api/v1/admin/users/{}/identities", squatter.id))
+        .token(&squatter)
+        .send()
+        .await
+        .assert_status(401);
+    assert!(
+        oxidocket::auth::session::lookup(app.db(), &squatter_session)
+            .await
+            .unwrap()
+            .is_none(),
+        "sessions revoked"
+    );
+    let audit: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'user.sso_linked' ORDER BY id DESC LIMIT 1",
     )
-    .await;
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(audit["password_cleared"], true);
+    assert_eq!(audit["sessions_revoked"], 1);
+    assert_eq!(audit["tokens_revoked"], 1);
     let session = saml_login(&app, &s, "alice-idp", ALICE).await.unwrap();
     let who = oxidocket::auth::session::lookup(app.db(), &session)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(who.id, local.id, "linked to the existing account");
-    assert!(!who.is_admin);
-
-    // Administrator accounts are never linked automatically.
-    sqlx::query("UPDATE users SET email = 'root@example.org' WHERE id = $1")
-        .bind(root.id)
-        .execute(app.db())
-        .await
-        .unwrap();
-    let attrs = &[("email", "root@example.org")];
-    let err = saml_login(&app, &s, "root-idp", attrs).await.unwrap_err();
-    assert_eq!(err, "/login?sso_error=email_conflict");
-    let (source,): (String,) = sqlx::query_as("SELECT auth_source FROM users WHERE id = $1")
-        .bind(root.id)
-        .fetch_one(app.db())
-        .await
-        .unwrap();
-    assert_eq!(source, "local");
-}
-
-async fn set_mapping(app: &TestApp, root: &TestUser, s: &Saml, mapping: Value) {
-    app.patch(&format!("{PROVIDERS}/{}", s.id))
-        .token(root)
-        .json(json!({ "config": {
-            "idp_entity_id": oxidocket::sso::saml::testing::IDP_ENTITY,
-            "idp_sso_url": "https://idp.example/sso",
-            "idp_certificate": s.idp.cert_pem(),
-            "sp_entity_id": s.sp_entity,
-            "mapping": mapping,
-        } }))
-        .send()
-        .await
-        .assert_status(200);
+    assert_eq!(who.id, squatter.id, "the linked identity signs in");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1143,7 +1164,6 @@ async fn omitted_mapping_keeps_auto_create_on(pool: PgPool) {
     .await;
     res.assert_status(201);
     assert_eq!(res.json["config"]["mapping"]["auto_create"], true);
-    assert_eq!(res.json["config"]["mapping"]["trust_email"], false);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1300,4 +1320,85 @@ async fn root_login(app: &TestApp) -> TestResponse {
         .json(json!({ "username": "root", "password": "password123!" }))
         .send()
         .await
+}
+
+// ------------------------------------------------------- round 3 fixes ----
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn login_starts_are_stateless_so_floods_cannot_block_sso(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    // An anonymous flood of login starts creates no rows at all...
+    for _ in 0..300 {
+        app.get(&format!("/api/v1/auth/saml/{}/login", s.id))
+            .send()
+            .await
+            .assert_status(303);
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM sso_flows")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    // ...so a real user's login still goes through.
+    let session = saml_login(&app, &s, "alice", ALICE).await.unwrap();
+    assert!(
+        oxidocket::auth::session::lookup(app.db(), &session)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // The auth.login audit entry names the provider.
+    let data: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'auth.login' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(data["provider_id"], s.id.to_string());
+    assert_eq!(data["method"], "saml");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn https_flows_use_host_prefixed_cookies(pool: PgPool) {
+    let mut config = oxidocket::config::Config::for_tests("postgres://unused");
+    config.public_url = "https://oxidocket.test".into();
+    let app = TestApp::with_config(pool, config);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let res = app
+        .get(&format!("/api/v1/auth/saml/{}/login", s.id))
+        .send()
+        .await;
+    res.assert_status(303);
+    let set = res.header("set-cookie").unwrap();
+    assert!(set.starts_with("__Host-oxidocket_sso_"), "{set}");
+    assert!(set.contains("Secure") && set.contains("Path=/;") && !set.contains("Domain"));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn admin_unlock_clears_ldap_lockouts(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let id = create_ok(&app, &root, ldap_body("Corp")).await;
+    let url = format!("/api/v1/auth/ldap/{id}/login");
+    let attempt = || async {
+        app.post(&url)
+            .header("x-requested-with", "oxidocket")
+            .json(json!({ "username": "Alice", "password": "" }))
+            .send()
+            .await
+    };
+    for _ in 0..10 {
+        attempt().await.assert_status(401);
+    }
+    attempt().await.assert_status(429);
+    app.post(&format!("/api/v1/users/{}/unlock", alice.id))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+    attempt().await.assert_status(401);
 }

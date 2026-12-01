@@ -105,7 +105,9 @@ async fn list_identities(
 }
 
 /// Link an external identity to a user, so they can sign in with that
-/// provider. A user has at most one external identity.
+/// provider. A user has at most one external identity. Linking makes the
+/// provider the only way in: the local password is removed and all of the
+/// user's sessions and API tokens are revoked.
 #[utoipa::path(
     post, path = "/admin/users/{id}/identities", tag = TAG, operation_id = "linkUserIdentity",
     params(("id" = Uuid, Path, description = "User id")),
@@ -138,7 +140,8 @@ async fn link_identity(
     let ext = external_id(provider.id, subject);
     let mut tx = state.db.begin().await?;
     let updated = sqlx::query(
-        "UPDATE users SET auth_source = $2, external_id = $3, updated_at = now()
+        "UPDATE users SET auth_source = $2, external_id = $3, password_hash = NULL,
+                updated_at = now()
           WHERE id = $1 AND auth_source = 'local'",
     )
     .bind(user_id)
@@ -157,6 +160,21 @@ async fn link_identity(
             "the user changed concurrently; try again",
         ));
     }
+    // From now on the identity provider is the only way in: revoke whatever
+    // credentials the local account had (a squatter's password, sessions or
+    // tokens must not survive the link).
+    let sessions_revoked = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let tokens_revoked = sqlx::query(
+        "UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     audit::record(
         &mut *tx,
         Entry {
@@ -165,7 +183,15 @@ async fn link_identity(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "provider_id": provider.id, "provider": provider.name, "subject": subject, "by": "admin" }),
+            data: json!({
+                "provider_id": provider.id,
+                "provider": provider.name,
+                "subject": subject,
+                "by": "admin",
+                "password_cleared": true,
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+            }),
         },
     )
     .await?;
@@ -181,8 +207,9 @@ async fn link_identity(
     ))
 }
 
-/// Unlink a user's external identity from a provider. The account remains;
-/// it can sign in locally only if it has a password.
+/// Unlink a user's external identity from a provider. The account remains
+/// but has no password: reset it (`POST /users/{id}/reset-password`) to let
+/// the user sign in locally.
 #[utoipa::path(
     delete, path = "/admin/users/{id}/identities/{provider_id}", tag = TAG, operation_id = "unlinkUserIdentity",
     params(("id" = Uuid, Path, description = "User id"), ("provider_id" = Uuid, Path, description = "Provider id")),

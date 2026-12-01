@@ -93,18 +93,6 @@ pub struct Mapping {
     /// already linked to this provider may sign in.
     #[serde(default = "yes")]
     pub auto_create: bool,
-    /// Link a first-time login to an existing *local* account with the same
-    /// (verified) e-mail address. Off by default: enabling it trusts the
-    /// identity provider to own those e-mail addresses.
-    #[serde(default)]
-    pub link_by_email: bool,
-    /// Treat e-mail addresses from this provider as verified (default
-    /// false). LDAP and SAML have no standard "verified" flag, so
-    /// `link_by_email` only works for them when this is on. OIDC uses the
-    /// `email_verified` claim; this setting also accepts addresses from IdPs
-    /// that omit the claim.
-    #[serde(default)]
-    pub trust_email: bool,
 }
 
 impl Default for Mapping {
@@ -116,8 +104,6 @@ impl Default for Mapping {
             groups: None,
             admin_groups: Vec::new(),
             auto_create: true,
-            link_by_email: false,
-            trust_email: false,
         }
     }
 }
@@ -550,9 +536,6 @@ pub struct ExternalIdentity {
     pub subject: String,
     pub username: Option<String>,
     pub email: Option<String>,
-    /// Whether the provider vouches for the e-mail address (required for
-    /// `link_by_email`).
-    pub email_verified: bool,
     pub display_name: Option<String>,
     pub groups: Vec<String>,
 }
@@ -667,8 +650,6 @@ mod tests {
             Mapping::default().auto_create,
             "an omitted mapping keeps auto_create"
         );
-        assert!(!Mapping::default().trust_email);
-        assert!(!m.link_by_email);
         assert!(serde_json::from_str::<Mapping>(r#"{"usrname":"x"}"#).is_err());
     }
 

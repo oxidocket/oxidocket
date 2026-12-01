@@ -52,6 +52,23 @@ impl SecretKey {
         out
     }
 
+    /// HMAC-SHA256 of `msg` under a key derived from the instance key for
+    /// `context` (domain separation: the AEAD key itself is never used as a
+    /// MAC key, and different contexts never share a MAC).
+    pub fn mac(&self, context: &str, msg: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, KeyInit as _, Mac};
+        use sha2::{Digest, Sha256};
+        let derived = Sha256::new()
+            .chain_update(b"oxidocket mac key v1\0")
+            .chain_update(context.as_bytes())
+            .chain_update([0])
+            .chain_update(self.0)
+            .finalize();
+        let mut m = <Hmac<Sha256>>::new_from_slice(&derived).expect("HMAC accepts any key length");
+        m.update(msg);
+        m.finalize().into_bytes().into()
+    }
+
     /// Decrypt a value produced by [`seal`](Self::seal) with the same `aad`.
     pub fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, SecretError> {
         let (&version, rest) = sealed.split_first().ok_or(SecretError::Corrupt)?;
@@ -100,6 +117,15 @@ mod tests {
 
     fn key(b: u8) -> SecretKey {
         SecretKey::from_bytes([b; 32])
+    }
+
+    #[test]
+    fn macs_depend_on_key_context_and_message() {
+        let m = key(1).mac("ctx", b"msg");
+        assert_eq!(m, key(1).mac("ctx", b"msg"));
+        assert_ne!(m, key(2).mac("ctx", b"msg"));
+        assert_ne!(m, key(1).mac("other", b"msg"));
+        assert_ne!(m, key(1).mac("ctx", b"msg2"));
     }
 
     #[test]

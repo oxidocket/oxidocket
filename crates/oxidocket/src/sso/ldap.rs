@@ -346,7 +346,6 @@ fn identity(
         subject,
         username: first(entry, m.username.as_deref()).or_else(|| Some(username.to_owned())),
         email: first(entry, m.email.as_deref()),
-        email_verified: m.trust_email,
         display_name: first(entry, m.display_name.as_deref()),
         groups: dedup(groups),
     })
@@ -515,7 +514,6 @@ mod tests {
         let id = identity(&c, &e, "alice", vec![]).unwrap();
         assert_eq!(id.subject, "01020304-0506-0708-090a-0b0c0d0e0f10");
         assert_eq!(id.email.as_deref(), Some("alice@corp.example"));
-        assert!(!id.email_verified, "untrusted unless trust_email is set");
 
         let e = entry(&[], &[("objectGUID", &[1, 2, 3])]);
         assert_eq!(identity(&c, &e, "a", vec![]).unwrap().subject, "010203");
@@ -534,14 +532,6 @@ mod tests {
             identity(&c, &e, "alice", vec![]).unwrap().subject,
             "42e3fa70-8174"
         );
-    }
-
-    #[test]
-    fn trust_email_marks_addresses_verified() {
-        let mut c = base().normalized();
-        c.mapping.trust_email = true;
-        let e = entry(&[("entryUUID", "u1"), ("mail", "a@b")], &[]);
-        assert!(identity(&c, &e, "a", vec![]).unwrap().email_verified);
     }
 
     #[tokio::test]

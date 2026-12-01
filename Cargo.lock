@@ -2182,6 +2182,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "hex",
+ "hmac 0.13.0",
  "http-body-util",
  "ldap3",
  "openidconnect",

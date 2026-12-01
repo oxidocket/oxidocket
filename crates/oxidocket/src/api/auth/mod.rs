@@ -125,6 +125,7 @@ pub async fn finish_login(
     client: &ClientInfo,
     user_id: Uuid,
     method: &str,
+    provider_id: Option<Uuid>,
 ) -> ApiResult<(CookieJar, LoginResponse)> {
     if let Some(old) = jar.get(SESSION_COOKIE) {
         session::destroy(&state.db, old.value()).await?;
@@ -145,7 +146,7 @@ pub async fn finish_login(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "method": method, "ip": client.ip }),
+            data: json!({ "method": method, "provider_id": provider_id, "ip": client.ip }),
         },
     )
     .await?;
@@ -289,7 +290,7 @@ async fn login(
     };
     let user_id = user.id;
     attempt.succeeded(&state.db).await?;
-    let (jar, body) = finish_login(&state, jar, &client, user_id, "local").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user_id, "local", None).await?;
     Ok((jar, Json(body)).into_response())
 }
 
@@ -425,7 +426,7 @@ async fn signup(
     )
     .await?;
     tx.commit().await?;
-    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }
 

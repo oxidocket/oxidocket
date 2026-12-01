@@ -3,9 +3,10 @@
 //! Users are linked by `(auth_source, external_id)` where `external_id` is
 //! `<provider id>:<subject>`. Scoping by provider means two identity providers
 //! of the same kind can never merge different people who happen to share a
-//! subject value. An existing local account is only linked by e-mail when the
-//! administrator enabled `link_by_email` for the provider and the provider
-//! vouches for the address; otherwise an e-mail clash is refused.
+//! subject value. A first login whose e-mail address belongs to an existing
+//! account is refused (`email_conflict`): addresses are not verified locally,
+//! so only an administrator may link such an account
+//! (`api::sso::identities`).
 
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
@@ -61,7 +62,6 @@ struct Existing {
     id: Uuid,
     is_active: bool,
     is_admin: bool,
-    auth_source: String,
     email: Option<String>,
     display_name: String,
 }
@@ -112,7 +112,7 @@ async fn resolve_once(
         .filter(|e| e.contains('@'));
 
     let linked: Option<Existing> = sqlx::query_as(
-        "SELECT id, is_active, is_admin, auth_source, email, display_name FROM users
+        "SELECT id, is_active, is_admin, email, display_name FROM users
           WHERE auth_source = $1 AND external_id = $2 FOR UPDATE",
     )
     .bind(source)
@@ -120,52 +120,33 @@ async fn resolve_once(
     .fetch_optional(&mut **tx)
     .await?;
 
-    let user = if let Some(user) = linked {
-        user
-    } else {
-        let by_email: Option<Existing> =
-            match email {
-                Some(e) => sqlx::query_as(
-                    "SELECT id, is_active, is_admin, auth_source, email, display_name FROM users
-                      WHERE lower(email) = lower($1) FOR UPDATE",
+    let Some(user) = linked else {
+        let email_taken: bool = match email {
+            Some(e) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower($1))",
                 )
                 .bind(e)
-                .fetch_optional(&mut **tx)
-                .await?,
-                None => None,
-            };
-        match by_email {
-            Some(existing)
-                if mapping.link_by_email
-                    && ident.email_verified
-                    && existing.auth_source == "local"
-                    // Administrator accounts are never taken over automatically.
-                    && !existing.is_admin =>
-            {
-                if !existing.is_active {
-                    return Ok(Some(Err(LoginError::Inactive)));
-                }
-                sqlx::query(
-                    "UPDATE users SET auth_source = $2, external_id = $3, updated_at = now() WHERE id = $1",
-                )
-                .bind(existing.id)
-                .bind(source)
-                .bind(&ext_id)
-                .execute(&mut **tx)
-                .await?;
-                audit_sso(tx, existing.id, "user.sso_linked", provider, subject).await?;
-                existing
+                .fetch_one(&mut **tx)
+                .await?
             }
-            Some(_) => return Ok(Some(Err(LoginError::EmailConflict))),
-            None if !mapping.auto_create => return Ok(Some(Err(LoginError::NotProvisioned))),
-            None => {
-                return Ok(
-                    create_user(tx, provider, ident, &ext_id, email, wants_admin)
-                        .await?
-                        .map(Ok),
-                );
-            }
+            None => false,
+        };
+        // Never link by e-mail automatically: users can set their own address
+        // without proving it (`PATCH /me`), so a squatter could pre-claim a
+        // colleague's address and inherit their SSO login. An administrator
+        // links accounts explicitly instead (`POST /admin/users/{id}/identities`).
+        if email_taken {
+            return Ok(Some(Err(LoginError::EmailConflict)));
         }
+        if !mapping.auto_create {
+            return Ok(Some(Err(LoginError::NotProvisioned)));
+        }
+        return Ok(
+            create_user(tx, provider, ident, &ext_id, email, wants_admin)
+                .await?
+                .map(Ok),
+        );
     };
 
     if !user.is_active {
@@ -297,27 +278,6 @@ async fn sync_attributes(
         .await?;
     }
     Ok(())
-}
-
-async fn audit_sso(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    action: &str,
-    provider: &Provider,
-    subject: &str,
-) -> Result<(), sqlx::Error> {
-    audit::record(
-        &mut **tx,
-        Entry {
-            actor_id: Some(user_id),
-            action,
-            target_type: "user",
-            target_id: user_id.to_string(),
-            project_id: None,
-            data: json!({ "provider_id": provider.id, "provider": provider.name, "subject": subject }),
-        },
-    )
-    .await
 }
 
 /// Preferred username for a new account: the mapped username, else the

@@ -349,8 +349,6 @@ pub fn identity(claims: &Value, mapping: &Mapping) -> ExternalIdentity {
         subject: claim_str(claims, Some("sub")).unwrap_or_default(),
         username: claim_str(claims, mapping.username.as_deref()),
         email: claim_str(claims, mapping.email.as_deref()),
-        email_verified: mapping.trust_email
-            || claims.get("email_verified").and_then(Value::as_bool) == Some(true),
         display_name: claim_str(claims, mapping.display_name.as_deref()),
         groups: dedup(claim_list(claims, mapping.groups.as_deref())),
     }
@@ -400,7 +398,6 @@ mod tests {
         assert_eq!(id.subject, "248289761001");
         assert_eq!(id.username.as_deref(), Some("alice"));
         assert_eq!(id.email.as_deref(), Some("alice@example.org"));
-        assert!(id.email_verified);
         assert_eq!(id.display_name.as_deref(), Some("Alice Liddell"));
         assert_eq!(id.groups, ["oxi-admins", "staff"]);
     }
@@ -415,10 +412,6 @@ mod tests {
         let mut m = mapping();
         m.groups = Some("realm_access.roles".into());
         let id = identity(&claims, &m);
-        assert!(
-            !id.email_verified,
-            "string 'true' is not a verified boolean"
-        );
         assert_eq!(id.groups, ["admin"]);
         assert_eq!(id.display_name.as_deref(), Some("Plain"));
         assert_eq!(id.username, None);

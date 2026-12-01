@@ -25,7 +25,6 @@ use crate::{
         ClientInfo, LoginResponse, finish_login, invalid_credentials, limiter, require_csrf,
     },
     audit::{self, Entry},
-    auth::token,
     error::{ApiError, ApiResult, Problem},
     sso::{
         self, ExternalIdentity, Provider, ProviderConfig, ProviderKind,
@@ -190,13 +189,19 @@ async fn ldap_login(
     {
         return Ok(invalid_credentials());
     }
-    // Same limiter as local login; the directory name shares the bucket of
-    // the same name typed into the local form.
+    // Same limiter and keys as local login: a name that belongs to an account
+    // counts against that account (so `POST /users/{id}/unlock` clears it),
+    // any other name against `name:<login>`.
+    let known: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = $1")
+        .bind(&login)
+        .fetch_optional(&state.db)
+        .await?;
+    let key = known.map_or_else(|| limiter::name_key(&login), limiter::account_key);
     let Some(attempt) = limiter::admit(
         &state.db,
         &state.config.login_limits,
         limiter::Kind::Login,
-        &limiter::name_key(&login),
+        &key,
         client.ip.as_deref(),
     )
     .await?
@@ -237,7 +242,7 @@ async fn ldap_login(
     };
     attempt.succeeded(&state.db).await?;
     let user_id = resolve(&state, &provider, &ident).await??;
-    let (jar, body) = finish_login(&state, jar, &client, user_id, "ldap").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user_id, "ldap", Some(id)).await?;
     Ok((jar, Json(body)).into_response())
 }
 
@@ -282,18 +287,15 @@ async fn oidc_login(
     };
     let auth = client.authorize();
     let started = flow::start(
-        &state.db,
         &state.config,
-        NewFlow {
+        &NewFlow {
             provider_id: id,
             state: &auth.state,
             nonce: Some(&auth.nonce),
             pkce_verifier: Some(&auth.pkce_verifier),
-            return_to: &flow::safe_return_to(q.return_to.as_deref()),
-            ..NewFlow::default()
+            return_to: q.return_to.as_deref().unwrap_or("/"),
         },
-    )
-    .await;
+    );
     match started {
         Ok(cookie) => Ok((jar.add(cookie), Redirect::to(auth.url.as_str())).into_response()),
         Err(e) => Ok(fail(e.code())),
@@ -318,7 +320,7 @@ async fn oidc_callback(
     let Some(state_param) = q.state.as_deref() else {
         return Ok(fail(flow::FlowError::Expired.code()));
     };
-    let flow = match flow::finish(&state.db, id, state_param, &headers).await {
+    let flow = match flow::finish(&state.config, id, state_param, &headers) {
         Ok(f) => f,
         Err(e) => return Ok(fail(e.code())),
     };
@@ -348,7 +350,7 @@ async fn oidc_callback(
         Ok(u) => u,
         Err(e) => return Ok(fail(e.code())),
     };
-    let (jar, _) = finish_login(&state, jar, &client, user_id, "oidc").await?;
+    let (jar, _) = finish_login(&state, jar, &client, user_id, "oidc", Some(id)).await?;
     let jar = jar.add(flow::clear_cookie(&state.config, &flow::tag(state_param)));
     Ok((jar, Redirect::to(&flow.return_to)).into_response())
 }
@@ -380,10 +382,13 @@ async fn saml_login(
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let provider = sso::enabled_provider(&state.db, id, ProviderKind::Saml).await?;
-    let relay = token::generate("");
+    let (relay, request_id) = match flow::saml_relay(&state.config) {
+        Ok(r) => r,
+        Err(e) => return Ok(fail(e.code())),
+    };
     let redirect = saml_sp(&state, &provider)?
-        .and_then(|(sp, config)| saml::authn_redirect(&sp, &config, &relay));
-    let (url, request_id) = match redirect {
+        .and_then(|(sp, config)| saml::authn_redirect(&sp, &config, &relay, &request_id));
+    let url = match redirect {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(provider = %id, error = %e, "SAML provider misconfigured");
@@ -391,17 +396,14 @@ async fn saml_login(
         }
     };
     let started = flow::start(
-        &state.db,
         &state.config,
-        NewFlow {
+        &NewFlow {
             provider_id: id,
             state: &relay,
-            request_id: Some(&request_id),
-            return_to: &flow::safe_return_to(q.return_to.as_deref()),
+            return_to: q.return_to.as_deref().unwrap_or("/"),
             ..NewFlow::default()
         },
-    )
-    .await;
+    );
     match started {
         Ok(cookie) => Ok((jar.add(cookie), Redirect::to(url.as_str())).into_response()),
         Err(e) => Ok(fail(e.code())),
@@ -427,14 +429,15 @@ async fn saml_acs(
     let Some(relay) = form.relay_state.as_deref() else {
         return Ok(fail(flow::FlowError::Expired.code()));
     };
-    let flow = match flow::take_for_acs(&state.db, id, relay).await {
-        Ok(f) => f,
+    // The request ID is derived from the RelayState (which carries its
+    // expiry), so the ACS needs no server-side flow state.
+    let request_id = match flow::saml_request_id(&state.config, relay) {
+        Ok(r) => r,
         Err(e) => return Ok(fail(e.code())),
     };
     let Ok(provider) = sso::enabled_provider(&state.db, id, ProviderKind::Saml).await else {
         return Ok(fail("idp_unavailable"));
     };
-    let request_id = flow.request_id.clone().unwrap_or_default();
     let verified = saml_sp(&state, &provider)?.and_then(|(sp, config)| {
         saml::verify_response(&sp, &config.mapping, &form.saml_response, &request_id)
     });
@@ -464,7 +467,7 @@ async fn saml_acs(
         Ok(u) => u,
         Err(e) => return Ok(fail(e.code())),
     };
-    let complete_url = flow::issue_ticket(&state.db, &flow, relay, user_id).await?;
+    let complete_url = flow::issue_ticket(&state.db, id, relay, user_id).await?;
     Ok(Redirect::to(&complete_url).into_response())
 }
 
@@ -483,16 +486,22 @@ async fn complete(
     client: ClientInfo,
     jar: CookieJar,
 ) -> ApiResult<Response> {
-    let flow = match flow::redeem_ticket(&state.db, &q.ticket, &q.b, &headers).await {
-        Ok(f) => f,
-        Err(e) => return Ok(fail(e.code())),
-    };
-    let Some(user_id) = flow.user_id else {
-        return Ok(fail(flow::FlowError::Expired.code()));
-    };
-    let (jar, _) = finish_login(&state, jar, &client, user_id, "saml").await?;
+    let ticket =
+        match flow::redeem_ticket(&state.db, &state.config, &q.ticket, &q.b, &headers).await {
+            Ok(t) => t,
+            Err(e) => return Ok(fail(e.code())),
+        };
+    let (jar, _) = finish_login(
+        &state,
+        jar,
+        &client,
+        ticket.user_id,
+        "saml",
+        Some(ticket.provider_id),
+    )
+    .await?;
     let jar = jar.add(flow::clear_cookie(&state.config, &q.b));
-    Ok((jar, Redirect::to(&flow.return_to)).into_response())
+    Ok((jar, Redirect::to(&ticket.return_to)).into_response())
 }
 
 /// SAML service provider metadata for this provider (give it to the IdP).

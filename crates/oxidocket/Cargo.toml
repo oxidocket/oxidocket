@@ -29,11 +29,12 @@ chrono = { version = "0.4", features = ["serde"] }
 form_urlencoded = "1.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+hmac = "0.13"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 openidconnect = "4.1"
 openssl = "0.10"
-quick-xml = "0.41"
 prometheus-client = "0.26"
+quick-xml = "0.41"
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 samael = "0.0.22"
