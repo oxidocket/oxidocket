@@ -316,6 +316,10 @@ Each filter reports `validation: {valid, error, validated_at}`, checked when
 it is read (validity depends only on the OQL text, not on who runs it).
 Running a filter whose OQL is no longer valid is a 422 with `oql_error`.
 
+Each filter also reports `run_count` and `last_run_at` (every run of
+`GET /filters/{id}/issues` counts once, on its first page, whoever runs it)
+and `can_delete`, whether you may delete it.
+
 ## Boards
 
 An agile board may be scoped by OQL (`filter_oql`). The board then shows the

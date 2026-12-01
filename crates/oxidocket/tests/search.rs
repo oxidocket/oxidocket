@@ -749,6 +749,57 @@ async fn create_filter(app: &TestApp, user: &TestUser, body: Value) -> Value {
     res.json.clone()
 }
 
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filters_count_runs_and_say_who_may_delete(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Team", "oql": "project = OXI ORDER BY key", "visibility": "project", "project": "OXI" }),
+    )
+    .await;
+    assert_eq!(f["run_count"], 0);
+    assert!(f["last_run_at"].is_null());
+    assert_eq!(f["can_delete"], true);
+    let id = f["id"].as_str().expect("id");
+    let get = |u: &TestUser| {
+        let (app, u, path) = (&app, u.clone(), format!("/api/v1/filters/{id}"));
+        async move {
+            let res = app.get(&path).token(&u).send().await;
+            res.assert_status(200);
+            res.json.clone()
+        }
+    };
+    // Running it counts once per run: the first page, whoever runs it;
+    // further pages of the same run do not count.
+    let first = app
+        .get(&format!("/api/v1/filters/{id}/issues?limit=2"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    first.assert_status(200);
+    let cursor = first.json["next_cursor"].as_str().expect("cursor");
+    app.get(&format!(
+        "/api/v1/filters/{id}/issues?limit=2&cursor={cursor}"
+    ))
+    .token(&t.viewer)
+    .send()
+    .await
+    .assert_status(200);
+    app.get(&format!("/api/v1/filters/{id}/issues"))
+        .token(&t.member)
+        .send()
+        .await
+        .assert_status(200);
+    let seen = get(&t.member).await;
+    assert_eq!(seen["run_count"], 2);
+    assert!(seen["last_run_at"].is_string());
+    // Deletable by its owner and the admin of the project it is shared with.
+    assert_eq!(get(&t.admin).await["can_delete"], true);
+    assert_eq!(get(&t.viewer).await["can_delete"], false);
+}
+
 fn names(page: &Value) -> Vec<String> {
     page["items"]
         .as_array()

@@ -420,7 +420,8 @@ struct FilterIssuesQuery {
     include: Option<String>,
 }
 
-/// Run a saved filter as you: your access, and `me()` is you.
+/// Run a saved filter as you: your access, and `me()` is you. Each run
+/// (a first page) counts in the filter's `run_count`.
 #[utoipa::path(
     get, path = "/filters/{id}/issues", tag = "filters", operation_id = "listFilterIssues",
     params(("id" = Uuid, Path, description = "Filter id"), FilterIssuesQuery, PageParams),
@@ -442,7 +443,12 @@ async fn filter_issues(
         return Err(SearchError::oql(e));
     }
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
-    run(&state, &user, filter.oql, page, description).await
+    let first = page.cursor.is_none();
+    let found = run(&state, &user, filter.oql, page, description).await?;
+    if first {
+        filters::record_run(&state.db, filter.id).await?;
+    }
+    Ok(found)
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
