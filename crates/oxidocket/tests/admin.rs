@@ -1157,7 +1157,11 @@ async fn system_overview_reports_inventory_and_detects_optional_tables(pool: PgP
     );
     assert_eq!(s["counts"]["projects"], 0);
     assert_eq!(s["counts"]["issues"], 0, "work tracking is installed");
-    assert!(s["subsystems"]["sso_providers"].is_null(), "no SSO yet");
+    assert_eq!(
+        s["subsystems"]["sso_providers"],
+        json!({ "total": 0, "enabled": 0 }),
+        "SSO is installed"
+    );
     assert_eq!(s["subsystems"]["redis_configured"], false);
     assert_eq!(s["jobs"]["total"], 0);
     // No secrets, ever.
@@ -1167,6 +1171,7 @@ async fn system_overview_reports_inventory_and_detects_optional_tables(pool: PgP
     // Optional tables are detected: absent -> null, present -> counted.
     for sql in [
         "ALTER TABLE issues RENAME TO issues_elsewhere",
+        "ALTER TABLE auth_providers RENAME TO auth_providers_elsewhere",
         "CREATE TABLE auth_providers (id int, enabled boolean)",
         "INSERT INTO auth_providers VALUES (1, true), (2, false)",
     ] {

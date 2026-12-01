@@ -29,6 +29,13 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_SECRET_KEY`: 32 random bytes, base64-encoded (`openssl rand
+    /// -base64 32`). Encrypts stored secrets such as SSO bind passwords and
+    /// client secrets. Required before secrets can be saved or used.
+    pub secret_key: Option<crate::sso::secrets::SecretKey>,
+    /// `OXIDOCKET_FORCE_LOCAL_LOGIN=1`: emergency override that re-enables
+    /// username/password login even if an administrator disabled it.
+    pub force_local_login: bool,
     /// `OXIDOCKET_ALLOW_SIGNUP` (default false): allow self-registration.
     pub allow_signup: bool,
     /// `OXIDOCKET_TRUSTED_PROXY_HOPS` (default 0): how many reverse proxies
@@ -56,6 +63,7 @@ impl fmt::Debug for Config {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
+            .field("force_local_login", &self.force_local_login)
             .field("allow_signup", &self.allow_signup)
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("login_limits", &self.login_limits)
@@ -168,6 +176,11 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            secret_key: var("OXIDOCKET_SECRET_KEY")
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))?,
+            force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
             login_limits: LoginLimits {
@@ -194,6 +207,8 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
+            secret_key: Some(crate::sso::secrets::SecretKey::from_bytes([7; 32])),
+            force_local_login: false,
             allow_signup: false,
             trusted_proxy_hops: 0,
             login_limits: LoginLimits::default(),

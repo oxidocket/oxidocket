@@ -21,6 +21,7 @@ pub mod meta;
 pub mod pagination;
 pub mod projects;
 pub mod serde_util;
+pub mod sso;
 pub mod users;
 pub mod workflows;
 
@@ -82,6 +83,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(links::router())
         .merge(me::router())
         .merge(projects::router())
+        .merge(sso::router())
         .merge(users::router())
         .merge(workflows::router())
     // FEATURE ROUTERS (keep one per line, alphabetical, to minimise merge conflicts)

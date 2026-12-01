@@ -126,6 +126,7 @@ pub async fn finish_login(
     client: &ClientInfo,
     user_id: Uuid,
     method: &str,
+    provider_id: Option<Uuid>,
 ) -> ApiResult<(CookieJar, LoginResponse)> {
     if let Some(old) = jar.get(SESSION_COOKIE) {
         session::destroy(&state.db, old.value()).await?;
@@ -147,7 +148,7 @@ pub async fn finish_login(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "method": method, "ip": client.ip }),
+            data: json!({ "method": method, "provider_id": provider_id, "ip": client.ip }),
         },
     )
     .await?;
@@ -156,7 +157,7 @@ pub async fn finish_login(
 }
 
 /// The one response for every failed credential check.
-fn invalid_credentials() -> Response {
+pub fn invalid_credentials() -> Response {
     let body = Problem {
         kind: "invalid_credentials".into(),
         title: "Unauthorized".into(),
@@ -204,7 +205,7 @@ struct Credentials {
     responses(
         (status = 200, body = LoginResponse, description = "Signed in; `oxidocket_session` cookie set"),
         (status = 401, body = Problem, description = "Invalid username or password"),
-        (status = 403, body = Problem, description = "Missing CSRF header"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or local login is disabled"),
         (status = 429, body = Problem, description = "Too many failed attempts"),
     )
 )]
@@ -216,6 +217,13 @@ async fn login(
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
+    // An administrator may turn local accounts off in favour of SSO
+    // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
+    if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
+        return Err(ApiError::forbidden(
+            "username and password login is disabled; use single sign-on",
+        ));
+    }
     let identifier = req.username.trim().to_lowercase();
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL
@@ -284,7 +292,7 @@ async fn login(
     };
     let user_id = user.id;
     attempt.succeeded(&state.db).await?;
-    let (jar, body) = finish_login(&state, jar, &client, user_id, "local").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user_id, "local", None).await?;
     Ok((jar, Json(body)).into_response())
 }
 
@@ -415,7 +423,7 @@ async fn signup(
     )
     .await?;
     tx.commit().await?;
-    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }
 
