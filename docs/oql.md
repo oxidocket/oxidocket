@@ -91,6 +91,7 @@ unassigned issues, exactly like `NOT assignee = alice`.
 | `resolved` | when the issue entered a done status | `= != > >= < <= IS EMPTY` |
 | `due` (`duedate`) | due date | `= != > >= < <= IS EMPTY` |
 | `estimate` (`points`) | number | `= != IN > >= < <= IS EMPTY` |
+| `sprint` | sprint name or id, or `currentSprint()`, `openSprints()`, `futureSprints()`, `closedSprints()`; a closed sprint matches the issues it had when completed; `IS EMPTY`: in no open sprint | `= != IN IS EMPTY` |
 | `rank` | backlog order; only in `ORDER BY` | |
 
 Text search (`text`, `summary`, `description`, and quoted text on its own)
@@ -136,10 +137,12 @@ Dates must be between the years 1 and 9999.
 |---|---|---|
 | `me()`, `currentUser()` | assignee, reporter, watcher | whoever runs the query |
 | date functions above | created, updated, resolved, due | |
-| `currentSprint()` | (reserved) | the active sprint, once the agile module provides a `sprint` field |
+| `currentSprint()` | sprint | the active sprint of the issue's project |
+| `openSprints()` | sprint | active and future sprints |
+| `futureSprints()` | sprint | sprints not started yet |
+| `closedSprints()` | sprint | completed sprints (the issues they had when completed) |
 
-JQL functions that OxiDocket does not support yet (`openSprints()`,
-`standardIssueTypes()`, `linkedIssues()`, `membersOf()`, ...) give an error
+JQL functions that OxiDocket does not support yet (`standardIssueTypes()`, `linkedIssues()`, `membersOf()`, ...) give an error
 saying so, often with an alternative. So do JQL fields such as `resolution`
 (use `resolved IS EMPTY`), `fixVersion` and `component`.
 
@@ -238,9 +241,12 @@ medians differ by less than 0.3 ms) for `text ~`, `summary ~`, `comment ~`,
 `label =` and quick search; `label ~` and autocomplete (40 runs each) show
 the same within 0.3 ms.
 
-What remains observable is coarse: the number of issues in hidden projects
-affects how long some searches take (their rows are visited and skipped),
-as with any shared database; their content does not. People who can see every project (administrators, members of
+What remains observable is coarse: the number of issues in hidden projects,
+and of rows related to them (such as sprint memberships), affects how long
+some searches take (those rows are visited and skipped by project), as with
+any shared database; their content (text, labels, names, which sprint an
+issue is in) does not. Contributed fields such as `sprint` get the same
+guards: the search generates their SQL (see `oql::ext`). People who can see every project (administrators, members of
 every project) get index-accelerated text search; for everyone else,
 text searches over many issues are somewhat slower (tens of milliseconds
 at 50,000 issues).
@@ -310,6 +316,16 @@ Each filter reports `validation: {valid, error, validated_at}`, checked when
 it is read (validity depends only on the OQL text, not on who runs it).
 Running a filter whose OQL is no longer valid is a 422 with `oql_error`.
 
+## Boards
+
+An agile board may be scoped by OQL (`filter_oql`). The board then shows the
+issues of its project that match, evaluated for whoever looks at it: their
+access, `me()` is them, and the same cost budget, timeout and limits as a
+search (in its own allowance, so a board never waits for the viewer's own
+searches). OQL never reaches beyond the board's project. A board scope
+matches at most 10,000 issues. Invalid or too expensive OQL makes the board
+view a 422 on `filter_oql`.
+
 ## Examples
 
 ```
@@ -321,6 +337,7 @@ due < now() AND category != done ORDER BY due
 parent = OXI-1 ORDER BY rank
 watcher = me() AND updated >= -1d ORDER BY updated DESC
 reporter = me() AND assignee IS EMPTY
+sprint = currentSprint() AND category != done ORDER BY rank
 estimate >= 5 AND status = "In Progress"
 priority >= high AND (assignee ~ ali OR assignee IS EMPTY)
 ```

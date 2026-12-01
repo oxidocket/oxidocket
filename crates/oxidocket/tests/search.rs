@@ -1398,7 +1398,7 @@ async fn search_responses_carry_warnings_and_reject_nul(pool: PgPool) {
         "cursor_pos",
     );
     // JQL-style functions without parentheses get the friendly message.
-    let res = search(&app, &t.member, "sprint in openSprints()").await;
+    let res = search(&app, &t.member, "issue in linkedIssues(OXI-1)").await;
     assert_invalid(&res, "oql");
     assert!(
         res.json["oql_error"]["message"]
@@ -1451,6 +1451,238 @@ async fn quick_search_keeps_an_old_exact_match_among_many_newer_ones(pool: PgPoo
         res.text()
     );
     assert_eq!(res.json["issues"][0]["matched"], "summary");
+}
+
+// ------------------------------------------------------------------- agile
+
+async fn board(app: &TestApp, user: &TestUser, key: &str, body: Value) -> String {
+    let res = app
+        .post(&format!("/api/v1/projects/{key}/boards"))
+        .token(user)
+        .json(body)
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json["id"].as_str().expect("id").to_owned()
+}
+
+async fn new_sprint(app: &TestApp, user: &TestUser, board: &str, name: &str) -> String {
+    let res = app
+        .post(&format!("/api/v1/boards/{board}/sprints"))
+        .token(user)
+        .json(json!({ "name": name }))
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json["id"].as_str().expect("id").to_owned()
+}
+
+async fn sprint_post(app: &TestApp, user: &TestUser, path: String, body: Value) {
+    let res = app.post(&path).token(user).json(body).send().await;
+    assert!(res.status.is_success(), "{path}: {}", res.text());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sprint_fields_and_functions(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let b = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Team", "kind": "scrum" }),
+    )
+    .await;
+    let one = new_sprint(&app, &t.admin, &b, "Alpha").await;
+    let two = new_sprint(&app, &t.admin, &b, "Beta").await;
+    sprint_post(
+        &app,
+        &t.member,
+        format!("/api/v1/sprints/{one}/issues"),
+        json!({ "issues": ["OXI-1", "OXI-2"] }),
+    )
+    .await;
+    sprint_post(
+        &app,
+        &t.member,
+        format!("/api/v1/sprints/{two}/issues"),
+        json!({ "issues": ["OXI-4"] }),
+    )
+    .await;
+    sprint_post(
+        &app,
+        &t.admin,
+        format!("/api/v1/sprints/{one}/start"),
+        json!({ "end_date": "2099-01-14" }),
+    )
+    .await;
+    let m = &t.member;
+    assert_eq!(
+        sorted(&app, m, "sprint = currentSprint()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint in currentSprint()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN openSprints()").await,
+        ks(&["OXI-1", "OXI-2", "OXI-4"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN futureSprints()").await,
+        ks(&["OXI-4"])
+    );
+    assert_eq!(sorted(&app, m, "sprint = beta").await, ks(&["OXI-4"]));
+    assert_eq!(
+        sorted(&app, m, &format!("sprint = {one}")).await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IS EMPTY").await,
+        ks(&["OXI-3", "OXI-5"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint IN closedSprints()").await,
+        Vec::<String>::new()
+    );
+    // Completing keeps the issues findable by the closed sprint.
+    sprint_post(
+        &app,
+        &t.admin,
+        format!("/api/v1/sprints/{one}/complete"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        sorted(&app, m, "sprint IN closedSprints()").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    assert_eq!(
+        sorted(&app, m, "sprint = Alpha").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    // Helpful errors; outsiders see nothing; autocomplete offers sprints.
+    let res = search(&app, m, "key IN currentSprint()").await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("only be used with `sprint`")
+    );
+    assert_eq!(
+        found(
+            &app,
+            &t.outsider,
+            "sprint IN openSprints() OR sprint = Alpha"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    let s = app
+        .get("/api/v1/search/suggest?oql=sprint%20%3D%20")
+        .token(m)
+        .send()
+        .await;
+    let labels: Vec<&str> = s.json["suggestions"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|x| x["label"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        labels.contains(&"currentSprint()") && labels.contains(&"Beta"),
+        "{labels:?}"
+    );
+    let s = app
+        .get("/api/v1/search/suggest?oql=sprint%20%3D%20")
+        .token(&t.outsider)
+        .send()
+        .await;
+    assert!(!s.text().contains("Beta"), "{}", s.text());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn boards_filter_by_oql_as_the_viewer(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let cards = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v["columns"]
+            .as_array()
+            .expect("columns")
+            .iter()
+            .flat_map(|c| c["lanes"].as_array().expect("lanes").clone())
+            .flat_map(|l| l["cards"].as_array().expect("cards").clone())
+            .map(|c| c["key"].as_str().expect("key").to_owned())
+            .collect();
+        k.sort();
+        k
+    };
+    let view = |u: &TestUser, b: &str| {
+        let url = format!("/api/v1/boards/{b}/view");
+        let app = &app;
+        let u = u.clone();
+        async move { app.get(&url).token(&u).send().await }
+    };
+    let labelled = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Auth", "kind": "kanban", "filter_oql": "label = auth" }),
+    )
+    .await;
+    let v = view(&t.viewer, &labelled).await;
+    v.assert_status(200);
+    assert_eq!(v.json["filter_applied"], true);
+    assert_eq!(cards(&v.json), ks(&["OXI-1", "OXI-2"]));
+    // me() is whoever looks at the board.
+    let mine = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Mine", "kind": "kanban", "filter_oql": "assignee = me()" }),
+    )
+    .await;
+    assert_eq!(cards(&view(&t.member, &mine).await.json), ks(&["OXI-1"]));
+    assert_eq!(cards(&view(&t.admin, &mine).await.json), ks(&["OXI-4"]));
+    // A board's OQL cannot reach into other projects.
+    create_project(&app, &t.admin, "ZZZ").await;
+    issue(&app, &t.admin, "ZZZ", "Login elsewhere").await;
+    let cross = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "X", "kind": "kanban", "filter_oql": "project = ZZZ OR summary ~ login" }),
+    )
+    .await;
+    assert_eq!(
+        cards(&view(&t.admin, &cross).await.json),
+        ks(&["OXI-1", "OXI-2"])
+    );
+    // Invalid or too expensive OQL is a 422 on filter_oql.
+    let bad = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Bad", "kind": "kanban", "filter_oql": "stauts = Done" }),
+    )
+    .await;
+    assert_invalid(&view(&t.member, &bad).await, "filter_oql");
+    let heavy = (1..=40)
+        .map(|n| format!("label ~ x{n}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let costly = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Costly", "kind": "kanban", "filter_oql": heavy }),
+    )
+    .await;
+    let res = view(&t.member, &costly).await;
+    assert_invalid(&res, "filter_oql");
+    assert!(res.text().contains("too expensive"));
 }
 
 /// The generic plan (`EXPLAIN (GENERIC_PLAN)`) of `text` on `conn` (Postgres 16+).

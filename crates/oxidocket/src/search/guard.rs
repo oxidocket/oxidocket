@@ -85,6 +85,8 @@ pub enum Class {
     Search,
     /// Quick search and autocomplete.
     Interactive,
+    /// Evaluating a board's OQL scope (agile boards).
+    Board,
 }
 
 /// The global cap for a pool of `pool` connections: half of it by default.

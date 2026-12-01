@@ -364,7 +364,7 @@ pub enum ValueSource {
     Users,
     Labels,
     Issues,
-    Ext(&'static str),
+    Ext(&'static super::ext::ExtSuggest),
 }
 
 pub fn value_source(f: &Field) -> Option<ValueSource> {
@@ -375,7 +375,7 @@ pub fn value_source(f: &Field) -> Option<ValueSource> {
         Kind::User { .. } | Kind::Watcher => Some(ValueSource::Users),
         Kind::Label => Some(ValueSource::Labels),
         Kind::Key | Kind::Parent => Some(ValueSource::Issues),
-        Kind::Ext(e) => e.suggest.map(ValueSource::Ext),
+        Kind::Ext(e) => e.suggest.as_ref().map(ValueSource::Ext),
         _ => None,
     }
 }
