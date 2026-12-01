@@ -245,7 +245,7 @@
           {/if}
           {#if p.callback_url}{@render copyable(p.kind === 'saml' ? 'Reply (ACS) URL' : 'Redirect URI', p.callback_url)}{/if}
           {#if p.sp_metadata_url}{@render copyable('SP metadata URL', p.sp_metadata_url)}{/if}
-          {#if p.sp_entity_id}{@render copyable('SP entity ID', p.sp_entity_id)}{/if}
+          {#if p.sp_entity_id && p.sp_entity_id !== p.sp_metadata_url}{@render copyable('SP entity ID', p.sp_entity_id)}{/if}
         </li>
       {/each}
     </ul>
@@ -265,7 +265,7 @@
       {:else if i}
         <p>
           {#if i.affected_users}
-            <strong>{plural(i.affected_users, 'person', 'people')}</strong>{i.affected_admins ? `, including ${plural(i.affected_admins, 'administrator')},` : ''} sign in only through {confirm.p.name} and won't be able to sign in {confirm.action === 'delete' ? 'until you give them a password or link another provider' : 'until you turn it back on'}.
+            <strong>{plural(i.affected_users, 'person', 'people')}</strong>{i.affected_admins ? `, including ${plural(i.affected_admins, 'administrator')},` : ''} {i.affected_users === 1 ? 'signs' : 'sign'} in only through {confirm.p.name} and won't be able to sign in {confirm.action === 'delete' ? 'until you give them a password or link another provider' : 'until you turn it back on'}.
           {:else}
             Nobody signs in only through {confirm.p.name}, so no one loses access.
           {/if}

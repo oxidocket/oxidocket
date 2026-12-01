@@ -51,6 +51,9 @@
 
 /* Data tables: dense, scannable, keyboard-friendly rows. */
 .adm-table-wrap {
+  /* Positioned, so absolutely positioned content (visually hidden labels)
+     scrolls with the table instead of widening the page. */
+  position: relative;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);

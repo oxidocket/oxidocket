@@ -64,6 +64,8 @@
       if (err instanceof ApiError && err.status === 422 && Object.keys(err.fieldErrors).length) {
         errors = err.fieldErrors;
         if (Object.keys(errors).some((k) => k.startsWith('config.') && fieldsFor(form.kind).find((s) => `config.${s.key}` === k)?.advanced)) advanced = true;
+        // e.g. "must be re-entered because client_id changed": show the secret's input.
+        for (const name of Object.keys(form.secrets)) if (errors[`secrets.${name}`] && form.secrets[name].mode !== 'replace') form.secrets[name].mode = 'replace';
         focusFirstInvalid(formEl);
       } else refusal = sentence(err.message);
     } finally {
@@ -126,7 +128,7 @@
         <fieldset class="secret">
           <legend>{SECRET_LABELS[secretName]} <span class="muted">{stored ? '(stored, never shown)' : '(not set)'}</span></legend>
           {#if !create && stored}
-            <div class="secret-modes" role="radiogroup" aria-label="{SECRET_LABELS[secretName]}">
+            <div class="secret-modes" role="radiogroup" aria-label="Stored {SECRET_LABELS[secretName].toLowerCase()}">
               <label><input type="radio" bind:group={s.mode} value="keep" /> Keep it</label>
               <label><input type="radio" bind:group={s.mode} value="replace" /> Replace it</label>
               <label><input type="radio" bind:group={s.mode} value="clear" /> Remove it</label>

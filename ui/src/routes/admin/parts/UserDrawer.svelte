@@ -27,6 +27,7 @@
   let user = $state(null);
   /** Set from the server after an unlink: 'none' means the account can't sign in until a password is set. */
   let signInMethod = $state(null);
+  let signInMessage = $state('');
   let status = $state('idle');
   /** Inline explanation of the last refused action (e.g. the last-admin guard). */
   let refusal = $state('');
@@ -39,6 +40,7 @@
     user = first;
     refusal = '';
     signInMethod = null;
+    lastChange = null;
     status = first ? 'ready' : 'loading';
     const wanted = id;
     api
@@ -55,12 +57,16 @@
   /** PATCH the account; `undo` (the inverse body) adds an Undo button to the toast. */
   async function patchUser(body, done, undo = null) {
     refusal = '';
+    lastChange = null;
     const id = user.id;
     try {
       const updated = await api.patch(`/users/${encodeURIComponent(id)}`, body);
       if (user?.id === id) user = updated;
       onchanged(updated);
       if (isSelf) session.user = { ...session.user, ...updated };
+      // The drawer is modal, so the toast can't be clicked while it's open:
+      // offer Undo inline too.
+      lastChange = undo ? { text: done, run: () => revert(id, undo) } : null;
       toast.success(done, undo ? { action: { label: 'Undo', run: () => revert(id, undo) } } : undefined);
       return true;
     } catch (e) {
@@ -70,7 +76,11 @@
     }
   }
 
+  /** @type {{ text: string, run: () => void } | null} */
+  let lastChange = $state(null);
+
   async function revert(id, body) {
+    lastChange = null;
     try {
       const restored = await api.patch(`/users/${encodeURIComponent(id)}`, body);
       if (user?.id === id) user = restored;
@@ -284,6 +294,22 @@
     {#if refusal}
       <div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>
     {/if}
+    {#if lastChange}
+      <div class="adm-note info refusal undo" role="status">
+        <Icon name="check-circle" size={16} />
+        <span>{lastChange.text}.</span>
+        <Button size="sm" variant="ghost" onclick={lastChange.run}>Undo</Button>
+      </div>
+    {/if}
+    {#if signInMethod === 'none'}
+      <div class="adm-note danger refusal nowhere" role="alert">
+        <Icon name="alert" size={16} />
+        <div>
+          <span>{name} can't sign in at all now: no password and no linked provider. {signInMessage}</span>
+          <Button size="sm" variant="primary" icon="key" onclick={openReset}>Set a password</Button>
+        </div>
+      </div>
+    {/if}
 
     <section class="adm-block" aria-labelledby="ud-profile">
       <div class="block-head">
@@ -382,8 +408,7 @@
         {user}
         self={!!isSelf}
         onchanged={(u) => ((user = { ...user, ...u }), onchanged(user))}
-        onsigninmethod={(m) => (signInMethod = m)}
-        onresetpassword={openReset}
+        onsigninmethod={(m, message) => ((signInMethod = m), (signInMessage = message ?? ''))}
       />
     {/if}
 
@@ -472,6 +497,17 @@
   }
   .refusal {
     margin-bottom: var(--space-4);
+  }
+  .undo {
+    align-items: center;
+  }
+  .undo span {
+    flex: 1;
+  }
+  .nowhere > div {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
   }
   .block-head {
     display: flex;

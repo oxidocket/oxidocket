@@ -17,9 +17,9 @@
 
   /**
    * @type {{ user: any, self: boolean, onchanged: (u: any) => void,
-   *          onsigninmethod: (method: 'password'|'sso'|'none') => void, onresetpassword: () => void }}
+   *          onsigninmethod: (method: 'password'|'sso'|'none', message?: string) => void }}
    */
-  let { user, self, onchanged, onsigninmethod, onresetpassword } = $props();
+  let { user, self, onchanged, onsigninmethod } = $props();
 
   let items = $state([]);
   let status = $state('loading');
@@ -46,7 +46,7 @@
       items = items.filter((x) => x !== i);
       unlinked = res && typeof res === 'object' ? res : { sign_in_method: 'none', message: '' };
       onchanged({ auth_source: 'local' });
-      onsigninmethod(unlinked.sign_in_method);
+      onsigninmethod(unlinked.sign_in_method, unlinked.message);
       if (unlinked.sign_in_method !== 'none') toast.success(`Unlinked ${i.provider_name ?? 'the provider'}.`);
       unlinkTarget = null;
     } catch (e) {
@@ -101,15 +101,6 @@
     <h3 id="ud-sso">Single sign-on</h3>
     {#if status === 'ready' && !items.length && !self}<Button size="sm" variant="ghost" icon="chain" onclick={openLink}>Link identity</Button>{/if}
   </div>
-  {#if unlinked?.sign_in_method === 'none'}
-    <div class="adm-note danger" role="alert">
-      <Icon name="alert" size={16} />
-      <div class="nowhere">
-        <span>{name} has no way to sign in now: there's no password on the account. {unlinked.message}</span>
-        <Button size="sm" variant="primary" icon="key" onclick={onresetpassword}>Set a password</Button>
-      </div>
-    </div>
-  {/if}
   {#if status === 'loading'}
     <Skeleton lines={1} />
   {:else if status === 'error'}
@@ -180,14 +171,6 @@
     padding: var(--space-3);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-  }
-  .nowhere {
-    display: grid;
-    gap: var(--space-2);
-    justify-items: start;
-  }
-  .adm-note {
-    margin-bottom: var(--space-3);
   }
   .form {
     display: grid;

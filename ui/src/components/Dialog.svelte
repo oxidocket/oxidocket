@@ -179,6 +179,10 @@
   .side[open] {
     animation: slide var(--dur-3) var(--ease-out);
   }
+  /* The sheet itself isn't a control; its contents show focus. */
+  .dialog:focus-visible {
+    outline: none;
+  }
   .side .panel {
     height: 100%;
     max-height: none;
