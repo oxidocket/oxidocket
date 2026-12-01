@@ -16,3 +16,4 @@ pub mod metrics;
 pub mod state;
 pub mod telemetry;
 pub mod users;
+pub mod work;

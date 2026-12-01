@@ -31,6 +31,8 @@ public API and has no private back door.
    scripts. Private projects return 404 to outsiders. Every privileged change
    is written to `audit_log` in the same transaction. Dynamic SQL needs
    `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
+   Markdown (issue descriptions, comments) is stored and returned raw: every
+   client must render it through a sanitizer, never as trusted HTML.
 4. **Users own their data.** Projects or the whole instance export to a
    versioned, documented archive and import back losslessly. The round-trip
    (export, import, export) must produce identical output.
@@ -113,6 +115,15 @@ docs/                    this file, API and admin guides
 `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
 UI refetches what it needs. The SSE endpoint must check that the subscriber
 can see each topic.
+
+**Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
+(migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
+every query that filters by visibility use it, so the rule lives in one place.
+
+**Ranks**: orderable things (issues; boards later) use `work::rank`:
+fixed-width base-36 strings that sort with plain string comparison. Compute a
+rank between neighbours with `rank::between`; when it returns `None`, rebalance
+the list with `rank::spread` and publish a `*.reranked` event.
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients

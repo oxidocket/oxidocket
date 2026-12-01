@@ -1,0 +1,1327 @@
+//! Issues: the single write path for creating, changing, ranking and deleting
+//! issues. Every change records history and publishes realtime events.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgConnection, PgExecutor};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{
+    FieldErrors, access, history, lock_project, publish_issue, publish_project, rank, statuses,
+    statuses::StatusCategory, watchers,
+};
+use crate::{
+    audit,
+    auth::authz::ProjectRole,
+    coord::events::Events,
+    error::{ApiError, ApiResult},
+    users::UserRef,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum Priority {
+    Lowest,
+    Low,
+    Medium,
+    High,
+    Highest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct IssueTypeRef {
+    pub id: Uuid,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct StatusRef {
+    pub id: Uuid,
+    pub name: String,
+    pub category: StatusCategory,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct IssueRef {
+    pub id: Uuid,
+    pub key: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Issue {
+    pub id: Uuid,
+    /// Human key, e.g. `OXI-42`.
+    pub key: String,
+    pub project_id: Uuid,
+    pub project_key: String,
+    pub number: i64,
+    pub summary: String,
+    /// Markdown, stored raw: clients must render it sanitized. Left out of
+    /// list responses unless asked for (`include=description`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "type")]
+    pub issue_type: IssueTypeRef,
+    pub status: StatusRef,
+    pub priority: Priority,
+    pub assignee: Option<UserRef>,
+    pub reporter: Option<UserRef>,
+    pub labels: Vec<String>,
+    pub due_date: Option<NaiveDate>,
+    /// Story points.
+    pub estimate: Option<f64>,
+    pub parent: Option<IssueRef>,
+    /// Opaque, fixed-width rank: order issues by plain string comparison
+    /// (ascending). See `work::rank`.
+    pub rank: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// When the issue entered a `done` status (null while unresolved).
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    project_id: Uuid,
+    project_key: String,
+    number: i64,
+    summary: String,
+    description: String,
+    type_id: Uuid,
+    type_name: String,
+    type_icon: String,
+    type_color: String,
+    status_id: Uuid,
+    status_name: String,
+    status_category: StatusCategory,
+    status_color: String,
+    priority: Priority,
+    assignee_id: Option<Uuid>,
+    assignee_username: Option<String>,
+    assignee_display_name: Option<String>,
+    assignee_avatar_url: Option<String>,
+    reporter_id: Option<Uuid>,
+    reporter_username: Option<String>,
+    reporter_display_name: Option<String>,
+    reporter_avatar_url: Option<String>,
+    labels: Vec<String>,
+    due_date: Option<NaiveDate>,
+    estimate: Option<f64>,
+    parent_id: Option<Uuid>,
+    parent_number: Option<i64>,
+    parent_summary: Option<String>,
+    rank: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+impl From<Row> for Issue {
+    fn from(r: Row) -> Self {
+        let key = format!("{}-{}", r.project_key, r.number);
+        let parent = match (r.parent_id, r.parent_number, r.parent_summary) {
+            (Some(id), Some(n), Some(summary)) => Some(IssueRef {
+                id,
+                key: format!("{}-{n}", r.project_key),
+                summary,
+            }),
+            _ => None,
+        };
+        Self {
+            id: r.id,
+            key,
+            project_id: r.project_id,
+            project_key: r.project_key,
+            number: r.number,
+            summary: r.summary,
+            description: Some(r.description),
+            issue_type: IssueTypeRef {
+                id: r.type_id,
+                name: r.type_name,
+                icon: r.type_icon,
+                color: r.type_color,
+            },
+            status: StatusRef {
+                id: r.status_id,
+                name: r.status_name,
+                category: r.status_category,
+                color: r.status_color,
+            },
+            priority: r.priority,
+            assignee: super::user_ref(
+                r.assignee_id,
+                r.assignee_username,
+                r.assignee_display_name,
+                r.assignee_avatar_url,
+            ),
+            reporter: super::user_ref(
+                r.reporter_id,
+                r.reporter_username,
+                r.reporter_display_name,
+                r.reporter_avatar_url,
+            ),
+            labels: r.labels,
+            due_date: r.due_date,
+            estimate: r.estimate,
+            parent,
+            rank: r.rank,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            resolved_at: r.resolved_at,
+        }
+    }
+}
+
+macro_rules! select {
+    ($($rest:literal),*) => {
+        concat!(
+            "SELECT i.id, i.project_id, p.key AS project_key, i.number, i.summary, i.description,
+                    t.id AS type_id, t.name AS type_name, t.icon AS type_icon, t.color AS type_color,
+                    s.id AS status_id, s.name AS status_name, s.category AS status_category,
+                    s.color AS status_color, i.priority,
+                    a.id AS assignee_id, a.username AS assignee_username,
+                    a.display_name AS assignee_display_name, a.avatar_url AS assignee_avatar_url,
+                    r.id AS reporter_id, r.username AS reporter_username,
+                    r.display_name AS reporter_display_name, r.avatar_url AS reporter_avatar_url,
+                    i.labels, i.due_date, i.estimate,
+                    i.parent_id, pi.number AS parent_number, pi.summary AS parent_summary,
+                    i.rank::text AS rank, i.created_at, i.updated_at, i.resolved_at
+               FROM issues i
+               JOIN projects p ON p.id = i.project_id
+               JOIN issue_types t ON t.id = i.type_id
+               JOIN statuses s ON s.id = i.status_id
+          LEFT JOIN users a ON a.id = i.assignee_id
+          LEFT JOIN users r ON r.id = i.reporter_id
+          LEFT JOIN issues pi ON pi.id = i.parent_id ",
+            $($rest),*
+        )
+    };
+}
+
+pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Issue> {
+    let row: Row = sqlx::query_as(select!("WHERE i.id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("issue"))?;
+    Ok(row.into())
+}
+
+/// Lock the bare issue row, then read it. (Locking through the joined SELECT
+/// would make Postgres re-evaluate the joins after waiting for a concurrent
+/// change of status, type or parent, and report a spurious "not found".)
+async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Issue> {
+    sqlx::query("SELECT 1 FROM issues WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("issue"))?;
+    get(&mut *conn, id).await
+}
+
+/// Foreign-key violations on issue writes (e.g. a status deleted concurrently)
+/// are validation errors on the field that referenced it.
+fn reference_error(e: sqlx::Error) -> ApiError {
+    if let sqlx::Error::Database(db) = &e
+        && db.is_foreign_key_violation()
+    {
+        let constraint = db.constraint().unwrap_or_default();
+        let field = ["status_id", "type_id", "parent_id", "assignee_id"]
+            .into_iter()
+            .find(|f| constraint.contains(f))
+            .map_or("body", |f| if f == "parent_id" { "parent" } else { f });
+        return ApiError::invalid(field, "refers to something that no longer exists");
+    }
+    e.into()
+}
+
+// ---------------------------------------------------------------- validation
+
+const MAX_LABELS: usize = 30;
+
+/// Trim, validate and de-duplicate labels (order preserved).
+fn normalize_labels(errors: &mut FieldErrors, field: &str, labels: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for label in labels {
+        let l = label.trim();
+        if l.is_empty()
+            || l.chars().count() > 50
+            || l.contains(|c: char| c.is_whitespace() || c.is_control() || c == ',')
+        {
+            errors.add(
+                field,
+                format!("invalid label {l:?}: 1-50 characters, no spaces or commas"),
+            );
+        } else if !out.iter().any(|x| x == l) {
+            out.push(l.to_owned());
+        }
+    }
+    if out.len() > MAX_LABELS {
+        errors.add(field, format!("at most {MAX_LABELS} labels"));
+    }
+    out
+}
+
+fn check_estimate(errors: &mut FieldErrors, estimate: Option<f64>) {
+    if estimate.is_some_and(|e| !e.is_finite() || !(0.0..=100_000.0).contains(&e)) {
+        errors.add("estimate", "must be between 0 and 100000");
+    }
+}
+
+fn check_description(errors: &mut FieldErrors, description: &str) {
+    errors.no_nul("description", description);
+    if description.chars().count() > 100_000 {
+        errors.add("description", "must be at most 100000 characters");
+    }
+}
+
+/// The assignee must be an active user with at least the Member role.
+async fn check_assignee(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    match access::role_of(&mut *conn, user_id, project_id).await? {
+        Some(role) if role >= ProjectRole::Member => {}
+        _ => errors.add("assignee_id", "must be an active member of the project"),
+    }
+    Ok(())
+}
+
+/// Resolve an issue reference (key or id) to an issue of this project.
+pub async fn resolve_in_project(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    ident: &str,
+) -> ApiResult<Option<Uuid>> {
+    Ok(if let Ok(id) = Uuid::try_parse(ident) {
+        sqlx::query_scalar("SELECT id FROM issues WHERE id = $1 AND project_id = $2")
+            .bind(id)
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    } else if let Some((key, number)) = access::parse_issue_key(ident) {
+        sqlx::query_scalar(
+            "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id
+              WHERE p.key = $1 AND i.number = $2 AND i.project_id = $3",
+        )
+        .bind(key)
+        .bind(number)
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    })
+}
+
+/// Resolve a parent reference (key or id) inside the project, with its type level.
+async fn resolve_parent(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    ident: &str,
+) -> ApiResult<Option<(Uuid, i16)>> {
+    let Some(id) = resolve_in_project(conn, project_id, ident).await? else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_as(
+        "SELECT i.id, t.level FROM issues i JOIN issue_types t ON t.id = i.type_id WHERE i.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+async fn type_level(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    type_id: Uuid,
+) -> ApiResult<Option<i16>> {
+    Ok(
+        sqlx::query_scalar("SELECT level FROM issue_types WHERE id = $1 AND project_id = $2")
+            .bind(type_id)
+            .bind(project_id)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+/// Hierarchy rules: the parent's type level must exceed the issue's, every
+/// child's must be below it, and an issue cannot be its own ancestor.
+/// Callers hold the project lock so concurrent changes cannot race.
+async fn check_hierarchy(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    issue_id: Option<Uuid>,
+    parent: Option<(Uuid, i16)>,
+    level: i16,
+) -> ApiResult<()> {
+    if let Some((parent_id, parent_level)) = parent {
+        if Some(parent_id) == issue_id {
+            errors.add("parent", "an issue cannot be its own parent");
+            return Ok(());
+        }
+        if parent_level <= level {
+            errors.add("parent", "the parent's issue type must be higher in the hierarchy (e.g. an epic above a story, a story above a sub-task)");
+        }
+        if let Some(id) = issue_id {
+            let cycle: bool = sqlx::query_scalar(
+                "WITH RECURSIVE ancestors(id, parent_id) AS (
+                     SELECT id, parent_id FROM issues WHERE id = $1
+                     UNION
+                     SELECT i.id, i.parent_id FROM issues i JOIN ancestors a ON i.id = a.parent_id
+                 ) SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $2)",
+            )
+            .bind(parent_id)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if cycle {
+                errors.add("parent", "would create a cycle");
+            }
+        }
+    }
+    if let Some(id) = issue_id {
+        let child_too_high: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM issues c JOIN issue_types t ON t.id = c.type_id
+                             WHERE c.parent_id = $1 AND t.level >= $2)",
+        )
+        .bind(id)
+        .bind(level)
+        .fetch_one(&mut *conn)
+        .await?;
+        if child_too_high {
+            errors.add(
+                "type_id",
+                "this type cannot be the parent of the issue's existing children",
+            );
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- create
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewIssue {
+    pub summary: String,
+    /// Markdown, stored raw: clients must render it sanitized.
+    #[serde(default)]
+    pub description: String,
+    /// Defaults to the project's first standard (level 0) type.
+    pub type_id: Option<Uuid>,
+    /// Defaults to the first status of the workflow.
+    pub status_id: Option<Uuid>,
+    pub priority: Option<Priority>,
+    pub assignee_id: Option<Uuid>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub due_date: Option<NaiveDate>,
+    pub estimate: Option<f64>,
+    /// Parent issue key (`KEY-1`) or id, in the same project.
+    pub parent: Option<String>,
+}
+
+/// Every stored column of an issue, for the single INSERT shared by `create`
+/// and the import primitives (`work::import`).
+pub(super) struct IssueRecord {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub number: i64,
+    pub type_id: Uuid,
+    pub status_id: Uuid,
+    pub summary: String,
+    pub description: String,
+    pub priority: Priority,
+    pub assignee_id: Option<Uuid>,
+    pub reporter_id: Option<Uuid>,
+    pub labels: Vec<String>,
+    pub due_date: Option<NaiveDate>,
+    pub estimate: Option<f64>,
+    pub parent_id: Option<Uuid>,
+    pub rank: String,
+    /// `None`: now.
+    pub created_at: Option<DateTime<Utc>>,
+    /// `None`: same as `created_at`.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// `None`: now if the status is in the `done` category.
+    pub resolved_at: Option<Option<DateTime<Utc>>>,
+}
+
+pub(super) async fn insert_record(conn: &mut PgConnection, r: &IssueRecord) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
+                             priority, assignee_id, reporter_id, labels, due_date, estimate,
+                             parent_id, rank, created_at, updated_at, resolved_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 COALESCE($16, now()), COALESCE($17, $16, now()),
+                 CASE WHEN $18 THEN $19
+                      WHEN (SELECT category FROM statuses WHERE id = $5) = 'done' THEN now() END)",
+    )
+    .bind(r.id)
+    .bind(r.project_id)
+    .bind(r.number)
+    .bind(r.type_id)
+    .bind(r.status_id)
+    .bind(&r.summary)
+    .bind(&r.description)
+    .bind(r.priority)
+    .bind(r.assignee_id)
+    .bind(r.reporter_id)
+    .bind(&r.labels)
+    .bind(r.due_date)
+    .bind(r.estimate)
+    .bind(r.parent_id)
+    .bind(&r.rank)
+    .bind(r.created_at)
+    .bind(r.updated_at)
+    .bind(r.resolved_at.is_some())
+    .bind(r.resolved_at.flatten())
+    .execute(&mut *conn)
+    .await
+    .map_err(reference_error)?;
+    Ok(())
+}
+
+/// Resolve a parent reference, reporting unknown ones as a field error.
+async fn parent_ref(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    ident: Option<&str>,
+) -> ApiResult<Option<(Uuid, i16)>> {
+    let Some(ident) = ident else { return Ok(None) };
+    let parent = resolve_parent(conn, project_id, ident).await?;
+    if parent.is_none() {
+        errors.add("parent", "no such issue in this project");
+    }
+    Ok(parent)
+}
+
+/// The given type (validated) or the project's default: the first standard type.
+async fn type_or_default(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    type_id: Option<Uuid>,
+) -> ApiResult<Option<(Uuid, i16)>> {
+    if let Some(id) = type_id {
+        let level = type_level(conn, project_id, id).await?;
+        if level.is_none() {
+            errors.add("type_id", "no such issue type in this project");
+        }
+        return Ok(level.map(|l| (id, l)));
+    }
+    Ok(sqlx::query_as(
+        "SELECT id, level FROM issue_types WHERE project_id = $1
+          ORDER BY level <> 0, position, created_at LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The given status (validated) or the first status of the workflow.
+async fn status_or_default(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    status_id: Option<Uuid>,
+) -> ApiResult<Option<Uuid>> {
+    if let Some(id) = status_id {
+        let found = statuses::get(&mut *conn, project_id, id)
+            .await
+            .ok()
+            .map(|s| s.id);
+        if found.is_none() {
+            errors.add("status_id", "no such status in this project");
+        }
+        return Ok(found);
+    }
+    Ok(statuses::list(&mut *conn, project_id)
+        .await?
+        .first()
+        .map(|s| s.id))
+}
+
+/// Create an issue reported by `actor`. Keys are allocated under the project
+/// row lock, so concurrent creates never collide or skip numbers.
+pub async fn create(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    new: NewIssue,
+) -> ApiResult<Issue> {
+    let mut errors = FieldErrors::default();
+    let summary = errors.text("summary", &new.summary, 1, 255);
+    check_description(&mut errors, &new.description);
+    let labels = normalize_labels(&mut errors, "labels", &new.labels);
+    check_estimate(&mut errors, new.estimate);
+    errors.finish()?;
+
+    // Lock the project and allocate the number first: everything below is
+    // then serialised per project (ranks, hierarchy).
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE projects SET issue_seq = issue_seq + 1 WHERE id = $1 RETURNING issue_seq",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| ApiError::not_found("project"))?;
+
+    let mut errors = FieldErrors::default();
+    let issue_type = type_or_default(conn, &mut errors, project_id, new.type_id).await?;
+    let status_id = status_or_default(conn, &mut errors, project_id, new.status_id).await?;
+    if let Some(assignee) = new.assignee_id {
+        check_assignee(conn, &mut errors, project_id, assignee).await?;
+    }
+    let parent = parent_ref(conn, &mut errors, project_id, new.parent.as_deref()).await?;
+    if let Some((_, level)) = issue_type {
+        check_hierarchy(conn, &mut errors, None, parent, level).await?;
+    }
+    errors.finish()?;
+    let (Some((type_id, _)), Some(status_id)) = (issue_type, status_id) else {
+        return Err(ApiError::conflict(
+            "the project has no issue types or statuses",
+        ));
+    };
+
+    let id = Uuid::now_v7();
+    let rank = next_rank(conn, events, project_id).await?;
+    insert_record(
+        conn,
+        &IssueRecord {
+            id,
+            project_id,
+            number,
+            type_id,
+            status_id,
+            summary,
+            description: new.description.trim_end().to_owned(),
+            priority: new.priority.unwrap_or(Priority::Medium),
+            assignee_id: new.assignee_id,
+            reporter_id: Some(actor),
+            labels,
+            due_date: new.due_date,
+            estimate: new.estimate,
+            parent_id: parent.map(|p| p.0),
+            rank,
+            created_at: None,
+            updated_at: None,
+            resolved_at: None,
+        },
+    )
+    .await?;
+
+    watchers::add_silently(conn, id, actor).await?;
+    if let Some(assignee) = new.assignee_id {
+        watchers::add_silently(conn, id, assignee).await?;
+    }
+    let issue = get(&mut *conn, id).await?;
+    let data = json!({ "id": id, "key": issue.key });
+    publish_issue(conn, events, project_id, id, "issue.created", data).await?;
+    Ok(issue)
+}
+
+// ------------------------------------------------------------------- update
+
+/// Where to put an issue relative to another issue of the same project
+/// (give exactly one).
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RankPlacement {
+    /// Place immediately before this issue (key or id).
+    pub before: Option<String>,
+    /// Place immediately after this issue (key or id).
+    pub after: Option<String>,
+}
+
+/// A partial update. Absent fields are unchanged; `null` clears nullable
+/// fields and is rejected for the others.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IssueChanges {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub summary: Option<String>,
+    /// Markdown, stored raw: clients must render it sanitized.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub type_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub status_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub priority: Option<Priority>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<Uuid>)]
+    pub assignee_id: Option<Option<Uuid>>,
+    /// Replace all labels.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub labels: Option<Vec<String>>,
+    /// Add these labels (applied after `labels`).
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub add_labels: Option<Vec<String>>,
+    /// Remove these labels (applied last).
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub remove_labels: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<NaiveDate>)]
+    pub due_date: Option<Option<NaiveDate>>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<f64>)]
+    pub estimate: Option<Option<f64>>,
+    /// Parent issue key or id in the same project; `null` detaches.
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub parent: Option<Option<String>>,
+    /// Also move the issue (e.g. a board drag into another column): one
+    /// atomic change and one `issue.updated` event listing `rank`.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub rank: Option<RankPlacement>,
+}
+
+/// Which rules an update enforces.
+#[derive(Debug, Clone, Copy)]
+pub struct Enforce {
+    /// Workflow transitions (off when an admin deletes a status with a replacement).
+    pub transitions: bool,
+}
+
+impl Default for Enforce {
+    fn default() -> Self {
+        Self { transitions: true }
+    }
+}
+
+/// The complete set of writable values after applying changes.
+struct Values {
+    summary: String,
+    description: String,
+    type_id: Uuid,
+    status_id: Uuid,
+    priority: Priority,
+    assignee_id: Option<Uuid>,
+    labels: Vec<String>,
+    due_date: Option<NaiveDate>,
+    estimate: Option<f64>,
+    parent_id: Option<Uuid>,
+}
+
+/// Apply the plain (non-reference) changes on top of `before`.
+fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges) -> Values {
+    let summary = changes.summary.as_deref().map_or_else(
+        || before.summary.clone(),
+        |s| errors.text("summary", s, 1, 255),
+    );
+    let description = changes.description.as_deref().map_or_else(
+        || before.description.clone().unwrap_or_default(),
+        |d| d.trim_end().to_owned(),
+    );
+    check_description(errors, &description);
+    let mut labels = match &changes.labels {
+        Some(l) => normalize_labels(errors, "labels", l),
+        None => before.labels.clone(),
+    };
+    if let Some(add) = &changes.add_labels {
+        for l in normalize_labels(errors, "add_labels", add) {
+            if !labels.contains(&l) {
+                labels.push(l);
+            }
+        }
+        if labels.len() > MAX_LABELS {
+            errors.add("add_labels", format!("at most {MAX_LABELS} labels"));
+        }
+    }
+    if let Some(remove) = &changes.remove_labels {
+        labels.retain(|l| !remove.iter().any(|r| r.trim() == l));
+    }
+    let estimate = changes.estimate.unwrap_or(before.estimate);
+    check_estimate(errors, estimate);
+    Values {
+        summary,
+        description,
+        type_id: changes.type_id.unwrap_or(before.issue_type.id),
+        status_id: changes.status_id.unwrap_or(before.status.id),
+        priority: changes.priority.unwrap_or(before.priority),
+        assignee_id: changes
+            .assignee_id
+            .unwrap_or(before.assignee.as_ref().map(|a| a.id)),
+        labels,
+        due_date: changes.due_date.unwrap_or(before.due_date),
+        estimate,
+        parent_id: before.parent.as_ref().map(|p| p.id),
+    }
+}
+
+/// Validate the referenced type, status, assignee and parent of `v`.
+async fn check_references(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    before: &Issue,
+    changes: &IssueChanges,
+    v: &mut Values,
+    enforce: Enforce,
+) -> ApiResult<()> {
+    let project_id = before.project_id;
+    if v.status_id != before.status.id {
+        if statuses::get(&mut *conn, project_id, v.status_id)
+            .await
+            .is_err()
+        {
+            errors.add("status_id", "no such status in this project");
+        } else if enforce.transitions
+            && !statuses::transition_allowed(conn, project_id, before.status.id, v.status_id)
+                .await?
+        {
+            let msg = format!(
+                "the workflow does not allow moving from {}",
+                before.status.name
+            );
+            errors.add("status_id", msg);
+        }
+    }
+    let old_assignee = before.assignee.as_ref().map(|a| a.id);
+    if let Some(a) = v.assignee_id.filter(|a| Some(*a) != old_assignee) {
+        check_assignee(conn, errors, project_id, a).await?;
+    }
+    if changes.parent.is_none() && v.type_id == before.issue_type.id {
+        return Ok(());
+    }
+    // Hierarchy changes run under the project lock (taken in `update`).
+    let level = type_or_default(conn, errors, project_id, Some(v.type_id)).await?;
+    let ident = match &changes.parent {
+        Some(p) => p.clone(),
+        None => v.parent_id.map(|id| id.to_string()),
+    };
+    let parent = parent_ref(conn, errors, project_id, ident.as_deref()).await?;
+    v.parent_id = parent.map(|p| p.0);
+    if let Some((_, level)) = level {
+        check_hierarchy(conn, errors, Some(before.id), parent, level).await?;
+    }
+    Ok(())
+}
+
+/// Resolve a rank placement (keys or ids) to anchors in the issue's project.
+async fn resolve_placement(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    project_id: Uuid,
+    p: &RankPlacement,
+) -> ApiResult<Option<Placement>> {
+    let (field, ident, make): (&str, &str, fn(Uuid) -> Placement) =
+        match (p.before.as_deref(), p.after.as_deref()) {
+            (Some(b), None) => ("before", b, Placement::Before),
+            (None, Some(a)) => ("after", a, Placement::After),
+            _ => {
+                errors.add("rank", "give exactly one of before or after");
+                return Ok(None);
+            }
+        };
+    let anchor = resolve_in_project(conn, project_id, ident).await?;
+    if anchor.is_none() {
+        errors.add(&format!("rank.{field}"), "no such issue in this project");
+    }
+    Ok(anchor.map(make))
+}
+
+/// Apply changes to an issue: validates, writes, records history, auto-watches
+/// a new assignee and publishes `issue.updated`. A no-op change writes nothing.
+pub async fn update(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    issue_id: Uuid,
+    changes: IssueChanges,
+    enforce: Enforce,
+) -> ApiResult<Issue> {
+    // Lock order is always project, then issue: hierarchy changes and moves
+    // need the project lock, so take it before the issue row.
+    if changes.parent.is_some() || changes.type_id.is_some() || changes.rank.is_some() {
+        let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| ApiError::not_found("issue"))?;
+        lock_project(conn, project_id).await?;
+    }
+    let before = get_for_update(conn, issue_id).await?;
+    let mut errors = FieldErrors::default();
+    let mut v = apply_plain(&mut errors, &before, &changes);
+    check_references(conn, &mut errors, &before, &changes, &mut v, enforce).await?;
+    let placement = match &changes.rank {
+        Some(p) => resolve_placement(conn, &mut errors, before.project_id, p).await?,
+        None => None,
+    };
+    errors.finish()?;
+
+    sqlx::query(
+        "UPDATE issues SET
+            summary = $2, description = $3, type_id = $4, status_id = $5, priority = $6,
+            assignee_id = $7, labels = $8, due_date = $9, estimate = $10, parent_id = $11,
+            resolved_at = CASE
+                WHEN (SELECT category FROM statuses WHERE id = $5) <> 'done' THEN NULL
+                WHEN status_id = $5 THEN COALESCE(resolved_at, now())
+                ELSE now() END,
+            updated_at = now()
+          WHERE id = $1
+            AND (summary, description, type_id, status_id, priority, assignee_id, labels,
+                 due_date, estimate, parent_id)
+                IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(issue_id)
+    .bind(&v.summary)
+    .bind(&v.description)
+    .bind(v.type_id)
+    .bind(v.status_id)
+    .bind(v.priority)
+    .bind(v.assignee_id)
+    .bind(&v.labels)
+    .bind(v.due_date)
+    .bind(v.estimate)
+    .bind(v.parent_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(reference_error)?;
+    if let Some(p) = placement {
+        place(conn, events, before.project_id, issue_id, p).await?;
+    }
+
+    let after = get(&mut *conn, issue_id).await?;
+    let mut fields = history::record_changes(conn, actor, &before, &after).await?;
+    if after.rank != before.rank {
+        fields.push("rank"); // ordering is not history, but clients need to know
+    }
+    if fields.is_empty() {
+        return Ok(after);
+    }
+    if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
+        watchers::add_silently(conn, issue_id, a).await?;
+    }
+    let mut data = json!({ "id": issue_id, "key": after.key, "fields": fields });
+    if fields.contains(&"rank") {
+        data["rank"] = json!(after.rank);
+    }
+    publish_issue(
+        conn,
+        events,
+        before.project_id,
+        issue_id,
+        "issue.updated",
+        data,
+    )
+    .await?;
+    Ok(after)
+}
+
+/// Apply the same changes to many issues of `project_id`, atomically.
+pub async fn bulk_update(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    issue_ids: &[Uuid],
+    changes: &IssueChanges,
+) -> ApiResult<Vec<Issue>> {
+    if changes.rank.is_some() {
+        return Err(ApiError::invalid(
+            "changes.rank",
+            "cannot rank issues in bulk",
+        ));
+    }
+    // Project before issue rows, as everywhere else (see `update`).
+    lock_project(conn, project_id).await?;
+    let mut out = Vec::with_capacity(issue_ids.len());
+    for id in issue_ids {
+        let current = get(&mut *conn, *id).await?;
+        if current.project_id != project_id {
+            return Err(ApiError::invalid(
+                "issues",
+                format!("{} is not in this project", current.key),
+            ));
+        }
+        let key = current.key;
+        let updated = update(
+            conn,
+            events,
+            actor,
+            *id,
+            changes.clone(),
+            Enforce::default(),
+        )
+        .await
+        .map_err(|e| match e {
+            ApiError::Validation(map) => ApiError::Validation(
+                map.into_iter()
+                    .map(|(f, msgs)| (f, msgs.into_iter().map(|m| format!("{key}: {m}")).collect()))
+                    .collect(),
+            ),
+            other => other,
+        })?;
+        out.push(updated);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ ranking
+
+#[derive(Debug, Clone, Copy)]
+pub enum Placement {
+    Before(Uuid),
+    After(Uuid),
+}
+
+/// The rank for a new last issue of the project (caller holds the project lock).
+pub(super) async fn next_rank(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+) -> ApiResult<String> {
+    for _ in 0..2 {
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT max(rank) FROM issues WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if let Some(r) = rank::between(last.as_deref(), None) {
+            return Ok(r);
+        }
+        rebalance(conn, events, project_id).await?;
+    }
+    Err(anyhow::anyhow!("no rank available after rebalancing").into())
+}
+
+/// Give the project's issues evenly spaced ranks, keeping their order, and
+/// publish one `issues.reranked` event (clients refetch ranks). The caller
+/// holds the project lock.
+pub async fn rebalance(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+) -> ApiResult<()> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1 ORDER BY rank, id")
+            .bind(project_id)
+            .fetch_all(&mut *conn)
+            .await?;
+    let ranks = rank::spread(ids.len());
+    sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE issues i SET rank = x.rank
+           FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
+          WHERE i.id = x.id",
+    )
+    .bind(&ids)
+    .bind(&ranks)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
+        .execute(&mut *conn)
+        .await?;
+    publish_project(
+        conn,
+        events,
+        project_id,
+        "issues.reranked",
+        json!({ "project_id": project_id }),
+    )
+    .await
+}
+
+/// Set `issue_id`'s rank next to its anchor, rebalancing the project when the
+/// gap is exhausted. The caller holds the project lock. Returns the new rank.
+async fn place(
+    conn: &mut PgConnection,
+    events: &Events,
+    project_id: Uuid,
+    issue_id: Uuid,
+    placement: Placement,
+) -> ApiResult<String> {
+    let (field, anchor, neighbour) = match placement {
+        Placement::Before(a) => (
+            "before",
+            a,
+            "SELECT max(rank) FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3",
+        ),
+        Placement::After(a) => (
+            "after",
+            a,
+            "SELECT min(rank) FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3",
+        ),
+    };
+    if anchor == issue_id {
+        return Err(ApiError::invalid(
+            field,
+            "cannot rank an issue relative to itself",
+        ));
+    }
+    for _ in 0..2 {
+        let anchor_rank: String =
+            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
+                .bind(anchor)
+                .bind(project_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
+        let other: Option<String> = sqlx::query_scalar(neighbour)
+            .bind(project_id)
+            .bind(&anchor_rank)
+            .bind(issue_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let (lo, hi) = match placement {
+            Placement::Before(_) => (other.as_deref(), Some(anchor_rank.as_str())),
+            Placement::After(_) => (Some(anchor_rank.as_str()), other.as_deref()),
+        };
+        if let Some(r) = rank::between(lo, hi) {
+            sqlx::query("UPDATE issues SET rank = $2 WHERE id = $1")
+                .bind(issue_id)
+                .bind(&r)
+                .execute(&mut *conn)
+                .await?;
+            return Ok(r);
+        }
+        rebalance(conn, events, project_id).await?;
+    }
+    Err(anyhow::anyhow!("no rank available after rebalancing").into())
+}
+
+/// Move an issue immediately before or after another issue of the same
+/// project and publish `issue.ranked`. Only the moved issue's rank changes
+/// (unless the project needs a rebalance, announced as `issues.reranked`).
+pub async fn rank(
+    conn: &mut PgConnection,
+    events: &Events,
+    issue_id: Uuid,
+    placement: Placement,
+) -> ApiResult<Issue> {
+    let project_id = get(&mut *conn, issue_id).await?.project_id;
+    lock_project(conn, project_id).await?;
+    let new_rank = place(conn, events, project_id, issue_id, placement).await?;
+    let after = get(&mut *conn, issue_id).await?;
+    let data = json!({ "id": issue_id, "key": after.key, "rank": new_rank });
+    publish_issue(conn, events, project_id, issue_id, "issue.ranked", data).await?;
+    Ok(after)
+}
+
+// ------------------------------------------------------------------- delete
+
+pub async fn delete(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    issue_id: Uuid,
+) -> ApiResult<()> {
+    let issue = get_for_update(conn, issue_id).await?;
+    sqlx::query("DELETE FROM issues WHERE id = $1")
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await?;
+    audit::record(
+        &mut *conn,
+        audit::Entry {
+            actor_id: Some(actor),
+            action: "issue.delete",
+            target_type: "issue",
+            target_id: issue_id.to_string(),
+            project_id: Some(issue.project_id),
+            data: json!({ "key": issue.key, "summary": issue.summary }),
+        },
+    )
+    .await?;
+    publish_issue(
+        conn,
+        events,
+        issue.project_id,
+        issue_id,
+        "issue.deleted",
+        json!({ "id": issue_id, "key": issue.key }),
+    )
+    .await
+}
+
+// --------------------------------------------------------------------- list
+
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub status_ids: Option<Vec<Uuid>>,
+    pub categories: Option<Vec<StatusCategory>>,
+    pub type_ids: Option<Vec<Uuid>>,
+    /// Assignee ids; combine with `unassigned` for "these people or nobody".
+    pub assignees: Option<Vec<Uuid>>,
+    pub unassigned: bool,
+    /// Issues with any of these labels.
+    pub labels: Option<Vec<String>>,
+    /// Text search in summary and description; a number or `KEY-n` also matches the issue number.
+    pub q: Option<String>,
+    pub parent_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Order {
+    /// Ascending rank (backlog order).
+    #[default]
+    Rank,
+    /// Newest first.
+    Created,
+    /// Most recently updated first.
+    Updated,
+}
+
+/// Keyset cursor: the sort value of the last row (as text) and its id.
+pub type Cursor = (String, Uuid);
+
+impl Order {
+    pub fn cursor_of(self, issue: &Issue) -> Cursor {
+        let value = match self {
+            Self::Rank => issue.rank.clone(),
+            Self::Created => issue.created_at.to_rfc3339(),
+            Self::Updated => issue.updated_at.to_rfc3339(),
+        };
+        (value, issue.id)
+    }
+}
+
+macro_rules! list_sql {
+    ($cursor:literal, $order:literal) => {
+        select!(
+            "WHERE i.project_id = $1
+               AND ($2::uuid[] IS NULL OR i.status_id = ANY($2))
+               AND ($3::text[] IS NULL OR s.category = ANY($3))
+               AND ($4::uuid[] IS NULL OR i.type_id = ANY($4))
+               AND (($5::uuid[] IS NULL AND NOT $6)
+                    OR i.assignee_id = ANY($5) OR ($6 AND i.assignee_id IS NULL))
+               AND ($7::text[] IS NULL OR i.labels && $7)
+               AND ($8::text IS NULL OR i.summary ILIKE $8 OR i.description ILIKE $8
+                    OR i.number = $9)
+               AND ($10::uuid IS NULL OR i.parent_id = $10)
+               AND ",
+            $cursor,
+            " ORDER BY ",
+            $order,
+            " LIMIT $13"
+        )
+    };
+}
+
+fn like_pattern(q: &str) -> String {
+    let escaped = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Issues of a project matching `filter`, at most `limit + 1` (for paging).
+pub async fn list<'e>(
+    db: impl PgExecutor<'e>,
+    project_id: Uuid,
+    project_key: &str,
+    filter: &ListFilter,
+    order: Order,
+    after: Option<Cursor>,
+    limit: u32,
+) -> ApiResult<Vec<Issue>> {
+    let q = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let q_number: Option<i64> = q.and_then(|q| {
+        q.parse().ok().or_else(|| {
+            access::parse_issue_key(q)
+                .filter(|(k, _)| k == project_key)
+                .map(|(_, n)| n)
+        })
+    });
+    let categories: Option<Vec<String>> = filter.categories.as_ref().map(|cs| {
+        cs.iter()
+            .map(|c| {
+                serde_json::to_value(c)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            })
+            .collect()
+    });
+    let invalid_cursor = || ApiError::invalid("cursor", "malformed cursor");
+    let (after_value, after_id) = after.unzip();
+    let sql = match order {
+        Order::Rank => {
+            if after_value.as_deref().is_some_and(|v| !rank::is_valid(v)) {
+                return Err(invalid_cursor());
+            }
+            list_sql!(
+                "($11::text IS NULL OR (i.rank, i.id) > ($11, $12::uuid))",
+                "i.rank, i.id"
+            )
+        }
+        Order::Created => list_sql!(
+            "($11::text IS NULL OR (i.created_at, i.id) < ($11::timestamptz, $12::uuid))",
+            "i.created_at DESC, i.id DESC"
+        ),
+        Order::Updated => list_sql!(
+            "($11::text IS NULL OR (i.updated_at, i.id) < ($11::timestamptz, $12::uuid))",
+            "i.updated_at DESC, i.id DESC"
+        ),
+    };
+    if order != Order::Rank
+        && after_value
+            .as_deref()
+            .is_some_and(|v| DateTime::parse_from_rfc3339(v).is_err())
+    {
+        return Err(invalid_cursor());
+    }
+    let rows: Vec<Row> = sqlx::query_as(sql)
+        .bind(project_id)
+        .bind(&filter.status_ids)
+        .bind(categories)
+        .bind(&filter.type_ids)
+        .bind(&filter.assignees)
+        .bind(filter.unassigned)
+        .bind(&filter.labels)
+        .bind(q.map(like_pattern))
+        .bind(q_number)
+        .bind(filter.parent_id)
+        .bind(after_value)
+        .bind(after_id)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_trimmed_deduplicated_and_validated() {
+        let mut errors = FieldErrors::default();
+        let labels = normalize_labels(
+            &mut errors,
+            "labels",
+            &[" ui ".into(), "ui".into(), "backend".into()],
+        );
+        assert_eq!(labels, vec!["ui", "backend"]);
+        assert!(errors.finish().is_ok());
+
+        let mut errors = FieldErrors::default();
+        normalize_labels(&mut errors, "labels", &["has space".into(), String::new()]);
+        assert!(errors.finish().is_err());
+    }
+
+    #[test]
+    fn like_patterns_escape_wildcards() {
+        assert_eq!(like_pattern("50%_off\\"), "%50\\%\\_off\\\\%");
+    }
+}
