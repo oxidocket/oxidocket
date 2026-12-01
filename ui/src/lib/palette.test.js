@@ -110,6 +110,16 @@ describe('synonyms', () => {
     expect(ids('transitions')).toContain('project-statuses');
     expect(ids('logout')).toEqual(['sign-out']);
   });
+  it('ambiguous words do not chain unrelated commands together', () => {
+    const more = [
+      ...cmds,
+      { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', keywords: 'pat personal access' },
+      { id: 'admin-import', title: 'Import data…', group: 'Administration', keywords: 'import archive jira migrate restore upload project instance' },
+    ];
+    const found = (q) => (searchCommands(q, more, [])[0]?.items ?? []).map((i) => i.command.id);
+    expect(found('members')).not.toContain('go-tokens'); // "personal access" is not about people
+    expect(found('remove')).not.toContain('admin-import'); // an export archive is not a deletion
+  });
   it('withSynonyms adds a whole group when any of its words appears', () => {
     expect(withSynonyms('Delete issue')).toMatch(/\bremove\b/);
     expect(withSynonyms('Nothing related')).toBe('Nothing related');

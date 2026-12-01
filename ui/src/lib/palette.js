@@ -12,10 +12,10 @@ const RECENT_BOOST = 4;
 // phrases; matching is on whole words, case-insensitively.
 const SYNONYMS = [
   ['create', 'new', 'add', 'make'],
-  ['delete', 'remove', 'erase', 'archive'],
+  ['delete', 'remove', 'erase'],
   ['edit', 'change', 'update', 'modify', 'rename'],
   ['settings', 'preferences', 'configure', 'configuration', 'options', 'config'],
-  ['members', 'people', 'team', 'users', 'roles', 'access', 'permissions'],
+  ['members', 'people', 'team', 'users', 'roles', 'permissions'],
   ['sign in', 'signin', 'sign-in', 'login', 'log in', 'sso', 'single sign-on', 'identity', 'authentication', 'auth'],
   ['sign out', 'signout', 'logout', 'log out'],
   ['statuses', 'status', 'workflow', 'transitions', 'states', 'columns'],

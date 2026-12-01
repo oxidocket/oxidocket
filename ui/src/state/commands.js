@@ -116,5 +116,8 @@ export function paletteCommands(extra = []) {
     keywords: p.key,
     run: go(`/projects/${encodeURIComponent(p.key)}`),
   }));
-  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projectCommands, ...extra];
+  // One entry per id: the palette keys its list by id. The first wins, and
+  // screens' own commands (in allCommands) come before the generic ones.
+  const seen = new Set();
+  return [...allCommands().filter((c) => c.palette !== false), ...currentProjectCommands(), ...projectCommands, ...extra].filter((c) => !seen.has(c.id) && seen.add(c.id));
 }

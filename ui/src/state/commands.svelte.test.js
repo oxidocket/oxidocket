@@ -6,6 +6,7 @@ import { session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { issueUi, createIssueRefusal } from './issueUi.svelte.js';
 import { searchCommands } from '../lib/palette.js';
+import { registerCommands } from './registry.svelte.js';
 
 const project = (key, name, my_role, extra = {}) => ({ id: key, key, name, my_role, is_archived: false, ...extra });
 const ids = (cmds) => cmds.map((c) => c.id);
@@ -58,6 +59,15 @@ describe('current project targets', () => {
     issueUi.contextProject = 'WR';
     const top = searchCommands('members', paletteCommands(), [])[0].items[0].command;
     expect(top.id).toBe('project-members');
+  });
+  it('never lists two commands with the same id (a screen\'s own command wins)', () => {
+    projects.items = [project('WR', 'Website Relaunch', 'admin')];
+    issueUi.contextProject = 'WR';
+    const stop = registerCommands([{ id: 'project-settings', title: 'Open project settings', group: 'Navigation', run: () => {} }]);
+    const cmds = paletteCommands();
+    stop();
+    expect(new Set(ids(cmds)).size).toBe(cmds.length);
+    expect(cmds.find((c) => c.id === 'project-settings').title).toBe('Open project settings');
   });
   it('offers nothing without a project in view', () => {
     expect(ids(paletteCommands()).filter((id) => id.startsWith('project-') && !/^project-[A-Z]/.test(id))).toEqual([]);
