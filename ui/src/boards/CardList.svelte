@@ -15,7 +15,7 @@
    * @type {{ cards: any[], col: string, lane: string, label: string, lookups: any, density: 'comfortable'|'compact',
    *          rowHeight: number, virtual?: boolean, slot?: { index: number, cards: any[] } | null, count: number,
    *          hasMore: boolean, loadingMore: boolean, onloadmore: () => void, selection: Set<string>, openKey: string|null,
-   *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string,
+   *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string, emptyText?: string,
    *          onopen: (card: any, e: MouseEvent) => void, onkeydown: (card: any, e: KeyboardEvent) => void, onfocus: (card: any) => void }}
    */
   let {
@@ -38,6 +38,7 @@
     focusId,
     blocked = false,
     describedby,
+    emptyText = '',
     onopen,
     onkeydown,
     onfocus,
@@ -105,6 +106,7 @@
   aria-label={label}
   onscroll={() => (scrollTop = list.scrollTop)}
 >
+  {#if !rows && emptyText}<p class="empty-hint">{emptyText}</p>{/if}
   <div class="rows" style:height="{rows * rowHeight}px">
     {#each items as it (it.key)}
       <div class="row" role="listitem" style:translate="0 {it.r * rowHeight}px" style:height="{rowHeight}px">
@@ -165,6 +167,15 @@
   }
   .rows {
     position: relative;
+  }
+  .empty-hint {
+    margin: 0;
+    padding: var(--space-4);
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+    text-align: center;
   }
   .row {
     position: absolute;

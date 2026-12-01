@@ -12,8 +12,8 @@
   import { session } from '../state/session.svelte.js';
   import { density } from './density.svelte.js';
 
-  /** @type {{ model: any, quick: any, selection: Set<string>, onclearselection: () => void }} */
-  let { model, quick, selection, onclearselection } = $props();
+  /** @type {{ model: any, quick: any, selection: Set<string>, onclearselection: () => void, showDensity?: boolean }} */
+  let { model, quick, selection, onclearselection, showDensity = true } = $props();
 
   function set(patch) {
     navigate(`${nav.path}${toSearch(quickToQuery({ ...quick, ...patch }, nav.query))}`, { replace: true, scroll: false });
@@ -95,6 +95,7 @@
       <button type="button" class="x" aria-label="Clear selection" onclick={onclearselection}><Icon name="x" size={12} /></button>
     </span>
   {/if}
+  {#if showDensity}
   <div class="density" role="radiogroup" aria-label="Card density">
     <button type="button" role="radio" aria-checked={density.value === 'comfortable'} onclick={() => density.set('comfortable')} {@attach tooltip('Comfortable cards')}>
       <Icon name="board" size={15} /><span class="visually-hidden">Comfortable</span>
@@ -103,6 +104,7 @@
       <Icon name="layers" size={15} /><span class="visually-hidden">Compact</span>
     </button>
   </div>
+  {/if}
 </div>
 
 <style>
