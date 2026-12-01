@@ -1,11 +1,16 @@
 //! In-flight browser logins (OIDC and SAML), stored in Postgres so any pod
 //! can finish a login another pod started.
 //!
-//! Each flow is bound to the browser that started it by the `oxidocket_sso`
-//! cookie (only its SHA-256 is stored) and is single-use (`DELETE ...
-//! RETURNING`). This stops login CSRF: an attacker cannot make a victim's
-//! browser complete a login the attacker started, because the victim's
-//! browser does not hold the attacker's cookie.
+//! Each flow is bound to the browser that started it by a cookie holding a
+//! fresh random value (only its SHA-256 is stored), and is single-use
+//! (`DELETE ... RETURNING`). This stops login CSRF: an attacker cannot make
+//! a victim's browser complete a login the attacker started, because the
+//! victim's browser does not hold the attacker's cookie. The value is never
+//! taken from the request, so a planted cookie cannot pre-bind a flow.
+//!
+//! Every flow gets its own cookie, `oxidocket_sso_<tag>`, where the tag is
+//! derived from the flow's public state. Logins in several tabs therefore do
+//! not overwrite each other's binding.
 //!
 //! SAML needs one extra hop: the IdP returns the assertion with a cross-site
 //! POST, and browsers do not send `SameSite=Lax` cookies on cross-site POSTs.
@@ -25,7 +30,7 @@ use uuid::Uuid;
 
 use crate::{auth::token, config::Config};
 
-pub const BROWSER_COOKIE: &str = "oxidocket_sso";
+pub const COOKIE_PREFIX: &str = "oxidocket_sso_";
 pub const COOKIE_PATH: &str = "/api/v1/auth";
 pub const COMPLETE_PATH: &str = "/api/v1/auth/sso/complete";
 /// How long a user may spend at the identity provider.
@@ -33,6 +38,10 @@ pub const FLOW_TTL_MINUTES: i64 = 10;
 /// How long the SAML ticket hop may take.
 const TICKET_TTL_SECONDS: i64 = 120;
 const MAX_RETURN_TO: usize = 2048;
+/// Anonymous login starts create rows; refuse new ones beyond this many
+/// unexpired flows so a flood cannot grow the table without bound.
+pub const MAX_ACTIVE_FLOWS: i64 = 10_000;
+const TAG_LEN: usize = 16;
 
 /// What a flow remembers between the redirect to the IdP and the callback.
 #[derive(Debug, Clone, Default, sqlx::FromRow)]
@@ -65,6 +74,8 @@ pub enum FlowError {
     Expired,
     #[error("this login was started in a different browser; please try again")]
     WrongBrowser,
+    #[error("too many logins are in progress; please try again shortly")]
+    Busy,
 }
 
 impl FlowError {
@@ -72,41 +83,62 @@ impl FlowError {
         match self {
             Self::Expired => "login_expired",
             Self::WrongBrowser => "login_wrong_browser",
+            Self::Busy => "login_busy",
         }
     }
 }
 
-/// The browser-binding value: the existing cookie (so parallel logins in
-/// several tabs keep working) or a fresh random one.
-pub fn browser_binding(headers: &HeaderMap) -> String {
-    CookieJar::from_headers(headers)
-        .get(BROWSER_COOKIE)
-        .map(|c| c.value().to_owned())
-        .filter(|v| v.len() >= 32 && v.len() <= 128)
-        .unwrap_or_else(|| token::generate(""))
+/// Public, non-secret tag naming a flow's cookie (derived from its state).
+pub fn tag(state: &str) -> String {
+    hex::encode(token::hash(state))[..TAG_LEN].to_owned()
 }
 
-fn presented_binding(headers: &HeaderMap) -> Option<String> {
-    CookieJar::from_headers(headers)
-        .get(BROWSER_COOKIE)
-        .map(|c| c.value().to_owned())
+fn valid_tag(tag: &str) -> bool {
+    tag.len() == TAG_LEN && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The `oxidocket_sso` cookie. `SameSite=Lax`: sent on top-level GET
-/// navigations back from the IdP (OIDC callback, SAML ticket hop) only.
-pub fn browser_cookie(config: &Config, value: String) -> Cookie<'static> {
-    let mut c = Cookie::build((BROWSER_COOKIE, value))
+fn cookie_name(tag: &str) -> String {
+    format!("{COOKIE_PREFIX}{tag}")
+}
+
+fn cookie(config: &Config, tag: &str, value: String) -> Cookie<'static> {
+    // SameSite=Lax: sent on the top-level GET navigations back from the IdP
+    // (OIDC callback, SAML ticket hop) only.
+    Cookie::build((cookie_name(tag), value))
         .path(COOKIE_PATH)
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(config.secure_cookies())
-        .build();
-    c.set_max_age(time::Duration::minutes(FLOW_TTL_MINUTES));
+        .max_age(time::Duration::minutes(FLOW_TTL_MINUTES))
+        .build()
+}
+
+/// A cookie that deletes a flow's binding cookie once it has been used.
+pub fn clear_cookie(config: &Config, tag: &str) -> Cookie<'static> {
+    let mut c = cookie(config, tag, String::new());
+    c.make_removal();
     c
 }
 
-/// Store a new flow bound to `binding` (see [`browser_binding`]).
-pub async fn start(db: &PgPool, binding: &str, new: NewFlow<'_>) -> sqlx::Result<()> {
+/// Store a new flow and return the cookie that binds it to this browser.
+pub async fn start(
+    db: &PgPool,
+    config: &Config,
+    new: NewFlow<'_>,
+) -> Result<Cookie<'static>, FlowError> {
+    let binding = token::generate("");
+    insert(db, &binding, &new).await.map_err(|e| match e {
+        Some(e) => {
+            tracing::error!(error = %e, "failed to store SSO flow");
+            FlowError::Expired
+        }
+        None => FlowError::Busy,
+    })?;
+    Ok(cookie(config, &tag(new.state), binding))
+}
+
+/// `Err(None)` when too many flows are active.
+async fn insert(db: &PgPool, binding: &str, new: &NewFlow<'_>) -> Result<(), Option<sqlx::Error>> {
     // Opportunistic cleanup keeps both tables small without a scheduler.
     sqlx::query("DELETE FROM sso_flows WHERE expires_at < now()")
         .execute(db)
@@ -114,6 +146,12 @@ pub async fn start(db: &PgPool, binding: &str, new: NewFlow<'_>) -> sqlx::Result
     sqlx::query("DELETE FROM saml_assertion_ids WHERE expires_at < now()")
         .execute(db)
         .await?;
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM sso_flows")
+        .fetch_one(db)
+        .await?;
+    if active >= MAX_ACTIVE_FLOWS {
+        return Err(None);
+    }
     sqlx::query(
         "INSERT INTO sso_flows (id, provider_id, state_hash, browser_hash, request_id, nonce,
                                 pkce_verifier, return_to, expires_at)
@@ -160,9 +198,16 @@ async fn take(
     flow.ok_or(FlowError::Expired)
 }
 
-fn check_binding(flow: &Flow, headers: &HeaderMap) -> Result<(), FlowError> {
-    match presented_binding(headers) {
-        Some(v) if token::hash(&v) == flow.browser_hash => Ok(()),
+fn check_binding(flow: &Flow, tag: &str, headers: &HeaderMap) -> Result<(), FlowError> {
+    let presented = valid_tag(tag)
+        .then(|| {
+            CookieJar::from_headers(headers)
+                .get(&cookie_name(tag))
+                .cloned()
+        })
+        .flatten();
+    match presented {
+        Some(c) if token::hash(c.value()) == flow.browser_hash => Ok(()),
         _ => Err(FlowError::WrongBrowser),
     }
 }
@@ -175,7 +220,7 @@ pub async fn finish(
     headers: &HeaderMap,
 ) -> Result<Flow, FlowError> {
     let flow = take(db, Some(provider_id), state, false).await?;
-    check_binding(&flow, headers)?;
+    check_binding(&flow, &tag(state), headers)?;
     Ok(flow)
 }
 
@@ -186,8 +231,13 @@ pub async fn take_for_acs(db: &PgPool, provider_id: Uuid, state: &str) -> Result
 }
 
 /// Replace a consumed ACS flow by a one-time ticket for `user_id`. Returns
-/// the raw ticket for [`COMPLETE_PATH`].
-pub async fn issue_ticket(db: &PgPool, flow: &Flow, user_id: Uuid) -> sqlx::Result<String> {
+/// the [`COMPLETE_PATH`] URL (ticket plus the tag naming the flow's cookie).
+pub async fn issue_ticket(
+    db: &PgPool,
+    flow: &Flow,
+    relay_state: &str,
+    user_id: Uuid,
+) -> sqlx::Result<String> {
     let ticket = token::generate("");
     sqlx::query(
         "INSERT INTO sso_flows (id, provider_id, state_hash, browser_hash, return_to, user_id, expires_at)
@@ -202,7 +252,10 @@ pub async fn issue_ticket(db: &PgPool, flow: &Flow, user_id: Uuid) -> sqlx::Resu
     .bind(Utc::now() + Duration::seconds(TICKET_TTL_SECONDS))
     .execute(db)
     .await?;
-    Ok(ticket)
+    Ok(format!(
+        "{COMPLETE_PATH}?ticket={ticket}&b={}",
+        tag(relay_state)
+    ))
 }
 
 /// Redeem a ticket in the browser that started the login. Returns the flow,
@@ -210,10 +263,11 @@ pub async fn issue_ticket(db: &PgPool, flow: &Flow, user_id: Uuid) -> sqlx::Resu
 pub async fn redeem_ticket(
     db: &PgPool,
     ticket: &str,
+    tag: &str,
     headers: &HeaderMap,
 ) -> Result<Flow, FlowError> {
     let flow = take(db, None, ticket, true).await?;
-    check_binding(&flow, headers)?;
+    check_binding(&flow, tag, headers)?;
     Ok(flow)
 }
 
@@ -259,19 +313,37 @@ mod tests {
     }
 
     #[test]
-    fn binding_reuses_a_plausible_cookie_or_generates_one() {
+    fn tags_are_stable_hex_and_validated() {
+        assert_eq!(tag("abc"), tag("abc"));
+        assert_ne!(tag("abc"), tag("abd"));
+        assert!(valid_tag(&tag("abc")));
+        assert!(!valid_tag("zz"));
+        assert!(!valid_tag("../../etc/passwd"));
+    }
+
+    #[test]
+    fn binding_requires_the_flows_own_cookie() {
+        let binding = "v".repeat(43);
+        let flow = Flow {
+            browser_hash: token::hash(&binding),
+            ..Flow::default()
+        };
+        let t = tag("state-1");
         let mut h = HeaderMap::new();
-        let fresh = browser_binding(&h);
-        assert!(fresh.len() >= 32);
         h.insert(
             axum::http::header::COOKIE,
-            format!("{BROWSER_COOKIE}={fresh}").parse().unwrap(),
+            format!("{}={binding}", cookie_name(&t)).parse().unwrap(),
         );
-        assert_eq!(browser_binding(&h), fresh);
+        assert_eq!(check_binding(&flow, &t, &h), Ok(()));
+        // Same value under another flow's name, or a different value: refused.
+        assert_eq!(
+            check_binding(&flow, &tag("state-2"), &h),
+            Err(FlowError::WrongBrowser)
+        );
         h.insert(
             axum::http::header::COOKIE,
-            format!("{BROWSER_COOKIE}=short").parse().unwrap(),
+            format!("{}=planted", cookie_name(&t)).parse().unwrap(),
         );
-        assert_ne!(browser_binding(&h), "short");
+        assert_eq!(check_binding(&flow, &t, &h), Err(FlowError::WrongBrowser));
     }
 }

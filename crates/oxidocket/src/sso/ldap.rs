@@ -323,17 +323,69 @@ pub async fn authenticate(
         return Err(LdapError::InvalidCredentials);
     }
 
-    let subject =
-        first(&entry, Some(&config.id_attribute)).unwrap_or_else(|| entry.dn.to_lowercase());
+    identity(config, &entry, username, groups)
+}
+
+/// Map an authenticated user entry to an identity.
+fn identity(
+    config: &LdapConfig,
+    entry: &SearchEntry,
+    username: &str,
+    groups: Vec<String>,
+) -> Result<ExternalIdentity, LdapError> {
+    let m = &config.mapping;
+    // Never fall back to the DN: DNs change on renames and moves, and a
+    // silently different subject would create a second account.
+    let subject = stable_id(entry, &config.id_attribute).ok_or_else(|| {
+        LdapError::Directory(format!(
+            "user entry has no {} attribute (check id_attribute)",
+            config.id_attribute
+        ))
+    })?;
     Ok(ExternalIdentity {
         subject,
-        username: first(&entry, m.username.as_deref()).or_else(|| Some(username.to_owned())),
-        email: first(&entry, m.email.as_deref()),
-        // Directory attributes are maintained by its administrators.
-        email_verified: true,
-        display_name: first(&entry, m.display_name.as_deref()),
+        username: first(entry, m.username.as_deref()).or_else(|| Some(username.to_owned())),
+        email: first(entry, m.email.as_deref()),
+        email_verified: m.trust_email,
+        display_name: first(entry, m.display_name.as_deref()),
         groups: dedup(groups),
     })
+}
+
+/// The entry's stable id. Text values (OpenLDAP `entryUUID`) are used as
+/// is; binary values (Active Directory `objectGUID`, which ldap3 returns in
+/// `bin_attrs`) are rendered as a GUID string when 16 bytes long, else hex.
+fn stable_id(entry: &SearchEntry, attr: &str) -> Option<String> {
+    if let Some(text) = first(entry, Some(attr)) {
+        return Some(text);
+    }
+    let bytes = entry
+        .bin_attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(attr))
+        .and_then(|(_, v)| v.first())
+        .filter(|b| !b.is_empty())?;
+    Some(match <[u8; 16]>::try_from(bytes.as_slice()) {
+        Ok(b) => guid_string(b),
+        Err(_) => hex::encode(bytes),
+    })
+}
+
+/// Microsoft GUID text form: the first three fields are little-endian.
+fn guid_string(b: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{}-{}",
+        b[3],
+        b[2],
+        b[1],
+        b[0],
+        b[5],
+        b[4],
+        b[7],
+        b[6],
+        hex::encode(&b[8..10]),
+        hex::encode(&b[10..16])
+    )
 }
 
 /// Connectivity check for the admin "test" button: connect (with TLS as
@@ -437,6 +489,59 @@ mod tests {
         both.url = "ldaps://x".into();
         both.starttls = true;
         assert_eq!(errors(&both), ["config.starttls"]);
+    }
+
+    fn entry(attrs: &[(&str, &str)], bin: &[(&str, &[u8])]) -> SearchEntry {
+        SearchEntry {
+            dn: "CN=Alice,OU=People,DC=corp,DC=example".into(),
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), vec![(*v).to_owned()]))
+                .collect(),
+            bin_attrs: bin
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), vec![v.to_vec()]))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn binary_object_guid_becomes_the_subject() {
+        let mut c = base().normalized();
+        c.id_attribute = "objectGUID".into();
+        // GUID 01020304-0506-0708-090a-0b0c0d0e0f10, as AD stores it.
+        let raw: [u8; 16] = [4, 3, 2, 1, 6, 5, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16];
+        let e = entry(&[("mail", "alice@corp.example")], &[("objectGUID", &raw)]);
+        let id = identity(&c, &e, "alice", vec![]).unwrap();
+        assert_eq!(id.subject, "01020304-0506-0708-090a-0b0c0d0e0f10");
+        assert_eq!(id.email.as_deref(), Some("alice@corp.example"));
+        assert!(!id.email_verified, "untrusted unless trust_email is set");
+
+        let e = entry(&[], &[("objectGUID", &[1, 2, 3])]);
+        assert_eq!(identity(&c, &e, "a", vec![]).unwrap().subject, "010203");
+    }
+
+    #[test]
+    fn missing_id_attribute_fails_instead_of_using_the_dn() {
+        let c = base().normalized(); // id_attribute = entryUUID
+        let e = entry(&[("uid", "alice")], &[]);
+        assert!(matches!(
+            identity(&c, &e, "alice", vec![]),
+            Err(LdapError::Directory(m)) if m.contains("entryUUID")
+        ));
+        let e = entry(&[("entryUUID", "42e3fa70-8174")], &[]);
+        assert_eq!(
+            identity(&c, &e, "alice", vec![]).unwrap().subject,
+            "42e3fa70-8174"
+        );
+    }
+
+    #[test]
+    fn trust_email_marks_addresses_verified() {
+        let mut c = base().normalized();
+        c.mapping.trust_email = true;
+        let e = entry(&[("entryUUID", "u1"), ("mail", "a@b")], &[]);
+        assert!(identity(&c, &e, "a", vec![]).unwrap().email_verified);
     }
 
     #[tokio::test]

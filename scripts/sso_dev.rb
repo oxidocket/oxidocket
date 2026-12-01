@@ -15,6 +15,10 @@
 # `configure` talks to a running OxiDocket (default http://localhost:8104)
 # and needs an admin token: OXIDOCKET_URL, OXIDOCKET_ADMIN_TOKEN.
 #
+# Overrides (for parallel setups): SSO_DEV_PREFIX (container names),
+# SSO_DEV_LDAP_PORT, SSO_DEV_LDAPS_PORT, SSO_DEV_KC_PORT, SSO_DEV_DIR,
+# OXIDOCKET_URL, OXIDOCKET_DATABASE_URL.
+#
 # Keycloak is published as http://127.0.0.1:18180 while OxiDocket runs on
 # http://localhost:8104, so browser tests really cross sites (different
 # hosts) and exercise SameSite cookie behaviour.
@@ -31,15 +35,15 @@ require "fileutils"
 require "uri"
 
 ROOT = File.expand_path("..", __dir__)
-DIR = File.join(ROOT, "target", "sso-dev")
-PREFIX = "oxidocket-sso"
+DIR = ENV.fetch("SSO_DEV_DIR", File.join(ROOT, "target", "sso-dev"))
+PREFIX = ENV.fetch("SSO_DEV_PREFIX", "oxidocket-sso")
 LDAP_NAME = "#{PREFIX}-ldap"
 KC_NAME = "#{PREFIX}-keycloak"
 LDAP_IMAGE = "docker.io/bitnamilegacy/openldap:2.6"
 KC_IMAGE = "quay.io/keycloak/keycloak:26.4"
-LDAP_PORT = 11_389
-LDAPS_PORT = 11_636
-KC_PORT = 18_180
+LDAP_PORT = Integer(ENV.fetch("SSO_DEV_LDAP_PORT", "11389"))
+LDAPS_PORT = Integer(ENV.fetch("SSO_DEV_LDAPS_PORT", "11636"))
+KC_PORT = Integer(ENV.fetch("SSO_DEV_KC_PORT", "18180"))
 KC_URL = "http://127.0.0.1:#{KC_PORT}"
 REALM = "oxidocket"
 OIDC_CLIENT = "oxidocket"
@@ -339,7 +343,7 @@ def configure_oxidocket
   end
 end
 
-DEV_DB = "postgres://oxidocket:oxidocket@localhost/oxidocket_sso"
+DEV_DB = ENV.fetch("OXIDOCKET_DATABASE_URL", "postgres://oxidocket:oxidocket@localhost/oxidocket_sso")
 
 def print_serve
   FileUtils.mkdir_p(DIR)
@@ -361,7 +365,7 @@ end
 # personal access token for the bootstrap admin directly (hash-only, as the
 # server stores it).
 def mint_token
-  db = ENV.fetch("OXIDOCKET_DATABASE_URL", DEV_DB)
+  db = DEV_DB
   raw = "odk_#{[Random.urandom(32)].pack('m0').tr('+/', '-_').delete('=')}"
   hash = OpenSSL::Digest::SHA256.hexdigest(raw)
   sql = "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix) " \

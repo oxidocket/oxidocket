@@ -274,9 +274,19 @@ pub fn verify_response(
     }
     // Some IdPs wrap the base64 at 76 columns.
     let compact: String = saml_response.split_ascii_whitespace().collect();
+    let bytes = STANDARD
+        .decode(compact)
+        .map_err(|_| rejected("SAMLResponse is not base64"))?;
+    let xml = std::str::from_utf8(&bytes).map_err(|_| rejected("SAMLResponse is not UTF-8"))?;
+    // SAML forbids DTDs (SAML core 1.3.4 / profiles); refusing them up front
+    // rules out entity expansion and external entity tricks entirely.
+    if contains_dtd(xml) {
+        return Err(rejected("DOCTYPE declarations are not allowed"));
+    }
+    check_structure(xml)?;
     // samael's errors are not Send; flatten them to strings right here.
     let assertion = sp
-        .parse_base64_response(&compact, Some(&[request_id]))
+        .parse_xml_response(xml, Some(&[request_id]))
         .map_err(rejected)?;
     check_audience(&assertion, sp.entity_id.as_deref().unwrap_or_default())?;
     let identity = identity(&assertion, mapping)?;
@@ -292,6 +302,62 @@ pub fn verify_response(
         expires_at,
         identity,
     })
+}
+
+/// Whether the document declares a DTD (case-insensitive `<!DOCTYPE`).
+fn contains_dtd(xml: &str) -> bool {
+    xml.as_bytes()
+        .windows(9)
+        .any(|w| w.eq_ignore_ascii_case(b"<!doctype"))
+}
+
+const ASSERTION_NS: &[u8] = b"urn:oasis:names:tc:SAML:2.0:assertion";
+
+/// Structural check before any signature work: the root must be the one and
+/// only protocol `Response`, and the document must contain exactly one
+/// `Assertion`. Every XML signature wrapping (XSW) variant needs a second
+/// Response or Assertion element somewhere, so this refuses them outright
+/// instead of relying only on reading the signed subtree.
+fn check_structure(xml: &str) -> Result<(), SamlError> {
+    use quick_xml::{events::Event, name::ResolveResult, reader::NsReader};
+    let mut reader = NsReader::from_str(xml);
+    let (mut responses, mut assertions, mut depth) = (0, 0, 0usize);
+    loop {
+        let (ns, start, is_empty) = match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => (ns, e, false),
+            Ok((ns, Event::Empty(e))) => (ns, e, true),
+            Ok((_, Event::End(_))) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            Ok((_, Event::Eof)) => break,
+            Ok(_) => continue,
+            Err(e) => return Err(rejected(format!("malformed XML: {e}"))),
+        };
+        let ns = match ns {
+            ResolveResult::Bound(n) => n.as_ref().to_vec(),
+            _ => Vec::new(),
+        };
+        match start.local_name().as_ref() {
+            b"Response" if ns == PROTOCOL.as_bytes() => {
+                if depth != 0 {
+                    return Err(rejected("Response must be the document root"));
+                }
+                responses += 1;
+            }
+            b"Assertion" | b"EncryptedAssertion" if ns == ASSERTION_NS => assertions += 1,
+            _ if depth == 0 => return Err(rejected("document root is not a SAML Response")),
+            _ => {}
+        }
+        if !is_empty {
+            depth += 1;
+        }
+    }
+    match (responses, assertions) {
+        (1, 1) => Ok(()),
+        (1, _) => Err(rejected("exactly one Assertion is required")),
+        _ => Err(rejected("exactly one Response is required")),
+    }
 }
 
 /// samael checks the audience only if a restriction is present; we require one.
@@ -344,8 +410,8 @@ pub fn identity(assertion: &Assertion, mapping: &Mapping) -> Result<ExternalIden
     Ok(ExternalIdentity {
         username: one(mapping.username.as_deref()).or_else(|| Some(name_id.clone())),
         email: one(mapping.email.as_deref()),
-        // A signed assertion from the configured IdP vouches for its attributes.
-        email_verified: true,
+        // SAML has no standard "verified" flag: the administrator decides.
+        email_verified: mapping.trust_email,
         display_name: one(mapping.display_name.as_deref()),
         groups: dedup(values(assertion, mapping.groups.as_deref())),
         subject: name_id,
@@ -388,12 +454,7 @@ pub async fn test_connection(
     let sp = service_provider(config, urls, sp_private_key_pem)?;
     authn_redirect(&sp, config, "test")?;
     let certs = der_certs(&config.idp_certificate)?;
-    let client = openidconnect::reqwest::ClientBuilder::new()
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| SamlError::Config(e.to_string()))?;
-    let status = client
+    let status = super::http_client()
         .get(&config.idp_sso_url)
         .send()
         .await
@@ -502,6 +563,17 @@ pub mod testing {
             c.not_before = Some(Utc::now() - Duration::seconds(5));
             c.not_on_or_after = Some(Utc::now() + Duration::minutes(5));
             r
+        }
+
+        /// Sign only the Assertion (as many IdPs do), not the Response.
+        pub fn sign_assertion_only(&self, response: &Response) -> String {
+            let mut r = response.clone();
+            r.signature = None;
+            let a = r.assertion.as_mut().unwrap();
+            let mut sig = samael::signature::Signature::template(&a.id, &self.cert);
+            sig.signed_info.reference[0].digest_method.algorithm = DigestAlgorithm::Sha256;
+            a.signature = Some(sig);
+            self.sign(&r)
         }
 
         pub fn sign(&self, response: &Response) -> String {
@@ -630,10 +702,57 @@ mod tests {
         let close = evil.rfind("</").unwrap();
         let wrapped = format!("{}{signed_root}{}", &evil[..close], &evil[close..]);
         assert!(wrapped.contains(">mallory<") && wrapped.contains(">alice<"));
-        match verify(&idp, &STANDARD.encode(&wrapped), "id-req1") {
-            Err(e) => assert!(e.to_string().contains("signed"), "{e}"),
-            Ok(v) => assert_eq!(v.identity.subject, "alice", "never the unsigned subject"),
-        }
+        assert_rejected(
+            verify(&idp, &STANDARD.encode(&wrapped), "id-req1"),
+            "Response must be the document root",
+        );
+
+        // Classic XSW: an extra unsigned Assertion next to the signed one.
+        let evil_assertion = &evil[evil.find("<saml2:Assertion").unwrap()
+            ..evil.find("</saml2:Assertion>").unwrap() + "</saml2:Assertion>".len()];
+        let pos = good.find("<saml2:Assertion").unwrap();
+        let sibling = format!("{}{evil_assertion}{}", &good[..pos], &good[pos..]);
+        assert_rejected(
+            verify(&idp, &STANDARD.encode(&sibling), "id-req1"),
+            "exactly one Assertion",
+        );
+    }
+
+    #[test]
+    fn accepts_assertion_only_signatures_and_rejects_their_tampering() {
+        let idp = TestIdp::new();
+        let r = response(&idp, "id-req1", "alice", SP_ENTITY);
+        let b64 = idp.sign_assertion_only(&r);
+        let xml = String::from_utf8(STANDARD.decode(&b64).unwrap()).unwrap();
+        assert_eq!(xml.matches("SignatureValue>").count(), 2, "one signature");
+        let v = verify(&idp, &b64, "id-req1").unwrap();
+        assert_eq!(v.identity.subject, "alice");
+        assert_eq!(v.identity.groups, ["oxi-admins"]);
+
+        let tampered = STANDARD.encode(xml.replace(">alice<", ">mallory<"));
+        assert_rejected(verify(&idp, &tampered, "id-req1"), "must be signed");
+        assert_rejected(verify(&idp, &b64, "id-other"), "InResponseTo");
+    }
+
+    #[test]
+    fn rejects_doctype_and_non_response_documents() {
+        let idp = TestIdp::new();
+        let xml = String::from_utf8(
+            STANDARD
+                .decode(idp.sign(&response(&idp, "id-req1", "alice", SP_ENTITY)))
+                .unwrap(),
+        )
+        .unwrap();
+        let body = &xml[xml.find("?>").map_or(0, |i| i + 2)..];
+        let dtd = format!("<!DOCTYPE r [<!ENTITY x \"alice\">]>{body}");
+        assert_rejected(verify(&idp, &STANDARD.encode(&dtd), "id-req1"), "DOCTYPE");
+        let lower = format!("<!doctype r>{body}");
+        assert_rejected(verify(&idp, &STANDARD.encode(&lower), "id-req1"), "DOCTYPE");
+        assert_rejected(
+            verify(&idp, &STANDARD.encode("<Foo/>"), "id-req1"),
+            "not a SAML Response",
+        );
+        assert_rejected(verify(&idp, "%%%", "id-req1"), "base64");
     }
 
     #[test]

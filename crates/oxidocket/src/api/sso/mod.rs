@@ -7,7 +7,9 @@
 //! The protocol work lives in [`crate::sso`].
 
 mod admin;
+mod identities;
 mod login;
+mod throttle;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -20,6 +22,7 @@ use crate::state::AppState;
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(admin::router())
+        .merge(identities::router())
         .merge(login::router())
 }
 

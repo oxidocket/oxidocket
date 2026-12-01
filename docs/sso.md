@@ -24,6 +24,20 @@ Secrets are write-only. The API accepts them, stores only ciphertext bound
 to the provider row, and returns only `secrets_set: ["bind_password"]`. They
 never appear in responses, logs or the audit log.
 
+* **Re-entry when the destination changes.** A `PATCH` that changes where or
+  as whom a stored secret is sent must re-enter that secret in the same
+  request, otherwise 422. This covers the LDAP `url`, `starttls`,
+  `ca_certificate` and `bind_dn`, the OIDC `issuer_url` and `client_id`
+  (the token endpoint comes from the issuer's discovery document), and the
+  SAML `idp_entity_id` and `idp_sso_url`. Without this, an administrator
+  could point a provider at their own server and read the bind password or
+  client secret through `/test` or a login.
+* **Lost or rotated key.** If `OXIDOCKET_SECRET_KEY` changes, stored secrets
+  can no longer be decrypted. Logins through that provider fail and `/test`
+  reports it. Repair the provider with a `PATCH` that re-enters (or sets to
+  `null`) every secret listed in `secrets_set`; do not delete it, because
+  deleting a provider orphans the links of all its users.
+
 ## Admin API
 
 All endpoints are under `/api/v1` and require an administrator. A token
@@ -36,6 +50,9 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | `GET/PATCH/DELETE /admin/auth-providers/{id}` | `config` replaces the whole configuration. In `secrets`, a string sets a value, `null` clears it, and names you leave out keep their current value. |
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message}` |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
+| `GET /admin/users/{id}/identities` | the external identity linked to a user (`[{provider_id, provider_name, kind, subject}]`) |
+| `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked) |
+| `DELETE /admin/users/{id}/identities/{provider_id}` | unlink; the account becomes local again |
 
 Each provider response includes `callback_url`, which you register at the
 IdP (the OIDC redirect URI or the SAML ACS). SAML providers also include
@@ -54,7 +71,7 @@ Public endpoints used by the login screen:
 
 A failed browser flow ends at `/login?sso_error=<code>`. The codes are
 `idp_unavailable`, `idp_denied`, `idp_error`, `idp_misconfigured`,
-`saml_rejected`, `saml_replayed`, `login_expired`, `login_wrong_browser`,
+`saml_rejected`, `saml_replayed`, `login_expired`, `login_wrong_browser`, `login_busy`,
 `email_conflict`, `not_provisioned` and `account_inactive`. The details are
 written to the server log only.
 
@@ -69,8 +86,9 @@ Every provider has a `config.mapping`:
   "display_name": "cn",
   "groups": "memberOf",        // optional
   "admin_groups": ["oxi-admins"],
-  "auto_create": true,
-  "link_by_email": false
+  "auto_create": true,          // default true, also when `mapping` is omitted
+  "link_by_email": false,
+  "trust_email": false
 }
 ```
 
@@ -82,16 +100,27 @@ Every provider has a `config.mapping`:
 
 * **Linking.** Users are linked by `(auth_source, external_id)` with
   `external_id = "<provider id>:<subject>"`. The subject is the LDAP
-  `entryUUID` (configurable with `id_attribute`; the DN is the fallback),
+  `entryUUID` (configurable with `id_attribute`; Active Directory's binary
+  `objectGUID` is rendered in GUID form). If the entry lacks that attribute
+  the login fails; OxiDocket never falls back to the DN, which changes on
+  renames),
   the OIDC `sub`, or the SAML `NameID` (ask for `persistent` NameIDs if your
   IdP's usernames can change). Because the id is scoped to the provider,
   two IdPs can never merge different people.
 * **E-mail clashes.** A first login whose e-mail address already belongs to
   another account is refused with `email_conflict`. OxiDocket never takes
-  over a local account silently. If you set `link_by_email: true` on a
-  provider, it links the login to an existing *local* account with that
-  address, but only if the IdP vouches for the address: OIDC must send
-  `email_verified: true`, and LDAP and signed SAML assertions are trusted.
+over a local account silently. An administrator can link the identity by
+hand (`POST /admin/users/{id}/identities`). If you set
+`link_by_email: true` on a provider, a first login is linked to an
+existing *local, non-administrator* account with that address, but only
+if the address counts as verified:
+* OIDC: the ID token says `email_verified: true` (or `trust_email` is on,
+  for IdPs that omit the claim);
+* LDAP and SAML: only when `trust_email: true`. Neither protocol has a
+  standard "verified" flag, and many IdPs let users edit their own
+  address. Turn it on only if the directory or IdP controls addresses.
+
+Administrator accounts are never linked automatically.
 * **New accounts.** Usernames are sanitised. On a clash a suffix is added
   (`alice-2`). Set `auto_create: false` to allow only accounts that are
   already linked.
@@ -131,8 +160,12 @@ verifies the server certificate; there is deliberately no "skip verification"
 option. Plain `ldap://` without StartTLS works but sends passwords in clear
 text — only use it on a trusted network. Empty passwords are rejected before
 any bind (an empty simple bind is an anonymous bind on most servers).
-Failed logins are audited (`auth.login_failed`) and more than 10 failures per
-username within 15 minutes answer 429.
+Failed logins are audited (`auth.login_failed`, with the client address).
+Within 15 minutes an attempt answers 429 after 10 failures for that username
+from the same address, 50 failures from the address across all usernames
+(password spraying), or 100 failures for the username from anywhere. This
+interim limiter will be replaced by the identity team's shared login limiter.
+The address is the TCP peer: `X-Forwarded-For` is not trusted yet.
 
 ### OpenID Connect (Keycloak, Entra ID, Google, Okta, …)
 
@@ -150,6 +183,7 @@ username within 15 minutes answer 429.
     "issuer_url": "https://sso.example.com/realms/acme",
     "client_id": "oxidocket",
     "scopes": ["openid", "email", "profile"],
+    "id_token_signing_algs": ["RS256", "ES256"],   // optional, see below
     "mapping": { "groups": "groups", "admin_groups": ["oxi-admins"] }
   },
   "secrets": { "client_secret": "…" }
@@ -158,7 +192,10 @@ username within 15 minutes answer 429.
 
 The issuer must serve `/.well-known/openid-configuration`. The issuer in that
 document must match `issuer_url` exactly. ID tokens are checked for
-signature (JWKS), issuer, audience, expiry and nonce. Groups must be in the
+signature (JWKS), issuer, audience, expiry and nonce. Only asymmetric
+signature algorithms are accepted by default (RS*, PS*, ES*, EdDSA);
+`id_token_signing_algs` narrows the list or, as an explicit opt-in, adds an
+HMAC algorithm such as `HS256`. `none` is never accepted. Groups must be in the
 ID token. In Keycloak, add a *Group Membership* mapper with
 "Add to ID token" on and "Full group path" off.
 
@@ -192,6 +229,10 @@ ID token. In Keycloak, add a *Group Membership* mapper with
   `InResponseTo` = the request we sent, Audience = our entity ID (required),
   `NotBefore`/`NotOnOrAfter` (2 minutes of skew allowed), and an assertion ID
   that has not been seen before (replay protection).
+* Documents with a `DOCTYPE` are refused before parsing (SAML forbids DTDs),
+  and so is any document whose root is not the single `Response` or that
+  contains more than one `Assertion`. Every signature wrapping variant needs
+  such a duplicate, so it is refused before signature checking even starts.
 * IdP-initiated SSO is not supported (no `RelayState` → refused).
   Encrypted assertions are not supported yet.
 
@@ -207,16 +248,23 @@ and a Group list mapper `groups` with full path off.
 * **No state in pods.** OIDC `state`/`nonce`/PKCE verifier and the SAML
   request ID live in `sso_flows`, so any pod can finish a login. Each flow
   is single-use (`DELETE … RETURNING`) and expires after 10 minutes.
-* **Login CSRF.** Each flow is bound to the browser that started it by the
-  `oxidocket_sso` cookie (HttpOnly, `SameSite=Lax`,
-  `Path=/api/v1/auth`). Only its SHA-256 is stored. A callback without the
-  matching cookie is refused (`login_wrong_browser`).
+* **Login CSRF.** Each flow is bound to the browser that started it by its
+  own cookie, `oxidocket_sso_<tag>` (HttpOnly, `SameSite=Lax`,
+  `Path=/api/v1/auth`), holding a fresh random value. A value sent by the
+  browser is never adopted, so a planted cookie cannot pre-bind a flow. The
+  tag is derived from the flow's public state, so logins in parallel tabs
+  do not interfere. Only the value's SHA-256 is stored. A callback without
+  the matching cookie is refused (`login_wrong_browser`), and the cookie is
+  cleared after use.
+* **Flood protection.** Login starts are anonymous and create rows; expired
+  flows are swept on every start, and beyond 10 000 active flows new starts
+  are refused (`login_busy`).
 * **SAML ACS and `SameSite=Lax`.** The IdP returns the assertion with an
   auto-submitted, *cross-site* POST. Browsers do not send `SameSite=Lax`
   cookies on it, so the ACS cannot see the binding cookie. The ACS
   therefore verifies the assertion, consumes the flow, records the user
   under a one-time ticket (valid for 2 minutes), and answers
-  `303 See Other` to `/api/v1/auth/sso/complete?ticket=…`. That top-level
+  `303 See Other` to `/api/v1/auth/sso/complete?ticket=…&b=<tag>`. That top-level
   GET *does* carry the Lax cookie. The binding is checked there before the
   session cookie is set, followed by a 303 into the UI. No cookie is ever
   set on the cross-site POST response, and the session cookie stays

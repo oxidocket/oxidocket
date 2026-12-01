@@ -66,7 +66,7 @@ impl ProviderKind {
 /// How identity-provider attributes map onto OxiDocket users. Attribute
 /// names are LDAP attributes, OIDC claims or SAML attribute names; unset
 /// names fall back to the provider kind's defaults when the provider is saved.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mapping {
     /// Attribute holding the username (SAML: empty means the `NameID`).
@@ -84,8 +84,9 @@ pub struct Mapping {
     pub groups: Option<String>,
     /// Members of any of these groups become administrators, everyone else
     /// loses administrator rights on login. Empty: admin rights are managed
-    /// in OxiDocket only. Compared case-insensitively against the group name
-    /// or full DN.
+    /// in OxiDocket only. An entry containing `=` is a DN and must equal the
+    /// group's full DN; any other entry is a group name, compared with the
+    /// group's name or the first RDN value of its DN. Case-insensitive.
     #[serde(default)]
     pub admin_groups: Vec<String>,
     /// Create accounts on first login (default true). When false, only users
@@ -97,10 +98,42 @@ pub struct Mapping {
     /// identity provider to own those e-mail addresses.
     #[serde(default)]
     pub link_by_email: bool,
+    /// Treat e-mail addresses from this provider as verified (default
+    /// false). LDAP and SAML have no standard "verified" flag, so
+    /// `link_by_email` only works for them when this is on. OIDC uses the
+    /// `email_verified` claim; this setting also accepts addresses from IdPs
+    /// that omit the claim.
+    #[serde(default)]
+    pub trust_email: bool,
+}
+
+impl Default for Mapping {
+    fn default() -> Self {
+        Self {
+            username: None,
+            email: None,
+            display_name: None,
+            groups: None,
+            admin_groups: Vec::new(),
+            auto_create: true,
+            link_by_email: false,
+            trust_email: false,
+        }
+    }
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Lower-case a DN and drop spaces around `,` and `=`, so equivalent
+/// spellings compare equal.
+fn normalize_dn(dn: &str) -> String {
+    dn.split(',')
+        .map(|rdn| rdn.split('=').map(str::trim).collect::<Vec<_>>().join("="))
+        .collect::<Vec<_>>()
+        .join(",")
+        .to_lowercase()
 }
 
 impl Mapping {
@@ -134,8 +167,12 @@ impl Mapping {
         }
         Some(groups.iter().any(|g| {
             self.admin_groups.iter().any(|a| {
-                a.eq_ignore_ascii_case(g)
-                    || ldap::dn_first_value(g).is_some_and(|cn| a.eq_ignore_ascii_case(cn))
+                if a.contains('=') {
+                    normalize_dn(a) == normalize_dn(g)
+                } else {
+                    a.eq_ignore_ascii_case(g)
+                        || ldap::dn_first_value(g).is_some_and(|cn| a.eq_ignore_ascii_case(cn))
+                }
             })
         }))
     }
@@ -182,6 +219,97 @@ impl ProviderConfig {
 
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or_default()
+    }
+
+    /// The fields that decide where (and as whom) this kind's secret is
+    /// sent, and the secret's name. If any of them changes, the secret must
+    /// be re-entered: otherwise an administrator could point the provider at
+    /// their own server and harvest a write-only secret through `/test` or a
+    /// login.
+    fn secret_destination(&self) -> (&'static str, Vec<(&'static str, String)>) {
+        match self {
+            Self::Ldap(c) => (
+                ldap::BIND_PASSWORD,
+                vec![
+                    ("url", c.url.clone()),
+                    ("starttls", c.starttls.to_string()),
+                    (
+                        "ca_certificate",
+                        c.ca_certificate.clone().unwrap_or_default(),
+                    ),
+                    ("bind_dn", c.bind_dn.clone().unwrap_or_default()),
+                ],
+            ),
+            Self::Oidc(c) => (
+                oidc::CLIENT_SECRET,
+                vec![
+                    ("issuer_url", c.issuer_url.clone()),
+                    ("client_id", c.client_id.clone()),
+                ],
+            ),
+            Self::Saml(c) => (
+                saml::SP_PRIVATE_KEY,
+                vec![
+                    ("idp_entity_id", c.idp_entity_id.clone()),
+                    ("idp_sso_url", c.idp_sso_url.clone()),
+                ],
+            ),
+        }
+    }
+
+    /// Changes from `self` to `new` that require re-entering the secret:
+    /// `(secret name, changed fields)`, or `None` if nothing relevant changed.
+    pub fn secret_rebind(&self, new: &Self) -> Option<(&'static str, Vec<&'static str>)> {
+        let (name, old) = self.secret_destination();
+        let (_, new) = new.secret_destination();
+        let changed: Vec<&'static str> = old
+            .iter()
+            .zip(&new)
+            .filter(|((_, a), (_, b))| a != b)
+            .map(|((k, _), _)| *k)
+            .collect();
+        (!changed.is_empty()).then_some((name, changed))
+    }
+
+    /// Audit-friendly description of a configuration change: the changed
+    /// keys (`mapping.*` flattened) with their new values; certificates are
+    /// recorded as SHA-256 fingerprints.
+    pub fn audit_diff(&self, new: &Self) -> serde_json::Value {
+        fn flatten(v: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+            let mut out = BTreeMap::new();
+            if let Some(obj) = v.as_object() {
+                for (k, v) in obj {
+                    match v.as_object() {
+                        Some(inner) => {
+                            for (ik, iv) in inner {
+                                out.insert(format!("{k}.{ik}"), iv.clone());
+                            }
+                        }
+                        None => {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+        let (old, new) = (flatten(&self.to_json()), flatten(&new.to_json()));
+        let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+        let changes: serde_json::Map<String, serde_json::Value> = keys
+            .into_iter()
+            .filter(|k| old.get(*k) != new.get(*k))
+            .map(|k| {
+                let v = new.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                let v = match v.as_str() {
+                    Some(pem) if k.ends_with("certificate") => {
+                        serde_json::json!({ "sha256": certificate_fingerprints(pem) })
+                    }
+                    _ => v,
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        serde_json::Value::Object(changes)
     }
 }
 
@@ -439,6 +567,37 @@ pub fn pem_certificates(
     Ok(certs)
 }
 
+/// SHA-256 fingerprints (`AB:CD:…`) of PEM certificates, for audit logs.
+pub fn certificate_fingerprints(pem: &str) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    pem_certificates(pem)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            Sha256::digest(c.as_ref())
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .collect()
+}
+
+/// The one outbound HTTP client for identity providers (OIDC discovery,
+/// token exchange, SAML reachability checks). It never follows redirects,
+/// which would open it to SSRF, and times out after 10 seconds.
+pub fn http_client() -> &'static openidconnect::reqwest::Client {
+    use openidconnect::reqwest;
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("static reqwest client configuration is valid")
+    });
+    &CLIENT
+}
+
 /// Case-insensitive de-duplication helper for multi-valued attributes.
 pub fn dedup(values: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -481,6 +640,20 @@ mod tests {
             Some(true)
         );
         assert_eq!(m.grants_admin(&["/oxiadmins".into()]), Some(false));
+        // A DN entry matches only that exact DN, not any group with that CN.
+        let dn = Mapping {
+            admin_groups: vec!["CN=OxiAdmins, OU=Groups,DC=example,DC=org".into()],
+            ..Mapping::default()
+        };
+        assert_eq!(
+            dn.grants_admin(&["cn=oxiadmins,ou=groups,dc=example,dc=org".into()]),
+            Some(true)
+        );
+        assert_eq!(
+            dn.grants_admin(&["cn=oxiadmins,ou=evil,dc=example,dc=org".into()]),
+            Some(false)
+        );
+        assert_eq!(dn.grants_admin(&["oxiadmins".into()]), Some(false));
         assert_eq!(m.grants_admin(&["users".into()]), Some(false));
         assert_eq!(m.grants_admin(&[]), Some(false));
         assert_eq!(Mapping::default().grants_admin(&["x".into()]), None);
@@ -490,6 +663,11 @@ mod tests {
     fn mapping_rejects_unknown_fields_and_defaults_auto_create() {
         let m: Mapping = serde_json::from_str("{}").unwrap();
         assert!(m.auto_create);
+        assert!(
+            Mapping::default().auto_create,
+            "an omitted mapping keeps auto_create"
+        );
+        assert!(!Mapping::default().trust_email);
         assert!(!m.link_by_email);
         assert!(serde_json::from_str::<Mapping>(r#"{"usrname":"x"}"#).is_err());
     }

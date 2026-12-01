@@ -72,14 +72,34 @@ pub fn external_id(provider_id: Uuid, subject: &str) -> String {
 
 /// Find, link or create the user for `ident`, updating synced attributes
 /// (display name, e-mail, admin flag) inside `tx`. Writes audit entries.
+///
+/// Two first logins of the same person can race; the loser's insert is a
+/// no-op (`ON CONFLICT DO NOTHING` waits for the winner to commit), and the
+/// next round finds the winner's row instead of failing with a 409.
 pub async fn resolve_user(
     tx: &mut Transaction<'_, Postgres>,
     provider: &Provider,
     ident: &ExternalIdentity,
 ) -> Result<Resolved, sqlx::Error> {
+    for _ in 0..3 {
+        if let Some(resolved) = resolve_once(tx, provider, ident).await? {
+            return Ok(resolved);
+        }
+    }
+    Err(sqlx::Error::Protocol(
+        "could not provision the user after repeated concurrent conflicts".into(),
+    ))
+}
+
+/// One attempt of [`resolve_user`]; `None` means a concurrent insert won.
+async fn resolve_once(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &Provider,
+    ident: &ExternalIdentity,
+) -> Result<Option<Resolved>, sqlx::Error> {
     let subject = ident.subject.trim();
     if subject.is_empty() {
-        return Ok(Err(LoginError::MissingSubject));
+        return Ok(Some(Err(LoginError::MissingSubject)));
     }
     let source = provider.kind.as_str();
     let ext_id = external_id(provider.id, subject);
@@ -118,10 +138,12 @@ pub async fn resolve_user(
             Some(existing)
                 if mapping.link_by_email
                     && ident.email_verified
-                    && existing.auth_source == "local" =>
+                    && existing.auth_source == "local"
+                    // Administrator accounts are never taken over automatically.
+                    && !existing.is_admin =>
             {
                 if !existing.is_active {
-                    return Ok(Err(LoginError::Inactive));
+                    return Ok(Some(Err(LoginError::Inactive)));
                 }
                 sqlx::query(
                     "UPDATE users SET auth_source = $2, external_id = $3, updated_at = now() WHERE id = $1",
@@ -134,20 +156,23 @@ pub async fn resolve_user(
                 audit_sso(tx, existing.id, "user.sso_linked", provider, subject).await?;
                 existing
             }
-            Some(_) => return Ok(Err(LoginError::EmailConflict)),
-            None if !mapping.auto_create => return Ok(Err(LoginError::NotProvisioned)),
+            Some(_) => return Ok(Some(Err(LoginError::EmailConflict))),
+            None if !mapping.auto_create => return Ok(Some(Err(LoginError::NotProvisioned))),
             None => {
-                let id = create_user(tx, provider, ident, &ext_id, email, wants_admin).await?;
-                return Ok(Ok(id));
+                return Ok(
+                    create_user(tx, provider, ident, &ext_id, email, wants_admin)
+                        .await?
+                        .map(Ok),
+                );
             }
         }
     };
 
     if !user.is_active {
-        return Ok(Err(LoginError::Inactive));
+        return Ok(Some(Err(LoginError::Inactive)));
     }
     sync_attributes(tx, &user, provider, ident, email, wants_admin).await?;
-    Ok(Ok(user.id))
+    Ok(Some(Ok(user.id)))
 }
 
 async fn create_user(
@@ -157,7 +182,7 @@ async fn create_user(
     ext_id: &str,
     email: Option<&str>,
     wants_admin: Option<bool>,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     let base = username_candidate(ident);
     let username = unique_username(tx, &base).await?;
     let display_name = ident
@@ -169,9 +194,9 @@ async fn create_user(
         .to_owned();
     let id = Uuid::now_v7();
     let is_admin = wants_admin.unwrap_or(false);
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO users (id, username, email, display_name, auth_source, external_id, is_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(&username)
@@ -181,7 +206,11 @@ async fn create_user(
     .bind(ext_id)
     .bind(is_admin)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(None);
+    }
     audit::record(
         &mut **tx,
         Entry {
@@ -199,7 +228,7 @@ async fn create_user(
         },
     )
     .await?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 async fn sync_attributes(

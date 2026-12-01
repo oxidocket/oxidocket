@@ -25,7 +25,6 @@ use openidconnect::{
         CoreResponseType, CoreRevocableToken, CoreRevocationErrorResponse,
         CoreTokenIntrospectionResponse, CoreTokenType,
     },
-    reqwest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,7 +35,8 @@ use super::{Errors, ExternalIdentity, Mapping, dedup};
 
 pub const CLIENT_SECRET: &str = "client_secret";
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Failed discoveries are remembered briefly so a down IdP is not hammered.
+const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 
 /// OpenID Connect provider settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -48,12 +48,33 @@ pub struct OidcConfig {
     /// Scopes to request (default `openid email profile`; `openid` is always sent).
     #[serde(default = "default_scopes")]
     pub scopes: Vec<String>,
+    /// ID-token signature algorithms accepted (JOSE names). Default: the
+    /// asymmetric RSA, RSA-PSS, ECDSA and EdDSA algorithms. Listing an HMAC
+    /// algorithm (`HS256`, keyed with the client secret) is an explicit opt-in;
+    /// `none` is never accepted.
+    #[serde(default = "default_algs")]
+    pub id_token_signing_algs: Vec<String>,
     #[serde(default)]
     pub mapping: Mapping,
 }
 
 fn default_scopes() -> Vec<String> {
     vec!["openid".into(), "email".into(), "profile".into()]
+}
+
+fn default_algs() -> Vec<String> {
+    [
+        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn parse_alg(name: &str) -> Option<CoreJwsSigningAlgorithm> {
+    match serde_json::from_value(Value::String(name.to_owned())) {
+        Ok(CoreJwsSigningAlgorithm::None) | Err(_) => None,
+        Ok(alg) => Some(alg),
+    }
 }
 
 impl OidcConfig {
@@ -64,6 +85,7 @@ impl OidcConfig {
                 .with_defaults(Some("preferred_username"), "email", "name", None);
         self.issuer_url = self.issuer_url.trim().to_owned();
         self.scopes = dedup(std::mem::take(&mut self.scopes));
+        self.id_token_signing_algs = dedup(std::mem::take(&mut self.id_token_signing_algs));
         if !self.scopes.iter().any(|s| s == "openid") {
             self.scopes.insert(0, "openid".into());
         }
@@ -79,6 +101,20 @@ impl OidcConfig {
             .any(|s| s.chars().any(|c| c.is_whitespace() || c.is_control()))
         {
             e.add("scopes", "scopes must not contain whitespace");
+        }
+        if self.id_token_signing_algs.is_empty() {
+            e.add(
+                "id_token_signing_algs",
+                "at least one algorithm is required",
+            );
+        }
+        for alg in &self.id_token_signing_algs {
+            if parse_alg(alg).is_none() {
+                e.add(
+                    "id_token_signing_algs",
+                    format!("unsupported algorithm {alg:?}"),
+                );
+            }
         }
     }
 }
@@ -127,19 +163,8 @@ pub enum OidcError {
     Config(String),
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::ClientBuilder::new()
-            // Following redirects would open the client to SSRF.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .expect("static reqwest client configuration is valid")
-    });
-    &CLIENT
-}
-
-type Cache = Mutex<HashMap<Uuid, (Instant, DateTime<Utc>, CoreProviderMetadata)>>;
+type Discovered = Result<CoreProviderMetadata, String>;
+type Cache = Mutex<HashMap<Uuid, (Instant, DateTime<Utc>, Discovered)>>;
 static DISCOVERY: LazyLock<Cache> = LazyLock::new(Cache::default);
 
 /// Drop the cached discovery document (after failures, or config changes).
@@ -154,21 +179,26 @@ async fn metadata(
 ) -> Result<CoreProviderMetadata, OidcError> {
     if let Some((at, v, m)) = DISCOVERY.lock().expect("cache lock").get(&provider_id)
         && *v == version
-        && at.elapsed() < DISCOVERY_TTL
+        && at.elapsed()
+            < if m.is_ok() {
+                DISCOVERY_TTL
+            } else {
+                NEGATIVE_TTL
+            }
     {
-        return Ok(m.clone());
+        return m.clone().map_err(OidcError::Discovery);
     }
     let issuer =
         IssuerUrl::new(config.issuer_url.clone()).map_err(|e| OidcError::Config(e.to_string()))?;
     // The crate checks that the document's `issuer` equals the configured one.
-    let m = CoreProviderMetadata::discover_async(issuer, http_client())
+    let m = CoreProviderMetadata::discover_async(issuer, super::http_client())
         .await
-        .map_err(|e| OidcError::Discovery(error_chain(&e)))?;
+        .map_err(|e| error_chain(&e));
     DISCOVERY
         .lock()
         .expect("cache lock")
         .insert(provider_id, (Instant::now(), version, m.clone()));
-    Ok(m)
+    m.map_err(OidcError::Discovery)
 }
 
 fn error_chain(e: &dyn std::error::Error) -> String {
@@ -194,6 +224,7 @@ pub struct Authorization {
 pub struct Oidc {
     client: OidcClient,
     scopes: Vec<String>,
+    algs: Vec<CoreJwsSigningAlgorithm>,
 }
 
 impl Oidc {
@@ -218,6 +249,11 @@ impl Oidc {
         Ok(Self {
             client,
             scopes: config.scopes.clone(),
+            algs: config
+                .id_token_signing_algs
+                .iter()
+                .filter_map(|a| parse_alg(a))
+                .collect(),
         })
     }
 
@@ -256,14 +292,20 @@ impl Oidc {
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|e| OidcError::Config(e.to_string()))?
             .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier))
-            .request_async(http_client())
+            .request_async(super::http_client())
             .await
             .map_err(|e| OidcError::Exchange(error_chain(&e)))?;
         let id_token = response
             .id_token()
             .ok_or_else(|| OidcError::InvalidToken("the token response has no id_token".into()))?;
         let claims = id_token
-            .claims(&self.client.id_token_verifier(), &Nonce::new(nonce))
+            .claims(
+                &self
+                    .client
+                    .id_token_verifier()
+                    .set_allowed_algs(self.algs.iter().cloned()),
+                &Nonce::new(nonce),
+            )
             .map_err(|e| OidcError::InvalidToken(error_chain(&e)))?;
         serde_json::to_value(claims).map_err(|e| OidcError::InvalidToken(e.to_string()))
     }
@@ -307,7 +349,8 @@ pub fn identity(claims: &Value, mapping: &Mapping) -> ExternalIdentity {
         subject: claim_str(claims, Some("sub")).unwrap_or_default(),
         username: claim_str(claims, mapping.username.as_deref()),
         email: claim_str(claims, mapping.email.as_deref()),
-        email_verified: claims.get("email_verified").and_then(Value::as_bool) == Some(true),
+        email_verified: mapping.trust_email
+            || claims.get("email_verified").and_then(Value::as_bool) == Some(true),
         display_name: claim_str(claims, mapping.display_name.as_deref()),
         groups: dedup(claim_list(claims, mapping.groups.as_deref())),
     }
@@ -318,7 +361,7 @@ pub async fn test_connection(provider_id: Uuid, config: &OidcConfig) -> Result<S
     forget(provider_id);
     let issuer =
         IssuerUrl::new(config.issuer_url.clone()).map_err(|e| OidcError::Config(e.to_string()))?;
-    let m = CoreProviderMetadata::discover_async(issuer, http_client())
+    let m = CoreProviderMetadata::discover_async(issuer, super::http_client())
         .await
         .map_err(|e| OidcError::Discovery(error_chain(&e)))?;
     let keys = m.jwks().keys().len();
@@ -395,16 +438,39 @@ mod tests {
         let mut e = Errors::default();
         c.validate(&mut e);
         assert!(e.0.is_empty());
+        let algs: Vec<_> = c
+            .id_token_signing_algs
+            .iter()
+            .map(|a| parse_alg(a).unwrap())
+            .collect();
+        assert!(algs.contains(&CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256));
+        assert!(
+            !algs.contains(&CoreJwsSigningAlgorithm::HmacSha256),
+            "symmetric algorithms are opt-in"
+        );
 
-        let mut bad = c;
+        let mut bad = c.clone();
         bad.issuer_url = "ftp://x".into();
         bad.client_id = " ".into();
         bad.scopes.push("a b".into());
+        bad.id_token_signing_algs = vec!["none".into(), "XX999".into()];
         let mut e = Errors::default();
         bad.validate(&mut e);
         assert_eq!(
             e.0.into_keys().collect::<Vec<_>>(),
-            ["config.client_id", "config.issuer_url", "config.scopes"]
+            [
+                "config.client_id",
+                "config.id_token_signing_algs",
+                "config.issuer_url",
+                "config.scopes"
+            ]
         );
+
+        // An explicit HMAC opt-in is honoured.
+        let mut hs = c;
+        hs.id_token_signing_algs = vec!["HS256".into()];
+        let mut e = Errors::default();
+        hs.validate(&mut e);
+        assert!(e.0.is_empty());
     }
 }

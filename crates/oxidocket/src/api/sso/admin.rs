@@ -254,6 +254,52 @@ fn merge_secrets(
     }
 }
 
+/// Secrets the request must re-enter (a string) or clear (`null`):
+/// * the kind's secret when the fields that decide where it is sent change
+///   (`url`, `bind_dn`, `issuer_url`, `client_id`, `idp_sso_url`, ...), so an
+///   administrator cannot redirect a stored secret to a server they control;
+/// * every stored secret, when the stored ones can no longer be decrypted
+///   (lost or rotated `OXIDOCKET_SECRET_KEY`).
+fn require_resupplied_secrets(
+    state: &AppState,
+    current: &Provider,
+    new_config: &ProviderConfig,
+    changes: &BTreeMap<String, Option<String>>,
+) -> ApiResult<()> {
+    let mut errors = BTreeMap::<String, Vec<String>>::new();
+    if let Some((secret, fields)) = current.config.secret_rebind(new_config)
+        && current.secret_names.iter().any(|n| n == secret)
+        && !changes.contains_key(secret)
+    {
+        errors
+            .entry(format!("secrets.{secret}"))
+            .or_default()
+            .push(format!(
+                "must be re-entered because {} changed",
+                fields.join(", ")
+            ));
+    }
+    if let Err(e) = current.secrets(&state.config) {
+        tracing::warn!(provider = %current.id, error = %e, "stored provider secrets are unreadable");
+        for name in current
+            .secret_names
+            .iter()
+            .filter(|n| !changes.contains_key(*n))
+        {
+            errors.entry(format!("secrets.{name}")).or_default().push(
+                "the stored value cannot be decrypted (was OXIDOCKET_SECRET_KEY changed?); \
+                 re-enter it, or send null to clear it"
+                    .into(),
+            );
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::Validation(errors))
+    }
+}
+
 async fn load(state: &AppState, id: Uuid) -> ApiResult<Provider> {
     sso::get_provider(&state.db, id)
         .await?
@@ -343,7 +389,7 @@ async fn create_provider(
 #[utoipa::path(
     get, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "getAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 200, body = AuthProvider), (status = 403, body = Problem), (status = 404, body = Problem))
+    responses((status = 200, body = AuthProvider), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn get_provider(
     State(state): State<AppState>,
@@ -362,7 +408,7 @@ async fn get_provider(
     params(("id" = Uuid, Path, description = "Provider id")),
     request_body = UpdateAuthProvider,
     responses(
-        (status = 200, body = AuthProvider), (status = 403, body = Problem),
+        (status = 200, body = AuthProvider), (status = 401, body = Problem), (status = 403, body = Problem),
         (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem)
     )
 )]
@@ -384,7 +430,11 @@ async fn update_provider(
         check_secret_names(current.kind, &body.secrets),
     )?;
     let secrets_changed: Vec<String> = body.secrets.keys().cloned().collect();
-    let existing = current.secrets(&state.config)?;
+    require_resupplied_secrets(&state, &current, &config, &body.secrets)?;
+    // Secrets sealed under a lost or rotated key cannot be opened. Start from
+    // an empty set instead of failing forever; the check above made sure
+    // every such secret is re-entered (or explicitly cleared) in this request.
+    let existing = current.secrets(&state.config).unwrap_or_default();
     let secrets = merge_secrets(&config, existing, body.secrets)?;
     let sealed = Provider::seal_secrets(&state.config, id, &secrets)?;
     let names: Vec<&String> = secrets.keys().collect();
@@ -418,7 +468,7 @@ async fn update_provider(
                 "name": name,
                 "enabled": body.enabled,
                 "position": body.position,
-                "config_changed": config != current.config,
+                "config_changes": current.config.audit_diff(&config),
                 "secrets_changed": secrets_changed,
             }),
         },
@@ -437,7 +487,7 @@ async fn update_provider(
 #[utoipa::path(
     delete, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "deleteAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
+    responses((status = 204), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem))
 )]
 async fn delete_provider(
     State(state): State<AppState>,
@@ -497,7 +547,7 @@ async fn ensure_a_way_to_sign_in(
 #[utoipa::path(
     post, path = "/admin/auth-providers/{id}/test", tag = TAG, operation_id = "testAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
-    responses((status = 200, body = TestResult), (status = 403, body = Problem), (status = 404, body = Problem))
+    responses((status = 200, body = TestResult), (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem))
 )]
 async fn test_provider(
     State(state): State<AppState>,
@@ -505,7 +555,12 @@ async fn test_provider(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<TestResult>> {
     let p = load(&state, id).await?;
-    let secrets = p.secrets(&state.config)?;
+    let Ok(secrets) = p.secrets(&state.config) else {
+        return Ok(Json(TestResult {
+            ok: false,
+            message: "stored secrets cannot be decrypted (was OXIDOCKET_SECRET_KEY changed?); re-enter them".into(),
+        }));
+    };
     let outcome = match &p.config {
         ProviderConfig::Ldap(c) => {
             ldap::test_connection(c, secrets.get(BIND_PASSWORD).map(String::as_str))
@@ -543,7 +598,7 @@ async fn settings(state: &AppState) -> ApiResult<AuthSettings> {
 /// Get instance-wide login settings.
 #[utoipa::path(
     get, path = "/admin/auth-settings", tag = TAG, operation_id = "getAuthSettings",
-    responses((status = 200, body = AuthSettings), (status = 403, body = Problem))
+    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem))
 )]
 async fn get_settings(
     State(state): State<AppState>,
@@ -558,7 +613,7 @@ async fn get_settings(
 #[utoipa::path(
     patch, path = "/admin/auth-settings", tag = TAG, operation_id = "updateAuthSettings",
     request_body = UpdateAuthSettings,
-    responses((status = 200, body = AuthSettings), (status = 403, body = Problem), (status = 409, body = Problem))
+    responses((status = 200, body = AuthSettings), (status = 401, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem))
 )]
 async fn update_settings(
     State(state): State<AppState>,

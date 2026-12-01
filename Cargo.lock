@@ -2179,6 +2179,7 @@ dependencies = [
  "openidconnect",
  "openssl",
  "oxidocket",
+ "quick-xml",
  "rand 0.10.4",
  "rustls",
  "samael",
