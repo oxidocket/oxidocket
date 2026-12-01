@@ -2,7 +2,7 @@
 // returns a structured `wip_warning`. People hear about it once per column
 // per browser session (with Undo); after that the column header shows it.
 
-import { cellOf } from './model.js';
+import { cellKey, cellOf } from './model.js';
 
 const KEY = 'oxidocket.board.wipWarned';
 
@@ -36,10 +36,40 @@ export function createWipNotices(storage = globalThis.sessionStorage) {
   };
 }
 
+/**
+ * What Undo may replay: cards still in the cell the move put them in
+ * (`after`, from undoTargets right after the move). A card someone else has
+ * moved since is skipped (its key is listed), so Undo never overwrites
+ * their move.
+ */
+export function planUndo(model, back, after) {
+  const placed = new Map(after.map((a) => [a.ids[0], a.target]));
+  const replay = [];
+  const skipped = [];
+  for (const b of back) {
+    const id = b.ids[0];
+    const now = cellOf(model, id);
+    const was = placed.get(id);
+    if (now && was && now.col === was.col && now.lane === was.lane) replay.push(b);
+    else skipped.push(b.key);
+  }
+  return { replay, skipped };
+}
+
+/** "UXB-11 was moved by someone else, so it wasn't undone." */
+export function undoSkippedText(keys) {
+  const one = keys.length === 1;
+  return `${keys.join(', ')} ${one ? 'was' : 'were'} moved by someone else, so ${one ? "it wasn't" : "they weren't"} undone.`;
+}
+
 /** Where each card is now, as drop targets that put it back (for Undo). */
 export function undoTargets(model, ids) {
   return ids
     .map((id) => ({ id, at: cellOf(model, id) }))
     .filter((x) => x.at)
-    .map(({ id, at }) => ({ ids: [id], target: { col: at.col, lane: at.lane, index: at.index } }));
+    .map(({ id, at }) => ({
+      ids: [id],
+      key: model.cells.get(cellKey(at.col, at.lane)).cards[at.index].key,
+      target: { col: at.col, lane: at.lane, index: at.index },
+    }));
 }

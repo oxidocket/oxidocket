@@ -3,7 +3,7 @@
 import { flushSync } from 'svelte';
 import { describe, expect, it } from 'vitest';
 import { contextCommands, registerCommands } from './registry.svelte.js';
-import { mountScreens } from './registryHarness.svelte.js';
+import { mountScreens, mountTwo } from './registryHarness.svelte.js';
 
 const ids = () => contextCommands().map((c) => c.id);
 
@@ -19,6 +19,18 @@ describe('command registry', () => {
     route.tab = 'reports';
     flushSync();
     expect(ids().sort()).toEqual(['board-density', 'route-reports']);
+    stop();
+    flushSync();
+    expect(ids()).toEqual([]);
+  });
+
+  it('keeps both screens current when both re-register in the same flush', () => {
+    const { s, stop } = mountTwo(registerCommands);
+    flushSync();
+    expect(ids().sort()).toEqual(['board-0', 'route-0']);
+    s.n = 1;
+    flushSync();
+    expect(ids().sort()).toEqual(['board-1', 'route-1']);
     stop();
     flushSync();
     expect(ids()).toEqual([]);

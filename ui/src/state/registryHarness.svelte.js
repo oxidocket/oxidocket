@@ -10,3 +10,13 @@ export function mountScreens() {
   });
   return { route, stop };
 }
+
+/** Two screens that both re-register in the same flush (the validator's case). */
+export function mountTwo(register) {
+  const s = $state({ n: 0 });
+  const stop = $effect.root(() => {
+    $effect(() => register([{ id: `route-${s.n}`, title: 'Route', group: 'Board' }]));
+    $effect(() => register([{ id: `board-${s.n}`, title: 'Board', group: 'Board' }]));
+  });
+  return { s, stop };
+}

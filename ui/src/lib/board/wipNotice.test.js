@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { fromView } from './model.js';
-import { createWipNotices, undoTargets, wipNoticeText } from './wipNotice.js';
+import { cellKey, placeCard, removeCard } from './model.js';
+import { createWipNotices, planUndo, undoSkippedText, undoTargets, wipNoticeText } from './wipNotice.js';
 
 const card = (key) => ({ id: `id-${key}`, key, summary: key, type_id: 't', status_id: 's', priority: 'medium', assignee_id: null, estimate: 1, parent_id: null, labels: [], rank: key, sprint_id: null });
 
@@ -63,10 +64,35 @@ describe('soft WIP notices', () => {
     expect(notices.take(warning)).toBeNull();
   });
 
+  it('undoes only cards that are still where the move put them', () => {
+    const before = model();
+    const back = undoTargets(before, ['id-B', 'id-C']);
+    // The move: B and C into In Progress.
+    let moved = before;
+    for (const id of ['id-B', 'id-C']) {
+      const card = moved.cells.get(cellKey('c1', 'all')).cards.find((c) => c.id === id);
+      moved = placeCard(removeCard(moved, id), card, { col: 'c2', lane: 'all', index: 0 });
+    }
+    const after = undoTargets(moved, ['id-B', 'id-C']);
+    // Meanwhile someone else moves C back to To Do.
+    const card = moved.cells.get(cellKey('c2', 'all')).cards.find((c) => c.id === 'id-C');
+    const now = placeCard(removeCard(moved, 'id-C'), card, { col: 'c1', lane: 'all', index: 0 });
+    const plan = planUndo(now, back, after);
+    expect(plan.replay).toEqual([{ ids: ['id-B'], key: 'B', target: { col: 'c1', lane: 'all', index: 1 } }]);
+    expect(plan.skipped).toEqual(['C']);
+    // Nothing changed meanwhile: everything is undone.
+    expect(planUndo(moved, back, after).skipped).toEqual([]);
+  });
+
+  it('says which cards Undo left alone', () => {
+    expect(undoSkippedText(['UXB-11'])).toBe("UXB-11 was moved by someone else, so it wasn't undone.");
+    expect(undoSkippedText(['UXB-11', 'UXB-12'])).toBe("UXB-11, UXB-12 were moved by someone else, so they weren't undone.");
+  });
+
   it('knows where cards came from, for Undo', () => {
     expect(undoTargets(model(), ['id-B', 'id-D', 'id-X'])).toEqual([
-      { ids: ['id-B'], target: { col: 'c1', lane: 'all', index: 1 } },
-      { ids: ['id-D'], target: { col: 'c2', lane: 'all', index: 0 } },
+      { ids: ['id-B'], key: 'B', target: { col: 'c1', lane: 'all', index: 1 } },
+      { ids: ['id-D'], key: 'D', target: { col: 'c2', lane: 'all', index: 0 } },
     ]);
   });
 });

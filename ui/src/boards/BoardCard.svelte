@@ -6,6 +6,7 @@
   import PriorityIcon from '../issues/PriorityIcon.svelte';
   import TypeIcon from '../issues/TypeIcon.svelte';
   import { tooltip } from '../lib/tooltip.js';
+  import { countWrapped } from '../lib/board/chips.js';
 
   /**
    * @type {{ card: any, lookups: any, density: 'comfortable'|'compact', selected?: boolean, open?: boolean,
@@ -14,6 +15,8 @@
    */
   let { card, lookups, density, selected = false, open = false, flash = false, lifted = false, ghost = false, fixed = false, tabindex = -1, describedby, movable = true, onopen, onkeydown, onfocus } = $props();
 
+  /** Label chips that didn't fit (shown as "+N"). */
+  let hidden = $state(0);
   const type = $derived(lookups.types?.[card.type_id] ?? { name: 'Issue', icon: 'ticket', color: 'var(--text-muted)' });
   const user = $derived(card.assignee_id ? (lookups.users?.[card.assignee_id] ?? { id: card.assignee_id, display_name: 'Someone' }) : null);
   const parent = $derived(card.parent_id ? lookups.parents?.[card.parent_id] : null);
@@ -59,11 +62,12 @@
       <TypeIcon {type} size={14} />
       <span class="key mono">{card.key}</span>
       <PriorityIcon priority={card.priority} size={14} />
-      <!-- Whole chips only: ones that don't fit wrap out of sight (the tooltip and the card's name list every label). -->
-      <span class="tags" {@attach tooltip(card.labels.length ? `Labels: ${card.labels.join(', ')}` : '')}>
-        {#if parent}<span class="chip parent" {@attach tooltip(`${parent.key} ${parent.summary}`)}>{parent.key}</span>{/if}
-        {#each card.labels as l (l)}<span class="chip">{l}</span>{/each}
+      <!-- Whole chips only: ones that don't fit wrap out of sight and "+N" says how many (the tooltip and the card's name list every label). -->
+      <span class="tags" {@attach tooltip(card.labels.length ? `Labels: ${card.labels.join(', ')}` : '')} {@attach countWrapped((n) => (hidden = n))}>
+        {#if parent}<span class="chip parent" data-label {@attach tooltip(`${parent.key} ${parent.summary}`)}>{parent.key}</span>{/if}
+        {#each card.labels as l (l)}<span class="chip" data-label>{l}</span>{/each}
       </span>
+      {#if hidden}<span class="chip more" aria-hidden="true">+{hidden}</span>{/if}
       {#if card.estimate != null}<span class="points" title="Story points">{card.estimate}</span>{/if}
       {#if user}<Avatar {user} size={22} decorative />{/if}
     </span>
@@ -198,6 +202,9 @@
     color: var(--text-muted);
     font-size: 11px;
     line-height: 16px;
+  }
+  .chip.more {
+    color: var(--text);
   }
   .chip.parent {
     font-family: var(--font-mono);

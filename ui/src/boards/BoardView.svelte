@@ -18,7 +18,7 @@
   import { createBoardStore, viewCache } from '../lib/board/store.js';
   import { allowedColumns, cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
   import { describeDrop } from '../lib/board/keyboardDrag.js';
-  import { createWipNotices, undoTargets } from '../lib/board/wipNotice.js';
+  import { createWipNotices, planUndo, undoSkippedText, undoTargets } from '../lib/board/wipNotice.js';
   import { matchesQuick, parseQuick } from '../lib/board/quickFilters.js';
   import { useVirtual } from '../lib/board/virtual.js';
   import { formatCount, formatPoints } from '../lib/format.js';
@@ -26,7 +26,7 @@
   import { live } from '../state/live.svelte.js';
   import { nav } from '../state/nav.svelte.js';
   import { session } from '../state/session.svelte.js';
-  import { toast } from '../state/toasts.svelte.js';
+  import { dismiss, toast, toasts } from '../state/toasts.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { density, ROW_HEIGHT } from './density.svelte.js';
@@ -125,13 +125,34 @@
     } else if (r.moved.length) {
       surface.say(`Moved ${names.length > 1 ? `${names.length} cards` : names[0]} to ${describeDrop(snap.model, { ids, target })}.`);
       const notice = wipNotices.take(r.wipWarning);
-      if (notice) toast.info(notice, { action: { label: 'Undo', run: () => undo(back) } });
+      if (notice) {
+        const move = { back, after: undoTargets(snap.model, ids), toast: 0 };
+        move.toast = toast.info(`${notice}. Press Z to undo.`, { action: { label: 'Undo', run: () => undo(move) } });
+        undoable = move;
+      }
     }
   }
 
-  /** Put moved cards back where they were (Undo on a WIP notice). */
-  async function undo(back) {
-    for (const b of back) await run(b.ids, b.target, {});
+  /** The last move whose notice (with Undo) is showing: `z` undoes it. */
+  let undoable = $state.raw(null);
+  const canUndo = $derived(!!undoable && toasts.items.some((t) => t.id === undoable.toast));
+
+  /**
+   * Put moved cards back where they were. A card someone else has moved
+   * since stays where they put it: Undo never overwrites their move.
+   */
+  async function undo(move) {
+    if (undoable === move) undoable = null;
+    dismiss(move.toast);
+    const { replay, skipped } = planUndo(snap.model, move.back, move.after);
+    for (const b of replay) await run(b.ids, b.target, {});
+    if (skipped.length) {
+      const text = undoSkippedText(skipped);
+      toast.info(text);
+      surface.say(text);
+    } else if (replay.length) {
+      surface.say(`Undone: ${replay.map((b) => b.key).join(', ')} moved back.`);
+    }
   }
 
   async function override() {
@@ -142,6 +163,7 @@
 
   $effect(() =>
     registerCommands([
+      ...(canUndo ? [{ id: 'board-undo', title: 'Undo the last move', group: 'Board', keys: 'z', icon: 'history', keywords: 'revert back', run: () => undoable && undo(undoable) }] : []),
       { id: 'board-select-clear', title: 'Clear card selection', group: 'Board', palette: !!surface.selection.size, keywords: 'deselect', run: surface.clearSelection },
       // Documented in the ? overlay; the cards handle these keys themselves. Moving keys only for people who can move cards.
       { id: 'board-arrows', title: canMove ? 'Move between cards, or move a picked-up card' : 'Move between cards', group: 'Board', keys: 'arrowdown', palette: false, bind: false, run: () => {} },
