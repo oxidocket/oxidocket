@@ -332,6 +332,11 @@ and run:
   Verified: the crate builds in `rust:1-slim-trixie` (arm64, libxmlsec1 1.2.41) and
   the SAML unit tests (valid, unsigned, tampered, foreign key, SHA-1, wrapping,
   audience, destination, time) pass there as well as on macOS (libxmlsec1 1.3.13).
+  The release image (`deploy/Containerfile`) installs these packages; it is
+  about 127 MB. Verified by building it with podman and running it read-only
+  as an arbitrary UID: SAML metadata is served, and an unsigned response
+  posted to the ACS is rejected by libxmlsec1 ("must be signed"). The SSO
+  unit tests also pass inside the build stage.
 * **macOS:** `brew install libxmlsec1`. `.cargo/config.toml` puts
   Homebrew's libxml2 first on the macOS link path. Without that, the binary
   links the SDK's older `/usr/lib/libxml2` next to the Homebrew one that
