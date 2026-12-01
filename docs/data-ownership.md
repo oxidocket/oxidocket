@@ -227,11 +227,16 @@ exception: they are converted in memory, which is why their limit is lower.
 
 Guidance:
 
-- **Memory.** The default 512 MiB container limit is enough. Measured with a
-  project of 3,000 issues that is 378 MB uncompressed (205 MB compressed):
-  six queued exports and the import of one archive stayed well below it (see
-  the project's report for the figures). Allow about 8 × `OXIDOCKET_JIRA_MAX_BYTES`
-  extra if you raise the Jira limit.
+- **Memory.** The default 512 MiB container limit is enough. These figures
+  come from a release build on a laptop with `TOKIO_WORKER_THREADS=2`, using
+  a project of 3,000 issues that is 378 MB uncompressed (205 MB compressed):
+  - Six queued exports peaked at 120 MB RSS, while another user's `GET /me`
+    stayed at a p99 of 4 ms.
+  - Uploading and dry-running that archive took 2 seconds.
+  - Applying it took 50 seconds and peaked at 83 MB.
+
+  Allow about 8 × `OXIDOCKET_JIRA_MAX_BYTES` extra if you raise the Jira
+  limit.
 - **Database.** Archives are kept in the database until they expire: plan for
   the compressed size of the exports and uploads kept at once. A project
   archive is typically a third to a half of its text's size.
