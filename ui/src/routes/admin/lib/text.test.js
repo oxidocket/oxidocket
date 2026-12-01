@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { codeSegments, docsUrl, formatBytes, formatDuration, groupByDay, plural } from './text.js';
+import { codeSegments, formatBytes, formatDuration, groupByDay, plural } from './text.js';
 import { adminCrumbs, adminSection } from '../sections.js';
 
 describe('codeSegments', () => {
@@ -10,15 +10,6 @@ describe('codeSegments', () => {
       { code: false, text: ' now.' },
     ]);
     expect(codeSegments('no code')).toEqual([{ code: false, text: 'no code' }]);
-  });
-});
-
-describe('docsUrl', () => {
-  it('links relative docs paths and refuses anything else', () => {
-    expect(docsUrl('operations.md#metrics')).toBe('https://github.com/oxidocket/oxidocket/blob/main/docs/operations.md#metrics');
-    expect(docsUrl('javascript:alert(1)')).toBeNull();
-    expect(docsUrl('https://evil.example/x')).toBeNull();
-    expect(docsUrl('../secrets')).toBeNull();
   });
 });
 

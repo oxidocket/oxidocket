@@ -2,8 +2,9 @@
 // maintenance state. The login page and the shell brand themselves from it;
 // signed-in screens follow `settings.updated` on the `instance` SSE topic
 // (see shell/InstanceNotices.svelte) and refetch.
-import { api, onMaintenance } from '../lib/api.js';
+import { api, onMaintenance, setInstanceName } from '../lib/api.js';
 import { toast } from './toasts.svelte.js';
+import { session } from './session.svelte.js';
 
 export const DEFAULT_NAME = 'OxiDocket';
 
@@ -22,7 +23,15 @@ export const instance = $state({
 export function adoptInstance(info) {
   if (!info || typeof info !== 'object') return;
   Object.assign(instance, info, { name: info.name || DEFAULT_NAME, status: 'ready' });
+  setInstanceName(instance.name);
 }
+
+/**
+ * Maintenance mode is on and this user can't make changes: screens disable
+ * their save actions (with `WRITES_PAUSED` as the explanation).
+ */
+export const writesPaused = () => !!instance.maintenance?.enabled && !session.user?.is_admin;
+export const WRITES_PAUSED = 'Changes are paused for maintenance. You can save again once it ends.';
 
 let inflight = null;
 /** Load once; `force` refetches (after a change event or a maintenance 503). */
@@ -39,9 +48,9 @@ export function loadInstance({ force = false } = {}) {
   return inflight;
 }
 
-// A write refused by maintenance mode: say so once (the screen's own error
-// toast for the same message is deduplicated), and refresh the notice.
+// A write refused by maintenance mode: say so once (the claim absorbs the
+// screen's own error toast for the same message), and refresh the notice.
 onMaintenance((err) => {
-  toast.info(err.message, { duration: 9000 });
+  toast.info(err.message, { duration: 9000, claim: true });
   loadInstance({ force: true });
 });

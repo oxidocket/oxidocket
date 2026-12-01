@@ -140,6 +140,9 @@ const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const clip = (s, n = 60) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
+const quoted = (s) => (s ? `“${clip(s)}”` : '');
+const SIGNUP_MODES = { off: 'Off', open: 'Open to anyone', domains: 'Some email domains' };
+
 /** A short human description of a setting's value (conflict dialog, audit). */
 export function describeValue(key, v) {
   switch (key) {
@@ -149,22 +152,106 @@ export function describeValue(key, v) {
     case 'default_project_visibility':
       return cap(v);
     case 'banner':
-      return v ? `${cap(v.severity)}: “${clip(v.message)}”${v.expires_at ? ` until ${when(v.expires_at)}` : ''}` : 'No banner';
+      return v ? `${cap(v.severity)}: ${quoted(v.message)}${v.expires_at ? ` until ${when(v.expires_at)}` : ''}` : 'No banner';
     case 'signup':
       if (!v) return 'Follow the environment';
-      return v.mode === 'domains' ? `Allowed domains: ${v.allowed_domains.join(', ')}` : v.mode === 'open' ? 'Open to anyone' : 'Off';
+      return v.mode === 'domains' ? `Allowed domains: ${v.allowed_domains.join(', ')}` : SIGNUP_MODES[v.mode] ?? v.mode;
     case 'session_ttl_hours':
       return v == null ? 'Follow the environment' : `${v} ${Number(v) === 1 ? 'hour' : 'hours'}`;
     case 'maintenance':
-      return v?.enabled ? `On${v.expected_end_at ? ` until ${when(v.expected_end_at)}` : ''}` : 'Off';
+      if (!v?.enabled) return 'Off';
+      return ['On', v.message && quoted(v.message), v.expected_end_at && `until ${when(v.expected_end_at)}`].filter(Boolean).join(', ');
+    default:
+      return String(v ?? '');
+  }
+}
+
+/** Nested settings and their fields: merged and diffed one field at a time. */
+const NESTED = {
+  banner: ['message', 'severity', 'expires_at'],
+  signup: ['mode', 'allowed_domains'],
+  maintenance: ['enabled', 'message', 'expected_end_at'],
+};
+const NESTED_LABELS = {
+  'banner.message': 'Banner message',
+  'banner.severity': 'Banner severity',
+  'banner.expires_at': 'Banner hides after',
+  'signup.mode': 'Who can sign up',
+  'signup.allowed_domains': 'Allowed domains',
+  'maintenance.enabled': 'Maintenance mode',
+  'maintenance.message': 'Maintenance message',
+  'maintenance.expected_end_at': 'Maintenance expected end',
+};
+
+/** One nested field's value, described. */
+export function describeField(path, v) {
+  switch (path) {
+    case 'banner.message':
+    case 'maintenance.message':
+      return quoted(v) || (path === 'maintenance.message' ? 'Default message' : 'None');
+    case 'banner.expires_at':
+    case 'maintenance.expected_end_at':
+      return v ? when(v) : 'No end set';
+    case 'banner.severity':
+      return cap(v);
+    case 'signup.mode':
+      return SIGNUP_MODES[v] ?? v;
+    case 'signup.allowed_domains':
+      return v?.length ? v.join(', ') : 'None';
+    case 'maintenance.enabled':
+      return v ? 'On' : 'Off';
     default:
       return String(v ?? '');
   }
 }
 
 /**
+ * Three-way merge of one setting: their value, plus the parts you changed
+ * since `base`. Nested objects merge field by field; switching one on or off
+ * (null <-> object) takes your whole value.
+ */
+function mergeKey(key, base, theirs, mine) {
+  if (same(mine, base)) return theirs;
+  const fields = NESTED[key];
+  if (!fields || mine == null || base == null || theirs == null) return mine;
+  const out = { ...theirs };
+  for (const f of fields) if (!same(mine[f], base[f])) out[f] = mine[f];
+  return out;
+}
+
+/** Your changes since `base`, merged onto `theirs`: { key: mergedValue } for every key you changed. */
+function mergedValues(base, theirs, form) {
+  const b = formValues(toForm(base));
+  const t = formValues(toForm(theirs));
+  const m = formValues(form);
+  return Object.fromEntries(KEYS.filter((k) => !same(m[k], b[k])).map((k) => [k, mergeKey(k, b[k], t[k], m[k])]));
+}
+
+/**
+ * PATCH body for "save mine on top" after a 409: only what you changed,
+ * merged onto their document so nothing only they changed is lost.
+ */
+export function mergePatch(base, theirs, form) {
+  const t = formValues(toForm(theirs));
+  return Object.fromEntries(Object.entries(mergedValues(base, theirs, form)).filter(([k, v]) => !same(v, t[k])));
+}
+
+/** Your unsaved edits moved onto a newer document (e.g. after toggling maintenance elsewhere). */
+export function rebaseForm(form, oldBase, newBase) {
+  return toForm({ ...newBase, ...mergedValues(oldBase, newBase, form) });
+}
+
+/** 'on' or 'off' when a patch switches maintenance mode, else null. */
+export function maintenanceChange(patch, base) {
+  const next = patch?.maintenance?.enabled;
+  if (next === undefined || next === !!base?.maintenance?.enabled) return null;
+  return next ? 'on' : 'off';
+}
+
+/**
  * The rows of the "someone else changed these settings" dialog: every
- * setting they or you changed since `base`, flagging true clashes.
+ * setting (nested ones field by field) they or you changed since `base`,
+ * flagging true clashes.
  * @param {any} base the document you started editing
  * @param {any} theirs the current document (from the 409)
  * @param {any} form your edits
@@ -173,19 +260,17 @@ export function conflictRows(base, theirs, form) {
   const b = formValues(toForm(base));
   const t = formValues(toForm(theirs));
   const m = formValues(form);
-  return KEYS.flatMap((key) => {
-    const byThem = !same(t[key], b[key]);
-    const byYou = !same(m[key], b[key]);
+  const row = (key, label, bv, tv, mv, describe) => {
+    const byThem = !same(tv, bv);
+    const byYou = !same(mv, bv);
     if (!byThem && !byYou) return [];
-    return [
-      {
-        key,
-        label: KEY_LABELS[key],
-        theirs: describeValue(key, t[key]),
-        mine: describeValue(key, m[key]),
-        changedBy: byThem && byYou ? 'both' : byThem ? 'them' : 'you',
-        clash: byThem && byYou && !same(t[key], m[key]),
-      },
-    ];
+    return [{ key, label, theirs: describe(tv), mine: describe(mv), changedBy: byThem && byYou ? 'both' : byThem ? 'them' : 'you', clash: byThem && byYou && !same(tv, mv) }];
+  };
+  return KEYS.flatMap((key) => {
+    const fields = NESTED[key];
+    if (fields && b[key] && t[key] && m[key]) {
+      return fields.flatMap((f) => row(`${key}.${f}`, NESTED_LABELS[`${key}.${f}`], b[key][f], t[key][f], m[key][f], (v) => describeField(`${key}.${f}`, v)));
+    }
+    return row(key, KEY_LABELS[key], b[key], t[key], m[key], (v) => describeValue(key, v));
   });
 }

@@ -14,7 +14,7 @@
   import { toast } from '../../state/toasts.svelte.js';
   import { apiParams, filtersHref, isFiltered, parseFilters } from './lib/filters.js';
   import { fetchPage } from './lib/adminApi.js';
-  import { createPager, infinite } from './lib/pager.svelte.js';
+  import { createPager, infinite, poll } from './lib/pager.svelte.js';
   import { canCancel, canRetry, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './lib/jobs.js';
   import { formatCount, formatDuration } from './lib/text.js';
 
@@ -27,43 +27,47 @@
   const href = (f, extra = {}) => filtersHref(PATH, f, JOB_FILTERS, extra);
   const setFilter = (patch) => navigate(href({ ...filters, ...patch }, { job: query.job }), { replace: true });
 
+  const PAGE = 50;
   let stats = $state(null);
-  const pager = createPager((cursor) => fetchPage('/admin/jobs', apiParams(filters, JOB_FILTERS), { cursor, limit: 50 }));
+  // A filter change aborts the previous list request (see createPager).
+  const pager = createPager((cursor, signal) => fetchPage('/admin/jobs', apiParams(filters, JOB_FILTERS), { cursor, signal, limit: PAGE }));
   const key = $derived(JSON.stringify(filters));
   $effect(() => {
     key;
     pager.reset();
+    return () => pager.abort();
   });
 
-  const loadStats = () => api.get('/admin/jobs/stats').then((s) => (stats = s)).catch(() => {});
+  let statsCtrl = null;
+  async function loadStats() {
+    statsCtrl?.abort();
+    statsCtrl = new AbortController();
+    stats = await api.get('/admin/jobs/stats', { signal: statsCtrl.signal }).catch(() => stats);
+  }
   $effect(() => {
     loadStats();
   });
 
-  // Live-ish: refresh every few seconds while the tab is visible and only the
-  // first page is showing (so it never yanks rows from under a scrolled list).
+  // Live-ish: one refresh at a time, the next scheduled after the last
+  // finishes. The list refreshes in place only while just the first page is
+  // showing, so it never yanks rows from under a scrolled list.
   let auto = $state(true);
   let refreshedAt = $state(Date.now());
-  let tick = $state(Date.now());
-  async function refresh() {
-    if (document.visibilityState !== 'visible') return;
-    await loadStats();
-    if (pager.state.items.length <= 50 && pager.state.status === 'ready') {
-      const page = await fetchPage('/admin/jobs', apiParams(filters, JOB_FILTERS), { limit: 50 }).catch(() => null);
-      if (page) {
-        pager.state.items = page.items;
-        pager.state.cursor = page.next_cursor;
-        pager.state.total = page.total ?? pager.state.total;
-      }
-    }
+  let clock = $state(Date.now());
+  async function autoRefresh() {
+    await Promise.all([loadStats(), pager.state.status === 'ready' && pager.state.items.length <= PAGE ? pager.refresh() : null]);
     refreshedAt = Date.now();
   }
+  $effect(() => poll(autoRefresh, REFRESH_MS, () => auto));
   $effect(() => {
-    if (!auto) return;
-    const t = setInterval(refresh, REFRESH_MS);
-    const clock = setInterval(() => (tick = Date.now()), 1000);
-    return () => (clearInterval(t), clearInterval(clock));
+    const t = setInterval(() => (clock = Date.now()), 1000);
+    return () => clearInterval(t);
   });
+  /** The Refresh button: start over from the first page, whatever was loaded. */
+  async function refresh() {
+    await Promise.all([loadStats(), pager.reset()]);
+    refreshedAt = Date.now();
+  }
 
   // ---- actions
   let busy = $state(null);
@@ -76,8 +80,8 @@
       loadStats();
       return updated;
     } catch (e) {
-      toast.error(e.status === 409 ? `${e.message}. The list has been refreshed.` : e.message);
-      refresh();
+      toast.error(e.status === 409 ? `${e.message.replace(/\.?$/, '.')} The list has been refreshed.` : e.message);
+      autoRefresh();
     } finally {
       busy = null;
     }
@@ -95,7 +99,7 @@
   </div>
   <div class="adm-actions refresh">
     <label class="auto"><input type="checkbox" bind:checked={auto} /> Auto-refresh</label>
-    <span class="muted when" aria-live="off">Updated {Math.max(0, Math.round((tick - refreshedAt) / 1000))}s ago</span>
+    <span class="muted when" aria-live="off">Updated {Math.max(0, Math.round((clock - refreshedAt) / 1000))}s ago</span>
     <Button size="sm" icon="refresh" variant="ghost" onclick={refresh} aria-label="Refresh now">Refresh</Button>
   </div>
 </div>

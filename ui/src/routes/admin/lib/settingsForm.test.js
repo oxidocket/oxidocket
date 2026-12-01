@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { conflictRows, describeValue, fieldErrors, hiddenFieldErrors, isoToLocal, localToIso, parseDomains, toForm, toPatch } from './settingsForm.js';
+import {
+  conflictRows,
+  describeValue,
+  fieldErrors,
+  hiddenFieldErrors,
+  isoToLocal,
+  localToIso,
+  maintenanceChange,
+  mergePatch,
+  parseDomains,
+  rebaseForm,
+  toForm,
+  toPatch,
+} from './settingsForm.js';
 
 const base = {
   instance_name: 'OxiDocket',
@@ -139,6 +152,88 @@ describe('conflictRows', () => {
     expect(byKey.default_project_visibility).toMatchObject({ changedBy: 'you', clash: false });
     expect(byKey.logo_url).toBeUndefined();
   });
+
+  it('shows one row per nested field', () => {
+    const withM = { ...base, maintenance: { enabled: false, message: 'Old note', expected_end_at: null } };
+    const theirs = { ...withM, maintenance: { enabled: true, message: 'Old note', expected_end_at: null } };
+    const mine = toForm(withM);
+    mine.maintenance.message = 'Back at five';
+    const rows = conflictRows(withM, theirs, mine);
+    expect(rows.map((r) => r.key)).toEqual(['maintenance.enabled', 'maintenance.message']);
+    expect(rows[0]).toMatchObject({ label: 'Maintenance mode', theirs: 'On', changedBy: 'them' });
+    expect(rows[1]).toMatchObject({ label: 'Maintenance message', mine: '“Back at five”', changedBy: 'you' });
+  });
+});
+
+describe('mergePatch (save mine on top)', () => {
+  // The validator's scenario: admin A switches maintenance on while admin B
+  // edits the maintenance message. B's "save mine on top" must keep it on.
+  const withM = { ...base, maintenance: { enabled: false, message: null, expected_end_at: null } };
+  const theirs = { ...withM, maintenance: { enabled: true, message: null, expected_end_at: '2031-01-01T10:00:00.000Z' }, version: 4 };
+
+  it('keeps their nested changes and applies only the fields you changed', () => {
+    const mine = toForm(withM);
+    mine.maintenance.message = 'Back at five';
+    expect(mergePatch(withM, theirs, mine)).toEqual({
+      maintenance: { enabled: true, message: 'Back at five', expected_end_at: '2031-01-01T10:00:00.000Z' },
+    });
+  });
+
+  it('lets your own change to the same field win', () => {
+    const mine = toForm(withM);
+    mine.maintenance.enabled = false;
+    mine.maintenance.message = 'Cancelled';
+    // You turned it off explicitly (base was off too, so enabled is unchanged by you): theirs stays on.
+    expect(mergePatch(withM, theirs, mine).maintenance.enabled).toBe(true);
+    const on = { ...withM, maintenance: { enabled: true, message: null, expected_end_at: null } };
+    const mine2 = toForm(on);
+    mine2.maintenance.enabled = false;
+    expect(mergePatch(on, theirs, mine2).maintenance).toEqual({ enabled: false, message: null, expected_end_at: '2031-01-01T10:00:00.000Z' });
+  });
+
+  it('merges the banner field by field and leaves untouched keys alone', () => {
+    const b = { ...base, banner: { message: 'Hello', severity: 'info', expires_at: null } };
+    const t = { ...b, instance_name: 'Theirs', banner: { message: 'Hello', severity: 'critical', expires_at: null } };
+    const mine = toForm(b);
+    mine.banner.message = 'Hello, world';
+    expect(mergePatch(b, t, mine)).toEqual({ banner: { message: 'Hello, world', severity: 'critical', expires_at: null } });
+  });
+
+  it('takes your whole object when you switched it on or off', () => {
+    const t = { ...base, banner: { message: 'Theirs', severity: 'info', expires_at: null } };
+    const mine = toForm(base);
+    mine.banner_on = true;
+    mine.banner.message = 'Mine';
+    expect(mergePatch(base, t, mine).banner).toEqual({ message: 'Mine', severity: 'info', expires_at: null });
+  });
+
+  it('omits keys whose merged value is already theirs', () => {
+    const mine = toForm(withM);
+    mine.maintenance.enabled = true;
+    mine.maintenance.end = isoToLocal('2031-01-01T10:00:00.000Z');
+    expect(mergePatch(withM, theirs, mine)).toEqual({});
+  });
+});
+
+describe('rebaseForm', () => {
+  it('moves unsaved edits onto a newer document', () => {
+    const mine = toForm(base);
+    mine.instance_name = 'Draft name';
+    const next = { ...base, maintenance: { enabled: true, message: null, expected_end_at: null }, version: 9 };
+    const f = rebaseForm(mine, base, next);
+    expect(f.maintenance.enabled).toBe(true);
+    expect(f.instance_name).toBe('Draft name');
+    expect(toPatch(f, next)).toEqual({ instance_name: 'Draft name' });
+  });
+});
+
+describe('maintenanceChange', () => {
+  it('says whether a patch switches maintenance on or off', () => {
+    expect(maintenanceChange({ maintenance: { enabled: true } }, base)).toBe('on');
+    expect(maintenanceChange({ maintenance: { enabled: false, message: 'x' } }, base)).toBeNull();
+    expect(maintenanceChange({ instance_name: 'x' }, base)).toBeNull();
+    expect(maintenanceChange({ maintenance: { enabled: false } }, { ...base, maintenance: { enabled: true } })).toBe('off');
+  });
 });
 
 describe('describeValue', () => {
@@ -147,6 +242,8 @@ describe('describeValue', () => {
     expect(describeValue('signup', { mode: 'domains', allowed_domains: ['a.com', 'b.com'] })).toBe('Allowed domains: a.com, b.com');
     expect(describeValue('banner', null)).toBe('No banner');
     expect(describeValue('maintenance', { enabled: false })).toBe('Off');
+    expect(describeValue('maintenance', { enabled: true, message: 'Upgrading', expected_end_at: null })).toBe('On, “Upgrading”');
+    expect(describeValue('banner', { message: 'Hi', severity: 'warning', expires_at: null })).toBe('Warning: “Hi”');
     expect(describeValue('session_ttl_hours', 24)).toBe('24 hours');
     expect(describeValue('logo_url', null)).toBe('None');
   });

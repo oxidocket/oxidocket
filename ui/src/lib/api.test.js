@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, onUnauthorized, onMaintenance, retryPhrase, itemsOf } from './api.js';
+import { api, ApiError, onUnauthorized, onMaintenance, retryPhrase, setInstanceName, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -162,10 +162,21 @@ describe('maintenance mode (503)', () => {
     expect(b.retryAfter).toBeLessThanOrEqual(90);
   });
 
-  it('falls back to a default sentence without a detail', async () => {
+  it('falls back to a default sentence without a detail, naming the instance', async () => {
     fetchMock.mockResolvedValue(maintenance(30, ''));
     const err = await api.delete('/x').catch((e) => e);
     expect(err.message).toBe('OxiDocket is in maintenance mode, so changes are paused. Try again in about a minute.');
+    setInstanceName('Acme Tracker');
+    fetchMock.mockResolvedValue(maintenance(30, ''));
+    const named = await api.delete('/x').catch((e) => e);
+    expect(named.message).toBe('Acme Tracker is in maintenance mode, so changes are paused. Try again in about a minute.');
+    setInstanceName('OxiDocket');
+  });
+
+  it('joins a detail without final punctuation as two sentences', async () => {
+    fetchMock.mockResolvedValue(maintenance(600, 'Upgrading the database'));
+    const err = await api.post('/x', {}).catch((e) => e);
+    expect(err.message).toBe('Upgrading the database. Try again in about 10 minutes.');
   });
 });
 

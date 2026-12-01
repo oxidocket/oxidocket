@@ -14,7 +14,19 @@ export function retryPhrase(secs) {
   return hours === 1 ? 'in about an hour' : `in about ${hours} hours`;
 }
 
-const MAINTENANCE_DEFAULT = 'OxiDocket is in maintenance mode, so changes are paused.';
+let instanceName = 'OxiDocket';
+/** The instance's name, for messages written by the client (set from GET /instance). */
+export function setInstanceName(name) {
+  instanceName = name || 'OxiDocket';
+}
+
+/** Join sentences, adding the full stop a fragment is missing. */
+const sentences = (...parts) =>
+  parts
+    .map((p) => String(p ?? '').trim())
+    .filter(Boolean)
+    .map((p) => (/[.!?]$/.test(p) ? p : `${p}.`))
+    .join(' ');
 
 /** Retry-After as seconds: delta-seconds or an HTTP date. */
 function parseRetryAfter(value) {
@@ -32,7 +44,7 @@ export class ApiError extends Error {
     const retryAfter = parseRetryAfter(headers?.get('retry-after'));
     super(
       maintenance
-        ? `${(problem.detail || MAINTENANCE_DEFAULT).trim()} Try again ${retryPhrase(retryAfter)}.`
+        ? sentences(problem.detail || `${instanceName} is in maintenance mode, so changes are paused`, `Try again ${retryPhrase(retryAfter)}`)
         : problem?.detail || problem?.title || `HTTP ${status}`,
     );
     this.name = 'ApiError';

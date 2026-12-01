@@ -23,7 +23,7 @@
   const PATH = '/admin/sessions';
   const SCHEMA = { user: { type: 'text', api: (v) => ['user_id', v] } };
   const filters = $derived(parseFilters(query, SCHEMA));
-  const pager = createPager((cursor) => fetchPage('/admin/sessions', apiParams(filters, SCHEMA), { cursor, limit: 50 }));
+  const pager = createPager((cursor, signal) => fetchPage('/admin/sessions', apiParams(filters, SCHEMA), { cursor, signal, limit: 50 }));
   $effect(() => {
     filters.user;
     pager.reset();

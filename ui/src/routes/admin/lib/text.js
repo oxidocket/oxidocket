@@ -1,14 +1,5 @@
 // Presentation helpers for the admin console.
 
-/** Where `Check.docs` paths (e.g. `operations.md#metrics`) resolve. */
-export const DOCS_ROOT = 'https://github.com/oxidocket/oxidocket/blob/main/docs/';
-
-/** A docs link for a doctor check, or null for anything that isn't a plain relative docs path. */
-export function docsUrl(path) {
-  if (typeof path !== 'string' || !/^[\w./-]+(#[\w-]+)?$/.test(path) || path.includes('..')) return null;
-  return DOCS_ROOT + path;
-}
-
 /** Split `text with `code` spans` into segments, so hints render code without HTML. */
 export function codeSegments(text = '') {
   return String(text)

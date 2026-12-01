@@ -9,7 +9,9 @@
   import Hint from './parts/Hint.svelte';
   import { api } from '../../lib/api.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
-  import { docsUrl, formatBytes, formatCount, formatDuration, plural } from './lib/text.js';
+  import { formatBytes, formatCount, formatDuration, plural } from './lib/text.js';
+  import { docsUrl, presentCheck } from './lib/doctor.js';
+  import { instance } from '../../state/instance.svelte.js';
 
   const RANK = { fail: 0, warn: 1, ok: 2 };
   const GLYPH = { ok: 'check', warn: 'alert', fail: 'x' };
@@ -22,10 +24,14 @@
   let checking = $state(false);
   let showPassing = $state(false);
 
+  // Docs links appear only when the server says where its docs live.
+  let meta = $state(null);
+  const docsRoot = $derived(meta?.docs_url ?? instance.docs_url ?? null);
+
   async function load() {
     checking = true;
     try {
-      [report, system] = await Promise.all([api.get('/admin/system/health-checks'), api.get('/admin/system')]);
+      [report, system, meta] = await Promise.all([api.get('/admin/system/health-checks'), api.get('/admin/system'), api.get('/meta').catch(() => null)]);
       status = 'ready';
     } catch {
       if (!report) status = 'error';
@@ -37,7 +43,9 @@
     load();
   });
 
-  const checks = $derived([...(report?.checks ?? [])].sort((a, b) => RANK[a.status] - RANK[b.status] || a.title.localeCompare(b.title)));
+  const checks = $derived(
+    (report?.checks ?? []).map((c) => ({ ...c, ...presentCheck(c) })).sort((a, b) => RANK[a.status] - RANK[b.status] || a.title.localeCompare(b.title)),
+  );
   const problems = $derived(checks.filter((c) => c.status !== 'ok'));
   const passing = $derived(checks.filter((c) => c.status === 'ok'));
   const verdict = $derived(report?.status ?? 'ok');
@@ -52,7 +60,7 @@
 </script>
 
 {#snippet check(c)}
-  {@const url = docsUrl(c.docs)}
+  {@const url = docsUrl(c.docs, docsRoot)}
   <li class="check {c.status}">
     <span class="glyph" aria-hidden="true"><Icon name={GLYPH[c.status]} size={15} /></span>
     <div class="what">
@@ -63,8 +71,13 @@
       </div>
       <p class="hint"><Hint text={c.hint} /></p>
     </div>
-    {#if url && c.status !== 'ok'}
-      <a class="learn" href={url} target="_blank" rel="noopener noreferrer" data-native>Learn more<span class="visually-hidden"> about {c.title} (opens in a new tab)</span> <Icon name="external" size={13} /></a>
+    {#if c.status !== 'ok' && (c.action || url)}
+      <div class="next">
+        {#if c.action}<Button size="sm" href={c.action.href}>{c.action.label}</Button>{/if}
+        {#if url}
+          <a class="learn" href={url} target="_blank" rel="noopener noreferrer" data-native>Learn more<span class="visually-hidden"> about {c.title} (opens in a new tab)</span> <Icon name="external" size={13} /></a>
+        {/if}
+      </div>
     {/if}
   </li>
 {/snippet}
@@ -355,6 +368,12 @@
     padding-top: var(--space-3);
     padding-bottom: var(--space-3);
   }
+  .next {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--space-1-5);
+  }
   .learn {
     display: inline-flex;
     align-items: center;
@@ -522,8 +541,11 @@
     .check {
       grid-template-columns: auto minmax(0, 1fr);
     }
-    .learn {
+    .next {
       grid-column: 2;
+      flex-direction: row;
+      align-items: center;
+      gap: var(--space-3);
     }
   }
 </style>
