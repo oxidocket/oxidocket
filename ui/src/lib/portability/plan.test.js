@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import { applyState, countRows, decisions, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
+
+const finding = (code, extra = {}) => ({ code, message: `${code} message`, ...extra });
+
+describe('plan review', () => {
+  it('lists record counts in a sensible order, people-friendly, skipping zeros', () => {
+    expect(countRows({ watchers: 138, issues: 70, projects: 1, comments: 0, history: 143, users: 11, zz_new: 2 })).toEqual([
+      { key: 'projects', label: 'Projects', count: 1 },
+      { key: 'issues', label: 'Issues', count: 70 },
+      { key: 'history', label: 'History entries', count: 143 },
+      { key: 'watchers', label: 'Watchers', count: 138 },
+      { key: 'users', label: 'People', count: 11 },
+      { key: 'zz_new', label: 'Zz new', count: 2 },
+    ]);
+  });
+
+  it('says where a finding is: file, line, record, field', () => {
+    expect(locate(finding('invalid_field', { file: 'issues.ndjson', line: 17, record: 'OXI-17', field: 'summary' }))).toBe('issues.ndjson, line 17 · OXI-17 · summary');
+    expect(locate(finding('key_taken', { record: 'OXI', field: 'key' }))).toBe('OXI · key');
+    expect(locate(finding('no_projects'))).toBe('');
+  });
+
+  it('groups errors by file, general ones first, and marks the ones the review can fix', () => {
+    const groups = groupErrors([
+      finding('invalid_field', { file: 'issues.ndjson', line: 17 }),
+      finding('key_taken', { record: 'OXI' }),
+      finding('matches_admin', { file: 'users.ndjson', record: 'root' }),
+      finding('invalid_field', { file: 'issues.ndjson', line: 3 }),
+    ]);
+    expect(groups.map((g) => [g.file, g.items.length])).toEqual([
+      [null, 1],
+      ['issues.ndjson', 2],
+      ['users.ndjson', 1],
+    ]);
+    expect(groups[1].items.map((f) => f.line)).toEqual([3, 17]);
+    expect(groups[0].items[0].fix).toBe('key');
+    expect(groups[2].items[0].fix).toBe('mapping');
+    expect(groups[1].items[0].fix).toBeNull();
+    // Errors fixed inline (project keys) can be left out of the list.
+    expect(groupErrors([finding('key_taken'), finding('invalid_field', { file: 'a.ndjson' })], { except: ['key'] }).map((g) => g.file)).toEqual(['a.ndjson']);
+  });
+
+  it('groups warnings by risk, the dangerous ones first', () => {
+    const groups = groupWarnings([
+      finding('jira_dropped', { count: 3 }),
+      finding('provider_review', { record: 'Corp SSO' }),
+      finding('replaces_settings'),
+      finding('creates_administrators', { count: 2 }),
+      finding('signup_open'),
+      finding('provider_disabled', { record: 'GitHub' }),
+      finding('links_dropped', { count: 4 }),
+    ]);
+    expect(groups.map((g) => [g.level, g.items.map((f) => f.code)])).toEqual([
+      ['high', ['provider_review', 'creates_administrators', 'signup_open']],
+      ['medium', ['replaces_settings', 'provider_disabled']],
+      ['info', ['jira_dropped', 'links_dropped']],
+    ]);
+    expect(groups[0].title).toBe('Review before applying');
+  });
+
+  it('shows the settings diff as before and after, nested keys flattened', () => {
+    const rows = settingsRows({
+      instance_name: { before: 'OxiDocket', after: 'Acme Tracker' },
+      signup: { before: null, after: { mode: 'open', allowed_domains: [] } },
+      session_ttl_hours: { before: 24, after: 2000 },
+      banner: { before: null, after: { text: 'Welcome', severity: 'info' } },
+    });
+    expect(rows).toEqual([
+      { key: 'banner.severity', label: 'Banner › severity', before: 'none', after: 'info', risky: true },
+      { key: 'banner.text', label: 'Banner › text', before: 'none', after: 'Welcome', risky: true },
+      { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
+      { key: 'session_ttl_hours', label: 'Session ttl hours', before: '24', after: '2000', risky: true },
+      { key: 'signup.mode', label: 'Signup › mode', before: 'none', after: 'open', risky: true },
+    ]);
+  });
+
+  it('sums up what happens to people', () => {
+    const s = userSummary([
+      { action: 'match', is_admin: false },
+      { action: 'match', is_admin: false },
+      { action: 'create_placeholder', is_admin: false },
+      { action: 'create_account', is_admin: true, is_active: true },
+      { action: 'needs_review', is_admin: false },
+    ]);
+    expect(s).toEqual([
+      { action: 'match', label: 'Matched to existing accounts', count: 2 },
+      { action: 'create_placeholder', label: 'New inactive placeholders', count: 1 },
+      { action: 'create_account', label: 'Accounts restored', count: 1, admins: 1 },
+      { action: 'needs_review', label: 'Need a decision', count: 1 },
+    ]);
+  });
+
+  it('lists the decisions a plan needs: new project keys, and people to map', () => {
+    const plan = {
+      projects: [{ archive_key: 'OXI', key: 'OXI' }, { archive_key: 'OPS', key: 'OPS' }],
+      users: [
+        { archive_id: 'a1', username: 'root', display_name: 'Root', action: 'match', matched_by: 'username', local_id: 'l1', local_username: 'root' },
+        { archive_id: 'a2', username: 'kim', display_name: 'Kim', action: 'needs_review', local_id: 'l2', local_username: 'kim' },
+        { archive_id: 'a3', username: 'ann', display_name: 'Ann', action: 'match', matched_by: 'id', local_id: 'l3', local_username: 'ann' },
+      ],
+      errors: [finding('key_taken', { record: 'OXI', field: 'key' }), finding('matches_admin', { file: 'users.ndjson', record: 'root' }), finding('needs_review', { file: 'users.ndjson', record: 'kim' })],
+    };
+    expect(decisions(plan)).toEqual({
+      keys: [{ archiveKey: 'OXI', key: 'OXI', taken: true }, { archiveKey: 'OPS', key: 'OPS', taken: false }],
+      people: [
+        { archiveId: 'a1', username: 'root', name: 'Root', reason: 'matches_admin', message: 'matches_admin message', localId: 'l1', localUsername: 'root' },
+        { archiveId: 'a2', username: 'kim', name: 'Kim', reason: 'needs_review', message: 'needs_review message', localId: 'l2', localUsername: 'kim' },
+      ],
+    });
+  });
+
+  it('keeps people the reviewer already decided on, and offers mapping for invalid users', () => {
+    const plan = {
+      projects: [],
+      users: [
+        { archive_id: 'a1', username: 'admin', display_name: 'Admin', action: 'create_placeholder', local_id: 'l1', local_username: 'admin' },
+        { archive_id: 'a2', username: 'ann', display_name: 'Ann', action: 'match', matched_by: 'id', local_id: 'l2', local_username: 'ann' },
+      ],
+      errors: [finding('invalid_user', { file: 'users.ndjson', record: 'admin', message: 'users.ndjson (admin): username is already taken here: map this user to an existing account' })],
+    };
+    expect(decisions(plan, { a2: 'l9' }).people.map((p) => [p.archiveId, p.reason])).toEqual([
+      ['a1', 'invalid_user'],
+      ['a2', 'chosen'],
+    ]);
+    expect(decisions(plan).people[0].message).toBe('username is already taken here: map this user to an existing account');
+  });
+
+  it('builds the options for a dry run or apply from the choices', () => {
+    expect(optionsFor({ keys: { OXI: 'OXC' }, mapping: {} }, 1)).toEqual({ project_key: 'OXC' });
+    expect(optionsFor({ keys: { OXI: 'oxc ', OPS: '' }, mapping: { a1: 'l1', a2: 'create', a3: '' } }, 2)).toEqual({ project_keys: { OXI: 'OXC' }, user_mapping: { a1: 'l1', a2: 'create' } });
+    expect(optionsFor({ keys: {}, mapping: {} }, 1, { retry: true })).toEqual({ retry: true });
+  });
+
+  it('knows when a plan can be applied, and when only a retry would', () => {
+    expect(applyState({ ready: true, errors: [], last_failure: null })).toEqual({ can: true, retry: false, reason: '' });
+    expect(applyState({ ready: false, errors: [finding('key_taken')], last_failure: null })).toMatchObject({ can: false, retry: false, reason: 'Fix the 1 problem above first.' });
+    const failed = { ready: false, errors: [], fingerprint: 'f1', last_failure: { permanent: true, fingerprint: 'f1', message: 'boom' } };
+    expect(applyState(failed)).toEqual({ can: false, retry: true, reason: 'The last apply failed with these same choices. Change something, or retry as is.' });
+    expect(applyState({ ...failed, last_failure: { ...failed.last_failure, permanent: false } })).toMatchObject({ retry: true });
+    expect(applyState({ ready: true, errors: [], applied_at: '2026-12-01T10:00:00Z' })).toMatchObject({ can: false, reason: 'This upload was already imported.' });
+  });
+
+  it('only explains regenerated ids when there are some', () => {
+    expect(resultRows({ ids_regenerated: 0 }).at(-1)).toEqual({ label: 'Ids regenerated', value: '0' });
+  });
+
+  it('summarizes an import job result', () => {
+    expect(
+      resultRows({ projects: [{ archive_key: 'OXI', key: 'OXC', id: 'p1' }], users_created: 2, ids_regenerated: 70, counts: { issues: 70, comments: 5 } }),
+    ).toEqual([
+      { label: 'Projects', value: 'OXI → OXC' },
+      { label: 'Issues', value: '70' },
+      { label: 'Comments', value: '5' },
+      { label: 'Accounts created', value: '2' },
+      { label: 'Ids regenerated', value: '70', hint: 'records whose ids already existed here got new ones' },
+    ]);
+  });
+});

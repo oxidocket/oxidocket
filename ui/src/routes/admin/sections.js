@@ -9,6 +9,7 @@ export const ADMIN_SECTIONS = [
   { id: 'audit', label: 'Audit log', icon: 'history', keywords: 'events history compliance export' },
   { id: 'jobs', label: 'Jobs', icon: 'queue', keywords: 'background queue workers retry' },
   { id: 'sessions', label: 'Sessions', icon: 'laptop', keywords: 'signed in devices revoke' },
+  { id: 'data', label: 'Import & export', icon: 'download', keywords: 'import export backup restore archive jira migrate data portability' },
   { id: 'auth', label: 'Sign-in', icon: 'chain', keywords: 'sso oidc saml ldap identity providers password login', optional: '/api/v1/admin/auth-providers' },
 ];
 

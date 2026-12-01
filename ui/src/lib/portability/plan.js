@@ -1,0 +1,208 @@
+// How an import plan (the dry run of `POST /projects/import`,
+// `/admin/import`, `/projects/import/jira`) is presented: counts, located
+// errors, warnings by risk, the settings diff, what happens to people, the
+// decisions a reviewer can make, and the options those decisions send.
+// Pure functions, tested in plan.test.js.
+
+import { formatCount } from '../format.js';
+
+const ORDER = [
+  'projects',
+  'members',
+  'issue_types',
+  'statuses',
+  'transitions',
+  'issues',
+  'comments',
+  'links',
+  'history',
+  'watchers',
+  'boards',
+  'board_columns',
+  'board_ranks',
+  'sprints',
+  'sprint_issues',
+  'saved_filters',
+  'filter_stars',
+  'users',
+  'providers',
+  'settings',
+];
+const LABELS = {
+  issue_types: 'Issue types',
+  history: 'History entries',
+  board_columns: 'Board columns',
+  board_ranks: 'Card positions',
+  sprint_issues: 'Sprint issues',
+  saved_filters: 'Saved filters',
+  filter_stars: 'Filter stars',
+  users: 'People',
+  providers: 'Sign-in providers',
+  settings: 'Instance settings',
+};
+const humanize = (key) => {
+  const s = String(key).replaceAll('_', ' ');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+};
+
+/** Records per type, in a reading order, without zeros. */
+export function countRows(counts = {}) {
+  const rank = (k) => (ORDER.includes(k) ? ORDER.indexOf(k) : ORDER.length);
+  return Object.entries(counts)
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([key, count]) => ({ key, label: LABELS[key] ?? humanize(key), count }));
+}
+
+/** Where a finding is: "issues.ndjson, line 17 · OXI-17 · summary". */
+export function locate(f) {
+  const place = f.file ? `${f.file}${f.line != null ? `, line ${f.line}` : ''}` : '';
+  return [place, f.record, f.field].filter(Boolean).join(' · ');
+}
+
+// Errors the review itself can fix: a new project key, or mapping a person.
+// (An invalid user, e.g. a placeholder whose username is taken here, is
+// fixed by mapping them to an existing account.)
+const FIX = { key_taken: 'key', matches_admin: 'mapping', needs_review: 'mapping', invalid_user: 'mapping' };
+
+/**
+ * Errors by file (general ones first), in line order, each with what fixes
+ * it in the review. `except`: fixes shown elsewhere (e.g. 'key', inline).
+ */
+export function groupErrors(errors = [], { except = [] } = {}) {
+  const groups = new Map();
+  for (const f of errors) {
+    if (except.includes(FIX[f.code])) continue;
+    const k = f.file ?? null;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push({ ...f, fix: FIX[f.code] ?? null, where: locate(f) });
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => (a === null ? -1 : b === null ? 1 : a.localeCompare(b)))
+    .map(([file, items]) => ({ file, items: items.sort((x, y) => (x.line ?? 0) - (y.line ?? 0)) }));
+}
+
+// What each warning risks if applied without a look.
+const HIGH = new Set(['provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin']);
+const MEDIUM = new Set(['replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'banner', 'provider_skipped']);
+const LEVELS = [
+  { level: 'high', title: 'Review before applying' },
+  { level: 'medium', title: 'Worth checking' },
+  { level: 'info', title: 'For your information' },
+];
+export const riskOf = (code) => (HIGH.has(code) ? 'high' : MEDIUM.has(code) ? 'medium' : 'info');
+
+/** Warnings by risk, the dangerous ones first (empty groups left out). */
+export function groupWarnings(warnings = []) {
+  return LEVELS.map((l) => ({ ...l, items: warnings.filter((w) => riskOf(w.code) === l.level).map((w) => ({ ...w, where: locate(w) })) })).filter((g) => g.items.length);
+}
+
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const show = (v) => (v == null || (Array.isArray(v) && !v.length) ? 'none' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : JSON.stringify(v));
+const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours)/;
+
+/** The instance settings an import changes, as before → after rows (nested settings flattened). */
+export function settingsRows(changes = {}) {
+  const rows = [];
+  const walk = (path, before, after) => {
+    // An object on either side (the other may be unset): compare field by field.
+    if ((isPlain(before) || before == null) && (isPlain(after) || after == null) && (isPlain(before) || isPlain(after))) {
+      const b = before ?? {};
+      const a = after ?? {};
+      for (const k of new Set([...Object.keys(b), ...Object.keys(a)])) {
+        if (JSON.stringify(b[k] ?? null) !== JSON.stringify(a[k] ?? null)) walk([...path, k], b[k], a[k]);
+      }
+      return;
+    }
+    const key = path.join('.');
+    if (show(before) === show(after)) return; // e.g. unset vs an empty list
+    rows.push({ key, label: [humanize(path[0]), ...path.slice(1).map((p) => p.replaceAll('_', ' '))].join(' › '), before: show(before), after: show(after), risky: RISKY_SETTINGS.test(key) });
+  };
+  for (const [k, { before, after }] of Object.entries(changes)) walk([k], before, after);
+  return rows.sort((a, b) => a.key.localeCompare(b.key));
+}
+
+const ACTIONS = [
+  ['match', 'Matched to existing accounts'],
+  ['create_placeholder', 'New inactive placeholders'],
+  ['create_account', 'Accounts restored'],
+  ['needs_review', 'Need a decision'],
+];
+
+/** What happens to the people in the archive, by action (with restored administrators counted). */
+export function userSummary(users = []) {
+  return ACTIONS.map(([action, label]) => {
+    const of = users.filter((u) => u.action === action);
+    const admins = of.filter((u) => u.is_admin).length;
+    return { action, label, count: of.length, ...(action === 'create_account' && admins ? { admins } : {}) };
+  }).filter((r) => r.count);
+}
+
+/**
+ * The decisions the reviewer can make: project keys (taken ones flagged),
+ * and people to map: those the plan asks about, plus those already decided
+ * on (`mapping`), so a choice can be changed.
+ */
+export function decisions(plan, mapping = {}) {
+  const errors = plan.errors ?? [];
+  const taken = new Set(errors.filter((e) => e.code === 'key_taken').map((e) => e.record));
+  const review = new Map(errors.filter((e) => FIX[e.code] === 'mapping').map((e) => [e.record, e]));
+  const why = (u) => review.get(u.username);
+  return {
+    keys: (plan.projects ?? []).map((p) => ({ archiveKey: p.archive_key, key: p.key, taken: taken.has(p.key) || taken.has(p.archive_key) })),
+    people: (plan.users ?? [])
+      .filter((u) => why(u) || mapping[u.archive_id])
+      .map((u) => ({
+        archiveId: u.archive_id,
+        username: u.username,
+        name: u.display_name,
+        reason: why(u)?.code ?? 'chosen',
+        // The server's sentence, without its "users.ndjson (name): " prefix.
+        message: (why(u)?.message ?? '').replace(/^users\.ndjson \([^)]*\): /, ''),
+        localId: u.local_id,
+        localUsername: u.local_username,
+      })),
+  };
+}
+
+/**
+ * Options for a dry run or apply. `keys`: archive key → new key (blank:
+ * keep); `mapping`: archive user id → local user id or "create" (blank:
+ * let the importer decide).
+ */
+export function optionsFor({ keys = {}, mapping = {} }, projectCount, { retry = false } = {}) {
+  const out = {};
+  const renamed = Object.entries(keys)
+    .map(([k, v]) => [k, String(v ?? '').trim().toUpperCase()])
+    .filter(([, v]) => v);
+  if (renamed.length) {
+    if (projectCount === 1) out.project_key = renamed[0][1];
+    else out.project_keys = Object.fromEntries(renamed);
+  }
+  const mapped = Object.entries(mapping).filter(([, v]) => v);
+  if (mapped.length) out.user_mapping = Object.fromEntries(mapped);
+  if (retry) out.retry = true;
+  return out;
+}
+
+/** Can this plan be applied now; would only a retry go through; and why not. */
+export function applyState(plan) {
+  const n = plan.errors?.length ?? 0;
+  if (plan.applied_at) return { can: false, retry: false, reason: 'This upload was already imported.' };
+  if (n) return { can: false, retry: false, reason: `Fix the ${n === 1 ? '1 problem' : `${n} problems`} above first.` };
+  if (!plan.ready && plan.last_failure) return { can: false, retry: true, reason: 'The last apply failed with these same choices. Change something, or retry as is.' };
+  return { can: !!plan.ready, retry: false, reason: plan.ready ? '' : 'This plan is not ready.' };
+}
+
+/** The finished import, as label/value rows. */
+export function resultRows(result = {}) {
+  const rows = [];
+  const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
+  if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
+  for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
+  if (result.users_created != null) rows.push({ label: 'Accounts created', value: formatCount(result.users_created) });
+  if (result.ids_regenerated != null) {
+    rows.push({ label: 'Ids regenerated', value: formatCount(result.ids_regenerated), ...(result.ids_regenerated ? { hint: 'records whose ids already existed here got new ones' } : {}) });
+  }
+  return rows;
+}
