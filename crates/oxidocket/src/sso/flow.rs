@@ -370,6 +370,18 @@ struct TicketRow {
     browser_hash: Vec<u8>,
 }
 
+/// Look at a ticket without using it up (for the confirmation page), in the
+/// browser that started the login.
+pub async fn peek_ticket(
+    db: &PgPool,
+    config: &Config,
+    ticket: &str,
+    tag: &str,
+    headers: &HeaderMap,
+) -> Result<Ticket, FlowError> {
+    ticket_in_browser(db, config, ticket, tag, headers, false).await
+}
+
 /// Redeem a ticket (single use) in the browser that started the login.
 pub async fn redeem_ticket(
     db: &PgPool,
@@ -378,18 +390,33 @@ pub async fn redeem_ticket(
     tag: &str,
     headers: &HeaderMap,
 ) -> Result<Ticket, FlowError> {
-    let row: Option<TicketRow> = sqlx::query_as(
+    ticket_in_browser(db, config, ticket, tag, headers, true).await
+}
+
+async fn ticket_in_browser(
+    db: &PgPool,
+    config: &Config,
+    ticket: &str,
+    tag: &str,
+    headers: &HeaderMap,
+    consume: bool,
+) -> Result<Ticket, FlowError> {
+    let sql = if consume {
         "DELETE FROM sso_flows
           WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()
-      RETURNING provider_id, user_id, browser_hash",
-    )
-    .bind(token::hash(ticket))
-    .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "failed to redeem SSO ticket");
-        FlowError::Expired
-    })?;
+      RETURNING provider_id, user_id, browser_hash"
+    } else {
+        "SELECT provider_id, user_id, browser_hash FROM sso_flows
+          WHERE state_hash = $1 AND user_id IS NOT NULL AND expires_at > now()"
+    };
+    let row: Option<TicketRow> = sqlx::query_as(sql)
+        .bind(token::hash(ticket))
+        .fetch_optional(db)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to load SSO ticket");
+            FlowError::Expired
+        })?;
     let row = row.ok_or(FlowError::Expired)?;
     // The flow cookie must hold the very RelayState the ticket was issued for.
     let key = key(config)?;

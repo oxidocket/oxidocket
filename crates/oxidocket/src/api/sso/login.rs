@@ -486,26 +486,93 @@ async fn saml_acs(
     Ok(Redirect::to(&complete_url).into_response())
 }
 
-/// Finish a SAML login in the browser that started it (same-site GET that
-/// carries the browser-binding cookie), then redirect into the UI.
+/// SAML completion form (posted by the confirmation page).
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CompleteForm {
+    pub ticket: String,
+    /// Tag naming the browser-binding cookie of this login.
+    pub b: String,
+}
+
+/// SAML login, step 2 of 3: in the browser that started the login (the
+/// top-level GET carries the flow cookie), show "Continue as <name>?". The
+/// ticket is not used up; nothing is signed in yet.
 #[utoipa::path(
-    get, path = "/auth/sso/complete", tag = TAG, operation_id = "completeSsoLogin",
+    get, path = "/auth/sso/complete", tag = TAG, operation_id = "confirmSsoLogin",
     security(()),
     params(TicketParams),
-    responses((status = 303, description = "Redirect into the UI, or to /login?sso_error=..."))
+    responses(
+        (status = 200, content_type = "text/html", body = String, description = "Confirmation page"),
+        (status = 303, description = "Redirect to /login?sso_error=... if the ticket is not valid here"),
+    )
 )]
-async fn complete(
+async fn confirm(
     State(state): State<AppState>,
     Query(q): Query<TicketParams>,
     headers: HeaderMap,
+) -> ApiResult<Response> {
+    let ticket = match flow::peek_ticket(&state.db, &state.config, &q.ticket, &q.b, &headers).await
+    {
+        Ok(t) => t,
+        Err(e) => return Ok(fail(e.code())),
+    };
+    let user = crate::users::get(&state.db, ticket.user_id).await?;
+    let provider = sso::get_provider(&state.db, ticket.provider_id)
+        .await?
+        .map_or_else(|| "Your identity provider".to_owned(), |p| p.name);
+    let html = super::confirm::page(
+        &user.display_name,
+        &user.username,
+        &provider,
+        &q.ticket,
+        &q.b,
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response())
+}
+
+/// SAML login, step 3 of 3: the confirmation form. Same-origin POST only;
+/// uses the ticket up, signs in and redirects into the UI.
+#[utoipa::path(
+    post, path = "/auth/sso/complete", tag = TAG, operation_id = "completeSsoLogin",
+    security(()),
+    request_body(content = CompleteForm, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 303, description = "Redirect into the UI, or to /login?sso_error=..."),
+        (status = 403, body = Problem, description = "Cross-origin request"),
+    )
+)]
+async fn complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
     client: ClientInfo,
     jar: CookieJar,
+    Form(form): Form<CompleteForm>,
 ) -> ApiResult<Response> {
-    let ticket =
-        match flow::redeem_ticket(&state.db, &state.config, &q.ticket, &q.b, &headers).await {
-            Ok(t) => t,
-            Err(e) => return Ok(fail(e.code())),
-        };
+    // Browsers send Origin on form POSTs; refuse anything not from our own page.
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && origin.trim_end_matches('/') != public_origin(&state.config.public_url)
+    {
+        return Err(ApiError::forbidden("cross-origin login completion refused"));
+    }
+    let ticket = match flow::redeem_ticket(
+        &state.db,
+        &state.config,
+        &form.ticket,
+        &form.b,
+        &headers,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => return Ok(fail(e.code())),
+    };
     let (jar, _) = finish_login(
         &state,
         jar,
@@ -515,8 +582,16 @@ async fn complete(
         Some(ticket.provider_id),
     )
     .await?;
-    let jar = jar.add(flow::clear_cookie(&state.config, &q.b));
+    let jar = jar.add(flow::clear_cookie(&state.config, &form.b));
     Ok((jar, Redirect::to(&ticket.return_to)).into_response())
+}
+
+/// `scheme://host[:port]` of the public URL.
+fn public_origin(public_url: &str) -> String {
+    url::Url::parse(public_url).map_or_else(
+        |_| public_url.trim_end_matches('/').to_owned(),
+        |u| u.origin().ascii_serialization(),
+    )
 }
 
 /// SAML service provider metadata for this provider (give it to the IdP).
@@ -554,5 +629,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(saml_login))
         .routes(routes!(saml_acs))
         .routes(routes!(saml_metadata))
-        .routes(routes!(complete))
+        .routes(routes!(confirm, complete))
 }
