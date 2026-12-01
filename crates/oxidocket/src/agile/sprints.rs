@@ -808,6 +808,12 @@ pub async fn start(
     let t = tally(conn, sprint_id).await?;
     let ids: Vec<Uuid> = t.iter().flat_map(|t| t.ids.iter().copied()).collect();
     let points: f64 = t.iter().map(|t| t.points).sum();
+    // Starting puts the sprint's issues on the board at once: hard WIP applies.
+    let mut values = Vec::with_capacity(ids.len());
+    for id in &ids {
+        values.push(ProposedValues::of(&issues::get(&mut *conn, *id).await?));
+    }
+    super::wip::sprint_add(conn, board, true, &values).await?;
     sqlx::query(
         "UPDATE sprints SET state = 'active', start_date = $2, end_date = $3, started_at = clock_timestamp(),
                 committed_count = $4, committed_points = $5, updated_at = now()

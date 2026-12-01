@@ -1282,6 +1282,17 @@ async fn hard_wip_applies_when_issues_join_an_active_sprint(pool: PgPool) {
     add_to_sprint(&app, &t.member, &s, &["SWP-1", "SWP-2"])
         .await
         .assert_status(200);
+    // Starting it would put both in the hard column at once: refused.
+    let res = sprint_action(
+        &app,
+        &t.member,
+        &s,
+        "start",
+        json!({ "end_date": "2099-01-01" }),
+    )
+    .await;
+    res.assert_status(409);
+    assert!(res.json["detail"].as_str().unwrap().contains("In Progress"));
     app.post(&format!("/api/v1/sprints/{s}/issues/remove"))
         .token(&t.member)
         .json(json!({ "issues": ["SWP-2"] }))
@@ -2771,6 +2782,10 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
     let res = put(got.header("etag").unwrap()).await;
     res.assert_status(200);
     assert_eq!(res.header("etag"), Some("\"3\""));
+    // `If-Match: *` matches any version.
+    let res = put("*").await;
+    res.assert_status(200);
+    assert_eq!(res.header("etag"), Some("\"4\""));
 
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
@@ -2793,7 +2808,7 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
         .token(&t.admin)
         .send()
         .await;
-    assert_eq!(after.json["version"], 4);
+    assert_eq!(after.json["version"], 5);
     assert_eq!(after.json["columns"][2]["status_ids"], json!([]));
 }
 

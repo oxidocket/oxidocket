@@ -146,6 +146,9 @@ fn if_match(headers: &HeaderMap) -> ApiResult<Option<i32>> {
     let Some(raw) = headers.get(header::IF_MATCH) else {
         return Ok(None);
     };
+    if raw.as_bytes().trim_ascii() == b"*" {
+        return Ok(None); // any version
+    }
     raw.to_str()
         .ok()
         .map(|v| v.trim().trim_start_matches("W/").trim_matches('"'))

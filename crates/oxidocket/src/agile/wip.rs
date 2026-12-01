@@ -9,7 +9,10 @@
 //!   replacement, against the issue's **post-change** values: a status
 //!   change, but also an assignee, label, type, priority or parent change
 //!   that brings the issue into a filtered board's scope. Adding an issue to
-//!   an active sprint of a scrum board is checked too ([`sprint_add`]).
+//!   an active sprint of a scrum board, or starting a sprint, is checked too
+//!   ([`sprint_add`]). Board configuration changes (filters, column mapping,
+//!   a lower `max_wip`, switching to hard) are never refused: the column then
+//!   simply shows `over`.
 //!   When several boards have hard limits, all apply (the strictest wins).
 //!   A project admin may override on a board move; the override covers that
 //!   board only and is audited with the columns it exceeded.
@@ -237,8 +240,9 @@ impl IssueChangeGuard for HardWipGuard {
     }
 }
 
-/// Adding issues to an open sprint: on a scrum board whose sprint is active,
-/// each issue joins the board's columns, so hard limits apply (no override).
+/// Issues joining a scrum board's active scope (added to an active sprint,
+/// or a sprint being started): each joins the board's columns, so hard
+/// limits apply (no override).
 pub async fn sprint_add(
     conn: &mut PgConnection,
     board: &Board,
