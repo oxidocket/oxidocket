@@ -7,9 +7,10 @@ export const textQuery = (q) => `text ~ ${quoteIfNeeded(q.trim())}`;
 /**
  * @param {any} results the `QuickResults` response, or null
  * @param {string} query what is typed now (results for another query are dropped)
- * @param {{ actions: { openIssue: (key: string) => void, openProject: (key: string) => void, search: (oql: string) => void }, jumpKey?: string|null }} opts
+ * @param {{ actions: { openIssue: (key: string) => void, openProject: (key: string) => void, search: (oql: string) => void },
+ *           jumpKey?: string|null, known?: Set<string> }} opts `known`: ids of projects the palette lists already
  */
-export function quickSections(results, query, { actions, jumpKey = null }) {
+export function quickSections(results, query, { actions, jumpKey = null, known = new Set() }) {
   if (!results || results.query !== query.trim() || !query.trim()) return [];
   const item = (command) => ({ command: { transient: true, ...command }, indices: [] });
   const issues = results.issues
@@ -24,7 +25,7 @@ export function quickSections(results, query, { actions, jumpKey = null }) {
         run: () => actions.openIssue(h.issue.key),
       }),
     );
-  const projects = results.projects.map((p) =>
+  const projects = results.projects.filter((p) => !known.has(p.id)).map((p) =>
     item({ id: `quick-project-${p.id}`, title: p.name, hint: p.key, icon: 'projects', subtitle: p.is_archived ? 'Archived' : undefined, run: () => actions.openProject(p.key) }),
   );
   const oql = textQuery(query);
@@ -33,4 +34,12 @@ export function quickSections(results, query, { actions, jumpKey = null }) {
     ...(projects.length ? [{ group: 'Matching projects', items: projects }] : []),
     { group: 'Search everywhere', items: [item({ id: 'quick-open-search', title: `Search all issues for “${query.trim()}”`, subtitle: oql, icon: 'search', run: () => actions.search(oql) })] },
   ];
+}
+
+/**
+ * The palette's sections: the typed issue key, then commands (so Enter keeps
+ * running the best command while results arrive), then search results.
+ */
+export function paletteOrder({ jump, commands, quick }) {
+  return [...(jump ? [jump] : []), ...commands, ...quick];
 }

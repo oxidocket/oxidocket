@@ -445,8 +445,9 @@ async fn filter_issues(
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
     let first = page.cursor.is_none();
     let found = run(&state, &user, filter.oql, page, description).await?;
-    if first {
-        filters::record_run(&state.db, filter.id).await?;
+    // Best effort: a failed count never fails the search.
+    if first && let Err(e) = filters::record_run(&state.db, filter.id).await {
+        tracing::warn!(error = %e, filter = %filter.id, "could not count a filter run");
     }
     Ok(found)
 }

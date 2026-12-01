@@ -11,7 +11,7 @@
   import Kbd from '../components/Kbd.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import IssueTable from '../issues/list/IssueTable.svelte';
-  import IssueDetail from '../issues/detail/IssueDetail.svelte';
+  import IssuePanel from '../issues/IssuePanel.svelte';
   import OqlEditor from '../search/OqlEditor.svelte';
   import OqlHelp from '../search/OqlHelp.svelte';
   import BasicBuilder from '../search/BasicBuilder.svelte';
@@ -26,7 +26,8 @@
   import { ISSUE_KEYS } from '../lib/issueKeys.js';
   import { emptyBasic, fromOql, toOql } from '../lib/oql/builder.js';
   import { patiently } from '../lib/oql/retry.js';
-  import { parseSearchState, searchHref } from '../lib/oql/url.js';
+  import { draftFor, parseSearchState, searchHref } from '../lib/oql/url.js';
+  import { searchTopics } from '../lib/oql/topics.js';
   import { tooltip } from '../lib/tooltip.js';
   import { issueStore } from '../state/issues.svelte.js';
   import { live, liveState } from '../state/live.svelte.js';
@@ -46,16 +47,6 @@
 
   // ---- the query being edited, and the saved filter it came from
   let draft = $state(untrack(() => st.oql));
-  let urlOql = untrack(() => st.oql);
-  $effect(() => {
-    const q = st.oql;
-    untrack(() => {
-      if (q !== urlOql) {
-        urlOql = q;
-        draft = q;
-      }
-    });
-  });
 
   /** The saved filter in the URL: null, 'loading', 'missing' or the filter. */
   let saved = $state.raw(null);
@@ -67,7 +58,6 @@
     getFilter(id, { signal: ctrl.signal })
       .then((f) => {
         saved = f;
-        if (!untrack(() => st.oql)) draft = f.oql;
       })
       .catch((e) => {
         if (e?.name !== 'AbortError') saved = 'missing';
@@ -76,6 +66,15 @@
   });
   const filter = $derived(saved && typeof saved === 'object' ? saved : null);
   const modified = $derived(!!filter && draft.trim() !== filter.oql.trim());
+
+  // The editor follows the URL (Back, Forward, links) and the filter once it
+  // loads; edits in between are yours until the next of those.
+  const shown = $derived(JSON.stringify([st.oql, st.filter, filter?.id ?? null, filter?.oql ?? null]));
+  $effect(() => {
+    shown;
+    const next = untrack(() => draftFor(st, filter));
+    if (next !== null) untrack(() => (draft = next));
+  });
 
   // ---- running: a saved filter as itself (it counts the run), else the OQL
   let rev = $state(0);
@@ -93,10 +92,12 @@
 
   $effect(() => {
     const { oql, filter: filterId } = JSON.parse(runKey);
+    // Stop waiting out a 429 once this run is replaced.
+    const ctrl = new AbortController();
     const fetchPage = (cursor, limit) => {
       const q = `limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
       const url = filterId ? `/filters/${encodeURIComponent(filterId)}/issues?${q}` : `/search/issues?oql=${encodeURIComponent(oql)}&${q}`;
-      return patiently(() => api.get(url), { onWait: (ms) => (waiting = ms) }).finally(() => (waiting = 0));
+      return patiently(() => api.get(url, { signal: ctrl.signal }), { signal: ctrl.signal, onWait: (ms) => (waiting = ms) }).finally(() => (waiting = 0));
     };
     const l = createIssueList({
       api,
@@ -105,7 +106,10 @@
       filters: { ...emptyFilters(), order: 'query' },
       fetchPage,
       matches: () => null,
-      onUnknown: () => (changed = true),
+      // A rank change alone never changes what matches.
+      onUnknown: ({ fields }) => {
+        if (!fields?.length || fields.some((f) => f !== 'rank')) changed = true;
+      },
       me: untrack(() => me),
       pageSize: PAGE,
       onChange: (s) => (snap = s),
@@ -122,6 +126,7 @@
     });
     l.load();
     return () => {
+      ctrl.abort();
       l.destroy();
       untrack(() => {
         if (list === l) list = null;
@@ -135,7 +140,7 @@
     loadProjects();
     loadPeople();
   });
-  const topics = $derived(projects.items.map((p) => `project:${p.id}`).join(','));
+  const topics = $derived(searchTopics(snap.items, projects.items).join(','));
   $effect(() => {
     const l = list;
     if (!l || !topics) return;
@@ -152,6 +157,8 @@
 
   // ---- basic / advanced
   const basicValue = $derived(fromOql(draft));
+  // Basic only when the builder can show the query faithfully.
+  const mode = $derived(st.mode === 'basic' && basicValue ? 'basic' : 'advanced');
   let mismatch = $state(false);
   function setMode(mode) {
     if (mode === 'basic' && !basicValue && draft.trim()) return void (mismatch = true);
@@ -196,7 +203,6 @@
   let activeId = $state(null);
   /** @type {any} */ let table = $state();
   /** @type {any} */ let editor = $state();
-  /** @type {HTMLElement} */ let panel = $state();
   // The table is shared with project lists; across projects it is read-only
   // (edit in the side panel, which knows each issue's project).
   const tableMeta = { canEdit: false, targets: () => [], user: userOf };
@@ -210,12 +216,6 @@
     navigate(searchHref({ issue: null }, nav.query), { scroll: false });
     tick().then(() => table?.focus());
   }
-  let wasOpen = false;
-  $effect(() => {
-    const isOpen = !!openKey;
-    if (isOpen && !wasOpen) tick().then(() => (panel?.querySelector('#panel-title') ?? panel)?.focus({ preventScroll: true }));
-    wasOpen = isOpen;
-  });
   $effect(() => {
     const key = openKey;
     const found = key && snap.items.find((x) => x.key === key);
@@ -271,8 +271,8 @@
       </div>
       <div class="head-actions">
         <div class="modes" role="radiogroup" aria-label="Search mode">
-          <button type="button" role="radio" aria-checked={st.mode === 'basic'} onclick={() => setMode('basic')}>Basic</button>
-          <button type="button" role="radio" aria-checked={st.mode === 'advanced'} onclick={() => setMode('advanced')}>Advanced</button>
+          <button type="button" role="radio" aria-checked={mode === 'basic'} onclick={() => setMode('basic')}>Basic</button>
+          <button type="button" role="radio" aria-checked={mode === 'advanced'} onclick={() => setMode('advanced')}>Advanced</button>
         </div>
         <OqlHelp onpick={(oql) => ((draft = oql), run(oql))} />
       </div>
@@ -288,7 +288,7 @@
     {/if}
 
     <section class="query" aria-label="Query">
-      {#if st.mode === 'basic' && basicValue}
+      {#if mode === 'basic'}
         <BasicBuilder value={basicValue} onchange={onBasic} onrun={() => run()} />
         {#if draft}<p class="as-oql"><span>OQL</span><code>{draft}</code></p>{/if}
       {:else}
@@ -317,7 +317,7 @@
       <span class="count" aria-live="polite">
         {#if snap.status === 'ready'}{countText}{:else if waiting}Busy, trying again in {Math.ceil(waiting / 1000)}s…{/if}
       </span>
-      <span class="live {liveState.status}" role="img" aria-label={liveLabel} {@attach tooltip(liveLabel)}></span>
+      <span class="live {liveState.status}" class:hidden={snap.status !== 'ready'} role="img" aria-label={liveLabel} {@attach tooltip(liveLabel)}></span>
       {#if changed}
         <button type="button" class="changed" onclick={() => ((changed = false), list?.load())}><Icon name="refresh" size={14} />Issues changed that may match. Refresh</button>
       {/if}
@@ -368,9 +368,7 @@
   </div>
 
   {#if openKey}
-    <aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {openKey}">
-      <IssueDetail issueKey={openKey} mode="panel" headingId="panel-title" onclose={closePanel} />
-    </aside>
+    <IssuePanel issueKey={openKey} onclose={closePanel} />
   {/if}
 </div>
 
@@ -559,6 +557,9 @@
   .live.revoked {
     background: var(--danger);
   }
+  .live.hidden {
+    visibility: hidden;
+  }
   .loading {
     padding: var(--space-2) var(--space-4);
   }
@@ -569,28 +570,7 @@
     align-items: center;
     height: 42px;
   }
-  .side-panel {
-    position: fixed;
-    top: var(--topbar-height);
-    right: 0;
-    bottom: 0;
-    z-index: calc(var(--z-topbar) - 1);
-    width: var(--panel-w);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: var(--space-5) var(--space-6) var(--space-12);
-    background: var(--bg);
-    border-left: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-3);
-  }
-  .side-panel:focus {
-    outline: none;
-  }
   @media (max-width: 900px) {
-    .side-panel {
-      width: 100%;
-      padding: var(--space-4);
-    }
     .hint {
       display: none;
     }

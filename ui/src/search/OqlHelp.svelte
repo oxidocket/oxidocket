@@ -58,6 +58,8 @@
   }
   function onDocKey(e) {
     if (open && e.key === 'Escape') {
+      // Only this closes: not the issue panel or anything else Escape is bound to.
+      e.stopPropagation();
       open = false;
       btnWrap?.querySelector('button')?.focus();
     }

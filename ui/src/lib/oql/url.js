@@ -34,3 +34,15 @@ export function searchQuery(state, base = {}) {
 
 /** `/search?…` for `state`. */
 export const searchHref = (state, base) => `/search${toSearch(searchQuery(state, base))}`;
+
+/**
+ * What the editor shows for `state`: the query run, else the saved filter's
+ * query, else nothing. Null while the filter it needs has not loaded (keep
+ * what is shown until then).
+ * @param {SearchState} state @param {{ id: string, oql: string } | null} filter the loaded filter
+ */
+export function draftFor(state, filter) {
+  if (state.oql) return state.oql;
+  if (!state.filter) return '';
+  return filter?.id === state.filter ? filter.oql : null;
+}

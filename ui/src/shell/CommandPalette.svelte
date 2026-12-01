@@ -14,6 +14,7 @@
   import { loadProjects } from '../state/projects.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
   import { paletteSearch } from '../search/palette.svelte.js';
+  import { paletteOrder } from '../lib/oql/quick.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
@@ -37,11 +38,13 @@
   const jump = $derived(issueJumpCommand(query));
   // Search adds starred filters as commands, and issues and projects found by quick search.
   const found = $derived(paletteSearch.sections(query, jump ? jump.id.replace(/^jump-/, '') : null));
-  const sections = $derived([
-    ...(jump ? [{ group: 'Issue', items: [{ command: jump, indices: [] }] }] : []),
-    ...found.sections,
-    ...searchCommands(query, paletteCommands([...apiCommands, ...found.commands]).filter((c) => !found.hide.has(c.id)), recents),
-  ]);
+  const sections = $derived(
+    paletteOrder({
+      jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
+      commands: searchCommands(query, paletteCommands([...apiCommands, ...found.commands]), recents),
+      quick: found.sections,
+    }),
+  );
   const flat = $derived(sections.flatMap((s) => s.items));
 
   $effect(() => {

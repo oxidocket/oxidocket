@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { quickSections, textQuery } from './quick.js';
+import { paletteOrder, quickSections, textQuery } from './quick.js';
 
 const issue = (key, summary) => ({ issue: { id: `id-${key}`, key, summary, status: { name: 'To Do' } }, matched: 'summary', score: 1 });
 const results = {
@@ -42,5 +42,20 @@ describe('quick search in the palette', () => {
   it('turns free text into a text search', () => {
     expect(textQuery('login')).toBe('text ~ login');
     expect(textQuery('  login fails ')).toBe('text ~ "login fails"');
+  });
+});
+
+describe('palette order', () => {
+  const actions = { openIssue: vi.fn(), openProject: vi.fn(), search: vi.fn() };
+  it('keeps the typed key first and commands before search results, so Enter still runs the best command', () => {
+    const sec = (group) => ({ group, items: [{ command: { id: group }, indices: [] }] });
+    const order = paletteOrder({ jump: sec('Issue'), commands: [sec('Results')], quick: [sec('Matching issues'), sec('Search everywhere')] });
+    expect(order.map((s) => s.group)).toEqual(['Issue', 'Results', 'Matching issues', 'Search everywhere']);
+    expect(paletteOrder({ jump: null, commands: [], quick: [] })).toEqual([]);
+  });
+
+  it('leaves out projects the palette already lists', () => {
+    const sections = quickSections(results, 'login', { actions, known: new Set(['p1']) });
+    expect(sections.map((s) => s.group)).toEqual(['Matching issues', 'Search everywhere']);
   });
 });

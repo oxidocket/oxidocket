@@ -8,6 +8,7 @@ import { searchHref } from '../lib/oql/url.js';
 import { navigate } from '../state/nav.svelte.js';
 import { openIssue } from '../issues/jump.js';
 import { filterHref } from './filters.js';
+import { projects } from '../state/projects.svelte.js';
 
 const DEBOUNCE_MS = 120;
 const MIN_LENGTH = 2;
@@ -50,7 +51,7 @@ export const paletteSearch = {
     }, DEBOUNCE_MS);
   },
 
-  /** Starred filters (as commands), quick-search sections, and palette commands they replace. */
+  /** Starred filters (as commands) and quick-search sections. */
   sections(query, jumpKey = null) {
     const starred = state.starred.map((f) => ({
       id: `filter-${f.id}`,
@@ -61,9 +62,8 @@ export const paletteSearch = {
       subtitle: f.oql,
       run: () => navigate(filterHref(f)),
     }));
-    const sections = quickSections(state.results, query, { actions, jumpKey });
-    // Projects found here (best match first) replace the palette's own entries for them.
-    const hide = new Set(sections.length ? state.results.projects.map((p) => `project-${p.id}`) : []);
-    return { commands: starred, sections, hide };
+    // Your projects are palette commands already; list only the others found.
+    const known = new Set(projects.items.map((p) => p.id));
+    return { commands: starred, sections: quickSections(state.results, query, { actions, jumpKey, known }) };
   },
 };

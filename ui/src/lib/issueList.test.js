@@ -226,8 +226,19 @@ describe('issue list over a query the client cannot evaluate (OQL search)', () =
       pageSize: 2,
       onChange: (s) => (snap = s),
     });
-    return { list, server, fetchPage, unknown, keys: () => snap.items.map((i) => i.key), snap: () => snap };
+    return { api, list, server, fetchPage, unknown, keys: () => snap.items.map((i) => i.key), snap: () => snap };
   }
+
+  it('reports changes to issues it does not hold without fetching them, however many', async () => {
+    const t = setupQuery();
+    await t.list.load();
+    for (let n = 10; n < 70; n++) t.list.handle({ kind: 'issue.updated', data: { id: `i${n}`, key: `OXI-${n}`, fields: ['status'], actor_id: 'ada' } });
+    await settle();
+    expect(t.unknown).toHaveLength(60);
+    expect(t.api.calls.filter((p) => p.startsWith('/issues/'))).toEqual([]);
+    // Not a reason to re-run the query either.
+    expect(t.fetchPage).toHaveBeenCalledTimes(1);
+  });
 
   it('pages through the injected fetch, in the server’s order', async () => {
     const t = setupQuery();
@@ -249,5 +260,6 @@ describe('issue list over a query the client cannot evaluate (OQL search)', () =
     expect(t.snap().items[1].summary).toBe('Renamed');
     expect(t.snap().highlights.has('i1')).toBe(true);
     expect(t.unknown).toEqual(['OXI-9']);
+    expect(t.api.calls).not.toContain('/issues/OXI-9');
   });
 });

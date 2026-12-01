@@ -1,6 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { parseSearchState, searchHref, searchQuery } from './url.js';
+import { draftFor, parseSearchState, searchHref, searchQuery } from './url.js';
 import { emptyBasic, fromOql, toOql } from './builder.js';
+import { searchTopics } from './topics.js';
+
+describe('live topics for search', () => {
+  it('follows the results’ projects first, then others, within the stream’s budget', () => {
+    const items = [{ project_id: 'b' }, { project_id: 'a' }, { project_id: 'b' }];
+    const projects = [{ id: 'a' }, { id: 'c' }, { id: 'd', is_archived: true }, { id: 'e' }];
+    expect(searchTopics(items, projects)).toEqual(['project:a', 'project:b', 'project:c', 'project:e']);
+    expect(searchTopics(items, projects, 3)).toEqual(['project:a', 'project:b', 'project:c']);
+    const many = Array.from({ length: 300 }, (_, n) => ({ id: `p${n}` }));
+    expect(searchTopics([], many)).toHaveLength(40);
+  });
+});
+
+describe('the editor’s text for a URL', () => {
+  const f = { id: 'f1', oql: 'label = ui' };
+  const at = (query) => parseSearchState(query);
+  it('shows the query run, else the saved filter’s, else nothing', () => {
+    expect(draftFor(at({ oql: 'status = Done' }), null)).toBe('status = Done');
+    expect(draftFor(at({ filter: 'f1', oql: 'label = ux' }), f)).toBe('label = ux');
+    expect(draftFor(at({ filter: 'f1' }), f)).toBe('label = ui');
+    expect(draftFor(at({}), f)).toBe('');
+  });
+  it('waits for the right filter to load', () => {
+    expect(draftFor(at({ filter: 'f1' }), null)).toBe(null);
+    expect(draftFor(at({ filter: 'f2' }), f)).toBe(null);
+  });
+  it('follows Back and Forward between a filter, an edit of it and a blank search', () => {
+    // ?filter=f1 → ?filter=f1&oql=edited → back → sidebar "Search"
+    const steps = [{ filter: 'f1' }, { filter: 'f1', oql: 'label = ux' }, { filter: 'f1' }, {}];
+    expect(steps.map((q) => draftFor(at(q), f))).toEqual(['label = ui', 'label = ux', 'label = ui', '']);
+  });
+});
 
 describe('URL ↔ search state', () => {
   it('reads the query, the saved filter, the open issue and the mode', () => {

@@ -182,7 +182,13 @@
   });
   $effect(() => {
     if (!showList || !listEl) return;
-    listEl.querySelector(`#${CSS.escape(`${uid}-s-${active}`)}`)?.scrollIntoView({ block: 'nearest' });
+    // Scroll the list only: scrollIntoView would also scroll the page.
+    const el = listEl.querySelector(`#${CSS.escape(`${uid}-s-${active}`)}`);
+    if (!el) return;
+    const top = el.offsetTop - listEl.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (top < listEl.scrollTop) listEl.scrollTop = top;
+    else if (bottom > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = bottom - listEl.clientHeight;
   });
 
   async function setText(text, at) {

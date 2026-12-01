@@ -33,9 +33,10 @@ export function defaultMapEvent(ev) {
  *           timers?: { setTimeout: Function, clearTimeout: Function } }} opts
  *
  * A list over a query the client cannot evaluate (OQL search) injects
- * `fetchPage` and a `matches` that returns null ("can't tell"): changed rows
- * then update in place, and changes to issues not in the list go to
- * `onUnknown` instead of being placed.
+ * `fetchPage`, a `matches` that returns null ("can't tell") and `onUnknown`:
+ * changed rows then update in place, and changes to issues not in the list
+ * go to `onUnknown({ id, key, kind, fields })` without being fetched (nor re-running the
+ * query on a burst of them).
  */
 export function createIssueList(opts) {
   const {
@@ -54,7 +55,7 @@ export function createIssueList(opts) {
     timers = globalThis,
     fetchPage: fetchQuery,
     matches = (issue, ctx) => matchesFilters(issue, filters, ctx),
-    onUnknown = () => {},
+    onUnknown,
   } = opts;
   const compare = compareIssues(filters.order);
 
@@ -146,7 +147,7 @@ export function createIssueList(opts) {
     const present = items.some((x) => x.id === view.id);
     const mineEdit = !!me && actorId === me;
     const match = matches(view, { me, present });
-    if (match === null && !present) return onUnknown(view);
+    if (match === null && !present) return onUnknown?.(view);
     let list = items.filter((x) => x.id !== view.id);
     if (match === null) {
       list = items.map((x) => (x.id === view.id ? view : x)); // keep its place
@@ -176,8 +177,14 @@ export function createIssueList(opts) {
 
   async function flush() {
     flushTimer = null;
-    const batch = [...queue.values()];
+    let batch = [...queue.values()];
     queue.clear();
+    if (onUnknown) {
+      // Issues the list does not hold: report, don't fetch.
+      const held = new Set(items.map((x) => x.id));
+      for (const info of batch) if (!held.has(info.id)) onUnknown({ id: info.id, key: info.key, kind: info.kind, fields: info.fields });
+      batch = batch.filter((info) => held.has(info.id));
+    }
     if (!batch.length || destroyed) return;
     if (batch.length > bulkThreshold) return load({ keep: items.length });
     await Promise.all(
