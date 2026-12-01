@@ -412,7 +412,8 @@ pub async fn run(
     req: &ExportJob,
     beat: &Heartbeat,
 ) -> ApiResult<Value> {
-    let mut read = state.db.begin().await?;
+    let mut read_conn = super::job_connection(&state.db).await?;
+    let mut read = sqlx::Connection::begin(&mut read_conn).await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *read)
         .await?;
@@ -504,7 +505,8 @@ pub async fn run(
     );
 
     // Pass 2: write the archive.
-    let mut write = state.db.begin().await?;
+    let mut write_conn = super::job_connection(&state.db).await?;
+    let mut write = sqlx::Connection::begin(&mut write_conn).await?;
     store::create(
         &mut write,
         NewArchive {
@@ -547,6 +549,7 @@ pub async fn run(
         beat.set(0.5 + 0.45 * step(i));
     }
     read.commit().await?;
+    super::close_job_connection(read_conn).await;
     let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
     let mut out = Out {
         write: Some(&mut write),
@@ -557,6 +560,7 @@ pub async fn run(
     out.store(chunks).await?;
     let stored = store::complete(&mut write, archive_id, size, &sha256).await?;
     write.commit().await?;
+    super::close_job_connection(write_conn).await;
 
     let mut warnings = Vec::new();
     if dropped_links > 0 {

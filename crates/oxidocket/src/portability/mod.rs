@@ -170,6 +170,22 @@ pub fn lane_size() -> usize {
 
 /// Map codec I/O errors: the export size cap is the caller's problem (409),
 /// anything else is ours.
+/// A connection of its own for one export or import, outside the pool.
+/// Its buffers grow to the job's largest rows (a multi-megabyte history
+/// value, an 8 MiB batch); back in the pool it would keep them for good, so
+/// the job closes it ([`close_job_connection`]) or drops it when it fails.
+pub async fn job_connection(db: &PgPool) -> sqlx::Result<sqlx::PgConnection> {
+    Ok(db.acquire().await?.detach())
+}
+
+/// Close a [`job_connection`] (politely; it is gone either way).
+pub async fn close_job_connection(conn: sqlx::PgConnection) {
+    use sqlx::Connection;
+    if let Err(e) = conn.close().await {
+        tracing::debug!(error = %e, "closing a portability job connection");
+    }
+}
+
 pub fn io_err(e: std::io::Error) -> ApiError {
     let msg = e.to_string();
     if msg.contains("export limit") {

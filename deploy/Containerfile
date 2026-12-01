@@ -77,10 +77,15 @@ COPY --from=build /out/oxidocket /usr/local/bin/oxidocket
 COPY --from=ui /src/ui/dist /usr/share/oxidocket/ui
 
 # The app writes nothing to disk: run it with a read-only root filesystem.
+# GLIBC_TUNABLES: blocks of 1 MiB and more (large issue text and history
+# values during exports and imports) are mapped and returned to the system
+# when freed, instead of staying in glibc's heaps (measured in
+# docs/data-ownership.md, "Sizing and limits").
 ENV OXIDOCKET_LISTEN=0.0.0.0:8080 \
     OXIDOCKET_METRICS_LISTEN=0.0.0.0:9090 \
     OXIDOCKET_UI_DIR=/usr/share/oxidocket/ui \
-    OXIDOCKET_LOG_FORMAT=json
+    OXIDOCKET_LOG_FORMAT=json \
+    GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1048576
 
 ARG VERSION=dev
 ARG REVISION=unknown

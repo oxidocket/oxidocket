@@ -151,7 +151,8 @@ pub async fn apply(
     options: &ImportOptions,
     beat: Option<&Heartbeat>,
 ) -> Result<Value, ApplyError> {
-    let mut tx = state.db.begin().await?;
+    let mut conn = super::job_connection(&state.db).await?;
+    let mut tx = sqlx::Connection::begin(&mut conn).await?;
     let stored = store::lock(&mut tx, import_id)
         .await?
         .filter(|s| s.kind == "upload")
@@ -305,6 +306,7 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    super::close_job_connection(conn).await;
     Ok(result)
 }
 
