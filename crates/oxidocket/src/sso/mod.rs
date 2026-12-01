@@ -1,0 +1,477 @@
+//! Single sign-on: LDAP, OpenID Connect and SAML 2.0 identity providers.
+//!
+//! Providers are configured at runtime by administrators (stored in
+//! `auth_providers`, managed through `/api/v1/admin/auth-providers`). Every
+//! protocol produces an [`ExternalIdentity`]; [`provision::resolve_user`]
+//! maps it to an OxiDocket user (just-in-time provisioning) and the HTTP layer
+//! finishes with [`crate::auth::session::create`].
+//!
+//! Secrets (LDAP bind password, OIDC client secret, SAML SP private key) are
+//! write-only and sealed with [`secrets::SecretKey`] before they are stored.
+
+pub mod flow;
+pub mod ldap;
+pub mod oidc;
+pub mod provision;
+pub mod saml;
+pub mod secrets;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgExecutor, PgPool};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{config::Config, error::ApiError};
+
+/// Kind of identity provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Ldap,
+    Oidc,
+    Saml,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ldap => "ldap",
+            Self::Oidc => "oidc",
+            Self::Saml => "saml",
+        }
+    }
+
+    /// Names of the write-only secrets this kind accepts.
+    pub fn secret_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Ldap => &[ldap::BIND_PASSWORD],
+            Self::Oidc => &[oidc::CLIENT_SECRET],
+            Self::Saml => &[saml::SP_PRIVATE_KEY],
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ldap" => Some(Self::Ldap),
+            "oidc" => Some(Self::Oidc),
+            "saml" => Some(Self::Saml),
+            _ => None,
+        }
+    }
+}
+
+/// How identity-provider attributes map onto OxiDocket users. Attribute
+/// names are LDAP attributes, OIDC claims or SAML attribute names; unset
+/// names fall back to the provider kind's defaults when the provider is saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    /// Attribute holding the username (SAML: empty means the `NameID`).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Attribute holding the e-mail address.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Attribute holding the display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Attribute holding group names (LDAP: e.g. `memberOf`; also see
+    /// `group_base_dn`). Empty disables group mapping.
+    #[serde(default)]
+    pub groups: Option<String>,
+    /// Members of any of these groups become administrators, everyone else
+    /// loses administrator rights on login. Empty: admin rights are managed
+    /// in OxiDocket only. Compared case-insensitively against the group name
+    /// or full DN.
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    /// Create accounts on first login (default true). When false, only users
+    /// already linked to this provider may sign in.
+    #[serde(default = "yes")]
+    pub auto_create: bool,
+    /// Link a first-time login to an existing *local* account with the same
+    /// (verified) e-mail address. Off by default: enabling it trusts the
+    /// identity provider to own those e-mail addresses.
+    #[serde(default)]
+    pub link_by_email: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Mapping {
+    /// Fill unset attribute names with defaults (`None` keeps them unset).
+    #[must_use]
+    pub fn with_defaults(
+        mut self,
+        username: Option<&str>,
+        email: &str,
+        display_name: &str,
+        groups: Option<&str>,
+    ) -> Self {
+        fn fill(slot: &mut Option<String>, default: Option<&str>) {
+            if slot.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                *slot = default.map(str::to_owned);
+            }
+        }
+        fill(&mut self.username, username);
+        fill(&mut self.email, Some(email));
+        fill(&mut self.display_name, Some(display_name));
+        fill(&mut self.groups, groups);
+        self.admin_groups.retain(|g| !g.trim().is_empty());
+        self
+    }
+
+    /// Whether the given groups grant administrator rights. `None` when the
+    /// mapping does not manage admin rights.
+    pub fn grants_admin(&self, groups: &[String]) -> Option<bool> {
+        if self.admin_groups.is_empty() {
+            return None;
+        }
+        Some(groups.iter().any(|g| {
+            self.admin_groups.iter().any(|a| {
+                a.eq_ignore_ascii_case(g)
+                    || ldap::dn_first_value(g).is_some_and(|cn| a.eq_ignore_ascii_case(cn))
+            })
+        }))
+    }
+}
+
+/// Kind-specific provider settings (everything except secrets).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ProviderConfig {
+    Ldap(ldap::LdapConfig),
+    Oidc(oidc::OidcConfig),
+    Saml(saml::SamlConfig),
+}
+
+impl ProviderConfig {
+    /// Parse, normalise (apply defaults) and validate `value` for `kind`.
+    /// Validation errors are keyed `config.<field>`.
+    pub fn parse(kind: ProviderKind, value: serde_json::Value) -> Result<Self, ApiError> {
+        fn de<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, ApiError> {
+            serde_json::from_value(v).map_err(|e| ApiError::invalid("config", e.to_string()))
+        }
+        let config = match kind {
+            ProviderKind::Ldap => Self::Ldap(de::<ldap::LdapConfig>(value)?.normalized()),
+            ProviderKind::Oidc => Self::Oidc(de::<oidc::OidcConfig>(value)?.normalized()),
+            ProviderKind::Saml => Self::Saml(de::<saml::SamlConfig>(value)?.normalized()),
+        };
+        let mut errors = Errors::default();
+        match &config {
+            Self::Ldap(c) => c.validate(&mut errors),
+            Self::Oidc(c) => c.validate(&mut errors),
+            Self::Saml(c) => c.validate(&mut errors),
+        }
+        errors.into_result()?;
+        Ok(config)
+    }
+
+    pub fn mapping(&self) -> &Mapping {
+        match self {
+            Self::Ldap(c) => &c.mapping,
+            Self::Oidc(c) => &c.mapping,
+            Self::Saml(c) => &c.mapping,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_default()
+    }
+}
+
+/// Collects `config.<field>` validation messages.
+#[derive(Default)]
+pub struct Errors(BTreeMap<String, Vec<String>>);
+
+impl Errors {
+    pub fn add(&mut self, field: &str, message: impl Into<String>) {
+        self.0
+            .entry(format!("config.{field}"))
+            .or_default()
+            .push(message.into());
+    }
+
+    /// Require a non-blank value.
+    pub fn required(&mut self, field: &str, value: &str) {
+        if value.trim().is_empty() {
+            self.add(field, "is required");
+        }
+    }
+
+    /// Require an absolute `http(s)` URL.
+    pub fn http_url(&mut self, field: &str, value: &str) {
+        match url::Url::parse(value) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => {}
+            _ => self.add(field, "must be an absolute http(s) URL"),
+        }
+    }
+
+    pub fn into_result(self) -> Result<(), ApiError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::Validation(self.0))
+        }
+    }
+}
+
+/// A configured identity provider, as loaded from the database.
+#[derive(Debug, Clone)]
+pub struct Provider {
+    pub id: Uuid,
+    pub kind: ProviderKind,
+    pub name: String,
+    pub enabled: bool,
+    pub position: i32,
+    pub config: ProviderConfig,
+    pub secret_names: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    sealed_secrets: Option<Vec<u8>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ProviderRow {
+    id: Uuid,
+    kind: String,
+    name: String,
+    enabled: bool,
+    position: i32,
+    config: serde_json::Value,
+    secrets: Option<Vec<u8>>,
+    secret_names: Vec<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+const PROVIDER_COLUMNS: &str =
+    "id, kind, name, enabled, position, config, secrets, secret_names, created_at, updated_at";
+
+impl TryFrom<ProviderRow> for Provider {
+    type Error = anyhow::Error;
+
+    fn try_from(r: ProviderRow) -> anyhow::Result<Self> {
+        let kind = ProviderKind::parse(&r.kind)
+            .ok_or_else(|| anyhow::anyhow!("unknown provider kind {:?}", r.kind))?;
+        // Stored configs were validated on write; only deserialize here.
+        let config = match kind {
+            ProviderKind::Ldap => ProviderConfig::Ldap(serde_json::from_value(r.config)?),
+            ProviderKind::Oidc => ProviderConfig::Oidc(serde_json::from_value(r.config)?),
+            ProviderKind::Saml => ProviderConfig::Saml(serde_json::from_value(r.config)?),
+        };
+        Ok(Self {
+            id: r.id,
+            kind,
+            name: r.name,
+            enabled: r.enabled,
+            position: r.position,
+            config,
+            secret_names: r.secret_names,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            sealed_secrets: r.secrets,
+        })
+    }
+}
+
+/// Write-only provider secrets, by name.
+pub type Secrets = BTreeMap<String, String>;
+
+impl Provider {
+    /// Associated data binding sealed secrets to this provider row.
+    pub fn secrets_aad(id: Uuid) -> Vec<u8> {
+        format!("oxidocket:auth_providers:{id}").into_bytes()
+    }
+
+    /// Decrypt this provider's secrets.
+    pub fn secrets(&self, config: &Config) -> Result<Secrets, ApiError> {
+        let Some(sealed) = &self.sealed_secrets else {
+            return Ok(Secrets::new());
+        };
+        let key = config.secret_key.as_ref().ok_or_else(|| {
+            ApiError::Internal(anyhow::anyhow!(
+                "OXIDOCKET_SECRET_KEY is not set; cannot decrypt identity provider secrets"
+            ))
+        })?;
+        let plain = key
+            .open(&Self::secrets_aad(self.id), sealed)
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("provider {}: {e}", self.id)))?;
+        serde_json::from_slice(&plain).map_err(|e| ApiError::Internal(e.into()))
+    }
+
+    pub fn secret(&self, config: &Config, name: &str) -> Result<Option<String>, ApiError> {
+        Ok(self.secrets(config)?.remove(name))
+    }
+
+    /// Seal secrets for storage. Requires `OXIDOCKET_SECRET_KEY`.
+    pub fn seal_secrets(
+        config: &Config,
+        id: Uuid,
+        secrets: &Secrets,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        if secrets.is_empty() {
+            return Ok(None);
+        }
+        let key = config.secret_key.as_ref().ok_or_else(|| {
+            ApiError::invalid(
+                "secrets",
+                "the server has no OXIDOCKET_SECRET_KEY configured, so secrets cannot be stored",
+            )
+        })?;
+        let plain = serde_json::to_vec(secrets).map_err(|e| ApiError::Internal(e.into()))?;
+        Ok(Some(key.seal(&Self::secrets_aad(id), &plain)))
+    }
+
+    /// Path (under the public URL) that starts a browser login, if any.
+    pub fn login_path(&self) -> String {
+        match self.kind {
+            ProviderKind::Ldap => format!("/api/v1/auth/ldap/{}/login", self.id),
+            ProviderKind::Oidc => format!("/api/v1/auth/oidc/{}/login", self.id),
+            ProviderKind::Saml => format!("/api/v1/auth/saml/{}/login", self.id),
+        }
+    }
+}
+
+pub async fn list_providers(db: &PgPool) -> anyhow::Result<Vec<Provider>> {
+    let rows: Vec<ProviderRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PROVIDER_COLUMNS} FROM auth_providers ORDER BY position, lower(name)"
+    )))
+    .fetch_all(db)
+    .await?;
+    rows.into_iter().map(Provider::try_from).collect()
+}
+
+pub async fn get_provider<'e>(
+    db: impl PgExecutor<'e>,
+    id: Uuid,
+) -> anyhow::Result<Option<Provider>> {
+    let row: Option<ProviderRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PROVIDER_COLUMNS} FROM auth_providers WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    row.map(Provider::try_from).transpose()
+}
+
+/// An enabled provider of `kind`, or 404 (disabled providers do not exist
+/// for login purposes).
+pub async fn enabled_provider(
+    db: &PgPool,
+    id: Uuid,
+    kind: ProviderKind,
+) -> Result<Provider, ApiError> {
+    get_provider(db, id)
+        .await?
+        .filter(|p| p.enabled && p.kind == kind)
+        .ok_or_else(|| ApiError::not_found("identity provider"))
+}
+
+/// Whether username/password login against local accounts is allowed.
+/// `OXIDOCKET_FORCE_LOCAL_LOGIN=1` overrides the administrator's setting so an
+/// instance can always be recovered. The identity team's `/auth/login` must
+/// call this.
+pub async fn local_login_enabled(db: &PgPool, config: &Config) -> sqlx::Result<bool> {
+    if config.force_local_login {
+        return Ok(true);
+    }
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT local_login_enabled FROM auth_settings WHERE singleton")
+            .fetch_optional(db)
+            .await?;
+    Ok(enabled.unwrap_or(true))
+}
+
+/// Identity asserted by an identity provider, normalised across protocols.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalIdentity {
+    /// Stable, provider-unique subject (LDAP entryUUID/DN, OIDC `sub`, SAML NameID).
+    pub subject: String,
+    pub username: Option<String>,
+    pub email: Option<String>,
+    /// Whether the provider vouches for the e-mail address (required for
+    /// `link_by_email`).
+    pub email_verified: bool,
+    pub display_name: Option<String>,
+    pub groups: Vec<String>,
+}
+
+/// Parse one or more PEM certificates (DER bytes out).
+pub fn pem_certificates(
+    pem: &str,
+) -> anyhow::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    anyhow::ensure!(!certs.is_empty(), "no certificates found");
+    Ok(certs)
+}
+
+/// Case-insensitive de-duplication helper for multi-valued attributes.
+pub fn dedup(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    values
+        .into_iter()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && seen.insert(v.to_lowercase()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_defaults_fill_only_unset_names() {
+        let m = Mapping {
+            email: Some("emailAddress".into()),
+            username: Some("  ".into()),
+            admin_groups: vec![String::new(), "admins".into()],
+            ..Mapping::default()
+        }
+        .with_defaults(Some("uid"), "mail", "cn", None);
+        assert_eq!(m.username.as_deref(), Some("uid"));
+        assert_eq!(m.email.as_deref(), Some("emailAddress"));
+        assert_eq!(m.display_name.as_deref(), Some("cn"));
+        assert_eq!(m.groups, None);
+        assert_eq!(m.admin_groups, vec!["admins".to_owned()]);
+    }
+
+    #[test]
+    fn admin_groups_match_names_and_dns_case_insensitively() {
+        let m = Mapping {
+            admin_groups: vec!["OxiAdmins".into()],
+            ..Mapping::default()
+        };
+        assert_eq!(m.grants_admin(&["oxiadmins".into()]), Some(true));
+        assert_eq!(
+            m.grants_admin(&["cn=OxiAdmins,ou=groups,dc=example,dc=org".into()]),
+            Some(true)
+        );
+        assert_eq!(m.grants_admin(&["/oxiadmins".into()]), Some(false));
+        assert_eq!(m.grants_admin(&["users".into()]), Some(false));
+        assert_eq!(m.grants_admin(&[]), Some(false));
+        assert_eq!(Mapping::default().grants_admin(&["x".into()]), None);
+    }
+
+    #[test]
+    fn mapping_rejects_unknown_fields_and_defaults_auto_create() {
+        let m: Mapping = serde_json::from_str("{}").unwrap();
+        assert!(m.auto_create);
+        assert!(!m.link_by_email);
+        assert!(serde_json::from_str::<Mapping>(r#"{"usrname":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn dedup_trims_and_ignores_case() {
+        assert_eq!(
+            dedup(vec!["a".into(), " A ".into(), String::new(), "b".into()]),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+}

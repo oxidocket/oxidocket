@@ -20,9 +20,15 @@ argon2 = "0.6"
 axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64 = "0.23"
+chacha20poly1305 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+openidconnect = "4.1"
+openssl = "0.10"
 rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+samael = "0.0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
@@ -34,6 +40,7 @@ tower = "0.5"
 tower-http = { version = "0.7", features = ["trace", "cors", "fs", "compression-gzip", "compression-br", "request-id", "timeout", "set-header", "limit", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
 utoipa = { version = "6.0", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-axum = "0.3"
 uuid = { version = "1.26", features = ["v7", "serde"] }
