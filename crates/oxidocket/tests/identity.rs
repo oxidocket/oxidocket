@@ -162,35 +162,46 @@ async fn login_failures_are_indistinguishable(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn login_takes_comparable_time_for_unknown_users(pool: PgPool) {
+async fn login_takes_comparable_time_on_every_failure_path(pool: PgPool) {
     let app = TestApp::new(pool);
     app.user("alice").await;
-    login(&app, "warmup", PASSWORD).await; // initialise the dummy hash
+    let inactive = app.user("carol").await;
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        .bind(inactive.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    let sso = app.user("sso").await;
+    sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1")
+        .bind(sso.id)
+        .execute(app.db())
+        .await
+        .unwrap();
 
-    // Fastest of three runs per path, so one contended sample on a busy test
-    // machine cannot fail the gate.
-    let fastest = |name: &'static str| {
-        let app = &app;
-        async move {
-            let mut best = Duration::MAX;
-            for _ in 0..3 {
-                let start = std::time::Instant::now();
-                login(app, name, "not the password")
-                    .await
-                    .assert_status(401);
-                best = best.min(start.elapsed());
-            }
-            best
+    // Interleave the paths and keep the fastest of three runs each, so load
+    // on a busy test machine affects all of them alike and one contended
+    // sample cannot fail the gate. The dummy hash is a constant, so even the
+    // very first request pays full price.
+    let paths = ["nobody", "alice", "carol", "sso", "nobody@example.com"];
+    let mut best = [Duration::MAX; 5];
+    for _ in 0..3 {
+        for (i, name) in paths.iter().enumerate() {
+            let start = std::time::Instant::now();
+            login(&app, name, "not the password")
+                .await
+                .assert_status(401);
+            best[i] = best[i].min(start.elapsed());
         }
-    };
-    let known = fastest("alice").await;
-    let unknown = fastest("nobody").await;
-    // Both paths run a full Argon2 verification; without the dummy hash the
-    // unknown-user path would be orders of magnitude faster.
-    assert!(
-        unknown * 4 > known,
-        "unknown user answered suspiciously fast: {unknown:?} vs {known:?}"
-    );
+    }
+    let known = best[1];
+    for (name, t) in paths.iter().zip(best) {
+        // Without a dummy verification the other paths would be orders of
+        // magnitude faster than a real Argon2 check.
+        assert!(
+            t * 3 > known,
+            "{name} answered suspiciously fast: {t:?} vs {known:?} for a wrong password"
+        );
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -208,17 +219,24 @@ async fn login_requires_csrf_header_and_valid_body(pool: PgPool) {
     login(&app, "alice", &"x".repeat(5000))
         .await
         .assert_status(401);
+    // NUL bytes are refused before they reach Postgres (which cannot store them).
+    login(&app, "ali\0ce", PASSWORD).await.assert_status(401);
+    login(&app, "alice", "pass\0word").await.assert_status(401);
+
+    // Malformed JSON gets a problem+json error, not a plain-text one.
+    let res = app
+        .post("/api/v1/auth/login")
+        .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
+        .body("application/json", "{\"username\":")
+        .send()
+        .await;
+    assert!(res.status.is_client_error(), "{}", res.status);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn login_is_rate_limited_per_username(pool: PgPool) {
-    let app = app_with(pool, |c| {
-        c.login_limits = LoginLimits {
-            per_user: 3,
-            per_ip: 100,
-            window: Duration::from_mins(15),
-        };
-    });
+async fn login_is_rate_limited_per_account(pool: PgPool) {
+    let app = app_with(pool, |c| c.login_limits.per_user = 3);
     app.user("alice").await;
     app.user("bob").await;
 
@@ -235,10 +253,14 @@ async fn login_is_rate_limited_per_username(pool: PgPool) {
             .await
             .assert_status(401);
     }
-    // Locked out: even the right password is refused, with 429.
+    // Locked out (from this address): even the right password gets 429,
+    // and the email address shares the account's bucket.
     let res = login(&app, "ALICE", PASSWORD).await;
     res.assert_status(429);
     assert_eq!(res.json["type"], "rate_limited");
+    login(&app, "alice@example.com", PASSWORD)
+        .await
+        .assert_status(429);
     // Other accounts are unaffected; unknown names are limited the same way.
     login(&app, "bob", PASSWORD).await.assert_status(200);
     for _ in 0..3 {
@@ -262,17 +284,121 @@ async fn login_is_rate_limited_per_username(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn username_and_email_share_one_bucket(pool: PgPool) {
+    let app = TestApp::new(pool);
+    app.user("alice").await;
+    for i in 0..10 {
+        let who = if i % 2 == 0 {
+            "alice"
+        } else {
+            "alice@example.com"
+        };
+        login(&app, who, "bad password!").await.assert_status(401);
+    }
+    login(&app, "alice@example.com", PASSWORD)
+        .await
+        .assert_status(429);
+    login(&app, "alice", PASSWORD).await.assert_status(429);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_anonymous_attacker_cannot_lock_a_user_out(pool: PgPool) {
+    let app = app_with(pool, |c| c.trusted_proxy_hops = 1);
+    let root = app.admin("root").await;
+    let root_cookie = app.session(&root).await;
+
+    // Ten wrong passwords from the attacker's address lock only that address.
+    for _ in 0..10 {
+        login_from(&app, "198.51.100.66", "root", "guess guess!")
+            .await
+            .assert_status(401);
+    }
+    login_from(&app, "198.51.100.66", "root", PASSWORD)
+        .await
+        .assert_status(429);
+    // The real admin, elsewhere, still signs in (after a short slow-down).
+    let start = std::time::Instant::now();
+    login_from(&app, "203.0.113.5", "root", PASSWORD)
+        .await
+        .assert_status(200);
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    // A signed-in user's password change has its own bucket.
+    app.post("/api/v1/me/password")
+        .session(&root_cookie)
+        .json(json!({ "current_password": PASSWORD, "new_password": "a brand new pass" }))
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn distributed_attacks_hit_the_account_ceiling_and_admins_unlock(pool: PgPool) {
+    let app = app_with(pool, |c| {
+        c.trusted_proxy_hops = 1;
+        c.login_limits.per_user = 2;
+        c.login_limits.per_account = 4;
+    });
+    let root = app.admin("root").await;
+    let victim = app.user("victim").await;
+    for ip in ["10.1.0.1", "10.1.0.2"] {
+        for _ in 0..2 {
+            login_from(&app, ip, "victim", "guess guess!")
+                .await
+                .assert_status(401);
+        }
+    }
+    // Four failures from all addresses together: the account is locked.
+    login_from(&app, "10.1.0.3", "victim", PASSWORD)
+        .await
+        .assert_status(429);
+
+    let unlock = format!("/api/v1/users/{}/unlock", victim.id);
+    app.post(&unlock)
+        .token(&victim)
+        .send()
+        .await
+        .assert_status(403);
+    app.post(&format!("/api/v1/users/{}/unlock", uuid::Uuid::now_v7()))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(404);
+    app.post(&unlock)
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(audit_count(&app, "user.unlock").await, 1);
+    login_from(&app, "10.1.0.3", "victim", PASSWORD)
+        .await
+        .assert_status(200);
+
+    // An admin password reset also clears the lockout.
+    for ip in ["10.1.0.1", "10.1.0.2"] {
+        for _ in 0..2 {
+            login_from(&app, ip, "victim", "guess guess!")
+                .await
+                .assert_status(401);
+        }
+    }
+    let res = app
+        .post(&format!("/api/v1/users/{}/reset-password", victim.id))
+        .token(&root)
+        .json(json!({ "new_password": "reset by the admin" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    login_from(&app, "10.1.0.4", "victim", "reset by the admin")
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn rate_limit_holds_under_a_parallel_burst(pool: PgPool) {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
-    let app = app_with(pool, |c| {
-        c.login_limits = LoginLimits {
-            per_user: 3,
-            per_ip: 100,
-            window: Duration::from_mins(15),
-        };
-    });
+    let app = app_with(pool, |c| c.login_limits.per_user = 3);
     app.user("alice").await;
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..20 {
@@ -304,9 +430,8 @@ async fn login_is_rate_limited_per_client_ip(pool: PgPool) {
     let app = app_with(pool, |c| {
         c.trusted_proxy_hops = 1;
         c.login_limits = LoginLimits {
-            per_user: 100,
             per_ip: 3,
-            window: Duration::from_mins(15),
+            ..LoginLimits::default()
         };
     });
     app.user("alice").await;
@@ -524,6 +649,25 @@ async fn me_profile_updates_validate_and_never_touch_privileges(pool: PgPool) {
     for field in ["display_name", "email", "avatar_url"] {
         assert!(res.json["errors"][field].is_array(), "{field}");
     }
+    // NUL bytes and backslash "paths" (`/\host` is protocol-relative) are 422s.
+    let res = app
+        .patch("/api/v1/me")
+        .token(&alice)
+        .json(json!({ "display_name": "A\u{0}B", "email": "a\u{0}@b.co", "avatar_url": "/\\evil.test/x.png" }))
+        .send()
+        .await;
+    res.assert_status(422);
+    for field in ["display_name", "email", "avatar_url"] {
+        assert!(res.json["errors"][field].is_array(), "{field}");
+    }
+    let res = app
+        .patch("/api/v1/me")
+        .token(&alice)
+        .json(json!({ "display_name": "Zoë 🚀 管理者" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["display_name"], "Zoë 🚀 管理者");
     let res = app
         .patch("/api/v1/me")
         .token(&alice)
@@ -532,7 +676,7 @@ async fn me_profile_updates_validate_and_never_touch_privileges(pool: PgPool) {
         .await;
     res.assert_status(422);
     assert!(res.json["errors"]["email"].is_array());
-    assert_eq!(audit_count(&app, "user.update").await, 2);
+    assert_eq!(audit_count(&app, "user.update").await, 3);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -570,6 +714,8 @@ async fn preferences_default_to_dark_and_are_validated(pool: PgPool) {
 
     for bad in [
         json!({ "theme": "neon" }),
+        json!({ "theme": "dark", "x": "a\u{0}b" }),
+        json!({ "theme": "dark", "k\u{0}": 1 }),
         json!({ "theme": null }),
         json!(["theme"]),
         json!({ "blob": "x".repeat(20_000) }),
@@ -595,7 +741,7 @@ async fn preferences_default_to_dark_and_are_validated(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn password_change_verifies_applies_policy_and_revokes_other_sessions(pool: PgPool) {
     let app = TestApp::new(pool);
-    app.user("alice").await;
+    let alice = app.user("alice").await;
     let current = session_cookie(&login(&app, "alice", PASSWORD).await);
     let other = session_cookie(&login(&app, "alice", PASSWORD).await);
     let change = |body: Value| {
@@ -610,13 +756,18 @@ async fn password_change_verifies_applies_policy_and_revokes_other_sessions(pool
             .await;
     res.assert_status(422);
     assert!(res.json["errors"]["current_password"].is_array());
+    assert_eq!(audit_count(&app, "user.password_change_failed").await, 1);
     let res = change(json!({ "current_password": PASSWORD, "new_password": "short" })).await;
     res.assert_status(422);
     assert!(res.json["errors"]["new_password"].is_array());
     change(json!({ "current_password": PASSWORD, "new_password": PASSWORD }))
         .await
         .assert_status(422);
+    change(json!({ "current_password": PASSWORD, "new_password": "nul\0in the middle" }))
+        .await
+        .assert_status(422);
 
+    // API tokens survive a password change unless asked otherwise.
     change(json!({ "current_password": PASSWORD, "new_password": "a brand new pass" }))
         .await
         .assert_status(204);
@@ -630,24 +781,61 @@ async fn password_change_verifies_applies_policy_and_revokes_other_sessions(pool
         .send()
         .await
         .assert_status(401);
+    app.get("/api/v1/me")
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(200);
     login(&app, "alice", PASSWORD).await.assert_status(401);
     login(&app, "alice", "a brand new pass")
         .await
         .assert_status(200);
     assert_eq!(audit_count(&app, "user.password_change").await, 1);
+
+    change(json!({
+        "current_password": "a brand new pass",
+        "new_password": "and another one",
+        "revoke_tokens": true
+    }))
+    .await
+    .assert_status(204);
+    app.get("/api/v1/me")
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(401);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn password_change_guesses_are_limited_per_account(pool: PgPool) {
+    let app = app_with(pool, |c| c.login_limits.per_user = 2);
+    let alice = app.user("alice").await;
+    let cookie = app.session(&alice).await;
+    let change = |current: &str| {
+        app.post("/api/v1/me/password")
+            .session(&cookie)
+            .json(json!({ "current_password": current, "new_password": "a brand new pass" }))
+            .send()
+    };
+    change("wrong one!!").await.assert_status(422);
+    change("wrong two!!").await.assert_status(422);
+    change(PASSWORD).await.assert_status(429);
+    // Anonymous logins are a separate bucket and unaffected.
+    login(&app, "alice", PASSWORD).await.assert_status(200);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn password_change_is_refused_for_sso_accounts(pool: PgPool) {
     let app = TestApp::new(pool);
     let sso = app.user("sso").await;
+    let cookie = app.session(&sso).await;
     sqlx::query("UPDATE users SET password_hash = NULL, auth_source = 'ldap' WHERE id = $1")
         .bind(sso.id)
         .execute(app.db())
         .await
         .unwrap();
     app.post("/api/v1/me/password")
-        .token(&sso)
+        .session(&cookie)
         .json(json!({ "current_password": "whatever!!", "new_password": "a brand new pass" }))
         .send()
         .await
@@ -713,6 +901,7 @@ async fn personal_access_tokens_lifecycle(pool: PgPool) {
     res.assert_status(201);
     assert_eq!(res.json["scopes"], json!(["read", "write"]));
     assert_eq!(res.json["expires_at"], "2999-01-01T00:00:00Z");
+    let writer = as_token(res.json["token"].as_str().unwrap());
 
     // Someone else cannot revoke it; the owner can, and it stops working.
     let bob = app.user("bob").await;
@@ -745,8 +934,30 @@ async fn personal_access_tokens_lifecycle(pool: PgPool) {
             .any(|t| t["id"] == id)
     );
 
+    // Revoke all at once (session only).
+    app.delete("/api/v1/me/tokens")
+        .token(&writer)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete("/api/v1/me/tokens")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(204);
+    for t in [&writer, &alice] {
+        app.get("/api/v1/me")
+            .token(t)
+            .send()
+            .await
+            .assert_status(401);
+    }
+    let list = app.get("/api/v1/me/tokens").session(&cookie).send().await;
+    assert_eq!(list.json["items"], json!([]));
+
     assert_eq!(audit_count(&app, "token.create").await, 2);
     assert_eq!(audit_count(&app, "token.revoke").await, 1);
+    assert_eq!(audit_count(&app, "token.revoke_all").await, 1);
     let logged: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE data::text LIKE $1")
         .bind(format!("%{plaintext}%"))
         .fetch_one(app.db())
@@ -760,21 +971,28 @@ async fn token_creation_is_validated_and_cannot_escalate(pool: PgPool) {
     let app = TestApp::new(pool);
     let alice = app.user("alice").await;
     let root = app.admin("root").await;
-    let create =
-        |user: &TestUser, body: Value| app.post("/api/v1/me/tokens").token(user).json(body).send();
+    let alice_cookie = app.session(&alice).await;
+    let root_cookie = app.session(&root).await;
+    let create = |cookie: &str, body: Value| {
+        app.post("/api/v1/me/tokens")
+            .session(cookie)
+            .json(body)
+            .send()
+    };
 
     for body in [
         json!({ "name": "", "scopes": ["read"] }),
+        json!({ "name": "t\0", "scopes": ["read"] }),
         json!({ "name": "x", "scopes": [] }),
         json!({ "name": "x", "scopes": ["root"] }),
         json!({ "name": "x", "scopes": ["read"], "expires_at": "2000-01-01T00:00:00Z" }),
         json!({ "name": "x", "scopes": ["admin"] }), // not an admin
     ] {
-        create(&alice, body).await.assert_status(422);
+        create(&alice_cookie, body).await.assert_status(422);
     }
 
     // An admin can mint an admin token, and it can call admin write APIs.
-    let res = create(&root, json!({ "name": "ops", "scopes": ["admin"] })).await;
+    let res = create(&root_cookie, json!({ "name": "ops", "scopes": ["admin"] })).await;
     res.assert_status(201);
     assert_eq!(res.json["scopes"], json!(["read", "write", "admin"]));
     let ops = as_token(res.json["token"].as_str().unwrap());
@@ -785,19 +1003,76 @@ async fn token_creation_is_validated_and_cannot_escalate(pool: PgPool) {
         .await
         .assert_status(201);
 
-    // A write-only token of an admin cannot mint an admin token.
-    let res = create(&root, json!({ "name": "rw", "scopes": ["write"] })).await;
+    // A write-only token of an admin cannot use admin APIs.
+    let res = create(&root_cookie, json!({ "name": "rw", "scopes": ["write"] })).await;
     let rw = as_token(res.json["token"].as_str().unwrap());
-    create(&rw, json!({ "name": "esc", "scopes": ["admin"] }))
-        .await
-        .assert_status(422);
-    // ...nor use admin APIs.
     app.post("/api/v1/users")
         .token(&rw)
         .json(json!({ "username": "nope" }))
         .send()
         .await
         .assert_status(403);
+}
+
+/// Tokens never manage credentials: no minting (so a short-lived or revoked
+/// token cannot leave a long-lived child behind), no password change, no
+/// session management.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn api_tokens_cannot_manage_credentials(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await; // full-access (empty-scope) admin token
+    let cookie = app.session(&root).await;
+    let session_id = app
+        .get("/api/v1/me/sessions")
+        .session(&cookie)
+        .send()
+        .await
+        .json["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let res = app
+        .post("/api/v1/me/tokens")
+        .token(&root)
+        .json(json!({ "name": "child", "scopes": ["write"] }))
+        .send()
+        .await;
+    res.assert_status(403);
+    assert!(res.text().contains("API tokens cannot manage credentials"));
+    app.post("/api/v1/me/password")
+        .token(&root)
+        .json(json!({ "current_password": PASSWORD, "new_password": "a brand new pass" }))
+        .send()
+        .await
+        .assert_status(403);
+    app.get("/api/v1/me/sessions")
+        .token(&root)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&format!("/api/v1/me/sessions/{session_id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete("/api/v1/me/tokens")
+        .token(&root)
+        .send()
+        .await
+        .assert_status(403);
+    // The browser session is untouched.
+    app.get("/api/v1/me")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(200);
+    // Listing token metadata with a token is fine.
+    app.get("/api/v1/me/tokens")
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
 }
 
 // ---------------------------------------------------------------------------
@@ -897,7 +1172,8 @@ async fn users_directory_searches_paginates_and_protects_emails(pool: PgPool) {
             .collect()
     };
 
-    // Keyset pagination over every active user, in username order.
+    // Keyset pagination over every user, in username order. Deactivated
+    // users are listed for everyone (history refers to them), flagged.
     let mut seen = Vec::new();
     let mut url = "/api/v1/users?limit=2".to_owned();
     loop {
@@ -909,41 +1185,65 @@ async fn users_directory_searches_paginates_and_protects_emails(pool: PgPool) {
             None => break,
         }
     }
-    assert_eq!(seen, ["alice", "bob", "carol", "dave", "erin", "root"]);
+    assert_eq!(
+        seen,
+        ["alice", "bob", "carol", "dave", "erin", "root", "zed"]
+    );
+    let res = app.get("/api/v1/users?q=zed").token(&alice).send().await;
+    assert_eq!(res.json["items"][0]["is_active"], false);
+    // Pickers ask for active users only.
+    let res = app
+        .get("/api/v1/users?is_active=true")
+        .token(&alice)
+        .send()
+        .await;
+    assert_eq!(
+        names(&res),
+        ["alice", "bob", "carol", "dave", "erin", "root"]
+    );
+    let res = app
+        .get("/api/v1/users?is_active=false")
+        .token(&alice)
+        .send()
+        .await;
+    assert_eq!(names(&res), ["zed"]);
 
-    // Admins also see inactive users.
-    let res = app.get("/api/v1/users").token(&root).send().await;
-    assert!(names(&res).contains(&"zed".to_owned()));
-
-    // Search: username, display name (case-insensitive), exact email.
+    // Search: username and display name, case-insensitive.
     let res = app.get("/api/v1/users?q=CAR").token(&alice).send().await;
     assert_eq!(names(&res), ["carol"]);
     let res = app.get("/api/v1/users?q=DAVE").token(&alice).send().await;
     assert_eq!(names(&res), ["dave"]);
+    let res = app.get("/api/v1/users?q=Gone").token(&alice).send().await;
+    assert_eq!(names(&res), ["zed"]);
+    // Email search (even exact: it would confirm an address) is admin-only.
+    for q in ["erin@example.com", "example.com"] {
+        let res = app
+            .get(&format!("/api/v1/users?q={q}"))
+            .token(&alice)
+            .send()
+            .await;
+        assert_eq!(names(&res), Vec::<String>::new(), "{q}");
+    }
     let res = app
         .get("/api/v1/users?q=erin@example.com")
-        .token(&alice)
+        .token(&root)
         .send()
         .await;
     assert_eq!(names(&res), ["erin"]);
-    // Partial email matching (enumeration) is for admins only.
-    let res = app
-        .get("/api/v1/users?q=example.com")
-        .token(&alice)
-        .send()
-        .await;
-    assert_eq!(names(&res), Vec::<String>::new());
     let res = app
         .get("/api/v1/users?q=example.com")
         .token(&root)
         .send()
         .await;
     assert_eq!(names(&res).len(), 7);
-    // Wildcards are literal.
+    // Wildcards are literal; NUL is refused.
     let res = app.get("/api/v1/users?q=%25").token(&alice).send().await;
     assert_eq!(names(&res), Vec::<String>::new());
-    let res = app.get("/api/v1/users?q=Gone").token(&alice).send().await;
-    assert_eq!(names(&res), Vec::<String>::new());
+    app.get("/api/v1/users?q=a%00b")
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(422);
 
     // Emails are hidden from other non-admin users.
     let res = app.get("/api/v1/users?q=bob").token(&alice).send().await;
@@ -985,6 +1285,16 @@ async fn get_user_by_id_or_username(pool: PgPool) {
         .await
         .assert_status(404);
     app.get("/api/v1/users/bob").send().await.assert_status(401);
+
+    // Deactivated users stay resolvable (as in the list), flagged inactive.
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        .bind(bob.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    let res = app.get("/api/v1/users/bob").token(&alice).send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["is_active"], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,6 +1361,16 @@ async fn admins_create_users(pool: PgPool) {
     let res = app
         .post("/api/v1/users")
         .token(&root)
+        .json(json!({ "username": "nul1", "email": "a\u{0}@b.co", "display_name": "x\u{0}" }))
+        .send()
+        .await;
+    res.assert_status(422);
+    for field in ["email", "display_name"] {
+        assert!(res.json["errors"][field].is_array(), "{field}");
+    }
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
         .json(json!({ "username": "NEWBIE" }))
         .send()
         .await;
@@ -1098,7 +1418,7 @@ async fn admins_update_and_deactivate_users(pool: PgPool) {
     assert!(res.json["email"].is_null());
     assert_eq!(res.json["is_admin"], true);
 
-    // Deactivation kills sessions and makes tokens inert.
+    // Deactivation deletes sessions and revokes tokens.
     let res = app
         .patch(&url)
         .token(&root)
@@ -1125,7 +1445,17 @@ async fn admins_update_and_deactivate_users(pool: PgPool) {
         .assert_status(401);
     login(&app, "bob", PASSWORD).await.assert_status(401);
 
-    // Reactivation restores access.
+    let (sessions_revoked, tokens_revoked): (i64, i64) = sqlx::query_as(
+        "SELECT (data->>'sessions_revoked')::bigint, (data->>'tokens_revoked')::bigint
+           FROM audit_log WHERE action = 'user.update' AND data ? 'tokens_revoked'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!((sessions_revoked, tokens_revoked), (1, 1));
+
+    // Reactivation lets the user sign in again, but revoked credentials stay
+    // revoked.
     app.patch(&url)
         .token(&root)
         .json(json!({ "is_active": true }))
@@ -1136,7 +1466,8 @@ async fn admins_update_and_deactivate_users(pool: PgPool) {
         .token(&bob)
         .send()
         .await
-        .assert_status(200);
+        .assert_status(401);
+    login(&app, "bob", PASSWORD).await.assert_status(200);
     assert_eq!(audit_count(&app, "user.update").await, 3);
 }
 
@@ -1205,9 +1536,15 @@ async fn admins_reset_passwords(pool: PgPool) {
     let res = app.post(&url).token(&root).send().await;
     res.assert_status(200);
     assert_eq!(res.json["sessions_revoked"], 1);
+    assert_eq!(res.json["tokens_revoked"], 1);
     let generated = res.json["generated_password"].as_str().unwrap().to_owned();
     app.get("/api/v1/me")
         .session(&bob_cookie)
+        .send()
+        .await
+        .assert_status(401);
+    app.get("/api/v1/me")
+        .token(&bob)
         .send()
         .await
         .assert_status(401);

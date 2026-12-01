@@ -198,11 +198,36 @@ pub fn username_errors(username: &str) -> Vec<String> {
     out
 }
 
+/// NUL can never be stored in Postgres `text`/`jsonb`; reject it at the edge
+/// (as 422, or 401 at login) instead of failing in the database.
+pub fn has_nul(s: &str) -> bool {
+    s.contains('\0')
+}
+
+/// Shared check for free-text fields: bounded length (in characters) and no
+/// control characters (which includes NUL).
+pub fn text_errors(s: &str, min: usize, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let len = s.trim().chars().count();
+    if len < min || len > max {
+        out.push(if min > 0 {
+            format!("must be {min} to {max} characters")
+        } else {
+            format!("must be at most {max} characters")
+        });
+    }
+    if s.chars().any(char::is_control) {
+        out.push("must not contain control characters".into());
+    }
+    out
+}
+
 /// A pragmatic email check: one `@`, non-empty local part, a dotted domain,
-/// no whitespace. Deliverability is the mail server's problem.
+/// no whitespace or control characters. Deliverability is the mail server's
+/// problem.
 pub fn email_errors(email: &str) -> Vec<String> {
     let valid = email.len() <= MAX_EMAIL
-        && !email.chars().any(char::is_whitespace)
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
         && email.split_once('@').is_some_and(|(local, domain)| {
             !local.is_empty()
                 && !domain.contains('@')
@@ -218,26 +243,26 @@ pub fn email_errors(email: &str) -> Vec<String> {
 }
 
 pub fn display_name_errors(name: &str) -> Vec<String> {
-    let len = name.trim().chars().count();
-    if len == 0 {
-        vec!["must not be blank".into()]
-    } else if len > MAX_DISPLAY_NAME {
-        vec![format!("must be at most {MAX_DISPLAY_NAME} characters")]
-    } else {
-        Vec::new()
+    if name.trim().is_empty() {
+        return vec!["must not be blank".into()];
     }
+    text_errors(name, 1, MAX_DISPLAY_NAME)
 }
 
-/// Avatars must be `https://` URLs (allowed by the CSP) or same-origin paths.
+/// Avatars must be `https://` URLs (allowed by the CSP) or same-origin paths
+/// with a single leading slash. Backslashes are refused everywhere: browsers
+/// treat `/\host` like `//host`, a protocol-relative URL to another origin.
 pub fn avatar_url_errors(url: &str) -> Vec<String> {
     let ok = url.len() <= MAX_URL
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
         && (url.starts_with("https://") && url.len() > "https://".len()
             || url.starts_with('/') && !url.starts_with("//"));
     if ok {
         Vec::new()
     } else {
-        vec!["must be an https:// URL or a path starting with /".into()]
+        vec!["must be an https:// URL or a path starting with a single /".into()]
     }
 }
 
@@ -246,6 +271,9 @@ pub fn password_errors(password: &str) -> Vec<String> {
     let mut out = password::policy_violations(password);
     if password.len() > MAX_PASSWORD {
         out.push(format!("must be at most {MAX_PASSWORD} bytes"));
+    }
+    if has_nul(password) {
+        out.push("must not contain NUL characters".into());
     }
     out
 }
@@ -408,6 +436,18 @@ impl UserChanges {
     }
 }
 
+/// Revoke every active API token of a user (admin reset, deactivation, or
+/// "sign out everywhere"). Returns how many were revoked.
+pub async fn revoke_all_tokens<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> ApiResult<u64> {
+    Ok(sqlx::query(
+        "UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +465,7 @@ mod tests {
         assert!(!ok(username_errors("alice@example.com")));
         assert!(!ok(username_errors("-alice")));
         assert!(!ok(username_errors("al ice")));
+        assert!(!ok(username_errors("ad\0min")));
         assert!(!ok(username_errors(&"x".repeat(65))));
     }
 
@@ -432,7 +473,7 @@ mod tests {
     fn emails() {
         assert!(ok(email_errors("a@b.co")));
         for bad in [
-            "", "a", "a@b", "@b.co", "a@@b.co", "a b@c.co", "a@.co", "a@b.",
+            "", "a", "a@b", "@b.co", "a@@b.co", "a b@c.co", "a@.co", "a@b.", "a\0@b.co",
         ] {
             assert!(!ok(email_errors(bad)), "{bad}");
         }
@@ -446,6 +487,8 @@ mod tests {
             "http://x.test/a.png",
             "javascript:alert(1)",
             "//evil.test/a",
+            "/\\evil.test/a",
+            "https://x.test\\@evil.test",
             "https://",
         ] {
             assert!(!ok(avatar_url_errors(bad)), "{bad}");
@@ -453,10 +496,17 @@ mod tests {
     }
 
     #[test]
-    fn display_names_and_passwords() {
+    fn text_fields_and_passwords() {
         assert!(!ok(display_name_errors("   ")));
-        assert!(ok(display_name_errors("Alice")));
+        assert!(ok(display_name_errors("Zoë 🚀 管理者")));
+        assert!(!ok(display_name_errors("A\0B")));
+        assert!(!ok(display_name_errors(&"x".repeat(MAX_DISPLAY_NAME + 1))));
+        assert!(ok(text_errors("ci token", 1, 100)));
+        assert!(!ok(text_errors("", 1, 100)));
+        assert!(!ok(text_errors("t\0", 1, 100)));
         assert!(!ok(password_errors(&"x".repeat(MAX_PASSWORD + 1))));
+        assert!(!ok(password_errors("long enough\0pass")));
         assert!(ok(password_errors("long enough pass")));
+        assert!(has_nul("a\0") && !has_nul("a"));
     }
 }

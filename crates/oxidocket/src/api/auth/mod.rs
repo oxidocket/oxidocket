@@ -7,8 +7,9 @@
 //!   all get the same 401 body, after the same Argon2 work (a dummy hash is
 //!   verified when there is no real one) so neither the response nor its
 //!   timing reveals whether an account exists.
-//! * Attempts are rate limited per identifier and per client IP in Postgres,
-//!   so the limit holds across every pod.
+//! * Attempts are rate limited per account (username and email share a
+//!   bucket) and client IP in Postgres, so limits hold across every pod; see
+//!   [`limiter`] for why an anonymous attacker cannot lock a user out.
 //! * Login and signup require the `X-Requested-With: oxidocket` header, which
 //!   blocks login CSRF (a cross-site form cannot set it).
 
@@ -23,7 +24,6 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::OnceCell;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -109,137 +109,7 @@ pub fn require_csrf(headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-/// Cluster-safe brute-force limiter backed by the `login_attempts` table.
-///
-/// Admission runs in a transaction holding advisory locks on the identifier
-/// and the client IP, so concurrent attempts on any pod are serialised per
-/// key: each one counts every attempt admitted before it, and a burst of
-/// parallel requests cannot slip past the limit. Admitted attempts are
-/// recorded as failures until [`Attempt::succeeded`]; rejected ones leave no
-/// row, so the lockout ends when the oldest counted failure leaves the window
-/// and a flood cannot grow the table without bound.
-pub mod limiter {
-    use sqlx::PgPool;
-
-    use crate::{config::LoginLimits, error::ApiResult};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind {
-        Login,
-        Signup,
-    }
-
-    impl Kind {
-        fn as_str(self) -> &'static str {
-            match self {
-                Self::Login => "login",
-                Self::Signup => "signup",
-            }
-        }
-    }
-
-    /// Advisory-lock classes (first key of the two-int form), so identifier
-    /// and IP locks never collide with each other or with other features.
-    const LOCK_CLASS_KEY: i32 = 0x0D0C_0001;
-    const LOCK_CLASS_IP: i32 = 0x0D0C_0002;
-
-    /// An attempt that was admitted; resolve it with [`Attempt::succeeded`]
-    /// or leave it in place as a counted failure.
-    #[derive(Debug)]
-    pub struct Attempt {
-        pub id: i64,
-        kind: Kind,
-        key: String,
-    }
-
-    /// Record an attempt and check it against the limits. `Ok(None)` means
-    /// the caller is over a limit and must get a 429.
-    ///
-    /// Logins are limited per identifier (`limits.per_user`) and per IP
-    /// (`limits.per_ip`). Signups count every attempt per IP against
-    /// `limits.per_user`, the stricter figure.
-    pub async fn admit(
-        db: &PgPool,
-        limits: &LoginLimits,
-        kind: Kind,
-        key: &str,
-        ip: Option<&str>,
-    ) -> ApiResult<Option<Attempt>> {
-        let window = i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX);
-        let mut tx = db.begin().await?;
-        // Always identifier first, then IP: a fixed order cannot deadlock.
-        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
-            .bind(LOCK_CLASS_KEY)
-            .bind(kind.as_str())
-            .bind(key)
-            .execute(&mut *tx)
-            .await?;
-        if let Some(ip) = ip {
-            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || ':' || $3))")
-                .bind(LOCK_CLASS_IP)
-                .bind(kind.as_str())
-                .bind(ip)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let (by_key, by_ip): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM login_attempts
-                      WHERE kind = $1 AND username = $2
-                        AND at >= now() - make_interval(secs => $4)),
-                    (SELECT count(*) FROM login_attempts
-                      WHERE kind = $1 AND ip = $3
-                        AND at >= now() - make_interval(secs => $4))",
-        )
-        .bind(kind.as_str())
-        .bind(key)
-        .bind(ip)
-        .bind(window)
-        .fetch_one(&mut *tx)
-        .await?;
-        // Counts exclude this attempt, hence `>=`.
-        let over = match kind {
-            Kind::Login => {
-                by_key >= i64::from(limits.per_user) || by_ip >= i64::from(limits.per_ip)
-            }
-            Kind::Signup => by_ip >= i64::from(limits.per_user),
-        };
-        if over {
-            return Ok(None); // dropping the transaction releases the locks
-        }
-        sqlx::query("DELETE FROM login_attempts WHERE at < now() - make_interval(secs => $1)")
-            .bind(window)
-            .execute(&mut *tx)
-            .await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO login_attempts (kind, username, ip) VALUES ($1, $2, $3) RETURNING id",
-        )
-        .bind(kind.as_str())
-        .bind(key)
-        .bind(ip)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(Some(Attempt {
-            id,
-            kind,
-            key: key.to_owned(),
-        }))
-    }
-
-    impl Attempt {
-        /// A successful login clears the identifier's failure history.
-        /// Signups stay counted: the per-IP signup limit counts successes too.
-        pub async fn succeeded(self, db: &PgPool) -> ApiResult<()> {
-            if self.kind == Kind::Login {
-                sqlx::query("DELETE FROM login_attempts WHERE kind = 'login' AND username = $1")
-                    .bind(&self.key)
-                    .execute(db)
-                    .await?;
-            }
-            Ok(())
-        }
-    }
-}
+pub mod limiter;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LoginResponse {
@@ -300,15 +170,11 @@ fn invalid_credentials() -> Response {
         .into_response()
 }
 
-/// A real Argon2 hash of a random secret, verified when an account has no
-/// usable hash so that every failure path costs the same.
-async fn dummy_hash() -> ApiResult<&'static str> {
-    static DUMMY: OnceCell<String> = OnceCell::const_new();
-    DUMMY
-        .get_or_try_init(|| password::hash(crate::auth::token::generate("")))
-        .await
-        .map(String::as_str)
-}
+/// A real Argon2id hash (production parameters) of a random secret that was
+/// discarded. Verified when an account has no usable hash so that every
+/// failure path costs the same, from the very first request. A unit test
+/// keeps its parameters in step with `password::hash`.
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$wGflNGRrUeSGrAgpTipZJg$r49sOomkTf9JAD5wA/ZNg6DIOPJc7f58M5yZ/5GuLqY";
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct LoginRequest {
@@ -327,7 +193,8 @@ struct Credentials {
 /// Sign in with a username (or email) and password. Sets the session cookie.
 ///
 /// Requires `X-Requested-With: oxidocket`. Wrong usernames and wrong
-/// passwords get the same 401. Too many failures return 429.
+/// passwords get the same 401. Repeated failures are slowed down and then
+/// refused with 429.
 #[utoipa::path(
     post, path = "/auth/login", tag = "auth", operation_id = "login",
     security(()),
@@ -348,21 +215,14 @@ async fn login(
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
     let identifier = req.username.trim().to_lowercase();
-    if identifier.is_empty() || identifier.len() > MAX_EMAIL || req.password.len() > MAX_PASSWORD {
+    if identifier.is_empty()
+        || identifier.len() > MAX_EMAIL
+        || req.password.len() > MAX_PASSWORD
+        || users::has_nul(&identifier)
+        || users::has_nul(&req.password)
+    {
         return Ok(invalid_credentials());
     }
-    let Some(attempt) = limiter::admit(
-        &state.db,
-        &state.config.login_limits,
-        limiter::Kind::Login,
-        &identifier,
-        client.ip.as_deref(),
-    )
-    .await?
-    else {
-        tracing::warn!(ip = ?client.ip, "login rate limit hit");
-        return Err(ApiError::RateLimited);
-    };
 
     // Usernames cannot contain '@', so the identifier's shape picks the column.
     let sql = if identifier.contains('@') {
@@ -374,14 +234,29 @@ async fn login(
         .bind(&identifier)
         .fetch_optional(&state.db)
         .await?;
+    // Username and email of one account share a bucket.
+    let key = found.as_ref().map_or_else(
+        || limiter::name_key(&identifier),
+        |c| limiter::account_key(c.id),
+    );
+    let Some(attempt) = limiter::admit(
+        &state.db,
+        &state.config.login_limits,
+        limiter::Kind::Login,
+        &key,
+        client.ip.as_deref(),
+    )
+    .await?
+    else {
+        tracing::warn!(ip = ?client.ip, "login rate limit hit");
+        return Err(ApiError::RateLimited);
+    };
+
     let usable = found
         .as_ref()
         .filter(|c| c.is_active)
         .and_then(|c| c.password_hash.clone());
-    let stored = match &usable {
-        Some(h) => h.clone(),
-        None => dummy_hash().await?.to_owned(),
-    };
+    let stored = usable.clone().unwrap_or_else(|| DUMMY_HASH.to_owned());
     let verified = password::verify(req.password, stored).await && usable.is_some();
 
     let Some(user) = found.as_ref().filter(|_| verified) else {
@@ -511,7 +386,7 @@ async fn signup(
         &state.db,
         &state.config.login_limits,
         limiter::Kind::Signup,
-        &username.to_lowercase(),
+        &limiter::name_key(&username),
         client.ip.as_deref(),
     )
     .await?
@@ -552,4 +427,23 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(login))
         .routes(routes!(logout))
         .routes(routes!(signup_settings, signup))
+}
+
+#[cfg(test)]
+mod tests {
+    use argon2::password_hash::phc::PasswordHash;
+
+    use super::*;
+
+    /// The dummy hash must cost exactly what a real one does.
+    #[tokio::test]
+    async fn dummy_hash_matches_production_parameters() {
+        let real = password::hash("anything at all".into()).await.unwrap();
+        let real = PasswordHash::new(&real).unwrap();
+        let dummy = PasswordHash::new(DUMMY_HASH).unwrap();
+        assert_eq!(dummy.algorithm, real.algorithm);
+        assert_eq!(dummy.version, real.version);
+        assert_eq!(dummy.params, real.params);
+        assert!(!password::verify(String::new(), DUMMY_HASH.into()).await);
+    }
 }

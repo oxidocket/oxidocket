@@ -1,5 +1,12 @@
 //! The signed-in user: profile, UI preferences, password, personal access
 //! tokens and browser sessions.
+//!
+//! **Credential management is session-only.** Minting tokens, changing the
+//! password and listing or revoking sessions require a browser session: an
+//! API token can never create another credential (so a short-lived or
+//! revoked token cannot leave a long-lived child behind) or sign the owner
+//! out. A token may still revoke tokens, so a leaked one can be killed from
+//! a script.
 
 use axum::{
     Json,
@@ -34,6 +41,17 @@ pub const MAX_TOKEN_NAME: usize = 100;
 pub const MAX_ACTIVE_TOKENS: i64 = 100;
 /// Token scopes, weakest first. Each scope implies the ones before it.
 pub const SCOPES: [&str; 3] = ["read", "write", "admin"];
+
+/// Refuse API tokens on credential-management endpoints.
+fn require_session(user: &AuthUser) -> ApiResult<()> {
+    if user.credential == Credential::Session {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "API tokens cannot manage credentials; sign in with a browser session",
+        ))
+    }
+}
 
 /// The current user's account plus their UI preferences.
 #[derive(Debug, Serialize, ToSchema)]
@@ -75,6 +93,17 @@ async fn load_me(state: &AppState, user_id: Uuid) -> ApiResult<Me> {
     })
 }
 
+fn audit_self<'a>(user: &AuthUser, action: &'a str, data: Value) -> audit::Entry<'a> {
+    audit::Entry {
+        actor_id: Some(user.id),
+        action,
+        target_type: "user",
+        target_id: user.id.to_string(),
+        project_id: None,
+        data,
+    }
+}
+
 /// The signed-in user, with preferences.
 #[utoipa::path(
     get, path = "/me", tag = "me", operation_id = "getMe",
@@ -101,7 +130,11 @@ pub struct UpdateMe {
 #[utoipa::path(
     patch, path = "/me", tag = "me", operation_id = "updateMe",
     request_body = UpdateMe,
-    responses((status = 200, body = Me), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = Me), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
 )]
 async fn update_me(
     State(state): State<AppState>,
@@ -119,14 +152,7 @@ async fn update_me(
     changes.apply(&mut *tx, user.id).await?;
     audit::record(
         &mut *tx,
-        audit::Entry {
-            actor_id: Some(user.id),
-            action: "user.update",
-            target_type: "user",
-            target_id: user.id.to_string(),
-            project_id: None,
-            data: json!({ "changes": changes }),
-        },
+        audit_self(&user, "user.update", json!({ "changes": changes })),
     )
     .await?;
     tx.commit().await?;
@@ -147,7 +173,11 @@ async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiRe
 #[utoipa::path(
     put, path = "/me/preferences", tag = "me", operation_id = "putPreferences",
     request_body = Object,
-    responses((status = 200, body = Object), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 200, body = Object), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
 )]
 async fn put_preferences(
     State(state): State<AppState>,
@@ -163,10 +193,18 @@ async fn put_preferences(
     {
         errs.add("theme", [format!("must be one of {}", THEMES.join(", "))]);
     }
-    if prefs.to_string().len() > MAX_PREFERENCES_BYTES {
+    let serialized = prefs.to_string();
+    if serialized.len() > MAX_PREFERENCES_BYTES {
         errs.add(
             "preferences",
             [format!("must be at most {MAX_PREFERENCES_BYTES} bytes")],
+        );
+    }
+    // serde_json escapes NUL as \u0000, which jsonb cannot store.
+    if serialized.contains("\\u0000") {
+        errs.add(
+            "preferences",
+            ["must not contain NUL characters".to_owned()],
         );
     }
     errs.into_result()?;
@@ -182,6 +220,9 @@ async fn put_preferences(
 pub struct ChangePassword {
     pub current_password: String,
     pub new_password: String,
+    /// Also revoke all your API tokens (default false).
+    #[serde(default)]
+    pub revoke_tokens: bool,
 }
 
 /// The raw session token hash of this request, if it is cookie-authenticated.
@@ -191,15 +232,18 @@ fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// Change your password. Signs out every other session.
+/// Change your password. Signs out every other session; with
+/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
 ///
-/// Wrong current passwords count towards the login rate limit.
+/// Wrong current passwords are audited and limited per account, separately
+/// from anonymous login failures.
 #[utoipa::path(
     post, path = "/me/password", tag = "me", operation_id = "changePassword",
     request_body = ChangePassword,
     responses(
         (status = 204, description = "Password changed; other sessions revoked"),
         (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
         (status = 409, body = Problem, description = "Account has no local password (SSO)"),
         (status = 422, body = Problem),
         (status = 429, body = Problem),
@@ -212,6 +256,7 @@ async fn change_password(
     jar: CookieJar,
     Json(req): Json<ChangePassword>,
 ) -> ApiResult<StatusCode> {
+    require_session(&user)?;
     let stored: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user.id)
@@ -231,21 +276,29 @@ async fn change_password(
         );
     }
     errs.into_result()?;
-    if req.current_password.len() > users::MAX_PASSWORD {
-        return Err(ApiError::invalid("current_password", "is incorrect"));
-    }
     let Some(attempt) = limiter::admit(
         &state.db,
         &state.config.login_limits,
-        limiter::Kind::Login,
-        &user.username.to_lowercase(),
+        limiter::Kind::Password,
+        &limiter::account_key(user.id),
         client.ip.as_deref(),
     )
     .await?
     else {
         return Err(ApiError::RateLimited);
     };
-    if !password::verify(req.current_password, stored).await {
+    let plausible =
+        req.current_password.len() <= users::MAX_PASSWORD && !users::has_nul(&req.current_password);
+    if !(plausible && password::verify(req.current_password, stored).await) {
+        audit::record(
+            &state.db,
+            audit_self(
+                &user,
+                "user.password_change_failed",
+                json!({ "ip": client.ip, "reason": "wrong_current_password" }),
+            ),
+        )
+        .await?;
         return Err(ApiError::invalid("current_password", "is incorrect"));
     }
     attempt.succeeded(&state.db).await?;
@@ -258,7 +311,7 @@ async fn change_password(
         .bind(new_hash)
         .execute(&mut *tx)
         .await?;
-    let revoked = sqlx::query(
+    let sessions_revoked = sqlx::query(
         "DELETE FROM sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2)",
     )
     .bind(user.id)
@@ -266,16 +319,22 @@ async fn change_password(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let tokens_revoked = if req.revoke_tokens {
+        users::revoke_all_tokens(&mut *tx, user.id).await?
+    } else {
+        0
+    };
     audit::record(
         &mut *tx,
-        audit::Entry {
-            actor_id: Some(user.id),
-            action: "user.password_change",
-            target_type: "user",
-            target_id: user.id.to_string(),
-            project_id: None,
-            data: json!({ "sessions_revoked": revoked, "ip": client.ip }),
-        },
+        audit_self(
+            &user,
+            "user.password_change",
+            json!({
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+                "ip": client.ip,
+            }),
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -338,7 +397,7 @@ fn effective_scopes(user: &AuthUser, requested: &[String]) -> Result<Vec<String>
     }
     if let Some(s) = wanted.iter().find(|s| !user.has_scope(s)) {
         errs.push(format!(
-            "the current token lacks the {s:?} scope, so it cannot grant it"
+            "the current credential lacks the {s:?} scope, so it cannot grant it"
         ));
     }
     if errs.is_empty() {
@@ -374,25 +433,25 @@ async fn list_tokens(
 }
 
 /// Create a personal access token. The plaintext is in the response only.
+/// Browser sessions only: tokens cannot mint tokens.
 #[utoipa::path(
     post, path = "/me/tokens", tag = "me", operation_id = "createToken",
     request_body = CreateToken,
-    responses((status = 201, body = CreatedToken), (status = 401, body = Problem), (status = 422, body = Problem))
+    responses(
+        (status = 201, body = CreatedToken), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
 )]
 async fn create_token(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<CreateToken>,
 ) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
+    require_session(&user)?;
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
-    let len = name.chars().count();
-    if len == 0 || len > MAX_TOKEN_NAME {
-        errs.add(
-            "name",
-            [format!("must be 1 to {MAX_TOKEN_NAME} characters")],
-        );
-    }
+    errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
     let scopes = effective_scopes(&user, &req.scopes).unwrap_or_else(|e| {
         errs.add("scopes", e);
         Vec::new()
@@ -455,7 +514,11 @@ async fn create_token(
 #[utoipa::path(
     delete, path = "/me/tokens/{id}", tag = "me", operation_id = "revokeToken",
     params(("id" = Uuid, Path, description = "Token id")),
-    responses((status = 204), (status = 401, body = Problem), (status = 404, body = Problem))
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 404, body = Problem),
+    )
 )]
 async fn revoke_token(
     State(state): State<AppState>,
@@ -488,6 +551,31 @@ async fn revoke_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Revoke all of your tokens. Browser sessions only.
+#[utoipa::path(
+    delete, path = "/me/tokens", tag = "me", operation_id = "revokeAllTokens",
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+    )
+)]
+async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
+    require_session(&user)?;
+    let mut tx = state.db.begin().await?;
+    let revoked = users::revoke_all_tokens(&mut *tx, user.id).await?;
+    audit::record(
+        &mut *tx,
+        audit_self(
+            &user,
+            "token.revoke_all",
+            json!({ "tokens_revoked": revoked }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
@@ -504,11 +592,14 @@ pub struct SessionInfo {
     pub current: bool,
 }
 
-/// Your active browser sessions, most recently used first.
+/// Your active browser sessions, newest first. Browser sessions only.
 #[utoipa::path(
     get, path = "/me/sessions", tag = "me", operation_id = "listSessions",
     params(PageParams),
-    responses((status = 200, body = Page<SessionInfo>), (status = 401, body = Problem))
+    responses(
+        (status = 200, body = Page<SessionInfo>), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session"),
+    )
 )]
 async fn list_sessions(
     State(state): State<AppState>,
@@ -516,14 +607,17 @@ async fn list_sessions(
     jar: CookieJar,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<SessionInfo>>> {
+    require_session(&user)?;
+    // Keyed on (created_at, id), which never change, so pages stay stable
+    // while sessions are in use.
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
     let rows: Vec<SessionInfo> = sqlx::query_as(
         "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip,
                 COALESCE(token_hash = $2, false) AS current
            FROM sessions
           WHERE user_id = $1 AND expires_at > now()
-            AND ($3::timestamptz IS NULL OR (last_seen_at, id) < ($3, $4))
-          ORDER BY last_seen_at DESC, id DESC LIMIT $5",
+            AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+          ORDER BY created_at DESC, id DESC LIMIT $5",
     )
     .bind(user.id)
     .bind(current_session_hash(&user, &jar))
@@ -533,15 +627,20 @@ async fn list_sessions(
     .fetch_all(&state.db)
     .await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |s| {
-        (s.last_seen_at, s.id)
+        (s.created_at, s.id)
     })))
 }
 
 /// Revoke one of your sessions. Revoking the current one signs you out.
+/// Browser sessions only.
 #[utoipa::path(
     delete, path = "/me/sessions/{id}", tag = "me", operation_id = "revokeSession",
     params(("id" = Uuid, Path, description = "Session id")),
-    responses((status = 204), (status = 401, body = Problem), (status = 404, body = Problem))
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 404, body = Problem),
+    )
 )]
 async fn revoke_session(
     State(state): State<AppState>,
@@ -549,6 +648,7 @@ async fn revoke_session(
     jar: CookieJar,
     Path(id): Path<Uuid>,
 ) -> ApiResult<(CookieJar, StatusCode)> {
+    require_session(&user)?;
     let mut tx = state.db.begin().await?;
     let was_current: Option<bool> = sqlx::query_scalar(
         "DELETE FROM sessions WHERE id = $1 AND user_id = $2
@@ -586,7 +686,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_me, update_me))
         .routes(routes!(get_preferences, put_preferences))
         .routes(routes!(change_password))
-        .routes(routes!(list_tokens, create_token))
+        .routes(routes!(list_tokens, create_token, revoke_all_tokens))
         .routes(routes!(revoke_token))
         .routes(routes!(list_sessions))
         .routes(routes!(revoke_session))
@@ -628,10 +728,16 @@ mod tests {
             effective_scopes(&admin, &req(&["admin"])).unwrap(),
             ["read", "write", "admin"]
         );
-        // An admin's write-scoped token cannot mint an admin token.
+        // Defence in depth (tokens are refused before this): a weaker
+        // credential can never grant a stronger scope.
         let admin_write = caller(true, Credential::ApiToken, &["read", "write"]);
         assert!(effective_scopes(&admin_write, &req(&["admin"])).is_err());
-        assert!(effective_scopes(&admin_write, &req(&["write"])).is_ok());
+    }
+
+    #[test]
+    fn only_sessions_manage_credentials() {
+        assert!(require_session(&caller(false, Credential::Session, &[])).is_ok());
+        assert!(require_session(&caller(true, Credential::ApiToken, &["admin"])).is_err());
     }
 
     #[test]

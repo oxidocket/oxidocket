@@ -60,12 +60,23 @@ impl fmt::Debug for Config {
 
 /// Failed-attempt limits within a sliding window, enforced in Postgres so
 /// they hold across every pod.
+///
+/// The tight per-account limit is scoped to one client IP, so an anonymous
+/// attacker cannot lock a user out from everywhere. The global per-account
+/// ceiling is much higher, and past `per_user` failures every further attempt
+/// on that account is progressively delayed.
 #[derive(Debug, Clone, Copy)]
 pub struct LoginLimits {
-    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per username.
+    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per account from
+    /// one client IP. Also the per-IP signup limit, the authenticated
+    /// password-change limit, and the point where slow-down starts.
     pub per_user: u32,
     /// `OXIDOCKET_LOGIN_MAX_PER_IP` (default 50): failures per client IP.
     pub per_ip: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (default 100): failures per account
+    /// from all IPs together before it is locked for the rest of the window
+    /// (admins can unlock with `POST /users/{id}/unlock`).
+    pub per_account: u32,
     /// `OXIDOCKET_LOGIN_WINDOW_MINUTES` (default 15).
     pub window: Duration,
 }
@@ -75,6 +86,7 @@ impl Default for LoginLimits {
         Self {
             per_user: 10,
             per_ip: 50,
+            per_account: 100,
             window: Duration::from_mins(15),
         }
     }
@@ -135,6 +147,7 @@ impl Config {
             login_limits: LoginLimits {
                 per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
                 per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
+                per_account: parse("OXIDOCKET_LOGIN_MAX_PER_ACCOUNT", 100)?,
                 window: Duration::from_mins(parse("OXIDOCKET_LOGIN_WINDOW_MINUTES", 15u64)?),
             },
         })

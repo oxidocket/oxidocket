@@ -1,5 +1,9 @@
 //! User directory (any signed-in user, for pickers) and administration
-//! (admins only): create, update, deactivate, reset passwords.
+//! (admins only): create, update, deactivate, reset passwords, unlock.
+//!
+//! Deactivated users stay visible to everyone, flagged `is_active: false`,
+//! in both the list and `GET /users/{id}`: issue history and assignee fields
+//! still refer to them. Pickers filter with `?is_active=true`.
 
 use axum::{
     Json,
@@ -12,7 +16,10 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::pagination::{Page, PageParams};
+use super::{
+    auth::limiter,
+    pagination::{Page, PageParams},
+};
 use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
@@ -22,12 +29,16 @@ use crate::{
     users::{self, NewUser, User, UserChanges},
 };
 
+pub const MAX_QUERY: usize = 200;
+
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct UserSearch {
-    /// Matches username and display name (substring, case-insensitive) and
-    /// email (exact for everyone; substring for administrators).
+    /// Case-insensitive substring of the username or display name; for
+    /// administrators also of the email address.
     pub q: Option<String>,
+    /// Only active (`true`) or only deactivated (`false`) users.
+    pub is_active: Option<bool>,
 }
 
 /// Escape `%`, `_` and `\` so user input is matched literally by `ILIKE`.
@@ -44,12 +55,12 @@ fn like_pattern(q: &str) -> String {
     out
 }
 
-/// List users, ordered by username. Non-admins see active users only, and
-/// see other users' email addresses as `null`.
+/// List users, ordered by username. Only administrators can search by email,
+/// and other users' email addresses are `null` for non-administrators.
 #[utoipa::path(
     get, path = "/users", tag = "users", operation_id = "listUsers",
     params(UserSearch, PageParams),
-    responses((status = 200, body = Page<User>), (status = 401, body = Problem))
+    responses((status = 200, body = Page<User>), (status = 401, body = Problem), (status = 422, body = Problem))
 )]
 async fn list_users(
     State(state): State<AppState>,
@@ -62,7 +73,10 @@ async fn list_users(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .map(|q| q.chars().take(200).collect::<String>());
+        .map(|q| q.chars().take(MAX_QUERY).collect::<String>());
+    if q.as_deref().is_some_and(users::has_nul) {
+        return Err(ApiError::invalid("q", "must not contain NUL characters"));
+    }
     let after: Option<(String, Uuid)> = page.after()?;
     let rows: Vec<User> = sqlx::query_as(concat!(
         "SELECT ",
@@ -70,16 +84,15 @@ async fn list_users(
         " FROM users
           WHERE ($1::text IS NULL
                  OR username ILIKE $1 OR display_name ILIKE $1
-                 OR lower(email) = lower($2)
-                 OR ($3 AND email ILIKE $1))
-            AND ($3 OR is_active)
+                 OR ($2 AND email ILIKE $1))
+            AND ($3::boolean IS NULL OR is_active = $3)
             AND ($4::text IS NULL OR (lower(username), id) > ($4, $5))
           ORDER BY lower(username), id
           LIMIT $6"
     ))
     .bind(q.as_deref().map(like_pattern))
-    .bind(q.as_deref())
     .bind(user.is_admin)
+    .bind(search.is_active)
     .bind(after.as_ref().map(|a| a.0.clone()))
     .bind(after.as_ref().map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
@@ -167,14 +180,12 @@ async fn create_user(
     .await?;
     audit::record(
         &mut *tx,
-        audit::Entry {
-            actor_id: Some(admin.id),
-            action: "user.create",
-            target_type: "user",
-            target_id: user.id.to_string(),
-            project_id: None,
-            data: json!({ "username": user.username, "is_admin": user.is_admin }),
-        },
+        admin_entry(
+            &admin,
+            "user.create",
+            user.id,
+            json!({ "username": user.username, "is_admin": user.is_admin }),
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -246,22 +257,33 @@ async fn update_user(
     let after = changes.apply(&mut *tx, id).await?;
     let mut data = json!({ "changes": changes });
     if before.is_active && !after.is_active {
+        // Kill every credential: sessions are deleted, tokens revoked (not
+        // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
+        data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut *tx, id).await?);
     }
-    audit::record(
-        &mut *tx,
-        audit::Entry {
-            actor_id: Some(admin.id),
-            action: "user.update",
-            target_type: "user",
-            target_id: id.to_string(),
-            project_id: None,
-            data,
-        },
-    )
-    .await?;
+    if !before.is_active && after.is_active {
+        data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
+    }
+    audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
     tx.commit().await?;
     Ok(Json(after))
+}
+
+fn admin_entry<'a>(
+    admin: &AdminUser,
+    action: &'a str,
+    target: Uuid,
+    data: serde_json::Value,
+) -> audit::Entry<'a> {
+    audit::Entry {
+        actor_id: Some(admin.id),
+        action,
+        target_type: "user",
+        target_id: target.to_string(),
+        project_id: None,
+        data,
+    }
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -275,9 +297,11 @@ pub struct ResetPasswordResult {
     /// Present only when the server generated the password. Shown once.
     pub generated_password: Option<String>,
     pub sessions_revoked: u64,
+    pub tokens_revoked: u64,
 }
 
-/// Set a user's password. Admin only. Signs out all of the user's sessions.
+/// Set a user's password. Admin only. Signs out all of the user's sessions,
+/// revokes all of their API tokens and clears their failed-login lockout.
 /// The body is optional; without `new_password` one is generated.
 #[utoipa::path(
     post, path = "/users/{id}/reset-password", tag = "users", operation_id = "resetUserPassword",
@@ -320,23 +344,60 @@ async fn reset_password(
         .execute(&mut *tx)
         .await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
+    let tokens_revoked = users::revoke_all_tokens(&mut *tx, id).await?;
+    let attempts_cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
         &mut *tx,
-        audit::Entry {
-            actor_id: Some(admin.id),
-            action: "user.password_reset",
-            target_type: "user",
-            target_id: id.to_string(),
-            project_id: None,
-            data: json!({ "generated": password.generated.is_some(), "sessions_revoked": sessions_revoked }),
-        },
+        admin_entry(
+            &admin,
+            "user.password_reset",
+            id,
+            json!({
+                "generated": password.generated.is_some(),
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+                "login_attempts_cleared": attempts_cleared,
+            }),
+        ),
     )
     .await?;
     tx.commit().await?;
     Ok(Json(ResetPasswordResult {
         generated_password: password.generated,
         sessions_revoked,
+        tokens_revoked,
     }))
+}
+
+/// Clear a user's failed-login lockout. Admin only.
+#[utoipa::path(
+    post, path = "/users/{id}/unlock", tag = "users", operation_id = "unlockUser",
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 204, description = "Failed attempts cleared"),
+        (status = 401, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem),
+    )
+)]
+async fn unlock_user(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    users::get(&mut *tx, id).await?;
+    let cleared = limiter::clear_account(&mut *tx, id).await?;
+    audit::record(
+        &mut *tx,
+        admin_entry(
+            &admin,
+            "user.unlock",
+            id,
+            json!({ "login_attempts_cleared": cleared }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -344,6 +405,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_users, create_user))
         .routes(routes!(get_user, update_user))
         .routes(routes!(reset_password))
+        .routes(routes!(unlock_user))
 }
 
 #[cfg(test)]
