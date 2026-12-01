@@ -83,6 +83,13 @@ pub async fn resolve_user(
 ) -> Result<Resolved, sqlx::Error> {
     for _ in 0..3 {
         if let Some(resolved) = resolve_once(tx, provider, ident).await? {
+            if let Ok(id) = resolved {
+                // The provider just authenticated this identity: it is proven.
+                sqlx::query("UPDATE users SET sso_proven_at = now() WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
             return Ok(resolved);
         }
     }

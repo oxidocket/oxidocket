@@ -49,9 +49,42 @@ pub struct User {
     pub auth_source: String,
     pub created_at: DateTime<Utc>,
     pub last_login_at: Option<DateTime<Utc>>,
+    /// Administrators only: how the user can sign in right now, in one word:
+    /// `sso`, `password` or `none` (the drawer's "Can't sign in").
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_method: Option<String>,
+    /// Administrators only: each way in (local password, or a linked identity
+    /// on an enabled provider, with whether it has been used yet).
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_methods: Option<Vec<crate::sso::guards::SignInMethod>>,
 }
 
 impl User {
+    /// Fill in `sign_in_method(s)` for administrators (no-op for others):
+    /// they reveal authentication details.
+    pub async fn with_sign_in_methods(
+        users: Vec<Self>,
+        db: &sqlx::PgPool,
+        viewer: &AuthUser,
+    ) -> ApiResult<Vec<Self>> {
+        if !viewer.is_admin {
+            return Ok(users);
+        }
+        let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
+        let mut methods = crate::sso::guards::sign_in_methods(db, &ids).await?;
+        Ok(users
+            .into_iter()
+            .map(|mut u| {
+                let m = methods.remove(&u.id).unwrap_or_default();
+                u.sign_in_method = Some(crate::sso::guards::summary(&m).to_owned());
+                u.sign_in_methods = Some(m);
+                u
+            })
+            .collect())
+    }
+
     /// Hide the email address from viewers other than the user and admins.
     #[must_use]
     pub fn visible_to(mut self, viewer: &AuthUser) -> Self {
