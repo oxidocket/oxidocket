@@ -138,13 +138,30 @@ async fn set_columns(
 
 /// Give the named column a WIP maximum, keeping the rest of the layout.
 async fn limit(app: &TestApp, t: &Team, board: &Value, name: &str, max: i64) -> Value {
+    limit_with(app, t, board, name, max, "soft").await
+}
+
+/// Give the named column a WIP maximum with the given enforcement.
+async fn limit_with(
+    app: &TestApp,
+    t: &Team,
+    board: &Value,
+    name: &str,
+    max: i64,
+    enforce: &str,
+) -> Value {
     let columns: Vec<Value> = board["columns"]
         .as_array()
         .expect("columns")
         .iter()
         .map(|c| {
-            let max_wip = if c["name"] == name { json!(max) } else { Value::Null };
-            json!({ "id": c["id"], "name": c["name"], "status_ids": c["status_ids"], "max_wip": max_wip })
+            let max_wip = if c["name"] == name {
+                json!(max)
+            } else {
+                Value::Null
+            };
+            json!({ "id": c["id"], "name": c["name"], "status_ids": c["status_ids"],
+                    "max_wip": max_wip, "enforce": enforce })
         })
         .collect();
     let res = set_columns(app, &t.admin, board, json!(columns)).await;
@@ -294,13 +311,38 @@ async fn role_matrix(pool: PgPool) {
         .await
         .assert_status(403);
 
-    // Sprint lifecycle: admins. Sprint scope and card moves: members.
-    sprint(&app, &t.member, &board, json!({}))
+    // Members create and edit future sprints and manage scope; starting and
+    // completing needs the board's sprint manager role (here: admin);
+    // deleting needs a project admin.
+    sprint(&app, &t.viewer, &board, json!({}))
         .await
         .assert_status(403);
-    let s = sprint(&app, &t.admin, &board, json!({})).await;
+    let s = sprint(&app, &t.member, &board, json!({})).await;
     s.assert_status(201);
     let s = id(&s.json);
+    app.patch(&format!("/api/v1/sprints/{s}"))
+        .token(&t.member)
+        .json(json!({ "goal": "Ship" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.patch(&format!("/api/v1/boards/{b}"))
+        .token(&t.admin)
+        .json(json!({ "sprint_manager_role": "admin" }))
+        .send()
+        .await
+        .assert_status(200);
+    let doomed = id(&sprint(&app, &t.member, &board, json!({})).await.json);
+    app.delete(&format!("/api/v1/sprints/{doomed}"))
+        .token(&t.member)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&format!("/api/v1/sprints/{doomed}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
     add_to_sprint(&app, &t.viewer, &s, &["ROLE-1"])
         .await
         .assert_status(403);
@@ -387,6 +429,9 @@ async fn board_configuration_and_validation(pool: PgPool) {
     let board = kanban(&app, &t).await;
     assert_eq!(board["kind"], "kanban");
     assert_eq!(board["ordering"], "project");
+    assert_eq!(board["hide_done_after_days"], 14, "kanban default");
+    assert_eq!(board["sprint_manager_role"], "member");
+    assert_eq!(board["version"], 1);
     let names: Vec<&str> = board["columns"]
         .as_array()
         .unwrap()
@@ -612,7 +657,13 @@ async fn kanban_boards_can_hide_old_done_issues(pool: PgPool) {
         .execute(app.db())
         .await
         .expect("age");
-    let board = kanban(&app, &t).await;
+    let board = create_board(
+        &app,
+        &t.admin,
+        "HIDE",
+        json!({ "name": "All", "kind": "kanban", "hide_done_after_days": null }),
+    )
+    .await;
     assert_eq!(
         keys_in(&view(&app, &t.viewer, &board).await, "Done").len(),
         2
@@ -733,6 +784,16 @@ async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     assert_eq!(data["to_column"], col(&board, "In Progress"));
     assert_eq!(data["rank"], moved["rank"]);
     assert_eq!(data["rank_scope"], "project");
+    assert_eq!(data["actor_id"], t.member.id.to_string());
+    assert_eq!(data["priority"], "medium");
+    assert_eq!(data["assignee_id"], Value::Null);
+    assert!(data["type_id"].is_string());
+    // Lane stats for the cells the card left and entered.
+    let lanes = res.json["lanes"].as_array().unwrap();
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[1]["column_id"], col(&board, "In Progress"));
+    assert_eq!(lanes[1]["lane"], "all");
+    assert_eq!(lanes[1]["count"], 3);
     // History records the status change, so reports see it.
     let changes: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM issue_history h JOIN issues i ON i.id = h.issue_id
@@ -861,10 +922,71 @@ async fn moves_respect_workflow_transitions_and_change_lanes(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn wip_limits_block_moves_unless_an_admin_overrides(pool: PgPool) {
+async fn soft_wip_limits_warn_but_do_not_block(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SOFT").await;
+    let doing = status_id(&app, &t.admin, "SOFT", "In Progress").await;
+    create_issue(
+        &app,
+        &t.member,
+        "SOFT",
+        json!({ "summary": "busy", "status_id": doing }),
+    )
+    .await;
+    issue(&app, &t.member, "SOFT", "next").await;
+    let board = kanban(&app, &t).await;
+    let board = limit(&app, &t, &board, "In Progress", 1).await;
+    assert_eq!(board["columns"][1]["enforce"], "soft");
+    let to = col(&board, "In Progress");
+    let res = mv(
+        &app,
+        &t.member,
+        &board,
+        json!({ "issue": "SOFT-2", "to_column": to }),
+    )
+    .await;
+    res.assert_status(200);
+    assert_eq!(res.json["wip_overridden"], false);
+    assert_eq!(res.json["wip_warning"]["column_id"], to);
+    assert_eq!(res.json["wip_warning"]["max_wip"], 1);
+    assert_eq!(res.json["wip_warning"]["count"], 1);
+    assert!(
+        res.json["warning"]
+            .as_str()
+            .unwrap()
+            .contains("now over its limit")
+    );
+    let stats = res.json["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == to)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (stats["count"].as_i64(), stats["wip"].as_str()),
+        (Some(2), Some("over"))
+    );
+    assert_eq!(
+        column_view(&view(&app, &t.viewer, &board).await, "In Progress")["wip"],
+        "over"
+    );
+    // PATCH is never limited by a soft column.
+    issue(&app, &t.member, "SOFT", "third").await;
+    app.patch("/api/v1/issues/SOFT-3")
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "WIP").await;
     let doing = status_id(&app, &t.admin, "WIP", "In Progress").await;
+    let review = status_id(&app, &t.admin, "WIP", "In Review").await;
     create_issue(
         &app,
         &t.member,
@@ -872,12 +994,21 @@ async fn wip_limits_block_moves_unless_an_admin_overrides(pool: PgPool) {
         json!({ "summary": "busy", "status_id": doing }),
     )
     .await;
-    issue(&app, &t.member, "WIP", "next").await;
-    issue(&app, &t.member, "WIP", "later").await;
+    for s in ["next", "later", "more"] {
+        issue(&app, &t.member, "WIP", s).await;
+    }
+    create_issue(
+        &app,
+        &t.member,
+        "WIP",
+        json!({ "summary": "reviewing", "status_id": review }),
+    )
+    .await;
     let board = kanban(&app, &t).await;
-    let board = limit(&app, &t, &board, "In Progress", 1).await;
+    let board = limit_with(&app, &t, &board, "In Progress", 1, "hard").await;
     let to = col(&board, "In Progress");
 
+    // Board move: 409 with machine-readable details.
     let res = mv(
         &app,
         &t.member,
@@ -887,21 +1018,72 @@ async fn wip_limits_block_moves_unless_an_admin_overrides(pool: PgPool) {
     .await;
     res.assert_status(409);
     assert_eq!(res.json["type"], "wip_limit");
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("hard WIP limit")
+    );
+    let w = &res.json["wip"];
+    assert_eq!(
+        (
+            w["column_id"].as_str(),
+            w["max_wip"].as_i64(),
+            w["count"].as_i64()
+        ),
+        (Some(to.as_str()), Some(1), Some(1))
+    );
+    assert_eq!(
+        (w["enforce"].as_str(), w["can_override"].as_bool()),
+        (Some("hard"), Some(false))
+    );
+    assert_eq!(w["board_id"], id(&board));
+    // Creating an issue straight into the column is refused (and nothing is created).
+    let res = app
+        .post("/api/v1/projects/WIP/issues")
+        .token(&t.member)
+        .json(json!({ "summary": "sneaky", "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM issues WHERE summary = 'sneaky'")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // PATCH, bulk update and status deletion with replacement are refused too.
+    let res = app
+        .patch("/api/v1/issues/WIP-2")
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
     assert!(res.json["detail"].as_str().unwrap().contains("In Progress"));
-    assert_eq!(res.json["wip"]["column_id"], to);
-    assert_eq!(res.json["wip"]["max_wip"], 1);
-    assert_eq!(res.json["wip"]["count"], 1);
-    assert_eq!(res.json["wip"]["can_override"], false);
+    let res = app
+        .post("/api/v1/projects/WIP/issues/bulk-update")
+        .token(&t.member)
+        .json(json!({ "issues": ["WIP-3"], "changes": { "status_id": doing } }))
+        .send()
+        .await;
+    res.assert_status(409);
+    let res = app
+        .delete(&format!(
+            "/api/v1/projects/WIP/statuses/{review}?replacement={doing}"
+        ))
+        .token(&t.admin)
+        .send()
+        .await;
+    res.assert_status(409);
     assert_eq!(
         get_issue(&app, &t.member, "WIP-2").await["status"]["name"],
         "To Do"
     );
-    // Members cannot override.
+    // Members cannot override; reordering inside a full column is fine.
     let body = json!({ "issue": "WIP-2", "to_column": to, "override": true });
     mv(&app, &t.member, &board, body.clone())
         .await
         .assert_status(403);
-    // Reordering inside a full column is fine.
     mv(
         &app,
         &t.member,
@@ -910,7 +1092,7 @@ async fn wip_limits_block_moves_unless_an_admin_overrides(pool: PgPool) {
     )
     .await
     .assert_status(200);
-    // Admins may override; it is audited and reported.
+    // Admins may override on a board move; it is audited.
     let res = mv(
         &app,
         &t.admin,
@@ -923,63 +1105,70 @@ async fn wip_limits_block_moves_unless_an_admin_overrides(pool: PgPool) {
     let res = mv(&app, &t.admin, &board, body).await;
     res.assert_status(200);
     assert_eq!(res.json["wip_overridden"], true);
-    let stats = res.json["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == to)
-        .unwrap()
-        .clone();
-    assert_eq!(stats["count"], 2);
-    assert_eq!(stats["wip"], "over");
     let audited: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'board.wip_override'")
             .fetch_one(app.db())
             .await
             .unwrap();
     assert_eq!(audited, 1);
-    // An override that is not needed is not an override.
+    // Another board's hard limit on the same status applies as well: the strictest wins.
+    let other = kanban(&app, &t).await;
+    limit_with(&app, &t, &other, "Done", 1, "hard").await;
+    let done = status_id(&app, &t.admin, "WIP", "Done").await;
+    app.patch("/api/v1/issues/WIP-3")
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await
+        .assert_status(200);
     let res = mv(
         &app,
         &t.member,
         &board,
-        json!({ "issue": "WIP-3", "to_column": col(&board, "Done"), "override": true }),
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done") }),
     )
     .await;
-    res.assert_status(200);
-    assert_eq!(res.json["wip_overridden"], false);
+    res.assert_status(409);
+    assert_eq!(res.json["wip"]["board_id"], id(&other));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn concurrent_moves_into_one_column_never_exceed_its_limit(pool: PgPool) {
+async fn concurrent_moves_and_patches_never_exceed_a_hard_limit(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "RACE").await;
-    for n in 0..8 {
+    for n in 0..12 {
         issue(&app, &t.member, "RACE", &format!("i{n}")).await;
     }
     let board = kanban(&app, &t).await;
-    let board = limit(&app, &t, &board, "In Progress", 3).await;
+    let board = limit_with(&app, &t, &board, "In Progress", 3, "hard").await;
     let to = col(&board, "In Progress");
-    let responses = join_all((1..=8).map(|n| {
-        mv(
-            &app,
-            &t.member,
-            &board,
-            json!({ "issue": format!("RACE-{n}"), "to_column": to }),
-        )
+    let doing = status_id(&app, &t.admin, "RACE", "In Progress").await;
+    let responses = join_all((1..=12).map(|n| {
+        let key = format!("RACE-{n}");
+        let move_body = json!({ "issue": key, "to_column": to });
+        let patch_body = json!({ "status_id": doing });
+        let app = &app;
+        let t = &t;
+        let board = &board;
+        async move {
+            if n % 2 == 0 {
+                mv(app, &t.member, board, move_body).await
+            } else {
+                app.patch(&format!("/api/v1/issues/{key}"))
+                    .token(&t.member)
+                    .json(patch_body)
+                    .send()
+                    .await
+            }
+        }
     }))
     .await;
-    let ok = responses.iter().filter(|r| r.status == 200).count();
-    let full = responses.iter().filter(|r| r.status == 409).count();
-    assert_eq!(
-        (ok, full),
-        (3, 5),
-        "{:?}",
-        responses.iter().map(|r| r.status).collect::<Vec<_>>()
-    );
+    let codes: Vec<u16> = responses.iter().map(|r| r.status.as_u16()).collect();
+    let ok = codes.iter().filter(|c| **c == 200).count();
+    let full = codes.iter().filter(|c| **c == 409).count();
+    assert_eq!((ok, full), (3, 9), "{codes:?}");
     let v = view(&app, &t.member, &board).await;
     assert_eq!(keys_in(&v, "In Progress").len(), 3);
-    assert_eq!(keys_in(&v, "To Do").len(), 5);
     assert_eq!(column_view(&v, "In Progress")["wip"], "at_limit");
 }
 
@@ -1286,7 +1475,7 @@ async fn sprint_state_machine(pool: PgPool) {
         .send()
         .await;
     backlog.assert_status(200);
-    assert_eq!(backlog.json["backlog"][0]["key"], "SM-1");
+    assert_eq!(backlog.json["backlog"]["items"][0]["key"], "SM-1");
     app.get(&format!("/api/v1/sprints/{s3}"))
         .token(&t.admin)
         .send()
@@ -1434,7 +1623,7 @@ async fn completing_a_sprint_carries_unfinished_work_over(pool: PgPool) {
         .token(&t.viewer)
         .send()
         .await;
-    let keys: Vec<&str> = backlog.json["backlog"]
+    let keys: Vec<&str> = backlog.json["backlog"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1474,7 +1663,7 @@ async fn backlog_and_current_sprint_hook(pool: PgPool) {
         .map(|c| c["key"].as_str().unwrap())
         .collect();
     assert_eq!(sprint_keys, ["BL-4", "BL-3"]);
-    let keys: Vec<&str> = backlog.json["backlog"]
+    let keys: Vec<&str> = backlog.json["backlog"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1849,6 +2038,7 @@ async fn reports_match_hand_computed_fixtures(pool: PgPool) {
     res.assert_status(200);
     let lead = &res.json["lead_time"];
     assert_eq!(lead["count"], 3);
+    assert_eq!(res.json["issue_count"], 3);
     assert_eq!(
         (
             lead["p50"].as_f64(),
@@ -2013,13 +2203,35 @@ async fn board_view_of_5000_issues_is_fast(pool: PgPool) {
         &app,
         &t.admin,
         "PERF",
-        json!({ "name": "Big", "kind": "kanban", "swimlanes": "assignee", "ordering": "board" }),
+        json!({ "name": "Big", "kind": "kanban", "swimlanes": "assignee",
+                "ordering": "board", "hide_done_after_days": null }),
     )
     .await;
     let path = format!("/api/v1/boards/{}/view", id(&board));
     let first = app.get(&path).token(&t.member).send().await;
     first.assert_status(200);
     assert_eq!(first.json["total"], N);
+    // Bounded: at most 200 cards per column, true counts, continuation.
+    for c in first.json["columns"].as_array().unwrap() {
+        let shown: usize = c["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["cards"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(shown, 200);
+        assert_eq!(c["count"], 1250);
+        assert!(c["next_cursor"].is_string());
+    }
+    // Unchanged: 304 from the ETag.
+    let etag = first.header("etag").expect("etag").to_owned();
+    let res = app
+        .get(&path)
+        .token(&t.member)
+        .header("if-none-match", &etag)
+        .send()
+        .await;
+    res.assert_status(304);
     let mut times: Vec<Duration> = Vec::new();
     for _ in 0..25 {
         let start = Instant::now();
@@ -2051,4 +2263,699 @@ async fn board_view_of_5000_issues_is_fast(pool: PgPool) {
     .await;
     res.assert_status(200);
     println!("move on a {N}-issue board: {:?}", start.elapsed());
+}
+
+// ------------------------------------------------------------ round two
+
+fn card_keys(cards: &Value) -> Vec<String> {
+    cards
+        .as_array()
+        .expect("cards")
+        .iter()
+        .map(|c| c["key"].as_str().expect("key").to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn view_is_bounded_with_continuation_and_an_etag(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BND").await;
+    for n in 0..5 {
+        let assignee = if n < 3 {
+            json!(t.member.id)
+        } else {
+            Value::Null
+        };
+        create_issue(
+            &app,
+            &t.member,
+            "BND",
+            json!({ "summary": format!("s{n}"), "assignee_id": assignee, "estimate": 1 }),
+        )
+        .await;
+    }
+    let board = create_board(
+        &app,
+        &t.admin,
+        "BND",
+        json!({ "name": "B", "kind": "kanban", "swimlanes": "assignee" }),
+    )
+    .await;
+    let b = id(&board);
+    let res = app
+        .get(&format!("/api/v1/boards/{b}/view?limit=2"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    res.assert_status(200);
+    let todo = column_view(&res.json, "To Do");
+    assert_eq!(
+        (todo["count"].as_i64(), todo["points"].as_f64()),
+        (Some(5), Some(5.0))
+    );
+    assert_eq!(res.json["total"], 5);
+    assert_eq!(res.json["column_limit"], 2);
+    assert_eq!(keys_in(&res.json, "To Do"), ["BND-1", "BND-2"]);
+    // Lanes keep true counts, even for cards not returned.
+    let lanes: Vec<(String, i64)> = todo["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["lane"].as_str().unwrap().to_owned(),
+                l["count"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lanes,
+        [(t.member.id.to_string(), 3), ("none".to_owned(), 2)]
+    );
+    assert_eq!(res.json["lanes"][1]["count"], 2);
+    // Continue the column, then a lane cell.
+    let cursor = todo["next_cursor"].as_str().unwrap();
+    let todo_id = col(&board, "To Do");
+    let page = app
+        .get(&format!(
+            "/api/v1/boards/{b}/columns/{todo_id}/cards?cursor={cursor}&limit=2"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    page.assert_status(200);
+    assert_eq!(card_keys(&page.json["items"]), ["BND-3", "BND-4"]);
+    let next = page.json["next_cursor"].as_str().unwrap();
+    let page = app
+        .get(&format!(
+            "/api/v1/boards/{b}/columns/{todo_id}/cards?cursor={next}"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(card_keys(&page.json["items"]), ["BND-5"]);
+    assert_eq!(page.json["next_cursor"], Value::Null);
+    let cell_cursor = todo["lanes"][0]["next_cursor"].as_str().unwrap();
+    let page = app
+        .get(&format!(
+            "/api/v1/boards/{b}/columns/{todo_id}/cards?lane={}&cursor={cell_cursor}",
+            t.member.id
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(card_keys(&page.json["items"]), ["BND-3"]);
+    let page = app
+        .get(&format!(
+            "/api/v1/boards/{b}/columns/{todo_id}/cards?lane=none"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(card_keys(&page.json["items"]), ["BND-4", "BND-5"]);
+    app.get(&format!(
+        "/api/v1/boards/{b}/columns/{}/cards",
+        Uuid::now_v7()
+    ))
+    .token(&t.viewer)
+    .send()
+    .await
+    .assert_status(404);
+    assert_invalid(
+        &app.get(&format!("/api/v1/boards/{b}/view?limit=0"))
+            .token(&t.viewer)
+            .send()
+            .await,
+        "limit",
+    );
+    assert_invalid(
+        &app.get(&format!(
+            "/api/v1/boards/{b}/columns/{todo_id}/cards?cursor=garbage"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await,
+        "cursor",
+    );
+
+    // ETag: 304 while nothing changes; a move changes it.
+    let res = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    let etag = res.header("etag").unwrap().to_owned();
+    assert!(etag.starts_with("W/\""));
+    let again = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .header("if-none-match", &etag)
+        .send()
+        .await;
+    again.assert_status(304);
+    assert_eq!(again.header("etag"), Some(etag.as_str()));
+    mv(
+        &app,
+        &t.member,
+        &board,
+        json!({ "issue": "BND-5", "to_column": col(&board, "Done") }),
+    )
+    .await
+    .assert_status(200);
+    let changed = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .header("if-none-match", &etag)
+        .send()
+        .await;
+    changed.assert_status(200);
+    assert_ne!(changed.header("etag"), Some(etag.as_str()));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn backlog_pages_its_unsprinted_issues(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BLP").await;
+    for n in 0..5 {
+        issue(&app, &t.member, "BLP", &format!("b{n}")).await;
+    }
+    let board = scrum(&app, &t).await;
+    let s = id(&sprint(&app, &t.member, &board, json!({})).await.json);
+    add_to_sprint(&app, &t.member, &s, &["BLP-1"])
+        .await
+        .assert_status(200);
+    let path = format!("/api/v1/boards/{}/backlog", id(&board));
+    let first = app
+        .get(&format!("{path}?limit=2"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    first.assert_status(200);
+    assert_eq!(
+        card_keys(&first.json["backlog"]["items"]),
+        ["BLP-2", "BLP-3"]
+    );
+    assert_eq!(first.json["backlog"]["total"], 4);
+    assert_eq!(card_keys(&first.json["sprints"][0]["cards"]), ["BLP-1"]);
+    let cursor = first.json["backlog"]["next_cursor"].as_str().unwrap();
+    let second = app
+        .get(&format!("{path}?limit=2&cursor={cursor}"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(
+        card_keys(&second.json["backlog"]["items"]),
+        ["BLP-4", "BLP-5"]
+    );
+    assert_eq!(second.json["backlog"]["next_cursor"], Value::Null);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sprint_scope_respects_filters_and_other_boards(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SCP").await;
+    create_issue(
+        &app,
+        &t.member,
+        "SCP",
+        json!({ "summary": "a", "labels": ["team-a"] }),
+    )
+    .await;
+    issue(&app, &t.member, "SCP", "unlabelled").await;
+    let a = create_board(
+        &app,
+        &t.admin,
+        "SCP",
+        json!({ "name": "A", "kind": "scrum", "filter": { "labels": ["team-a"] } }),
+    )
+    .await;
+    let other = scrum(&app, &t).await;
+    let sa = id(&sprint(&app, &t.member, &a, json!({})).await.json);
+    let res = add_to_sprint(&app, &t.member, &sa, &["SCP-2"]).await;
+    assert_invalid(&res, "issues");
+    assert!(
+        res.json["errors"]["issues"][0]
+            .as_str()
+            .unwrap()
+            .contains("SCP-2")
+    );
+    add_to_sprint(&app, &t.member, &sa, &["SCP-1"])
+        .await
+        .assert_status(200);
+    sprint_action(
+        &app,
+        &t.member,
+        &sa,
+        "start",
+        json!({ "end_date": "2099-01-01" }),
+    )
+    .await
+    .assert_status(200);
+    // Taking an issue from another board's active sprint needs force.
+    let so = id(&sprint(&app, &t.member, &other, json!({})).await.json);
+    let res = add_to_sprint(&app, &t.member, &so, &["SCP-1"]).await;
+    res.assert_status(409);
+    assert!(res.json["detail"].as_str().unwrap().contains("Sprint 1"));
+    let res = app
+        .post(&format!("/api/v1/sprints/{so}/issues"))
+        .token(&t.member)
+        .json(json!({ "issues": ["SCP-1"], "force": true }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["issue_count"], 1);
+    // A board with an active sprint cannot be deleted.
+    let res = app
+        .delete(&format!("/api/v1/boards/{}", id(&a)))
+        .token(&t.admin)
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(res.json["detail"].as_str().unwrap().contains("active"));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "VER").await;
+    let board = kanban(&app, &t).await;
+    let layout: Vec<Value> = board["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| json!({ "id": c["id"], "name": c["name"], "status_ids": c["status_ids"] }))
+        .collect();
+    let put = |version: &str| {
+        app.put(&format!("/api/v1/boards/{}/columns", id(&board)))
+            .token(&t.admin)
+            .header("if-match", version)
+            .json(json!({ "columns": layout.clone() }))
+            .send()
+    };
+    let res = put("\"1\"").await;
+    res.assert_status(200);
+    assert_eq!(res.json["version"], 2);
+    let res = put("\"1\"").await;
+    res.assert_status(409);
+    assert!(res.json["detail"].as_str().unwrap().contains("version 2"));
+    put("garbage").await.assert_status(400);
+
+    let topic = format!("project:{}", t.id());
+    let mut rx = app.state.events.subscribe();
+    drain(&app, &mut rx, &topic).await;
+    let review = status_id(&app, &t.admin, "VER", "In Review").await;
+    app.delete(&format!("/api/v1/projects/VER/statuses/{review}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    let events = drain(&app, &mut rx, &topic).await;
+    let updated: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.kind == "board.updated")
+        .collect();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].data["id"], id(&board));
+    let after = app
+        .get(&format!("/api/v1/boards/{}", id(&board)))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(after.json["version"], 3);
+    assert_eq!(after.json["columns"][2]["status_ids"], json!([]));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn ideal_line_starts_from_work_left_at_the_start(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "IDL").await;
+    let done = status_id(&app, &t.admin, "IDL", "Done").await;
+    create_issue(
+        &app,
+        &t.member,
+        "IDL",
+        json!({ "summary": "a", "estimate": 3, "status_id": done }),
+    )
+    .await;
+    create_issue(
+        &app,
+        &t.member,
+        "IDL",
+        json!({ "summary": "b", "estimate": 5 }),
+    )
+    .await;
+    let board = scrum(&app, &t).await;
+    let s = id(&sprint(&app, &t.member, &board, json!({})).await.json);
+    add_to_sprint(&app, &t.member, &s, &["IDL-1", "IDL-2"])
+        .await
+        .assert_status(200);
+    let today = Utc::now().date_naive();
+    sprint_action(
+        &app,
+        &t.member,
+        &s,
+        "start",
+        json!({ "start_date": today, "end_date": today + chrono::Duration::days(4) }),
+    )
+    .await
+    .assert_status(200);
+    let res = app
+        .get(&format!("/api/v1/sprints/{s}/burndown?tz=UTC"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["committed"], 8.0);
+    assert_eq!(res.json["committed_remaining"], 5.0);
+    assert_eq!(res.json["points"][0]["ideal"], 5.0);
+    assert_eq!(res.json["time_zone"], "UTC");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn cfd_matches_unknown_statuses_by_name_or_category(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "CFX").await;
+    let i = issue(&app, &t.member, "CFX", "imported").await;
+    let issue_id = Uuid::parse_str(&id(&i)).unwrap();
+    // History from an imported copy: other status ids, same names/categories.
+    let old =
+        json!({ "id": Uuid::now_v7(), "name": "TO DO", "category": "todo", "color": "#000000" });
+    let new =
+        json!({ "id": Uuid::now_v7(), "name": "Finished", "category": "done", "color": "#000000" });
+    history(
+        app.db(),
+        issue_id,
+        "2026-01-02T12:00:00Z",
+        "status",
+        old,
+        new,
+    )
+    .await;
+    sqlx::query("UPDATE issues SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1")
+        .bind(issue_id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    let board = kanban(&app, &t).await;
+    let res = app
+        .get(&format!(
+            "/api/v1/boards/{}/cfd?from=2026-01-01&to=2026-01-02",
+            id(&board)
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    res.assert_status(200);
+    let series: Vec<(String, Vec<i64>)> = res.json["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap().to_owned(),
+                s["counts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.as_i64().unwrap())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        series,
+        [
+            ("To Do".to_owned(), vec![1, 0]),
+            ("In Progress".to_owned(), vec![0, 0]),
+            ("In Review".to_owned(), vec![0, 0]),
+            ("Done".to_owned(), vec![0, 1]),
+        ],
+        "no extra series for the imported ids"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn reports_follow_the_time_zone(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "TZ").await;
+    let board = scrum(&app, &t).await;
+    let a = create_issue(
+        &app,
+        &t.member,
+        "TZ",
+        json!({ "summary": "a", "estimate": 2 }),
+    )
+    .await;
+    let a = Uuid::parse_str(&id(&a)).unwrap();
+    sqlx::query("UPDATE issues SET created_at = '2026-01-01T00:00:00Z'")
+        .execute(app.db())
+        .await
+        .unwrap();
+    let sprint_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sprints (id, board_id, project_id, number, name, state, start_date, end_date,
+                              started_at, completed_at)
+         VALUES ($1, $2, $3, 1, 'Late', 'closed', '2026-01-05', '2026-01-06', $4, $5)",
+    )
+    .bind(sprint_id)
+    .bind(Uuid::parse_str(&id(&board)).unwrap())
+    .bind(Uuid::parse_str(t.id()).unwrap())
+    .bind(at("2026-01-05T09:00:00Z"))
+    .bind(at("2026-01-07T17:00:00Z"))
+    .execute(app.db())
+    .await
+    .unwrap();
+    let st = |name: &str, cat: &str| json!({ "id": Uuid::now_v7(), "name": name, "category": cat });
+    history(
+        app.db(),
+        a,
+        "2026-01-04T00:00:00Z",
+        "sprint",
+        Value::Null,
+        json!({ "id": sprint_id, "name": "Late" }),
+    )
+    .await;
+    // Done at 20:00 UTC on the 5th: already the 6th in Tokyo (UTC+9).
+    history(
+        app.db(),
+        a,
+        "2026-01-05T20:00:00Z",
+        "status",
+        st("To Do", "todo"),
+        st("Done", "done"),
+    )
+    .await;
+    let remaining = |res: &TestResponse| -> Vec<Option<f64>> {
+        res.json["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["remaining"].as_f64())
+            .collect()
+    };
+    let utc = app
+        .get(&format!("/api/v1/sprints/{sprint_id}/burndown?tz=UTC"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    utc.assert_status(200);
+    // Completed late (the 7th): the series runs to the completion date.
+    assert_eq!(remaining(&utc), [Some(0.0), Some(0.0), Some(0.0)]);
+    let tokyo = app
+        .get(&format!(
+            "/api/v1/sprints/{sprint_id}/burndown?tz=Asia/Tokyo"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(tokyo.json["time_zone"], "Asia/Tokyo");
+    assert_eq!(
+        remaining(&tokyo),
+        [Some(2.0), Some(0.0), Some(0.0), Some(0.0)],
+        "completed on the 8th in Tokyo"
+    );
+    // The viewer's preference is the default.
+    app.put("/api/v1/me/preferences")
+        .token(&t.viewer)
+        .json(json!({ "theme": "dark", "timezone": "Asia/Tokyo" }))
+        .send()
+        .await
+        .assert_status(200);
+    let pref = app
+        .get(&format!("/api/v1/sprints/{sprint_id}/burndown"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(pref.json["time_zone"], "Asia/Tokyo");
+    assert_invalid(
+        &app.get(&format!(
+            "/api/v1/sprints/{sprint_id}/burndown?tz=Mars/Base"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await,
+        "tz",
+    );
+    let cfd = app
+        .get(&format!(
+            "/api/v1/boards/{}/cfd?from=2026-01-05&to=2026-01-05&tz=Asia/Tokyo",
+            id(&board)
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    cfd.assert_status(200);
+    assert_eq!(cfd.json["time_zone"], "Asia/Tokyo");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn boards_and_sprints_round_trip_through_import(pool: PgPool) {
+    use oxidocket::agile::import;
+    let app = TestApp::new(pool);
+    let t = team(&app, "RT").await;
+    let done = status_id(&app, &t.admin, "RT", "Done").await;
+    for (s, e) in [("a", 3), ("b", 5), ("c", 1)] {
+        create_issue(
+            &app,
+            &t.member,
+            "RT",
+            json!({ "summary": s, "estimate": e }),
+        )
+        .await;
+    }
+    let board = create_board(
+        &app,
+        &t.admin,
+        "RT",
+        json!({ "name": "Own", "kind": "scrum", "ordering": "board", "filter": { "labels": [] } }),
+    )
+    .await;
+    limit_with(&app, &t, &board, "In Progress", 2, "hard").await;
+    let s1 = id(&sprint(&app, &t.member, &board, json!({})).await.json);
+    add_to_sprint(&app, &t.member, &s1, &["RT-1", "RT-2"])
+        .await
+        .assert_status(200);
+    sprint_action(
+        &app,
+        &t.member,
+        &s1,
+        "start",
+        json!({ "end_date": "2099-01-01" }),
+    )
+    .await
+    .assert_status(200);
+    app.patch("/api/v1/issues/RT-1")
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await
+        .assert_status(200);
+    sprint_action(
+        &app,
+        &t.member,
+        &s1,
+        "complete",
+        json!({ "move_incomplete_to": "next" }),
+    )
+    .await
+    .assert_status(200);
+    let project = Uuid::parse_str(t.id()).unwrap();
+
+    let mut conn = app.db().acquire().await.unwrap();
+    let data = import::export_project(&mut conn, project).await.unwrap();
+    assert_eq!(data.boards.len(), 1);
+    assert_eq!(data.sprints.len(), 2);
+    assert_eq!(data.sprint_issues.len(), 1);
+    assert_eq!(data.board_ranks.len(), 3);
+    // Stable serialisation.
+    let json = serde_json::to_string(&data).unwrap();
+    let parsed: import::AgileData = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, data);
+
+    // Import as is: export -> import -> export is identical.
+    sqlx::query("DELETE FROM boards WHERE project_id = $1")
+        .bind(project)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    import::insert(&mut conn, &parsed).await.unwrap();
+    assert_eq!(
+        import::export_project(&mut conn, project).await.unwrap(),
+        data
+    );
+    assert!(matches!(
+        import::insert(&mut conn, &parsed).await,
+        Err(oxidocket::error::ApiError::Conflict(_))
+    ));
+
+    // Import as a copy: fresh board, column and sprint ids, history remapped.
+    let mut map = std::collections::HashMap::new();
+    for b in &data.boards {
+        map.insert(b.id, Uuid::now_v7());
+    }
+    for c in &data.columns {
+        map.insert(c.id, Uuid::now_v7());
+    }
+    for s in &data.sprints {
+        map.insert(s.id, Uuid::now_v7());
+    }
+    let f = |id: Uuid| map.get(&id).copied().unwrap_or(id);
+    let copy = data.remap(&f);
+    assert_ne!(copy.sprints[0].id, data.sprints[0].id);
+    assert_eq!(
+        copy.sprints[0].snapshot.as_ref().unwrap()["moved_to"],
+        json!(f(data.sprints[1].id))
+    );
+    sqlx::query("DELETE FROM boards WHERE project_id = $1")
+        .bind(project)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    import::insert(&mut conn, &copy).await.unwrap();
+    let issues: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1")
+        .bind(project)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    let changed = import::remap_history(&mut conn, &issues, &f).await.unwrap();
+    assert!(changed >= 3, "{changed}");
+    drop(conn);
+    let new_s1 = f(Uuid::parse_str(&s1).unwrap());
+    let res = app
+        .get(&format!(
+            "/api/v1/sprints/{new_s1}/burnup?unit=count&tz=UTC"
+        ))
+        .token(&t.viewer)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        (
+            res.json["committed"].as_f64(),
+            res.json["completed"].as_f64()
+        ),
+        (Some(2.0), Some(1.0))
+    );
+    // Completion through the API: the carried-over issue still counts on
+    // the last day (its move out comes after completed_at).
+    assert_eq!(res.json["scope"], 2.0);
+    let last = res.json["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|p| !p["scope"].is_null())
+        .unwrap();
+    assert_eq!(
+        (last["scope"].as_f64(), last["completed"].as_f64()),
+        (Some(2.0), Some(1.0))
+    );
+    let new_board = copy.boards[0].id;
+    let v = app
+        .get(&format!("/api/v1/boards/{new_board}/velocity"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(v.json["sprints"][0]["completed_points"], 3.0);
 }
