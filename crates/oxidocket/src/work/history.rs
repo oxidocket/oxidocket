@@ -34,8 +34,10 @@ pub async fn record(
     new: &Value,
 ) -> ApiResult<()> {
     sqlx::query(
-        "INSERT INTO issue_history (issue_id, actor_id, field, old_value, new_value)
-         VALUES ($1, $2, $3, $4, $5)",
+        // clock_timestamp(), not now(): a transaction that waited for a lock
+        // records when the change happened, so history replays in order.
+        "INSERT INTO issue_history (issue_id, actor_id, at, field, old_value, new_value)
+         VALUES ($1, $2, clock_timestamp(), $3, $4, $5)",
     )
     .bind(issue_id)
     .bind(actor)

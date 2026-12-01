@@ -469,11 +469,15 @@ pub async fn delete(
             status_id: Some(replacement),
             ..issues::IssueChanges::default()
         };
-        let enforce = issues::Enforce { transitions: false };
+        let enforce = issues::Enforce {
+            transitions: false,
+            ..issues::Enforce::default()
+        };
         for issue_id in in_use {
             issues::update(conn, events, actor, issue_id, changes.clone(), enforce).await?;
         }
     }
+    super::hooks::status_deleted(conn, events, project_id, id).await?;
     sqlx::query("DELETE FROM statuses WHERE project_id = $1 AND id = $2")
         .bind(project_id)
         .bind(id)
