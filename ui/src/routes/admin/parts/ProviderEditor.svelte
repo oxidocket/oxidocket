@@ -17,7 +17,7 @@
   import { toast } from '../../../state/toasts.svelte.js';
   import { enableWarning, fieldsFor, MAPPING_FIELDS, providerBody, providerForm, runTest, SECRET_FOR, SECRET_LABELS } from '../lib/providers.js';
   import { sentence, SOURCE_LABELS } from '../lib/users.js';
-  import { criticalChanges, impactVerdict } from '../lib/signin.js';
+  import { criticalChanges, impactVerdict, linkedNote } from '../lib/signin.js';
   import ImpactNote from './ImpactNote.svelte';
   import TestNote from './TestNote.svelte';
   import EndpointUrls from './EndpointUrls.svelte';
@@ -38,8 +38,8 @@
   let advanced = $state(false);
   /** Set once a new provider is saved: further saves edit it. */
   let created = $state(null);
-  /** After creating: the test result (null while it runs). */
-  /** @type {{ test: any } | null} */ let after = $state(null);
+  /** After saving a provider that is off: the test result (null while it runs). */
+  /** @type {{ test: any, verb: string } | null} */ let after = $state(null);
   const current = $derived(created ?? provider);
   const create = $derived(!current);
   /** The test result that applies to `current`. */
@@ -86,7 +86,7 @@
   // provider off (same dry run as "Turn off"), or changing what must match
   // the identity provider (certificate, URLs, client ID…). Switching on a
   // provider that hasn't passed a test asks too.
-  /** @type {{ disabling: boolean, critical: string[], warning: string | null, verdict: any } | null} */
+  /** @type {{ disabling: boolean, critical: string[], warning: string | null, linked?: string | null, verdict: any } | null} */
   let review = $state(null);
   let formEl = $state();
   const bodyOf = () => providerBody(form, { create, base: current?.config });
@@ -102,8 +102,14 @@
       const critical = current.enabled ? changed : [];
       // A changed critical setting makes any earlier test result stale.
       const warning = !current.enabled && body.enabled ? enableWarning(changed.length ? null : knownTest) : null;
-      if (disabling || critical.length || warning) {
-        review = { disabling, critical, warning, verdict: null };
+      // Off, but people are linked: their identities stop matching.
+      let linked = null;
+      if (!current.enabled && changed.length) {
+        const impact = await api.get(`/admin/auth-providers/${encodeURIComponent(current.id)}/impact`).catch(() => null);
+        linked = linkedNote(impact?.linked_users, changed);
+      }
+      if (disabling || critical.length || warning || linked) {
+        review = { disabling, critical, warning, linked, verdict: null };
         if (!disabling && !critical.length) return;
         const impact = await api.get(`/admin/auth-providers/${encodeURIComponent(current.id)}/impact`).catch((err) => err);
         if (review) review = { ...review, verdict: impactVerdict(impact) };
@@ -121,13 +127,13 @@
       const wasCreate = create;
       const saved = wasCreate ? await api.post('/admin/auth-providers', body) : await api.patch(`/admin/auth-providers/${encodeURIComponent(current.id)}`, body);
       review = null;
-      if (wasCreate || created) {
+      if (wasCreate || created || !saved.enabled) {
         // Test what was just saved before anyone can use it.
         created = saved;
-        after = { test: null };
+        after = { test: null, verb: wasCreate ? 'Added' : 'Saved' };
         onsaved(saved);
         const test = await runTest(api, saved);
-        if (created?.id === saved.id) after = { test };
+        if (created?.id === saved.id) after = { ...after, test };
         onsaved(saved, test);
       } else {
         onsaved(saved);
@@ -138,7 +144,7 @@
       if (err instanceof ApiError && err.status === 422 && Object.keys(err.fieldErrors).length) {
         errors = err.fieldErrors;
         if (Object.keys(errors).some((k) => k.startsWith('config.') && fieldsFor(form.kind).find((s) => `config.${s.key}` === k)?.advanced)) advanced = true;
-        // e.g. "must be re-entered because client_id changed": show the secret's input.
+        // e.g. "must be re-entered because Client ID changed": show the secret's input.
         for (const name of Object.keys(form.secrets)) if (errors[`secrets.${name}`] && form.secrets[name].mode !== 'replace') form.secrets[name].mode = 'replace';
         review = null;
         focusFirstInvalid(formEl);
@@ -171,7 +177,7 @@
   }
   function closeOff() {
     open = false;
-    toast.success(`Added ${created.name}. It's off until you turn it on.`);
+    toast.success(`${after?.verb ?? 'Saved'} ${created.name}. It's off until you turn it on.`);
   }
 
   // A disabling edit the dry run blocks can't be confirmed; a certificate or
@@ -193,7 +199,7 @@
   {/if}
 {/snippet}
 
-<Dialog bind:open size="lg" title={after ? `Added ${created?.name}` : create ? 'Add a sign-in provider' : `Edit ${current?.name}`} description={create ? 'People will see it as a button (or, for LDAP, a choice) on the sign-in page. It starts off until a test passes.' : undefined}>
+<Dialog bind:open size="lg" title={after ? `${after.verb} ${created?.name}` : create ? 'Add a sign-in provider' : `Edit ${current?.name}`} description={create ? 'People will see it as a button (or, for LDAP, a choice) on the sign-in page. It starts off until a test passes.' : undefined}>
   {#if after}
     <section class="after" aria-labelledby="h-after" aria-busy={!after.test}>
       <h3 id="h-after" class="visually-hidden">Test result</h3>
@@ -212,7 +218,7 @@
   {/if}
   {#if review}
     <section class="review" aria-labelledby="h-review">
-      <h3 id="h-review">{review.disabling ? `Turn off ${current.name}?` : review.critical.length ? 'This change affects sign-in' : `Turn on ${current.name}?`}</h3>
+      <h3 id="h-review">{review.disabling ? `Turn off ${current.name}?` : review.critical.length || review.linked ? 'This change affects sign-in' : `Turn on ${current.name}?`}</h3>
       {#if review.critical.length}
         <div class="adm-note warn" role="note">
           <Icon name="alert" size={16} />
@@ -222,6 +228,7 @@
           </span>
         </div>
       {/if}
+      {#if review.linked}<div class="adm-note warn" role="note"><Icon name="alert" size={16} /><span>{review.linked}</span></div>{/if}
       {#if review.warning}
         <div class="adm-note warn" role="note"><Icon name="alert" size={16} /><span>{review.warning}</span></div>
         {#if knownTest && !review.critical.length}<TestNote test={knownTest} />{/if}
@@ -318,7 +325,7 @@
 {:else if review}
   <Button variant="ghost" onclick={() => (review = null)}>Back to editing</Button>
   <Button variant="danger" loading={busy} disabled={reviewBlocked} onclick={() => commitSave(bodyOf())}>
-    {review.disabling ? 'Turn off and save' : review.critical.length ? 'Save anyway' : 'Save and turn on'}
+    {review.disabling ? 'Turn off and save' : review.warning ? 'Save and turn on' : 'Save anyway'}
   </Button>
     {:else}
       <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>

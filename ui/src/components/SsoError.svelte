@@ -6,13 +6,19 @@
   import { takeSsoError } from '../lib/ssoErrors.js';
 
   let message = $state(takeSsoError());
+
+  // After dismissing, carry on where people sign in.
+  function dismiss() {
+    message = null;
+    document.querySelector('input[autocomplete="username"]')?.focus();
+  }
 </script>
 
 {#if message}
   <div class="sso-error" role="alert">
     <Icon name="alert" size={16} />
     <span>{message}</span>
-    <button type="button" class="close" aria-label="Dismiss" onclick={() => (message = null)}><Icon name="x" size={14} /></button>
+    <button type="button" class="close" aria-label="Dismiss" onclick={dismiss}><Icon name="x" size={14} /></button>
   </div>
 {/if}
 

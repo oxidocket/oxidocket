@@ -1,6 +1,7 @@
 // How people get in: the server's sign-in methods for a user, lock-out dry
 // runs, and provider edits that break sign-in until the IdP side matches.
 import { SOURCE_LABELS } from './users.js';
+import { plural } from './text.js';
 
 /**
  * A user's ways in, from `sign_in_method` / `sign_in_methods` (admin user
@@ -51,4 +52,14 @@ export function criticalChanges(provider, next) {
   return Object.entries(fields)
     .filter(([key]) => norm(provider.config?.[key]) !== norm(next.config?.[key]))
     .map(([, label]) => label);
+}
+
+/**
+ * For an edit of critical settings (labels) on a provider people are linked
+ * to: their identities stop matching. Null when nobody is linked.
+ */
+export function linkedNote(linkedUsers, labels) {
+  if (!linkedUsers || !labels.length) return null;
+  const what = labels.length === 1 ? `the ${labels[0]}` : `these settings (${labels.join(', ')})`;
+  return `${plural(linkedUsers, 'linked user')} won’t match if ${what} change${labels.length === 1 ? 's' : ''}: they would have to be linked again.`;
 }

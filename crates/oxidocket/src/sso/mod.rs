@@ -777,7 +777,7 @@ pub fn explain_failure(target: &str, technical: &str) -> String {
         );
     }
     if has(&["unexpected issuer", "issuer mismatch"]) {
-        return "The issuer in the discovery document doesn't match the Issuer URL exactly (check a trailing slash)."
+        return "The issuer in the discovery document doesn't match the Issuer URL exactly (host, port and trailing slash must be identical)."
             .into();
     }
     if has(&["404", "not found"]) && has(&["openid-configuration", "discovery"]) {
