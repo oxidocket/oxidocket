@@ -18,6 +18,8 @@ class ProjectMeta {
   restricted = $state(false);
   types = $state.raw([]);
   members = $state.raw([]);
+  /** The project's boards (`loadBoards`); null until loaded. */
+  boards = $state.raw(null);
   /** @type {'idle'|'loading'|'ready'|'missing'|'error'} */
   status = $state('idle');
   error = $state('');
@@ -38,6 +40,10 @@ class ProjectMeta {
   }
   get isAdmin() {
     return this.role === 'admin';
+  }
+  /** At least this project role (viewer < member < admin). */
+  hasRole(role) {
+    return (ROLE_RANK[this.role] ?? 0) >= (ROLE_RANK[role] ?? 99);
   }
   /** Assignees must be active members or admins of the project. */
   get assignable() {
@@ -108,6 +114,17 @@ class ProjectMeta {
     this.project = await api.get(`/projects/${encodeURIComponent(this.key)}`);
   }
 
+  #boardsLoading = null;
+  /** Load the project's boards (concurrent calls share one request). */
+  loadBoards({ force = false } = {}) {
+    if (this.boards && !force) return Promise.resolve(this.boards);
+    this.#boardsLoading ??= api
+      .get(`/projects/${encodeURIComponent(this.key)}/boards`)
+      .then((b) => (this.boards = b))
+      .finally(() => (this.#boardsLoading = null));
+    return this.#boardsLoading;
+  }
+
   /** Statuses an issue in `fromId` may move to (itself included). */
   targets(fromId) {
     if (!this.restricted) return this.statuses;
@@ -141,6 +158,8 @@ class ProjectMeta {
       else if (kind.startsWith('member.')) this.reloadMembers().then(() => this.reloadProject()).catch(() => {});
       else if (kind.startsWith('issue_type.') || kind.startsWith('type.')) this.reloadTypes().catch(() => {});
       else if (kind === 'project.updated') this.reloadProject().catch(() => {});
+      // Board names and kinds show in the sidebar, palette and switcher.
+      if (this.boards && ['resync', 'board.created', 'board.updated', 'board.deleted'].includes(kind)) this.loadBoards({ force: true }).catch(() => {});
     });
   }
 

@@ -1,30 +1,40 @@
 <script>
-  // An issue in a side panel over a list (`?issue=KEY-1`), so you keep your
-  // place: the project list and search use it. Focus moves into the panel
-  // when it opens (also from a deep link), and to the title once the issue
-  // has loaded. The page sets `--panel-w` and makes room for it.
+  // The issue side panel (`?issue=KEY-1`), shared by the project's issue
+  // list and its boards: you keep your place while reading or editing an
+  // issue. Focus moves into the panel when it opens (also from a deep link):
+  // to the panel at once, then to the issue's title once it has loaded.
+  // Pages that show it reserve `var(--panel-w)` on wide screens.
   import { tick } from 'svelte';
   import IssueDetail from './detail/IssueDetail.svelte';
 
-  /** @type {{ issueKey: string, onclose: () => void }} */
+  /** @type {{ issueKey: string|null, onclose: () => void }} */
   let { issueKey, onclose } = $props();
 
   /** @type {HTMLElement} */ let panel = $state();
-  let focusTitle = true;
+  const title = () => panel?.querySelector('#panel-title');
 
+  let wasOpen = false;
+  let focusTitle = false;
   $effect(() => {
-    tick().then(() => (panel?.querySelector('#panel-title') ?? panel)?.focus({ preventScroll: true }));
+    const isOpen = !!issueKey;
+    if (isOpen && !wasOpen) {
+      focusTitle = true;
+      tick().then(() => (title() ?? panel)?.focus({ preventScroll: true }));
+    }
+    wasOpen = isOpen;
   });
   function onReady() {
     if (!focusTitle) return;
     focusTitle = false;
-    tick().then(() => panel?.querySelector('#panel-title')?.focus({ preventScroll: true }));
+    tick().then(() => title()?.focus({ preventScroll: true }));
   }
 </script>
 
-<aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {issueKey}">
-  <IssueDetail {issueKey} mode="panel" headingId="panel-title" {onclose} onready={onReady} />
-</aside>
+{#if issueKey}
+  <aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {issueKey}">
+    <IssueDetail {issueKey} mode="panel" headingId="panel-title" {onclose} onready={onReady} />
+  </aside>
+{/if}
 
 <style>
   .side-panel {
@@ -55,6 +65,11 @@
     .side-panel {
       width: 100%;
       padding: var(--space-4);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .side-panel {
+      animation: none;
     }
   }
 </style>

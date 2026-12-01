@@ -367,17 +367,12 @@
     {/if}
   </div>
 
-  {#if openKey}
-    <IssuePanel issueKey={openKey} onclose={closePanel} />
-  {/if}
+  <IssuePanel issueKey={openKey} onclose={closePanel} />
 </div>
 
 <SaveFilterDialog bind:open={dialog.open} filter={dialog.filter} oql={draft.trim()} onsaved={onSaved} />
 
 <style>
-  .search-root {
-    --panel-w: clamp(440px, 44vw, 780px);
-  }
   @media (min-width: 1280px) {
     .search-root.with-panel .search-page {
       padding-right: calc(var(--panel-w) + var(--space-6));

@@ -144,7 +144,8 @@ async function doFetch(path, init) {
  * @param {any} [body]
  * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean }} [opts]
  *   `auth: false` marks calls where a 401 is an expected answer (login).
- *   `full: true` resolves to `{ data, etag, headers }` instead of the body.
+ *   `full: true` resolves to `{ data, etag, headers }` instead of the body
+ *   (`{ data: null, notModified: true, etag }` for a 304).
  */
 async function request(method, path, body, opts = {}) {
   const refusal = method !== 'GET' && opts.auth !== false ? await beforeWrite?.() : null;
@@ -152,6 +153,8 @@ async function request(method, path, body, opts = {}) {
   const write = method !== 'GET' && opts.auth !== false;
   const headers = write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
   const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
+  // A conditional read (`If-None-Match`) whose answer hasn't changed.
+  if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
   const data = await readBody(res);
   if (!res.ok) {
     if (res.status === 401 && opts.auth !== false) unauthorized?.();

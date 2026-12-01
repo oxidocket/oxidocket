@@ -1238,16 +1238,6 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
     .await;
     res.assert_status(409);
     assert_eq!(res.json["wip"]["board_id"], id(&other));
-    // An admin override on `board` covers `board` only: K2's limit still holds.
-    let res = mv(
-        &app,
-        &t.admin,
-        &board,
-        json!({ "issue": "WIP-4", "to_column": col(&board, "Done"), "override": true }),
-    )
-    .await;
-    res.assert_status(409);
-    assert_eq!(res.json["wip"]["board_id"], id(&other));
     assert_eq!(res.json["wip"]["can_override"], false);
     // The override audit names the board, column and limit it exceeded.
     let data: Value = sqlx::query_scalar(
@@ -1261,6 +1251,33 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
     assert_eq!(exceeded["column_id"], to);
     assert_eq!(exceeded["column"], "In Progress");
     assert_eq!(exceeded["max_wip"], 1);
+    // A project admin may override another board's hard limit too: it is
+    // offered (naming that board) and, when used, audited against it.
+    let res = mv(
+        &app,
+        &t.admin,
+        &board,
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done") }),
+    )
+    .await;
+    res.assert_status(409);
+    assert_eq!(res.json["wip"]["board_id"], id(&other));
+    assert_eq!(res.json["wip"]["can_override"], true);
+    mv(
+        &app,
+        &t.admin,
+        &board,
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done"), "override": true }),
+    )
+    .await
+    .assert_status(200);
+    let data: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'board.wip_override' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(data["exceeded"][0]["board_id"], id(&other));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -2376,7 +2393,8 @@ async fn reports_match_hand_computed_fixtures(pool: PgPool) {
         "from",
     );
 
-    // Cycle/lead time (hours). Lead: A 135, B 179, D 204. Cycle: A 29, B 0, D 0.
+    // Cycle/lead time (hours). Lead: A 135, B 179, D 204. Cycle: A 29; B and
+    // D went straight from To Do to Done, so they have no cycle time.
     let res = app
         .get(&format!(
             "/api/v1/boards/{board_id}/cycle-time?from=2026-01-01&to=2026-01-10"
@@ -2404,9 +2422,18 @@ async fn reports_match_hand_computed_fixtures(pool: PgPool) {
             cycle["p75"].as_f64(),
             cycle["mean"].as_f64()
         ),
-        (Some(0.0), Some(29.0), Some(9.67))
+        (Some(29.0), Some(29.0), Some(29.0))
     );
+    assert_eq!(cycle["count"], 1);
     assert_eq!(res.json["issues"][0]["id"], a.to_string());
+    assert_eq!(res.json["issues"][0]["cycle_hours"], 29.0);
+    let skipped: Vec<_> = res.json["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["cycle_hours"].is_null())
+        .collect();
+    assert_eq!(skipped.len(), 2);
     // Outside the range: nothing.
     let res = app
         .get(&format!(
@@ -2949,6 +2976,14 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
     drain(&app, &mut rx, &topic).await;
+    // A column change says who made it (editors name them in a conflict).
+    put("*").await.assert_status(200);
+    let events = drain(&app, &mut rx, &topic).await;
+    let saved = events
+        .iter()
+        .find(|e| e.kind == "board.updated")
+        .expect("board.updated");
+    assert_eq!(saved.data["actor_id"], t.admin.id.to_string());
     let review = status_id(&app, &t.admin, "VER", "In Review").await;
     app.delete(&format!("/api/v1/projects/VER/statuses/{review}"))
         .token(&t.admin)
@@ -2967,7 +3002,7 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
         .token(&t.admin)
         .send()
         .await;
-    assert_eq!(after.json["version"], 5);
+    assert_eq!(after.json["version"], 6);
     assert_eq!(after.json["columns"][2]["status_ids"], json!([]));
 }
 

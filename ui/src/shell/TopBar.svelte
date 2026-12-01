@@ -94,6 +94,11 @@
     gap: var(--space-2);
     min-width: 0;
   }
+  /* The breadcrumb gives way (ellipsis) rather than run into the search box. */
+  .left nav {
+    min-width: 0;
+    overflow: hidden;
+  }
   .crumbs {
     display: flex;
     align-items: center;
@@ -203,8 +208,16 @@
   }
   @media (max-width: 720px) {
     .topbar {
-      grid-template-columns: 1fr auto auto;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       gap: var(--space-2);
+    }
+    /* Phones: only where you are (the way back is in the sidebar). */
+    .crumbs li:not(:last-child),
+    .crumbs li:last-child :global(.sep) {
+      display: none;
+    }
+    .crumbs li + li {
+      margin-left: 0;
     }
     .search {
       width: var(--control-md);

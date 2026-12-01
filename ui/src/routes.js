@@ -7,6 +7,7 @@ export const routes = [
   { path: '/', name: 'home', title: 'Home', load: () => import('./routes/Home.svelte') },
   { path: '/projects', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },
   { path: '/projects/:key', name: 'project', title: 'Project', load: () => import('./routes/Project.svelte') },
+  { path: '/projects/:key/boards/:board?/:tab?', name: 'board', title: 'Board', load: () => import('./routes/Board.svelte') },
   { path: '/projects/:key/settings/:tab?', name: 'projectSettings', title: 'Project settings', load: () => import('./routes/ProjectSettings.svelte') },
   { path: '/search', name: 'search', title: 'Search', load: () => import('./routes/Search.svelte') },
   { path: '/filters/:tab?', name: 'filters', title: 'Filters', load: () => import('./routes/Filters.svelte') },

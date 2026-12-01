@@ -38,6 +38,13 @@ export function relativeTime(iso, now = Date.now()) {
   return '';
 }
 
+const counts = new Intl.NumberFormat('en-US');
+const points = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+/** 20345 → "20,345" */
+export const formatCount = (n) => counts.format(Number(n) || 0);
+/** Story points: at most one decimal ("12", "12.3"). */
+export const formatPoints = (n) => points.format(Number(n) || 0);
+
 export function formatDate(iso) {
   if (!iso) return '';
   const d = new Date(iso);

@@ -14,8 +14,9 @@
 //!   a lower `max_wip`, switching to hard) are never refused: the column then
 //!   simply shows `over`.
 //!   When several boards have hard limits, all apply (the strictest wins).
-//!   A project admin may override on a board move; the override covers that
-//!   board only and is audited with the columns it exceeded.
+//!   A project admin may override on a board move; the override covers every
+//!   board's limits (the move checked and listed them first) and is audited
+//!   with the columns it exceeded.
 //!
 //! Counting uses each board's structured filter and sprint scope. An OQL
 //! board's filter is evaluated by the registered `OqlEvaluator` for no
@@ -263,7 +264,7 @@ fn refuse_sprint(v: &WipViolation) -> ApiError {
 
 fn refuse(v: &WipViolation) -> ApiError {
     ApiError::conflict(format!(
-        "{}; a project admin can override it by moving the card on that board",
+        "{}; a project admin can override it by moving the card on a board",
         v.message()
     ))
 }
@@ -295,11 +296,12 @@ impl IssueChangeGuard for HardWipGuard {
         ctx: GuardContext<'a>,
     ) -> BoxFuture<'a, ApiResult<()>> {
         Box::pin(async move {
+            // An admin's board move with `override` already checked every
+            // board's limits (and audits them): nothing more to refuse.
+            if matches!(ctx.guards, Guards::Override(_)) {
+                return Ok(());
+            }
             let before = ctx.before.map(ProposedValues::of);
-            let exempt = match ctx.guards {
-                Guards::Override(board) => Some(board),
-                Guards::On => None,
-            };
             // Structured filters judge only proposed values: decide now. OQL
             // boards are judged on the written row (`check_written`).
             let blocking = over_limits(
@@ -311,7 +313,7 @@ impl IssueChangeGuard for HardWipGuard {
             )
             .await?
             .into_iter()
-            .find(|v| Some(v.board_id) != exempt);
+            .next();
             blocking.map_or(Ok(()), |v| Err(refuse(&v)))
         })
     }
@@ -358,10 +360,9 @@ impl IssueChangeGuard for HardWipGuard {
                 .and_then(|s| s.downcast::<Vec<(Uuid, bool)>>().ok())
                 .map(|b| *b)
                 .unwrap_or_default();
-            let exempt = match ctx.guards {
-                Guards::Override(board) => Some(board),
-                Guards::On => None,
-            };
+            if matches!(ctx.guards, Guards::Override(_)) {
+                return Ok(());
+            }
             let issue_id = ctx.after.issue_id;
             for (board, column) in
                 hard_oql_columns(conn, ctx.project_id, ctx.after.status_id).await?
@@ -369,10 +370,7 @@ impl IssueChangeGuard for HardWipGuard {
                 let counted_before = was.iter().any(|(c, w)| *c == column.id && *w);
                 // Only an issue that newly counts in the column can overfill
                 // it; most changes stop at this one-row check.
-                if counted_before
-                    || Some(board.id) == exempt
-                    || !counted_now(conn, &board, issue_id).await?
-                {
+                if counted_before || !counted_now(conn, &board, issue_id).await? {
                     continue;
                 }
                 let Some(max) = column.max_wip else { continue };
