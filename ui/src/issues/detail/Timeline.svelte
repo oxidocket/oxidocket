@@ -1,6 +1,6 @@
 <script>
   // One timeline of comments and field changes, oldest first, with the
-  // comment box at the end. Comments are Markdown; authors edit and delete
+  // comment box at the end (members and admins can comment). Comments are Markdown; authors edit and delete
   // their own, project admins moderate.
   import Avatar from '../../components/Avatar.svelte';
   import Icon from '../../components/Icon.svelte';
@@ -159,7 +159,7 @@
     </ol>
   {/if}
 
-  {#if meta.project && !meta.project.is_archived && meta.role}
+  {#if meta.canEdit}
     <div class="composer" bind:this={composer}>
       <Avatar user={session.user} size={28} />
       <div class="grow">

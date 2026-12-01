@@ -17,8 +17,8 @@
 
   const ROLES = [
     { id: 'admin', hint: 'Settings, members and everything members can do' },
-    { id: 'member', hint: 'Create and edit issues' },
-    { id: 'viewer', hint: 'Read and comment' },
+    { id: 'member', hint: 'Create, edit and comment on issues' },
+    { id: 'viewer', hint: 'Read only' },
   ];
   const base = $derived(`/projects/${encodeURIComponent(meta.key)}/members`);
   const members = $derived([...meta.members].sort((a, b) => (a.user.display_name || a.user.username).localeCompare(b.user.display_name || b.user.username)));
@@ -67,7 +67,7 @@
   <h2 id="mem-h">Members</h2>
   <p class="lede">
     {meta.project.visibility === 'internal' ? 'Everyone signed in can see this project; members can also change it.' : 'Only members can see this project.'}
-    Admins manage these settings; members create and edit issues; viewers read and comment.
+    Admins manage these settings; members create, edit and comment on issues; viewers can only read.
   </p>
 
   <div class="adder">

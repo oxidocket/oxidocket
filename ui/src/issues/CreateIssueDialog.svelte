@@ -68,9 +68,10 @@
     open = true;
   });
 
-  // Pick a valid project once the list is known.
+  // Only projects you can create in: fall back to the first one when the
+  // requested project (e.g. the one you are viewing) is not among them.
   $effect(() => {
-    if (open && !projectKey && creatable.length) projectKey = creatable[0].key;
+    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = creatable[0].key;
   });
 
   // Defaults from the project: first standard type and first status.

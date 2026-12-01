@@ -113,8 +113,13 @@ docs/                    this file, API and admin guides
 **Realtime**: publish an `Event { topic, kind, data }` with
 `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
 `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
-UI refetches what it needs. The SSE endpoint must check that the subscriber
-can see each topic.
+UI refetches what it needs. Issue and comment events carry `actor_id` (who
+made the change). The SSE endpoint must check that the subscriber
+can see each topic. In the UI, follow topics through the shared hub in
+`ui/src/state/live.svelte.js` (one stream per tab, reconnects with backoff,
+`resync` after gaps); keep issues in the shared store
+(`ui/src/state/issues.svelte.js`) so edits show on every screen, and use
+`lib/issueList.js` for filtered, live issue lists.
 
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
 (migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
