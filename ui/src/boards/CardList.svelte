@@ -1,0 +1,225 @@
+<script>
+  // The cards of one board cell (a column, or a column within a swimlane).
+  // Rows have a fixed height, are positioned absolutely (so a drop slot
+  // opening up slides the cards below it), and only those in view are
+  // mounted when `virtual` (one scrolling list per column). The focused card
+  // and the drop slot always stay mounted. More cards load as you near the
+  // end (and from the button, for keyboards and screen readers).
+  import { untrack } from 'svelte';
+  import BoardCard from './BoardCard.svelte';
+  import Spinner from '../components/Spinner.svelte';
+  import { visibleRows } from '../lib/board/virtual.js';
+  import { formatCount } from '../lib/format.js';
+
+  /**
+   * @type {{ cards: any[], col: string, lane: string, label: string, lookups: any, density: 'comfortable'|'compact',
+   *          rowHeight: number, virtual?: boolean, slot?: { index: number, cards: any[] } | null, count: number,
+   *          hasMore: boolean, loadingMore: boolean, onloadmore: () => void, selection: Set<string>, openKey: string|null,
+   *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string,
+   *          onopen: (card: any, e: MouseEvent) => void, onkeydown: (card: any, e: KeyboardEvent) => void, onfocus: (card: any) => void }}
+   */
+  let {
+    cards,
+    col,
+    lane,
+    label,
+    lookups,
+    density,
+    rowHeight,
+    virtual = false,
+    slot = null,
+    count,
+    hasMore,
+    loadingMore,
+    onloadmore,
+    selection,
+    openKey,
+    flash,
+    focusId,
+    blocked = false,
+    describedby,
+    onopen,
+    onkeydown,
+    onfocus,
+  } = $props();
+
+  /** @type {HTMLElement} */ let list = $state();
+  /** @type {HTMLElement} */ let footer = $state();
+  let scrollTop = $state(0);
+  let viewport = $state(0);
+
+  const rows = $derived(cards.length + (slot ? 1 : 0));
+  const focusRow = $derived.by(() => {
+    const i = focusId ? cards.findIndex((c) => c.id === focusId) : -1;
+    return i < 0 ? -1 : slot && i >= slot.index ? i + 1 : i;
+  });
+  const shown = $derived(
+    virtual
+      ? visibleRows({ scrollTop, viewport, rowHeight, count: rows, overscan: 6, pinned: [focusRow, slot?.index ?? -1] }).indices
+      : Array.from({ length: rows }, (_, i) => i),
+  );
+  /** Row r: the slot, or a card. */
+  const items = $derived(
+    shown.map((r) => {
+      if (slot && r === slot.index) return { r, slot: true, key: 'slot' };
+      const card = cards[slot && r > slot.index ? r - 1 : r];
+      return { r, card, key: card.id };
+    }),
+  );
+
+  $effect(() => {
+    if (!list || !virtual) return;
+    const ro = new ResizeObserver(() => (viewport = list.clientHeight));
+    ro.observe(list);
+    return () => ro.disconnect();
+  });
+
+  // Load more as the end comes into view.
+  $effect(() => {
+    if (!footer || !hasMore) return;
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && untrack(() => !loadingMore && onloadmore()), { root: virtual ? list : null, rootMargin: '600px' });
+    io.observe(footer);
+    return () => io.disconnect();
+  });
+
+  /** Scroll the list so a card's row is in view (keyboard focus). */
+  export function reveal(cardId) {
+    const i = cards.findIndex((c) => c.id === cardId);
+    if (i < 0 || !list || !virtual) return;
+    const top = i * rowHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + rowHeight > list.scrollTop + list.clientHeight) list.scrollTop = top + rowHeight - list.clientHeight;
+  }
+</script>
+
+<div
+  class="list"
+  class:virtual
+  class:blocked
+  class:empty={!rows}
+  bind:this={list}
+  data-list
+  data-col={col}
+  data-lane={lane}
+  role="list"
+  aria-label={label}
+  onscroll={() => (scrollTop = list.scrollTop)}
+>
+  <div class="rows" style:height="{rows * rowHeight}px">
+    {#each items as it (it.key)}
+      <div class="row" role="listitem" style:translate="0 {it.r * rowHeight}px" style:height="{rowHeight}px">
+        {#if it.slot}
+          <div class="slot" class:has-cards={slot.cards.length} style:height="{rowHeight - 8}px">
+            {#if slot.cards.length}
+              <BoardCard card={slot.cards[0]} {lookups} {density} lifted tabindex={-1} />
+              {#if slot.cards.length > 1}<span class="stack" aria-hidden="true">{slot.cards.length}</span>{/if}
+            {/if}
+          </div>
+        {:else}
+          <BoardCard
+            card={it.card}
+            {lookups}
+            {density}
+            {describedby}
+            selected={selection.has(it.card.id)}
+            open={openKey === it.card.key}
+            flash={flash.has(it.card.id)}
+            tabindex={focusId === it.card.id ? 0 : -1}
+            onopen={(e) => onopen(it.card, e)}
+            onkeydown={(e) => onkeydown(it.card, e)}
+            onfocus={() => onfocus(it.card)}
+          />
+        {/if}
+      </div>
+    {/each}
+  </div>
+  {#if hasMore}
+    <div class="more" bind:this={footer}>
+      {#if loadingMore}
+        <Spinner size={16} label="Loading more cards" />
+      {:else}
+        <button type="button" class="more-btn" onclick={onloadmore}>Show more ({formatCount(count - cards.length)} not loaded)</button>
+      {/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .list {
+    position: relative;
+    min-height: 56px;
+    padding: 0 var(--space-2);
+    border-radius: var(--radius-md);
+    transition: background var(--dur-1) var(--ease-out);
+  }
+  .list.virtual {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    flex: 1;
+    min-height: 0;
+    scrollbar-width: thin;
+  }
+  .list.blocked {
+    background: color-mix(in srgb, var(--danger) 7%, transparent);
+  }
+  .rows {
+    position: relative;
+  }
+  .row {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    transition: translate var(--dur-2) var(--ease-out);
+  }
+  .slot {
+    position: relative;
+    border: 1.5px dashed color-mix(in srgb, var(--accent) 70%, transparent);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+  .slot.has-cards {
+    border: none;
+    background: none;
+  }
+  .stack {
+    position: absolute;
+    top: -8px;
+    right: -6px;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    background: var(--accent-solid);
+    color: var(--on-accent);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    line-height: 20px;
+    text-align: center;
+  }
+  .more {
+    display: flex;
+    justify-content: center;
+    padding: var(--space-2) 0 var(--space-3);
+  }
+  .more-btn {
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+  .more-btn:hover {
+    color: var(--text);
+    background: var(--surface-2);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .row,
+    .list {
+      transition: none;
+    }
+  }
+</style>

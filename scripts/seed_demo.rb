@@ -296,6 +296,65 @@ if empty?(api, "LOAD")
   puts "\nLOAD: #{opts[:bulk]} issues in #{(Time.now - started).round(1)}s"
 end
 
+# ---- boards and sprints
+def statuses_by_name(api, key)
+  api.get("/projects/#{key}/statuses").to_h { |s| [s["name"], s["id"]] }
+end
+
+def ensure_board(api, key, body)
+  api.get("/projects/#{key}/boards").find { |b| b["name"] == body[:name] } || api.post("/projects/#{key}/boards", body)
+end
+
+def kanban_columns(st)
+  [
+    { name: "To Do", status_ids: [st["To Do"]] },
+    { name: "In Progress", status_ids: [st["In Progress"]], max_wip: 6 },
+    { name: "In Review", status_ids: [st["In Review"]], max_wip: 3, enforce: "hard" },
+    { name: "Done", status_ids: [st["Done"]] },
+  ]
+end
+
+st = statuses_by_name(api, "OXI")
+ensure_board(api, "OXI", { name: "OXI Kanban", kind: "kanban", columns: kanban_columns(st), swimlanes: "none", hide_done_after_days: 30 })
+scrum = ensure_board(api, "OXI", { name: "OXI Sprints", kind: "scrum", swimlanes: "none" })
+ensure_board(api, "MOB", { name: "MOB Team", kind: "kanban", columns: kanban_columns(statuses_by_name(api, "MOB")), swimlanes: "assignee" })
+ensure_board(api, "LOAD", { name: "LOAD Flow", kind: "kanban", swimlanes: "none" })
+
+SPRINT_GOALS = [
+  "Ship realtime presence on issues",
+  "Single sign-on for the first enterprise customer",
+  "Lists stay fast at 20,000 issues",
+  "Polish: empty states, keyboard help and dark theme contrast",
+  "Boards: drag and drop for everyone",
+  "Reports that teams actually read",
+].freeze
+
+if api.get("/boards/#{scrum['id']}/sprints").empty?
+  backlog = api.list("/projects/OXI/issues?limit=200").reject { |i| %w[Epic Sub-task].include?(i["type"]["name"]) }
+  backlog = backlog.select { |i| i["status"]["category"] != "done" }
+  # Four closed sprints, the active one and one planned.
+  6.times do |n|
+    # Two-week sprints; the active one (n = 4) is halfway through.
+    start = Date.today - 63 + (n * 14)
+    sprint = api.post("/boards/#{scrum['id']}/sprints", {
+      name: "Sprint #{n + 1}", goal: SPRINT_GOALS[n], start_date: start.iso8601, end_date: (start + 13).iso8601,
+    })
+    picked = backlog.shift(7 + (n % 3))
+    api.post("/sprints/#{sprint['id']}/issues", { issues: picked.map { |i| i["key"] } }) unless picked.empty?
+    next if n == 5
+
+    api.post("/sprints/#{sprint['id']}/start", {})
+    next if n == 4
+
+    # Finish most of it; the rest carries over to the backlog.
+    picked.each_with_index do |issue, i|
+      api.patch("/issues/#{issue['key']}", { status_id: i % 4 == 3 ? st["In Progress"] : st["Done"] })
+    end
+    api.post("/sprints/#{sprint['id']}/complete", { move_incomplete_to: "backlog" })
+  end
+  puts "OXI Sprints: 4 closed sprints, 1 active, 1 planned"
+end
+
 puts "Done. Sign in as #{opts[:user]}, or as any demo person with #{DEMO_PASSWORD}."
 
 exit unless opts[:live]

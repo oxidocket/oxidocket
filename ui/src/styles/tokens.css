@@ -55,6 +55,8 @@
   --sidebar-rail: 60px;
   --topbar-height: 52px;
   --content-max: 1120px;
+  /* The issue side panel (issues/IssuePanel.svelte). */
+  --panel-w: clamp(440px, 44vw, 780px);
   --control-sm: 28px;
   --control-md: 34px;
   --control-lg: 40px;

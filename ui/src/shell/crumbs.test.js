@@ -23,6 +23,17 @@ describe('crumbsFor / documentTitle', () => {
     const c = crumbsFor({ route: { name: 'projectSettings' }, params: { key: 'OXI' } }, { title: 'OxiDocket' });
     expect(c.map((x) => x.label)).toEqual(['Projects', 'OxiDocket', 'Settings']);
   });
+  it('names boards and their tabs', () => {
+    const at = (params, page) => crumbsFor({ route: { name: 'board' }, params: { key: 'OXI', ...params } }, page);
+    expect(at({ board: 'b1' }, { title: 'Team board', project: 'OxiDocket' })).toEqual([
+      { label: 'Projects', href: '/projects' },
+      { label: 'OxiDocket', href: '/projects/OXI', mono: false },
+      { label: 'Team board' },
+    ]);
+    expect(at({ board: 'b1', tab: 'reports' }, { title: 'Team board', project: 'OxiDocket' }).map((c) => c.label)).toEqual(['Projects', 'OxiDocket', 'Team board', 'Reports']);
+    expect(at({ board: 'b1', tab: 'reports' }, { title: 'Team board' })[2]).toEqual({ label: 'Team board', href: '/projects/OXI/boards/b1' });
+    expect(at({}, {}).map((c) => c.label)).toEqual(['Projects', 'OXI', 'Boards']);
+  });
   it('names settings sections', () => {
     const c = crumbsFor({ route: { name: 'settings' }, params: { tab: 'tokens' } });
     expect(c.map((x) => x.label)).toEqual(['Settings', 'API tokens']);
