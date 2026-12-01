@@ -10,6 +10,7 @@
 <Dialog open={!!req} title={req?.title ?? ''} description={req?.body} size="sm" onclose={() => answerConfirm(false)}>
   {#snippet footer()}
     <Button variant="ghost" onclick={() => answerConfirm(false)}>{req?.cancelLabel}</Button>
-    <Button variant={req?.danger ? 'danger' : 'primary'} onclick={() => answerConfirm(true)} autofocus>{req?.confirmLabel}</Button>
+    <!-- Focus starts on the confirm action, except for destructive ones (then Cancel, so Enter can't destroy). -->
+    <Button variant={req?.danger ? 'danger' : 'primary'} onclick={() => answerConfirm(true)} data-autofocus={req?.danger ? undefined : ''}>{req?.confirmLabel}</Button>
   {/snippet}
 </Dialog>

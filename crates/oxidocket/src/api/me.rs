@@ -119,6 +119,37 @@ async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json
     Ok(Json(load_me(&state, user.id).await?))
 }
 
+/// Who is signed in, if anyone.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionProbe {
+    pub signed_in: bool,
+    /// Present when signed in: the same body as `GET /me`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub me: Option<Me>,
+}
+
+/// Whether this browser (or token) is signed in, and as whom. Public: answers
+/// 200 for anonymous callers, so clients can check without provoking a 401.
+/// An invalid API token is still rejected.
+#[utoipa::path(
+    get, path = "/auth/session", tag = "auth", operation_id = "getSession",
+    security(()),
+    responses((status = 200, body = SessionProbe), (status = 401, body = Problem, description = "An invalid API token was presented"))
+)]
+async fn get_session(
+    State(state): State<AppState>,
+    user: Option<AuthUser>,
+) -> ApiResult<Json<SessionProbe>> {
+    let me = match user {
+        Some(user) => Some(load_me(&state, user.id).await?),
+        None => None,
+    };
+    Ok(Json(SessionProbe {
+        signed_in: me.is_some(),
+        me,
+    }))
+}
+
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct UpdateMe {
     pub display_name: Option<String>,
@@ -705,6 +736,7 @@ async fn revoke_session(
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_me, update_me))
+        .routes(routes!(get_session))
         .routes(routes!(get_preferences, put_preferences))
         .routes(routes!(change_password))
         .routes(routes!(list_tokens, create_token, revoke_all_tokens))

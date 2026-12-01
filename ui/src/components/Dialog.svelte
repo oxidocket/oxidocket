@@ -3,6 +3,7 @@
   // trap, inert background, Escape handling and top layer. Focus returns to the
   // element that opened it.
   import IconButton from './IconButton.svelte';
+  import { dialogFocusTarget, primaryAction } from '../lib/a11y.js';
 
   let uid = $props.id();
 
@@ -39,6 +40,10 @@
     if (open && !el.open) {
       opener = document.activeElement;
       el.showModal();
+      // showModal() focuses the first focusable element: the × in our header.
+      // Put focus where the work is instead (see dialogFocusTarget).
+      const panel = el.querySelector('.panel');
+      if (panel) dialogFocusTarget(panel).focus({ preventScroll: true });
     } else if (!open && el.open) {
       el.close();
     }
@@ -53,6 +58,22 @@
 
   function handleCancel(e) {
     if (!dismissible) e.preventDefault();
+  }
+
+  // Enter in the only text field submits, even when the dialog has no <form>
+  // (forms submit natively). Comboboxes keep Enter for picking an option.
+  const TEXTUAL = ['text', 'search', 'email', 'url', 'number', 'password', 'tel'];
+  function handleKey(e) {
+    if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return;
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement) || t.form || !TEXTUAL.includes(t.type) || t.getAttribute('role') === 'combobox') return;
+    const panel = el.querySelector('.panel');
+    const textual = [...(panel?.querySelectorAll('input, textarea') ?? [])].filter((i) => i.tagName === 'TEXTAREA' || TEXTUAL.includes(i.type));
+    if (textual.length !== 1) return;
+    const action = panel && primaryAction(panel);
+    if (!action) return;
+    e.preventDefault();
+    action.click();
   }
 
   // Close on a click that lands on the backdrop (the dialog box itself, outside the panel).
@@ -72,6 +93,7 @@
   onclose={handleClose}
   oncancel={handleCancel}
   onclick={handlePointer}
+  onkeydown={handleKey}
 >
   {#if open}
     <div class="panel">
