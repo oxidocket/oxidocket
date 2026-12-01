@@ -163,8 +163,20 @@
     align-items: center;
     gap: var(--space-2-5);
   }
+  /* Revealed on the row the pointer or focus is on, to keep the table calm. */
   .only {
     color: var(--text-muted);
+    opacity: 0;
+    transition: opacity var(--dur-1) var(--ease-out);
+  }
+  tr:hover .only,
+  tr:focus-within .only {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .only {
+      opacity: 1;
+    }
   }
   .device {
     display: inline-flex;

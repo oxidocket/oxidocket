@@ -4,6 +4,8 @@
 //   pager.more()    // next page, if any
 // `pager.state` is reactive: { items, cursor, total, status, error }.
 
+import { untrack } from 'svelte';
+
 /** @param {(cursor: string|null) => Promise<{ items: any[], next_cursor: string|null, total?: number }>} fetcher */
 export function createPager(fetcher) {
   const state = $state({
@@ -17,7 +19,8 @@ export function createPager(fetcher) {
 
   async function load(g) {
     try {
-      const page = await fetcher(state.cursor);
+      // Called from effects: the pager's own state must not become their dependency.
+      const page = await untrack(() => fetcher(state.cursor));
       if (g !== gen) return;
       state.items = [...state.items, ...page.items];
       state.cursor = page.next_cursor;
@@ -33,17 +36,21 @@ export function createPager(fetcher) {
   return {
     state,
     reset() {
-      const g = ++gen;
-      state.items = [];
-      state.cursor = null;
-      state.total = null;
-      state.status = 'loading';
-      return load(g);
+      return untrack(() => {
+        const g = ++gen;
+        state.items = [];
+        state.cursor = null;
+        state.total = null;
+        state.status = 'loading';
+        return load(g);
+      });
     },
     more() {
-      if (!state.cursor || state.status === 'loading' || state.status === 'more') return Promise.resolve();
-      state.status = 'more';
-      return load(gen);
+      return untrack(() => {
+        if (!state.cursor || state.status === 'loading' || state.status === 'more') return Promise.resolve();
+        state.status = 'more';
+        return load(gen);
+      });
     },
     /** Replace items in place (after an action changed one). */
     update(fn) {

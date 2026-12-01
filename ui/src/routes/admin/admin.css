@@ -228,8 +228,8 @@ pre.adm-json {
   pointer-events: none;
 }
 .adm-seg label:has(input:checked) {
-  background: var(--surface);
-  color: var(--text);
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
   box-shadow: var(--shadow-1);
 }
 .adm-seg label:has(input:focus-visible) {
@@ -254,9 +254,12 @@ pre.adm-json {
   color: var(--text);
 }
 .adm-seg button[aria-pressed='true'] {
-  background: var(--surface);
-  color: var(--text);
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
   box-shadow: var(--shadow-1);
+}
+.adm-seg button[aria-pressed='true'] .n {
+  color: inherit;
 }
 .adm-seg .n {
   margin-left: var(--space-1);

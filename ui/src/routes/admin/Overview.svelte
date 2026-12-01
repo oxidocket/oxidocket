@@ -162,7 +162,7 @@
         <div class="group">
           <h3><Icon name="queue" size={15} /> Job queue</h3>
           <dl>
-            <div><dt>Waiting</dt><dd class="big"><a href="/admin/jobs?status=queued">{formatCount(jobs.by_status.queued ?? 0)}</a></dd><dd class="sub">{jobs.oldest_queued_age_seconds > 0 ? `oldest ${formatDuration(jobs.oldest_queued_age_seconds)}` : 'none waiting'}</dd></div>
+            <div><dt>Waiting</dt><dd class="big"><a href="/admin/jobs?status=queued">{formatCount(jobs.by_status.queued ?? 0)}</a></dd><dd class="sub">{jobs.oldest_queued_age_seconds > 0 ? `oldest for ${formatDuration(jobs.oldest_queued_age_seconds)}` : jobs.by_status.queued ? 'scheduled for later' : 'none waiting'}</dd></div>
             <div><dt>Running</dt><dd class="big"><a href="/admin/jobs?status=running">{formatCount(jobs.by_status.running ?? 0)}</a></dd>{#if jobs.expired_leases}<dd class="sub warn">{jobs.expired_leases} lost their worker</dd>{/if}</div>
             <div><dt>Failed today</dt><dd class="big" class:bad={jobs.failed_last_24h > 0}><a href="/admin/jobs?status=failed">{formatCount(jobs.failed_last_24h)}</a></dd><dd class="sub">in the last 24 hours</dd></div>
           </dl>

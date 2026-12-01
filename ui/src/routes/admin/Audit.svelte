@@ -226,7 +226,7 @@
   }
   .entry {
     display: grid;
-    grid-template-columns: 52px 28px minmax(0, 1fr) auto;
+    grid-template-columns: 72px 28px minmax(0, 1fr) auto;
     gap: var(--space-3);
     align-items: start;
     padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
@@ -242,6 +242,7 @@
     font-size: var(--text-sm);
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .who {
     padding-top: 1px;

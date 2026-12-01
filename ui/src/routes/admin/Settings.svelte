@@ -159,6 +159,7 @@
       toast.success(on ? 'Maintenance mode is on. Only administrators can make changes.' : 'Maintenance mode is off. Everyone can make changes again.');
       loadInstance({ force: true });
       maintConfirm = false;
+      document.getElementById('maintenance')?.scrollIntoView({ block: 'start' });
     } catch (e) {
       toast.error(e.message);
     } finally {
