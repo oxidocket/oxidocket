@@ -111,11 +111,13 @@
   }
   @media (max-width: 900px) {
     .layout {
-      grid-template-columns: 1fr;
+      /* minmax(0, …): the tab strip scrolls instead of widening the page. */
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-4);
     }
     nav {
       position: static;
+      min-width: 0;
     }
     ul {
       grid-auto-flow: column;
