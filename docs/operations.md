@@ -30,9 +30,10 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed in. **Secret.** |
 | `OXIDOCKET_ALLOW_SIGNUP` | `false` | Lets users register themselves. Accepts `1/true/yes/on` or `0/false/no/off`; when off, administrators create the accounts. Chart: `config.allowSignup`. |
 | `OXIDOCKET_TRUSTED_PROXY_HOPS` | `0` (chart: `1` when `ingress.enabled`) | The number of reverse proxies (ingress controller, load balancer) in front of the pods that append to `X-Forwarded-For`. The client IP is read that many entries from the right; `0` ignores the header. **Set it correctly behind a proxy.** If it is too low, every client appears to share the proxy's IP and the per-IP login limit locks everyone out. If it is too high, clients can spoof their IP. Count one per hop: a cloud load balancer in front of ingress-nginx makes 2. Chart: `config.trustedProxyHops`, where `null` means automatic. |
-| `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed logins allowed per username within the window. The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
-| `OXIDOCKET_LOGIN_MAX_PER_IP` | `50` | Failed logins allowed per client IP within the window. This depends on `OXIDOCKET_TRUSTED_PROXY_HOPS`. Chart: `config.loginMaxPerIp`. |
-| `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The window for both login limits. Chart: `config.loginWindowMinutes`. |
+| `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed logins allowed per account from one client address within the window (IPv6 clients count per /64). Past this many failures from all addresses together, each further attempt is delayed, from 250 ms doubling up to 4 s. Also the per-address signup limit and the limit on wrong current passwords at `/me/password`. The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
+| `OXIDOCKET_LOGIN_MAX_PER_IP` | `50` | Failed logins allowed per client address (IPv6: per /64) within the window, across all accounts. This depends on `OXIDOCKET_TRUSTED_PROXY_HOPS`. Chart: `config.loginMaxPerIp`. |
+| `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` | `100` | Failed logins per account from all addresses together. At this ceiling the account is **locked** until the window passes; see [Locked-out accounts](#locked-out-accounts). Add it through `extraEnv` in the chart. |
+| `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all login limits. Chart: `config.loginWindowMinutes`. |
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
 | `OXIDOCKET_METRICS_LISTEN` | unset (off) | `host:port` for the separate Prometheus listener, or `off`. The container image sets `0.0.0.0:9090`. |
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
@@ -264,3 +265,36 @@ Compose: `podman compose -f deploy/compose.yaml up -d --build`.
 | Everyone gets "too many login attempts" at once | All clients share one IP from the server's point of view. Set `OXIDOCKET_TRUSTED_PROXY_HOPS` to the number of proxies in front of the pods (chart: `config.trustedProxyHops`). |
 | `too many connections` | See the connection budget in [Scaling](#scaling). |
 | Metrics scrape gets 401 | The scraper must send `Authorization: Bearer <metrics-token>`. The ServiceMonitor wires this up automatically from the Secret. |
+| One user gets "too many requests" even with the right password | Their account or address is locked out. See [Locked-out accounts](#locked-out-accounts). |
+
+### Locked-out accounts
+
+Failed logins are counted in PostgreSQL, so the limits hold across all pods.
+Every counted failure is written to the audit log as `auth.login_failed`, with
+the client IP and a reason. A blocked attempt returns `429 Too Many Requests`.
+A user can be blocked in two ways:
+
+- **From one address.** After `OXIDOCKET_LOGIN_MAX_PER_USER` (10) failures
+  from one address, logins to that account from that address are blocked for
+  the window (15 minutes). IPv6 clients count per /64. Users elsewhere are not
+  affected.
+- **Everywhere (account lock).** After `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (100)
+  failures from all addresses together, every login to the account is
+  refused, even the right password from a new address, until the oldest
+  failures leave the window. Reaching it takes failures from at least 10
+  addresses (or /64 networks). This lock is a deliberate trade-off: without
+  it, a distributed attacker could guess passwords without limit.
+
+To recover before the window passes, an administrator can:
+
+- unlock the account: `POST /api/v1/users/{id}/unlock` (audited as
+  `user.unlock`), or
+- reset the password: `POST /api/v1/users/{id}/reset-password`. This also
+  clears the lockout, signs out all of the user's sessions and revokes their
+  API tokens.
+
+Reactivating a deactivated account also clears its lockout. A signed-in
+user's password changes have their own limit and are never blocked by
+anonymous failures. If the only administrator is locked out and has no open
+session, wait for the window to pass, or as a last resort clear the lockout
+in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
