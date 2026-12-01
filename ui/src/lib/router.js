@@ -75,16 +75,25 @@ export function shouldIntercept(event, a, origin) {
 }
 
 /**
+ * `guard(href)` may veto leaving the current page (unsaved edits): return
+ * false to stay. Link clicks, `navigate` and back/forward consult it;
+ * `navigate(href, { force: true })` skips it (after the user confirmed).
  * @param {RouteDef[]} routes
- * @param {{ win?: any, onChange: (loc: Location) => void }} opts
+ * @param {{ win?: any, onChange: (loc: Location) => void, guard?: (href: string) => boolean }} opts
  */
-export function createRouter(routes, { win = globalThis.window, onChange }) {
+export function createRouter(routes, { win = globalThis.window, onChange, guard }) {
   const resolve = () => {
     const { pathname, search, hash } = win.location;
     const m = matchRoute(routes, pathname) ?? { route: null, params: {} };
     return { ...m, path: pathname, query: parseQuery(search), href: pathname + search + hash };
   };
-  const emit = () => onChange(resolve());
+  let shown = null;
+  const emit = () => {
+    const loc = resolve();
+    shown = loc.href;
+    onChange(loc);
+  };
+  const allowed = (href) => !guard || guard(new URL(href, win.location.href).href.slice(win.location.origin.length));
 
   function navigate(href, { replace = false } = {}) {
     const url = new URL(href, win.location.href);
@@ -97,16 +106,30 @@ export function createRouter(routes, { win = globalThis.window, onChange }) {
     emit();
   }
 
-  const onPop = () => emit();
+  /** `navigate`, unless the guard keeps the user where they are. */
+  function go(href, opts = {}) {
+    if (!opts.force && !allowed(href)) return;
+    navigate(href, opts);
+  }
+
+  const onPop = () => {
+    const now = win.location.pathname + win.location.search + win.location.hash;
+    if (shown && now !== shown && !allowed(now)) {
+      // Undo the history step; the guard decides whether to come back here.
+      win.history.pushState(null, '', shown);
+      return;
+    }
+    emit();
+  };
   const onClick = (event) => {
     const a = event.target?.closest?.('a[href]');
     if (!shouldIntercept(event, a, win.location.origin)) return;
     event.preventDefault();
-    navigate(a.href);
+    go(a.href);
   };
 
   return {
-    navigate,
+    navigate: go,
     resolve,
     start() {
       win.addEventListener('popstate', onPop);

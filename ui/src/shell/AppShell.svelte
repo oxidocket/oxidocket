@@ -1,5 +1,6 @@
 <script>
   import Sidebar from './Sidebar.svelte';
+  import InstanceNotices from './InstanceNotices.svelte';
   import TopBar from './TopBar.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import ShortcutsHelp from './ShortcutsHelp.svelte';
@@ -54,6 +55,7 @@
     <button class="scrim" type="button" aria-label="Close navigation" onclick={() => (ui.mobileNavOpen = false)}></button>
   {/if}
   <div class="main-col">
+    <InstanceNotices />
     <TopBar />
     <main id="main" tabindex="-1">
       {@render children()}

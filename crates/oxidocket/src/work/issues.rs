@@ -653,7 +653,7 @@ pub async fn create(
         watchers::add_silently(conn, id, assignee).await?;
     }
     let issue = get(&mut *conn, id).await?;
-    let data = json!({ "id": id, "key": issue.key });
+    let data = json!({ "id": id, "key": issue.key, "actor_id": actor });
     publish_issue(conn, events, project_id, id, "issue.created", data).await?;
     Ok(issue)
 }
@@ -892,7 +892,8 @@ pub async fn update(
 ) -> ApiResult<Issue> {
     let (after, fields) = apply(conn, events, actor, issue_id, changes, enforce).await?;
     if !fields.is_empty() {
-        let data = updated_data(&after, &fields);
+        let mut data = updated_data(&after, &fields);
+        data["actor_id"] = json!(actor);
         publish_issue(
             conn,
             events,
@@ -1299,7 +1300,7 @@ pub async fn delete(
         issue.project_id,
         issue_id,
         "issue.deleted",
-        json!({ "id": issue_id, "key": issue.key }),
+        json!({ "id": issue_id, "key": issue.key, "actor_id": actor }),
     )
     .await
 }

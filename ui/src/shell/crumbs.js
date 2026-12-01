@@ -1,4 +1,5 @@
 // Breadcrumbs for the top bar and the document title, derived from the route.
+import { adminCrumbs } from '../routes/admin/sections.js';
 
 export const SETTINGS_TABS = [
   { id: 'profile', label: 'Profile', icon: 'user' },
@@ -18,9 +19,12 @@ export function crumbsFor(nav, page = {}) {
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
     case 'explorer':
       return op ? [{ label: 'API explorer', href: '/explorer' }, { label: op, mono: true }] : [{ label: 'API explorer' }];
+    case 'admin':
+      return adminCrumbs(nav.params);
     default:
       return [{ label: nav.route?.title ?? '' }];
   }
 }
 
-export const documentTitle = (crumbs) => [...crumbs.map((c) => c.label).reverse(), 'OxiDocket'].filter(Boolean).join(' – ');
+/** `name` is the instance's name (instance branding). */
+export const documentTitle = (crumbs, name = 'OxiDocket') => [...crumbs.map((c) => c.label).reverse(), name].filter(Boolean).join(' – ');

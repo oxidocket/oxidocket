@@ -78,6 +78,9 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     assert_eq!(ev["kind"], "issue.created");
     assert_eq!(ev["data"]["key"], "LIVE-1");
     assert_eq!(ev["data"]["id"], created["id"]);
+    // Who made the change, so clients can say "Ada changed the status".
+    let member = json!(t.member.id.to_string());
+    assert_eq!(ev["data"]["actor_id"], member);
 
     app.patch("/api/v1/issues/LIVE-1")
         .token(&t.member)
@@ -88,6 +91,7 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     let (kind, ev) = sse.next().await;
     assert_eq!(kind, "issue.updated");
     assert_eq!(ev["data"]["fields"], json!(["summary", "priority"]));
+    assert_eq!(ev["data"]["actor_id"], member);
 
     // Rolled-back changes publish nothing: the next event is the comment.
     app.patch("/api/v1/issues/LIVE-1")
@@ -102,7 +106,9 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
         .send()
         .await
         .assert_status(201);
-    assert_eq!(sse.next().await.0, "comment.created");
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "comment.created");
+    assert_eq!(ev["data"]["actor_id"], member);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
