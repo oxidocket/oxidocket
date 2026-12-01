@@ -483,7 +483,7 @@ impl Compiler<'_> {
         self.cost = self.cost.saturating_add(cost_of(field, op, v));
         if self.cost > MAX_COST {
             return Err(value_error(v, "this query is too expensive to run").hint(
-                "use fewer text searches (`~`), or narrow it first, e.g. `project = OXI AND ...`",
+                "use fewer conditions (especially `~` searches), or narrow it first, e.g. `project = OXI AND ...`",
             ));
         }
         Ok(())
