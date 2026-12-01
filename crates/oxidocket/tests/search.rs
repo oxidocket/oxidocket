@@ -1,0 +1,1709 @@
+//! Search: OQL issue search, pagination, validation, autocomplete, quick
+//! search, saved filters, and above all that nothing leaks across projects.
+
+mod common;
+mod work_support;
+
+use base64::Engine;
+use common::{TestApp, TestResponse, TestUser};
+use oxidocket::search::{
+    issues::bind_all,
+    oql::compile::{Ctx, Sql, check},
+    quick::issue_statement,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use work_support::{
+    add_member, assert_invalid, create_issue, create_project, issue, keys, status_id, team,
+};
+
+async fn search(app: &TestApp, user: &TestUser, oql: &str) -> TestResponse {
+    app.post("/api/v1/search/issues")
+        .token(user)
+        .json(json!({ "oql": oql, "limit": 200 }))
+        .send()
+        .await
+}
+
+/// Keys found by `oql`, in result order.
+async fn found(app: &TestApp, user: &TestUser, oql: &str) -> Vec<String> {
+    let res = search(app, user, oql).await;
+    res.assert_status(200);
+    keys(&res.json)
+}
+
+async fn sorted(app: &TestApp, user: &TestUser, oql: &str) -> Vec<String> {
+    let mut k = found(app, user, oql).await;
+    k.sort_by_key(|k| {
+        k.rsplit_once('-')
+            .map(|(p, n)| (p.to_owned(), n.parse::<i64>().unwrap_or(0)))
+    });
+    k
+}
+
+fn ks(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// OXI with five issues covering the fields the tests query.
+async fn fixture(app: &TestApp) -> work_support::Team {
+    let t = team(app, "OXI").await;
+    let done = status_id(app, &t.admin, "OXI", "Done").await;
+    let doing = status_id(app, &t.admin, "OXI", "In Progress").await;
+    let epic = work_support::type_id(app, &t.admin, "OXI", "Epic").await;
+    // OXI-1: an epic, assigned to the member.
+    create_issue(
+        app,
+        &t.admin,
+        "OXI",
+        json!({ "summary": "Login epic", "type_id": epic, "assignee_id": t.member.id, "priority": "high", "labels": ["auth"] }),
+    )
+    .await;
+    // OXI-2: child of OXI-1, in progress, login timeout text, due soon.
+    create_issue(
+        app,
+        &t.member,
+        "OXI",
+        json!({ "summary": "Login times out", "description": "The session timeout is too short",
+                "parent": "OXI-1", "status_id": doing, "priority": "highest", "labels": ["auth", "bug"],
+                "due_date": "2026-01-10", "estimate": 3 }),
+    )
+    .await;
+    // OXI-3: done, unassigned, no labels.
+    create_issue(
+        app,
+        &t.admin,
+        "OXI",
+        json!({ "summary": "Export to CSV", "status_id": done, "priority": "low" }),
+    )
+    .await;
+    // OXI-4: assigned to the admin, labelled ui, estimate 8.
+    create_issue(
+        app,
+        &t.admin,
+        "OXI",
+        json!({ "summary": "Dark theme polish", "assignee_id": t.admin.id, "labels": ["ui"], "estimate": 8,
+                "description": "100% of the sidebar" }),
+    )
+    .await;
+    // OXI-5: reported by the member, watched by the viewer.
+    issue(app, &t.member, "OXI", "Keyboard shortcuts").await;
+    app.post("/api/v1/issues/OXI-5/watchers")
+        .token(&t.viewer)
+        .json(json!({ "user_id": t.viewer.id }))
+        .send()
+        .await;
+    t
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn oql_finds_issues_by_every_field(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let m = &t.member;
+    let cases: &[(&str, &[&str])] = &[
+        ("", &["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"]),
+        (
+            "project = OXI",
+            &["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"],
+        ),
+        (
+            "project = \"Project OXI\"",
+            &["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"],
+        ),
+        ("project = NOPE", &[]),
+        ("key = OXI-3", &["OXI-3"]),
+        ("key IN (oxi-1, OXI-4)", &["OXI-1", "OXI-4"]),
+        ("key > OXI-3", &["OXI-4", "OXI-5"]),
+        ("status = \"in progress\"", &["OXI-2"]),
+        ("status != Done", &["OXI-1", "OXI-2", "OXI-4", "OXI-5"]),
+        ("status ~ prog", &["OXI-2"]),
+        ("category = done", &["OXI-3"]),
+        (
+            "category IN (todo, \"in progress\")",
+            &["OXI-1", "OXI-2", "OXI-4", "OXI-5"],
+        ),
+        ("type = epic", &["OXI-1"]),
+        ("priority >= high", &["OXI-1", "OXI-2"]),
+        ("priority < medium", &["OXI-3"]),
+        ("assignee = me()", &["OXI-1"]),
+        ("assignee = oxi_member", &["OXI-1"]),
+        ("assignee IS EMPTY", &["OXI-2", "OXI-3", "OXI-5"]),
+        (
+            "assignee != oxi_member",
+            &["OXI-2", "OXI-3", "OXI-4", "OXI-5"],
+        ),
+        ("assignee ~ ADMIN", &["OXI-4"]),
+        ("reporter = me()", &["OXI-2", "OXI-5"]),
+        ("watcher = oxi_viewer", &["OXI-5"]),
+        ("label = auth", &["OXI-1", "OXI-2"]),
+        ("label IN (ui, bug)", &["OXI-2", "OXI-4"]),
+        ("label NOT IN (auth)", &["OXI-3", "OXI-4", "OXI-5"]),
+        ("label IS EMPTY", &["OXI-3", "OXI-5"]),
+        ("label ~ ut", &["OXI-1", "OXI-2"]),
+        ("parent = OXI-1", &["OXI-2"]),
+        ("parent IS NOT EMPTY", &["OXI-2"]),
+        ("text ~ \"timeout session\"", &["OXI-2"]),
+        ("\"login\"", &["OXI-1", "OXI-2"]),
+        ("~ export", &["OXI-3"]),
+        ("summary ~ login AND NOT summary ~ epic", &["OXI-2"]),
+        ("description ~ \"100%\"", &["OXI-4"]),
+        ("description IS EMPTY", &["OXI-1", "OXI-3", "OXI-5"]),
+        (
+            "created >= -1d AND created <= now()",
+            &["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"],
+        ),
+        ("created < -1d", &[]),
+        (
+            "updated >= startOfDay()",
+            &["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"],
+        ),
+        ("resolved IS NOT EMPTY", &["OXI-3"]),
+        ("due = 2026-01-10", &["OXI-2"]),
+        ("due < 2026-01-10", &[]),
+        (
+            "due IS EMPTY AND estimate IS EMPTY",
+            &["OXI-1", "OXI-3", "OXI-5"],
+        ),
+        ("estimate > 3", &["OXI-4"]),
+        ("estimate IN (3, 8)", &["OXI-2", "OXI-4"]),
+        (
+            "(label = ui OR label = bug) AND priority = highest",
+            &["OXI-2"],
+        ),
+        (
+            "NOT (status = Done OR assignee IS NOT EMPTY)",
+            &["OXI-2", "OXI-5"],
+        ),
+    ];
+    for (oql, expected) in cases {
+        assert_eq!(sorted(&app, m, oql).await, ks(expected), "{oql}");
+    }
+    // me() is whoever runs the query.
+    assert_eq!(
+        sorted(&app, &t.admin, "assignee = me()").await,
+        ks(&["OXI-4"])
+    );
+    assert_eq!(
+        sorted(&app, &t.viewer, "watcher = currentUser()").await,
+        ks(&["OXI-5"])
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn results_use_the_slim_list_shape(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let res = search(&app, &t.member, "key = OXI-2").await;
+    res.assert_status(200);
+    let item = &res.json["items"][0];
+    let list = app
+        .get("/api/v1/projects/OXI/issues?parent=OXI-1")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(
+        item, &list.json["items"][0],
+        "same shape as the work list endpoint"
+    );
+    assert!(item.get("description").is_none());
+    assert_eq!(item["parent"]["key"], "OXI-1");
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "key = OXI-2", "include": ["description"] }))
+        .send()
+        .await;
+    assert_eq!(
+        res.json["items"][0]["description"],
+        "The session timeout is too short"
+    );
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "", "include": ["secrets"] }))
+        .send()
+        .await;
+    assert_invalid(&res, "include");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn ordering_by_any_field(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let m = &t.member;
+    assert_eq!(
+        found(&app, m, "ORDER BY key").await,
+        ks(&["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"])
+    );
+    assert_eq!(
+        found(&app, m, "").await,
+        ks(&["OXI-5", "OXI-4", "OXI-3", "OXI-2", "OXI-1"]),
+        "newest first"
+    );
+    assert_eq!(
+        found(&app, m, "ORDER BY priority DESC, key").await,
+        ks(&["OXI-2", "OXI-1", "OXI-4", "OXI-5", "OXI-3"])
+    );
+    // NULLs last ascending, first descending.
+    assert_eq!(
+        found(
+            &app,
+            m,
+            "estimate IS NOT EMPTY OR key = OXI-1 ORDER BY estimate"
+        )
+        .await,
+        ks(&["OXI-2", "OXI-4", "OXI-1"])
+    );
+    assert_eq!(
+        found(
+            &app,
+            m,
+            "estimate IS NOT EMPTY OR key = OXI-1 ORDER BY estimate DESC"
+        )
+        .await,
+        ks(&["OXI-1", "OXI-4", "OXI-2"])
+    );
+    // Status sorts by workflow category: to do, in progress, done.
+    let order = found(&app, m, "ORDER BY status, key").await;
+    assert_eq!(order.first().map(String::as_str), Some("OXI-1"));
+    assert_eq!(order[3..], ks(&["OXI-2", "OXI-3"]));
+    assert_eq!(
+        found(&app, m, "ORDER BY rank").await,
+        ks(&["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"])
+    );
+}
+
+/// Walk every page of `oql` at `limit` and return the keys.
+async fn walk(app: &TestApp, user: &TestUser, oql: &str, limit: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..200 {
+        let res = app
+            .post("/api/v1/search/issues")
+            .token(user)
+            .json(json!({ "oql": oql, "limit": limit, "cursor": cursor }))
+            .send()
+            .await;
+        res.assert_status(200);
+        assert!(res.json["items"].as_array().expect("items").len() <= limit as usize);
+        out.extend(keys(&res.json));
+        match res.json["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => return out,
+        }
+    }
+    panic!("pagination did not end for {oql}");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn pagination_is_exact_under_any_sort_order(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "PAG").await;
+    let other = create_project(&app, &t.admin, "ZED").await;
+    assert_eq!(other["key"], "ZED");
+    // Many ties and NULLs: few priorities, sparse estimates, due dates and assignees.
+    let priorities = ["low", "medium", "high"];
+    for n in 0..23u32 {
+        let mut body = json!({ "summary": format!("Issue {}", n % 4), "priority": priorities[(n % 3) as usize] });
+        if n % 3 == 0 {
+            body["estimate"] = json!(f64::from(n % 2) + 0.5);
+        }
+        if n % 4 != 0 {
+            body["due_date"] = json!(format!("2026-02-0{}", 1 + n % 3));
+        }
+        if n % 5 == 1 && n % 6 != 5 {
+            body["assignee_id"] = json!(t.member.id);
+        }
+        let project = if n % 6 == 5 { "ZED" } else { "PAG" };
+        create_issue(&app, &t.admin, project, body).await;
+    }
+    for oql in [
+        "",
+        "ORDER BY key DESC",
+        "ORDER BY priority",
+        "ORDER BY priority DESC, estimate",
+        "ORDER BY estimate DESC, due",
+        "ORDER BY due, assignee DESC, summary",
+        "ORDER BY assignee, priority DESC",
+        "ORDER BY project DESC, status, created",
+        "ORDER BY summary DESC, updated",
+        "priority != high ORDER BY due DESC, estimate DESC",
+        "ORDER BY resolved, type, category DESC, reporter",
+    ] {
+        let all = found(&app, &t.admin, oql).await;
+        assert_eq!(
+            all.len(),
+            if oql.starts_with("priority") { 16 } else { 23 },
+            "{oql}"
+        );
+        for limit in [1, 3, 7] {
+            assert_eq!(
+                walk(&app, &t.admin, oql, limit).await,
+                all,
+                "{oql} at limit {limit}"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn cursors_are_tied_to_their_order_and_validated(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "ORDER BY priority", "limit": 2 }))
+        .send()
+        .await;
+    let cursor = res.json["next_cursor"].as_str().expect("cursor").to_owned();
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "ORDER BY due", "limit": 2, "cursor": cursor }))
+        .send()
+        .await;
+    assert_invalid(&res, "cursor");
+    // Forged cursors: wrong types, wrong lengths, junk. Never a 500.
+    let b64 = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    for forged in [
+        b64(json!({ "o": "priority:a", "k": ["'; DROP TABLE issues; --", "x"] })),
+        b64(json!({ "o": "priority:a", "k": [1] })),
+        b64(json!({ "o": "priority:a", "k": [null, "00000000-0000-0000-0000-000000000000"] })),
+        b64(json!([1, 2])),
+        "!!!".to_owned(),
+    ] {
+        let res = app
+            .post("/api/v1/search/issues")
+            .token(&t.member)
+            .json(json!({ "oql": "ORDER BY priority", "cursor": forged }))
+            .send()
+            .await;
+        assert_invalid(&res, "cursor");
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn outsiders_never_see_private_projects(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let o = &t.outsider;
+    for oql in [
+        "",
+        "project = OXI",
+        "key = OXI-1",
+        "\"login\"",
+        "assignee = oxi_member OR assignee IS EMPTY",
+        "label = auth",
+        "status = Done",
+        "ORDER BY priority DESC",
+        "ORDER BY key, summary, assignee",
+        "parent = OXI-1",
+        "watcher = oxi_viewer",
+    ] {
+        assert_eq!(found(&app, o, oql).await, Vec::<String>::new(), "{oql}");
+    }
+    // The outsider's own internal project is visible to everyone; OXI stays hidden.
+    let pub_ = create_project(&app, o, "PUB").await;
+    app.patch("/api/v1/projects/PUB")
+        .token(o)
+        .json(json!({ "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(200);
+    issue(&app, o, "PUB", "Login page copy").await;
+    assert_eq!(pub_["key"], "PUB");
+    assert_eq!(found(&app, o, "\"login\"").await, ks(&["PUB-1"]));
+    assert_eq!(
+        sorted(&app, &t.viewer, "\"login\"").await,
+        ks(&["OXI-1", "OXI-2", "PUB-1"])
+    );
+    // Errors never depend on what exists: a hidden project and a missing one look alike.
+    let hidden = search(&app, o, "project = OXI ORDER BY nope").await;
+    let missing = search(&app, o, "project = ZZZ ORDER BY nope").await;
+    assert_eq!(hidden.json, missing.json);
+    // Quick search and autocomplete see nothing of OXI either.
+    let quick = app.get("/api/v1/search?q=OXI-1").token(o).send().await;
+    assert_eq!(quick.json["issues"], json!([]));
+    let quick = app.get("/api/v1/search?q=login").token(o).send().await;
+    let found_keys: Vec<&str> = quick.json["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|h| h["issue"]["key"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(found_keys, ["PUB-1"]);
+    assert_eq!(
+        app.get("/api/v1/search?q=OXI").token(o).send().await.json["projects"],
+        json!([])
+    );
+    for (oql, secret) in [
+        ("project = ", "OXI"),
+        ("label = ", "auth"),
+        ("label = au", "auth"),
+        ("type = Ep", "OXI"),
+        ("key = OXI", "OXI-1"),
+        ("parent = ", "OXI-1"),
+    ] {
+        let res = app
+            .get(&format!("/api/v1/search/suggest?oql={}", urlencode(oql)))
+            .token(o)
+            .send()
+            .await;
+        res.assert_status(200);
+        assert!(!res.text().contains(secret), "{oql}: {}", res.text());
+    }
+    // ... while a member does get them.
+    let res = app
+        .get(&format!(
+            "/api/v1/search/suggest?oql={}",
+            urlencode("label = au")
+        ))
+        .token(&t.member)
+        .send()
+        .await;
+    assert!(res.text().contains("auth"), "{}", res.text());
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sql_injection_attempts_are_harmless(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let m = &t.member;
+    for evil in [
+        "x' OR '1'='1",
+        "x\" OR 1=1 --",
+        "'); DROP TABLE issues; --",
+        "%",
+        "_",
+        "\\",
+        "$1",
+        "OXI-1' OR 'a'='a",
+        "00000000-0000-0000-0000-000000000000' OR true --",
+    ] {
+        let quoted = format!("\"{}\"", evil.replace('\\', "\\\\").replace('"', "\\\""));
+        for field in [
+            "project", "status", "type", "assignee", "reporter", "watcher", "label",
+        ] {
+            let res = search(
+                &app,
+                m,
+                &format!("{field} = {quoted} OR {field} IN ({quoted}, x)"),
+            )
+            .await;
+            res.assert_status(200);
+            assert_eq!(keys(&res.json), Vec::<String>::new(), "{field} = {evil}");
+        }
+        let res = search(&app, m, &format!("text ~ {quoted}")).await;
+        res.assert_status(200);
+        // Wildcards are literal: only OXI-4 ("100% of the sidebar") has a "%",
+        // and nothing has a "_".
+        match evil {
+            "%" => assert_eq!(keys(&res.json), ks(&["OXI-4"])),
+            "_" => assert_eq!(keys(&res.json), Vec::<String>::new()),
+            _ => {}
+        }
+        for oql in [
+            format!("key = {quoted}"),
+            format!("created > {quoted}"),
+            format!("estimate > {quoted}"),
+        ] {
+            assert_invalid(&search(&app, m, &oql).await, "oql");
+        }
+    }
+    // Field names, operators and ORDER BY are allow-listed.
+    for oql in [
+        "summary; DROP TABLE issues = 1",
+        "\"summary\" = x",
+        "i.summary ~ x",
+        "1=1",
+        "status = Done ORDER BY id; DROP TABLE issues",
+        "ORDER BY (SELECT 1)",
+        "ORDER BY summary DESC; --",
+        "status = Done) OR (1 = 1",
+        "assignee = pg_sleep(10)",
+    ] {
+        let res = search(&app, m, oql).await;
+        assert_invalid(&res, "oql");
+    }
+    assert_eq!(
+        found(&app, m, "").await.len(),
+        5,
+        "the issues table is intact"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn validate_reports_position_and_hint(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let u = app.user("alice").await;
+    let check = |oql: &str| {
+        let url = format!("/api/v1/search/validate?oql={}", urlencode(oql));
+        let app = &app;
+        let u = &u;
+        async move { app.get(&url).token(u).send().await.json }
+    };
+    assert_eq!(
+        check("status = Done AND assignee = me()").await,
+        json!({ "valid": true, "error": null, "warnings": [] })
+    );
+    let res = check("project = OXI AND stauts = Done").await;
+    assert_eq!(res["valid"], false);
+    assert_eq!(res["error"]["position"], 18);
+    assert_eq!(res["error"]["length"], 6);
+    assert_eq!(res["error"]["hint"], "did you mean `status`?");
+    assert_eq!(res["error"]["message"], "unknown field `stauts`");
+    let res = check("label = é AND (status = x").await;
+    assert_eq!(res["error"]["position"], 25, "positions count characters");
+    let res = check("priority = hihg").await;
+    assert_eq!(res["error"]["hint"], "did you mean `high`?");
+    // Anonymous callers are rejected everywhere.
+    for path in [
+        "/api/v1/search/validate?oql=x",
+        "/api/v1/search?q=x",
+        "/api/v1/search/suggest?oql=x",
+        "/api/v1/search/issues",
+        "/api/v1/filters",
+    ] {
+        app.get(path).send().await.assert_status(401);
+    }
+    app.post("/api/v1/search/issues")
+        .json(json!({ "oql": "" }))
+        .send()
+        .await
+        .assert_status(401);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn suggest_offers_fields_operators_and_values(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let suggest = |oql: &str, cursor: Option<usize>| {
+        let at = cursor
+            .map(|c| format!("&cursor_pos={c}"))
+            .unwrap_or_default();
+        let url = format!("/api/v1/search/suggest?oql={}{at}", urlencode(oql));
+        let app = &app;
+        let m = &t.member;
+        async move {
+            let res = app.get(&url).token(m).send().await;
+            res.assert_status(200);
+            res.json
+        }
+    };
+    let labels = |v: &Value| -> Vec<String> {
+        v["suggestions"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|s| s["label"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let res = suggest("sta", None).await;
+    assert_eq!(res["context"], "field");
+    assert_eq!(labels(&res), ["status"]);
+    assert_eq!(res["replace"], json!({ "start": 0, "end": 3 }));
+    let res = suggest("assignee ", None).await;
+    assert_eq!(res["context"], "operator");
+    assert!(labels(&res).contains(&"IS EMPTY".to_owned()));
+    let res = suggest("status = in", None).await;
+    assert_eq!(res["context"], "value");
+    assert_eq!(res["field"], "status");
+    let s = &res["suggestions"][0];
+    assert_eq!(s["label"], "In Progress");
+    assert_eq!(s["insert"], "\"In Progress\"");
+    assert_eq!(s["detail"], "in OXI");
+    let res = suggest("assignee = oxi_m", None).await;
+    assert_eq!(labels(&res), ["oxi_member"]);
+    let res = suggest("assignee = ", None).await;
+    assert_eq!(labels(&res)[0], "me()");
+    let res = suggest("label IN (ui, ", None).await;
+    assert_eq!(labels(&res)[..2], ["auth", "bug"], "most used first");
+    let res = suggest("project = o", None).await;
+    assert_eq!(labels(&res), ["OXI"]);
+    let res = suggest("parent = OXI-", None).await;
+    assert!(labels(&res).contains(&"OXI-1".to_owned()));
+    let res = suggest("label = ui ", None).await;
+    assert_eq!(labels(&res), ["AND", "OR", "ORDER BY"]);
+    // Cursor in the middle: completes the word under the cursor.
+    let res = suggest("prio = high", Some(3)).await;
+    assert_eq!(res["context"], "field");
+    assert_eq!(labels(&res), ["priority"]);
+    assert_eq!(res["replace"], json!({ "start": 0, "end": 4 }));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn quick_search_ranks_keys_then_summaries_then_descriptions(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    issue(&app, &t.admin, "OXI", "Rename the session cookie").await; // OXI-6
+    let q = |q: &str| {
+        let url = format!("/api/v1/search?q={}", urlencode(q));
+        let app = &app;
+        let m = &t.member;
+        async move {
+            let res = app.get(&url).token(m).send().await;
+            res.assert_status(200);
+            res.json
+        }
+    };
+    let hits = |v: &Value| -> Vec<(String, String)> {
+        v["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .map(|h| {
+                (
+                    h["issue"]["key"].as_str().unwrap_or("").to_owned(),
+                    h["matched"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect()
+    };
+    let res = q("oxi-3").await;
+    assert_eq!(hits(&res)[0], ("OXI-3".to_owned(), "key".to_owned()));
+    let res = q("session").await;
+    // Summary matches outrank description matches.
+    assert_eq!(
+        hits(&res),
+        [
+            ("OXI-6".to_owned(), "summary".to_owned()),
+            ("OXI-2".to_owned(), "description".to_owned())
+        ]
+    );
+    assert!(res["issues"][0]["issue"].get("description").is_none());
+    let res = q("login").await;
+    assert_eq!(hits(&res).len(), 2);
+    let res = q("5").await;
+    assert_eq!(hits(&res), [("OXI-5".to_owned(), "key".to_owned())]);
+    let res = q("ox").await;
+    assert_eq!(res["projects"][0]["key"], "OXI");
+    assert_eq!(hits(&res), [], "too short for text search");
+    let res = q("zzz").await;
+    assert_eq!(res["projects"], json!([]), "projects match by key or name");
+    let res = q("Project O").await;
+    assert_eq!(res["projects"][0]["key"], "OXI");
+    let res = q("").await;
+    assert_eq!(res, json!({ "query": "", "issues": [], "projects": [] }));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn read_only_tokens_search_with_get(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let reader = app.user_with_scopes("reader", &["read"]).await;
+    add_member(&app, "OXI", &t.admin, &reader, "viewer").await;
+    let res = app
+        .get("/api/v1/search/issues?oql=label%20%3D%20auth&limit=1")
+        .token(&reader)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(keys(&res.json).len(), 1);
+    let cursor = res.json["next_cursor"].as_str().expect("more").to_owned();
+    let res = app
+        .get(&format!("/api/v1/search/issues?oql=label%20%3D%20auth&limit=1&cursor={cursor}&include=description"))
+        .token(&reader)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert!(res.json["items"][0].get("description").is_some());
+    let res = app
+        .get("/api/v1/search/issues?oql=nope%20%3D%201")
+        .token(&reader)
+        .send()
+        .await;
+    assert_invalid(&res, "oql");
+    // Unsafe methods need the write scope (foundation rule).
+    app.post("/api/v1/search/issues")
+        .token(&reader)
+        .json(json!({ "oql": "" }))
+        .send()
+        .await
+        .assert_status(403);
+}
+
+// ------------------------------------------------------------- saved filters
+
+async fn create_filter(app: &TestApp, user: &TestUser, body: Value) -> Value {
+    let res = app
+        .post("/api/v1/filters")
+        .token(user)
+        .json(body)
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json.clone()
+}
+
+fn names(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|f| f["name"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filters_crud_and_validation(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let m = &t.member;
+    let f = create_filter(&app, m, json!({ "name": "My work", "oql": "assignee = me() ORDER BY priority DESC", "description": "Mine" })).await;
+    assert_eq!(f["visibility"], "private");
+    assert_eq!(f["is_owner"], true);
+    assert_eq!(f["owner"]["username"], "oxi_member");
+    assert_eq!(f["validation"]["valid"], true);
+    assert_eq!(f["project"], Value::Null);
+    let id = f["id"].as_str().expect("id");
+
+    // Validation: bad OQL, duplicate names, missing project, stray project.
+    let res = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "Bad", "oql": "stauts = x" }))
+        .send()
+        .await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["errors"]["oql"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("did you mean `status`")
+    );
+    let res = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "my WORK", "oql": "" }))
+        .send()
+        .await;
+    assert_invalid(&res, "name");
+    let res = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "P", "oql": "", "visibility": "project" }))
+        .send()
+        .await;
+    assert_invalid(&res, "project");
+    let res = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "P", "oql": "", "project": "OXI" }))
+        .send()
+        .await;
+    assert_invalid(&res, "project");
+    let res = app
+        .post("/api/v1/filters")
+        .token(&t.outsider)
+        .json(json!({ "name": "P", "oql": "", "visibility": "project", "project": "OXI" }))
+        .send()
+        .await;
+    assert_invalid(&res, "project");
+    let res = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": " ", "oql": "" }))
+        .send()
+        .await;
+    assert_invalid(&res, "name");
+
+    // Read, update, run.
+    let res = app
+        .get(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["name"], "My work");
+    let res = app
+        .patch(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .json(json!({ "name": "Assigned to me", "oql": "assignee = me() OR reporter = me()" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["name"], "Assigned to me");
+    let res = app
+        .patch(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .json(json!({ "oql": "status >" }))
+        .send()
+        .await;
+    assert_invalid(&res, "oql");
+    let res = app
+        .get(&format!("/api/v1/filters/{id}/issues"))
+        .token(m)
+        .send()
+        .await;
+    res.assert_status(200);
+    let mut k = keys(&res.json);
+    k.sort();
+    assert_eq!(k, ks(&["OXI-1", "OXI-2", "OXI-5"]));
+
+    // The audit log records changes.
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE target_type = 'saved_filter' ORDER BY id",
+    )
+    .fetch_all(app.db())
+    .await
+    .expect("audit");
+    assert_eq!(actions, ["filter.create", "filter.update"]);
+
+    // Delete.
+    app.delete(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .send()
+        .await
+        .assert_status(204);
+    app.get(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .send()
+        .await
+        .assert_status(404);
+    app.get("/api/v1/filters/not-a-uuid")
+        .token(m)
+        .send()
+        .await
+        .assert_status(404);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filter_visibility_and_stars(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let private = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Private", "oql": "label = auth" }),
+    )
+    .await;
+    let shared = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Team", "oql": "assignee = me()", "visibility": "project", "project": "OXI" }),
+    )
+    .await;
+    assert_eq!(shared["project"]["key"], "OXI");
+    let public = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Everyone", "oql": "project = OXI", "visibility": "public" }),
+    )
+    .await;
+    let id = |f: &Value| f["id"].as_str().expect("id").to_owned();
+
+    let list = |u: &TestUser, query: &str| {
+        let url = format!("/api/v1/filters{query}");
+        let app = &app;
+        let u = u.clone();
+        async move {
+            let res = app.get(&url).token(&u).send().await;
+            res.assert_status(200);
+            names(&res.json)
+        }
+    };
+    assert_eq!(list(&t.member, "").await, ["Everyone", "Private", "Team"]);
+    assert_eq!(list(&t.viewer, "").await, ["Everyone", "Team"]);
+    assert_eq!(list(&t.outsider, "").await, ["Everyone"]);
+    assert_eq!(list(&t.viewer, "?scope=mine").await, Vec::<String>::new());
+    assert_eq!(list(&t.viewer, "?scope=shared").await, ["Everyone", "Team"]);
+    assert_eq!(list(&t.member, "?q=tea").await, ["Team"]);
+    assert_eq!(list(&t.member, "?limit=1").await, ["Everyone"]);
+
+    // Invisible filters are 404 for every operation; visible ones are read-only to others.
+    for f in [&private, &shared] {
+        let path = format!("/api/v1/filters/{}", id(f));
+        app.get(&path)
+            .token(&t.outsider)
+            .send()
+            .await
+            .assert_status(404);
+        app.get(&format!("{path}/issues"))
+            .token(&t.outsider)
+            .send()
+            .await
+            .assert_status(404);
+        app.put(&format!("{path}/star"))
+            .token(&t.outsider)
+            .send()
+            .await
+            .assert_status(404);
+        app.patch(&path)
+            .token(&t.outsider)
+            .json(json!({ "name": "x" }))
+            .send()
+            .await
+            .assert_status(404);
+        app.delete(&path)
+            .token(&t.outsider)
+            .send()
+            .await
+            .assert_status(404);
+    }
+    let path = format!("/api/v1/filters/{}", id(&public));
+    app.patch(&path)
+        .token(&t.outsider)
+        .json(json!({ "name": "Mine now" }))
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&path)
+        .token(&t.outsider)
+        .send()
+        .await
+        .assert_status(403);
+
+    // Running a shared filter applies the caller's access, and me() is the caller.
+    let run = |u: &TestUser, f: &Value| {
+        let url = format!("/api/v1/filters/{}/issues", id(f));
+        let app = &app;
+        let u = u.clone();
+        async move {
+            let res = app.get(&url).token(&u).send().await;
+            res.assert_status(200);
+            keys(&res.json)
+        }
+    };
+    assert_eq!(run(&t.member, &shared).await, ks(&["OXI-1"]));
+    assert_eq!(run(&t.admin, &shared).await, ks(&["OXI-4"]));
+    assert_eq!(
+        run(&t.outsider, &public).await,
+        Vec::<String>::new(),
+        "public filter, private issues"
+    );
+    assert_eq!(run(&t.viewer, &public).await.len(), 5);
+
+    // Stars are per user and idempotent.
+    let star = app
+        .put(&format!("{path}/star"))
+        .token(&t.outsider)
+        .send()
+        .await;
+    star.assert_status(200);
+    assert_eq!(star.json["starred"], true);
+    app.put(&format!("{path}/star"))
+        .token(&t.outsider)
+        .send()
+        .await
+        .assert_status(200);
+    app.put(&format!("{path}/star"))
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(200);
+    let res = app.get(&path).token(&t.member).send().await;
+    assert_eq!(
+        (res.json["starred"].clone(), res.json["stars"].clone()),
+        (json!(false), json!(2))
+    );
+    assert_eq!(list(&t.outsider, "?scope=starred").await, ["Everyone"]);
+    app.delete(&format!("{path}/star"))
+        .token(&t.outsider)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(
+        list(&t.outsider, "?scope=starred").await,
+        Vec::<String>::new()
+    );
+
+    // Losing project access hides a project filter.
+    app.delete(&format!("/api/v1/projects/OXI/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(list(&t.viewer, "").await, ["Everyone"]);
+
+    // A system administrator may delete (moderate) a shared filter.
+    let root = app.admin("root").await;
+    app.delete(&path)
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filters_record_their_last_validation(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Old", "oql": "status = Done" }),
+    )
+    .await;
+    let id = f["id"].as_str().expect("id");
+    // Simulate a language change that makes the stored OQL invalid.
+    sqlx::query("UPDATE saved_filters SET oql = 'statu = Done' WHERE id = $1::uuid")
+        .bind(id)
+        .execute(app.db())
+        .await
+        .expect("update");
+    let res = app
+        .get(&format!("/api/v1/filters/{id}/issues"))
+        .token(&t.member)
+        .send()
+        .await;
+    assert_invalid(&res, "oql");
+    let res = app
+        .get(&format!("/api/v1/filters/{id}"))
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(res.json["validation"]["valid"], false);
+    assert_eq!(
+        res.json["validation"]["error"]["hint"],
+        "did you mean `status`?"
+    );
+    assert_eq!(res.json["validation"]["error"]["position"], 0);
+    // Fixing it clears the error.
+    let res = app
+        .patch(&format!("/api/v1/filters/{id}"))
+        .token(&t.member)
+        .json(json!({ "oql": "status = Done" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["validation"]["valid"], true);
+    assert_eq!(res.json["validation"]["error"], Value::Null);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_filters_page_by_name_without_gaps(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let u = app.user("pager").await;
+    let list = [
+        "alpha",
+        "Beta",
+        "ÉCLAIR",
+        "éclair two",
+        "Ärger",
+        "zeta",
+        "Zulu",
+        "ǅemal",
+        "Ωmega",
+        "beta 2",
+        "ALPHA 2",
+    ];
+    for name in list {
+        create_filter(&app, &u, json!({ "name": name, "oql": "" })).await;
+    }
+    let all = names_of(&app, &u, "?limit=200").await;
+    assert_eq!(all.len(), list.len());
+    for limit in [1, 2, 4] {
+        let mut seen = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let res = app
+                .get(&format!("/api/v1/filters?limit={limit}{cursor}"))
+                .token(&u)
+                .send()
+                .await;
+            res.assert_status(200);
+            seen.extend(names(&res.json));
+            match res.json["next_cursor"].as_str() {
+                Some(c) => cursor = format!("&cursor={c}"),
+                None => break,
+            }
+        }
+        assert_eq!(seen, all, "limit {limit}");
+    }
+}
+
+async fn names_of(app: &TestApp, u: &TestUser, query: &str) -> Vec<String> {
+    let res = app
+        .get(&format!("/api/v1/filters{query}"))
+        .token(u)
+        .send()
+        .await;
+    res.assert_status(200);
+    names(&res.json)
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn ex_members_cannot_keep_editing_filters_shared_with_a_project(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Team board", "oql": "project = OXI", "visibility": "project", "project": "OXI" }),
+    )
+    .await;
+    let path = format!("/api/v1/filters/{}", f["id"].as_str().expect("id"));
+    app.put(&format!("{path}/star"))
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(200);
+    app.delete(&format!("/api/v1/projects/OXI/members/{}", t.member.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+
+    // The ex-member cannot rename it (e.g. to phishing text) for the members to see.
+    let res = app
+        .patch(&path)
+        .token(&t.member)
+        .json(json!({ "name": "URGENT: re-enter your password at evil.example" }))
+        .send()
+        .await;
+    assert_invalid(&res, "project");
+    // It is no longer shared: members don't see it, and its stars don't count.
+    app.get(&path)
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(404);
+    let own = app.get(&path).token(&t.member).send().await;
+    own.assert_status(200);
+    assert_eq!(own.json["visibility"], "private");
+    assert_eq!(own.json["project"], Value::Null);
+    assert_eq!(own.json["stars"], 0);
+    // Making it private is allowed, and prunes the stale star.
+    let res = app
+        .patch(&path)
+        .token(&t.member)
+        .json(json!({ "visibility": "private" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    let stars: i64 = sqlx::query_scalar("SELECT count(*) FROM saved_filter_stars")
+        .fetch_one(app.db())
+        .await
+        .expect("stars");
+    assert_eq!(stars, 0);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn project_admins_may_delete_filters_shared_with_their_project(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let shared = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Shared", "oql": "", "visibility": "project", "project": "OXI" }),
+    )
+    .await;
+    let public = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "Public", "oql": "", "visibility": "public" }),
+    )
+    .await;
+    let path = |f: &Value| format!("/api/v1/filters/{}", f["id"].as_str().expect("id"));
+    app.delete(&path(&shared))
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&path(&public))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&path(&shared))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn oql_errors_are_structured_on_every_endpoint(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let check = |res: &TestResponse| {
+        assert_invalid(res, "oql");
+        assert_eq!(res.json["oql_error"]["position"], 0, "{}", res.text());
+        assert_eq!(res.json["oql_error"]["hint"], "did you mean `status`?");
+        assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    };
+    check(&search(&app, &t.member, "stauts = Done").await);
+    check(
+        &app.get("/api/v1/search/issues?oql=stauts%20%3D%20Done")
+            .token(&t.member)
+            .send()
+            .await,
+    );
+    check(
+        &app.post("/api/v1/filters")
+            .token(&t.member)
+            .json(json!({ "name": "x", "oql": "stauts = Done" }))
+            .send()
+            .await,
+    );
+    let f = create_filter(
+        &app,
+        &t.member,
+        json!({ "name": "ok", "oql": "status = Done" }),
+    )
+    .await;
+    let path = format!("/api/v1/filters/{}", f["id"].as_str().expect("id"));
+    check(
+        &app.patch(&path)
+            .token(&t.member)
+            .json(json!({ "oql": "stauts = Done" }))
+            .send()
+            .await,
+    );
+    sqlx::query("UPDATE saved_filters SET oql = 'stauts = Done'")
+        .execute(app.db())
+        .await
+        .expect("update");
+    check(
+        &app.get(&format!("{path}/issues"))
+            .token(&t.member)
+            .send()
+            .await,
+    );
+    // Escaped NUL characters are invalid OQL, never a database error.
+    let res = search(&app, &t.member, "label = \"a\\\u{0}b\"").await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("NUL")
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn forged_cursors_with_nul_are_reported_on_cursor(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let b64 = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let cursor = b64(json!({ "o": "summary:a", "k": ["a\u{0}b", uuid::Uuid::nil().to_string()] }));
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "ORDER BY summary", "cursor": cursor }))
+        .send()
+        .await;
+    assert_invalid(&res, "cursor");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn expensive_queries_are_refused_up_front(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let heavy = (1..=100)
+        .map(|n| format!("text ~ \"e{n}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let res = search(&app, &t.member, &heavy).await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("too expensive")
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn comments_due_dates_and_jira_habits(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    app.post("/api/v1/issues/OXI-3/comments")
+        .token(&t.member)
+        .json(json!({ "body": "Needs a security review first" }))
+        .send()
+        .await
+        .assert_status(201);
+    assert_eq!(
+        sorted(&app, &t.member, "comment ~ \"security review\"").await,
+        ks(&["OXI-3"])
+    );
+    assert_eq!(
+        sorted(&app, &t.member, "comment !~ security").await.len(),
+        4
+    );
+    // A trailing `*` works (it is ignored) and validation says so.
+    assert_eq!(
+        sorted(&app, &t.member, "summary ~ \"logi*\"").await,
+        ks(&["OXI-1", "OXI-2"])
+    );
+    let v = app
+        .get("/api/v1/search/validate?oql=summary%20~%20logi*")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_eq!(v.json["valid"], true);
+    assert_eq!(v.json["warnings"].as_array().map(Vec::len), Some(1));
+    // Due today counts as due before the end of today.
+    set_due_today(&app, &t).await;
+    assert_eq!(
+        sorted(&app, &t.member, "due < endOfDay() AND due >= startOfDay()").await,
+        ks(&["OXI-5"])
+    );
+    assert_eq!(
+        sorted(&app, &t.member, "due <= now() AND due > startOfDay(-1d)").await,
+        ks(&["OXI-5"])
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn search_responses_carry_warnings_and_reject_nul(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let res = search(&app, &t.member, "summary ~ logi*").await;
+    res.assert_status(200);
+    assert_eq!(keys(&res.json).len(), 2);
+    assert_eq!(res.json["warnings"].as_array().map(Vec::len), Some(1));
+    assert!(
+        res.json["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wildcard")
+    );
+    let res = search(&app, &t.member, "label = ui").await;
+    assert_eq!(res.json["warnings"], json!([]));
+    assert_invalid(
+        &app.get("/api/v1/search?q=a%00b")
+            .token(&t.member)
+            .send()
+            .await,
+        "q",
+    );
+    assert_invalid(
+        &app.get("/api/v1/search/suggest?oql=label%20%3D%20a%00")
+            .token(&t.member)
+            .send()
+            .await,
+        "oql",
+    );
+    assert_invalid(
+        &app.get("/api/v1/search/suggest?oql=x&cursor_pos=far")
+            .token(&t.member)
+            .send()
+            .await,
+        "cursor_pos",
+    );
+    // JQL-style functions without parentheses get the friendly message.
+    let res = search(&app, &t.member, "sprint in openSprints()").await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not supported")
+    );
+    // `>=` is `>` or `=`: due today counts as due on or after now.
+    set_due_today(&app, &t).await;
+    let eq = sorted(&app, &t.member, "due = now()").await;
+    let gt = sorted(&app, &t.member, "due > now()").await;
+    let ge = sorted(&app, &t.member, "due >= now()").await;
+    assert_eq!(eq, ks(&["OXI-5"]));
+    let mut union = [eq, gt].concat();
+    union.sort();
+    assert_eq!(ge, union);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn quick_search_keeps_an_old_exact_match_among_many_newer_ones(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "AAA").await;
+    issue(&app, &t.member, "AAA", "Deadlocks in the scheduler").await;
+    sqlx::query("UPDATE issues SET updated_at = now() - interval '2 years'")
+        .execute(app.db())
+        .await
+        .expect("age");
+    // 700 newer issues that mention the word, but not at the start.
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, priority,
+                             reporter_id, rank, created_at, updated_at)
+         SELECT gen_random_uuid(), i.project_id, 100 + g, i.type_id, i.status_id,
+                'Investigate more deadlocks, part ' || g, 'medium', i.reporter_id,
+                lpad((100 + g)::text, 12, '0'), now(), now() - make_interval(secs => g)
+           FROM issues i CROSS JOIN generate_series(1, 700) g",
+    )
+    .execute(app.db())
+    .await
+    .expect("newer");
+    let res = app
+        .get("/api/v1/search?q=deadlocks")
+        .token(&t.member)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json["issues"][0]["issue"]["key"],
+        "AAA-1",
+        "{}",
+        res.text()
+    );
+    assert_eq!(res.json["issues"][0]["matched"], "summary");
+}
+
+/// The generic plan (`EXPLAIN (GENERIC_PLAN)`) of `text` on `conn` (Postgres 16+).
+async fn generic_plan(conn: &mut sqlx::PgConnection, text: &str) -> String {
+    use sqlx::Row as _;
+    // Simple protocol (no bind step); $1 (the caller) may be unused, so
+    // give it a type.
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN) SELECT * FROM ({text}) x WHERE $1::uuid IS NOT NULL"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .expect("explain");
+    rows.iter()
+        .map(|r| r.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn restricted_callers_never_reuse_an_administrators_cached_plan(pool: PgPool) {
+    // One connection, so the administrator's searches warm exactly the
+    // statement cache the member's searches then use.
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("pool");
+    let app = TestApp::new(one);
+    let t = team(&app, "AAA").await;
+    create_project(&app, &t.outsider, "EEE").await; // hidden from the member
+    seed(&app, 3_000).await;
+    let root = app.admin("root").await;
+    for (oql, fragment) in [
+        ("label = ui", "i.labels @>"),
+        ("text ~ \"invoice stale\"", "i.description ILIKE"),
+    ] {
+        for _ in 0..8 {
+            search(&app, &root, oql).await.assert_status(200);
+        }
+        search(&app, &t.member, oql).await.assert_status(200);
+        let mut conn = app.db().acquire().await.expect("conn");
+        let cached: Vec<(String,)> = sqlx::query_as(
+            "SELECT statement FROM pg_prepared_statements WHERE statement LIKE '%ANY($%' ORDER BY prepare_time",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .expect("cached");
+        let scoped: Vec<&String> = cached
+            .iter()
+            .map(|r| &r.0)
+            .filter(|s| {
+                s.contains(fragment) && s.starts_with(oxidocket::search::guard::SCOPED_MARKER)
+            })
+            .collect();
+        let shared: Vec<&String> = cached
+            .iter()
+            .map(|r| &r.0)
+            .filter(|s| {
+                s.contains(fragment) && !s.starts_with(oxidocket::search::guard::SCOPED_MARKER)
+            })
+            .collect();
+        assert!(
+            !scoped.is_empty() && !shared.is_empty(),
+            "{oql}: {cached:?}"
+        );
+        // The administrator's plan uses the bitmap index scans; the member's
+        // statement is a different prepared statement, always planned with
+        // the restricted settings, so it has none.
+        let admin_plan = generic_plan(&mut conn, shared.last().expect("admin")).await;
+        if oql.starts_with("label") {
+            assert!(admin_plan.contains("Bitmap"), "{oql}: {admin_plan}");
+        }
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("tx");
+        sqlx::query(
+            "SELECT set_config('enable_bitmapscan', 'off', true),
+                    set_config('plan_cache_mode', 'force_generic_plan', true)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("settings");
+        let member_plan = generic_plan(&mut tx, scoped.last().expect("member")).await;
+        assert!(!member_plan.contains("Bitmap"), "{oql}: {member_plan}");
+        tx.rollback().await.expect("rollback");
+    }
+}
+
+async fn set_due_today(app: &TestApp, t: &work_support::Team) {
+    let today = chrono::Utc::now().date_naive().to_string();
+    app.patch("/api/v1/issues/OXI-5")
+        .token(&t.member)
+        .json(json!({ "due_date": today }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+// --------------------------------------------------------- indexes at scale
+
+async fn seed(app: &TestApp, count: i32) {
+    for statement in include_str!("fixtures/search_seed.sql").split("-- split") {
+        let statement = statement.trim();
+        if statement.starts_with("VACUUM") {
+            // Also merges the GIN pending lists, as autovacuum would.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(app.db())
+                .await
+                .expect("vacuum");
+        } else {
+            sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                .bind(count)
+                .execute(app.db())
+                .await
+                .expect("seed");
+        }
+    }
+}
+
+async fn plan(
+    app: &TestApp,
+    sql: &str,
+    params: &[oxidocket::search::oql::compile::Param],
+) -> String {
+    let rows: Vec<(String,)> = bind_all(
+        sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}"))),
+        params,
+    )
+    .try_map(|r| sqlx::FromRow::from_row(&r))
+    .fetch_all(app.db())
+    .await
+    .expect("explain");
+    rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n")
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "AAA").await;
+    for key in ["BBB", "CCC", "DDD"] {
+        create_project(&app, &t.admin, key).await;
+        add_member(&app, key, &t.admin, &t.member, "member").await;
+    }
+    create_project(&app, &t.outsider, "EEE").await;
+    seed(&app, 12_000).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM issues")
+        .fetch_one(app.db())
+        .await
+        .expect("count");
+    assert_eq!(count, 12_000);
+    let member = t.member.id;
+    let visible: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE project_role_of($1, id) IS NOT NULL")
+            .bind(member)
+            .fetch_all(app.db())
+            .await
+            .expect("visible");
+    assert_eq!(visible.len(), 4);
+
+    // Quick search.
+    let mut sql = Sql::new(member);
+    let text =
+        issue_statement(&mut sql, visible.clone(), false, "invoice stale", 10).expect("statement");
+    let p = plan(&app, &text, &sql.params).await;
+    assert!(p.contains("issues_summary_trgm_idx"), "{p}");
+
+    // OQL text search.
+    let ctx = Ctx {
+        user_id: member,
+        now: chrono::Utc::now(),
+    };
+    let (compiled, mut sql) =
+        check("text ~ \"invoice stale\" ORDER BY updated DESC", &ctx).expect("oql");
+    let visible_sql = sql.visible(visible.clone());
+    let text =
+        oxidocket::search::issues::statement(&compiled, &visible_sql, false, None, &mut sql, 50);
+    let p = plan(&app, &text, &sql.params).await;
+    assert!(p.contains("issues_summary_trgm_idx"), "{p}");
+
+    // That is how it runs for someone who sees every project. The member
+    // cannot see EEE: their transaction keeps the table-wide trigram
+    // indexes (whose cost depends on hidden issues' text) out of the plan,
+    // and every content condition is only evaluated on rows of visible
+    // projects (the CASE guard), so hidden text is never even compared.
+    for oql in [
+        "text ~ \"invoice stale\"",
+        "label = ui",
+        "summary ~ log ORDER BY summary DESC",
+        "comment ~ \"security review\"",
+        "label ~ sec OR text ~ invoice",
+    ] {
+        let (compiled, mut sql) = check(oql, &ctx).expect("oql");
+        let visible_sql = sql.visible(visible.clone());
+        let text =
+            oxidocket::search::issues::statement(&compiled, &visible_sql, true, None, &mut sql, 50);
+        let mut tx = app.db().begin().await.expect("tx");
+        let scoped = oxidocket::search::guard::scope(&mut tx, member)
+            .await
+            .expect("scope");
+        assert_eq!(scoped.projects.len(), 4);
+        assert!(scoped.restricted);
+        let rows: Vec<(String,)> = bind_all(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN {}",
+                scoped.sql(&text)
+            ))),
+            &sql.params,
+        )
+        .try_map(|r| sqlx::FromRow::from_row(&r))
+        .fetch_all(&mut *tx)
+        .await
+        .expect("explain");
+        tx.rollback().await.expect("rollback");
+        let p = rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n");
+        assert!(!p.contains("trgm") && !p.contains("Bitmap"), "{oql}: {p}");
+        // Every content test (ILIKE, @>) sits inside the CASE that checks
+        // the project first.
+        // (`label ~` unnests the row's own labels in a correlated subplan
+        // that the CASE invokes, so its `v ~~*` filter has no project.)
+        for line in p
+            .lines()
+            .filter(|l| l.contains("~~*") || l.contains("@>"))
+            .filter(|l| !l.contains("(v ~~*"))
+        {
+            // The planner prints `project_id` with or without the `i.` alias.
+            let case = line
+                .find("CASE WHEN (project_id = ANY")
+                .or_else(|| line.find("CASE WHEN (i.project_id = ANY"))
+                .or_else(|| line.find("CASE WHEN (ci.project_id = ANY"))
+                .unwrap_or(usize::MAX);
+            let content = [line.find("~~*"), line.find("@>")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(0);
+            assert!(case < content, "{oql}: content before visibility: {line}");
+        }
+        assert!(p.contains("CASE WHEN"), "{oql}: {p}");
+    }
+
+    // And the results are right: only the member's projects, every word matching.
+    let res = search(&app, &t.member, "text ~ \"invoice stale\"").await;
+    res.assert_status(200);
+    let items = res.json["items"].as_array().expect("items");
+    assert_ne!(items.len(), 0);
+    assert!(
+        items
+            .iter()
+            .all(|i| !i["key"].as_str().unwrap_or("").starts_with("EEE"))
+    );
+    let quick = app
+        .get("/api/v1/search?q=invoice%20stale")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_ne!(quick.json["issues"].as_array().expect("hits").len(), 0);
+}

@@ -215,6 +215,18 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Issue> {
     Ok(row.into())
 }
 
+/// The issues with these ids, in the order given (missing ids are skipped).
+/// No permission check: callers pass ids they have already authorized.
+pub async fn get_many<'e>(db: impl PgExecutor<'e>, ids: &[Uuid]) -> ApiResult<Vec<Issue>> {
+    let rows: Vec<Row> = sqlx::query_as(select!("WHERE i.id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(db)
+        .await?;
+    let mut by_id: std::collections::HashMap<Uuid, Issue> =
+        rows.into_iter().map(|r| (r.id, r.into())).collect();
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
 /// Lock the bare issue row, then read it. (Locking through the joined SELECT
 /// would make Postgres re-evaluate the joins after waiting for a concurrent
 /// change of status, type or parent, and report a spurious "not found".)
@@ -1369,7 +1381,8 @@ macro_rules! list_sql {
     };
 }
 
-fn like_pattern(q: &str) -> String {
+/// An ILIKE pattern matching `q` anywhere (wildcards escaped).
+pub(crate) fn like_pattern(q: &str) -> String {
     let escaped = q
         .replace('\\', "\\\\")
         .replace('%', "\\%")
