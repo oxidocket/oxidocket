@@ -79,6 +79,17 @@ async fn view(app: &TestApp, user: &TestUser, board: &Value) -> Value {
     res.json.clone()
 }
 
+/// The view `ETag` for `user`.
+async fn current_etag(app: &TestApp, user: &TestUser, path: &str) -> String {
+    app.get(path)
+        .token(user)
+        .send()
+        .await
+        .header("etag")
+        .expect("etag")
+        .to_owned()
+}
+
 /// Card keys of a view column (all lanes, in order).
 fn keys_in(view: &Value, column: &str) -> Vec<String> {
     let c = view["columns"]
@@ -676,7 +687,17 @@ async fn kanban_boards_can_hide_old_done_issues(pool: PgPool) {
         .assert_status(200);
     let v = view(&app, &t.viewer, &board).await;
     assert_eq!(keys_in(&v, "Done"), ["HIDE-2"]);
-    assert_eq!(column_view(&v, "Done")["count"], 1);
+    // Without resolved_at (e.g. imported), the last update decides.
+    sqlx::query(
+        "UPDATE issues SET resolved_at = NULL, updated_at = now() - interval '30 days'
+          WHERE number = 2",
+    )
+    .execute(app.db())
+    .await
+    .expect("age");
+    let v = view(&app, &t.viewer, &board).await;
+    assert_eq!(keys_in(&v, "Done"), Vec::<String>::new());
+    assert_eq!(column_view(&v, "Done")["count"], 0);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -949,7 +970,10 @@ async fn soft_wip_limits_warn_but_do_not_block(pool: PgPool) {
     assert_eq!(res.json["wip_overridden"], false);
     assert_eq!(res.json["wip_warning"]["column_id"], to);
     assert_eq!(res.json["wip_warning"]["max_wip"], 1);
-    assert_eq!(res.json["wip_warning"]["count"], 1);
+    assert_eq!(
+        res.json["wip_warning"]["count"], 2,
+        "the count after the move"
+    );
     assert!(
         res.json["warning"]
             .as_str()
@@ -1130,6 +1154,161 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
     .await;
     res.assert_status(409);
     assert_eq!(res.json["wip"]["board_id"], id(&other));
+    // An admin override on `board` covers `board` only: K2's limit still holds.
+    let res = mv(
+        &app,
+        &t.admin,
+        &board,
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done"), "override": true }),
+    )
+    .await;
+    res.assert_status(409);
+    assert_eq!(res.json["wip"]["board_id"], id(&other));
+    assert_eq!(res.json["wip"]["can_override"], false);
+    // The override audit names the board, column and limit it exceeded.
+    let data: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'board.wip_override' ORDER BY id LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let exceeded = &data["exceeded"][0];
+    assert_eq!(exceeded["board_id"], id(&board));
+    assert_eq!(exceeded["column_id"], to);
+    assert_eq!(exceeded["column"], "In Progress");
+    assert_eq!(exceeded["max_wip"], 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn guards_are_registered_and_work_does_not_know_agile(pool: PgPool) {
+    let _app = TestApp::new(pool);
+    let hooks = oxidocket::work::hooks::installed().expect("hooks installed by app::build");
+    assert_eq!(hooks.guards.len(), 1, "the hard WIP guard");
+    assert_eq!(hooks.status_deleted.len(), 1, "the board listener");
+    assert!(!oxidocket::agile::install_hooks(), "installed exactly once");
+}
+
+/// The validator's p11: changes that bring an issue into a filtered board's
+/// scope must respect its hard limits.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_holds_when_a_change_brings_an_issue_into_scope(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "HF").await;
+    let doing = status_id(&app, &t.admin, "HF", "In Progress").await;
+    let bug = type_id(&app, &t.admin, "HF", "Bug").await;
+    for n in 0..6 {
+        issue(&app, &t.member, "HF", &format!("f{n}")).await;
+    }
+    let mine = create_board(
+        &app,
+        &t.admin,
+        "HF",
+        json!({ "name": "Mine", "kind": "kanban", "filter": { "assignee_ids": [t.member.id] } }),
+    )
+    .await;
+    limit_with(&app, &t, &mine, "In Progress", 1, "hard").await;
+    let patch = |key: &str, body: Value| {
+        app.patch(&format!("/api/v1/issues/{key}"))
+            .token(&t.admin)
+            .json(body)
+            .send()
+    };
+    patch(
+        "HF-1",
+        json!({ "assignee_id": t.member.id, "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    // In progress but outside the board's filter: fine.
+    patch("HF-2", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    // Assigning it brings it into the full hard column: refused.
+    let res = patch("HF-2", json!({ "assignee_id": t.member.id })).await;
+    res.assert_status(409);
+    assert!(res.json["detail"].as_str().unwrap().contains("Mine"));
+    // Status and assignee in one change: refused.
+    patch(
+        "HF-3",
+        json!({ "status_id": doing, "assignee_id": t.member.id }),
+    )
+    .await
+    .assert_status(409);
+    // Label, type and priority filters too.
+    let labelled = create_board(
+        &app,
+        &t.admin,
+        "HF",
+        json!({ "name": "UI", "kind": "kanban", "filter": { "labels": ["ui"], "type_ids": [bug] } }),
+    )
+    .await;
+    limit_with(&app, &t, &labelled, "In Progress", 1, "hard").await;
+    patch(
+        "HF-4",
+        json!({ "labels": ["ui"], "type_id": bug, "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    patch("HF-5", json!({ "status_id": doing, "type_id": bug }))
+        .await
+        .assert_status(200);
+    patch("HF-5", json!({ "add_labels": ["ui"] }))
+        .await
+        .assert_status(409);
+    let v = view(&app, &t.viewer, &mine).await;
+    assert_eq!(column_view(&v, "In Progress")["count"], 1);
+    let v = view(&app, &t.viewer, &labelled).await;
+    assert_eq!(column_view(&v, "In Progress")["count"], 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_applies_when_issues_join_an_active_sprint(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SWP").await;
+    let doing = status_id(&app, &t.admin, "SWP", "In Progress").await;
+    for n in 0..3 {
+        create_issue(
+            &app,
+            &t.member,
+            "SWP",
+            json!({ "summary": format!("s{n}"), "status_id": doing }),
+        )
+        .await;
+    }
+    let board = scrum(&app, &t).await;
+    limit_with(&app, &t, &board, "In Progress", 1, "hard").await;
+    let s = id(&sprint(&app, &t.member, &board, json!({})).await.json);
+    // A future sprint is not on the board yet: any number may join.
+    add_to_sprint(&app, &t.member, &s, &["SWP-1", "SWP-2"])
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/sprints/{s}/issues/remove"))
+        .token(&t.member)
+        .json(json!({ "issues": ["SWP-2"] }))
+        .send()
+        .await
+        .assert_status(200);
+    sprint_action(
+        &app,
+        &t.member,
+        &s,
+        "start",
+        json!({ "end_date": "2099-01-01" }),
+    )
+    .await
+    .assert_status(200);
+    // The active sprint's In Progress column is full.
+    let res = add_to_sprint(&app, &t.member, &s, &["SWP-2"]).await;
+    res.assert_status(409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("hard WIP limit")
+    );
+    let view_count =
+        column_view(&view(&app, &t.viewer, &board).await, "In Progress")["count"].clone();
+    assert_eq!(view_count, 1);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -2430,6 +2609,28 @@ async fn view_is_bounded_with_continuation_and_an_etag(pool: PgPool) {
         .await;
     changed.assert_status(200);
     assert_ne!(changed.header("etag"), Some(etag.as_str()));
+    // Renaming what lookups show (a status, an assignee) changes it too.
+    let path = format!("/api/v1/boards/{b}/view");
+    let e1 = current_etag(&app, &t.viewer, &path).await;
+    let todo_status = status_id(&app, &t.admin, "BND", "To Do").await;
+    app.patch(&format!("/api/v1/projects/BND/statuses/{todo_status}"))
+        .token(&t.admin)
+        .json(json!({ "name": "Backlog" }))
+        .send()
+        .await
+        .assert_status(200);
+    let e2 = current_etag(&app, &t.viewer, &path).await;
+    assert_ne!(e1, e2, "status rename");
+    sqlx::query("UPDATE users SET display_name = 'Renamed' WHERE id = $1")
+        .bind(t.member.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert_ne!(
+        e2,
+        current_etag(&app, &t.viewer, &path).await,
+        "assignee rename"
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -2560,6 +2761,16 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
     res.assert_status(409);
     assert!(res.json["detail"].as_str().unwrap().contains("version 2"));
     put("garbage").await.assert_status(400);
+    // GET returns the version as an ETag, usable as If-Match.
+    let got = app
+        .get(&format!("/api/v1/boards/{}", id(&board)))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(got.header("etag"), Some("\"2\""));
+    let res = put(got.header("etag").unwrap()).await;
+    res.assert_status(200);
+    assert_eq!(res.header("etag"), Some("\"3\""));
 
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
@@ -2582,7 +2793,7 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
         .token(&t.admin)
         .send()
         .await;
-    assert_eq!(after.json["version"], 3);
+    assert_eq!(after.json["version"], 4);
     assert_eq!(after.json["columns"][2]["status_ids"], json!([]));
 }
 
