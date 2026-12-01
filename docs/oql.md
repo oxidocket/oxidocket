@@ -91,7 +91,7 @@ unassigned issues, exactly like `NOT assignee = alice`.
 | `resolved` | when the issue entered a done status | `= != > >= < <= IS EMPTY` |
 | `due` (`duedate`) | due date | `= != > >= < <= IS EMPTY` |
 | `estimate` (`points`) | number | `= != IN > >= < <= IS EMPTY` |
-| `sprint` | sprint name or id, or `currentSprint()`, `openSprints()`, `futureSprints()`, `closedSprints()`; a closed sprint matches the issues it had when completed; `IS EMPTY`: in no open sprint | `= != IN IS EMPTY` |
+| `sprint` | sprint name or id, or `currentSprint()`, `openSprints()`, `futureSprints()`, `closedSprints()`; a closed sprint matches the issues it had when completed; `IS EMPTY`: in no *open* sprint (unlike Jira, where it means never in any sprint) | `= != IN IS EMPTY` |
 | `rank` | backlog order; only in `ORDER BY` | |
 
 Text search (`text`, `summary`, `description`, and quoted text on its own)
@@ -323,8 +323,17 @@ issues of its project that match, evaluated for whoever looks at it: their
 access, `me()` is them, and the same cost budget, timeout and limits as a
 search (in its own allowance, so a board never waits for the viewer's own
 searches). OQL never reaches beyond the board's project. A board scope
-matches at most 10,000 issues. Invalid or too expensive OQL makes the board
-view a 422 on `filter_oql`.
+holds at most 10,000 issues, the first in project rank order; the view then
+says `truncated: true`. OQL is checked when a board is saved: invalid or too
+expensive OQL is a 422 on `filter_oql` with `oql_error`.
+
+Hard WIP limits count the board's cards for everyone alike: the board's OQL
+is evaluated for no particular viewer, on the board's project, and an issue
+change is judged on the values it will have. OQL that depends on who looks
+(`me()`, `currentUser()`) is therefore refused on a board with hard limits
+(422 when setting the OQL, 409 when making a column hard). For an issue
+being created, conditions on fields other than status, type, priority,
+assignee, labels and parent see it as blank.
 
 ## Examples
 

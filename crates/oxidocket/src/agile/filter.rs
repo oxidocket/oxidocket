@@ -146,9 +146,41 @@ pub fn priority_name(p: Priority) -> &'static str {
 
 // ---------------------------------------------------------------------- OQL
 
+/// Most issues an OQL board scope holds; beyond it the view says
+/// `truncated` (the evaluator returns up to one more, in a stable order).
+pub const MAX_OQL_ISSUES: usize = 10_000;
+
+/// What a board's OQL depends on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OqlInfo {
+    /// It depends on who looks (e.g. `me()`), so it cannot define a shared
+    /// set such as the cards a hard WIP limit counts.
+    pub viewer_dependent: bool,
+}
+
 /// Evaluates an OQL board scope. The search feature implements this and
 /// registers it once at startup with [`register_oql_evaluator`].
 pub trait OqlEvaluator: Send + Sync {
+    /// Check `oql` when a board is saved: a 422 on `filter_oql` if it is
+    /// invalid or too expensive.
+    fn inspect(&self, _oql: &str) -> ApiResult<OqlInfo> {
+        Ok(OqlInfo::default())
+    }
+
+    /// The board's issues for WIP limits, independent of any viewer: ids of
+    /// `project_id`'s issues matching `oql`, read through `conn` (which may
+    /// hold the project lock). With `proposed`, only whether that issue, with
+    /// those values, matches: `[its id]` or `[]`.
+    fn matching_for_wip<'a>(
+        &'a self,
+        _conn: &'a mut PgConnection,
+        _project_id: Uuid,
+        _oql: &'a str,
+        _proposed: Option<&'a ProposedValues>,
+    ) -> BoxFuture<'a, ApiResult<Option<Vec<Uuid>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Ids of the issues of `project_id` that match `oql`, as seen by
     /// `user_id` (for functions such as `currentUser()`). A query error
     /// should be an `ApiError::Validation` on the field `filter_oql`.
@@ -172,6 +204,26 @@ pub fn oql_evaluator() -> Option<&'static Arc<dyn OqlEvaluator>> {
     OQL.get()
 }
 
+/// Check a board's OQL on save (nothing to check without an evaluator).
+pub fn inspect_oql(oql: &str) -> ApiResult<OqlInfo> {
+    oql_evaluator().map_or(Ok(OqlInfo::default()), |e| e.inspect(oql))
+}
+
+/// A board's OQL scope for WIP counting (`None`: no OQL, or no evaluator).
+pub async fn wip_oql_ids(
+    conn: &mut PgConnection,
+    board: &super::boards::Board,
+    proposed: Option<&ProposedValues>,
+) -> ApiResult<Option<Vec<Uuid>>> {
+    match (board.filter_oql.as_deref(), oql_evaluator()) {
+        (Some(oql), Some(e)) => {
+            e.matching_for_wip(conn, board.project_id, oql, proposed)
+                .await
+        }
+        _ => Ok(None),
+    }
+}
+
 // -------------------------------------------------------------------- scope
 
 /// The bound values of the shared scope clause (see [`scoped!`]).
@@ -186,6 +238,9 @@ pub struct Scope {
     pub parent_ids: Option<Vec<Uuid>>,
     /// Issues matched by an evaluated OQL scope.
     pub issue_ids: Option<Vec<Uuid>>,
+    /// The OQL scope matched more than [`MAX_OQL_ISSUES`] issues (the first
+    /// ones, in project rank order, are shown).
+    pub oql_truncated: bool,
     /// Only issues in these (open) sprints.
     pub sprint_ids: Option<Vec<Uuid>>,
     /// Board whose `board_ranks` order the cards (`None`: project order).
@@ -220,6 +275,13 @@ impl Scope {
     /// The scope of a board, given its evaluated OQL ids (see [`oql_ids`]).
     pub fn for_board(board: &super::boards::Board, oql_ids: Option<Vec<Uuid>>) -> Self {
         let f = board.filter.clone().unwrap_or_default();
+        let oql_truncated = oql_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() > MAX_OQL_ISSUES);
+        let oql_ids = oql_ids.map(|mut ids| {
+            ids.truncate(MAX_OQL_ISSUES);
+            ids
+        });
         Self {
             project_id: board.project_id,
             type_ids: f.type_ids.clone().filter(|v| !v.is_empty()),
@@ -229,6 +291,7 @@ impl Scope {
             priorities: f.priority_names().filter(|v| !v.is_empty()),
             parent_ids: f.parent_ids.clone().filter(|v| !v.is_empty()),
             issue_ids: oql_ids,
+            oql_truncated,
             rank_board: (board.ordering == super::boards::Ordering::Board).then_some(board.id),
             hide_done_days: (board.kind == super::boards::BoardKind::Kanban)
                 .then_some(board.hide_done_after_days)

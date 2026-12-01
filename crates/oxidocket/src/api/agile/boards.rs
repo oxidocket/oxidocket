@@ -26,6 +26,7 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
+    search::error::{OqlProblem, SearchError},
     state::AppState,
     work::access,
 };
@@ -59,17 +60,20 @@ async fn list_boards(
     post, path = "/projects/{key}/boards", tag = "boards", operation_id = "createBoard",
     params(("key" = String, Path, description = "Project key or id")),
     request_body = NewBoard,
-    responses((status = 201, body = Board), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 201, body = Board), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = OqlProblem, description = "Invalid fields; `oql_error` locates a problem in `filter_oql`"))
 )]
 async fn create_board(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewBoard>,
-) -> ApiResult<(StatusCode, Json<Board>)> {
+) -> Result<(StatusCode, Json<Board>), SearchError> {
     let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let oql = body.filter_oql.clone();
     let mut tx = state.db.begin().await?;
-    let board = boards::create(&mut tx, &state.events, user.id, p.id, body).await?;
+    let board = boards::create(&mut tx, &state.events, user.id, p.id, body)
+        .await
+        .map_err(|e| oql_problem(e, oql.as_deref()))?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(board)))
 }
@@ -101,19 +105,34 @@ fn with_version(board: Board) -> ApiResult<Response> {
     patch, path = "/boards/{id}", tag = "boards", operation_id = "updateBoard",
     params(("id" = Uuid, Path, description = "Board id")),
     request_body = BoardChanges,
-    responses((status = 200, body = Board, headers(("ETag" = String, description = "The board version, for If-Match"))), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Board, headers(("ETag" = String, description = "The board version, for If-Match"))), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = OqlProblem, description = "Invalid fields; `oql_error` locates a problem in `filter_oql`"))
 )]
 async fn update_board(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<BoardChanges>,
-) -> ApiResult<Response> {
+) -> Result<Response, SearchError> {
     let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let oql = body.filter_oql.clone().flatten();
     let mut tx = state.db.begin().await?;
-    let board = boards::update(&mut tx, &state.events, user.id, b.board.id, body).await?;
+    let board = boards::update(&mut tx, &state.events, user.id, b.board.id, body)
+        .await
+        .map_err(|e| oql_problem(e, oql.as_deref()))?;
     tx.commit().await?;
-    with_version(board)
+    Ok(with_version(board)?)
+}
+
+/// A 422 on `filter_oql` gains the structured `oql_error` extension (message,
+/// position, length, hint), as search endpoints return it.
+fn oql_problem(e: ApiError, oql: Option<&str>) -> SearchError {
+    match e {
+        ApiError::Validation(map) if map.contains_key("filter_oql") => SearchError::with_oql(
+            ApiError::Validation(map),
+            oql.and_then(|q| crate::search::filters::validate(q.trim()).err()),
+        ),
+        e => SearchError::Api(e),
+    }
 }
 
 /// Delete a board with its sprints (project admins). Issues are untouched.
@@ -244,8 +263,10 @@ async fn get_board_view(
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     let limit = view::column_limit(q.limit)?;
     // One pooled connection for the whole view.
+    // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
+    let scope = filter::Scope::of_board(&state.db, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
-    let prepared = view::prepare(&state.db, &mut conn, user.id, b.board, q.sprint).await?;
+    let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
     let extra = format!("{}|{limit}|{}", q.sprint.unwrap_or_default(), user.id);
     let etag = view::etag(&mut conn, &prepared, &extra).await?;
     let etag_header = HeaderValue::from_str(&etag).map_err(|e| anyhow::anyhow!(e))?;
@@ -283,8 +304,10 @@ async fn list_column_cards(
     QueryParams(q): QueryParams<CardPageQuery>,
 ) -> ApiResult<Json<CardPage>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
+    let scope = filter::Scope::of_board(&state.db, user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
-    let prepared = view::prepare(&state.db, &mut conn, user.id, b.board, q.sprint).await?;
+    let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
     Ok(Json(
         view::column_cards(&mut conn, &prepared, &b.project.key, column_id, &q).await?,
     ))

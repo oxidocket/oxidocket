@@ -43,6 +43,7 @@ pub enum Param {
     Timestamp(DateTime<Utc>),
     Date(NaiveDate),
     UuidArray(Vec<Uuid>),
+    TextArray(Vec<String>),
 }
 
 impl Param {
@@ -50,6 +51,7 @@ impl Param {
         match self {
             Self::Uuid(_) => "uuid",
             Self::UuidArray(_) => "uuid[]",
+            Self::TextArray(_) => "text[]",
             Self::Text(_) => "text",
             Self::Int(_) => "int8",
             Self::Float(_) => "float8",

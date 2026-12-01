@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::{
     boards::{self, Board, BoardKind, Column, WipEnforce},
-    filter::Scope,
+    filter::{self, Scope},
     sprints::{self, SprintState},
     view,
 };
@@ -99,6 +99,12 @@ async fn on_board(
     active: Option<&[Uuid]>,
 ) -> ApiResult<bool> {
     if !board.filter.clone().unwrap_or_default().matches(v) {
+        return Ok(false);
+    }
+    // An OQL scope is judged on the proposed values, for no viewer.
+    if let Some(ids) = filter::wip_oql_ids(conn, board, Some(v)).await?
+        && ids.is_empty()
+    {
         return Ok(false);
     }
     let Some(active) = active else {
@@ -186,9 +192,12 @@ async fn check(
     let Some(max) = column.max_wip else {
         return Ok(None);
     };
+    // The cards the limit counts: the board's scope, with an OQL scope
+    // evaluated for no viewer (see `filter::OqlEvaluator::matching_for_wip`).
+    let oql = filter::wip_oql_ids(conn, board, None).await?;
     let scope = Scope {
         sprint_ids: active,
-        ..Scope::for_board(board, None)
+        ..Scope::for_board(board, oql)
     };
     let (count, _) = view::count(conn, &scope, &column.status_ids, Some(issue_id)).await?;
     Ok((count >= i64::from(max)).then(|| WipViolation {
@@ -286,15 +295,19 @@ pub async fn sprint_add(
         if column.enforce != WipEnforce::Hard
             || on_board(conn, board, v, Some(&active)).await?
             || !board.filter.clone().unwrap_or_default().matches(v)
+            || filter::wip_oql_ids(conn, board, Some(v))
+                .await?
+                .is_some_and(|ids| ids.is_empty())
         {
             continue; // soft, already on the board, or outside its filter
         }
         let Some(max) = column.max_wip else {
             continue;
         };
+        let oql = filter::wip_oql_ids(conn, board, None).await?;
         let scope = Scope {
             sprint_ids: Some(active.clone()),
-            ..Scope::for_board(board, None)
+            ..Scope::for_board(board, oql)
         };
         let (count, _) = view::count(conn, &scope, &column.status_ids, Some(v.issue_id)).await?;
         let pending = added
