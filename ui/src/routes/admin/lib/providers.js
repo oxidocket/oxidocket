@@ -94,7 +94,8 @@ export function providerForm(provider, kind = provider?.kind ?? 'oidc') {
   return {
     kind,
     name: provider?.name ?? '',
-    enabled: provider?.enabled ?? true,
+    // New providers start off: they go live after a passing test.
+    enabled: provider?.enabled ?? false,
     position: String(provider?.position ?? 0),
     config: Object.fromEntries(fieldsFor(kind).map((s) => [s.key, toInput(s, config[s.key])])),
     mapping: Object.fromEntries(MAPPING.map((s) => [s.key, toInput(s, config.mapping?.[s.key])])),
@@ -112,7 +113,7 @@ export function providerBody(form, { create, base = {} }) {
   const position = /^-?\d+$/.test(String(form.position).trim()) ? Number(form.position) : form.position;
   const { mapping: baseMapping, ...baseConfig } = base ?? {};
   const body = {
-    ...(create ? { kind: form.kind } : {}),
+    ...(create ? { kind: form.kind, ...(form.id ? { id: form.id } : {}) } : {}),
     name: form.name.trim(),
     enabled: !!form.enabled,
     position,
@@ -125,4 +126,48 @@ export function providerBody(form, { create, base = {} }) {
   }
   if (Object.keys(secrets).length) body.secrets = secrets;
   return body;
+}
+
+// ---- test results stay with the provider (on this device) until it changes
+
+const TESTS = 'oxidocket.admin.providerTests';
+const local = () => globalThis.localStorage;
+
+/** Stored results by provider id: `{ ok, message, detail?, at, version }`. */
+export function readTests(storage = local()) {
+  try {
+    return JSON.parse(storage?.getItem(TESTS) ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** `tests` plus `result` for provider `p` (stamped with its version), also saved to storage. */
+export function rememberTest(tests, p, result, storage = local()) {
+  const next = { ...tests, [p.id]: { ok: !!result.ok, message: result.message, detail: result.detail, at: new Date().toISOString(), version: p.updated_at } };
+  try {
+    storage?.setItem(TESTS, JSON.stringify(next));
+  } catch {
+    /* storage blocked: kept for this visit */
+  }
+  return next;
+}
+
+/** The last result for `p`, or null if none or it was for an older version. */
+export function lastTest(tests, p) {
+  const t = tests?.[p.id];
+  return t && t.version === p.updated_at ? t : null;
+}
+
+/** POST …/test; a request failure reads as a failed test. */
+export function runTest(api, p) {
+  return api.post(`/admin/auth-providers/${encodeURIComponent(p.id)}/test`).catch((e) => ({ ok: false, message: e.message }));
+}
+
+/** Why turning on a provider deserves a second thought, or null after a passing test. */
+export function enableWarning(test) {
+  if (!test) return 'It hasn’t been tested since it was last changed. People may not be able to sign in with it.';
+  // The result itself is shown next to this warning.
+  if (!test.ok) return 'Its last test failed, so people may not be able to sign in with it.';
+  return null;
 }

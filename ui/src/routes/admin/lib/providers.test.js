@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fieldsFor, providerBody, providerForm, SECRET_FOR } from './providers.js';
+import { enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR } from './providers.js';
 
 const oidc = {
   id: 'p1',
@@ -14,7 +14,8 @@ const oidc = {
 describe('providerForm / providerBody', () => {
   it('starts a new provider from the kind’s defaults, with no secrets', () => {
     const f = providerForm(null, 'ldap');
-    expect(f).toMatchObject({ kind: 'ldap', name: '', enabled: true, position: '0' });
+    // Off until it has been tested.
+    expect(f).toMatchObject({ kind: 'ldap', name: '', enabled: false, position: '0' });
     expect(f.config.user_filter).toBe('(&(objectClass=person)(uid={username}))');
     expect(f.config.timeout_seconds).toBe('10');
     expect(f.mapping.auto_create).toBe(true);
@@ -52,6 +53,10 @@ describe('providerForm / providerBody', () => {
     f.secrets.bind_password = { mode: 'replace', value: 'pw' };
     const body = providerBody(f, { create: true });
     expect(body.kind).toBe('ldap');
+    expect(body.enabled).toBe(false);
+    expect(body).not.toHaveProperty('id');
+    expect(providerBody({ ...f, id: 'chosen' }, { create: true }).id).toBe('chosen');
+    expect(providerBody({ ...f, id: 'chosen' }, { create: false })).not.toHaveProperty('id');
     expect(body.name).toBe('Corporate AD');
     expect(body.secrets).toEqual({ bind_password: 'pw' });
     expect(body.config).not.toHaveProperty('bind_dn');
@@ -75,5 +80,33 @@ describe('providerForm / providerBody', () => {
   it('knows each kind’s fields and secret', () => {
     expect(fieldsFor('saml').map((f) => f.key)).toContain('idp_certificate');
     expect(SECRET_FOR).toEqual({ ldap: 'bind_password', oidc: 'client_secret', saml: 'sp_private_key' });
+  });
+});
+
+describe('test results', () => {
+  const p = { id: 'p1', updated_at: '2026-01-01T00:00:00Z' };
+  function memory() {
+    const data = {};
+    return { getItem: (k) => data[k] ?? null, setItem: (k, v) => (data[k] = v) };
+  }
+
+  it('remembers a result for the provider version it was run against', () => {
+    const storage = memory();
+    const tests = rememberTest({}, p, { ok: false, message: 'Couldn’t reach it.', detail: 'tcp' }, storage);
+    expect(lastTest(tests, p)).toMatchObject({ ok: false, message: 'Couldn’t reach it.', detail: 'tcp', version: p.updated_at });
+    expect(JSON.parse(storage.getItem('oxidocket.admin.providerTests')).p1.ok).toBe(false);
+    // An edit makes it stale.
+    expect(lastTest(tests, { ...p, updated_at: '2026-02-01T00:00:00Z' })).toBeNull();
+  });
+
+  it('survives blocked storage', () => {
+    const blocked = { getItem: () => { throw new Error('no'); }, setItem: () => { throw new Error('no'); } };
+    expect(lastTest(rememberTest({}, p, { ok: true, message: 'ok' }, blocked), p).ok).toBe(true);
+  });
+
+  it('warns before enabling an untested or failing provider', () => {
+    expect(enableWarning(null)).toMatch(/hasn’t been tested/);
+    expect(enableWarning({ ok: false, message: 'Couldn’t reach it.' })).toBe('Its last test failed, so people may not be able to sign in with it.');
+    expect(enableWarning({ ok: true, message: 'fine' })).toBeNull();
   });
 });

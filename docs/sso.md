@@ -46,9 +46,10 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | Method and path | |
 |---|---|
 | `GET /admin/auth-providers` | list |
-| `POST /admin/auth-providers` | create `{kind, name, enabled?, position?, config, secrets?}` |
+| `POST /admin/auth-providers` | create `{id?, kind, name, enabled?, position?, config, secrets?}`. `id` (any UUID) lets you register the URLs at the IdP before saving; 409 if taken. The admin UI creates providers off and offers to turn them on after a passing test. Config errors are per field (`config.issuer_url: is required`). |
+| `GET /admin/auth-providers/urls?kind=&id=&sp_entity_id=` | the redirect URI / ACS URL / SP metadata URL a provider created with `id` will have (nothing is stored) |
 | `GET/PATCH/DELETE /admin/auth-providers/{id}` | `config` replaces the whole configuration. In `secrets`, a string sets a value, `null` clears it, and names you leave out keep their current value. |
-| `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message}` |
+| `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message, detail?}`: on failure `message` is a short plain cause ("Couldn't reach … (connection refused).") and `detail` the technical error chain |
 | `GET /admin/auth-providers/{id}/impact` | dry run for disabling/deleting: `{affected_users, affected_admins, locks_out_all_admins}`. A `PATCH` that disables the provider returns `affected_users` too. |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
 | `GET /admin/auth-settings/impact?local_login_enabled=false` | dry run: `{affected_users, affected_admins, locks_out_all_admins}` |
