@@ -178,22 +178,34 @@ pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Er
 pub struct ChunkReader {
     runtime: tokio::runtime::Handle,
     db: PgPool,
+    /// The database error that stopped reading, if one did (the codec only
+    /// passes a message on).
+    cause: ReadCause,
     id: Uuid,
     seq: i32,
     buf: Vec<u8>,
     pos: usize,
 }
 
+/// Where a [`ChunkReader`] leaves the database error that stopped it.
+pub type ReadCause = std::sync::Arc<std::sync::Mutex<Option<sqlx::Error>>>;
+
 impl ChunkReader {
     pub fn new(db: PgPool, id: Uuid) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             db,
+            cause: ReadCause::default(),
             id,
             seq: 0,
             buf: Vec::new(),
             pos: 0,
         }
+    }
+
+    /// The database error that stopped reading, once reading has stopped.
+    pub fn cause(&self) -> ReadCause {
+        self.cause.clone()
     }
 }
 
@@ -203,7 +215,13 @@ impl Read for ChunkReader {
             let next = self
                 .runtime
                 .block_on(chunk(&self.db, self.id, self.seq))
-                .map_err(io::Error::other)?;
+                .map_err(|e| {
+                    let error = io::Error::other(e.to_string());
+                    if let Ok(mut cause) = self.cause.lock() {
+                        *cause = Some(e);
+                    }
+                    error
+                })?;
             let Some(next) = next else { return Ok(0) };
             self.buf = next;
             self.pos = 0;

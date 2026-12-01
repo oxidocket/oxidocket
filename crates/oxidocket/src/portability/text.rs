@@ -274,11 +274,14 @@ struct Fence {
     depth: usize,
 }
 
+/// A fence opening `body`: three or more backticks or tildes. A backtick
+/// fence's info string cannot contain a backtick (CommonMark): such a line
+/// is prose.
 fn fence_open(body: &str) -> Option<(char, usize)> {
     ['`', '~']
         .into_iter()
         .map(|c| (c, body.chars().take_while(|x| *x == c).count()))
-        .find(|(_, n)| *n >= 3)
+        .find(|(c, n)| *n >= 3 && !(*c == '`' && body[*n..].contains('`')))
 }
 
 /// Apply `f` to the prose of a Markdown text (see the module docs). Each
@@ -607,6 +610,13 @@ mod tests {
             "> ```\n> @ada\n> ```\nafter @ada-imported NEW-1"
         );
         assert_eq!(both("> quote\nlazy @ada"), "> quote\nlazy @ada-imported");
+        // A backtick fence's info string cannot hold a backtick: prose (marked
+        // renders `x` as a code span); a tilde fence's can.
+        assert_eq!(
+            both("``` js `x`\n@ada OXI-1"),
+            "``` js `x`\n@ada-imported NEW-1"
+        );
+        same("~~~ js `x`\n@ada\n~~~");
     }
 
     #[test]
