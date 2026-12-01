@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createKeymap, formatKeys, isEditable, parseBinding } from './keymap.js';
+import { createKeymap, formatKeys, isEditable, isMacPlatform, parseBinding } from './keymap.js';
 
 const key = (k, mods = {}) => ({ key: k, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, target: null, ...mods });
 
@@ -128,6 +128,27 @@ describe('createKeymap', () => {
     const s = setup();
     s.km.handle(key('?', { isComposing: true }));
     expect(s.help).not.toHaveBeenCalled();
+  });
+});
+
+describe('isMacPlatform', () => {
+  const withNavigator = (nav, fn) => {
+    vi.stubGlobal('navigator', nav);
+    try {
+      fn();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  };
+  it.each([
+    [{ userAgentData: { platform: 'macOS' } }, true], // Chromium on macOS
+    [{ platform: 'MacIntel' }, true], // Safari, Firefox
+    [{ platform: 'iPhone' }, true],
+    [{ userAgentData: { platform: 'Windows' }, platform: 'Win32' }, false],
+    [{ platform: 'Linux x86_64' }, false],
+    [{}, false],
+  ])('%j -> %s', (nav, expected) => {
+    withNavigator(nav, () => expect(isMacPlatform()).toBe(expected));
   });
 });
 

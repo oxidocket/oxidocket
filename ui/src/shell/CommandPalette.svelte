@@ -49,6 +49,7 @@
             icon: 'api',
             weight: -3,
             keywords: `${op.summary} ${op.id} ${op.tag}`,
+            subtitle: op.summary,
             run: () => navigate(`/explorer/${encodeURIComponent(op.id)}`),
           }));
         })
@@ -136,8 +137,11 @@
               onkeydown={() => {}}
             >
               <span class="opt-icon"><Icon name={item.command.icon ?? 'arrow-right'} size={16} /></span>
-              <span class="title" class:mono={item.command.group === 'API'}>
-                {#each highlight(item.command.title, item.indices) as seg}{#if seg.match}<mark>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+              <span class="text">
+                <span class="title" class:mono={item.command.group === 'API'}>
+                  {#each highlight(item.command.title, item.indices) as seg}{#if seg.match}<mark>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+                </span>
+                {#if item.command.subtitle}<span class="subtitle">{item.command.subtitle}</span>{/if}
               </span>
               {#if item.command.hint}<span class="hint" class:mono={item.command.group === 'Projects'}>{item.command.hint}</span>{/if}
               {#if item.command.keys}<Kbd keys={item.command.keys} subtle />{/if}
@@ -221,8 +225,20 @@
     color: var(--accent);
     background: var(--accent-soft);
   }
-  .title {
+  .text {
     flex: 1;
+    min-width: 0;
+    display: grid;
+    padding: var(--space-1) 0;
+  }
+  .subtitle {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .title {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

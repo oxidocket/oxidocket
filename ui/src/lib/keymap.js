@@ -99,4 +99,4 @@ export function formatKeys(keys, isMac) {
 }
 
 export const isMacPlatform = () =>
-  typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');
+  typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? '');

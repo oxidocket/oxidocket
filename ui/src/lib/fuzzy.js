@@ -69,11 +69,32 @@ export function score(query, text) {
 }
 
 const SECONDARY_WEIGHT = 0.8;
+// A title match must average this many points per query character; below it
+// the letters are scattered without word starts or runs (c..p..k).
+const FLOOR_PER_CHAR = 3;
 
 /**
- * Rank items by fuzzy score. `secondary` (e.g. keywords) matches at a discount
- * and contributes no highlight indices; the better of the two scores wins, so
- * an exact keyword beats a scattered title match.
+ * Secondary text (keywords, summaries) matches only on word prefixes: every
+ * query word must start some word of `text`. Fuzzy subsequences across prose
+ * are noise ("dark" in "and clear the cookie"). Scored like a contiguous
+ * word-start fuzzy match so the two scales compare.
+ */
+export function wordPrefixScore(query, text) {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { score: 0, indices: [] };
+  const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  let total = 0;
+  for (const t of tokens) {
+    if (!words.some((w) => w.startsWith(t))) return null;
+    total += 1 + BOUNDARY + (t.length - 1) * (1 + CONSECUTIVE);
+  }
+  return { score: total, indices: [] };
+}
+
+/**
+ * Rank items. The primary text (a title) is fuzzy-matched with a quality
+ * floor; `secondary` (keywords) matches on word prefixes at a discount and
+ * contributes no highlight indices. The better of the two scores wins.
  * @template T
  * @param {string} query
  * @param {T[]} items
@@ -81,11 +102,13 @@ const SECONDARY_WEIGHT = 0.8;
  * @param {(item: T) => string|undefined} [secondary]
  */
 export function rank(query, items, primary, secondary) {
+  const floor = query.replace(/\s+/g, '').length * FLOOR_PER_CHAR;
   const out = [];
   items.forEach((item, order) => {
-    const p = score(query, primary(item));
+    const fuzzy = score(query, primary(item));
+    const p = fuzzy && fuzzy.score >= floor ? fuzzy : null;
     const extra = secondary?.(item);
-    const s = extra ? score(query, extra) : null;
+    const s = extra ? wordPrefixScore(query, extra) : null;
     const sScore = s ? s.score * SECONDARY_WEIGHT : -Infinity;
     if (p && p.score >= sScore) out.push({ item, score: p.score, indices: p.indices, order });
     else if (s) out.push({ item, score: sScore, indices: [], order });

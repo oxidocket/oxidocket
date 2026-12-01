@@ -47,6 +47,33 @@ describe('searchCommands', () => {
     expect(ids.indexOf('new-token')).toBeLessThan(ids.indexOf('api-1'));
   });
 
+  describe('ignores loose matches (validator cases)', () => {
+    const real = [
+      ...cmds,
+      { id: 'project-oxi', title: 'OxiDocket', group: 'Projects', hint: 'OXI', keywords: 'OXI' },
+      { id: 'api-createToken', title: 'POST /me/tokens', group: 'API', weight: -3, keywords: 'Create a personal access token. The plaintext token is returned once. createToken tokens' },
+      { id: 'api-logout', title: 'POST /auth/logout', group: 'API', weight: -3, keywords: 'Sign out and clear the session cookie. logout auth' },
+      { id: 'theme-dark', title: 'Use dark theme', group: 'Theme', keywords: 'appearance colour color mode' },
+    ];
+    const ids = (q) => (searchCommands(q, real, [])[0]?.items ?? []).map((i) => i.command.id);
+
+    it('oxi finds the project, not a token endpoint via its summary letters', () => {
+      expect(ids('oxi')).toContain('project-oxi');
+      expect(ids('oxi')).not.toContain('api-createToken');
+    });
+    it('dark finds the theme, not logout via "and clear ... cookie"', () => {
+      expect(ids('dark')[0]).toBe('theme-dark');
+      expect(ids('dark')).not.toContain('api-logout');
+    });
+    it('summary words still match as word prefixes', () => {
+      expect(ids('session cook')).toContain('api-logout');
+      expect(ids('plaintext')).toContain('api-createToken');
+    });
+    it('drops scattered title subsequences below the score floor', () => {
+      expect(ids('cpk')).not.toContain('new-token'); // c..p..k across "Create API token"
+    });
+  });
+
   it('returns no sections when nothing matches', () => {
     expect(searchCommands('zzzz', cmds, [])).toEqual([]);
   });
