@@ -29,6 +29,14 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_ALLOW_SIGNUP` (default false): allow self-registration.
+    pub allow_signup: bool,
+    /// `OXIDOCKET_TRUSTED_PROXY_HOPS` (default 0): how many reverse proxies
+    /// (ingress, load balancer) append to `X-Forwarded-For`. The client IP is
+    /// taken that many entries from the right; 0 ignores the header.
+    pub trusted_proxy_hops: usize,
+    /// Brute-force limits for login and signup.
+    pub login_limits: LoginLimits,
 }
 
 impl fmt::Debug for Config {
@@ -43,7 +51,32 @@ impl fmt::Debug for Config {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
+            .field("allow_signup", &self.allow_signup)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("login_limits", &self.login_limits)
             .finish_non_exhaustive()
+    }
+}
+
+/// Failed-attempt limits within a sliding window, enforced in Postgres so
+/// they hold across every pod.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginLimits {
+    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per username.
+    pub per_user: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_IP` (default 50): failures per client IP.
+    pub per_ip: u32,
+    /// `OXIDOCKET_LOGIN_WINDOW_MINUTES` (default 15).
+    pub window: Duration,
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        Self {
+            per_user: 10,
+            per_ip: 50,
+            window: Duration::from_mins(15),
+        }
     }
 }
 
@@ -85,6 +118,13 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            allow_signup: parse("OXIDOCKET_ALLOW_SIGNUP", false)?,
+            trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
+            login_limits: LoginLimits {
+                per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
+                per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
+                window: Duration::from_mins(parse("OXIDOCKET_LOGIN_WINDOW_MINUTES", 15u64)?),
+            },
         })
     }
 
@@ -101,6 +141,9 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
+            allow_signup: false,
+            trusted_proxy_hops: 0,
+            login_limits: LoginLimits::default(),
         }
     }
 
