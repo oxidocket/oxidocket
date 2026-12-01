@@ -8,11 +8,17 @@
   const html = $derived(renderMarkdown(source));
 </script>
 
-{#if html}
-  <div class="markdown" class:compact>{@html html}</div>
-{:else if empty}
-  <p class="markdown-empty">{empty}</p>
-{/if}
+<!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
+<svelte:boundary onerror={(e) => console.warn('Markdown failed to render', e)}>
+  {#if html}
+    <div class="markdown" class:compact>{@html html}</div>
+  {:else if empty}
+    <p class="markdown-empty">{empty}</p>
+  {/if}
+  {#snippet failed()}
+    <pre class="markdown-fallback">{source}</pre>
+  {/snippet}
+</svelte:boundary>
 
 <style>
   .markdown {
@@ -109,6 +115,15 @@
   .markdown :global(img) {
     max-width: 100%;
     border-radius: var(--radius-sm);
+  }
+  .markdown :global(.markdown-fallback),
+  .markdown-fallback {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: var(--font-sans);
+    max-height: 24em;
+    overflow: auto;
   }
   .markdown-empty {
     color: var(--text-faint);

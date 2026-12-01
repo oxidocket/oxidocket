@@ -93,19 +93,20 @@
     <button type="button" class="chip toggle" aria-pressed={mine} onclick={() => set('assignee', mine ? [] : ['me'])}>
       <Icon name="user" size={15} />Assigned to me
     </button>
-    <PickButton variant="chip" label="Filter by status" multi items={statusOptions} value={statusValue} onselect={setStatus}>
+    <PickButton variant="chip" label="Filter by status" multi live items={statusOptions} value={statusValue} onselect={setStatus}>
       <span class:on={statusValue.length}>{summary(statusOptions, statusValue, 'Status')}</span><Icon name="chevron-down" size={14} />
     </PickButton>
-    <PickButton variant="chip" label="Filter by assignee" multi items={assigneeOptions} value={filters.assignee} onselect={(v) => set('assignee', v)}>
+    <PickButton variant="chip" label="Filter by assignee" multi live items={assigneeOptions} value={filters.assignee} onselect={(v) => set('assignee', v)}>
       <span class:on={filters.assignee.length && !mine}>{mine ? 'Assignee' : summary(assigneeOptions, filters.assignee, 'Assignee')}</span><Icon name="chevron-down" size={14} />
     </PickButton>
-    <PickButton variant="chip" label="Filter by type" multi items={typeItems(meta.types)} value={filters.type} onselect={(v) => set('type', v)}>
+    <PickButton variant="chip" label="Filter by type" multi live items={typeItems(meta.types)} value={filters.type} onselect={(v) => set('type', v)}>
       <span class:on={filters.type.length}>{summary(typeItems(meta.types), filters.type, 'Type')}</span><Icon name="chevron-down" size={14} />
     </PickButton>
     <PickButton
       variant="chip"
       label="Filter by label"
       multi
+      live
       items={labelItems([...new Set([...issueStore.knownLabels(), ...filters.label])])}
       value={filters.label}
       create={(t) => (validLabel(t) ? { id: t, label: t } : null)}

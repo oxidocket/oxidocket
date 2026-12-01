@@ -2,7 +2,8 @@
   // A project's home: its issues, filterable and sortable through the URL,
   // editable in place, live over SSE. Opening an issue shows it in a side
   // panel (`?issue=KEY-1`) so you keep your place in the list.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { createAnnouncer } from '../lib/announce.js';
   import Button from '../components/Button.svelte';
   import Badge from '../components/Badge.svelte';
   import EmptyState from '../components/EmptyState.svelte';
@@ -39,13 +40,22 @@
   const filterKey = $derived(JSON.stringify(filters));
   const openKey = $derived(nav.query.issue ? String(nav.query.issue).toUpperCase() : null);
 
+  // Primitives: the list is rebuilt only when these change, never because the
+  // project or member data reloaded (live edits, reconnects).
+  const projectKey = $derived(meta.key);
+  const projectId = $derived(project?.id ?? null);
+  const me = $derived(session.user?.id ?? null);
+
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
-  let list = null;
+  let list = $state.raw(null);
+  const announcer = createAnnouncer({ set: (t) => (announce = t) });
+  $effect(() => () => announcer.dispose());
   let selected = $state.raw(new Set());
   let activeId = $state(null);
   let announce = $state('');
   /** @type {any} */ let table = $state();
   /** @type {any} */ let filterBar = $state();
+  /** @type {any} */ let bulkBar = $state();
   /** @type {HTMLElement} */ let panel = $state();
 
   $effect(() => {
@@ -57,34 +67,44 @@
     if (project) page.title = project.name;
   });
 
-  // Build the live list for the current filters.
+  // Build the list for the current filters. It loads at once, in parallel
+  // with the project details; a resync later refreshes it in place.
   $effect(() => {
-    if (meta.status !== 'ready' || !project) return;
     const f = JSON.parse(filterKey);
     const l = createIssueList({
       api,
       store: issueStore,
-      path: `/projects/${encodeURIComponent(meta.key)}/issues`,
+      path: `/projects/${encodeURIComponent(projectKey)}/issues`,
       filters: f,
-      me: session.user?.id,
+      me,
       onChange: (s) => (snap = s),
       onActivity: ({ issue, actorId, kind, fields, removed }) => {
         const u = meta.user(actorId);
         const name = u ? u.display_name || u.username : 'Someone';
-        announce =
+        const text =
           kind === 'issue.created' ? `${name} created ${issue.key}` : kind === 'issue.deleted' ? `${name} deleted ${issue.key}` : `${name} changed ${fieldsPhrase(fields)} of ${issue.key}${removed ? '; it no longer matches your filters' : ''}`;
+        announcer.say(text, name);
       },
     });
-    list = l;
-    selected = new Set();
-    activeId = null;
+    untrack(() => {
+      list = l;
+      selected = new Set();
+      activeId = null;
+    });
     l.load();
-    const off = live.subscribe([`project:${project.id}`], (ev) => l.handle(ev));
     return () => {
-      off();
       l.destroy();
-      if (list === l) list = null;
+      untrack(() => {
+        if (list === l) list = null;
+      });
     };
+  });
+
+  // Live updates for the current list (one stream for the whole tab).
+  $effect(() => {
+    const l = list;
+    if (!l || !projectId) return;
+    return live.subscribe([`project:${projectId}`], (ev) => l.handle(ev));
   });
 
   function setFilters(f) {
@@ -103,13 +123,23 @@
     tick().then(() => table?.focus());
   }
 
-  // Move focus into the panel when it opens.
+  // Move focus into the panel when it opens (also from a deep link): to the
+  // panel now, and to its title once the issue has loaded.
   let wasOpen = false;
+  let focusTitle = false;
   $effect(() => {
     const isOpen = !!openKey;
-    if (isOpen && !wasOpen) tick().then(() => (panel?.querySelector('#panel-title') ?? panel)?.focus({ preventScroll: true }));
+    if (isOpen && !wasOpen) {
+      focusTitle = true;
+      tick().then(() => (panel?.querySelector('#panel-title') ?? panel)?.focus({ preventScroll: true }));
+    }
     wasOpen = isOpen;
   });
+  function onPanelReady() {
+    if (!focusTitle) return;
+    focusTitle = false;
+    tick().then(() => panel?.querySelector('#panel-title')?.focus({ preventScroll: true }));
+  }
 
   function step(delta) {
     const issue = table?.move(delta);
@@ -121,12 +151,15 @@
   // panel registers the same ids afterwards and takes over while it's open.
   $effect(() => {
     const group = 'Issue list';
-    const onRow = (field) => () => (openKey ? null : table?.editActive(field));
+    // With a selection, field shortcuts change every selected issue.
+    const onRow = (field) => () => (selected.size && meta.canEdit ? bulkBar?.show(field) : openKey ? null : table?.editActive(field));
     return registerCommands([
       { id: 'list-next', title: 'Next issue', group, keys: ISSUE_KEYS.next, palette: false, run: () => step(1) },
       { id: 'list-prev', title: 'Previous issue', group, keys: ISSUE_KEYS.prev, palette: false, run: () => step(-1) },
       { id: 'list-open', title: 'Open the highlighted issue', group, keys: ISSUE_KEYS.open, palette: false, bind: false, run: () => {} },
       { id: 'list-select', title: 'Select or deselect issue', group, keys: ISSUE_KEYS.select, palette: false, run: () => table?.toggleSelect() },
+      { id: 'list-extend', title: 'Extend the selection to here', group, keys: `shift+${ISSUE_KEYS.select}`, palette: false, run: () => table?.extendSelect() },
+      { id: 'list-select-all', title: 'Select all loaded issues', group, keys: 'mod+a', icon: 'check-square', keywords: 'bulk everything', run: () => table?.selectAll() },
       { id: 'list-search', title: 'Search issues', group, keys: ISSUE_KEYS.filter, icon: 'filter', keywords: 'filter find', run: () => filterBar?.focusSearch() },
       { id: 'list-close', title: 'Close issue or clear selection', group, keys: 'escape', palette: false, run: onEscape },
       { id: 'list-mine', title: 'Show issues assigned to me', group: 'Issue list', icon: 'user', keywords: 'my filter', run: () => setFilters({ ...emptyFilters(), assignee: ['me'] }) },
@@ -270,12 +303,12 @@
 
 {#if openKey && meta.status === 'ready'}
   <aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {openKey}">
-    <IssueDetail issueKey={openKey} mode="panel" headingId="panel-title" onclose={closePanel} />
+    <IssueDetail issueKey={openKey} mode="panel" headingId="panel-title" onclose={closePanel} onready={onPanelReady} />
   </aside>
 {/if}
 
 {#if selectedKeys.length && meta.canEdit}
-  <BulkBar keys={selectedKeys} {meta} onclear={() => (selected = new Set())} />
+  <BulkBar bind:this={bulkBar} keys={selectedKeys} {meta} onclear={() => (selected = new Set())} />
 {/if}
 </div>
 

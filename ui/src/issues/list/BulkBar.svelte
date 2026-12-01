@@ -13,6 +13,13 @@
   let { keys, meta, onclear } = $props();
 
   let busy = $state(false);
+  /** @type {Record<string, any>} */ const pickers = $state({});
+
+  /** Open a field picker for the whole selection (shortcuts s, a, p, l). */
+  export function show(field) {
+    if (field === 'assignee') loadPeople();
+    pickers[field]?.show();
+  }
 
   async function apply(field, value) {
     if (busy) return;
@@ -35,19 +42,20 @@
 <div class="bulk" role="toolbar" aria-label="Bulk actions for {keys.length} selected issues">
   <span class="count" aria-live="polite"><strong>{keys.length}</strong> selected</span>
   <span class="sep" aria-hidden="true"></span>
-  <PickButton variant="button" label="Set status of selected" items={statusItems(meta.statuses)} disabled={busy} onselect={(v) => apply('status', v)}>
+  <PickButton bind:this={pickers.status} variant="button" label="Set status of selected" items={statusItems(meta.statuses)} disabled={busy} onselect={(v) => apply('status', v)}>
     <Icon name="layers" size={15} />Status
   </PickButton>
-  <PickButton variant="button" label="Assign selected" items={assigneeItems(meta, session.user)} disabled={busy} onopen={loadPeople} onselect={(v) => apply('assignee', v)}>
+  <PickButton bind:this={pickers.assignee} variant="button" label="Assign selected" items={assigneeItems(meta, session.user)} disabled={busy} onopen={loadPeople} onselect={(v) => apply('assignee', v)}>
     <Icon name="user" size={15} />Assignee
   </PickButton>
-  <PickButton variant="button" label="Set priority of selected" items={priorityItems()} disabled={busy} onselect={(v) => apply('priority', v)}>
+  <PickButton bind:this={pickers.priority} variant="button" label="Set priority of selected" items={priorityItems()} disabled={busy} onselect={(v) => apply('priority', v)}>
     <Icon name="priority-high" size={15} />Priority
   </PickButton>
   <PickButton variant="button" label="Set type of selected" items={typeItems(meta.types)} disabled={busy} onselect={(v) => apply('type', v)}>
     <Icon name="ticket" size={15} />Type
   </PickButton>
   <PickButton
+    bind:this={pickers.labels}
     variant="button"
     label="Add labels to selected"
     multi

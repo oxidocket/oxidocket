@@ -21,7 +21,7 @@ export function defaultMapEvent(ev) {
   const d = ev.data ?? {};
   const fields = (d.fields ?? []).filter((f) => f !== 'rank' || d.rank_scope === 'project');
   if (!fields.length) return null;
-  return { kind: 'issue.updated', topic: ev.topic, data: { ...d, id: d.id ?? d.issue_id, fields } };
+  return { ...ev, kind: 'issue.updated', data: { ...d, id: d.id ?? d.issue_id, fields } };
 }
 
 /**
@@ -169,7 +169,7 @@ export function createIssueList(opts) {
     await Promise.all(
       batch.map(async (info) => {
         try {
-          const view = await store.refresh(info.key ?? info.id);
+          const view = await store.refresh(info.key ?? info.id, { since: info.since });
           if (!destroyed && view) place(view, info);
         } catch (e) {
           if (e?.status === 404) store.remove(info.id);
@@ -179,7 +179,7 @@ export function createIssueList(opts) {
     changed();
   }
 
-  function enqueue(data, kind) {
+  function enqueue(data, kind, receivedAt) {
     const id = data?.id;
     if (!id) return;
     const prev = queue.get(id);
@@ -189,6 +189,8 @@ export function createIssueList(opts) {
       kind: prev?.kind === 'issue.created' ? prev.kind : kind,
       actorId: data.actor_id ?? prev?.actorId,
       fields: [...new Set([...(prev?.fields ?? []), ...(data.fields ?? [])])],
+      // The fetch must start after the latest change it covers.
+      since: Math.max(prev?.since ?? 0, receivedAt ?? Date.now()),
     });
     if (!flushTimer) flushTimer = timers.setTimeout(flush, flushMs);
   }
@@ -212,7 +214,7 @@ export function createIssueList(opts) {
         return load({ keep: items.length });
       case 'issue.created':
       case 'issue.updated':
-        return enqueue(d, ev.kind);
+        return enqueue(d, ev.kind, ev.receivedAt);
       case 'issue.deleted':
         if (d?.id) store.remove(d.id);
         if (d?.actor_id && d.actor_id !== me) onActivity({ issue: { id: d.id, key: d.key }, actorId: d.actor_id, kind: ev.kind, fields: [] });
@@ -224,7 +226,7 @@ export function createIssueList(opts) {
           if (filters.order === 'rank') resort();
           return changed();
         }
-        return enqueue(d, 'issue.updated');
+        return enqueue(d, 'issue.updated', ev.receivedAt);
       case 'issues.reranked':
         if (!Array.isArray(d?.ranks)) return load({ keep: items.length });
         for (const r of d.ranks) store.merge(r.id, { rank: r.rank });

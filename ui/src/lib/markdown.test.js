@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { renderMarkdown } from './markdown.js';
+import { capNesting, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
@@ -113,5 +113,34 @@ describe('renderMarkdown XSS', () => {
   it('escapes attribute breakouts in titles and alt text', () => {
     const f = dom('[x](https://a.b "\\" onmouseover=\\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
     expect(attrsEverywhere(f).some((a) => a.startsWith('on'))).toBe(false);
+  });
+});
+
+describe('hostile structure', () => {
+  it('renders absurdly deep nesting without blowing the stack', () => {
+    for (const md of ['> '.repeat(3000) + 'deep quote', '- '.repeat(5000) + 'deep list', '  '.repeat(4000) + '- indented']) {
+      const started = Date.now();
+      const out = renderMarkdown(md);
+      expect(out).toContain('deep'.slice(0, 2));
+      expect(Date.now() - started).toBeLessThan(2000);
+    }
+  });
+
+  it('caps nesting markers and indentation but keeps the text', () => {
+    expect(capNesting('> '.repeat(100) + 'x')).toBe('> '.repeat(16) + 'x');
+    expect(capNesting('- '.repeat(100) + 'x')).toBe('- '.repeat(16) + 'x');
+    expect(capNesting(' '.repeat(500) + 'x')).toBe(' '.repeat(64) + 'x');
+    expect(capNesting('> - nested\n    code')).toBe('> - nested\n    code');
+  });
+
+  it('falls back to escaped text when the parser fails', () => {
+    const out = renderSafely('<b>hi</b> & bye', () => {
+      throw new RangeError('Maximum call stack size exceeded');
+    });
+    expect(out).toBe('<pre class="markdown-fallback">&lt;b&gt;hi&lt;/b&gt; &amp; bye</pre>');
+  });
+
+  it('drops bidi override controls that can disguise text', () => {
+    expect(renderMarkdown('safe \u202Eevil\u202C text \u2066x\u2069')).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
   });
 });

@@ -10,15 +10,16 @@
 // Framework-free: Svelte screens subscribe and copy views into their state.
 
 /**
- * @param {{ api: { get: Function, patch: Function } }} deps
+ * @param {{ api: { get: Function, patch: Function }, now?: () => number }} deps
  */
-export function createIssueStore({ api }) {
+export function createIssueStore({ api, now = () => Date.now() }) {
   /** @type {Map<string, { server: any, pending: Array<{ id: number, patch: any }> }>} */
   const entries = new Map();
   /** key -> id */
   const keys = new Map();
   const listeners = new Set();
-  const inflight = new Map();
+  /** key -> the latest fetch: when it started and its promise */
+  const fetches = new Map();
   let seq = 0;
 
   const idOf = (ref) => (entries.has(ref) ? ref : keys.get(String(ref).toUpperCase()));
@@ -69,19 +70,25 @@ export function createIssueStore({ api }) {
     for (const fn of listeners) fn(id, null);
   }
 
-  /** Fetch the full issue (coalesced per key). */
-  function refresh(ref) {
-    const k = String(ref);
-    if (!inflight.has(k)) {
-      inflight.set(
-        k,
-        api
-          .get(`/issues/${encodeURIComponent(k)}`)
-          .then(put)
-          .finally(() => inflight.delete(k)),
-      );
-    }
-    return inflight.get(k);
+  /**
+   * Fetch the full issue. Callers reacting to a live event pass `since`: the
+   * time the event arrived. A fetch that started at or after it already
+   * includes the change and is shared (so the list and the open issue cost
+   * one GET); an older one may not, so a new fetch starts. Without `since`,
+   * a fetch in flight is joined.
+   * @param {string} ref @param {{ since?: number }} [opts]
+   */
+  function refresh(ref, { since } = {}) {
+    const k = String(ref).toUpperCase();
+    const last = fetches.get(k);
+    if (last && (since === undefined ? last.inflight : last.started >= since)) return last.promise;
+    const f = { started: now(), inflight: true, promise: null };
+    f.promise = api
+      .get(`/issues/${encodeURIComponent(ref)}`)
+      .then(put)
+      .finally(() => (f.inflight = false));
+    fetches.set(k, f);
+    return f.promise;
   }
 
   /**

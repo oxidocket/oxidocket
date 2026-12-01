@@ -8,7 +8,9 @@
   import Skeleton from '../../components/Skeleton.svelte';
   import Markdown from '../Markdown.svelte';
   import MarkdownEditor from '../MarkdownEditor.svelte';
+  import { untrack } from 'svelte';
   import { api } from '../../lib/api.js';
+  import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
   import { errorText } from '../../state/issues.svelte.js';
@@ -20,29 +22,50 @@
 
   let items = $state.raw(null);
   let show = $state('all');
+  const key = $derived(issue.key);
+  // Unsaved comments survive reloads and lost sessions (lib/drafts.js).
   let draft = $state('');
+  /** The issue `draft` belongs to: switching issues (j/k) loads its own draft. */
+  let draftFor = $state(null);
+  $effect(() => {
+    const k = key;
+    untrack(() => {
+      draft = loadDraft(k, 'comment') ?? '';
+      draftFor = k;
+    });
+  });
   let posting = $state(false);
   let editing = $state(null);
   let editText = $state('');
   let saving = $state(false);
   /** @type {HTMLElement} */ let composer = $state();
 
-  const base = $derived(`/issues/${encodeURIComponent(issue.key)}`);
+  const base = $derived(`/issues/${encodeURIComponent(key)}`);
   const visible = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
   const commentCount = $derived((items ?? []).filter((a) => a.kind === 'comment').length);
   const canModerate = (a) => a.actor?.id === session.user?.id || meta.isAdmin;
 
-  async function load() {
+  let loadSeq = 0;
+  async function load(path) {
+    const mine = ++loadSeq;
     try {
-      items = await api.list(`${base}/activity?limit=200`);
+      const list = await api.list(`${path}/activity?limit=200`);
+      if (mine === loadSeq) items = list;
     } catch {
       items ??= [];
     }
   }
+  // Once per change: `rev` bumps on live events, `base` only if the key changes.
   $effect(() => {
     rev;
-    issue.key;
-    load();
+    load(base);
+  });
+
+  $effect(() => {
+    if (draftFor) saveDraft(draftFor, 'comment', draft);
+  });
+  $effect(() => {
+    if (editing) saveDraft(key, `comment-${editing}`, editText);
   });
 
   export function focusComposer() {
@@ -55,6 +78,7 @@
     try {
       const c = await api.post(`${base}/comments`, { body: text });
       draft = '';
+      clearDraft(key, 'comment');
       items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
     } catch (e) {
       toast.error(`Your comment wasn't posted: ${errorText(e)}`);
@@ -64,8 +88,13 @@
   }
 
   function startEdit(a) {
+    editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
     editing = a.id;
-    editText = a.body;
+  }
+
+  function stopEdit(id) {
+    clearDraft(key, `comment-${id}`);
+    editing = null;
   }
 
   async function saveEdit(a, text) {
@@ -73,7 +102,7 @@
     saving = true;
     const before = items;
     items = items.map((x) => (x.id === a.id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
-    editing = null;
+    stopEdit(a.id);
     try {
       await api.patch(`${base}/comments/${a.id}`, { body: text });
     } catch (e) {
@@ -134,7 +163,7 @@
                 {/if}
               </div>
               {#if editing === a.id}
-                <MarkdownEditor bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => (editing = null)} minRows={3} />
+                <MarkdownEditor bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
                 <Markdown source={a.body} compact />
               {/if}

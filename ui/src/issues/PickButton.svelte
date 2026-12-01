@@ -6,7 +6,7 @@
 
   /** @type {{ label: string, items: any[], value?: any, multi?: boolean, disabled?: boolean, create?: any,
    *           onselect: (v: any) => void, children: import('svelte').Snippet, variant?: 'field'|'chip'|'cell'|'button',
-   *           width?: number, placeholder?: string, emptyText?: string, onopen?: () => void, onquery?: (q: string) => void, localFilter?: boolean, describedby?: string }} */
+   *           width?: number, placeholder?: string, emptyText?: string, onopen?: () => void, onquery?: (q: string) => void, localFilter?: boolean, live?: boolean, describedby?: string }} */
   let {
     label,
     items,
@@ -23,6 +23,7 @@
     onopen,
     onquery,
     localFilter = true,
+    live = false,
     describedby,
   } = $props();
 
@@ -53,7 +54,7 @@
 >
   {@render children()}
 </button>
-<Picker bind:open anchor={btn} {label} {items} {value} {multi} {create} {onselect} {width} {placeholder} {emptyText} {onquery} {localFilter} />
+<Picker bind:open anchor={btn} {label} {items} {value} {multi} {create} {onselect} {width} {placeholder} {emptyText} {onquery} {localFilter} {live} />
 
 <style>
   .pick {

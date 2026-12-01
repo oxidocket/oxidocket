@@ -35,8 +35,8 @@ function fakeServer() {
       send(event, data) {
         controller.enqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       },
-      event(topic, kind, data) {
-        this.send(kind, { topic, kind, data });
+      event(topic, kind, data, id) {
+        this.send(kind, { id, topic, kind, data });
       },
       end() {
         controller.close();
@@ -92,7 +92,7 @@ describe('createLive', () => {
     c.event('issue:i1', 'issue.updated', { id: 'i1', fields: ['status'] });
     await flush();
     expect(live.status).toBe('live');
-    expect(a).toHaveBeenCalledWith({ topic: 'project:p1', kind: 'issue.updated', data: { id: 'i1', fields: ['status'] } });
+    expect(a).toHaveBeenCalledWith(expect.objectContaining({ id: null, topic: 'project:p1', kind: 'issue.updated', data: { id: 'i1', fields: ['status'] } }));
     expect(a).toHaveBeenCalledTimes(1);
     expect(b).toHaveBeenCalledTimes(1);
   });
@@ -103,10 +103,26 @@ describe('createLive', () => {
     await flush();
     const c = srv.last();
     c.send('ready', {});
-    c.event('issue:i1', 'comment.created', { id: 'c1' });
-    c.event('project:p1', 'comment.created', { id: 'c1' });
+    c.event('issue:i1', 'comment.created', { id: 'c1' }, 'ev-1');
+    c.event('project:p1', 'comment.created', { id: 'c1' }, 'ev-1');
     await flush();
     expect(h).toHaveBeenCalledTimes(1);
+    expect(h.mock.calls[0][0].id).toBe('ev-1');
+  });
+
+  it('delivers two identical changes in a row: they are different events', async () => {
+    const h = vi.fn();
+    live.subscribe(['project:p1'], h);
+    await flush();
+    const c = srv.last();
+    c.send('ready', {});
+    const change = { id: 'i1', key: 'OXI-1', fields: ['priority'], actor_id: 'ada' };
+    c.event('project:p1', 'issue.updated', change, 'ev-1');
+    c.event('project:p1', 'issue.updated', change, 'ev-2');
+    c.event('project:p1', 'issue.updated', change);
+    c.event('project:p1', 'issue.updated', change);
+    await flush();
+    expect(h).toHaveBeenCalledTimes(4);
   });
 
   it('switches topics without a gap: the old stream closes only when the new one is ready', async () => {

@@ -4,10 +4,10 @@
   // It renders where it is declared, so inside a modal dialog it stays
   // interactive; it is lifted into the top layer as a popover so ancestors'
   // overflow and transforms never clip it.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Icon from '../components/Icon.svelte';
   import Avatar from '../components/Avatar.svelte';
-  import { rank } from '../lib/fuzzy.js';
+  import { rankOptions } from '../lib/pickerRank.js';
   import { place, viewport } from '../lib/position.js';
 
   let uid = $props.id();
@@ -18,7 +18,7 @@
    * @type {{ open?: boolean, anchor?: HTMLElement|null, label: string, items: PickerItem[], value?: any,
    *          multi?: boolean, placeholder?: string, emptyText?: string, width?: number,
    *          create?: (text: string) => PickerItem|null, onselect: (v: any) => void, onclose?: () => void,
-   *          onquery?: (q: string) => void, localFilter?: boolean }}
+   *          onquery?: (q: string) => void, localFilter?: boolean, live?: boolean }}
    */
   let {
     open = $bindable(false),
@@ -36,6 +36,8 @@
     onquery,
     /** false when `items` are already server search results for the query. */
     localFilter = true,
+    /** Multi-select: report every toggle at once (filters) instead of on close. */
+    live = false,
   } = $props();
 
   let query = $state('');
@@ -51,7 +53,7 @@
   const selected = $derived(new Set(multi ? picked : [value]));
   const results = $derived.by(() => {
     const q = query.trim();
-    const list = q && localFilter ? rank(q, items, (i) => i.label, (i) => [i.keywords, i.hint].filter(Boolean).join(' ')).map((r) => r.item) : items;
+    const list = q && localFilter ? rankOptions(q, items) : items;
     const extra = q && create ? create(q) : null;
     return extra && !items.some((i) => i.label.toLowerCase() === q.toLowerCase()) ? [...list, { ...extra, created: true }] : list;
   });
@@ -60,7 +62,8 @@
     if (!open) return;
     returnTo = document.activeElement;
     query = '';
-    picked = multi ? [...(value ?? [])] : [];
+    // Only opening resets the choice; value updates while open (live mode) must not.
+    picked = multi ? [...(untrack(() => value) ?? [])] : [];
     placed = false;
     tick().then(async () => {
       pop?.showPopover?.();
@@ -73,9 +76,11 @@
     });
   });
 
+  // A new query starts from the best match, never from a stale position.
   $effect(() => {
     query;
-    onquery?.(query);
+    active = 0;
+    untrack(() => onquery?.(query));
   });
 
   $effect(() => {
@@ -95,7 +100,7 @@
 
   function close(restore = true) {
     if (!open) return;
-    if (multi && JSON.stringify(picked) !== JSON.stringify(value ?? [])) onselect([...picked]);
+    if (multi && !live && JSON.stringify(picked) !== JSON.stringify(value ?? [])) onselect([...picked]);
     open = false;
     onclose?.();
     if (restore && returnTo?.isConnected) returnTo.focus({ preventScroll: true });
@@ -105,6 +110,7 @@
     if (!item || item.disabled) return;
     if (multi) {
       picked = picked.includes(item.id) ? picked.filter((x) => x !== item.id) : [...picked, item.id];
+      if (live) onselect([...picked]);
       if (item.created) query = '';
       return;
     }
@@ -123,6 +129,8 @@
       else choose(results[active]);
     } else if (e.key === 'Escape') close();
     else if (e.key === 'Tab') return close(false);
+    // 1-9 choose by position while nothing is typed.
+    else if (/^[1-9]$/.test(e.key) && !query && !e.metaKey && !e.ctrlKey && !e.altKey) choose(results[Number(e.key) - 1]);
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -175,6 +183,7 @@
           aria-selected={selected.has(item.id)}
           aria-disabled={item.disabled || undefined}
           onpointermove={() => (active = i)}
+          onmousedown={(e) => e.preventDefault()}
           onclick={() => choose(item)}
           onkeydown={() => {}}
         >

@@ -10,6 +10,7 @@
 // Render the output only through components/Markdown.svelte.
 import { Marked } from 'marked';
 import createDOMPurify from 'dompurify';
+import { stripBidi } from './text.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
@@ -70,13 +71,53 @@ function purifier() {
   return purify;
 }
 
+// Deep nesting (thousands of `> ` or `- `) would overflow the parser's stack.
+// No real text nests deeper than this, so extra levels are flattened.
+const MAX_DEPTH = 16;
+const MAX_INDENT = 64;
+const MARKER = /^(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*/;
+
+/** Limit each line's leading quote/list markers and indentation, keeping its text. */
+export function capNesting(source) {
+  return source
+    .split('\n')
+    .map((line) => {
+      let ws = /^[ \t]*/.exec(line)[0];
+      let rest = line.slice(ws.length);
+      if (ws.length > MAX_INDENT) ws = ws.slice(0, MAX_INDENT);
+      let kept = '';
+      let depth = 0;
+      let m;
+      while ((m = MARKER.exec(rest))) {
+        if (depth++ < MAX_DEPTH) kept += m[0];
+        rest = rest.slice(m[0].length);
+      }
+      return ws + kept + rest;
+    })
+    .join('\n');
+}
+
+/** Run a renderer, falling back to the escaped source if it fails. */
+export function renderSafely(source, render) {
+  try {
+    return render(source);
+  } catch (e) {
+    console.warn('Markdown could not be rendered; showing it as text.', e);
+    return `<pre class="markdown-fallback">${escape(source)}</pre>`;
+  }
+}
+
 /**
- * Markdown to sanitised HTML.
+ * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
  */
 export function renderMarkdown(source) {
   if (!source) return '';
-  const raw = marked.parse(String(source));
+  return renderSafely(stripBidi(capNesting(String(source))), sanitizeMarkdown);
+}
+
+function sanitizeMarkdown(source) {
+  const raw = marked.parse(source);
   return purifier().sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: [...ALLOWED_ATTR, 'target', 'rel', 'loading', 'referrerpolicy'],

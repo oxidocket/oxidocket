@@ -18,11 +18,13 @@
   const childType = $derived([...meta.types].filter((t) => t.level < level).sort((a, b) => b.level - a.level)[0]);
   const done = $derived(children?.filter((c) => c.status.category === 'done').length ?? 0);
 
+  const path = $derived(`/projects/${encodeURIComponent(meta.key)}/issues?parent=${encodeURIComponent(issue.key)}&limit=200`);
+  const parentId = $derived(issue.id);
   $effect(() => {
     rev;
     const ctrl = new AbortController();
     api
-      .get(`/projects/${encodeURIComponent(meta.key)}/issues?parent=${encodeURIComponent(issue.key)}&limit=200`, { signal: ctrl.signal })
+      .get(path, { signal: ctrl.signal })
       .then((page) => (children = issueStore.putMany(page.items)))
       .catch((e) => e.name !== 'AbortError' && (children = []));
     return () => ctrl.abort();
@@ -34,7 +36,7 @@
   $effect(() =>
     issueStore.subscribe((id, view) => {
       if (!children) return;
-      const mine = view?.parent?.id === issue.id;
+      const mine = view?.parent?.id === parentId;
       const known = children.some((c) => c.id === id);
       if (mine) children = known ? children.map((c) => (c.id === id ? view : c)) : [...children, view];
       else if (known) children = children.filter((c) => c.id !== id);

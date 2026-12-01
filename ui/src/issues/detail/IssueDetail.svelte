@@ -18,7 +18,10 @@
   import SubIssues from './SubIssues.svelte';
   import Links from './Links.svelte';
   import Timeline from './Timeline.svelte';
+  import { untrack } from 'svelte';
   import { api } from '../../lib/api.js';
+  import { createAnnouncer } from '../../lib/announce.js';
+  import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS } from '../../lib/issueKeys.js';
@@ -31,13 +34,15 @@
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
-  /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, headingId?: string }} */
-  let { issueKey, mode = 'page', onclose, headingId = 'issue-title' } = $props();
+  /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
+  let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
 
   let issue = $state.raw(null);
-  /** @type {'loading'|'ready'|'missing'|'deleted'|'error'} */
+  /** @type {'loading'|'ready'|'missing'|'deleted'|'noaccess'|'error'} */
   let status = $state('loading');
   let error = $state('');
+  /** Who deleted it, when we know. */
+  let deletedBy = $state('');
   let revs = $state({ activity: 0, links: 0, watchers: 0, subs: 0 });
   let flashed = $state(new Set());
   let announce = $state('');
@@ -46,6 +51,12 @@
   let editingDesc = $state(false);
   let descDraft = $state('');
   let savingDesc = $state(false);
+  /** The version the description edit started from (for the stale-edit check). */
+  let descBase = $state('');
+  let descRestored = $state(false);
+  /** Someone else changed the description while you were editing it. */
+  let conflict = $state(null);
+  let showTheirs = $state(false);
   let confirmDelete = $state(false);
   let deleting = $state(false);
   /** @type {any} */ let fields = $state();
@@ -55,21 +66,28 @@
   const meta = $derived(projectMeta(projectKey));
   const canEdit = $derived(meta.canEdit);
   const canDelete = $derived(canEdit && (meta.isAdmin || issue?.reporter?.id === session.user?.id));
+  // Primitives, so effects re-run only when these change, not on every edit.
+  const issueId = $derived(issue?.id ?? null);
+  const liveKey = $derived(issue?.key ?? null);
+  const projectId = $derived(meta.project?.id ?? null);
+  const announcer = createAnnouncer({ set: (t) => (announce = t) });
 
   // Load (and reload when the key changes, e.g. j/k in the panel).
   $effect(() => {
     const key = issueKey;
-    const cached = issueStore.get(key);
+    const cached = untrack(() => issueStore.get(key));
     issue = cached ?? null;
     status = cached ? 'ready' : 'loading';
     editingSummary = editingDesc = false;
-    meta.load();
+    conflict = null;
+    untrack(() => meta.load());
     issueStore
       .refresh(key)
       .then((i) => {
         if (key !== issueKey) return;
         issue = i;
         status = 'ready';
+        onready?.();
       })
       .catch((e) => {
         if (key !== issueKey) return;
@@ -79,18 +97,20 @@
   });
 
   $effect(() => meta.follow());
+  $effect(() => () => announcer.dispose());
 
   // Edits made anywhere (list, other tabs via SSE) show here.
   $effect(() =>
     issueStore.subscribe((id, view) => {
-      if (id !== issue?.id) return;
-      if (view) issue = view;
+      if (id === untrack(() => issueId) && view) issue = view;
     }),
   );
 
   $effect(() => {
     issueUi.contextProject = projectKey;
-    if (mode === 'page' && issue) page.title = `${issue.key} ${issue.summary}`;
+  });
+  $effect(() => {
+    if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
   });
 
   const bump = (...names) => {
@@ -109,36 +129,55 @@
     return u ? u.display_name || u.username : 'Someone';
   };
 
-  /** The issue is gone: show that, and stop following its topic. */
-  function gone(why) {
+  /** The issue is gone: show that, and stop following it. */
+  function gone(why, actorId = null) {
     status = why;
+    deletedBy = actorId && actorId !== session.user?.id ? who(actorId) : actorId ? 'You' : '';
     if (issue) issueStore.remove(issue.id);
     issue = null;
   }
 
-  // Live updates for this issue.
+  /** Does a project event concern this issue? */
+  function about(ev, id) {
+    const d = ev.data ?? {};
+    if (/^(comment|link|watcher)\./.test(ev.kind)) return d.issue_id === id;
+    if (ev.kind.startsWith('issue.') || ev.kind === 'board.card_moved') return (d.id ?? d.issue_id) === id;
+    return false;
+  }
+
+  // Live updates. The project topic carries every change to its issues, so
+  // a deletion arrives with who did it (an issue topic would just be revoked).
   $effect(() => {
-    const id = issue?.id;
-    const key = issue?.key;
-    if (!id) return;
-    return live.subscribe([`issue:${id}`], (ev) => {
+    const id = issueId;
+    const key = liveKey;
+    const pid = projectId;
+    if (!id || !pid) return;
+    return live.subscribe([`project:${pid}`], (ev) => {
+      if (ev.kind === 'resync') {
+        issueStore.refresh(key).catch(() => {});
+        return bump('activity', 'links', 'watchers', 'subs');
+      }
+      if (ev.kind === 'revoked') return revalidate(key);
+      if (!about(ev, id)) return;
       const d = ev.data ?? {};
       const other = d.actor_id && d.actor_id !== session.user?.id;
       switch (ev.kind) {
         case 'issue.updated':
-          issueStore.refresh(key).catch(() => {});
+        case 'board.card_moved':
+          issueStore.refresh(key, { since: ev.receivedAt }).catch(() => {});
           bump('activity');
           if (d.fields?.includes('parent') || d.fields?.includes('type')) bump('subs');
           if (other) {
             flash(d.fields ?? []);
-            announce = `${who(d.actor_id)} changed ${fieldsPhrase(d.fields)} of ${key}`;
+            announcer.say(`${who(d.actor_id)} changed ${fieldsPhrase(d.fields)} of ${key}`, who(d.actor_id));
+            if (editingDesc && d.fields?.includes('description')) conflict = { by: who(d.actor_id) };
           }
           break;
         case 'comment.created':
         case 'comment.updated':
         case 'comment.deleted':
           bump('activity');
-          if (other && ev.kind === 'comment.created') announce = `${who(d.actor_id)} commented on ${key}`;
+          if (other && ev.kind === 'comment.created') announcer.say(`${who(d.actor_id)} commented on ${key}`, who(d.actor_id));
           break;
         case 'link.created':
         case 'link.deleted':
@@ -149,20 +188,21 @@
           bump('watchers');
           break;
         case 'issue.deleted':
-          gone('deleted');
-          break;
-        case 'resync':
-          issueStore.refresh(key).catch(() => {});
-          bump('activity', 'links', 'watchers', 'subs');
-          break;
-        case 'revoked':
-          // The stream stopped: still visible? (Deleting an issue revokes its topic.)
-          issueStore.refresh(key).catch((e) => e?.status === 404 && gone('deleted'));
+          gone('deleted', d.actor_id);
           break;
         default:
       }
     });
   });
+
+  /** The stream stopped (access changed): is the issue still there for us? */
+  function revalidate(key) {
+    issueStore.refresh(key).catch(async (e) => {
+      if (e?.status !== 404) return;
+      await meta.load({ force: true });
+      gone(meta.status === 'missing' ? 'noaccess' : 'deleted');
+    });
+  }
 
   // Shortcuts act on this issue (they override the list's while it's open).
   $effect(() => {
@@ -175,8 +215,8 @@
       field('issue-priority', 'Change priority', ISSUE_KEYS.priority, 'priority'),
       field('issue-labels', 'Change labels', ISSUE_KEYS.labels, 'labels'),
       { id: 'issue-assign-me', title: 'Assign to me', group, keys: ISSUE_KEYS.assignMe, icon: 'user', palette: !!canEdit, run: () => canEdit && fields?.assignToMe() },
-      { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', run: () => timeline?.focusComposer() },
-      { id: 'issue-copy-link', title: `Copy link to ${issue?.key}`, group, icon: 'link', run: copyLink },
+      { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', palette: !!canEdit, run: () => timeline?.focusComposer() },
+      { id: 'issue-copy-link', title: `Copy link to ${untrack(() => liveKey)}`, group, icon: 'link', run: copyLink },
     ]);
   });
 
@@ -206,15 +246,53 @@
 
   function startDesc() {
     if (!canEdit) return;
-    descDraft = issue.description ?? '';
+    const draft = loadDraft(issue.key, 'description');
+    descRestored = draft !== null && draft !== (issue.description ?? '');
+    descDraft = draft ?? issue.description ?? '';
+    descBase = issue.updated_at;
+    conflict = null;
+    showTheirs = false;
     editingDesc = true;
+  }
+
+  // Keep the draft safe while typing (reloads, lost sessions, lost access).
+  $effect(() => {
+    if (editingDesc && liveKey) saveDraft(liveKey, 'description', descDraft);
+  });
+
+  function stopDesc() {
+    clearDraft(issue.key, 'description');
+    editingDesc = false;
+    conflict = null;
   }
 
   async function saveDesc(text) {
     savingDesc = true;
-    const ok = await editIssue(issue.key, { description: text }, { description: text });
-    savingDesc = false;
-    if (ok) editingDesc = false;
+    try {
+      await issueStore.update(issue.key, { description: text, expected_updated_at: descBase }, { description: text });
+      stopDesc();
+    } catch (e) {
+      if (e?.status === 409 && e.problem?.current) {
+        issueStore.put(e.problem.current);
+        conflict = { by: conflict?.by ?? 'Someone' };
+        showTheirs = true;
+      } else {
+        toast.error(`${issue.key} wasn't updated: ${errorText(e)}`);
+      }
+    } finally {
+      savingDesc = false;
+    }
+  }
+
+  /** Keep my text: the next save overwrites their version knowingly. */
+  function keepMine() {
+    descBase = issue.updated_at;
+    conflict = null;
+    showTheirs = false;
+  }
+
+  function takeTheirs() {
+    stopDesc();
   }
 
   function copyLink() {
@@ -255,16 +333,19 @@
       <div style="height:24px"></div>
       <Skeleton lines={5} />
     </div>
-  {:else if status === 'missing' || status === 'deleted' || status === 'error'}
+  {:else if ['deleted', 'noaccess', 'missing', 'error'].includes(status)}
+    {@const gone = {
+      deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it. Any unsaved text is kept in this tab until you close it.' },
+      noaccess: { icon: 'lock', title: 'You no longer have access to this project', body: `You were removed from ${projectKey}, or it became private. Ask a project admin if you still need it.` },
+      missing: { icon: 'search', title: `No issue ${issueKey}`, body: 'It may have been deleted or moved, or you might not have access.' },
+      error: { icon: 'alert', title: `${issueKey} didn't load`, body: error },
+    }[status]}
     <div class="pad">
-      <EmptyState
-        level={mode === 'page' ? 1 : 2}
-        icon={status === 'error' ? 'alert' : 'search'}
-        title={status === 'deleted' ? `${issueKey} was deleted` : status === 'missing' ? `No issue ${issueKey}` : `${issueKey} didn't load`}
-      >
-        {status === 'missing' ? 'It may have been deleted or moved, or you might not have access.' : status === 'deleted' ? 'Someone deleted this issue while you were looking at it.' : error}
+      <EmptyState level={mode === 'page' ? 1 : 2} icon={gone.icon} title={gone.title}>
+        {gone.body}
         {#snippet actions()}
-          <Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>
+          {#if mode === 'panel'}<Button variant="primary" onclick={() => onclose?.()}>Close</Button>{/if}
+          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
     </div>
@@ -313,7 +394,23 @@
       <div class="main">
         <section class="desc" class:flash={flashed.has('description')} aria-label="Description">
           {#if editingDesc}
-            <MarkdownEditor bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={() => (editingDesc = false)} />
+            {#if conflict}
+              <div class="conflict" role="alert">
+                <Icon name="alert" size={16} />
+                <span><strong>{conflict.by}</strong> changed this while you were editing.</span>
+                <Button size="sm" variant="ghost" onclick={() => (showTheirs = !showTheirs)}>{showTheirs ? 'Hide theirs' : 'View theirs'}</Button>
+                <Button size="sm" onclick={keepMine}>Keep mine</Button>
+              </div>
+              {#if showTheirs}
+                <div class="theirs">
+                  <Markdown source={issue.description} empty="They cleared the description." />
+                  <Button size="sm" variant="ghost" onclick={takeTheirs}>Use theirs and discard mine</Button>
+                </div>
+              {/if}
+            {:else if descRestored}
+              <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
+            {/if}
+            <MarkdownEditor bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
@@ -528,6 +625,41 @@
   .add-desc:hover {
     border-color: var(--control-border);
     color: var(--text);
+  }
+  .conflict {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-bottom: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
+    color: var(--text);
+  }
+  .conflict :global(.icon) {
+    color: var(--warn);
+  }
+  .conflict span {
+    flex: 1;
+    min-width: 200px;
+  }
+  .theirs {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+    margin-bottom: var(--space-3);
+    padding: var(--space-3);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+  }
+  .restored {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    margin-bottom: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
   }
   .readonly {
     display: flex;

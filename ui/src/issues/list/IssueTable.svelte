@@ -50,6 +50,9 @@
   // and reorders never move it onto a different issue.
   let anchorId = null;
   let lastIndex = 0;
+  // Until you first move or click, the cursor rests on the first row without
+  // being "used": the first j lands on row 1 instead of skipping it.
+  let engaged = $state(false);
 
   const canEdit = $derived(meta.canEdit);
   const start = $derived(Math.max(0, Math.floor((scrollY - top) / ROW) - OVERSCAN));
@@ -115,7 +118,8 @@
 
   export function move(delta) {
     if (!items.length) return;
-    const i = Math.max(0, Math.min(items.length - 1, active + delta));
+    const i = engaged ? Math.max(0, Math.min(items.length - 1, active + delta)) : active;
+    engaged = true;
     setActive(i);
     reveal(i);
     return items[i];
@@ -128,6 +132,7 @@
   export function toggleSelect(i = active, { range = false } = {}) {
     const issue = items[i];
     if (!issue) return;
+    engaged = true;
     const next = new Set(selected);
     if (range) {
       const anchor = Math.max(0, items.findIndex((x) => x.id === anchorId));
@@ -139,6 +144,23 @@
       anchorId = issue.id;
     }
     selected = next;
+  }
+
+  /** Shift+X: select every row from the last one you selected to the cursor. */
+  export function extendSelect() {
+    const issue = items[active];
+    if (!issue) return;
+    engaged = true;
+    const anchor = items.findIndex((x) => x.id === anchorId);
+    const next = new Set(selected);
+    const [a, b] = anchor < 0 ? [active, active] : [Math.min(anchor, active), Math.max(anchor, active)];
+    for (let k = a; k <= b; k++) next.add(items[k].id);
+    selected = next;
+  }
+
+  /** Select every loaded issue, or clear if they all are. */
+  export function selectAll() {
+    selected = items.length && items.every((i) => selected.has(i.id)) ? new Set() : new Set(items.map((i) => i.id));
   }
 
   // ---- the shared inline picker
@@ -189,6 +211,7 @@
 
   function onRowClick(e, i, issue) {
     setActive(i);
+    engaged = true;
     if (e.target.closest('button, input, a[data-native]')) return;
     if (e.shiftKey) return toggleSelect(i, { range: true });
     if (e.metaKey || e.ctrlKey) {
@@ -212,10 +235,10 @@
   role="grid"
   tabindex="0"
   aria-label={label}
-  aria-rowcount={items.length + 1}
+  aria-rowcount={hasMore ? -1 : items.length + 1}
   aria-colcount="8"
   aria-multiselectable="true"
-  aria-activedescendant={activeIssue ? `row-${activeIssue.id}` : undefined}
+  aria-activedescendant={engaged && activeIssue && active >= start && active < end ? `row-${activeIssue.id}` : undefined}
   onkeydown={onGridKey}
 >
   <div class="row head" role="row" aria-rowindex="1">
@@ -238,7 +261,7 @@
           id="row-{issue.id}"
           data-id={issue.id}
           class="row"
-          class:active={i === active}
+          class:active={engaged && i === active}
           class:open={issue.key === openKey}
           class:selected={selected.has(issue.id)}
           class:stale={outOfFilter.has(issue.id)}
@@ -302,7 +325,7 @@
 </div>
 
 {#if hasMore}
-  <div class="more">
+  <div class="load-more">
     {#if loadingMore}<Spinner label="Loading more issues" />{:else}<Button size="sm" variant="ghost" onclick={() => onloadmore?.()}>Load more issues</Button>{/if}
   </div>
 {/if}
@@ -507,7 +530,7 @@
     display: grid;
     place-items: center;
   }
-  .more {
+  .load-more {
     display: grid;
     place-items: center;
     padding: var(--space-4);

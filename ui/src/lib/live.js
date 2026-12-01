@@ -14,9 +14,10 @@
 // It reads the stream with fetch rather than EventSource: every server event
 // is named, cookies and the 401 status are visible, and it is testable.
 //
-// Consumers receive `{ topic, kind, data }`, or a lifecycle event
-// `{ kind: 'resync' | 'revoked' }`. Events published on both an issue's and
-// its project's topics reach a consumer following both only once.
+// Consumers receive `{ id, topic, kind, data, receivedAt }`, or a lifecycle event
+// `{ kind: 'resync' | 'revoked' }`. One change published on several topics
+// shares its `id`, so a consumer following both an issue and its project
+// sees it once; separate changes always arrive, even if identical.
 
 /** Incremental SSE parser: feed text chunks, get complete `{ event, data }` messages. */
 export function sseParser() {
@@ -71,7 +72,7 @@ export function createLive(opts = {}) {
     debounce = 25,
   } = opts;
 
-  /** @type {Set<{ topics: Set<string>, handler: (e: any) => void, seen: Map<string, number> }>} */
+  /** @type {Set<{ topics: Set<string>, handler: (e: any) => void, seen: Map<string, number> }>} seen: event id -> time */
   const subs = new Set();
   let status = 'idle';
   let current = null; // { ctrl, topics: string }
@@ -93,11 +94,12 @@ export function createLive(opts = {}) {
   function deliver(sub, ev) {
     if (ev.topic !== undefined) {
       if (!sub.topics.has(ev.topic)) return;
-      const sig = `${ev.kind}|${JSON.stringify(ev.data)}`;
-      const t = now();
-      for (const [k, at] of sub.seen) if (t - at > DEDUPE_MS) sub.seen.delete(k);
-      if (sub.seen.has(sig)) return;
-      sub.seen.set(sig, t);
+      if (ev.id) {
+        const t = now();
+        for (const [k, at] of sub.seen) if (t - at > DEDUPE_MS) sub.seen.delete(k);
+        if (sub.seen.has(ev.id)) return;
+        sub.seen.set(ev.id, t);
+      }
     }
     try {
       sub.handler(ev);
@@ -151,7 +153,7 @@ export function createLive(opts = {}) {
       return broadcast({ kind: 'revoked', data: safeJson(data) });
     }
     const ev = safeJson(data);
-    if (ev && typeof ev.topic === 'string') broadcast({ topic: ev.topic, kind: ev.kind ?? event, data: ev.data ?? null });
+    if (ev && typeof ev.topic === 'string') broadcast({ id: ev.id ?? null, topic: ev.topic, kind: ev.kind ?? event, data: ev.data ?? null, receivedAt: now() });
   }
 
   function stop(conn, why) {

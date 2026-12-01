@@ -9,6 +9,7 @@
   import TypeIcon from '../TypeIcon.svelte';
   import PriorityIcon from '../PriorityIcon.svelte';
   import Watchers from './Watchers.svelte';
+  import DatePicker from '../DatePicker.svelte';
   import { statusItems, typeItems, priorityItems, labelItems, validLabel } from '../pickerItems.js';
   import { editIssue, issueStore, priorityOf } from '../../state/issues.svelte.js';
   import { assigneeItems, loadPeople } from '../../state/people.svelte.js';
@@ -40,15 +41,29 @@
   const setPriority = (p) => setField(meta, issue, 'priority', p);
   const setLabels = (labels) => setField(meta, issue, 'labels', labels);
 
-  function setEstimate(raw) {
+  let estimateError = $state('');
+  /** Story points as typed: empty clears; 0-100000 in steps you choose. */
+  function setEstimate(input) {
+    const raw = input.value.trim().replace(',', '.');
     const v = raw === '' ? null : Number(raw);
-    if (v === issue.estimate || (v !== null && Number.isNaN(v))) return;
-    editIssue(issue.key, { estimate: v }, { estimate: v });
+    if (v !== null && (!Number.isFinite(v) || v < 0 || v > 100000)) {
+      estimateError = 'Use a number from 0 to 100000.';
+      return;
+    }
+    estimateError = '';
+    input.value = v ?? '';
+    if (v !== issue.estimate) editIssue(issue.key, { estimate: v }, { estimate: v });
   }
-  function setDue(v) {
-    const d = v || null;
-    if (d !== issue.due_date) editIssue(issue.key, { due_date: d }, { due_date: d });
+  function onEstimateKey(e) {
+    if (e.key === 'Enter') e.currentTarget.blur();
+    else if (e.key === 'Escape') {
+      e.stopPropagation();
+      e.currentTarget.value = issue.estimate ?? '';
+      estimateError = '';
+      e.currentTarget.blur();
+    }
   }
+  const setDue = (d) => editIssue(issue.key, { due_date: d }, { due_date: d });
   function setParent(key) {
     const p = parentOptions.find((o) => o.id === key);
     editIssue(issue.key, { parent: key }, { parent: key ? { id: p?.issueId ?? '', key, summary: p?.label ?? '' } : null });
@@ -101,7 +116,7 @@
         {#if issue.assignee}<Avatar user={issue.assignee} size={22} decorative /><span class="name">{issue.assignee.display_name || issue.assignee.username}</span>{:else}<span class="none">Unassigned</span>{/if}
       </PickButton>
       {#if canEdit && issue.assignee?.id !== session.user?.id}
-        <button type="button" class="me" onclick={assignToMe}>Assign to me</button>
+        <IconButton icon="user-plus" size="sm" label="Assign to me" shortcut="I" onclick={assignToMe} />
       {/if}
     </div>
   {/snippet}
@@ -147,28 +162,29 @@
   {@render row('Labels', 'labels', labelsBody)}
 
   {#snippet estimateBody()}
-    <input
-      class="inline"
-      type="number"
-      min="0"
-      max="100000"
-      step="0.5"
-      inputmode="decimal"
-      aria-label="Estimate in story points"
-      placeholder="None"
-      value={issue.estimate ?? ''}
-      disabled={!canEdit}
-      onchange={(e) => setEstimate(e.currentTarget.value)}
-      onkeydown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-    />
+    <span class="estimate">
+      <input
+        class="inline"
+        type="text"
+        inputmode="decimal"
+        autocomplete="off"
+        aria-label="Estimate in story points"
+        aria-invalid={!!estimateError || undefined}
+        aria-describedby={estimateError ? 'estimate-err' : undefined}
+        placeholder="None"
+        value={issue.estimate ?? ''}
+        disabled={!canEdit}
+        onblur={(e) => setEstimate(e.currentTarget)}
+        onkeydown={onEstimateKey}
+      />
+      {#if issue.estimate !== null && !estimateError}<span class="unit" aria-hidden="true">{issue.estimate === 1 ? 'point' : 'points'}</span>{/if}
+    </span>
+    {#if estimateError}<p class="field-error" id="estimate-err" role="alert">{estimateError}</p>{/if}
   {/snippet}
   {@render row('Estimate', 'estimate', estimateBody)}
 
   {#snippet dueBody()}
-    <div class="due">
-      <input class="inline" type="date" aria-label="Due date" value={issue.due_date ?? ''} disabled={!canEdit} onchange={(e) => setDue(e.currentTarget.value)} />
-      {#if issue.due_date && canEdit}<IconButton icon="x" label="Clear due date" size="sm" onclick={() => setDue('')} />{/if}
-    </div>
+    <DatePicker bind:this={pickers.due} label="Due date" value={issue.due_date} done={issue.status.category === 'done'} disabled={!canEdit} onselect={setDue} />
   {/snippet}
   {@render row('Due date', 'due_date', dueBody)}
 
@@ -239,12 +255,26 @@
     min-width: 0;
     font-size: var(--text-md);
   }
-  .assignee {
-    flex-wrap: wrap;
-    row-gap: 0;
+  .estimate {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--space-1);
+  }
+  .estimate .inline {
+    width: 7ch;
+  }
+  .unit {
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .field-error {
+    color: var(--danger);
+    font-size: var(--text-xs);
+  }
+  .assignee :global(.pick) {
+    flex: 1;
   }
   .assignee,
-  .due,
   .parent {
     display: flex;
     align-items: center;
@@ -266,18 +296,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .me {
-    flex: none;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent);
-    font-size: var(--text-sm);
-    cursor: pointer;
-  }
-  .me:hover {
-    text-decoration: underline;
   }
   .none {
     color: var(--text-faint);
