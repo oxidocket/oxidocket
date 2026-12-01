@@ -117,6 +117,18 @@ async fn comments_are_edited_by_their_author_or_an_admin(pool: PgPool) {
         .assert_status(404);
     let list = app.get(path).token(&t.viewer).send().await;
     assert_eq!(list.json["items"], json!([]));
+
+    // The admin's edit and delete of someone else's comment are audited.
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE target_type = 'comment' ORDER BY id",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        ["comment.moderate_update", "comment.moderate_delete"]
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -227,7 +239,7 @@ async fn links_are_shown_from_both_sides(pool: PgPool) {
     assert_eq!(activity.json["items"][0]["field"], "links");
     assert_eq!(
         activity.json["items"][0]["new"],
-        json!({ "kind": "is_blocked_by", "issue": "LNK-1" })
+        json!({ "kind": "is_blocked_by", "issue": "LNK-1", "issue_id": theirs.json[0]["issue"]["id"] })
     );
 
     // Delete from either side.
@@ -290,6 +302,33 @@ async fn cross_project_links_respect_visibility(pool: PgPool) {
         .send()
         .await;
     assert_eq!(res.json[0]["issue"]["key"], "BBB-1");
+
+    // Nor in the activity feed, nor in AAA's events.
+    let fields = |v: &serde_json::Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["field"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let hidden = app
+        .get("/api/v1/issues/AAA-1/activity")
+        .token(&a.admin)
+        .send()
+        .await;
+    assert!(
+        !fields(&hidden.json).contains(&"links".to_owned()),
+        "{}",
+        hidden.text()
+    );
+    assert!(!hidden.text().contains("BBB"));
+    let shown = app
+        .get("/api/v1/issues/AAA-1/activity")
+        .token(&a.member)
+        .send()
+        .await;
+    assert!(shown.text().contains("BBB-1"));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

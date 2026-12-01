@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use serde::Deserialize;
@@ -11,7 +11,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
-    api::{body::JsonBody, issue_types::Replacement},
+    api::{
+        body::{JsonBody, QueryParams},
+        issue_types::Replacement,
+    },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiResult, Problem},
     state::AppState,
@@ -122,7 +125,7 @@ async fn delete_status(
     State(state): State<AppState>,
     user: AuthUser,
     Path((key, status_id)): Path<(String, Uuid)>,
-    Query(q): Query<Replacement>,
+    QueryParams(q): QueryParams<Replacement>,
 ) -> ApiResult<StatusCode> {
     let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;

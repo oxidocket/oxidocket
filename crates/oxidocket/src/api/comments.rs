@@ -3,7 +3,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{
-        body::JsonBody,
+        body::{JsonBody, QueryParams},
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
@@ -34,7 +34,7 @@ async fn list_comments(
     State(state): State<AppState>,
     user: AuthUser,
     Path(issue_key): Path<String>,
-    Query(page): Query<PageParams>,
+    QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Comment>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
@@ -108,6 +108,7 @@ async fn update_comment(
     let c = comments::update(
         &mut tx,
         &state.events,
+        user.id,
         i.project.id,
         i.id,
         comment_id,
@@ -131,7 +132,15 @@ async fn delete_comment(
 ) -> ApiResult<StatusCode> {
     let i = own_comment(&state, &user, &issue_key, comment_id).await?;
     let mut tx = state.db.begin().await?;
-    comments::delete(&mut tx, &state.events, i.project.id, i.id, comment_id).await?;
+    comments::delete(
+        &mut tx,
+        &state.events,
+        user.id,
+        i.project.id,
+        i.id,
+        comment_id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

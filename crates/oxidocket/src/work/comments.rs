@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
+    audit,
     coord::events::Events,
     error::{ApiError, ApiResult},
     users::UserRef,
@@ -144,15 +145,53 @@ pub async fn create(
     get(&mut *conn, issue_id, id).await
 }
 
+/// Changes to someone else's comment (by a project admin) go to the audit log.
+async fn audit_moderation(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    project_id: Uuid,
+    issue_id: Uuid,
+    id: Uuid,
+    action: &str,
+) -> ApiResult<()> {
+    let comment = get(&mut *conn, issue_id, id).await?;
+    if comment.author.as_ref().is_some_and(|a| a.id == actor) {
+        return Ok(());
+    }
+    audit::record(
+        &mut *conn,
+        audit::Entry {
+            actor_id: Some(actor),
+            action,
+            target_type: "comment",
+            target_id: id.to_string(),
+            project_id: Some(project_id),
+            data: json!({ "issue_id": issue_id, "author_id": comment.author.map(|a| a.id) }),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn update(
     conn: &mut PgConnection,
     events: &Events,
+    actor: Uuid,
     project_id: Uuid,
     issue_id: Uuid,
     id: Uuid,
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    audit_moderation(
+        conn,
+        actor,
+        project_id,
+        issue_id,
+        id,
+        "comment.moderate_update",
+    )
+    .await?;
     sqlx::query(
         "UPDATE comments SET body = $3, updated_at = now() WHERE issue_id = $1 AND id = $2",
     )
@@ -176,10 +215,20 @@ pub async fn update(
 pub async fn delete(
     conn: &mut PgConnection,
     events: &Events,
+    actor: Uuid,
     project_id: Uuid,
     issue_id: Uuid,
     id: Uuid,
 ) -> ApiResult<()> {
+    audit_moderation(
+        conn,
+        actor,
+        project_id,
+        issue_id,
+        id,
+        "comment.moderate_delete",
+    )
+    .await?;
     sqlx::query("DELETE FROM comments WHERE issue_id = $1 AND id = $2")
         .bind(issue_id)
         .bind(id)

@@ -8,7 +8,7 @@
 use std::{collections::HashSet, convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Query, State},
+    extract::State,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures_util::{Stream, StreamExt, stream};
@@ -21,6 +21,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    api::body::QueryParams,
     auth::{
         AuthUser,
         authz::{self, ProjectRole},
@@ -157,7 +158,7 @@ impl Subscription {
 async fn stream_events(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(params): Query<StreamParams>,
+    QueryParams(params): QueryParams<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
     authorize_all(&state.db, &user, &parsed).await?;

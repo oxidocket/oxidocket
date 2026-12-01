@@ -8,7 +8,7 @@ use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::issues::Issue;
+use super::{issues::Issue, projects::Viewer};
 use crate::{error::ApiResult, users::UserRef};
 
 /// Issue fields whose changes are recorded (JSON names of [`Issue`]).
@@ -116,9 +116,11 @@ struct Row {
     updated_at: Option<DateTime<Utc>>,
 }
 
-/// Activity in time order, after the `(at, id)` cursor, at most `limit + 1` rows.
+/// Activity in time order, after the `(at, id)` cursor, at most `limit + 1`
+/// rows. Link changes to issues `viewer` cannot see are left out.
 pub async fn activity<'e>(
     db: impl PgExecutor<'e>,
+    viewer: Viewer,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, String)>,
     limit: u32,
@@ -131,8 +133,15 @@ pub async fn activity<'e>(
                     u.avatar_url AS actor_avatar_url,
                     h.field, h.old_value, h.new_value, NULL::text AS body, NULL::timestamptz AS updated_at
                FROM issue_history h LEFT JOIN users u ON u.id = h.actor_id
-              WHERE h.issue_id = $1
-          UNION ALL
+    WHERE h.issue_id = $1
+      -- Link entries name another issue: hide those the viewer cannot see.
+      AND (h.field <> 'links' OR EXISTS (
+           SELECT 1 FROM issues o JOIN projects op ON op.id = o.project_id
+            WHERE o.id = (COALESCE(NULLIF(h.new_value, 'null'::jsonb), h.old_value)->>'issue_id')::uuid
+              AND ($5 OR op.visibility = 'internal'
+                   OR EXISTS (SELECT 1 FROM project_members m
+                               WHERE m.project_id = op.id AND m.user_id = $6))))
+UNION ALL
              SELECT 'comment', c.id::text, c.created_at, c.author_id,
                     u.username, u.display_name, u.avatar_url,
                     NULL, NULL, NULL, c.body, c.updated_at
@@ -147,6 +156,8 @@ pub async fn activity<'e>(
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
+    .bind(viewer.is_admin)
+    .bind(viewer.user_id)
     .fetch_all(db)
     .await?;
     Ok(rows

@@ -276,6 +276,8 @@ pub async fn delete(
     id: Uuid,
     replacement: Option<Uuid>,
 ) -> ApiResult<()> {
+    // Moving issues changes their type: take the project lock first (lock order).
+    lock_project(conn, project_id).await?;
     get(&mut *conn, project_id, id).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM issue_types WHERE project_id = $1")
         .bind(project_id)

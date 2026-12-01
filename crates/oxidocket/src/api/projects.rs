@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{
-        body::JsonBody,
+        body::{JsonBody, QueryParams},
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
@@ -42,8 +42,8 @@ struct ProjectFilter {
 async fn list_projects(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(page): Query<PageParams>,
-    Query(filter): Query<ProjectFilter>,
+    QueryParams(page): QueryParams<PageParams>,
+    QueryParams(filter): QueryParams<ProjectFilter>,
 ) -> ApiResult<Json<Page<Project>>> {
     let after: Option<String> = page.after()?;
     let rows = projects::list(

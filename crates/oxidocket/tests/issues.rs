@@ -3,6 +3,7 @@
 mod common;
 mod work_support;
 
+use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -448,7 +449,8 @@ async fn list_filters(pool: PgPool) {
     assert_invalid(&get("status=nope").await, "status");
     assert_invalid(&get("category=nope").await, "category");
     assert_invalid(&get("cursor=garbage").await, "cursor");
-    get("order=sideways").await.assert_status(400);
+    assert_invalid(&get("order=sideways").await, "order");
+    assert_invalid(&get("limit=lots").await, "limit");
 
     // Keyset pagination in every order.
     for order in ["rank", "created", "updated"] {
@@ -707,4 +709,58 @@ async fn hierarchy_rules(pool: PgPool) {
         .send()
         .await;
     assert_eq!(keys(&list.json), [key(&story)]);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn concurrent_hierarchy_rank_and_bulk_changes_do_not_deadlock(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "LOCK").await;
+    let epic_t = type_id(&app, &t.admin, "LOCK", "Epic").await;
+    let task_t = type_id(&app, &t.admin, "LOCK", "Task").await;
+    let story_t = type_id(&app, &t.admin, "LOCK", "Story").await;
+    create_issue(
+        &app,
+        &t.member,
+        "LOCK",
+        json!({ "summary": "epic", "type_id": epic_t }),
+    )
+    .await;
+    for s in ["a", "b", "c"] {
+        issue(&app, &t.member, "LOCK", s).await;
+    }
+    let mut requests = Vec::new();
+    for n in 0..8 {
+        let parent = if n % 2 == 0 {
+            json!("LOCK-1")
+        } else {
+            Value::Null
+        };
+        let kind = if n % 2 == 0 { &task_t } else { &story_t };
+        let bulk = json!({ "issues": ["LOCK-4", "LOCK-2"], "changes": { "add_labels": [format!("l{n}")] } });
+        for (patch, path, body) in [
+            (true, "/api/v1/issues/LOCK-2", json!({ "parent": parent })),
+            (
+                false,
+                "/api/v1/issues/LOCK-2/rank",
+                json!({ "after": "LOCK-3" }),
+            ),
+            (
+                false,
+                "/api/v1/issues/LOCK-3/rank",
+                json!({ "after": "LOCK-2" }),
+            ),
+            (
+                true,
+                "/api/v1/issues/LOCK-2",
+                json!({ "type_id": kind, "summary": format!("a{n}") }),
+            ),
+            (false, "/api/v1/projects/LOCK/issues/bulk-update", bulk),
+        ] {
+            let method = if patch { Method::PATCH } else { Method::POST };
+            requests.push(app.request(method, path).token(&t.member).json(body).send());
+        }
+    }
+    for res in join_all(requests).await {
+        assert!(res.status.as_u16() < 500, "{}", res.text());
+    }
 }

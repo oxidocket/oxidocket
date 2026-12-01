@@ -123,6 +123,13 @@ async fn deleting_a_used_type_requires_a_replacement(pool: PgPool) {
             .await,
         "replacement",
     );
+    assert_invalid(
+        &app.delete(&format!("{path}?replacement=nope"))
+            .token(&t.admin)
+            .send()
+            .await,
+        "replacement",
+    );
     app.delete(&format!("{path}?replacement={task}"))
         .token(&t.admin)
         .send()

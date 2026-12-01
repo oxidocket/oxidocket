@@ -184,7 +184,7 @@ async fn record_both(
     added: bool,
 ) -> ApiResult<()> {
     for (a, b, k) in [(this, other, kind), (other, this, kind.inverse())] {
-        let entry = json!({ "kind": k.as_str(), "issue": b.key });
+        let entry = json!({ "kind": k.as_str(), "issue": b.key, "issue_id": b.id });
         let (old, new) = if added {
             (Value::Null, entry)
         } else {
@@ -201,7 +201,7 @@ async fn record_both(
             } else {
                 "link.deleted"
             },
-            json!({ "id": link_id, "issue_id": a.id, "other_issue_id": b.id }),
+            json!({ "id": link_id, "issue_id": a.id }),
         )
         .await?;
     }

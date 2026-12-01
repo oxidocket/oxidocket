@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{
-        body::JsonBody,
+        body::{JsonBody, QueryParams},
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
@@ -27,6 +27,7 @@ use crate::{
         history::{self, Activity},
         issue_types,
         issues::{self, Enforce, Issue, IssueChanges, ListFilter, NewIssue, Order, Placement},
+        projects::Viewer,
         statuses::{self, StatusCategory},
     },
 };
@@ -160,8 +161,8 @@ async fn list_issues(
     State(state): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
-    Query(q): Query<IssueQuery>,
-    Query(page): Query<PageParams>,
+    QueryParams(q): QueryParams<IssueQuery>,
+    QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Issue>>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
@@ -251,7 +252,8 @@ async fn bulk_update_issues(
         }
     }
     let mut tx = state.db.begin().await?;
-    let updated = issues::bulk_update(&mut tx, &state.events, user.id, &ids, &body.changes).await?;
+    let updated =
+        issues::bulk_update(&mut tx, &state.events, user.id, p.id, &ids, &body.changes).await?;
     tx.commit().await?;
     Ok(Json(updated))
 }
@@ -381,11 +383,11 @@ async fn list_activity(
     State(state): State<AppState>,
     user: AuthUser,
     Path(issue_key): Path<String>,
-    Query(page): Query<PageParams>,
+    QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Activity>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, String)> = page.after()?;
-    let rows = history::activity(&state.db, i.id, after, page.limit()).await?;
+    let rows = history::activity(&state.db, Viewer::from(&user), i.id, after, page.limit()).await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |a| {
         (a.at, a.id.clone())
     })))

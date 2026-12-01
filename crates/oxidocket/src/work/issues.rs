@@ -214,7 +214,7 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Issue> {
 }
 
 async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Issue> {
-    let row: Row = sqlx::query_as(select!("WHERE i.id = $1 FOR UPDATE OF i"))
+    let row: Row = sqlx::query_as(select!("WHERE i.id = $1 FOR NO KEY UPDATE OF i"))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
@@ -676,8 +676,7 @@ async fn check_references(
     if changes.parent.is_none() && v.type_id == before.issue_type.id {
         return Ok(());
     }
-    // Hierarchy changes are serialised per project so checks cannot race.
-    lock_project(conn, project_id).await?;
+    // Hierarchy changes run under the project lock (taken in `update`).
     let level = type_or_default(conn, errors, project_id, Some(v.type_id)).await?;
     let ident = match &changes.parent {
         Some(p) => p.clone(),
@@ -701,6 +700,16 @@ pub async fn update(
     changes: IssueChanges,
     enforce: Enforce,
 ) -> ApiResult<Issue> {
+    // Lock order is always project, then issue: hierarchy changes need the
+    // project lock, so take it before the issue row (as create and rank do).
+    if changes.parent.is_some() || changes.type_id.is_some() {
+        let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| ApiError::not_found("issue"))?;
+        lock_project(conn, project_id).await?;
+    }
     let before = get_for_update(conn, issue_id).await?;
     let mut errors = FieldErrors::default();
     let mut v = apply_plain(&mut errors, &before, &changes);
@@ -756,17 +765,27 @@ pub async fn update(
     Ok(after)
 }
 
-/// Apply the same changes to many issues of one project, atomically.
+/// Apply the same changes to many issues of `project_id`, atomically.
 pub async fn bulk_update(
     conn: &mut PgConnection,
     events: &Events,
     actor: Uuid,
+    project_id: Uuid,
     issue_ids: &[Uuid],
     changes: &IssueChanges,
 ) -> ApiResult<Vec<Issue>> {
+    // Project before issue rows, as everywhere else (see `update`).
+    lock_project(conn, project_id).await?;
     let mut out = Vec::with_capacity(issue_ids.len());
     for id in issue_ids {
-        let key = get(&mut *conn, *id).await?.key;
+        let current = get(&mut *conn, *id).await?;
+        if current.project_id != project_id {
+            return Err(ApiError::invalid(
+                "issues",
+                format!("{} is not in this project", current.key),
+            ));
+        }
+        let key = current.key;
         let updated = update(
             conn,
             events,
