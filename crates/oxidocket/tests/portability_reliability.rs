@@ -20,7 +20,6 @@ use portability_support::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use work_support::create_issue;
 
 fn findings<'a>(plan: &'a Value, list: &str) -> Vec<&'a Value> {
     plan[list].as_array().unwrap().iter().collect()
@@ -101,38 +100,17 @@ async fn failed_applies_are_permanent_explained_and_retryable(pool: PgPool) {
     let root = a.admin("root").await;
     seed_project(&a, "OXI").await;
     let bytes = export(&a, &root, "/api/v1/projects/OXI/export").await;
-    let files = unpack(&bytes);
-    let first_comment: Value = serde_json::from_slice(
-        files
-            .iter()
-            .find(|(n, _)| n == "comments.ndjson")
-            .unwrap()
-            .1
-            .split(|b| *b == b'\n')
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
-    // Something the dry run cannot know about: a comment here with the same id.
-    b.post("/api/v1/projects")
-        .token(&importer)
-        .json(json!({ "key": "ZZZ", "name": "Other" }))
-        .send()
-        .await
-        .assert_status(201);
-    let other = create_issue(&b, &importer, "ZZZ", json!({ "summary": "elsewhere" })).await;
-    sqlx::query(
-        "INSERT INTO comments (id, issue_id, author_id, body) VALUES ($1, $2, $3, 'clash')",
-    )
-    .bind(Uuid::parse_str(first_comment["id"].as_str().unwrap()).unwrap())
-    .bind(Uuid::parse_str(other["id"].as_str().unwrap()).unwrap())
-    .bind(importer.id)
-    .execute(b.db())
-    .await
-    .unwrap();
+    // Something the dry run cannot know about: the database refuses comments.
+    sqlx::raw_sql(
+    "CREATE FUNCTION refuse_comments() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN RAISE EXCEPTION 'comments are frozen' USING ERRCODE = '23514'; END $$;
+     CREATE TRIGGER refuse_comments BEFORE INSERT ON comments FOR EACH ROW EXECUTE FUNCTION refuse_comments();",
+)
+.execute(b.db())
+.await
+.unwrap();
     let plan = upload(&b, &importer, "/api/v1/projects/import", bytes)
         .await
         .json
@@ -177,7 +155,10 @@ async fn failed_applies_are_permanent_explained_and_retryable(pool: PgPool) {
     assert_eq!(failure["line"], 1);
     assert_eq!(failure["permanent"], true);
     let message = failure["message"].as_str().unwrap();
-    assert!(message.contains("already exists"), "{message}");
+    assert!(
+        message.contains("breaks a data rule") && message.contains("comments are frozen"),
+        "{message}"
+    );
     assert!(!message.contains("validation failed"));
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM projects WHERE key = 'OXI'")
         .fetch_one(b.db())
@@ -185,12 +166,13 @@ async fn failed_applies_are_permanent_explained_and_retryable(pool: PgPool) {
         .unwrap();
     assert_eq!(left, 0, "nothing was applied");
 
-    // Fix the cause and retry: the failure clears and the import succeeds.
-    sqlx::query("DELETE FROM comments WHERE body = 'clash'")
+    // Fix the cause and retry explicitly (the plan itself is unchanged): the
+    // failure clears and the import succeeds.
+    sqlx::raw_sql("DROP TRIGGER refuse_comments ON comments")
         .execute(b.db())
         .await
         .unwrap();
-    apply_import(&b, &importer, &id, json!({})).await;
+    apply_import(&b, &importer, &id, json!({ "retry": true })).await;
     let shown = b
         .get(&format!("/api/v1/imports/{id}"))
         .token(&importer)

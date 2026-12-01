@@ -63,6 +63,9 @@ pub struct ImportOptions {
     #[serde(default)]
     #[schema(value_type = BTreeMap<String, String>)]
     pub user_mapping: BTreeMap<Uuid, UserChoice>,
+    /// Apply again although the last apply of this same plan failed.
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -144,6 +147,9 @@ pub struct Failure {
     pub record: Option<String>,
     /// Retrying cannot help without changing options or the archive.
     pub permanent: bool,
+    /// The plan that failed (see [`Plan::fingerprint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// The dry-run result.
@@ -177,8 +183,15 @@ pub struct Plan {
     /// The apply job, once started.
     pub job_id: Option<Uuid>,
     pub applied_at: Option<DateTime<Utc>>,
-    /// Why the last apply failed (cleared when an apply starts).
+    /// Why the last apply failed. While the plan is unchanged it stays
+    /// not ready: change the options (or the instance) or pass `retry`.
     pub last_failure: Option<Failure>,
+    /// Instance settings the import changes: setting -> `{before, after}`.
+    #[schema(value_type = Object)]
+    pub settings_changes: serde_json::Map<String, serde_json::Value>,
+    /// Identifies this plan's decisions; an apply that failed with the same
+    /// fingerprint is not retried without `retry: true`.
+    pub fingerprint: String,
 }
 
 /// What [`apply`](super::apply) needs beyond the plan.
@@ -199,6 +212,7 @@ pub struct Resolution {
 #[derive(sqlx::FromRow)]
 struct Local {
     id: Uuid,
+    is_admin: bool,
     username: String,
     email: Option<String>,
     auth_source: String,
@@ -244,7 +258,8 @@ pub async fn build(
     let mut res = Resolution::default();
     let users = plan_users(conn, analysis, options, &mut res, &mut errors).await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
-    plan_instance(conn, analysis, &mut res, &mut warnings).await?;
+    plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
+    let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
 
     let created: Vec<&UserPlan> = users
         .iter()
@@ -299,6 +314,10 @@ pub async fn build(
     warnings.splice(0..0, notices);
 
     let failure = upload.failure;
+    let fingerprint = fingerprint(options, &projects, &users, &settings_changes);
+    let blocked_by_failure = failure.as_ref().is_some_and(|f| {
+        f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
+    });
     let plan = Plan {
         id: upload.id,
         source: upload.source,
@@ -311,13 +330,15 @@ pub async fn build(
         projects,
         users,
         privileges,
-        ready: errors.is_empty() && failure.is_none() && upload.applied_at.is_none(),
+        ready: errors.is_empty() && !blocked_by_failure && upload.applied_at.is_none(),
         errors,
         warnings,
         expires_at: upload.expires_at,
         job_id: upload.job_id,
         applied_at: upload.applied_at,
         last_failure: failure,
+        settings_changes,
+        fingerprint,
     };
     Ok((plan, res))
 }
@@ -343,7 +364,7 @@ async fn candidates(
         .collect();
     let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
     Ok(sqlx::query_as(
-        "SELECT id, username, email, auth_source, external_id FROM users
+        "SELECT id, is_admin, username, email, auth_source, external_id FROM users
           WHERE id = ANY($1) OR lower(username) = ANY($2) OR lower(email) = ANY($3)
              OR external_id = ANY($4)",
     )
@@ -499,6 +520,13 @@ async fn plan_users(
         };
         match found {
             Found::Match(l, how) => {
+                if scope == ScopeKind::Project && l.is_admin && matches!(how, "email" | "username")
+                {
+                    errors.push(user_finding("matches_admin", u, None, &format!(
+                        "matches the administrator account {} by {how}: confirm with user_mapping (map it to that account, or \"create\" a placeholder instead), since the import would attribute work to an administrator",
+                        l.username
+                    )));
+                }
                 res.users.insert(u.id, l.id);
                 plans.push(base(UserAction::Match, l, Some(how)));
                 continue;
@@ -669,12 +697,102 @@ async fn plan_projects(
 }
 
 /// Instance-wide parts: providers to add, and what their admins must redo.
+/// The plan's fingerprint: a hash of the decisions it would carry out.
+fn fingerprint(
+    options: &ImportOptions,
+    projects: &[ProjectPlan],
+    users: &[UserPlan],
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let decisions = serde_json::json!({
+        "project_key": options.project_key,
+        "project_keys": options.project_keys,
+        "user_mapping": options.user_mapping,
+        "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
+        "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),
+        "settings": settings,
+    });
+    hex::encode(Sha256::digest(decisions.to_string()))
+}
+
+/// Instance settings: validated by the settings rules (invalid values are
+/// errors, never silently reset) and shown as a before/after diff.
+async fn plan_settings(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
+    let Some(record) = &analysis.settings else {
+        return Ok(serde_json::Map::new());
+    };
+    let current = crate::admin::settings::load(&mut *conn, false).await?;
+    let patch = record.settings.as_object().cloned().unwrap_or_default();
+    let restored = match current.settings.patched(&patch) {
+        Ok(s) => s,
+        Err(crate::error::ApiError::Validation(fields)) => {
+            for (field, messages) in fields {
+                for m in messages {
+                    let mut f = Finding::new(
+                        "invalid_setting",
+                        format!("instance_settings.ndjson: settings.{field} {m}"),
+                    );
+                    f.file = Some("instance_settings.ndjson".into());
+                    f.line = Some(1);
+                    f.field = Some(format!("settings.{field}"));
+                    errors.push(f);
+                }
+            }
+            return Ok(serde_json::Map::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut note = |code: &str, msg: String| warnings.push(Finding::new(code, msg));
+    if restored
+        .signup
+        .as_ref()
+        .is_some_and(|p| p.mode == crate::admin::settings::SignupMode::Open)
+    {
+        note("signup_open", "the archived settings open sign-up: anyone who can reach this instance can create an account".into());
+    }
+    if let Some(h) = restored.session_ttl_hours
+        && h > 24 * 30
+    {
+        note(
+            "long_sessions",
+            format!(
+                "the archived settings keep sessions for {h} hours ({} days)",
+                h / 24
+            ),
+        );
+    }
+    if let Some(banner) = &restored.banner {
+        let text = serde_json::to_value(banner).unwrap_or_default();
+        note(
+            "banner",
+            format!(
+                "the archived settings show a banner to every user: {}",
+                super::format::clip(&text.to_string())
+            ),
+        );
+    }
+    if restored.maintenance.enabled {
+        note("maintenance_on", "the archived settings switch maintenance mode on: only administrators can make changes after the import".into());
+    }
+    Ok(current.settings.diff(&restored))
+}
+
+/// Instance-wide parts: providers to add (always disabled, for review), and
+/// what an administrator must check before enabling them.
 async fn plan_instance(
     conn: &mut PgConnection,
     analysis: &Analysis,
     res: &mut Resolution,
+    errors: &mut Vec<Finding>,
     warnings: &mut Vec<Finding>,
 ) -> ApiResult<()> {
+    use crate::sso::{ProviderConfig, ProviderKind};
     for p in &analysis.providers {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM auth_providers WHERE id = $1 OR lower(name) = lower($2))",
@@ -693,16 +811,71 @@ async fn plan_instance(
             ));
             continue;
         }
-        res.providers.insert(p.id);
-        let secret = match p.kind.as_str() {
-            "ldap" => "bind password",
-            "oidc" => "client secret",
-            _ => "SP private key",
+        let kind = match p.kind.as_str() {
+            "ldap" => ProviderKind::Ldap,
+            "oidc" => ProviderKind::Oidc,
+            _ => ProviderKind::Saml,
         };
-        warnings.push(Finding::new("provider_secrets", format!(
-            "single sign-on provider {:?} ({}) is restored without its secrets: enter its {secret} again under Admin → Authentication; until then sign-ins through it fail",
-            p.name, p.kind
-        )));
+        let config = match ProviderConfig::parse(kind, p.config.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                let mut f = Finding::new(
+                    "invalid_provider",
+                    format!(
+                        "auth_providers.ndjson ({}): {}",
+                        super::format::clip(&p.name),
+                        super::apply::describe(&e)
+                    ),
+                );
+                f.file = Some("auth_providers.ndjson".into());
+                f.record = Some(super::format::clip(&p.name));
+                errors.push(f);
+                continue;
+            }
+        };
+        res.providers.insert(p.id);
+        let name = &p.name;
+        let mut risks = Vec::new();
+        let mapping = config.mapping();
+        if !mapping.admin_groups.is_empty() {
+            risks.push(format!(
+                "grants administrator rights to members of {}",
+                mapping.admin_groups.join(", ")
+            ));
+        }
+        if mapping.auto_create {
+            risks.push("creates an account for anyone who signs in through it".to_owned());
+        }
+        let secret = match &config {
+            ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password"),
+            ProviderConfig::Oidc(_) => {
+                Some("its client secret, if the identity provider requires one")
+            }
+            ProviderConfig::Saml(c) if c.sign_requests => {
+                Some("its SP private key (requests are signed)")
+            }
+            _ => None,
+        };
+        let mut message = format!(
+            "single sign-on provider {name:?} ({}) is imported disabled: review it under Admin → Authentication before enabling it",
+            p.kind
+        );
+        if !risks.is_empty() {
+            message = format!("{message}; it {}", risks.join(" and "));
+        }
+        if let Some(secret) = secret {
+            message = format!("{message}; enter {secret} again (secrets are never exported)");
+        }
+        let mut f = Finding::new(
+            if risks.is_empty() {
+                "provider_disabled"
+            } else {
+                "provider_review"
+            },
+            message,
+        );
+        f.record = Some(super::format::clip(name));
+        warnings.push(f);
     }
     if analysis
         .settings
@@ -713,11 +886,6 @@ async fn plan_instance(
             "local_login_kept",
             "username/password login was switched off in the archive; it stays on here, because the single sign-on providers arrive without their secrets. Enter the secrets, check that SSO sign-in works, then switch local login off under Admin → Authentication (OXIDOCKET_FORCE_LOCAL_LOGIN=1 is the emergency override if you lock yourself out)",
         ));
-    }
-    if let Some(s) = &analysis.settings
-        && s.settings["maintenance"]["enabled"] == true
-    {
-        warnings.push(Finding::new("maintenance_on", "the archived settings have maintenance mode on: only administrators can make changes after the import"));
     }
     Ok(())
 }

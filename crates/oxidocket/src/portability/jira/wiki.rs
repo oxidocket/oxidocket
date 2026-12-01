@@ -243,6 +243,38 @@ fn block(line: &str, mentions: Mentions<'_>) -> String {
     inline(line, mentions)
 }
 
+/// Jira's emoticons (at the start of a word).
+const EMOTICONS: &[(&str, &str)] = &[
+    ("(/)", "✅"),
+    ("(x)", "❌"),
+    ("(!)", "⚠️"),
+    ("(?)", "❓"),
+    ("(i)", "ℹ️"),
+    ("(y)", "👍"),
+    ("(n)", "👎"),
+    ("(on)", "💡"),
+    ("(off)", "💡"),
+    ("(*)", "⭐"),
+    (":)", "🙂"),
+    (":(", "🙁"),
+    (";)", "😉"),
+    (":D", "😀"),
+    (":P", "😛"),
+];
+
+/// The text left where an attachment was (attachments are not imported).
+pub fn attachment(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "[attachment not imported]".to_owned()
+    } else {
+        format!(
+            "[attachment not imported: {}]",
+            name.replace(['[', ']'], "")
+        )
+    }
+}
+
 /// Markdown for an emphasis marker (empty: drop the marker, keep the text).
 fn wrapper(marker: &str) -> Option<&'static str> {
     Some(match marker {
@@ -281,6 +313,17 @@ fn safe_url(url: &str) -> bool {
 /// Markup that starts at `chars[at]`: its Markdown and the index after it.
 fn token(chars: &[char], at: usize, mentions: Mentions<'_>) -> Option<(String, usize)> {
     let rest = &chars[at..];
+    if at == 0 || chars[at - 1].is_whitespace() {
+        for (code, emoji) in EMOTICONS {
+            let code: Vec<char> = code.chars().collect();
+            let ends = rest
+                .get(code.len())
+                .is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation());
+            if rest.starts_with(&code) && ends {
+                return Some(((*emoji).to_owned(), at + code.len()));
+            }
+        }
+    }
     if rest.starts_with(&['\\', '\\']) {
         return Some(("  \n".to_owned(), at + 2));
     }
@@ -329,10 +372,12 @@ fn token(chars: &[char], at: usize, mentions: Mentions<'_>) -> Option<(String, u
             return None;
         }
         let name = inner.split('|').next().unwrap_or_default();
-        if !safe_url(name) {
-            return Some((String::new(), end + 1));
+        let web = name.starts_with("https://") || name.starts_with("http://");
+        if !web {
+            // A Jira attachment: attachments are not imported.
+            return Some((attachment(name), end + 1));
         }
-        return Some((format!("![{name}]({name})"), end + 1));
+        return Some((format!("![image]({name})"), end + 1));
     }
     emphasis(chars, at, mentions)
 }
@@ -412,7 +457,18 @@ mod tests {
             md("ping [~accountid:5b10] and [~jdoe]"),
             "ping @bob and @jdoe"
         );
-        assert_eq!(md("!shot.png|thumbnail!"), "![shot.png](shot.png)");
+        assert_eq!(
+            md("!shot.png|thumbnail!"),
+            "[attachment not imported: shot.png]"
+        );
+        assert_eq!(
+            md("!https://ex.com/a.png!"),
+            "![image](https://ex.com/a.png)"
+        );
+        assert_eq!(
+            md("done (/) failed (x) f(x) :) ok"),
+            "done ✅ failed ❌ f(x) 🙂 ok"
+        );
         assert_eq!(md("wow! nice!"), "wow! nice!");
         assert_eq!(md("[click|javascript:alert(1)]"), "click");
         assert_eq!(md("[JavaScript:alert(1)]"), "\\[JavaScript:alert(1)\\]");

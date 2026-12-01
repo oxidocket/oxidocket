@@ -434,6 +434,14 @@ pub async fn read_upload(
     .await
 }
 
+/// The analysis as `jsonb`. Postgres cannot store NUL in text or `jsonb`;
+/// the analysis reports such characters as errors, and stores them as U+FFFD.
+fn storable(analysis: &Analysis) -> ApiResult<serde_json::Value> {
+    let text = serde_json::to_string(analysis).map_err(|e| ApiError::Internal(e.into()))?;
+    serde_json::from_str(&text.replace(r"\u0000", r"\ufffd"))
+        .map_err(|e| ApiError::Internal(e.into()))
+}
+
 /// Hashes everything the analyzer reads (the whole upload).
 struct Hashing<R> {
     inner: R,
@@ -516,9 +524,7 @@ async fn store_upload(
         store::put_chunk(&mut tx, id, seq, &pending).await?;
     }
     let mut stored = store::complete(&mut tx, id, received, &sha).await?;
-    let value = serde_json::to_value(&analysis)
-        .map_err(anyhow::Error::from)
-        .map_err(ApiError::Internal)?;
+    let value = storable(&analysis)?;
     sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
         .bind(id)
         .bind(&value)
@@ -618,6 +624,11 @@ async fn import_jira(
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
     let dates = jira::Dates::new(params.date_format.as_deref(), params.locale.as_deref())?;
+    // Conversion holds the whole file in memory: one (or a few) at a time.
+    let _permit = crate::portability::JIRA_CONVERSIONS
+        .acquire()
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
     let bytes = read_upload(&state, req, LIMITS.max_jira_bytes).await?;
     let (archive, source, warnings) = crate::portability::blocking(move || {
         let converted = jira::convert(&bytes, &dates)?;
@@ -645,9 +656,7 @@ async fn import_jira(
     let (stored, mut analysis) =
         store_upload(&state, &admin, body, ScopeKind::Project, source).await?;
     analysis.warnings.splice(0..0, warnings);
-    let value = serde_json::to_value(&analysis)
-        .map_err(anyhow::Error::from)
-        .map_err(ApiError::Internal)?;
+    let value = storable(&analysis)?;
     sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
         .bind(stored.id)
         .bind(value)
@@ -757,9 +766,17 @@ async fn apply_import(
     {
         return Err(ApiError::conflict("this import is already being applied"));
     }
-    let mut upload = Upload::of(&stored);
-    upload.failure = None;
-    let (plan, _) = plan::build(&mut tx, upload, &analysis, &options).await?;
+    let (plan, _) = plan::build(&mut tx, Upload::of(&stored), &analysis, &options).await?;
+    if let Some(failure) = plan
+        .last_failure
+        .as_ref()
+        .filter(|_| !plan.ready && plan.errors.is_empty())
+    {
+        return Err(ApiError::conflict(format!(
+            "this plan already failed: {}; change the options or fix the cause, then apply again (or pass \"retry\": true)",
+            failure.message
+        )));
+    }
     if !plan.errors.is_empty() {
         return Err(ApiError::Validation(
             [(
@@ -770,6 +787,7 @@ async fn apply_import(
         ));
     }
     let payload = serde_json::to_value(ImportJob {
+        fingerprint: Some(plan.fingerprint.clone()),
         import_id: id,
         options,
     })

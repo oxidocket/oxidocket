@@ -242,6 +242,8 @@ pub trait Visitor {
     fn end_file(&mut self, _entity: Entity) -> Result<(), FormatError> {
         Ok(())
     }
+    /// A record whose text holds a NUL character (it is still passed on).
+    fn nul(&mut self, _at: At) {}
     /// A member this version does not know (verified, then skipped).
     fn unknown_member(&mut self, _name: &str) {}
 }
@@ -476,6 +478,9 @@ pub fn read<R: Read>(
                     entity.from_value(value)
                 }
                 .map_err(|e| line_error(&name, line, &e))?;
+                if format::has_nul(bytes) {
+                    visitor.nul(At { entity, line });
+                }
                 visitor.record(At { entity, line }, record)
             })?
         } else {

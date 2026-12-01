@@ -46,6 +46,11 @@ pub struct Job {
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Queued jobs of a limited lane: what they are waiting for, e.g.
+    /// `portability.import 0192… (42% done)`. Filled by [`explain_wait`].
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
 }
 
 /// Columns matching [`Job`], for queries that select jobs.
@@ -110,6 +115,14 @@ impl JobRegistry {
         (permits, full)
     }
 
+    /// The kinds that share `kind`'s lane, if it has one.
+    pub fn lane_of(&self, kind: &str) -> Option<&[&'static str]> {
+        self.lanes
+            .iter()
+            .find(|l| l.kinds.contains(&kind))
+            .map(|l| l.kinds.as_slice())
+    }
+
     pub fn kinds(&self) -> impl Iterator<Item = &&'static str> {
         self.handlers.keys()
     }
@@ -148,6 +161,33 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
     .bind(id)
     .fetch_optional(db)
     .await
+}
+
+/// For a queued job of a limited lane, name the running jobs it waits for.
+pub async fn explain_wait(db: &PgPool, registry: &JobRegistry, job: &mut Job) -> sqlx::Result<()> {
+    if job.status != "queued" {
+        return Ok(());
+    }
+    let Some(kinds) = registry.lane_of(&job.kind) else {
+        return Ok(());
+    };
+    let running: Vec<(Uuid, String, f32)> = sqlx::query_as(
+        "SELECT id, kind, progress FROM jobs WHERE status = 'running' AND kind = ANY($1)
+          ORDER BY created_at LIMIT 3",
+    )
+    .bind(kinds)
+    .fetch_all(db)
+    .await?;
+    if !running.is_empty() {
+        job.waiting_for = Some(
+            running
+                .iter()
+                .map(|(id, kind, p)| format!("{kind} {id} ({:.0}% done)", p * 100.0))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    Ok(())
 }
 
 /// Cancel a job that has not started yet. Returns whether it was cancelled.

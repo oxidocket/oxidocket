@@ -272,7 +272,61 @@ pub async fn seed_project(app: &TestApp, key: &str) -> work_support::Team {
         .send()
         .await
         .assert_status(200);
+    seed_agile_and_filters(app, &t, key).await;
     t
+}
+
+/// A scrum board with a started sprint, a filter shared with the project
+/// (starred by a member) and a private filter (instance archives only).
+async fn seed_agile_and_filters(app: &TestApp, t: &work_support::Team, key: &str) {
+    let board = app
+        .post(&format!("/api/v1/projects/{key}/boards"))
+        .token(&t.admin)
+        .json(json!({ "name": "Team board", "kind": "scrum" }))
+        .send()
+        .await;
+    board.assert_status(201);
+    let board = board.json["id"].as_str().unwrap().to_owned();
+    let sprint = app
+        .post(&format!("/api/v1/boards/{board}/sprints"))
+        .token(&t.admin)
+        .json(json!({ "goal": "Ship the card form" }))
+        .send()
+        .await;
+    sprint.assert_status(201);
+    let sprint = sprint.json["id"].as_str().unwrap().to_owned();
+    app.post(&format!("/api/v1/sprints/{sprint}/issues"))
+        .token(&t.admin)
+        .json(json!({ "issues": [format!("{key}-2"), format!("{key}-4")] }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/sprints/{sprint}/start"))
+        .token(&t.admin)
+        .json(json!({ "end_date": "2027-03-01" }))
+        .send()
+        .await
+        .assert_status(200);
+    let shared = app
+        .post("/api/v1/filters")
+        .token(&t.admin)
+        .json(json!({ "name": format!("{key} hot"), "oql": format!("project = {key} AND priority = highest"), "visibility": "project", "project": key }))
+        .send()
+        .await;
+    shared.assert_status(201);
+    app.put(&format!(
+        "/api/v1/filters/{}/star",
+        shared.json["id"].as_str().unwrap()
+    ))
+    .token(&t.member)
+    .send()
+    .await;
+    app.post("/api/v1/filters")
+        .token(&t.member)
+        .json(json!({ "name": format!("{key} mine"), "oql": "priority = high" }))
+        .send()
+        .await
+        .assert_status(201);
 }
 
 /// Archive members as a map, with the manifest's volatile fields removed.

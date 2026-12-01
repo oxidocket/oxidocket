@@ -108,7 +108,7 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         .unwrap();
     sqlx::query(
         r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config, secrets, secret_names)
-         VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,
+         VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer_url": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,
     )
     .bind(Uuid::now_v7())
     .execute(a.db())
@@ -168,7 +168,7 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         "creates_password_logins",
         "creates_sso_logins",
         "replaces_settings",
-        "provider_secrets",
+        "provider_review",
     ] {
         assert!(codes.contains(&code), "{code} in {codes:?}");
     }
@@ -220,6 +220,10 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
         let mut text = String::from_utf8(data.clone()).unwrap();
         for (b_id, a_id) in &map {
             text = text.replace(b_id.as_str(), a_id);
+        }
+        if name == "auth_providers.ndjson" {
+            // Providers are imported disabled, for review (documented).
+            text = text.replace("\"enabled\":false", "\"enabled\":true");
         }
         if name == "instance_settings.ndjson" {
             // Local login is never switched off by an import (documented).
@@ -527,7 +531,7 @@ async fn corrupted_and_hostile_archives_are_rejected(pool: PgPool) {
 
     // Unknown entity types written by a newer minor version: warned, ignored.
     let mut future = good.clone();
-    future.push(("sprints.ndjson".into(), b"{\"id\":1}\n".to_vec()));
+    future.push(("retrospectives.ndjson".into(), b"{\"id\":1}\n".to_vec()));
     rehash(&mut future);
     let res = upload(&app, &root, "/api/v1/projects/import", repack(&future)).await;
     res.assert_status(201);
@@ -536,7 +540,10 @@ async fn corrupted_and_hostile_archives_are_rejected(pool: PgPool) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w["message"].as_str().unwrap().contains("sprints.ndjson")),
+            .any(|w| w["message"]
+                .as_str()
+                .unwrap()
+                .contains("retrospectives.ndjson")),
         "{}",
         res.json
     );

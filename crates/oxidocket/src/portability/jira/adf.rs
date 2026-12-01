@@ -84,9 +84,10 @@ impl Converter<'_, '_> {
             "blockquote" | "panel" => self.blocks(node, "> "),
             "bulletList" | "orderedList" => self.list(node),
             "table" => self.table(node),
-            "mediaSingle" | "mediaGroup" | "media" => {
+            "mediaSingle" | "mediaGroup" => self.blocks(node, ""),
+            "media" => {
                 self.unknown.insert("attachments".into());
-                "[attachment not imported]".to_owned()
+                super::wiki::attachment(node["attrs"]["alt"].as_str().unwrap_or_default())
             }
             other => {
                 self.unknown.insert(other.to_owned());

@@ -125,7 +125,13 @@ async fn request_timeout(
     };
     tokio::time::timeout(limit, next.run(req))
         .await
-        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                format!("the request took longer than {} seconds", limit.as_secs()),
+            )
+                .into_response()
+        })
 }
 
 /// Cache policy for the static UI. Vite content-hashes everything under

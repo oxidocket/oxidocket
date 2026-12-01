@@ -157,6 +157,9 @@ pub struct Analyzer {
     errors: Vec<Finding>,
     suppressed: u64,
     warnings: Vec<Finding>,
+    boards: HashMap<Uuid, Uuid>,
+    sprints: HashMap<Uuid, Uuid>,
+    filters: HashSet<Uuid>,
 }
 
 impl Analyzer {
@@ -183,6 +186,9 @@ impl Analyzer {
             errors: Vec::new(),
             suppressed: 0,
             warnings: Vec::new(),
+            boards: HashMap::new(),
+            sprints: HashMap::new(),
+            filters: HashSet::new(),
         }
     }
 
@@ -639,6 +645,164 @@ impl Analyzer {
                     .validate(),
                 );
             }
+            Record::Boards(b) => {
+                let rec = b.name.clone();
+                self.unique_id(at, &rec, b.id);
+                self.project_ref(at, &rec, b.project_id);
+                self.user_ref(at, &rec, "created_by", b.created_by);
+                if b.name.trim().is_empty() || b.name.chars().count() > 80 {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("name"),
+                        "must be 1 to 80 characters",
+                    ));
+                }
+                self.boards.insert(b.id, b.project_id);
+            }
+            Record::BoardColumns(c) => {
+                let rec = c.name.clone();
+                self.unique_id(at, &rec, c.id);
+                match self.boards.get(&c.board_id).copied() {
+                    None => self.error(Finding::at(
+                        "missing_reference",
+                        at,
+                        &rec,
+                        Some("board_id"),
+                        "refers to a board that is not in boards.ndjson",
+                    )),
+                    Some(project) => {
+                        if c.status_ids
+                            .iter()
+                            .any(|s| self.statuses.get(s) != Some(&project))
+                        {
+                            self.error(Finding::at(
+                                "missing_reference",
+                                at,
+                                &rec,
+                                Some("status_ids"),
+                                "refers to a status that is not in the board's project",
+                            ));
+                        }
+                    }
+                }
+            }
+            Record::BoardRanks(r) => {
+                let rec = format!(
+                    "rank of {} on board {}",
+                    self.issue_key(r.issue_id),
+                    r.board_id
+                );
+                let board = self.boards.get(&r.board_id).copied();
+                let issue = self.issues.get(&r.issue_id).map(|i| i.project);
+                if board.is_none() || board != issue {
+                    self.error(Finding::at(
+                        "missing_reference",
+                        at,
+                        &rec,
+                        Some("issue_id"),
+                        "the board or issue is missing, or they belong to different projects",
+                    ));
+                }
+                if !rank::is_valid(&r.rank) {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("rank"),
+                        "is not a valid rank",
+                    ));
+                }
+            }
+            Record::Sprints(sp) => {
+                let rec = sp.name.clone();
+                self.unique_id(at, &rec, sp.id);
+                if self.boards.get(&sp.board_id) != Some(&sp.project_id) {
+                    self.error(Finding::at(
+                        "missing_reference",
+                        at,
+                        &rec,
+                        Some("board_id"),
+                        "refers to a board that is not in this project",
+                    ));
+                }
+                self.user_ref(at, &rec, "created_by", sp.created_by);
+                if sp.name.trim().is_empty() || sp.name.chars().count() > 80 {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("name"),
+                        "must be 1 to 80 characters",
+                    ));
+                }
+                self.sprints.insert(sp.id, sp.project_id);
+            }
+            Record::SprintIssues(si) => {
+                let rec = format!("{} in sprint {}", self.issue_key(si.issue_id), si.sprint_id);
+                let sprint = self.sprints.get(&si.sprint_id).copied();
+                let issue = self.issues.get(&si.issue_id).map(|i| i.project);
+                if sprint.is_none() || sprint != issue || sprint != Some(si.project_id) {
+                    self.error(Finding::at(
+                        "missing_reference",
+                        at,
+                        &rec,
+                        Some("sprint_id"),
+                        "the sprint or issue is missing, or they belong to different projects",
+                    ));
+                }
+            }
+            Record::SavedFilters(f) => {
+                let rec = f.name.clone();
+                self.unique_id(at, &rec, f.id);
+                self.user_ref(at, &rec, "owner_id", Some(f.owner_id));
+                if let Some(p) = f.project_id {
+                    self.project_ref(at, &rec, p);
+                }
+                if f.name.trim().is_empty() || f.name.chars().count() > 100 {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("name"),
+                        "must be 1 to 100 characters",
+                    ));
+                }
+                if f.description.chars().count() > 1000 {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("description"),
+                        "must be at most 1000 characters",
+                    ));
+                }
+                if let Err(e) = crate::search::filters::validate(&f.oql) {
+                    self.error(Finding::at(
+                        "invalid_field",
+                        at,
+                        &rec,
+                        Some("oql"),
+                        &e.to_string(),
+                    ));
+                }
+                self.unique_name(at, Entity::SavedFilters, f.owner_id, &f.name);
+                self.filters.insert(f.id);
+            }
+            Record::FilterStars(st) => {
+                let rec = format!("star of {} on {}", st.user_id, st.filter_id);
+                self.user_ref(at, &rec, "user_id", Some(st.user_id));
+                if !self.filters.contains(&st.filter_id) {
+                    self.error(Finding::at(
+                        "missing_reference",
+                        at,
+                        &rec,
+                        Some("filter_id"),
+                        "refers to a filter that is not in saved_filters.ndjson",
+                    ));
+                }
+            }
         }
     }
 
@@ -653,6 +817,16 @@ impl Analyzer {
                 entity: Entity::Issues,
                 line: i.line,
             };
+            if parent == *id {
+                problems.push(Finding::at(
+                    "invalid_hierarchy",
+                    at,
+                    &key,
+                    Some("parent_id"),
+                    "an issue cannot be its own parent",
+                ));
+                continue;
+            }
             match self.issues.get(&parent) {
                 Some(p) if p.project == i.project => {
                     let level = |t: Uuid| self.types.get(&t).map_or(0, |t| t.1);
@@ -770,8 +944,23 @@ impl Visitor for Analyzer {
     }
 
     fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
+        if self.expected == ScopeKind::Project
+            && let Some(what) = super::format::instance_only(&record)
+        {
+            return Err(super::format::scope_error(at.file(), at.line, what));
+        }
         self.check(at, record);
         Ok(())
+    }
+
+    fn nul(&mut self, at: At) {
+        self.error(Finding::at(
+            "invalid_text",
+            at,
+            &format!("record on line {}", at.line),
+            None,
+            "contains a NUL character (\\u0000), which cannot be stored",
+        ));
     }
 
     fn end_file(&mut self, entity: Entity) -> Result<(), FormatError> {

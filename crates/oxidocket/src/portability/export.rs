@@ -22,15 +22,17 @@ use super::{
     codec::{self, MemberStats, Packer},
     export_limit,
     format::{
-        AccountRecord, CommentRecord, Entity, HistoryRecord, Includes, IssueRecord,
-        IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord, ProjectRecord, ProviderRecord, Scope,
-        ScopeKind, SettingsRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord,
+        AccountRecord, CommentRecord, Entity, FilterStarRecord, HistoryRecord, Includes,
+        IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord, ProjectRecord,
+        ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord, StatusRecord,
+        TransitionRecord, UserRecord, WatcherRecord,
     },
     io_err,
     store::{self, NewArchive},
 };
 use crate::{
     admin::settings::Settings,
+    agile::import::{self as agile_import, AgileData},
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -124,6 +126,12 @@ fn referenced_users_sql() -> String {
                         WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})
              UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})
              UNION ALL SELECT actor_id FROM issue_history WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
+             UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
+             UNION ALL SELECT owner_id FROM saved_filters
+                        WHERE visibility = 'project' AND project_id = ANY($1)
+             UNION ALL SELECT s.user_id FROM saved_filter_stars s JOIN saved_filters f ON f.id = s.filter_id
+                        WHERE f.visibility = 'project' AND f.project_id = ANY($1)
          ) x WHERE u IS NOT NULL"
     )
 }
@@ -230,9 +238,13 @@ struct Plan<'a> {
     req: &'a ExportJob,
     projects: Vec<Uuid>,
     users: Vec<Uuid>,
+    /// Boards and sprints of the exported projects (read once, in the
+    /// agile team's canonical order).
+    agile: AgileData,
 }
 
 /// Stream one entity's file (in canonical order) into `out`.
+#[allow(clippy::too_many_lines)] // one arm per entity file
 async fn entity(
     read: &mut PgConnection,
     out: &mut Out<'_>,
@@ -329,7 +341,48 @@ async fn entity(
             );
             rows(read, sql, ids, out, |r: HistoryRecord| r).await
         }
+        Entity::Boards => cached(out, &p.agile.boards).await,
+        Entity::BoardColumns => cached(out, &p.agile.columns).await,
+        Entity::BoardRanks => cached(out, &p.agile.board_ranks).await,
+        Entity::Sprints => cached(out, &p.agile.sprints).await,
+        Entity::SprintIssues => cached(out, &p.agile.sprint_issues).await,
+        Entity::SavedFilters => {
+            let sql = format!(
+                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at
+                   FROM saved_filters WHERE {} ORDER BY id",
+                filters_where(instance)
+            );
+            rows(read, sql, ids, out, |r: SavedFilterRecord| r).await
+        }
+        Entity::FilterStars => {
+            let sql = format!(
+                "SELECT user_id, filter_id, starred_at FROM saved_filter_stars
+                  WHERE filter_id IN (SELECT id FROM saved_filters WHERE {}) ORDER BY filter_id, user_id",
+                filters_where(instance)
+            );
+            rows(read, sql, ids, out, |r: FilterStarRecord| r).await
+        }
     }
+}
+
+/// Saved filters in scope: all of them, or those shared with the projects.
+fn filters_where(instance: bool) -> &'static str {
+    if instance {
+        "$1::uuid[] IS NOT NULL"
+    } else {
+        "visibility = 'project' AND project_id = ANY($1)"
+    }
+}
+
+/// Encode already-loaded records in batches.
+async fn cached<T: Clone + Serialize + Send + 'static>(
+    out: &mut Out<'_>,
+    items: &[T],
+) -> ApiResult<()> {
+    for batch in items.chunks(BATCH) {
+        out.flush(batch.to_vec()).await?;
+    }
+    Ok(())
 }
 
 pub fn filename(scope: &Scope, at: DateTime<Utc>) -> String {
@@ -387,10 +440,20 @@ pub async fn run(
     .bind(&project_ids)
     .fetch_one(&mut *read)
     .await?;
+    let mut agile = AgileData::default();
+    for id in &project_ids {
+        let one = agile_import::export_project(&mut read, *id).await?;
+        agile.boards.extend(one.boards);
+        agile.columns.extend(one.columns);
+        agile.board_ranks.extend(one.board_ranks);
+        agile.sprints.extend(one.sprints);
+        agile.sprint_issues.extend(one.sprint_issues);
+    }
     let plan = Plan {
         req,
         projects: project_ids.clone(),
         users,
+        agile,
     };
     #[allow(clippy::cast_precision_loss)] // progress only
     let step = |i: usize| (i + 1) as f32 / Entity::ALL.len() as f32;

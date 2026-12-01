@@ -28,6 +28,7 @@ pub mod format;
 pub mod jira;
 pub mod plan;
 pub mod store;
+pub mod write;
 
 use std::{
     sync::{
@@ -131,6 +132,16 @@ pub fn limits_for(source: &str) -> Limits {
 /// and pending uploads are kept before cleanup deletes them.
 pub static RETENTION: LazyLock<Duration> = LazyLock::new(|| {
     Duration::from_secs(env_u64("OXIDOCKET_EXPORT_RETENTION_HOURS", 24).max(1) * 3600)
+});
+
+/// `OXIDOCKET_JIRA_CONVERSIONS` (default 1): Jira files converted at once per
+/// pod. Each holds several times its size in memory, so others wait.
+pub static JIRA_CONVERSIONS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
+    tokio::sync::Semaphore::new(
+        usize::try_from(env_u64("OXIDOCKET_JIRA_CONVERSIONS", 1))
+            .unwrap_or(1)
+            .max(1),
+    )
 });
 
 /// `OXIDOCKET_EXPORT_MAX_BYTES` (default 2 GiB): the largest export archive

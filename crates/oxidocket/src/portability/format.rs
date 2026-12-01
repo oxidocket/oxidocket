@@ -14,8 +14,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub use crate::agile::import::{
+    BoardRankRecord, BoardRecord, ColumnRecord, SprintIssueRecord, SprintRecord,
+};
 use crate::{
     auth::authz::ProjectRole,
+    search::filters::FilterVisibility,
     work::{issues::Priority, projects::Visibility, statuses::StatusCategory},
 };
 
@@ -257,6 +261,31 @@ pub struct HistoryRecord {
     pub new_value: Option<Value>,
 }
 
+/// A saved search filter. Project archives carry only filters shared with
+/// an exported project; full-instance archives carry them all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct SavedFilterRecord {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub oql: String,
+    pub visibility: FilterVisibility,
+    pub project_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A user's star on a saved filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct FilterStarRecord {
+    pub user_id: Uuid,
+    pub filter_id: Uuid,
+    pub starred_at: DateTime<Utc>,
+}
+
 macro_rules! define_entities {
     ($($variant:ident, $field:ident, $ty:ident, $file:literal;)*) => {
         /// The entity files of format v1, in archive order.
@@ -335,6 +364,13 @@ define_entities! {
     Links, links, LinkRecord, "links.ndjson";
     Watchers, watchers, WatcherRecord, "watchers.ndjson";
     History, history, HistoryRecord, "history.ndjson";
+    Boards, boards, BoardRecord, "boards.ndjson";
+    BoardColumns, board_columns, ColumnRecord, "board_columns.ndjson";
+    BoardRanks, board_ranks, BoardRankRecord, "board_ranks.ndjson";
+    Sprints, sprints, SprintRecord, "sprints.ndjson";
+    SprintIssues, sprint_issues, SprintIssueRecord, "sprint_issues.ndjson";
+    SavedFilters, saved_filters, SavedFilterRecord, "saved_filters.ndjson";
+    FilterStars, filter_stars, FilterStarRecord, "saved_filter_stars.ndjson";
 }
 
 /// One NDJSON line (with its newline).
@@ -391,6 +427,9 @@ impl Dataset {
         self.links.sort_by_key(|l| l.id);
         self.watchers.sort_by_key(|w| (w.issue_id, w.user_id));
         self.history.sort_by_key(|h| (h.issue_id, h.at));
+        self.saved_filters.sort_by_key(|f| f.id);
+        self.filter_stars.sort_by_key(|s| (s.filter_id, s.user_id));
+        // Agile files keep the order of `agile::import::export_project`.
     }
 
     /// Decode in-memory files (tests).
@@ -409,6 +448,42 @@ impl Dataset {
         }
         Ok(ds)
     }
+}
+
+/// What a record carries that only a full-instance archive may contain:
+/// instance settings, SSO providers, account state and sign-in identities,
+/// and saved filters that are not shared with a project. A project archive
+/// with any of these is refused, on upload and again at apply.
+pub fn instance_only(record: &Record) -> Option<&'static str> {
+    match record {
+        Record::Settings(_) => Some("instance settings"),
+        Record::Providers(_) => Some("single sign-on providers"),
+        Record::Users(u)
+            if u.account.is_some() || u.auth_source.is_some() || u.external_id.is_some() =>
+        {
+            Some("account state and sign-in identities of users")
+        }
+        Record::SavedFilters(f)
+            if f.visibility != FilterVisibility::Project || f.project_id.is_none() =>
+        {
+            Some("private and public saved filters")
+        }
+        _ => None,
+    }
+}
+
+/// The refusal for [`instance_only`] data in a project archive.
+pub fn scope_error(file: &str, line: u64, what: &str) -> FormatError {
+    FormatError::new(format!(
+        "{file} line {line}: {what} can only come from a full-instance archive \
+         (POST /admin/import); this project archive was refused"
+    ))
+}
+
+/// Whether a JSON line holds a NUL character (`\u0000`), which Postgres
+/// text cannot store.
+pub fn has_nul(line: &[u8]) -> bool {
+    line.windows(6).any(|w| w.eq_ignore_ascii_case(br"\u0000"))
 }
 
 // ----------------------------------------------------------------- manifest
