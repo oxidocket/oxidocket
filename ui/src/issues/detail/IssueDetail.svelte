@@ -15,8 +15,8 @@
   import Markdown from '../Markdown.svelte';
   import MarkdownEditor from '../MarkdownEditor.svelte';
   import Fields from './Fields.svelte';
-  import PausedNote from '../PausedNote.svelte';
-  import { writesPaused } from '../../state/writes.svelte.js';
+  import PausedNote from '../../components/PausedNote.svelte';
+  import { writesPaused } from '../../state/instance.svelte.js';
   import SubIssues from './SubIssues.svelte';
   import Links from './Links.svelte';
   import Timeline from './Timeline.svelte';

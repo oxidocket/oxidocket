@@ -10,6 +10,8 @@
   import Textarea from '../components/Textarea.svelte';
   import Dialog from '../components/Dialog.svelte';
   import Members from '../issues/settings/Members.svelte';
+  import PausedNote from '../components/PausedNote.svelte';
+  import { writesPaused } from '../state/instance.svelte.js';
   import Statuses from '../issues/settings/Statuses.svelte';
   import Types from '../issues/settings/Types.svelte';
   import { api, ApiError } from '../lib/api.js';
@@ -120,7 +122,9 @@
         </ul>
       </nav>
 
-      <div class="content">
+      <!-- During maintenance every control here is disabled at once (and says why). -->
+      <fieldset class="content" disabled={writesPaused()}>
+        <PausedNote />
         {#if tab === 'general'}
           <section class="panel card" aria-labelledby="gen-h">
             <h2 id="gen-h">Details</h2>
@@ -156,7 +160,7 @@
         {:else}
           <Types {meta} />
         {/if}
-      </div>
+      </fieldset>
     </div>
   {/if}
 </div>
@@ -208,6 +212,10 @@
     color: var(--accent);
   }
   .content {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-inline-size: 0;
     display: grid;
     gap: var(--space-6);
     min-width: 0;

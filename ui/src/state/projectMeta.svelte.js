@@ -6,7 +6,7 @@ import { api } from '../lib/api.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { loadProjects } from './projects.svelte.js';
-import { writesPaused } from './writes.svelte.js';
+import { writesPaused } from './instance.svelte.js';
 
 const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
 
@@ -31,6 +31,10 @@ class ProjectMeta {
   /** Members and admins edit issues; nobody edits an archived project, or while writes are paused. */
   get canEdit() {
     return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !writesPaused();
+  }
+  /** Allowed to contribute (members, admins; not archived), even while writes are paused. */
+  get canContribute() {
+    return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member;
   }
   get isAdmin() {
     return this.role === 'admin';

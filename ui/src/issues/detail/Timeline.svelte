@@ -11,6 +11,7 @@
   import { untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
+  import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
   import { errorText, failToast } from '../../state/issues.svelte.js';
@@ -43,7 +44,7 @@
   const base = $derived(`/issues/${encodeURIComponent(key)}`);
   const visible = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
   const commentCount = $derived((items ?? []).filter((a) => a.kind === 'comment').length);
-  const canModerate = (a) => a.actor?.id === session.user?.id || meta.isAdmin;
+  const canModerate = (a) => !writesPaused() && (a.actor?.id === session.user?.id || meta.isAdmin);
 
   let loadSeq = 0;
   async function load(path) {
@@ -188,7 +189,8 @@
     </ol>
   {/if}
 
-  {#if meta.canEdit}
+  <!-- Kept during maintenance (Save is disabled there), so drafts stay in view. -->
+  {#if meta.canContribute}
     <div class="composer" bind:this={composer}>
       <Avatar user={session.user} size={28} />
       <div class="grow">

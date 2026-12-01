@@ -3,6 +3,8 @@
   import Button from '../components/Button.svelte';
   import Kbd from '../components/Kbd.svelte';
   import Markdown from './Markdown.svelte';
+  import PausedNote from '../components/PausedNote.svelte';
+  import { writesPaused } from '../state/instance.svelte.js';
 
   let uid = $props.id();
 
@@ -44,7 +46,7 @@
   function onKey(e) {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      onsave?.(value);
+      if (!writesPaused()) onsave?.(value);
     } else if (e.key === 'Escape' && oncancel) {
       e.preventDefault();
       e.stopPropagation();
@@ -81,9 +83,9 @@
   {#if error}<p class="error" id="{uid}-err" role="alert">{error}</p>{/if}
   {#if !hideActions}
     <div class="actions">
-      <span class="keys"><Kbd keys="mod+enter" subtle /> to {saveLabel.toLowerCase()}</span>
+      {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {saveLabel.toLowerCase()}</span>{/if}
       {#if oncancel}<Button size="sm" variant="ghost" onclick={oncancel}>Cancel</Button>{/if}
-      <Button size="sm" variant="primary" loading={saving} onclick={() => onsave?.(value)}>{saveLabel}</Button>
+      <Button size="sm" variant="primary" loading={saving} disabled={writesPaused()} onclick={() => onsave?.(value)}>{saveLabel}</Button>
     </div>
   {/if}
 </div>

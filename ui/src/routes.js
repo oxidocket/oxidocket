@@ -11,5 +11,6 @@ export const routes = [
   { path: '/issues/:key', name: 'issue', title: 'Issue', load: () => import('./routes/Issue.svelte') },
   { path: '/settings/:tab?', name: 'settings', title: 'Settings', load: () => import('./routes/Settings.svelte') },
   { path: '/explorer/:op?', name: 'explorer', title: 'API explorer', load: () => import('./routes/ApiExplorer.svelte') },
+  { path: '/admin/:section?/:id?', name: 'admin', title: 'Administration', load: () => import('./routes/admin/Admin.svelte') },
   { path: '*', name: 'notFound', title: 'Not found', load: () => import('./routes/NotFound.svelte') },
 ];

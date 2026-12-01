@@ -10,6 +10,8 @@
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
   import { projects } from '../state/projects.svelte.js';
   import { baseCommands } from '../state/commands.js';
+  import { session } from '../state/session.svelte.js';
+  import { instance } from '../state/instance.svelte.js';
 
   const MAX_PROJECTS = 8;
   const primary = [
@@ -38,8 +40,8 @@
 
 <nav class="sidebar" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
   <div class="head">
-    <a href="/" class="brand" aria-label="OxiDocket home">
-      <Logo size={26} wordmark={!collapsed} label="OxiDocket" />
+    <a href="/" class="brand" aria-label="{instance.name} home">
+      <Logo size={26} wordmark={!collapsed} name={instance.name} src={instance.logo_url} />
     </a>
     {#if !collapsed}
       <IconButton icon="sidebar" label="Collapse sidebar" shortcut="[" size="sm" onclick={toggleSidebar} class="collapse" />
@@ -85,6 +87,7 @@
   </div>
 
   <div class="foot">
+    {#if session.user?.is_admin}{@render link('/admin', 'Administration', 'shield', isActive('/admin'))}{/if}
     {@render link('/settings', 'Settings', 'settings', isActive('/settings'))}
     {#if collapsed}
       <IconButton icon="sidebar" label="Expand sidebar" shortcut="[" placement="right" onclick={toggleSidebar} class="expand" />
@@ -129,6 +132,7 @@
   }
   .brand {
     display: inline-flex;
+    min-width: 0;
     border-radius: var(--radius-sm);
     color: var(--text);
     text-decoration: none;

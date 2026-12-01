@@ -8,6 +8,8 @@
   import { formatDate, isSafeUrl } from '../../lib/format.js';
   import { session, updateUser } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import PausedNote from '../../components/PausedNote.svelte';
+  import { writesPaused } from '../../state/instance.svelte.js';
 
   const SOURCE = { local: 'OxiDocket account', ldap: 'Directory (LDAP)', oidc: 'Single sign-on (OIDC)', saml: 'Single sign-on (SAML)' };
 
@@ -82,8 +84,9 @@
     </div>
     <p class="since muted">Member since {formatDate(session.user?.created_at)}</p>
     <div class="actions">
+      <PausedNote />
       <Button variant="ghost" disabled={!dirty || busy} onclick={() => ((form = { ...saved }), (errors = {}))}>Discard</Button>
-      <Button variant="primary" type="submit" disabled={!dirty} loading={busy}>Save profile</Button>
+      <Button variant="primary" type="submit" disabled={!dirty || writesPaused()} loading={busy}>Save profile</Button>
     </div>
   </form>
 </section>

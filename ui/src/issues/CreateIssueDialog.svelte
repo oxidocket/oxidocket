@@ -17,6 +17,7 @@
   import { focusFirstInvalid } from '../lib/forms.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
   import { confirmAction, confirmState } from '../state/confirm.svelte.js';
+  import { writesPaused } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { session } from '../state/session.svelte.js';
@@ -227,7 +228,7 @@
       {#if count && another}<span class="muted">({count} created)</span>{/if}
     </label>
     <Button variant="ghost" onclick={requestClose}>Cancel</Button>
-    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta}>Create issue</Button>
+    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || writesPaused()}>Create issue</Button>
   {/snippet}
 </Dialog>
 

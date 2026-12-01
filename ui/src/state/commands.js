@@ -1,6 +1,7 @@
 // The single registry of user actions. The command palette lists them, the
 // keymap binds those with `keys`, and the `?` overlay documents them.
 import { navigate } from './nav.svelte.js';
+import { adminCommands } from './adminCommands.js';
 import { ui, toggleSidebar } from './ui.svelte.js';
 import { setTheme, theme, THEME_META } from './theme.svelte.js';
 import { logout } from './session.svelte.js';
@@ -65,6 +66,7 @@ export function baseCommands() {
       run: () => setTheme(pref),
     })),
     { id: 'sign-out', title: 'Sign out', group: 'Account', icon: 'log-out', keywords: 'logout log out', run: () => logout().then(() => navigate('/login')) },
+    ...adminCommands(),
   ];
 }
 

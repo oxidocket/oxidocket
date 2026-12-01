@@ -7,10 +7,12 @@
   let uid = $props.id();
 
   /**
+   * `side` makes it a full-height sheet on the right (details drawers), `width` its width in px.
+   * `header` renders above the title (e.g. an avatar).
    * @type {{ open?: boolean, title: string, description?: string, size?: 'sm'|'md'|'lg',
    *          dismissible?: boolean, onclose?: () => void, class?: string,
    *          children?: import('svelte').Snippet, footer?: import('svelte').Snippet, header?: import('svelte').Snippet,
-   *          bare?: boolean, labelledby?: string }}
+   *          bare?: boolean, labelledby?: string, side?: boolean, width?: number }}
    */
   let {
     open = $bindable(false),
@@ -22,7 +24,10 @@
     class: cls = '',
     children,
     footer,
+    header,
     bare = false,
+    side = false,
+    width,
   } = $props();
 
   /** @type {HTMLDialogElement} */
@@ -60,6 +65,8 @@
   bind:this={el}
   class="dialog {size} {cls}"
   class:bare
+  class:side
+  style:--w={width ? `${width}px` : undefined}
   aria-labelledby="{uid}-title"
   aria-describedby={description ? `${uid}-desc` : undefined}
   onclose={handleClose}
@@ -73,7 +80,8 @@
         {@render children?.()}
       {:else}
         <header>
-          <div>
+          <div class="titles">
+            {@render header?.()}
             <h2 id="{uid}-title">{title}</h2>
             {#if description}<p id="{uid}-desc">{description}</p>{/if}
           </div>
@@ -154,6 +162,48 @@
   }
   @keyframes fade {
     from {
+      opacity: 0;
+    }
+  }
+  .titles {
+    min-width: 0;
+  }
+  /* Side sheet: full height on the right, sliding in. */
+  .side {
+    width: min(var(--w), 100vw);
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0 0 0 auto;
+  }
+  .side[open] {
+    animation: slide var(--dur-3) var(--ease-out);
+  }
+  /* The sheet itself isn't a control; its contents show focus. */
+  .dialog:focus-visible {
+    outline: none;
+  }
+  .side .panel {
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    border-width: 0 0 0 1px;
+  }
+  .side header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: var(--space-4);
+  }
+  .side h2 {
+    overflow-wrap: anywhere;
+  }
+  .side .body {
+    flex: 1;
+    padding-top: var(--space-5);
+    padding-bottom: var(--space-8);
+  }
+  @keyframes slide {
+    from {
+      transform: translateX(24px);
       opacity: 0;
     }
   }

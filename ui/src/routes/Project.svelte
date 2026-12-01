@@ -13,8 +13,8 @@
   import Kbd from '../components/Kbd.svelte';
   import Icon from '../components/Icon.svelte';
   import FilterBar from '../issues/list/FilterBar.svelte';
-  import PausedNote from '../issues/PausedNote.svelte';
-  import { writesPaused } from '../state/writes.svelte.js';
+  import PausedNote from '../components/PausedNote.svelte';
+  import { writesPaused } from '../state/instance.svelte.js';
   import IssueTable from '../issues/list/IssueTable.svelte';
   import BulkBar from '../issues/list/BulkBar.svelte';
   import IssueDetail from '../issues/detail/IssueDetail.svelte';

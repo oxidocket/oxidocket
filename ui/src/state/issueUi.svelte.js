@@ -2,7 +2,7 @@
 // defaults to (the one you're looking at, else the last one you used).
 import { projects } from './projects.svelte.js';
 import { toast } from './toasts.svelte.js';
-import { writesPaused } from './writes.svelte.js';
+import { writesPaused, WRITES_PAUSED } from './instance.svelte.js';
 
 const LAST_KEY = 'oxidocket.issues.lastProject';
 
@@ -25,7 +25,7 @@ export const issueUi = $state({
 /** Open the create-issue dialog. */
 export function openCreateIssue(defaults = {}) {
   if (writesPaused()) {
-    toast.info('Creating issues is paused while OxiDocket is being maintained.');
+    toast.info(WRITES_PAUSED, { claim: true });
     return;
   }
   const key = defaults.projectKey || issueUi.contextProject;

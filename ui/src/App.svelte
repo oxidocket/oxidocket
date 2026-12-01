@@ -7,6 +7,7 @@
   import Button from './components/Button.svelte';
   import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
   import { session, loadSession } from './state/session.svelte.js';
+  import { instance } from './state/instance.svelte.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { boundCommands } from './state/commands.js';
@@ -32,7 +33,8 @@
   $effect(() => {
     if (session.status === 'anon' && !isPublic && nav.route) {
       const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;
-      navigate(`/login${next}`, { replace: true });
+      // Forced: an ended session must reach sign-in even past an unsaved-edits guard.
+      navigate(`/login${next}`, { replace: true, force: true });
     } else if (session.status === 'authed' && nav.route?.name === 'login') {
       navigate(safeRedirect(nav.query.next), { replace: true });
     }
@@ -44,7 +46,7 @@
   });
 
   $effect(() => {
-    document.title = documentTitle(crumbsFor(nav, page));
+    document.title = documentTitle(crumbsFor(nav, page), instance.name);
   });
 
   // Global shortcuts, only for signed-in users. While a modal is open only
