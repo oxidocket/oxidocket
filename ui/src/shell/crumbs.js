@@ -21,6 +21,15 @@ export function crumbsFor(nav, page = {}) {
     }
     case 'projectSettings':
       return [{ label: 'Projects', href: '/projects' }, { label: page.title || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.title }, { label: 'Settings' }];
+    case 'board': {
+      const project = { label: page.project || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.project };
+      const head = [{ label: 'Projects', href: '/projects' }, project];
+      const board = nav.params.board;
+      if (!board) return [...head, { label: 'Boards' }];
+      const tabLabel = { backlog: 'Backlog', reports: 'Reports', settings: 'Settings' }[tab ?? ''];
+      const name = page.title || 'Board';
+      return tabLabel ? [...head, { label: name, href: `/projects/${encodeURIComponent(key ?? '')}/boards/${board}` }, { label: tabLabel }] : [...head, { label: name }];
+    }
     case 'settings':
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
     case 'explorer':

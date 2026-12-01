@@ -17,7 +17,7 @@
   import { writesPaused } from '../state/instance.svelte.js';
   import IssueTable from '../issues/list/IssueTable.svelte';
   import BulkBar from '../issues/list/BulkBar.svelte';
-  import IssueDetail from '../issues/detail/IssueDetail.svelte';
+  import IssuePanel from '../issues/IssuePanel.svelte';
   import { api } from '../lib/api.js';
   import { createIssueList } from '../lib/issueList.js';
   import { activeCount, emptyFilters, filtersToQuery, parseFilters, toSearch } from '../lib/issueFilters.js';
@@ -32,6 +32,7 @@
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { tooltip } from '../lib/tooltip.js';
+  import { boardCommands, boardHref, lastBoard } from '../boards/links.js';
 
   /** @type {{ params: { key: string } }} */
   let { params } = $props();
@@ -64,7 +65,6 @@
   /** @type {any} */ let table = $state();
   /** @type {any} */ let filterBar = $state();
   /** @type {any} */ let bulkBar = $state();
-  /** @type {HTMLElement} */ let panel = $state();
 
   // A deep link to an issue: ask for it first, before everything else on
   // the page (the panel joins this request).
@@ -74,6 +74,11 @@
     meta.load();
   });
   $effect(() => meta.follow());
+  // The project's boards: the Boards button and "Go to board …" in the palette.
+  $effect(() => {
+    if (meta.status === 'ready') meta.loadBoards().catch(() => {});
+  });
+  $effect(() => registerCommands(boardCommands(meta.key, meta.boards, null, navigate)));
   $effect(() => {
     issueUi.contextProject = meta.key;
     if (project) page.title = project.name;
@@ -133,24 +138,6 @@
     const { issue: _, ...rest } = nav.query;
     navigate(`${nav.path}${toSearch(rest)}`, { scroll: false });
     tick().then(() => table?.focus());
-  }
-
-  // Move focus into the panel when it opens (also from a deep link): to the
-  // panel now, and to its title once the issue has loaded.
-  let wasOpen = false;
-  let focusTitle = false;
-  $effect(() => {
-    const isOpen = !!openKey;
-    if (isOpen && !wasOpen) {
-      focusTitle = true;
-      tick().then(() => (panel?.querySelector('#panel-title') ?? panel)?.focus({ preventScroll: true }));
-    }
-    wasOpen = isOpen;
-  });
-  function onPanelReady() {
-    if (!focusTitle) return;
-    focusTitle = false;
-    tick().then(() => panel?.querySelector('#panel-title')?.focus({ preventScroll: true }));
   }
 
   // The cursor follows the open issue, however it was opened (deep link,
@@ -261,6 +248,9 @@
         {/if}
       </div>
       <div class="actions">
+        {#if meta.boards?.length || meta.isAdmin}
+          <Button variant="secondary" icon="board" href={boardHref(project.key, meta.boards?.some((b) => b.id === lastBoard(project.key)) ? lastBoard(project.key) : undefined)} {@attach tooltip('Open board', { shortcut: 'G B' })}>Boards</Button>
+        {/if}
         {#if meta.isAdmin}
           <IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />
         {/if}
@@ -335,9 +325,7 @@
 
 <!-- The panel loads its issue alongside the project details, not after them. -->
 {#if openKey && meta.status !== 'missing' && meta.status !== 'error'}
-  <aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {openKey}">
-    <IssueDetail issueKey={openKey} mode="panel" headingId="panel-title" onclose={closePanel} onready={onPanelReady} />
-  </aside>
+  <IssuePanel issueKey={openKey} onclose={closePanel} />
 {/if}
 
 {#if selectedKeys.length && meta.canEdit}
@@ -346,9 +334,6 @@
 </div>
 
 <style>
-  .project-root {
-    --panel-w: clamp(440px, 44vw, 780px);
-  }
   @media (min-width: 1280px) {
     .project-root.with-panel {
       --bulk-offset: var(--panel-w);
@@ -449,35 +434,7 @@
     align-items: center;
     height: 42px;
   }
-  .side-panel {
-    position: fixed;
-    top: var(--topbar-height);
-    right: 0;
-    bottom: 0;
-    z-index: calc(var(--z-topbar) - 1);
-    width: var(--panel-w);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: var(--space-5) var(--space-6) var(--space-12);
-    background: var(--bg);
-    border-left: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-3);
-    animation: slide var(--dur-3) var(--ease-out);
-  }
-  .side-panel:focus {
-    outline: none;
-  }
-  @keyframes slide {
-    from {
-      translate: 24px 0;
-      opacity: 0;
-    }
-  }
   @media (max-width: 900px) {
-    .side-panel {
-      width: 100%;
-      padding: var(--space-4);
-    }
     .hint {
       display: none;
     }

@@ -91,6 +91,9 @@ export const icons = {
   maximize: '<path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/>',
   layers: '<path d="m12 3.5 8.5 4.5L12 12.5 3.5 8z"/><path d="m3.5 12 8.5 4.5 8.5-4.5M3.5 16l8.5 4.5 8.5-4.5"/>',
   activity: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+  board: '<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M9.5 4v16M14.5 4v16"/><path d="M5.5 7.5h2M11 7.5h2M11 10.5h2M16.5 7.5h2"/>',
+  chart: '<path d="M4 4v16h16"/><path d="M8 15v-3M12 15V8M16 15v-5"/>',
+  flag: '<path d="M5 21V4.5M5 4.5h11l-2 4 2 4H5"/>',
   dot: '<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>',
 };
 

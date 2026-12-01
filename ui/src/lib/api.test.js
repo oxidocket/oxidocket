@@ -283,6 +283,13 @@ describe('response headers and ETags', () => {
     expect(r.etag).toBe('"3"');
   });
 
+  it('reports 304 Not Modified as unchanged for a conditional { full: true } read', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 304, headers: { etag: '"3"' } }));
+    const r = await api.get('/boards/b/view', { full: true, headers: { 'If-None-Match': '"3"' } });
+    expect(r).toEqual(expect.objectContaining({ data: null, notModified: true, etag: '"3"' }));
+    expect(fetchMock.mock.calls[0][1].headers['If-None-Match']).toBe('"3"');
+  });
+
   it('exposes the ETag of an error response (409 conflicts)', async () => {
     fetchMock.mockResolvedValue(
       new Response('{"type":"version_conflict","title":"Conflict","status":409,"current":{"version":4}}', {

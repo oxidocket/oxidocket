@@ -9,6 +9,10 @@ describe('shortcut registry', () => {
     expect(findPrefixConflicts(bindings)).toEqual([]);
   });
 
+  it('binds g b to go to a board', () => {
+    expect(baseCommands().find((c) => c.keys === 'g b')?.id).toBe('go-board');
+  });
+
   it('binds c to create an issue', () => {
     expect(baseCommands().find((c) => c.keys === ISSUE_KEYS.create)?.id).toBe('new-issue');
   });
