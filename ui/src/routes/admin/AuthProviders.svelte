@@ -47,6 +47,17 @@
   $effect(() => {
     if (features.authSettings) api.get('/admin/auth-settings').then((s) => (auth = s)).catch(() => {});
   });
+  // Before password sign-in goes off: how many administrators could still
+  // sign in (through a provider)? The server only checks that a provider is on.
+  /** @type {number|null} */ let ssoAdmins = $state(null);
+  async function askLocalOff() {
+    ssoAdmins = null;
+    confirmLocalOff = true;
+    const totals = await Promise.all(
+      ['ldap', 'oidc', 'saml'].map((s) => api.get(`/users?is_admin=true&is_active=true&auth_source=${s}&limit=1`).then((r) => r.total ?? 0).catch(() => 0)),
+    );
+    ssoAdmins = totals.reduce((a, b) => a + b, 0);
+  }
   async function setLocalLogin(enabled) {
     authBusy = true;
     authRefusal = '';
@@ -199,7 +210,7 @@
       <div class="local-act">
         <Lozenge tone={auth.local_login_enabled || auth.local_login_forced ? 'accent' : 'neutral'}>{auth.local_login_enabled || auth.local_login_forced ? 'On' : 'Off'}</Lozenge>
         {#if !auth.local_login_forced}
-          <Button size="sm" loading={authBusy} onclick={() => (auth.local_login_enabled ? (confirmLocalOff = true) : setLocalLogin(true))}>{auth.local_login_enabled ? 'Turn off' : 'Turn on'}</Button>
+          <Button size="sm" loading={authBusy} onclick={() => (auth.local_login_enabled ? askLocalOff() : setLocalLogin(true))}>{auth.local_login_enabled ? 'Turn off' : 'Turn on'}</Button>
         {/if}
       </div>
     </section>
@@ -287,12 +298,21 @@
 </Dialog>
 
 <Dialog bind:open={confirmLocalOff} size="sm" title="Turn off password sign-in?">
-  <p class="muted">
-    People will only be able to sign in through {enabledCount ? plural(enabledCount, 'enabled provider') : 'a provider, and none is enabled'}. Anyone without a linked identity, administrators included, is locked out until it's back on.
-  </p>
+  {#if ssoAdmins === null}
+    <Skeleton lines={2} />
+  {:else if ssoAdmins === 0}
+    <div class="adm-note danger" role="alert">
+      <Icon name="alert" size={16} />
+      <span>No administrator signs in through a provider, so nobody could administer OxiDocket afterwards. Link an administrator to a provider first.</span>
+    </div>
+  {:else}
+    <p class="muted">
+      People will only be able to sign in through {enabledCount ? plural(enabledCount, 'enabled provider') : 'a provider, and none is enabled'}. Anyone without a linked identity is locked out until it's back on. {plural(ssoAdmins, 'administrator')} {ssoAdmins === 1 ? 'signs' : 'sign'} in through a provider.
+    </p>
+  {/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirmLocalOff = false)}>Cancel</Button>
-    <Button variant="danger" loading={authBusy} disabled={!enabledCount} onclick={() => setLocalLogin(false)}>Turn off</Button>
+    <Button variant="danger" loading={authBusy} disabled={!enabledCount || !ssoAdmins} onclick={() => setLocalLogin(false)}>Turn off</Button>
   {/snippet}
 </Dialog>
 
