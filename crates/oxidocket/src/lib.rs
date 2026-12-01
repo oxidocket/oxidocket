@@ -11,6 +11,8 @@ pub mod config;
 pub mod coord;
 pub mod db;
 pub mod error;
+pub mod healthcheck;
+pub mod metrics;
 pub mod state;
 pub mod telemetry;
 pub mod users;

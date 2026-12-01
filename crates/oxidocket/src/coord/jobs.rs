@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, task::JoinHandle};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -209,26 +209,43 @@ pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
     Ok(true)
 }
 
-/// Spawn `n` workers for this pod.
-pub fn spawn_workers(state: &AppState, n: usize) {
+/// Spawn `n` workers for this pod. Once `state.shutdown` begins, each worker
+/// finishes its current job and exits without claiming another; await the
+/// returned handles with [`drain`].
+pub fn spawn_workers(state: &AppState, n: usize) -> Vec<JoinHandle<()>> {
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
-    for i in 0..n {
-        let state = state.clone();
-        let worker = format!("{host}#{i}");
-        tokio::spawn(async move {
-            loop {
-                if i == 0
-                    && let Err(e) = reap_expired(&state.db).await
-                {
-                    tracing::warn!(error = %e, "job reaper failed");
+    (0..n)
+        .map(|i| {
+            let state = state.clone();
+            let worker = format!("{host}#{i}");
+            tokio::spawn(async move {
+                while !state.shutdown.is_triggered() {
+                    if i == 0
+                        && let Err(e) = reap_expired(&state.db).await
+                    {
+                        tracing::warn!(error = %e, "job reaper failed");
+                    }
+                    match run_once(&state, &worker).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!(error = %e, "job worker error"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::timeout(POLL, WAKE.notified()) => {}
+                        () = state.shutdown.triggered() => {}
+                    }
                 }
-                match run_once(&state, &worker).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(error = %e, "job worker error"),
-                }
-                let _ = tokio::time::timeout(POLL, WAKE.notified()).await;
-            }
-        });
+            })
+        })
+        .collect()
+}
+
+/// Wait for workers to finish their in-flight jobs. Bound it with a timeout:
+/// a job cut off by SIGKILL is re-queued when its lease expires.
+pub async fn drain(workers: Vec<JoinHandle<()>>) {
+    for worker in workers {
+        if let Err(e) = worker.await {
+            tracing::warn!(error = %e, "job worker ended abnormally");
+        }
     }
 }

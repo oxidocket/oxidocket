@@ -1,0 +1,11 @@
+# CI scenario: everything bundled, for a quick evaluation (not production).
+replicaCount: 1
+postgresql:
+  enabled: true
+redis:
+  enabled: true
+secrets:
+  bootstrapAdminPassword: change-me-please
+networkPolicy:
+  egress:
+    restrict: true

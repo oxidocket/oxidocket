@@ -1,0 +1,50 @@
+# Plain-manifest install for clusters without Helm:
+#
+#   kubectl create namespace oxidocket
+#   kubectl -n oxidocket create secret generic oxidocket \
+#     --from-literal=database-url='postgres://USER:PASS@HOST:5432/oxidocket' \
+#     --from-literal=secret-key="$(openssl rand -base64 32)" \
+#     --from-literal=bootstrap-admin-password='change-me-please'
+#   kubectl apply -k deploy/k8s -n oxidocket
+#
+# oxidocket.yaml is generated from the Helm chart; customise it here with
+# kustomize patches rather than editing it. See docs/deploy.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - oxidocket.yaml
+
+# namespace: oxidocket
+
+images:
+  - name: ghcr.io/oxidocket/oxidocket
+    newTag: "0.1.0"
+    # digest: sha256:...
+
+patches:
+  # Environment overrides (merged by variable name).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: oxidocket
+      spec:
+        template:
+          spec:
+            containers:
+              - name: oxidocket
+                env:
+                  # CHANGE ME: the URL users open. SSO callbacks and links use it,
+                  # and an https:// URL turns on Secure session cookies, so it
+                  # must match exactly what browsers see.
+                  - name: OXIDOCKET_PUBLIC_URL
+                    value: https://CHANGE-ME.example.com
+                  # Reverse-proxy hops in front of the pods: your Ingress
+                  # controller = 1, plus one per extra load balancer that
+                  # appends X-Forwarded-For; 0 only if clients reach the
+                  # Service directly. Too low and every client shares the
+                  # proxy's IP, so the per-IP login limit locks everyone out.
+                  - name: OXIDOCKET_TRUSTED_PROXY_HOPS
+                    value: "1"
+

@@ -1,0 +1,105 @@
+# OxiDocket container image.
+#
+#   podman build --format docker -f deploy/Containerfile -t oxidocket:dev .
+#   docker build -f deploy/Containerfile -t oxidocket:dev .
+#
+# (`--format docker` keeps the HEALTHCHECK; the OCI image format has no
+# healthcheck field and podman would drop it with a warning.)
+#
+# Stages: ui (Node builds ui/dist) -> build (Rust release binary, with the
+# dependency layer cached separately from the sources) -> runtime (Debian
+# slim, non-root, read-only-root-FS friendly).
+#
+# Base images are pinned by multi-arch index digest. Bump them with
+# `ruby deploy/scripts/pin_images.rb` (see docs/deploy.md).
+
+ARG NODE_IMAGE=docker.io/library/node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4
+ARG RUST_IMAGE=docker.io/library/rust:1.100-slim-trixie@sha256:331d9dba6516301a0f22f629a544e74d4ae0e331fc8c2f7dd2a035050712bb95
+ARG RUNTIME_IMAGE=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+# ---------------------------------------------------------------- ui ------
+# The UI bundle is architecture independent: build it once on the host arch.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS ui
+WORKDIR /src/ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY ui/ ./
+# Source maps are left out of the image unless --build-arg UI_SOURCEMAPS=true.
+ARG UI_SOURCEMAPS=false
+RUN npm run build \
+ && if [ "${UI_SOURCEMAPS}" != "true" ]; then \
+      find dist -name '*.map' -delete \
+      && find dist \( -name '*.js' -o -name '*.css' \) -exec sed -i '/^\/[/*]# sourceMappingURL=/d' {} +; \
+    fi
+
+# ------------------------------------------------------------- build ------
+FROM ${RUST_IMAGE} AS build
+# Extra -dev packages needed to *compile* (e.g. "libxml2-dev libxmlsec1-dev pkg-config").
+ARG BUILD_PACKAGES=""
+RUN if [ -n "${BUILD_PACKAGES}" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends ${BUILD_PACKAGES} \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+WORKDIR /src
+
+# 1) Dependencies only: this layer is reused until Cargo.toml/Cargo.lock change.
+#    (Add a COPY line here if the workspace gains another crate.)
+COPY Cargo.toml Cargo.lock ./
+COPY crates/oxidocket/Cargo.toml crates/oxidocket/
+RUN mkdir -p crates/oxidocket/src \
+ && echo 'fn main() {}' > crates/oxidocket/src/main.rs \
+ && touch crates/oxidocket/src/lib.rs \
+ && cargo build --release --locked -p oxidocket \
+ && rm -rf crates/oxidocket/src target/release/.fingerprint/oxidocket-* \
+           target/release/deps/oxidocket-* target/release/deps/liboxidocket-*
+
+# 2) The application itself (migrations are embedded at compile time).
+COPY crates/ crates/
+RUN touch crates/oxidocket/src/main.rs crates/oxidocket/src/lib.rs \
+ && cargo build --release --locked -p oxidocket \
+ && install -D -m 0755 target/release/oxidocket /out/oxidocket
+
+# ----------------------------------------------------------- runtime ------
+FROM ${RUNTIME_IMAGE} AS runtime
+
+# Runtime shared libraries: add packages to this ONE line, e.g. for SAML:
+#   ARG RUNTIME_PACKAGES="ca-certificates libxml2 libxmlsec1 libxmlsec1-openssl"
+ARG RUNTIME_PACKAGES="ca-certificates"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ${RUNTIME_PACKAGES} \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/* \
+ && groupadd --system --gid 10001 oxidocket \
+ && useradd --system --uid 10001 --gid 10001 --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin oxidocket
+
+COPY --from=build /out/oxidocket /usr/local/bin/oxidocket
+COPY --from=ui /src/ui/dist /usr/share/oxidocket/ui
+
+# The app writes nothing to disk: run it with a read-only root filesystem.
+ENV OXIDOCKET_LISTEN=0.0.0.0:8080 \
+    OXIDOCKET_METRICS_LISTEN=0.0.0.0:9090 \
+    OXIDOCKET_UI_DIR=/usr/share/oxidocket/ui \
+    OXIDOCKET_LOG_FORMAT=json
+
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title="OxiDocket" \
+      org.opencontainers.image.description="Open-source, API-first project management" \
+      org.opencontainers.image.url="https://github.com/oxidocket/oxidocket" \
+      org.opencontainers.image.source="https://github.com/oxidocket/oxidocket" \
+      org.opencontainers.image.documentation="https://github.com/oxidocket/oxidocket/blob/main/docs/deploy.md" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.vendor="OxiDocket contributors" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
+# Numeric UID:GID so Kubernetes `runAsNonRoot` can verify it.
+USER 10001:10001
+EXPOSE 8080 9090
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["/usr/local/bin/oxidocket", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/oxidocket"]
+CMD ["serve"]
