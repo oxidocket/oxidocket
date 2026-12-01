@@ -57,6 +57,8 @@
   let savingDesc = $state(false);
   /** The version the description edit started from (for the stale-edit check). */
   let descBase = $state('');
+  /** The description text the edit started from. */
+  let descBaseText = $state('');
   let descRestored = $state(false);
   /** Someone else changed the description while you were editing it. */
   let conflict = $state(null);
@@ -250,52 +252,81 @@
     editingSummary = true;
   }
 
-  function startDesc() {
-    if (!canEdit) return;
-    const draft = loadDraft(issue.key, 'description');
-    descRestored = draft !== null && draft !== (issue.description ?? '');
-    descDraft = draft ?? issue.description ?? '';
-    descBase = issue.updated_at;
-    conflict = null;
-    showTheirs = false;
-    editingDesc = true;
+/** The draft and the version it started from, so a restored draft still knows what it is based on. */
+function loadDescDraft(key) {
+  const text = loadDraft(key, 'description');
+  try {
+    const base = JSON.parse(loadDraft(key, 'description-base') ?? 'null');
+    return text !== null && base ? { text, base } : null;
+  } catch {
+    return null;
   }
+}
 
-  // Keep the draft safe while typing (reloads, lost sessions, lost access).
-  $effect(() => {
-    if (editingDesc && liveKey) saveDraft(liveKey, 'description', descDraft);
-  });
+function startDesc() {
+  if (!canEdit) return;
+  const draft = loadDescDraft(issue.key);
+  descRestored = !!draft;
+  descBase = draft?.base.updatedAt ?? issue.updated_at;
+  descBaseText = draft?.base.text ?? issue.description ?? '';
+  descDraft = draft?.text ?? descBaseText;
+  conflict = null;
+  showTheirs = false;
+  editingDesc = true;
+}
 
-  function stopDesc() {
-    clearDraft(issue.key, 'description');
-    editingDesc = false;
-    conflict = null;
+// Keep the draft safe while typing (reloads, lost sessions, lost access),
+// with its base version. Unchanged text is not a draft.
+$effect(() => {
+  if (!editingDesc || !liveKey) return;
+  if (descDraft === descBaseText) {
+    clearDraft(liveKey, 'description');
+    clearDraft(liveKey, 'description-base');
+  } else {
+    saveDraft(liveKey, 'description', descDraft);
+    saveDraft(liveKey, 'description-base', JSON.stringify({ updatedAt: descBase, text: descBaseText }));
   }
+});
 
-  async function saveDesc(text) {
-    savingDesc = true;
-    try {
-      await issueStore.update(issue.key, { description: text, expected_updated_at: descBase }, { description: text });
-      stopDesc();
-    } catch (e) {
-      if (e?.status === 409 && e.problem?.current) {
-        issueStore.put(e.problem.current);
-        conflict = { by: conflict?.by ?? null };
-        showTheirs = true;
-      } else {
-        toast.error(`${issue.key} wasn't updated: ${errorText(e)}`);
-      }
-    } finally {
+function stopDesc() {
+  clearDraft(issue.key, 'description');
+  clearDraft(issue.key, 'description-base');
+  editingDesc = false;
+  conflict = null;
+}
+
+async function saveDesc(text, retried = false) {
+  savingDesc = true;
+  try {
+    await issueStore.update(issue.key, { description: text, expected_updated_at: descBase }, { description: text });
+    stopDesc();
+  } catch (e) {
+    const current = e?.status === 409 ? e.problem?.current : null;
+    if (current) issueStore.put(current);
+    if (current && !retried && (current.description ?? '') === descBaseText) {
+      // Someone changed other fields, not the description: nothing to resolve.
+      descBase = current.updated_at;
       savingDesc = false;
+      return saveDesc(text, true);
     }
+    if (current) {
+      conflict = { by: conflict?.by ?? null };
+      showTheirs = true;
+    } else {
+      toast.error(`${issue.key} wasn't updated: ${errorText(e)}`);
+    }
+  } finally {
+    savingDesc = false;
   }
+}
 
-  /** Keep my text: the next save overwrites their version knowingly. */
-  function keepMine() {
-    descBase = issue.updated_at;
-    conflict = null;
-    showTheirs = false;
-  }
+/** Keep my text: their version becomes the base, so saving replaces it knowingly. */
+function keepMine() {
+  descBase = issue.updated_at;
+  descBaseText = issue.description ?? '';
+  conflict = null;
+  showTheirs = false;
+}
 
   function takeTheirs() {
     stopDesc();

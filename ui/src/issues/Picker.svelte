@@ -51,6 +51,7 @@
   let picked = $state([]);
 
   const selected = $derived(new Set(multi ? picked : [value]));
+  const digitsPick = $derived(localFilter && !create);
   const results = $derived.by(() => {
     const q = query.trim();
     const list = q && localFilter ? rankOptions(q, items) : items;
@@ -129,8 +130,9 @@
       else choose(results[active]);
     } else if (e.key === 'Escape') close();
     else if (e.key === 'Tab') return close(false);
-    // 1-9 choose by position while nothing is typed.
-    else if (/^[1-9]$/.test(e.key) && !query && !e.metaKey && !e.ctrlKey && !e.altKey) choose(results[Number(e.key) - 1]);
+    // 1-9 choose by position while nothing is typed, in short fixed lists
+    // only: where you search the server or can add values, digits are text.
+    else if (digitsPick && /^[1-9]$/.test(e.key) && !query && !e.metaKey && !e.ctrlKey && !e.altKey) choose(results[Number(e.key) - 1]);
     else return;
     e.preventDefault();
     e.stopPropagation();

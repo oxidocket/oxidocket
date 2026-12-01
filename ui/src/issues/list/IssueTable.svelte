@@ -125,6 +125,15 @@
     return items[i];
   }
 
+  /** Put the cursor on an issue (the one opened from a link or the palette). */
+  export function cursorTo(id) {
+    const i = items.findIndex((x) => x.id === id);
+    if (i < 0) return;
+    setActive(i);
+    engaged = true;
+    reveal(i);
+  }
+
   export function focus() {
     grid?.focus({ preventScroll: true });
   }

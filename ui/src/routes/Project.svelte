@@ -147,6 +147,14 @@
     tick().then(() => panel?.querySelector('#panel-title')?.focus({ preventScroll: true }));
   }
 
+  // The cursor follows the open issue, however it was opened (deep link,
+  // palette, a sub-issue link), so j/k continue from there.
+  $effect(() => {
+    const key = openKey;
+    const found = key && snap.items.find((x) => x.key === key);
+    if (found && untrack(() => activeId) !== found.id) untrack(() => table?.cursorTo(found.id));
+  });
+
   function step(delta) {
     const issue = table?.move(delta);
     if (issue && openKey) navigate(`${nav.path}${toSearch({ ...nav.query, issue: issue.key })}`, { replace: true, scroll: false });
