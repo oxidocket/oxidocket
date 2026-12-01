@@ -153,12 +153,22 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
         .unwrap();
     let project = export(&a, &root, "/api/v1/projects/OXI/export?include_emails=true").await;
     let instance = export(&a, &root, "/api/v1/admin/export").await;
+    let no_emails = export(&a, &root, "/api/v1/projects/OXI/export").await;
 
     // (matched by, endpoint, archive, SQL making B's admin "boss" match oxi_member)
     let id = t.member.id.to_string();
     let by_id = format!("UPDATE users SET id = '{id}' WHERE username = 'boss'");
-    let cases: [(&str, &str, &Vec<u8>, String); 5] = [
+    let cases: [(&str, &str, &Vec<u8>, String); 6] = [
         ("id", "/api/v1/projects/import", &project, by_id.clone()),
+        // The administrator's own id and name, nothing to compare: still asked.
+        (
+            "id",
+            "/api/v1/projects/import",
+            &no_emails,
+            format!(
+                "UPDATE users SET id = '{id}', username = 'oxi_member' WHERE username = 'boss'"
+            ),
+        ),
         ("id", "/api/v1/admin/import", &instance, by_id),
         (
             "external_id",
@@ -252,6 +262,71 @@ async fn the_same_administrator_matches_without_review(pool: PgPool) {
     let plan = upload(&b, &importer, "/api/v1/admin/import", instance).await;
     assert_eq!(user_plan(&plan.json, "root")["matched_by"], "id");
     assert!(admin_matches(&plan.json).is_empty(), "{}", plan.json);
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// A username match is trusted only when the emails agree: another person's
+/// email is a decision for a person, and no email to compare is a note.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn username_matches_with_another_email_need_review(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let t = seed_project(&a, "OXI").await;
+    let with_emails = export(&a, &root, "/api/v1/projects/OXI/export?include_emails=true").await;
+    let without = export(&a, &root, "/api/v1/projects/OXI/export").await;
+
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("root").await;
+    let ada = b.user("oxi_member").await;
+    sqlx::query("UPDATE users SET email = 'ada.other@b.example' WHERE id = $1")
+        .bind(ada.id)
+        .execute(b.db())
+        .await
+        .unwrap();
+
+    let plan = upload(&b, &importer, "/api/v1/projects/import", with_emails).await;
+    plan.assert_status(201);
+    let m = user_plan(&plan.json, "oxi_member");
+    assert_eq!(m["action"], "needs_review", "{m}");
+    assert_eq!(m["matched_by"], "username", "{m}");
+    assert_eq!(m["email"], "oxi_member@example.com", "{m}");
+    assert_eq!(m["local_username"], "oxi_member", "{m}");
+    assert_eq!(m["local_email"], "ada.other@b.example", "{m}");
+    assert!(m["local_display_name"].is_string(), "{m}");
+    assert_eq!(plan.json["ready"], false);
+    let review = plan.json["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["code"] == "needs_review" && e["record"] == "oxi_member")
+        .unwrap_or_else(|| panic!("{}", plan.json))
+        .clone();
+    assert_eq!(review["field"], "email", "{review}");
+    let confirmed = replan(
+        &b,
+        &importer,
+        plan.json["id"].as_str().unwrap(),
+        json!({ "user_mapping": { t.member.id.to_string(): ada.id } }),
+    )
+    .await;
+    assert_eq!(confirmed["ready"], true, "{confirmed}");
+
+    // Without emails the name still matches, with a note to check it.
+    let plan = upload(&b, &importer, "/api/v1/projects/import", without).await;
+    let m = user_plan(&plan.json, "oxi_member");
+    assert_eq!(m["action"], "match", "{m}");
+    assert_eq!(m["matched_by"], "username", "{m}");
+    assert_eq!(m["local_email"], "ada.other@b.example", "{m}");
+    assert!(
+        plan.json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "matched_by_username" && w["record"] == "oxi_member"),
+        "{}",
+        plan.json
+    );
+    assert_eq!(plan.json["ready"], true, "{}", plan.json);
     drop_instance(&pool, b, &db_b).await;
 }
 

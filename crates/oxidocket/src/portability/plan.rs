@@ -113,6 +113,12 @@ pub struct UserPlan {
     /// the candidate to review.
     pub local_id: Uuid,
     pub local_username: String,
+    /// The local account used or to review: its display name and email, to
+    /// show next to the archive's (`display_name`, `email`). Accounts to
+    /// create show their own name and no email. Plans are for instance
+    /// administrators only, who may see emails (as on `GET /users`).
+    pub local_display_name: String,
+    pub local_email: Option<String>,
     /// The created account will be an administrator.
     pub is_admin: bool,
     /// The created account can sign in (active).
@@ -220,6 +226,7 @@ struct Local {
     id: Uuid,
     is_admin: bool,
     username: String,
+    display_name: String,
     email: Option<String>,
     auth_source: String,
     external_id: Option<String>,
@@ -262,7 +269,15 @@ pub async fn build(
     let mut errors = analysis.errors.clone();
     let mut warnings = analysis.warnings.clone();
     let mut res = Resolution::default();
-    let users = plan_users(conn, analysis, options, &mut res, &mut errors).await?;
+    let users = plan_users(
+        conn,
+        analysis,
+        options,
+        &mut res,
+        &mut errors,
+        &mut warnings,
+    )
+    .await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
@@ -370,7 +385,7 @@ async fn candidates(
         .collect();
     let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
     Ok(sqlx::query_as(
-        "SELECT id, is_admin, username, email, auth_source, external_id FROM users
+        "SELECT id, is_admin, username, display_name, email, auth_source, external_id FROM users
           WHERE id = ANY($1) OR lower(username) = ANY($2) OR lower(email) = ANY($3)
              OR external_id = ANY($4)",
     )
@@ -450,19 +465,17 @@ fn field_problems(u: &UserRecord) -> Vec<String> {
 }
 
 /// Whether an automatic match to an administrator needs confirming: in a
-/// project archive any match by email or username does (it would attribute
-/// work to an administrator), and in any archive a match whose username or
-/// email differs from the administrator's does (an archive can carry any id
-/// or sign-in identity, so the id alone proves nothing).
+/// project archive every one does, whatever it matched on (it would
+/// attribute work to an administrator, and an archive can carry any id),
+/// and in an instance archive one whose username or email differs from the
+/// administrator's does (the id or sign-in identity alone proves nothing).
 fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKind) -> bool {
     let lower = |s: &str| s.to_lowercase();
     let differs = lower(&u.username) != lower(&l.username)
         || u.email
             .as_deref()
             .is_some_and(|e| Some(lower(e)) != l.email.as_deref().map(lower));
-    l.is_admin
-        && how != "override"
-        && (differs || (scope == ScopeKind::Project && matches!(how, "email" | "username")))
+    l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
 }
 
 /// The first of `name-imported`, `name-imported-2`, … that no account here
@@ -519,6 +532,7 @@ async fn plan_users(
     options: &ImportOptions,
     res: &mut Resolution,
     errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
 ) -> ApiResult<Vec<UserPlan>> {
     let lower = |s: &str| s.to_lowercase();
     let locals = candidates(conn, analysis, options).await?;
@@ -568,6 +582,8 @@ async fn plan_users(
             matched_by: how.map(str::to_owned),
             local_id: local.id,
             local_username: local.username.clone(),
+            local_display_name: local.display_name.clone(),
+            local_email: local.email.clone(),
             is_admin: false,
             is_active: false,
             has_password: false,
@@ -580,6 +596,26 @@ async fn plan_users(
                         "matches the administrator account {} by {how}: confirm with user_mapping (map it to that account, or \"create\" a placeholder instead), since the import would attribute work to an administrator",
                         l.username
                     )));
+                }
+                if how == "username" {
+                    let emails = (u.email.as_deref().map(lower), l.email.as_deref().map(lower));
+                    if let (Some(theirs), Some(ours)) = &emails
+                        && theirs != ours
+                    {
+                        // Same name, another person's email: never guess.
+                        errors.push(user_finding("needs_review", u, Some("email"), &format!(
+                            "matches the account {} by username, but its email here differs from the archive's; map this user explicitly with user_mapping (to that account or \"create\")",
+                            l.username
+                        )));
+                        plans.push(base(UserAction::NeedsReview, l, Some(how)));
+                        continue;
+                    }
+                    if emails.0.is_none() || emails.1.is_none() {
+                        warnings.push(user_finding("matched_by_username", u, Some("username"), &format!(
+                            "matched to the account {} by username only: there is no email to confirm it is the same person; check it, or map this user with user_mapping",
+                            l.username
+                        )));
+                    }
                 }
                 res.users.insert(u.id, l.id);
                 plans.push(base(UserAction::Match, l, Some(how)));
@@ -642,6 +678,8 @@ async fn plan_users(
             matched_by: None,
             local_id,
             local_username: username,
+            local_display_name: u.display_name.clone(),
+            local_email: None,
             is_admin: account.is_some_and(|a| a.is_admin),
             is_active: account.is_some_and(|a| a.is_active),
             has_password: full && *has_password,

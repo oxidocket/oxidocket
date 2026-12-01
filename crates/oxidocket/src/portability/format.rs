@@ -590,6 +590,15 @@ pub fn without_nul(v: &mut Value) {
     match v {
         Value::String(s) if s.contains('\0') => *s = s.replace('\0', "\u{fffd}"),
         Value::Array(items) => items.iter_mut().for_each(without_nul),
+        Value::Object(map) if map.keys().any(|k| k.contains('\0')) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    without_nul(&mut v);
+                    (k.replace('\0', "\u{fffd}"), v)
+                })
+                .collect();
+        }
         Value::Object(map) => map.values_mut().for_each(without_nul),
         _ => {}
     }
@@ -767,9 +776,13 @@ mod tests {
         // The text `\u0000` (a backslash, then u0000) is not a NUL.
         assert!(!has_nul(br#"{"a":"const nul = \"\\u0000\";"}"#));
         assert!(!has_nul(br#"{"a":"plain"}"#));
-        let mut v = serde_json::json!({ "a": "x\u{0}", "b": ["\\u0000"] });
+        let mut v =
+            serde_json::json!({ "a": "x\u{0}", "b": ["\\u0000"], "k\u{0}": { "\u{0}": 1 } });
         without_nul(&mut v);
-        assert_eq!(v, serde_json::json!({ "a": "x\u{fffd}", "b": ["\\u0000"] }));
+        assert_eq!(
+            v,
+            serde_json::json!({ "a": "x\u{fffd}", "b": ["\\u0000"], "k\u{fffd}": { "\u{fffd}": 1 } })
+        );
     }
 
     #[test]
