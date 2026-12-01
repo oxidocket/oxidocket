@@ -245,6 +245,7 @@ async fn bursts_by_one_actor_fold_into_one_entry(pool: PgPool) {
     let a = inbox(&app, &t.admin).await;
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0]["events"], 4);
+    assert_eq!(a[0]["comments"], 1, "three edits and one comment");
     assert_eq!(reasons(&a[0]), ["commented", "updated"]);
     assert_eq!(a[0]["fields"], json!(["priority", "summary"]));
 
@@ -524,4 +525,102 @@ async fn the_fan_out_job_is_idempotent(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(inbox(&app, &t.admin).await[0]["events"], 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn concurrent_fan_outs_fold_into_one_entry(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "RAC").await;
+    issue(&app, &t.admin, "RAC", "x").await;
+    drain(&app).await;
+    for n in 0..6 {
+        comment(&app, &t.member, "RAC-1", &format!("c{n}")).await;
+    }
+    let ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE kind = $1 AND status = 'queued' ORDER BY id")
+            .bind(oxidocket::notifications::JOB)
+            .fetch_all(app.db())
+            .await
+            .unwrap();
+    assert_eq!(ids.len(), 6);
+    let mut work = Vec::new();
+    for id in ids {
+        let job = jobs::get(app.db(), id).await.unwrap().unwrap();
+        work.push(oxidocket::notifications::run_job(app.state.clone(), job));
+    }
+    for r in futures_util::future::join_all(work).await {
+        r.unwrap();
+    }
+    let a = inbox(&app, &t.admin).await;
+    assert_eq!(a.len(), 1, "one unread entry per issue and actor: {a:?}");
+    assert_eq!(a[0]["events"], 6);
+    assert_eq!(a[0]["comments"], 6);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_huge_fan_out_does_not_make_unrelated_streams_resync(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "BIG").await;
+    app.patch("/api/v1/projects/BIG")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(200);
+    let i = issue(&app, &t.admin, "BIG", "popular").await;
+    let issue_id = uuid::Uuid::parse_str(i["id"].as_str().unwrap()).unwrap();
+    drain(&app).await;
+    // 2,000 watchers: far more events in one burst than any one buffer holds.
+    sqlx::query(
+        "WITH u AS (
+             INSERT INTO users (id, username, display_name)
+             SELECT gen_random_uuid(), 'w' || g, 'Watcher ' || g FROM generate_series(1, 2000) g
+             RETURNING id)
+         INSERT INTO issue_watchers (issue_id, user_id) SELECT $1, id FROM u",
+    )
+    .bind(issue_id)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let (_, mut sse, _) = open(&app, Some(&t.outsider), &format!("user:{}", t.outsider.id)).await;
+    assert_eq!(sse.next().await.0, "ready");
+
+    comment(&app, &t.member, "BIG-1", "hello everyone").await;
+    let started = std::time::Instant::now();
+    drain(&app).await;
+    eprintln!("fan-out to 2,001 recipients took {:?}", started.elapsed());
+    let notified: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM notifications WHERE issue_id = $1")
+            .bind(issue_id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(notified, 2001, "2,000 watchers and the reporter");
+
+    // The outsider's next event is their own, not a `resync`.
+    let probe =
+        oxidocket::coord::events::Event::new(format!("user:{}", t.outsider.id), "probe", json!({}));
+    app.state.events.publish(app.db(), &probe).await.unwrap();
+    let (kind, _) = sse.next().await;
+    assert_eq!(kind, "probe");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn settings_changes_reach_your_other_tabs(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "TAB").await;
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("user:{}", t.viewer.id)).await;
+    assert_eq!(sse.next().await.0, "ready");
+    let off = json!({ "mentioned": true, "assigned": false, "commented": true, "updated": true, "resolved": true });
+    app.put("/api/v1/notifications/settings")
+        .token(&t.viewer)
+        .json(off.clone())
+        .send()
+        .await
+        .assert_status(200);
+    let (kind, ev) = sse.next().await;
+    assert_eq!(kind, "notification_settings.updated");
+    assert_eq!(ev["data"], off);
 }

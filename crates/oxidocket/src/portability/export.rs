@@ -480,7 +480,11 @@ pub async fn run(
     // Pass 1: measure every file.
     let mut entries = BTreeMap::new();
     let mut counts = BTreeMap::new();
-    for (i, e) in Entity::ALL.iter().enumerate() {
+    for (i, e) in Entity::ALL
+        .iter()
+        .filter(|e| instance || !e.instance_only_file())
+        .enumerate()
+    {
         let mut out = Out {
             write: None,
             archive_id,
@@ -541,7 +545,11 @@ pub async fn run(
     })
     .await?;
     let mut seq = 0;
-    for (i, e) in Entity::ALL.iter().enumerate() {
+    for (i, e) in Entity::ALL
+        .iter()
+        .filter(|e| instance || !e.instance_only_file())
+        .enumerate()
+    {
         packer
             .begin(e.file(), entries[e.file()].clone())
             .map_err(io_err)?;

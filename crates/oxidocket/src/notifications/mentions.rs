@@ -78,6 +78,18 @@ mod tests {
         usernames(md).into_iter().collect()
     }
 
+    /// The vectors the UI parser tests too (ui/src/lib/mentions.test.js).
+    #[test]
+    fn shared_vectors() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/mentions.json")).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let md = case["markdown"].as_str().unwrap();
+            let want: Vec<String> = serde_json::from_value(case["mentions"].clone()).unwrap();
+            assert_eq!(names(md), want, "{md:?}");
+        }
+    }
+
     #[test]
     fn finds_mentions() {
         assert_eq!(

@@ -2,7 +2,8 @@
 //!
 //! Every topic is authorized when the stream opens and re-checked
 //! periodically, so losing access ends the stream. A client that falls too far
-//! behind (its broadcast buffer overflowed) gets a `resync` event and should
+//! behind (its own buffer overflowed; bursts on other topics never cause
+//! this) gets a `resync` event and should
 //! refetch what it shows. A comment heartbeat is sent after 15s of silence.
 
 use std::{collections::HashSet, convert::Infallible, time::Duration};
@@ -279,8 +280,6 @@ async fn stream_events(
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
     authorize_all(&state.db, &user, &parsed).await?;
-    // Subscribe before replying so nothing published after `ready` is missed.
-    let rx = state.events.subscribe();
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
     let issue_ids: Vec<Uuid> = parsed
         .iter()
@@ -296,6 +295,17 @@ async fn stream_events(
             .map(|id| format!("project:{id}"))
             .collect();
     watched_projects.extend(topics.iter().filter(|t| t.starts_with("project:")).cloned());
+    // Subscribe before replying so nothing published after `ready` is missed:
+    // to the topics delivered, plus those only watched for access changes
+    // (the projects of followed issues, and our own `user:` topic).
+    let own = format!("user:{}", user.id);
+    let rx = state.events.subscribe_topics(
+        topics
+            .iter()
+            .chain(watched_projects.iter())
+            .cloned()
+            .chain(std::iter::once(own)),
+    );
     let ready = sse_event("ready", &json!({ "topics": topics }));
     let mut recheck = tokio::time::interval(RECHECK);
     recheck.reset(); // the first tick would fire immediately

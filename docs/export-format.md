@@ -175,7 +175,7 @@ Field notes:
 
 - **notification settings:** which notifications each person wants (one
   switch per reason; a person without a record gets every kind). Instance
-  archives only. Readers that predate this file ignore it with a warning,
+  archives only: project archives leave the file out entirely. Readers that predate this file ignore it with a warning,
   losing only these switches, so it did not need a new format version.
 
 **Instance-only data.** A project archive must not contain instance settings,

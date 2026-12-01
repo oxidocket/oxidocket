@@ -2,7 +2,18 @@
 //!
 //! `publish` issues `pg_notify` — inside a transaction it is delivered only on
 //! commit, so subscribers never see events for rolled-back changes. Each pod
-//! runs one listener that rebroadcasts to in-process subscribers (SSE streams).
+//! runs one listener that relays to in-process subscribers (SSE streams).
+//!
+//! Delivery is routed by topic: each subscriber has its own bounded channel
+//! ([`SUBSCRIBER_BUFFER`]) and only receives events on the topics it asked
+//! for ([`Events::subscribe_topics`]). A burst on other topics, or another
+//! subscriber falling behind, never makes it lag: only a subscriber that
+//! itself misses events sees `Lagged` (and SSE clients a `resync`).
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +22,8 @@ use tokio::sync::broadcast;
 use utoipa::ToSchema;
 
 pub const CHANNEL: &str = "oxidocket_events";
+/// Events a subscriber may fall behind by before it lags (per subscriber).
+pub const SUBSCRIBER_BUFFER: usize = 256;
 /// Postgres caps NOTIFY payloads at 8000 bytes; events carry ids, not documents.
 const MAX_PAYLOAD: usize = 7900;
 
@@ -57,45 +70,110 @@ impl Event {
 
 #[derive(Clone)]
 pub struct Events {
-    tx: broadcast::Sender<Event>,
+    /// Every event, for diagnostics and tests ([`Events::subscribe`]).
+    all: broadcast::Sender<Event>,
+    /// topic -> one sender per subscriber following it.
+    routes: Arc<Mutex<HashMap<String, Vec<broadcast::Sender<Event>>>>>,
 }
 
 impl Default for Events {
     fn default() -> Self {
         Self {
-            tx: broadcast::channel(1024).0,
+            all: broadcast::channel(1024).0,
+            routes: Arc::default(),
         }
     }
 }
 
 impl Events {
+    /// Every event on this pod, whatever its topic. For tests and
+    /// diagnostics: a burst anywhere makes this receiver lag. Features
+    /// follow topics with [`Events::subscribe_topics`].
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.tx.subscribe()
+        self.all.subscribe()
+    }
+
+    /// Events on `topics` only, through this subscriber's own bounded
+    /// channel. Dropping the receiver unsubscribes (lazily).
+    pub fn subscribe_topics<I, T>(&self, topics: I) -> broadcast::Receiver<Event>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let (tx, rx) = broadcast::channel(SUBSCRIBER_BUFFER);
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Forget subscribers that went away (their topics may have been quiet).
+        routes.retain(|_, subs| {
+            subs.retain(|s| s.receiver_count() > 0);
+            !subs.is_empty()
+        });
+        for topic in topics {
+            let subs = routes.entry(topic.into()).or_default();
+            if !subs.iter().any(|s| s.same_channel(&tx)) {
+                subs.push(tx.clone());
+            }
+        }
+        rx
+    }
+
+    /// How many subscribers follow `topic` (tests).
+    pub fn followers(&self, topic: &str) -> usize {
+        let routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.get(topic).map_or(0, |subs| {
+            subs.iter().filter(|s| s.receiver_count() > 0).count()
+        })
     }
 
     /// Publish via Postgres so every pod (including this one) receives it.
     pub async fn publish<'e>(&self, db: impl PgExecutor<'e>, event: &Event) -> sqlx::Result<()> {
-        let mut payload =
-            serde_json::to_string(event).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-        if payload.len() > MAX_PAYLOAD {
-            let slim = Event {
-                data: Value::Null,
-                ..event.clone()
-            };
-            payload = serde_json::to_string(&slim).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        self.publish_many(db, std::slice::from_ref(event)).await
+    }
+
+    /// Publish several events in one round trip (e.g. a notification per
+    /// recipient). Delivered in order, on commit.
+    pub async fn publish_many<'e>(
+        &self,
+        db: impl PgExecutor<'e>,
+        events: &[Event],
+    ) -> sqlx::Result<()> {
+        if events.is_empty() {
+            return Ok(());
         }
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(CHANNEL)
-            .bind(payload)
-            .execute(db)
-            .await?;
+        let payloads = events
+            .iter()
+            .map(payload)
+            .collect::<sqlx::Result<Vec<_>>>()?;
+        sqlx::query(
+            "SELECT pg_notify($1, p) FROM unnest($2::text[]) WITH ORDINALITY AS x(p, n) ORDER BY n",
+        )
+        .bind(CHANNEL)
+        .bind(payloads)
+        .execute(db)
+        .await?;
         Ok(())
     }
 
     /// Deliver directly to this pod's subscribers (used by tests and the listener).
+    #[allow(clippy::needless_pass_by_value)] // callers hand over the event
     pub fn deliver_local(&self, event: Event) {
         // No subscribers is fine.
-        let _ = self.tx.send(event);
+        let _ = self.all.send(event.clone());
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(subs) = routes.get_mut(&event.topic) {
+            subs.retain(|s| s.send(event.clone()).is_ok());
+            if subs.is_empty() {
+                routes.remove(&event.topic);
+            }
+        }
     }
 
     /// Run forever, relaying NOTIFY payloads to local subscribers. Reconnects
@@ -129,9 +207,23 @@ impl Events {
     }
 }
 
+/// The NOTIFY payload: the event as JSON, without `data` if it is too big.
+fn payload(event: &Event) -> sqlx::Result<String> {
+    let json = serde_json::to_string(event).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    if json.len() <= MAX_PAYLOAD {
+        return Ok(json);
+    }
+    let slim = Event {
+        data: Value::Null,
+        ..event.clone()
+    };
+    serde_json::to_string(&slim).map_err(|e| sqlx::Error::Encode(Box::new(e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn events_have_unique_ids_shared_across_topics() {
@@ -144,5 +236,51 @@ mod tests {
         assert_eq!(copy.topic, "issue:9");
         let json = serde_json::to_value(&a).unwrap();
         assert!(json["id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn delivery_is_routed_by_topic_and_lag_stays_local() {
+        let events = Events::default();
+        let mut quiet = events.subscribe_topics(["user:quiet"]);
+        let mut busy = events.subscribe_topics(["user:busy", "project:p"]);
+        // A burst far beyond one subscriber's buffer, on other topics.
+        for n in 0..(SUBSCRIBER_BUFFER * 5) {
+            events.deliver_local(Event::new(
+                "user:busy",
+                "notification.created",
+                json!({ "n": n }),
+            ));
+        }
+        events.deliver_local(Event::new("user:quiet", "probe", Value::Null));
+        // The quiet subscriber sees only its own event, and no lag.
+        assert_eq!(quiet.try_recv().unwrap().kind, "probe");
+        assert!(quiet.try_recv().is_err());
+        // The busy one lagged (its own problem) and then keeps receiving.
+        assert!(matches!(
+            busy.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        // It catches up with what was kept, then follows along.
+        assert_eq!(
+            std::iter::from_fn(|| busy.try_recv().ok()).count(),
+            SUBSCRIBER_BUFFER
+        );
+        events.deliver_local(Event::new("project:p", "issue.updated", Value::Null));
+        assert_eq!(busy.try_recv().unwrap().kind, "issue.updated");
+    }
+
+    #[test]
+    fn dropped_subscribers_are_forgotten() {
+        let events = Events::default();
+        let rx = events.subscribe_topics(["a", "b"]);
+        assert_eq!(events.followers("a"), 1);
+        drop(rx);
+        assert_eq!(events.followers("a"), 0);
+        let _other = events.subscribe_topics(["c"]);
+        assert!(
+            events.routes.lock().unwrap().get("a").is_none(),
+            "swept on subscribe"
+        );
+        events.deliver_local(Event::new("b", "x", Value::Null));
     }
 }

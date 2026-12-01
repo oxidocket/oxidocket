@@ -88,9 +88,26 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
             ),
             "private and public saved filters",
         ),
+        (
+            "notification_settings.ndjson",
+            format!(
+                "{{\"user_id\":\"{}\",\"mentioned\":false,\"assigned\":false,\"commented\":false,\"updated\":false,\"resolved\":false,\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+                user["id"].as_str().unwrap()
+            ),
+            "notification settings",
+        ),
     ];
+    // Project archives do not even carry an empty notification settings file.
+    assert!(
+        !good
+            .iter()
+            .any(|(n, _)| n == "notification_settings.ndjson")
+    );
     for (file, line, what) in cases {
         let mut files = good.clone();
+        if !files.iter().any(|(n, _)| n == file) {
+            files.push((file.to_owned(), Vec::new())); // last in archive order
+        }
         let target = member(&mut files, file);
         if file == "users.ndjson" {
             let text = String::from_utf8(target.clone()).unwrap();

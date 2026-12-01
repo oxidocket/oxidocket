@@ -394,6 +394,14 @@ define_entities! {
     NotificationSettings, notification_settings, NotificationSettingsRecord, "notification_settings.ndjson";
 }
 
+impl Entity {
+    /// Files written only to instance archives (project archives leave them
+    /// out entirely, so readers that predate them see nothing new).
+    pub fn instance_only_file(self) -> bool {
+        matches!(self, Self::NotificationSettings)
+    }
+}
+
 /// Roughly how much memory a record holds: its text and JSON values (the
 /// rest is small). Export and import batches are bounded by it, so a few
 /// huge rows (up to the 8 MiB line limit) cannot pile up.

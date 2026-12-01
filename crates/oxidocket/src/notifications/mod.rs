@@ -17,8 +17,8 @@
 //! `commented`/`updated`/`resolved` for it (mentions and assignments still
 //! arrive). Nobody is told about their own action, people who cannot see the
 //! project are never told anything, and each person's [`Settings`] filter
-//! the reasons. Several events by the same actor on the same issue within
-//! [`BURST_MINUTES`] fold into one unread entry.
+//! the reasons. Every event by the same actor on the same issue folds into
+//! one unread entry until it is read.
 //!
 //! **Reading.** Every query only returns notifications whose project the
 //! user can still see (`project_role_of`), so losing access hides them.
@@ -48,8 +48,6 @@ use crate::{
 
 /// The background job kind that turns activity into notifications.
 pub const JOB: &str = "notifications.fanout";
-/// Events by one actor on one issue within this window share an entry.
-pub const BURST_MINUTES: i32 = 10;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
@@ -343,95 +341,98 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut delivered = 0;
-    for (user_id, m, asg, c, u, r) in allowed {
+    let mut users = Vec::new();
+    let mut reasons = Vec::new();
+    for (user_id, mentioned, assigned, commented, updated, resolved) in allowed {
         let settings = Settings {
-            mentioned: m,
-            assigned: asg,
-            commented: c,
-            updated: u,
-            resolved: r,
+            mentioned,
+            assigned,
+            commented,
+            updated,
+            resolved,
         };
-        let reasons: Vec<&str> = who[&user_id]
+        let wanted: Vec<&str> = who[&user_id]
             .iter()
             .filter(|r| settings.wants(**r))
             .map(|r| r.as_str())
             .collect();
-        if reasons.is_empty() {
-            continue;
+        if !wanted.is_empty() {
+            users.push(user_id);
+            reasons.push(wanted.join(","));
         }
-        let id = upsert(conn, user_id, project_id, a, &reasons).await?;
-        let unread = unread_count(&mut *conn, user_id).await?;
-        let event = Event::new(
-            format!("user:{user_id}"),
-            "notification.created",
-            json!({ "id": id, "issue_id": a.issue_id, "unread": unread }),
-        );
-        events.publish(&mut *conn, &event).await?;
-        delivered += 1;
     }
-    Ok(delivered)
+    if users.is_empty() {
+        return Ok(0);
+    }
+    let delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
+    // One grouped count for the badges, then one round trip of events.
+    let unread: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT n.user_id, count(*) FROM notifications n
+          WHERE n.user_id = ANY($1) AND n.read_at IS NULL
+            AND project_role_of(n.user_id, n.project_id) IS NOT NULL
+          GROUP BY n.user_id",
+    )
+    .bind(&users)
+    .fetch_all(&mut *conn)
+    .await?;
+    let unread: BTreeMap<Uuid, i64> = unread.into_iter().collect();
+    let batch: Vec<Event> = delivered
+        .iter()
+        .map(|(id, user_id)| {
+            Event::new(
+                format!("user:{user_id}"),
+                "notification.created",
+                json!({ "id": id, "issue_id": a.issue_id, "unread": unread.get(user_id).copied().unwrap_or(0) }),
+            )
+        })
+        .collect();
+    events.publish_many(&mut *conn, &batch).await?;
+    Ok(delivered.len())
 }
 
-/// Fold into the actor's recent unread entry on this issue, or add one.
-async fn upsert(
+/// Add an unread entry for each user, or fold this event into the one they
+/// already have for this issue and actor (one statement; the unique index
+/// on unread entries makes it safe under concurrent jobs). Returns
+/// `(notification id, user id)` per user.
+async fn upsert_all(
     conn: &mut PgConnection,
-    user_id: Uuid,
     project_id: Uuid,
     a: &Activity,
-    reasons: &[&str],
-) -> sqlx::Result<Uuid> {
-    let folded: Option<Uuid> = sqlx::query_scalar(
-        "WITH target AS (
-             SELECT id FROM notifications
-              WHERE user_id = $1 AND issue_id = $2 AND actor_id = $3 AND read_at IS NULL
-                AND updated_at > $4 - make_interval(mins => $8)
-              ORDER BY updated_at DESC LIMIT 1 FOR UPDATE)
-         UPDATE notifications n
-            SET reasons = ARRAY(SELECT DISTINCT unnest(n.reasons || $5::text[]) ORDER BY 1),
-                fields = ARRAY(SELECT DISTINCT unnest(n.fields || $6::text[]) ORDER BY 1),
-                comment_id = COALESCE($7, n.comment_id),
-                events = n.events + 1,
-                updated_at = GREATEST(n.updated_at, $4)
-           FROM target WHERE n.id = target.id
-         RETURNING n.id",
-    )
-    .bind(user_id)
-    .bind(a.issue_id)
-    .bind(a.actor_id)
-    .bind(a.at)
-    .bind(reasons)
-    .bind(&a.fields)
-    .bind(a.comment_id)
-    .bind(BURST_MINUTES)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(id) = folded {
-        return Ok(id);
-    }
-    let id = Uuid::now_v7();
+    users: &[Uuid],
+    reasons: &[String],
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let new_ids: Vec<Uuid> = users.iter().map(|_| Uuid::now_v7()).collect();
     let mut fields = a.fields.clone();
     fields.sort();
     fields.dedup();
-    let mut reasons: Vec<&str> = reasons.to_vec();
-    reasons.sort_unstable();
-    sqlx::query(
-        "INSERT INTO notifications (id, user_id, issue_id, project_id, actor_id, reasons, fields,
-                                    comment_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+    sqlx::query_as(
+        "INSERT INTO notifications AS n (id, user_id, issue_id, project_id, actor_id, reasons, fields,
+                                          comment_id, comments, created_at, updated_at)
+         SELECT x.id, x.user_id, $4, $5, $6,
+                ARRAY(SELECT r FROM unnest(string_to_array(x.reasons, ',')) r ORDER BY r),
+                $7, $8, $9, $10, $10
+           FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS x(id, user_id, reasons)
+         ON CONFLICT (user_id, issue_id, actor_id) WHERE read_at IS NULL DO UPDATE SET
+                reasons = ARRAY(SELECT DISTINCT unnest(n.reasons || EXCLUDED.reasons) ORDER BY 1),
+                fields = ARRAY(SELECT DISTINCT unnest(n.fields || EXCLUDED.fields) ORDER BY 1),
+                comment_id = COALESCE(EXCLUDED.comment_id, n.comment_id),
+                events = n.events + 1,
+                comments = n.comments + EXCLUDED.comments,
+                updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at)
+         RETURNING n.id, n.user_id",
     )
-    .bind(id)
-    .bind(user_id)
+    .bind(&new_ids)
+    .bind(users)
+    .bind(reasons)
     .bind(a.issue_id)
     .bind(project_id)
     .bind(a.actor_id)
-    .bind(&reasons)
     .bind(&fields)
     .bind(a.comment_id)
+    .bind(i32::from(a.new_comment))
     .bind(a.at)
-    .execute(&mut *conn)
-    .await?;
-    Ok(id)
+    .fetch_all(&mut *conn)
+    .await
 }
 
 // ------------------------------------------------------------------ reading
@@ -457,8 +458,10 @@ pub struct Notification {
     pub fields: Vec<String>,
     /// The latest comment involved (for `commented` and comment mentions).
     pub comment_id: Option<Uuid>,
-    /// How many events were folded into this entry.
+    /// How many events were folded into this entry...
     pub events: i32,
+    /// ...and how many of them were comments (the rest were edits).
+    pub comments: i32,
     pub created_at: DateTime<Utc>,
     /// The latest event; the inbox is ordered by it, newest first.
     pub updated_at: DateTime<Utc>,
@@ -481,6 +484,7 @@ struct Row {
     fields: Vec<String>,
     comment_id: Option<Uuid>,
     events: i32,
+    comments: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     read_at: Option<DateTime<Utc>>,
@@ -509,6 +513,7 @@ impl From<Row> for Notification {
             fields: r.fields,
             comment_id: r.comment_id,
             events: r.events,
+            comments: r.comments,
             created_at: r.created_at,
             updated_at: r.updated_at,
             read_at: r.read_at,
@@ -531,7 +536,7 @@ pub async fn list<'e>(
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT n.id, i.id AS issue_id, i.number, i.summary, p.id AS project_id, p.key AS project_key,
                 a.id AS actor_id, a.username AS actor_username, a.display_name AS actor_display_name,
-                a.avatar_url AS actor_avatar_url, n.reasons, n.fields, n.comment_id, n.events,
+                a.avatar_url AS actor_avatar_url, n.reasons, n.fields, n.comment_id, n.events, n.comments,
                 n.created_at, n.updated_at, n.read_at
            FROM notifications n
            JOIN issues i ON i.id = n.issue_id
@@ -603,6 +608,7 @@ pub async fn mark_read(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)] // one switch per reason: the API shape
+#[schema(as = NotificationSettings)]
 pub struct Settings {
     /// Someone `@mentions` you in a description or comment.
     pub mentioned: bool,

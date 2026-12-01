@@ -45,7 +45,7 @@ impl Instance {
     pub fn new(events: &Events) -> Self {
         Self {
             cached: RwLock::new(None),
-            events: Mutex::new(events.subscribe()),
+            events: Mutex::new(events.subscribe_topics([TOPIC])),
             started_at: Utc::now(),
             last_forwarded_for: AtomicI64::new(0),
             bootstrap_verdict: Mutex::new(None),

@@ -52,27 +52,27 @@ async fn list_notifications(
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-struct UnreadCount {
+struct UnreadNotificationCount {
     unread: i64,
 }
 
 /// How many unread notifications you have (for the bell badge).
 #[utoipa::path(
     get, path = "/notifications/unread-count", tag = "notifications", operation_id = "countUnreadNotifications",
-    responses((status = 200, body = UnreadCount), (status = 401, body = Problem))
+    responses((status = 200, body = UnreadNotificationCount), (status = 401, body = Problem))
 )]
 async fn unread_count(
     State(state): State<AppState>,
     user: AuthUser,
-) -> ApiResult<Json<UnreadCount>> {
-    Ok(Json(UnreadCount {
+) -> ApiResult<Json<UnreadNotificationCount>> {
+    Ok(Json(UnreadNotificationCount {
         unread: notifications::unread_count(&state.db, user.id).await?,
     }))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct MarkRead {
+struct MarkNotificationsRead {
     /// These notifications (at most 500)...
     ids: Option<Vec<Uuid>>,
     /// ...or `true` for all of them.
@@ -90,13 +90,13 @@ struct MarkedRead {
 /// Mark notifications read: `{"ids": [...]}` or `{"all": true}`.
 #[utoipa::path(
     post, path = "/notifications/read", tag = "notifications", operation_id = "markNotificationsRead",
-    request_body = MarkRead,
+    request_body = MarkNotificationsRead,
     responses((status = 200, body = MarkedRead), (status = 401, body = Problem), (status = 422, body = Problem))
 )]
 async fn mark_read(
     State(state): State<AppState>,
     user: AuthUser,
-    JsonBody(body): JsonBody<MarkRead>,
+    JsonBody(body): JsonBody<MarkNotificationsRead>,
 ) -> ApiResult<Json<MarkedRead>> {
     let ids = match (body.ids, body.all) {
         (Some(ids), false) if !ids.is_empty() && ids.len() <= 500 => Some(ids),
@@ -120,7 +120,8 @@ async fn get_settings(State(state): State<AppState>, user: AuthUser) -> ApiResul
     Ok(Json(notifications::settings(&state.db, user.id).await?))
 }
 
-/// Choose which notifications you get (every flag is required).
+/// Choose which notifications you get (every flag is required). Your open
+/// tabs get `notification_settings.updated` on `user:<id>`.
 #[utoipa::path(
     put, path = "/notifications/settings", tag = "notifications", operation_id = "putNotificationSettings",
     request_body = Settings,
@@ -131,7 +132,16 @@ async fn put_settings(
     user: AuthUser,
     JsonBody(body): JsonBody<Settings>,
 ) -> ApiResult<Json<Settings>> {
-    notifications::save_settings(&state.db, user.id, body).await?;
+    let mut tx = state.db.begin().await?;
+    notifications::save_settings(&mut *tx, user.id, body).await?;
+    // Your other tabs follow along (`notification_settings.updated` on `user:<id>`).
+    let event = crate::coord::events::Event::new(
+        format!("user:{}", user.id),
+        "notification_settings.updated",
+        serde_json::to_value(body).map_err(anyhow::Error::from)?,
+    );
+    state.events.publish(&mut *tx, &event).await?;
+    tx.commit().await?;
     Ok(Json(body))
 }
 

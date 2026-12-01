@@ -127,7 +127,9 @@ UI refetches what it needs. Issue and comment events carry `actor_id` (who
 made the change). To announce one change on several topics, publish
 `event.on_topic(other)` copies: events sharing an `id` must be identical
 apart from `topic` (clients dedupe on `id`). The SSE endpoint must check that the subscriber
-can see each topic. In the UI, follow topics through the shared hub in
+can see each topic. Delivery on a pod is routed by topic
+(`Events::subscribe_topics`): each subscriber has its own bounded buffer, so a
+burst on other topics never makes it lag. In the UI, follow topics through the shared hub in
 `ui/src/state/live.svelte.js` (one stream per tab, reconnects with backoff,
 `resync` after gaps); keep issues in the shared store
 (`ui/src/state/issues.svelte.js`) so edits show on every screen, and use
@@ -148,7 +150,10 @@ event listing `{id, rank}` so clients patch them in place.
 (and friends) in their transaction, which only enqueues a `notifications.fanout`
 job; the job decides who is told (mentions, the new assignee, watchers), never
 the actor, only people who can see the project, and pushes
-`notification.created` on `user:<id>`. `@mentions` stay plain Markdown text.
+`notification.created` on `user:<id>`, folding every event by the same actor
+on an issue into one unread entry. `@mentions` stay plain Markdown text; the
+server and UI parsers share the vectors in
+`crates/oxidocket/tests/fixtures/mentions.json`.
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
