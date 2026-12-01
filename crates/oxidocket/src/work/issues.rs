@@ -849,6 +849,42 @@ pub async fn update(
     changes: IssueChanges,
     enforce: Enforce,
 ) -> ApiResult<Issue> {
+    let (after, fields) = apply(conn, events, actor, issue_id, changes, enforce).await?;
+    if !fields.is_empty() {
+        let data = updated_data(&after, &fields);
+        publish_issue(
+            conn,
+            events,
+            after.project_id,
+            issue_id,
+            "issue.updated",
+            data,
+        )
+        .await?;
+    }
+    Ok(after)
+}
+
+/// The `issue.updated` payload: `{id, key, fields}` plus `rank` when it moved.
+pub fn updated_data(after: &Issue, fields: &[&str]) -> Value {
+    let mut data = json!({ "id": after.id, "key": after.key, "fields": fields });
+    if fields.contains(&"rank") {
+        data["rank"] = json!(after.rank);
+    }
+    data
+}
+
+/// [`update`] without publishing `issue.updated`: returns the issue and the
+/// changed fields, so a caller (e.g. a board move) can announce the change
+/// itself in a single event. Neighbour respacing is still published.
+pub async fn apply(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    issue_id: Uuid,
+    changes: IssueChanges,
+    enforce: Enforce,
+) -> ApiResult<(Issue, Vec<&'static str>)> {
     // Lock order is always project, then issue: hierarchy changes and moves
     // need the project lock, so take it before the issue row.
     if changes.parent.is_some() || changes.type_id.is_some() || changes.rank.is_some() {
@@ -906,26 +942,10 @@ pub async fn update(
     if after.rank != before.rank {
         fields.push("rank"); // ordering is not history, but clients need to know
     }
-    if fields.is_empty() {
-        return Ok(after);
-    }
     if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
         watchers::add_silently(conn, issue_id, a).await?;
     }
-    let mut data = json!({ "id": issue_id, "key": after.key, "fields": fields });
-    if fields.contains(&"rank") {
-        data["rank"] = json!(after.rank);
-    }
-    publish_issue(
-        conn,
-        events,
-        before.project_id,
-        issue_id,
-        "issue.updated",
-        data,
-    )
-    .await?;
-    Ok(after)
+    Ok((after, fields))
 }
 
 /// Apply the same changes to many issues of `project_id`, atomically.
