@@ -678,3 +678,200 @@ async fn a_fresh_temporary_password_session_needs_no_current_password(pool: PgPo
     res.assert_status(422);
     assert!(res.json["errors"]["current_password"].is_array());
 }
+
+async fn password_hash(app: &TestApp, id: uuid::Uuid) -> String {
+    sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_one(app.db())
+        .await
+        .expect("password hash")
+}
+
+async fn session_count(app: &TestApp, id: uuid::Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
+        .bind(id)
+        .fetch_one(app.db())
+        .await
+        .expect("session count")
+}
+
+/// A login verified against the old password that only reaches session
+/// creation after an admin reset (or deactivation) gets no session: the
+/// session is created under a lock on the user row, re-checking the hash.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_login_that_loses_the_race_with_a_reset_gets_no_session(pool: PgPool) {
+    use axum_extra::extract::CookieJar;
+    use oxidocket::api::auth::{ClientInfo, finish_login_checked};
+
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bob = app.user("bob").await;
+    let old = password_hash(&app, bob.id).await;
+
+    // The current hash: a session, which carries the one-shot proof marker.
+    let ok = finish_login_checked(
+        &app.state,
+        CookieJar::new(),
+        &ClientInfo::default(),
+        bob.id,
+        &old,
+    )
+    .await
+    .unwrap();
+    assert!(ok.is_some());
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE user_id = $1 AND proves_password IS NOT NULL",
+    )
+    .bind(bob.id)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(marked, 1);
+
+    // The admin resets the password; the late login with the old hash loses.
+    app.post(&format!("/api/v1/users/{}/reset-password", bob.id))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+    assert_eq!(session_count(&app, bob.id).await, 0);
+    let late = finish_login_checked(
+        &app.state,
+        CookieJar::new(),
+        &ClientInfo::default(),
+        bob.id,
+        &old,
+    )
+    .await
+    .unwrap();
+    assert!(late.is_none());
+    assert_eq!(session_count(&app, bob.id).await, 0);
+
+    // Same for a deactivated account, even with the current hash.
+    let current = password_hash(&app, bob.id).await;
+    app.patch(&format!("/api/v1/users/{}", bob.id))
+        .token(&root)
+        .json(json!({ "is_active": false }))
+        .send()
+        .await
+        .assert_status(200);
+    let gone = finish_login_checked(
+        &app.state,
+        CookieJar::new(),
+        &ClientInfo::default(),
+        bob.id,
+        &current,
+    )
+    .await
+    .unwrap();
+    assert!(gone.is_none());
+    assert_eq!(session_count(&app, bob.id).await, 0);
+}
+
+/// Parallel sign-ins to one account serialise on the user row instead of
+/// deadlocking (each also updates `last_login_at`).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn parallel_sign_ins_to_one_account_all_succeed(pool: PgPool) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new(pool);
+    app.user("alice").await;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let router = app.router.clone();
+        set.spawn(async move {
+            let req = Request::post("/api/v1/auth/login")
+                .header(oxidocket::auth::CSRF_HEADER, oxidocket::auth::CSRF_VALUE)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "username": "alice", "password": PASSWORD }).to_string(),
+                ))
+                .expect("request");
+            router
+                .oneshot(req)
+                .await
+                .expect("response")
+                .status()
+                .as_u16()
+        });
+    }
+    let statuses = set.join_all().await;
+    assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
+}
+
+/// Skipping the current password needs the one-shot marker that only a
+/// password sign-in with the *current* hash sets.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn skipping_the_current_password_needs_a_matching_one_shot_marker(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "newbie" }))
+        .send()
+        .await;
+    let id: uuid::Uuid = res.json["id"].as_str().unwrap().parse().unwrap();
+    let generated = res.json["generated_password"].as_str().unwrap().to_owned();
+    let change = |cookie: String, new: &'static str| {
+        let app = &app;
+        async move {
+            app.post("/api/v1/me/password")
+                .session(&cookie)
+                .json(json!({ "new_password": new }))
+                .send()
+                .await
+        }
+    };
+
+    // A fresh session without the marker (a stolen cookie, or a session
+    // created behind the login path's back): the current password is needed.
+    let unmarked = app
+        .session(&common::TestUser {
+            id,
+            username: "newbie".into(),
+            token: String::new(),
+        })
+        .await;
+    let res = change(unmarked, "my own new password").await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["current_password"].is_array());
+
+    // A real sign-in carries the marker; it works once and is used up.
+    let fresh = session_cookie(&login(&app, "newbie", &generated).await);
+    change(fresh.clone(), "my own new password")
+        .await
+        .assert_status(204);
+    let how: String = sqlx::query_scalar(
+        "SELECT data->>'current_password' FROM audit_log WHERE action = 'user.password_change'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(how, "session");
+    app.patch(&format!("/api/v1/users/{id}"))
+        .token(&root)
+        .json(json!({ "must_change_password": true }))
+        .send()
+        .await
+        .assert_status(200);
+    let res = change(fresh.clone(), "another new password").await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["current_password"].is_array());
+
+    // With the current password the change is audited as verified.
+    app.post("/api/v1/me/password")
+        .session(&fresh)
+        .json(json!({ "current_password": "my own new password", "new_password": "another new password" }))
+        .send()
+        .await
+        .assert_status(204);
+    let how: String = sqlx::query_scalar(
+        "SELECT data->>'current_password' FROM audit_log WHERE action = 'user.password_change' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(how, "verified");
+}

@@ -118,8 +118,9 @@ pub struct LoginResponse {
 }
 
 /// Start a browser session for an authenticated user and audit the login.
-/// Every login flow (local, LDAP, OIDC, SAML) ends here. Any existing session
-/// cookie on the request is revoked first (session rotation).
+/// Every SSO flow (LDAP, OIDC, SAML) and signup ends here; a local password
+/// sign-in uses [`finish_login_checked`]. Any existing session cookie on the
+/// request is revoked first (session rotation).
 pub async fn finish_login(
     state: &AppState,
     jar: CookieJar,
@@ -128,20 +129,84 @@ pub async fn finish_login(
     method: &str,
     provider_id: Option<Uuid>,
 ) -> ApiResult<(CookieJar, LoginResponse)> {
-    if let Some(old) = jar.get(SESSION_COOKIE) {
-        session::destroy(&state.db, old.value()).await?;
-    }
-    let cookie = session::create_with_ttl(
-        &state.db,
-        &state.config,
-        crate::admin::settings::session_ttl(state).await?,
+    start_session(state, jar, client, user_id, method, provider_id, None)
+        .await?
+        .ok_or(ApiError::Unauthenticated)
+}
+
+/// [`finish_login`] for a local password sign-in that verified
+/// `verified_hash`. The session is created in one transaction with a
+/// row lock on the user that re-checks the hash is still current and the
+/// account active, so a sign-in with an old password that was already in
+/// flight when an administrator reset it (or deactivated the account) gets
+/// no session: `Ok(None)`, to be answered with the usual 401. The session
+/// carries the one-shot proof marker of that hash (see `POST /me/password`).
+pub async fn finish_login_checked(
+    state: &AppState,
+    jar: CookieJar,
+    client: &ClientInfo,
+    user_id: Uuid,
+    verified_hash: &str,
+) -> ApiResult<Option<(CookieJar, LoginResponse)>> {
+    start_session(
+        state,
+        jar,
+        client,
         user_id,
-        client.user_agent.as_deref(),
-        client.ip.as_deref(),
+        "local",
+        None,
+        Some(verified_hash),
+    )
+    .await
+}
+
+async fn start_session(
+    state: &AppState,
+    jar: CookieJar,
+    client: &ClientInfo,
+    user_id: Uuid,
+    method: &str,
+    provider_id: Option<Uuid>,
+    verified_hash: Option<&str>,
+) -> ApiResult<Option<(CookieJar, LoginResponse)>> {
+    let ttl = crate::admin::settings::session_ttl(state).await?;
+    let mut tx = state.db.begin().await?;
+    if let Some(hash) = verified_hash {
+        // Resets, password changes and deactivation update this row, so the
+        // lock serialises them with this sign-in. NO KEY UPDATE, not SHARE:
+        // the sign-in itself updates the row (`last_login_at`), and two
+        // sign-ins each holding SHARE and then upgrading would deadlock.
+        let still: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM users WHERE id = $1 AND password_hash = $2 AND is_active FOR NO KEY UPDATE",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still.is_none() {
+            return Ok(None);
+        }
+    }
+    if let Some(old) = jar.get(SESSION_COOKIE) {
+        session::destroy(&mut *tx, old.value()).await?;
+    }
+    let cookie = session::create_in(
+        &mut tx,
+        &state.config,
+        ttl,
+        user_id,
+        session::NewSession {
+            user_agent: client.user_agent.as_deref(),
+            ip: client.ip.as_deref(),
+            // SSO sign-ins (they name a provider) did not use the local
+            // password, so a pending password change does not hold them up.
+            via_sso: provider_id.is_some(),
+            proves_password: verified_hash.map(session::password_proof),
+        },
     )
     .await?;
     audit::record(
-        &state.db,
+        &mut *tx,
         audit::Entry {
             actor_id: Some(user_id),
             action: "auth.login",
@@ -152,14 +217,12 @@ pub async fn finish_login(
         },
     )
     .await?;
+    tx.commit().await?;
     let mut user = users::get(&state.db, user_id).await?;
-    // SSO sign-ins (they name a provider) did not use the local password, so
-    // a pending "must change password" does not apply to this session.
     if provider_id.is_some() {
-        session::mark_sso(&state.db, cookie.value()).await?;
         user.must_change_password = Some(false);
     }
-    Ok((jar.add(cookie), LoginResponse { user }))
+    Ok(Some((jar.add(cookie), LoginResponse { user })))
 }
 
 /// The one response for every failed credential check.
@@ -299,7 +362,15 @@ async fn login(
     };
     let user_id = user.id;
     attempt.succeeded(&state.db).await?;
-    let (jar, body) = finish_login(&state, jar, &client, user_id, "local", None).await?;
+    // `usable` is the hash just verified; if it was replaced (admin reset) or
+    // the account deactivated meanwhile, no session: the same uniform 401.
+    let verified_hash = usable.as_deref().unwrap_or_default();
+    let Some((jar, body)) =
+        finish_login_checked(&state, jar, &client, user_id, verified_hash).await?
+    else {
+        tracing::info!(%user_id, "password changed during sign-in; no session");
+        return Ok(invalid_credentials());
+    };
     Ok((jar, Json(body)).into_response())
 }
 
