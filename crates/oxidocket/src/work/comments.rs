@@ -140,7 +140,7 @@ pub async fn create(
         project_id,
         issue_id,
         "comment.created",
-        json!({ "issue_id": issue_id, "id": id }),
+        json!({ "issue_id": issue_id, "id": id, "actor_id": actor }),
     )
     .await?;
     get(&mut *conn, issue_id, id).await
@@ -207,7 +207,7 @@ pub async fn update(
         project_id,
         issue_id,
         "comment.updated",
-        json!({ "issue_id": issue_id, "id": id }),
+        json!({ "issue_id": issue_id, "id": id, "actor_id": actor }),
     )
     .await?;
     get(&mut *conn, issue_id, id).await
@@ -241,7 +241,7 @@ pub async fn delete(
         project_id,
         issue_id,
         "comment.deleted",
-        json!({ "issue_id": issue_id, "id": id }),
+        json!({ "issue_id": issue_id, "id": id, "actor_id": actor }),
     )
     .await
 }

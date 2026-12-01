@@ -1,0 +1,130 @@
+// The client's single copy of each issue, shared by lists, the detail view
+// and boards, so an edit anywhere shows everywhere at once.
+//
+// Each entry holds the last server copy plus an ordered list of pending
+// optimistic patches; what screens show is the server copy with the patches
+// laid over it. A failed edit removes only its own patch, so it can't clobber
+// a live update that arrived meanwhile, and a confirmed edit swaps its patch
+// for the server's answer.
+//
+// Framework-free: Svelte screens subscribe and copy views into their state.
+
+/**
+ * @param {{ api: { get: Function, patch: Function } }} deps
+ */
+export function createIssueStore({ api }) {
+  /** @type {Map<string, { server: any, pending: Array<{ id: number, patch: any }> }>} */
+  const entries = new Map();
+  /** key -> id */
+  const keys = new Map();
+  const listeners = new Set();
+  const inflight = new Map();
+  let seq = 0;
+
+  const idOf = (ref) => (entries.has(ref) ? ref : keys.get(String(ref).toUpperCase()));
+
+  function view(entry) {
+    if (!entry) return undefined;
+    if (!entry.pending.length) return entry.server;
+    return Object.assign({}, entry.server, ...entry.pending.map((p) => p.patch));
+  }
+
+  function emit(id) {
+    const v = view(entries.get(id)) ?? null;
+    for (const fn of listeners) fn(id, v);
+  }
+
+  /** Store a server copy. Slim list copies keep a known description if the issue hasn't changed since. */
+  function put(issue) {
+    if (!issue?.id) return issue;
+    const prev = entries.get(issue.id);
+    let server = issue;
+    if (prev && !('description' in issue) && 'description' in prev.server && prev.server.updated_at === issue.updated_at) {
+      server = { ...issue, description: prev.server.description };
+    }
+    // Ignore copies older than what we have (a slow response racing a live refresh).
+    if (prev && prev.server.updated_at > server.updated_at) return view(prev);
+    if (prev?.server.key && prev.server.key !== server.key) keys.delete(prev.server.key);
+    keys.set(server.key, server.id);
+    entries.set(server.id, { server, pending: prev?.pending ?? [] });
+    emit(server.id);
+    return view(entries.get(server.id));
+  }
+
+  function remove(ref) {
+    const id = idOf(ref);
+    const e = id && entries.get(id);
+    if (!e) return;
+    entries.delete(id);
+    keys.delete(e.server.key);
+    for (const fn of listeners) fn(id, null);
+  }
+
+  /** Fetch the full issue (coalesced per key). */
+  function refresh(ref) {
+    const k = String(ref);
+    if (!inflight.has(k)) {
+      inflight.set(
+        k,
+        api
+          .get(`/issues/${encodeURIComponent(k)}`)
+          .then(put)
+          .finally(() => inflight.delete(k)),
+      );
+    }
+    return inflight.get(k);
+  }
+
+  /**
+   * Optimistically apply `optimistic` (fields as the API returns them), send
+   * `changes` (the PATCH body), and reconcile. Rejects with the API error
+   * after rolling back only this edit.
+   * @param {string} ref issue id or key
+   * @param {any} changes
+   * @param {any} [optimistic]
+   */
+  async function update(ref, changes, optimistic = {}) {
+    const id = idOf(ref);
+    const entry = id && entries.get(id);
+    const key = entry?.server.key ?? ref;
+    const patchId = ++seq;
+    if (entry) {
+      entry.pending.push({ id: patchId, patch: optimistic });
+      emit(id);
+    }
+    const drop = () => {
+      const e = entries.get(id);
+      if (!e) return;
+      e.pending = e.pending.filter((p) => p.id !== patchId);
+    };
+    try {
+      const fresh = await api.patch(`/issues/${encodeURIComponent(key)}`, changes);
+      drop();
+      return put(fresh);
+    } catch (err) {
+      drop();
+      if (id) emit(id);
+      throw err;
+    }
+  }
+
+  return {
+    get: (ref) => view(entries.get(idOf(ref))),
+    put,
+    putMany: (list) => list.map(put),
+    remove,
+    refresh,
+    update,
+    /** @param {(id: string, view: any|null) => void} fn */
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    /** Has unconfirmed local edits (keep it on screen even if it no longer matches a filter). */
+    isPending: (ref) => !!entries.get(idOf(ref))?.pending.length,
+    clear() {
+      entries.clear();
+      keys.clear();
+    },
+  };
+}
