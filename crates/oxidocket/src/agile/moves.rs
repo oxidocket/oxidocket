@@ -98,9 +98,12 @@ pub struct Moved {
     /// A project admin moved past a hard limit.
     pub wip_overridden: bool,
     /// The move took a column past its soft limit: it succeeded, but the
-    /// column is now over.
+    /// column is now over. Structured for clients to phrase themselves:
+    /// `column_id`, `column`, `max_wip` and `count` (cards after the move),
+    /// e.g. "In Progress is over its limit (17/6)". `null` otherwise.
     pub wip_warning: Option<WipViolation>,
-    /// Human-readable form of `wip_warning`.
+    /// The same warning as one English sentence, for logs and scripts.
+    /// Kept for compatibility; user interfaces should use `wip_warning`.
     pub warning: Option<String>,
 }
 

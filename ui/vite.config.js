@@ -17,4 +17,7 @@ export default defineConfig({
   // build, so Vitest resolves the `browser` entry points.
   resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
   test: { environment: 'node' },
+  // Tests use Svelte's browser build (as the app does), so runes and
+  // effects behave as in the browser (the server build never runs effects).
+  resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
 });

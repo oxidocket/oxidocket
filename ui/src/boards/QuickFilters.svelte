@@ -116,6 +116,9 @@
 
 <style>
   .bar {
+    /* The containing block of its visually hidden labels: on phones the bar
+       scrolls, and labels positioned against the page widened it. */
+    position: relative;
     display: flex;
     align-items: center;
     flex-wrap: wrap;

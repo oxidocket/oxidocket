@@ -8,11 +8,13 @@
 // show once.
 
 const DURATION = 4500;
+/** Toasts with a button (Undo...) stay long enough to reach it by keyboard. */
+const ACTION_DURATION = 10000;
 let seq = 0;
 
 export const toasts = $state({ items: /** @type {any[]} */ ([]) });
 
-function push(tone, message, { action, duration = tone === 'error' ? 8000 : DURATION, claim = false } = {}) {
+function push(tone, message, { action, duration = action ? ACTION_DURATION : tone === 'error' ? 8000 : DURATION, claim = false } = {}) {
   if (!action) {
     const same = toasts.items.find((t) => !t.action && t.message === message && (t.tone === tone || t.claim));
     if (same) {

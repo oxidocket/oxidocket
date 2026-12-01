@@ -23,6 +23,14 @@ describe('toast de-duplication', () => {
     expect(toasts.items).toHaveLength(4);
   });
 
+  it('keeps toasts with an action up long enough to reach the button', () => {
+    toast.info('Saved');
+    toast.error('Failed');
+    toast.info('Moved', { action: { label: 'Undo', run() {} } });
+    toast.info('Custom', { duration: 2000, action: { label: 'Undo', run() {} } });
+    expect(toasts.items.map((t) => t.duration)).toEqual([4500, 8000, 10000, 2000]);
+  });
+
   it('lets a claimed message absorb the same text in any tone', () => {
     const id = toast.info('Writes are paused. Try again in about 5 minutes.', { claim: true });
     expect(toast.error('Writes are paused. Try again in about 5 minutes.')).toBe(id);
