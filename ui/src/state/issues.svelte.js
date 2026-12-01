@@ -3,9 +3,19 @@
 // explain the failure in a toast.
 import { api } from '../lib/api.js';
 import { createIssueStore } from '../lib/issueStore.js';
+import { createPrefetcher, issuePaths } from '../lib/prefetch.js';
 import { toast } from './toasts.svelte.js';
 
 export const issueStore = createIssueStore({ api });
+
+// An issue's sections (activity, links, watchers, sub-issues) start loading
+// with the issue itself instead of after it (lib/prefetch.js).
+const sections = createPrefetcher({ get: (path) => api.get(path) });
+export function prefetchSections(key) {
+  for (const path of Object.values(issuePaths(key))) sections.prefetch(path);
+}
+/** A section's data: the prefetched response if there is one, else a fresh GET. */
+export const fetchSection = (path, opts) => sections.take(path) ?? api.get(path, opts);
 
 /** Human words for API fields, for toasts and the activity timeline. */
 export const FIELD_LABEL = {

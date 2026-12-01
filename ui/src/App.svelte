@@ -24,6 +24,8 @@
       const stopTheme = initTheme();
       startRouter();
       loadSession();
+      // Fetch the current screen's code while the session loads, not after.
+      nav.route?.load?.().catch(() => {});
       return stopTheme;
     }),
   );

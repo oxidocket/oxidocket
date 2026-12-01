@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addDays, describeDue, isoDate, monthGrid, nextMonday, parseIso } from './dates.js';
+import { addDays, describeDue, isoDate, monthGrid, nextMonday, parseIso, parseTypedDate } from './dates.js';
 
 // A Wednesday.
 const now = new Date(2026, 11, 2, 15, 30);
@@ -35,5 +35,42 @@ describe('dates', () => {
     expect(weeks[0][1]).toEqual({ iso: '2026-12-01', inMonth: true });
     expect(weeks.every((w) => w.length === 7)).toBe(true);
     expect(weeks.at(-1).at(-1).iso).toBe('2027-01-03');
+  });
+});
+
+describe('parseTypedDate', () => {
+  // `now` is Wednesday, Dec 2 2026.
+  const p = (t) => parseTypedDate(t, { now });
+
+  it('understands words and offsets', () => {
+    expect(p('today')).toBe('2026-12-02');
+    expect(p('Tomorrow')).toBe('2026-12-03');
+    expect(p('yesterday')).toBe('2026-12-01');
+    expect(p('in 3 days')).toBe('2026-12-05');
+    expect(p('+2w')).toBe('2026-12-16');
+    expect(p('10d')).toBe('2026-12-12');
+    expect(p('next week')).toBe('2026-12-07');
+  });
+
+  it('understands weekdays as the coming one, with or without "next"', () => {
+    expect(p('fri')).toBe('2026-12-04');
+    expect(p('Friday')).toBe('2026-12-04');
+    expect(p('next fri')).toBe('2026-12-04');
+    expect(p('wed')).toBe('2026-12-09');
+  });
+
+  it('understands dates, picking the next occurrence when the year is left out', () => {
+    expect(p('12/25')).toBe('2026-12-25');
+    expect(p('11/30')).toBe('2027-11-30');
+    expect(p('12/25/2027')).toBe('2027-12-25');
+    expect(p('2027-01-15')).toBe('2027-01-15');
+    expect(p('dec 25')).toBe('2026-12-25');
+    expect(p('25 Dec')).toBe('2026-12-25');
+    expect(p('January 5 2027')).toBe('2027-01-05');
+    expect(p('31/12')).toBe('2026-12-31');
+  });
+
+  it('rejects nonsense and impossible dates', () => {
+    for (const t of ['', 'soon', '2/30', '13/13', 'next blursday', '99999-01-01']) expect(p(t)).toBeNull();
   });
 });

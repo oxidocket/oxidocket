@@ -6,7 +6,8 @@
   import Skeleton from '../../components/Skeleton.svelte';
   import TypeIcon from '../TypeIcon.svelte';
   import { api } from '../../lib/api.js';
-  import { issueStore } from '../../state/issues.svelte.js';
+  import { fetchSection, issueStore } from '../../state/issues.svelte.js';
+  import { issuePaths } from '../../lib/prefetch.js';
   import { openCreateIssue } from '../../state/issueUi.svelte.js';
   import { openIssue } from '../jump.js';
 
@@ -18,13 +19,12 @@
   const childType = $derived([...meta.types].filter((t) => t.level < level).sort((a, b) => b.level - a.level)[0]);
   const done = $derived(children?.filter((c) => c.status.category === 'done').length ?? 0);
 
-  const path = $derived(`/projects/${encodeURIComponent(meta.key)}/issues?parent=${encodeURIComponent(issue.key)}&limit=200`);
+  const path = $derived(issuePaths(issue.key).children);
   const parentId = $derived(issue.id);
   $effect(() => {
     rev;
     const ctrl = new AbortController();
-    api
-      .get(path, { signal: ctrl.signal })
+    fetchSection(path, { signal: ctrl.signal })
       .then((page) => (children = issueStore.putMany(page.items)))
       .catch((e) => e.name !== 'AbortError' && (children = []));
     return () => ctrl.abort();

@@ -14,7 +14,8 @@
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
-  import { errorText, failToast } from '../../state/issues.svelte.js';
+  import { issuePaths } from '../../lib/prefetch.js';
+  import { errorText, fetchSection, failToast } from '../../state/issues.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
@@ -42,24 +43,42 @@
   /** @type {HTMLElement} */ let composer = $state();
 
   const base = $derived(`/issues/${encodeURIComponent(key)}`);
-  const visible = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
+  const matching = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
+  // Long histories render the latest entries; older ones on request.
+  const PAGE = 50;
+  let limit = $state(PAGE);
+  $effect(() => {
+    key;
+    show;
+    limit = PAGE;
+  });
+  const hidden = $derived(Math.max(0, matching.length - limit));
+  const visible = $derived(hidden ? matching.slice(hidden) : matching);
   const commentCount = $derived((items ?? []).filter((a) => a.kind === 'comment').length);
   const canModerate = (a) => !writesPaused() && (a.actor?.id === session.user?.id || meta.isAdmin);
 
   let loadSeq = 0;
-  async function load(path) {
+  async function load() {
     const mine = ++loadSeq;
     try {
-      const list = await api.list(`${path}/activity?limit=200`);
+      // First page possibly prefetched with the issue; then any further pages.
+      const first = issuePaths(key).activity;
+      let page = await fetchSection(first);
+      const list = [...page.items];
+      while (page.next_cursor) {
+        page = await api.get(`${first}&cursor=${encodeURIComponent(page.next_cursor)}`);
+        list.push(...page.items);
+      }
       if (mine === loadSeq) items = list;
     } catch {
       items ??= [];
     }
   }
-  // Once per change: `rev` bumps on live events, `base` only if the key changes.
+  // Once per change: `rev` bumps on live events; `key` changes with j/k.
   $effect(() => {
     rev;
-    load(base);
+    key;
+    load();
   });
 
   $effect(() => {
@@ -146,6 +165,11 @@
   {#if items === null}
     <Skeleton lines={3} />
   {:else}
+    {#if hidden}
+      <button type="button" class="earlier" onclick={() => (limit += 100)}>
+        Show {Math.min(hidden, 100)} earlier {hidden === 1 ? 'entry' : 'entries'}{hidden > 100 ? ` (of ${hidden})` : ''}
+      </button>
+    {/if}
     <ol>
       {#each visible as a, i (a.kind + a.id)}
         {#if a.kind === 'comment'}
@@ -371,6 +395,21 @@
     padding: var(--space-3) 0 var(--space-3) 40px;
     color: var(--text-faint);
     font-size: var(--text-sm);
+  }
+  .earlier {
+    display: block;
+    margin: 0 0 var(--space-2) 40px;
+    padding: var(--space-1) var(--space-2);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+  .earlier:hover {
+    color: var(--text);
+    border-color: var(--control-border);
   }
   .composer {
     display: flex;

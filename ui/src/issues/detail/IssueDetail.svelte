@@ -27,7 +27,7 @@
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS } from '../../lib/issueKeys.js';
-  import { editIssue, errorText, failToast, issueStore } from '../../state/issues.svelte.js';
+  import { editIssue, errorText, failToast, issueStore, prefetchSections } from '../../state/issues.svelte.js';
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
@@ -88,9 +88,11 @@
     status = cached ? 'ready' : 'loading';
     editingSummary = editingDesc = false;
     conflict = null;
+    const loading = issueStore.refresh(key);
     untrack(() => meta.load());
-    issueStore
-      .refresh(key)
+    // The sections load alongside the issue, not after it (queued after it).
+    if (!cached) prefetchSections(key);
+    loading
       .then((i) => {
         if (key !== issueKey) return;
         issue = i;

@@ -9,7 +9,8 @@
   import { api } from '../../lib/api.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
   import { stripBidi } from '../../lib/text.js';
-  import { LINK_KINDS, errorText, failToast } from '../../state/issues.svelte.js';
+  import { issuePaths } from '../../lib/prefetch.js';
+  import { fetchSection, LINK_KINDS, errorText, failToast } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { openIssue } from '../jump.js';
 
@@ -21,13 +22,13 @@
   let kind = $state('relates_to');
   let options = $state.raw([]);
   /** @type {any} */ let picker = $state();
-  const path = $derived(`/issues/${encodeURIComponent(issue.key)}/links`);
+  const path = $derived(issuePaths(issue.key).links);
   const groups = $derived(LINK_KINDS.map((k) => ({ ...k, links: links.filter((l) => l.kind === k.id) })).filter((g) => g.links.length));
 
   $effect(() => {
     rev;
     const ctrl = new AbortController();
-    api.get(path, { signal: ctrl.signal }).then((l) => (links = l)).catch(() => {});
+    fetchSection(path, { signal: ctrl.signal }).then((l) => (links = l)).catch(() => {});
     return () => ctrl.abort();
   });
 

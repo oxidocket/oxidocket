@@ -66,6 +66,10 @@
   /** @type {any} */ let bulkBar = $state();
   /** @type {HTMLElement} */ let panel = $state();
 
+  // A deep link to an issue: ask for it first, before everything else on
+  // the page (the panel joins this request).
+  if (nav.query.issue) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
+
   $effect(() => {
     meta.load();
   });
@@ -329,7 +333,8 @@
   {/if}
 </div>
 
-{#if openKey && meta.status === 'ready'}
+<!-- The panel loads its issue alongside the project details, not after them. -->
+{#if openKey && meta.status !== 'missing' && meta.status !== 'error'}
   <aside class="side-panel" bind:this={panel} tabindex="-1" aria-label="Issue {openKey}">
     <IssueDetail issueKey={openKey} mode="panel" headingId="panel-title" onclose={closePanel} onready={onPanelReady} />
   </aside>

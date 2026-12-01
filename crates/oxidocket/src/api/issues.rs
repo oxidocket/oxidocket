@@ -10,8 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -312,6 +311,15 @@ async fn get_issue(
     Ok(Json(issues::get(&state.db, i.id).await?))
 }
 
+/// 409 body of a stale update: the problem plus the issue as it is now, so a
+/// client can show both versions (like the admin settings `VersionConflict`).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IssueConflict {
+    #[serde(flatten)]
+    pub problem: Problem,
+    pub current: Issue,
+}
+
 /// Update an issue (members). Every change is recorded in its history.
 /// With `expected_updated_at`, a stale edit is refused with 409 whose body
 /// also carries `current`: the issue as it is now.
@@ -319,7 +327,7 @@ async fn get_issue(
     patch, path = "/issues/{issue_key}", tag = "issues", operation_id = "updateIssue",
     params(("issue_key" = String, Path, description = "Issue key or id")),
     request_body = IssueChanges,
-    responses((status = 200, body = Issue), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Issue), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = IssueConflict, description = "Changed since `expected_updated_at`"), (status = 422, body = Problem))
 )]
 async fn update_issue(
     State(state): State<AppState>,
@@ -345,14 +353,16 @@ async fn update_issue(
         }
         Err(ApiError::Conflict(detail)) if detail == issues::STALE_ISSUE => {
             drop(tx);
-            let current = issues::get(&state.db, i.id).await?;
-            let body = json!({
-                "type": "conflict",
-                "title": "Conflict",
-                "status": 409,
-                "detail": detail,
-                "current": current,
-            });
+            let body = IssueConflict {
+                problem: Problem {
+                    kind: "conflict".to_owned(),
+                    title: "Conflict".to_owned(),
+                    status: StatusCode::CONFLICT.as_u16(),
+                    detail: Some(detail),
+                    errors: None,
+                },
+                current: issues::get(&state.db, i.id).await?,
+            };
             let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
             res.headers_mut().insert(
                 header::CONTENT_TYPE,

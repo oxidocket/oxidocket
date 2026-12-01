@@ -7,7 +7,7 @@
   import Icon from '../components/Icon.svelte';
   import IconButton from '../components/IconButton.svelte';
   import { place, viewport } from '../lib/position.js';
-  import { addDays, describeDue, isoDate, monthGrid, nextMonday, parseIso } from '../lib/dates.js';
+  import { addDays, describeDue, isoDate, monthGrid, nextMonday, parseIso, parseTypedDate } from '../lib/dates.js';
 
   let uid = $props.id();
 
@@ -15,6 +15,9 @@
   let { value = null, label, disabled = false, done = false, onselect } = $props();
 
   let open = $state(false);
+  let typed = $state('');
+  const parsed = $derived(typed.trim() ? parseTypedDate(typed) : null);
+  /** @type {HTMLInputElement} */ let typeInput = $state();
   let focusIso = $state(isoDate(new Date()));
   let pos = $state({ top: 0, left: 0 });
   let placed = $state(false);
@@ -31,6 +34,7 @@
   export async function show() {
     if (disabled) return;
     focusIso = value && parseIso(value) ? value : today;
+    typed = '';
     placed = false;
     open = true;
     await tick();
@@ -38,7 +42,8 @@
     pos = place(btn.getBoundingClientRect(), { width: pop.offsetWidth, height: pop.offsetHeight }, 'bottom-start', viewport());
     placed = true;
     await tick();
-    focusDay();
+    // Typing is quickest; arrow down reaches the calendar.
+    typeInput?.focus();
   }
 
   function focusDay() {
@@ -78,6 +83,22 @@
     else return;
     e.preventDefault();
   }
+
+  function onTypeKey(e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (parsed) pick(parsed);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (parsed) focusIso = parsed;
+      tick().then(focusDay);
+    }
+  }
+
+  // Follow what is typed in the calendar.
+  $effect(() => {
+    if (parsed) focusIso = parsed;
+  });
 
   function onPopKey(e) {
     if (e.key === 'Escape') {
@@ -125,6 +146,21 @@
     style:visibility={placed ? null : 'hidden'}
     onkeydown={onPopKey}
   >
+    <label class="typed">
+      <span class="visually-hidden">Type a date</span>
+      <input
+        bind:this={typeInput}
+        bind:value={typed}
+        placeholder="Type a date: fri, 12/25, in 3 days"
+        autocomplete="off"
+        spellcheck="false"
+        aria-describedby="{uid}-typed"
+        onkeydown={onTypeKey}
+      />
+    </label>
+    <p class="typed-hint" id="{uid}-typed" aria-live="polite">
+      {#if !typed.trim()}Or pick below.{:else if parsed}Enter for {describeDue(parsed).text}{:else}Not a date I know.{/if}
+    </p>
     <div class="quick">
       <button type="button" onclick={() => pick(today)}>Today</button>
       <button type="button" onclick={() => pick(addDays(today, 1))}>Tomorrow</button>
@@ -211,6 +247,26 @@
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-3), var(--hairline-highlight);
     z-index: var(--z-popover);
+  }
+  .typed input {
+    width: 100%;
+    height: 32px;
+    padding: 0 var(--space-2);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .typed input:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .typed-hint {
+    min-height: 1.4em;
+    margin: var(--space-1) 0 var(--space-2);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
   .quick {
     display: grid;

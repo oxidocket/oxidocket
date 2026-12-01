@@ -1120,6 +1120,22 @@ async fn stale_edits_are_refused_with_the_current_issue(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_stale_edit_body_is_documented(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let doc = app.get("/api/v1/openapi.json").send().await.json;
+    let conflict = &doc["paths"]["/api/v1/issues/{issue_key}"]["patch"]["responses"]["409"];
+    let schema = conflict["content"]["application/json"]["schema"]["$ref"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(schema.ends_with("/IssueConflict"), "409 schema: {conflict}");
+    let current = &doc["components"]["schemas"]["IssueConflict"];
+    assert!(
+        current.to_string().contains("\"current\""),
+        "IssueConflict has `current`: {current}"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn due_dates_must_be_plausible(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "DUE").await;

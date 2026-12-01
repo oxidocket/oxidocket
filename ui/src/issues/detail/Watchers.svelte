@@ -7,21 +7,22 @@
   import { tooltip } from '../../lib/tooltip.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
-  import { errorText, failToast } from '../../state/issues.svelte.js';
+  import { issuePaths } from '../../lib/prefetch.js';
+  import { errorText, fetchSection, failToast } from '../../state/issues.svelte.js';
 
   /** @type {{ issue: any, meta: any, rev?: number }} */
   let { issue, meta, rev = 0 } = $props();
 
   let watchers = $state.raw([]);
   let busy = $state(false);
-  const path = $derived(`/issues/${encodeURIComponent(issue.key)}/watchers`);
+  const path = $derived(issuePaths(issue.key).watchers);
   const watching = $derived(watchers.some((w) => w.id === session.user?.id));
   const MAX_SHOWN = 6;
 
   $effect(() => {
     rev;
     const ctrl = new AbortController();
-    api.get(path, { signal: ctrl.signal }).then((w) => (watchers = w)).catch(() => {});
+    fetchSection(path, { signal: ctrl.signal }).then((w) => (watchers = w)).catch(() => {});
     return () => ctrl.abort();
   });
 
