@@ -114,7 +114,9 @@ CASES = [
 ].freeze
 
 def bench(runs = 40)
-  c = Client.new.login(MEMBER, MEMBER_PASSWORD)
+  # BENCH_AS=admin measures a caller who sees every project (trigram indexes).
+  c = ENV["BENCH_AS"] == "admin" ? admin : Client.new.login(MEMBER, MEMBER_PASSWORD)
+  puts "as #{ENV.fetch("BENCH_AS", MEMBER)}"
   total = IO.popen(["psql", DB, "-tAc", "SELECT count(*) FROM issues"], &:read).strip
   puts "#{total} issues; #{runs} runs per case (after 3 warm-up runs); milliseconds"
   puts format("%-55s %8s %8s", "case", "p50", "p95")

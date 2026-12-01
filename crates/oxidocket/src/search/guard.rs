@@ -1,30 +1,50 @@
-//! Protecting the server from expensive searches.
+//! Protecting the server, and other users' data, from searches.
 //!
-//! * **Per-user concurrency**: at most `OXIDOCKET_SEARCH_CONCURRENCY` (default
-//!   2) database-backed search requests per user run at once *on each pod*;
-//!   more get `429` with `Retry-After`. With N pods a user can run up to 2N.
-//! * **Statement timeout**: every search statement runs in a transaction with
-//!   `statement_timeout = OXIDOCKET_SEARCH_TIMEOUT_MS` (default 2000).
-//! * **Visibility first**: the caller's visible project ids are resolved
-//!   before the query, so matching never touches issues of other projects
-//!   (no work, and no timing, depends on what the caller cannot see).
+//! **Load** (all limits are *per pod*; with N pods multiply by N):
+//! * **Per-user slots**: each user may run `OXIDOCKET_SEARCH_CONCURRENCY`
+//!   (default 2) full searches (issue search, filter runs) and, separately,
+//!   as many interactive lookups (quick search, autocomplete) at once, so a
+//!   UI firing both never trips over itself. A request waits briefly for a
+//!   slot, then gets `429` with `Retry-After`.
+//! * **Global cap**: at most `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` searches
+//!   (default a third of the connection pool, at least 2) run at once on the
+//!   pod, so logins and every other endpoint always find a connection.
+//! * **Slots last as long as the query**: the work runs in its own task that
+//!   holds the slots, so a client that disconnects early does not free its
+//!   slot while its statement is still running.
+//! * **Statement timeout**: `OXIDOCKET_SEARCH_TIMEOUT_MS` (default 2000).
+//! * The compiler's cost budget (`oql::compile::MAX_COST`) keeps the most
+//!   expensive accepted query well inside the timeout.
 //!
-//! The compiler adds a cost budget per query (see `oql::compile::MAX_COST`).
+//! **Confidentiality** ([`scope`]): the caller's visible projects are resolved
+//! first and every statement is restricted to them. For a caller who cannot
+//! see every project, the transaction also disables bitmap scans (so the
+//! table-wide trigram indexes, whose posting lists include hidden projects,
+//! are not used) and plans generically (so table-wide statistics about the
+//! searched values cannot change the plan). Matching then only ever
+//! evaluates text of visible issues; what remains observable is the number
+//! of issues in hidden projects, not their content (see `docs/oql.md`).
 
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    future::Future,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    time::Duration,
 };
 
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::error::SearchResult;
 use crate::error::{ApiError, ApiResult};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub timeout_ms: u64,
     pub per_user: usize,
+    /// `None`: a third of the pool.
+    pub global: Option<usize>,
 }
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -37,49 +57,100 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 static SETTINGS: LazyLock<Settings> = LazyLock::new(|| Settings {
     timeout_ms: env_or("OXIDOCKET_SEARCH_TIMEOUT_MS", 2_000u64).clamp(100, 60_000),
     per_user: env_or("OXIDOCKET_SEARCH_CONCURRENCY", 2usize).clamp(1, 64),
+    global: std::env::var("OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 1024)),
 });
 
 pub fn settings() -> Settings {
     *SETTINGS
 }
 
-static IN_FLIGHT: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Mutex::default);
+/// How long a request waits for a per-user or global slot before 429.
+const USER_WAIT: Duration = Duration::from_millis(250);
+const GLOBAL_WAIT: Duration = Duration::from_millis(1_500);
 
-/// A search slot of one user; released when dropped.
-#[derive(Debug)]
-pub struct Permit {
-    user: Uuid,
+/// Which allowance a request uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// Issue search and saved-filter runs.
+    Search,
+    /// Quick search and autocomplete.
+    Interactive,
 }
 
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let mut map = IN_FLIGHT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = map.get_mut(&self.user) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&self.user);
-            }
-        }
-    }
+/// The global cap for a pool of `pool` connections.
+pub fn global_cap(pool: u32, configured: Option<usize>) -> usize {
+    configured.unwrap_or_else(|| usize::try_from(pool / 3).unwrap_or(2).max(2))
 }
 
-/// Take one of the user's search slots, or 429 if they are all busy.
-pub fn acquire(user: Uuid) -> ApiResult<Permit> {
-    acquire_with(user, settings().per_user)
-}
+static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+type Slots = HashMap<(Uuid, Class), Arc<Semaphore>>;
+static USERS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
 
-fn acquire_with(user: Uuid, limit: usize) -> ApiResult<Permit> {
-    let mut map = IN_FLIGHT
+fn user_semaphore(user: Uuid, class: Class, per_user: usize) -> Arc<Semaphore> {
+    let mut map = USERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let n = map.entry(user).or_insert(0);
-    if *n >= limit {
-        return Err(ApiError::RateLimited);
+    if map.len() > 10_000 {
+        // Forget idle users (nobody else holds their semaphore).
+        map.retain(|_, s| Arc::strong_count(s) > 1);
     }
-    *n += 1;
-    Ok(Permit { user })
+    map.entry((user, class))
+        .or_insert_with(|| Arc::new(Semaphore::new(per_user)))
+        .clone()
+}
+
+/// The slots a running search holds; released when dropped.
+#[derive(Debug)]
+pub struct Permit {
+    _user: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+async fn wait(sem: Arc<Semaphore>, patience: Duration) -> ApiResult<OwnedSemaphorePermit> {
+    match tokio::time::timeout(patience, sem.acquire_owned()).await {
+        Ok(Ok(p)) => Ok(p),
+        _ => Err(ApiError::RateLimited),
+    }
+}
+
+/// Take a user slot of `class` and a global slot, waiting briefly.
+pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit> {
+    let s = settings();
+    let global = GLOBAL
+        .get_or_init(|| {
+            Arc::new(Semaphore::new(global_cap(
+                db.options().get_max_connections(),
+                s.global,
+            )))
+        })
+        .clone();
+    let user = wait(user_semaphore(user, class, s.per_user), USER_WAIT).await?;
+    let global = wait(global, GLOBAL_WAIT).await?;
+    Ok(Permit {
+        _user: user,
+        _global: global,
+    })
+}
+
+/// Run `work` holding the caller's slots until it has finished, even if the
+/// client goes away first (its statement keeps running until done or
+/// timed out, and must keep counting against the limits).
+pub async fn run<T, F>(db: &PgPool, user: Uuid, class: Class, work: F) -> SearchResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = SearchResult<T>> + Send + 'static,
+{
+    let permit = acquire(db, user, class).await?;
+    let task = tokio::spawn(async move {
+        let result = work.await;
+        drop(permit);
+        result
+    });
+    task.await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
 }
 
 /// A transaction whose statements are cancelled after the search timeout.
@@ -92,14 +163,27 @@ pub async fn timed(db: &PgPool) -> ApiResult<Transaction<'static, Postgres>> {
     Ok(tx)
 }
 
-/// Ids of the projects `user` can see (the shared `project_role_of` rule).
-pub async fn visible_projects(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT p.id FROM projects p WHERE project_role_of($1, p.id) IS NOT NULL",
+/// The caller's visible projects, with the transaction set up so that
+/// nothing about hidden projects' content can influence the work (see the
+/// module docs). Empty: the caller sees no project at all.
+pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Vec<Uuid>> {
+    let (visible, all): (Vec<Uuid>, i64) = sqlx::query_as(
+        "SELECT COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
+                count(*)
+           FROM projects p",
     )
     .bind(user)
-    .fetch_all(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    if i64::try_from(visible.len()).unwrap_or(i64::MAX) < all {
+        sqlx::query(
+            "SELECT set_config('enable_bitmapscan', 'off', true),
+                    set_config('plan_cache_mode', 'force_generic_plan', true)",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(visible)
 }
 
 /// Database errors of a search: a cancelled (too slow) statement or a value
@@ -126,16 +210,61 @@ pub fn db_error(e: sqlx::Error) -> ApiError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn limits_concurrent_searches_per_user() {
+    #[tokio::test]
+    async fn per_user_slots_are_per_class_and_wait_briefly() {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let first = acquire_with(a, 2).expect("1");
-        let second = acquire_with(a, 2).expect("2");
-        assert!(matches!(acquire_with(a, 2), Err(ApiError::RateLimited)));
-        let other = acquire_with(b, 2).expect("other users are unaffected");
+        let sem = |u, c| user_semaphore(u, c, 2);
+        let first = wait(sem(a, Class::Search), USER_WAIT).await.expect("1");
+        let _second = wait(sem(a, Class::Search), USER_WAIT).await.expect("2");
+        assert!(matches!(
+            wait(sem(a, Class::Search), USER_WAIT).await,
+            Err(ApiError::RateLimited)
+        ));
+        // Interactive lookups and other users have their own allowance.
+        let _quick = wait(sem(a, Class::Interactive), USER_WAIT)
+            .await
+            .expect("q");
+        let _other = wait(sem(b, Class::Search), USER_WAIT).await.expect("b");
+        // A slot freed while waiting is taken.
+        let waiter = tokio::spawn(wait(sem(a, Class::Search), USER_WAIT));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         drop(first);
-        let third = acquire_with(a, 2).expect("a slot was released");
-        drop((second, third, other));
-        assert!(!IN_FLIGHT.lock().expect("lock").contains_key(&a));
+        assert!(waiter.await.expect("join").is_ok());
+    }
+
+    #[tokio::test]
+    async fn slots_are_held_until_the_work_ends_even_if_the_caller_goes_away() {
+        let db = PgPool::connect_lazy("postgres://unused@localhost/unused").expect("lazy pool");
+        let user = Uuid::now_v7();
+        let (started, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let db2 = db.clone();
+        let request = tokio::spawn(async move {
+            run(&db2, user, Class::Search, async move {
+                let _ = started.send(());
+                let _ = finish_rx.await;
+                Ok(())
+            })
+            .await
+        });
+        started_rx.await.expect("work started");
+        request.abort(); // the client disconnects
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sem = user_semaphore(user, Class::Search, settings().per_user);
+        assert_eq!(
+            sem.available_permits(),
+            settings().per_user - 1,
+            "still held"
+        );
+        let _ = finish.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(sem.available_permits(), settings().per_user, "released");
+    }
+
+    #[test]
+    fn the_global_cap_leaves_most_of_the_pool_free() {
+        assert_eq!(global_cap(20, None), 6);
+        assert_eq!(global_cap(3, None), 2);
+        assert_eq!(global_cap(20, Some(9)), 9);
     }
 }

@@ -514,6 +514,15 @@ impl Parser {
     }
 
     fn list(&mut self) -> Result<Vec<Value>, OqlError> {
+        // JQL style `IN openSprints()`: a function call standing for a list.
+        if matches!(self.peek().map(|t| &t.tok), Some(Tok::Word(_)))
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.tok),
+                Some(Tok::LParen)
+            )
+        {
+            return Ok(vec![self.value()?]);
+        }
         if !matches!(self.peek().map(|t| &t.tok), Some(Tok::LParen)) {
             return Err(self
                 .error_here("expected `(` to start a list")

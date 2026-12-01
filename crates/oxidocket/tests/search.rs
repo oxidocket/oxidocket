@@ -1360,6 +1360,63 @@ async fn comments_due_dates_and_jira_habits(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn search_responses_carry_warnings_and_reject_nul(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let res = search(&app, &t.member, "summary ~ logi*").await;
+    res.assert_status(200);
+    assert_eq!(keys(&res.json).len(), 2);
+    assert_eq!(res.json["warnings"].as_array().map(Vec::len), Some(1));
+    assert!(
+        res.json["warnings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wildcard")
+    );
+    let res = search(&app, &t.member, "label = ui").await;
+    assert_eq!(res.json["warnings"], json!([]));
+    assert_invalid(
+        &app.get("/api/v1/search?q=a%00b")
+            .token(&t.member)
+            .send()
+            .await,
+        "q",
+    );
+    assert_invalid(
+        &app.get("/api/v1/search/suggest?oql=label%20%3D%20a%00")
+            .token(&t.member)
+            .send()
+            .await,
+        "oql",
+    );
+    assert_invalid(
+        &app.get("/api/v1/search/suggest?oql=x&cursor_pos=far")
+            .token(&t.member)
+            .send()
+            .await,
+        "cursor_pos",
+    );
+    // JQL-style functions without parentheses get the friendly message.
+    let res = search(&app, &t.member, "sprint in openSprints()").await;
+    assert_invalid(&res, "oql");
+    assert!(
+        res.json["oql_error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not supported")
+    );
+    // `>=` is `>` or `=`: due today counts as due on or after now.
+    set_due_today(&app, &t).await;
+    let eq = sorted(&app, &t.member, "due = now()").await;
+    let gt = sorted(&app, &t.member, "due > now()").await;
+    let ge = sorted(&app, &t.member, "due >= now()").await;
+    assert_eq!(eq, ks(&["OXI-5"]));
+    let mut union = [eq, gt].concat();
+    union.sort();
+    assert_eq!(ge, union);
+}
+
 async fn set_due_today(app: &TestApp, t: &work_support::Team) {
     let today = chrono::Utc::now().date_naive().to_string();
     app.patch("/api/v1/issues/OXI-5")
@@ -1451,6 +1508,26 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
     let text = oxidocket::search::issues::statement(&compiled, &visible, None, &mut sql, 50);
     let p = plan(&app, &text, &sql.params).await;
     assert!(p.contains("issues_summary_trgm_idx"), "{p}");
+
+    // That is how it runs for someone who sees every project. The member
+    // cannot see EEE: their transaction keeps the table-wide trigram
+    // indexes (whose cost depends on hidden issues' text) out of the plan.
+    let mut tx = app.db().begin().await.expect("tx");
+    let scoped = oxidocket::search::guard::scope(&mut tx, member)
+        .await
+        .expect("scope");
+    assert_eq!(scoped.len(), 4);
+    let rows: Vec<(String,)> = bind_all(
+        sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {text}"))),
+        &sql.params,
+    )
+    .try_map(|r| sqlx::FromRow::from_row(&r))
+    .fetch_all(&mut *tx)
+    .await
+    .expect("explain");
+    let p = rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n");
+    assert!(!p.contains("trgm"), "{p}");
+    tx.rollback().await.expect("rollback");
 
     // And the results are right: only the member's projects, every word matching.
     let res = search(&app, &t.member, "text ~ \"invoice stale\"").await;

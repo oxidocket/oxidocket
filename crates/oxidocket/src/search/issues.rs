@@ -7,7 +7,9 @@
 //! project the search returns nothing without running the query.
 
 use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
 use sqlx::{PgPool, Postgres, Row as _, postgres::PgRow, query::Query};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
@@ -15,12 +17,13 @@ use super::{
     guard,
     keyset::{self, Cursor, SortValue},
     oql::{
+        OqlError,
         compile::{self, Ctx, Param, Plan, Sql},
         fields::SortType,
     },
 };
 use crate::{
-    api::pagination::{Page, PageParams, encode_cursor},
+    api::pagination::{PageParams, encode_cursor},
     error::ApiError,
     work::issues::{self as work_issues, Issue},
 };
@@ -78,6 +81,16 @@ pub fn bind_all<'q>(
     q
 }
 
+/// A page of search results: the `Page` shape plus warnings about the query
+/// (e.g. an ignored `*`).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SearchPage {
+    pub items: Vec<Issue>,
+    pub next_cursor: Option<String>,
+    /// Parts of the query that work but may not do what you meant.
+    pub warnings: Vec<OqlError>,
+}
+
 /// What to search for and which page.
 pub struct Request<'a> {
     pub oql: &'a str,
@@ -86,7 +99,7 @@ pub struct Request<'a> {
 }
 
 /// One page of issues matching `oql`, as `ctx.user_id` may see them.
-pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<Page<Issue>> {
+pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<SearchPage> {
     let (plan, mut sql) = compile::check(req.oql, ctx).map_err(SearchError::oql)?;
     let limit = req.page.limit();
     let cursor: Option<Cursor> = req.page.after()?;
@@ -102,11 +115,12 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<P
         None => None,
     };
     let mut tx = guard::timed(db).await?;
-    let projects = guard::visible_projects(&mut tx, ctx.user_id).await?;
+    let projects = guard::scope(&mut tx, ctx.user_id).await?;
     if projects.is_empty() {
-        return Ok(Page {
+        return Ok(SearchPage {
             items: Vec::new(),
             next_cursor: None,
+            warnings: plan.warnings,
         });
     }
     let visible = sql.visible(projects);
@@ -135,9 +149,10 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<P
         .then(|| keys.get(limit as usize - 1))
         .flatten()
         .map(|(id, values)| encode_cursor(&keyset::cursor_of(&plan.order_id, values, *id)));
-    Ok(Page {
+    Ok(SearchPage {
         items: issues,
         next_cursor,
+        warnings: plan.warnings,
     })
 }
 

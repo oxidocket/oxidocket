@@ -27,8 +27,8 @@ use crate::{
     search::{
         error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
-        guard,
-        issues::{self, Request},
+        guard::{self, Class},
+        issues::{self, Request, SearchPage},
         oql::{
             OqlError,
             compile::{self, Ctx},
@@ -37,7 +37,6 @@ use crate::{
         suggest::{self, Suggestions},
     },
     state::AppState,
-    work::issues::Issue,
 };
 
 fn ctx(user: &AuthUser) -> Ctx {
@@ -68,17 +67,21 @@ fn include_description<'a>(include: impl IntoIterator<Item = &'a str>) -> ApiRes
 async fn run(
     state: &AppState,
     user: &AuthUser,
-    oql: &str,
-    page: &PageParams,
+    oql: String,
+    page: PageParams,
     description: bool,
-) -> SearchResult<Json<Page<Issue>>> {
-    let _slot = guard::acquire(user.id)?;
-    let req = Request {
-        oql,
-        page,
-        include_description: description,
-    };
-    Ok(Json(issues::search(&state.db, &ctx(user), &req).await?))
+) -> SearchResult<Json<SearchPage>> {
+    let (db, ctx) = (state.db.clone(), ctx(user));
+    let page = guard::run(&state.db, user.id, Class::Search, async move {
+        let req = Request {
+            oql: &oql,
+            page: &page,
+            include_description: description,
+        };
+        issues::search(&db, &ctx, &req).await
+    })
+    .await?;
+    Ok(Json(page))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -101,7 +104,7 @@ struct SearchRequest {
     post, path = "/search/issues", tag = "search", operation_id = "searchIssues",
     request_body = SearchRequest,
     responses(
-        (status = 200, body = Page<Issue>), (status = 401, body = Problem),
+        (status = 200, body = SearchPage), (status = 401, body = Problem),
         (status = 422, body = OqlProblem, description = "Invalid OQL, cursor or include; `oql_error` locates an OQL problem"),
         (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
     )
@@ -110,13 +113,13 @@ async fn search_issues(
     State(state): State<AppState>,
     user: AuthUser,
     JsonBody(body): JsonBody<SearchRequest>,
-) -> SearchResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<SearchPage>> {
     let description = include_description(body.include.iter().map(String::as_str))?;
     let page = PageParams {
         limit: body.limit,
         cursor: body.cursor,
     };
-    run(&state, &user, &body.oql, &page, description).await
+    run(&state, &user, body.oql, page, description).await
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -135,7 +138,7 @@ struct SearchQuery {
     get, path = "/search/issues", tag = "search", operation_id = "searchIssuesGet",
     params(SearchQuery, PageParams),
     responses(
-        (status = 200, body = Page<Issue>), (status = 401, body = Problem),
+        (status = 200, body = SearchPage), (status = 401, body = Problem),
         (status = 422, body = OqlProblem, description = "Invalid OQL, cursor or include; `oql_error` locates an OQL problem"),
         (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
     )
@@ -145,9 +148,9 @@ async fn search_issues_get(
     user: AuthUser,
     QueryParams(q): QueryParams<SearchQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<SearchPage>> {
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
-    run(&state, &user, &q.oql, &page, description).await
+    run(&state, &user, q.oql, page, description).await
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -205,6 +208,7 @@ struct SuggestQuery {
     params(SuggestQuery),
     responses(
         (status = 200, body = Suggestions), (status = 401, body = Problem),
+        (status = 422, body = Problem, description = "Malformed `cursor_pos`, or NUL in `oql`"),
         (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
     )
 )]
@@ -213,11 +217,16 @@ async fn suggest_oql(
     user: AuthUser,
     QueryParams(q): QueryParams<SuggestQuery>,
 ) -> SearchResult<Json<Suggestions>> {
-    let _slot = guard::acquire(user.id)?;
+    if q.oql.contains('\0') {
+        return Err(ApiError::invalid("oql", "must not contain NUL characters").into());
+    }
     let cursor = q.cursor_pos.unwrap_or(usize::MAX);
-    Ok(Json(
-        suggest::suggest(&state.db, user.id, &q.oql, cursor).await?,
-    ))
+    let (db, user_id) = (state.db.clone(), user.id);
+    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
+        Ok(suggest::suggest(&db, user_id, &q.oql, cursor).await?)
+    })
+    .await?;
+    Ok(Json(found))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -236,7 +245,7 @@ struct QuickQuery {
     params(QuickQuery),
     responses(
         (status = 200, body = QuickResults), (status = 401, body = Problem),
-        (status = 422, body = Problem, description = "The search took too long"),
+        (status = 422, body = Problem, description = "The search took too long, or `q` contains NUL"),
         (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
     )
 )]
@@ -245,9 +254,16 @@ async fn quick_search(
     user: AuthUser,
     QueryParams(q): QueryParams<QuickQuery>,
 ) -> SearchResult<Json<QuickResults>> {
-    let _slot = guard::acquire(user.id)?;
+    if q.q.contains('\0') {
+        return Err(ApiError::invalid("q", "must not contain NUL characters").into());
+    }
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
-    Ok(Json(quick::search(&state.db, user.id, &q.q, limit).await?))
+    let (db, user_id) = (state.db.clone(), user.id);
+    let found = guard::run(&state.db, user.id, Class::Interactive, async move {
+        Ok(quick::search(&db, user_id, &q.q, limit).await?)
+    })
+    .await?;
+    Ok(Json(found))
 }
 
 // ------------------------------------------------------------------ filters
@@ -409,7 +425,7 @@ struct FilterIssuesQuery {
     get, path = "/filters/{id}/issues", tag = "filters", operation_id = "listFilterIssues",
     params(("id" = Uuid, Path, description = "Filter id"), FilterIssuesQuery, PageParams),
     responses(
-        (status = 200, body = Page<Issue>), (status = 404, body = Problem),
+        (status = 200, body = SearchPage), (status = 404, body = Problem),
         (status = 422, body = OqlProblem, description = "The filter's OQL is no longer valid; `oql_error` locates the problem"),
         (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
     )
@@ -420,13 +436,13 @@ async fn filter_issues(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<FilterIssuesQuery>,
     QueryParams(page): QueryParams<PageParams>,
-) -> SearchResult<Json<Page<Issue>>> {
+) -> SearchResult<Json<SearchPage>> {
     let filter = filters::get(&state.db, user.id, filter_id(&id)?).await?;
     if let Some(e) = filter.validation.error {
         return Err(SearchError::oql(e));
     }
     let description = include_description(q.include.as_deref().unwrap_or_default().split(','))?;
-    run(&state, &user, &filter.oql, &page, description).await
+    run(&state, &user, filter.oql, page, description).await
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

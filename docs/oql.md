@@ -15,7 +15,7 @@ The web UI and API clients use the same endpoints (all under `/api/v1`):
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query; returns `{items, next_cursor}` with issues in the list shape of `GET /projects/{key}/issues`. |
+| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query; returns `{items, next_cursor, warnings}` with issues in the list shape of `GET /projects/{key}/issues`. `warnings` lists parts of the query that may not do what you meant (e.g. an ignored `*`). |
 | `GET /search/issues?oql=&limit=&cursor=&include=` | The same, for clients that can only `GET` (e.g. read-only tokens). |
 | `GET /search/validate?oql=` | `{valid, error: {message, position, length, hint}}` without running the query. |
 | `GET /search/suggest?oql=&cursor_pos=` | Autocomplete for the token at the cursor. |
@@ -123,9 +123,10 @@ of last week, `endOfMonth(+1M)` the end of next month.
 A whole day compares as a day: `created = 2026-01-15` is any time that day,
 `created > 2026-01-15` starts the day after, `created <= 2026-01-15` includes it.
 
-`due` is a date. Compared with a moment, a due date counts as the start of its
-day, as in JQL: `due < endOfWeek()` includes Sunday, `due <= now()` includes
-today, `due > now()` starts tomorrow, and `due = now()` is today.
+`due` is a date. Compared with a moment, it uses the moment's day: `due = now()`
+is today, `due >= now()` today or later, `due > now()` from tomorrow and
+`due <= now()` up to today. `<` reads a due date as its day's first moment, as
+in JQL, so `due < endOfWeek()` includes Sunday.
 
 Dates must be between the years 1 and 9999.
 
@@ -191,19 +192,47 @@ depend only on the query text: an unknown status or project is not an error
 A query has at most 4000 characters, 32 levels of nesting (parentheses,
 `NOT`, function calls), 100 conditions, 200 values per list and 5 sort keys.
 
-**Cost.** Each condition has a cost: a plain comparison 1, a user or subquery
-match 2, `~` on a name 3, each word of a text search 4 per column searched
-(`text` searches two, `comment` counts 8), `label ~` 8. A query may cost at
-most 250; more is a 422 "too expensive". Narrow such queries, e.g. with
+**Cost.** Each condition has a cost, roughly the milliseconds it takes on
+50,000 issues: each word of a text search costs 12 in summaries, 36 in
+descriptions (so 48 for `text`) and 26 in comments, and further words of the
+same search a quarter of that; `label ~` 50; user, watcher and parent
+matches 2; `~` on names 2; anything else 1. A query may cost at most 250; more
+is a 422 "too expensive". The most expensive accepted query runs in about a
+third of a second on 50,000 issues. Narrow such queries, e.g. with
 `project = ...`, instead of OR-ing many text searches.
 
 **Time.** Search statements are cancelled after 2 seconds (422, "took too
 long"); operators can change this with `OXIDOCKET_SEARCH_TIMEOUT_MS`.
 
-**Concurrency.** Each user may run at most 2 searches (issue search, filter
-runs, quick search, autocomplete) at the same time on each server pod
-(`OXIDOCKET_SEARCH_CONCURRENCY`); more get `429` with `Retry-After: 1`. The
-limit is per pod: with N pods behind a load balancer a user can run up to 2N.
+**Concurrency** (all per server pod; with N pods behind a load balancer,
+multiply by N):
+* Each user may run 2 full searches (issue search, filter runs) and,
+  separately, 2 interactive lookups (quick search, autocomplete) at once
+  (`OXIDOCKET_SEARCH_CONCURRENCY`), so a UI running both never collides.
+* At most a third of the database connection pool (at least 2;
+  `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY`) runs searches at once, so logins
+  and every other request always find a connection.
+* A request waits briefly for a slot, then gets `429` with `Retry-After: 1`.
+* A slot is held until the query has finished, even if the client
+  disconnects first.
+
+## Confidentiality
+
+A search only ever returns issues from projects you can see, and errors
+never depend on what exists. Timing is designed not to reveal what hidden
+projects contain either: for anyone who cannot see every project, searches
+run without the trigram indexes (whose cost depends on all issues' text)
+and with plans that do not depend on the searched values, and only visible
+issues' text is ever compared. Measured on 50,000 issues, searching for a
+word that occurs 0, 5, 50, 500 or 5000 times in a hidden project takes the
+same time to within noise.
+
+What remains observable is coarse: the total number of issues (hidden
+ones included) affects how long some searches take, as with any shared
+database. People who can see every project (administrators, members of
+every project) get index-accelerated text search; for everyone else,
+text searches over many issues are somewhat slower (tens of milliseconds
+at 50,000 issues).
 
 ## Autocomplete
 

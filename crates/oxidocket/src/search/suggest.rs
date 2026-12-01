@@ -73,7 +73,7 @@ pub async fn suggest(
             .extract_if(.., |s| s.kind == SuggestionKind::Keyword)
             .collect();
         let mut tx = guard::timed(db).await?;
-        let visible = guard::visible_projects(&mut tx, user_id).await?;
+        let visible = guard::scope(&mut tx, user_id).await?;
         suggestions.extend(values(&mut tx, user_id, &visible, source, &ctx.prefix).await?);
         tx.commit().await?;
         suggestions.extend(keywords);

@@ -84,7 +84,7 @@ pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResul
         });
     }
     let mut tx = guard::timed(db).await?;
-    let visible = guard::visible_projects(&mut tx, user_id).await?;
+    let visible = guard::scope(&mut tx, user_id).await?;
     if visible.is_empty() {
         return Ok(QuickResults {
             query: q,
@@ -102,62 +102,68 @@ pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResul
     })
 }
 
+/// Text matches considered for ranking: the most recently updated ones.
+pub const MAX_CANDIDATES: i64 = 500;
+
 /// The ranked issue-search statement for `q` over the `visible` projects
-/// (`None`: nothing can match). Every branch is restricted to them.
+/// (`None`: nothing can match). Each branch is restricted to them and scores
+/// its own hits: an exact key or number, then up to [`MAX_CANDIDATES`] text
+/// matches (the most recently updated), scored by where the words appear.
 pub fn issue_statement(sql: &mut Sql, visible: Vec<Uuid>, q: &str, limit: u32) -> Option<String> {
     let visible = sql.visible(visible);
     let mut branches = Vec::new();
-    let mut key_match = "false".to_owned();
+    let mut key_match = None;
     if let Some((key, number)) = parse_issue_key(q) {
         let (key, number) = (sql.bind_text(key), sql.bind(Param::Int(number)));
-        key_match = format!("(p.key = {key} AND i.number = {number})");
-        branches.push(format!(
-            "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE {visible} AND {key_match}"
-        ));
+        let m = format!(
+            "i.number = {number} AND i.project_id = (SELECT id FROM projects WHERE key = {key})"
+        );
+        key_match = Some(m);
     } else if let Ok(number) = q.parse::<i64>() {
-        let number = sql.bind(Param::Int(number));
-        key_match = format!("i.number = {number}");
+        key_match = Some(format!("i.number = {}", sql.bind(Param::Int(number))));
+    }
+    if let Some(m) = &key_match {
         branches.push(format!(
-            "SELECT i.id FROM issues i WHERE {visible} AND {key_match}"
+            "SELECT i.id, 100::float8 AS score, 'key' AS matched, i.updated_at
+               FROM issues i WHERE {visible} AND {m}"
         ));
     }
-    let mut summary_match = "false".to_owned();
-    let mut score_terms = Vec::new();
+    // An issue key (`OXI-12`) is looked up, not searched as text.
     if q.chars().count() >= MIN_TEXT_LEN
+        && parse_issue_key(q).is_none()
         && let Some(anywhere) = text_match(sql, &["i.summary", "i.description"], q)
     {
-        branches.push(format!(
-            "SELECT i.id FROM issues i WHERE {visible} AND {anywhere}"
-        ));
-        summary_match = text_match(sql, &["i.summary"], q).unwrap_or_else(|| "false".to_owned());
+        let summary_match =
+            text_match(sql, &["i.summary"], q).unwrap_or_else(|| "false".to_owned());
         let phrase = sql.bind_text(like_pattern(q));
         let prefix = sql.bind_text(prefix_pattern(q));
-        score_terms.push(format!(
-            "CASE WHEN i.summary ILIKE {phrase} THEN 4 ELSE 0 END"
-        ));
-        score_terms.push(format!(
-            "CASE WHEN i.summary ILIKE {prefix} THEN 2 ELSE 0 END"
-        ));
-        score_terms.push(format!("CASE WHEN {summary_match} THEN 2 ELSE 0 END"));
-        score_terms.push(format!(
-            "CASE WHEN i.description ILIKE {phrase} THEN 1 ELSE 0 END"
+        let not_key = key_match
+            .as_ref()
+            .map_or(String::new(), |m| format!("AND NOT ({m})"));
+        let cap = sql.bind(Param::Int(MAX_CANDIDATES));
+        branches.push(format!(
+            "SELECT i.id,
+                    (CASE WHEN i.summary ILIKE {phrase} THEN 4 ELSE 0 END
+                     + CASE WHEN i.summary ILIKE {prefix} THEN 2 ELSE 0 END
+                     + CASE WHEN {summary_match} THEN 2 ELSE 0 END
+                     + CASE WHEN i.description ILIKE {phrase} THEN 1 ELSE 0 END)::float8 AS score,
+                    CASE WHEN {summary_match} THEN 'summary' ELSE 'description' END AS matched,
+                    i.updated_at
+               FROM (SELECT i.id FROM issues i
+                      WHERE {visible} AND {anywhere} {not_key}
+                      ORDER BY i.updated_at DESC LIMIT {cap}) c
+               JOIN issues i ON i.id = c.id"
         ));
     }
     if branches.is_empty() {
         return None;
     }
-    score_terms.insert(0, format!("CASE WHEN {key_match} THEN 100 ELSE 0 END"));
-    let score = score_terms.join(" + ");
     let limit = sql.bind(Param::Int(i64::from(limit)));
     Some(format!(
-        "SELECT i.id, ({score})::float8 AS score,
-                CASE WHEN {key_match} THEN 'key' WHEN {summary_match} THEN 'summary' ELSE 'description' END AS matched
-           FROM ({}) hits
-           JOIN issues i ON i.id = hits.id
-           JOIN projects p ON p.id = i.project_id
-          ORDER BY score DESC, i.updated_at DESC, i.id
+        "SELECT id, score, matched FROM ({}) hits
+          ORDER BY score DESC, updated_at DESC, id
           LIMIT {limit}",
-        branches.join(" UNION ")
+        branches.join(" UNION ALL ")
     ))
 }
 

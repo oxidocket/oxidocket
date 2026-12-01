@@ -74,9 +74,27 @@ SELECT gen_random_uuid(), p.id, p.issue_seq + g.i / p.cnt + 1, p.type_id,
         ARRAY['ui', 'api', 'backend', 'frontend', 'perf', 'security', 'docs', 'mobile', 'a11y',
               'i18n', 'tech-debt', 'customer', 'regression', 'flaky', 'ux', 'infra'] AS labels) w
 -- split
+-- About one comment per issue (0-2) for issues that have none yet.
+INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
+SELECT gen_random_uuid(), i.id, i.reporter_id,
+       (ARRAY['Reproduced on staging', 'Cannot reproduce locally', 'Customer confirmed the fix',
+              'Blocked on the API change', 'Needs a design review', 'Added logs to narrow it down',
+              'Probably related to the cache layer', 'Moving to next sprint',
+              'Pairing on this tomorrow', 'Rolled back the last deploy'])[1 + (i.number * 7 + c.n) % 10]
+           || ': the ' || (ARRAY['upload', 'export', 'sidebar', 'login form', 'calendar', 'webhook',
+                                 'billing page', 'search box', 'audit log', 'kanban board'])[1 + (i.number * 13 + c.n) % 10]
+           || ' still ' || (ARRAY['times out', 'flickers', 'returns stale data', 'crashes', 'is slow',
+                                  'loses changes', 'misaligns', 'double-sends', 'blocks', 'retries'])[1 + (i.number * 17 + c.n) % 10]
+           || ' for build ' || (i.number % 97) || '.',
+       i.created_at + make_interval(hours => c.n), i.created_at + make_interval(hours => c.n)
+  FROM issues i
+ CROSS JOIN generate_series(1, 2) AS c(n)
+ WHERE (i.number + c.n) % 3 <> 0
+   AND NOT EXISTS (SELECT 1 FROM comments x WHERE x.issue_id = i.id)
+-- split
 UPDATE issues i SET resolved_at = i.updated_at
   FROM statuses s WHERE s.id = i.status_id AND s.category = 'done' AND i.resolved_at IS NULL
 -- split
 UPDATE projects p SET issue_seq = COALESCE((SELECT max(number) FROM issues WHERE project_id = p.id), 0)
 -- split
-VACUUM ANALYZE issues, projects, project_members, users
+VACUUM ANALYZE issues, comments, projects, project_members, users

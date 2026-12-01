@@ -227,27 +227,37 @@ struct Compiler<'a> {
     warnings: Vec<OqlError>,
 }
 
-/// What a predicate costs: plain comparisons 1; name patterns 3; subqueries 2;
-/// each word of a text search 4 per column (8 in comments); label patterns 8.
+/// What a predicate costs, roughly in milliseconds of database time on
+/// 50,000 issues (measured with `scripts/search_bench.rb` and the validator's
+/// budget probe): each word searched costs 12 in summaries, 36 in
+/// descriptions and 26 in comments (further words of the same search a
+/// quarter of that); `label ~` 50 (it unnests every label
+/// array); user, watcher, parent and contributed matches 2; `~` on names 2;
+/// anything else 1. With [`MAX_COST`] = 250 the most expensive accepted query
+/// takes about a quarter of a second.
 fn cost_of(field: &Field, op: Op, v: &Value) -> u32 {
     let contains = matches!(op, Op::Contains);
+    let words = || {
+        v.text()
+            .map_or(1, |t| t.split_whitespace().take(MAX_WORDS).count().max(1))
+    };
+    // Every word must match, so later words only check rows the first kept:
+    // they cost a quarter of the first.
+    let per_word = |w: u32| {
+        let extra = u32::try_from(words().saturating_sub(1)).unwrap_or(u32::MAX);
+        w.saturating_add(extra.saturating_mul(w) / 4)
+    };
     match field.kind {
-        Kind::Text { columns } => {
-            let words = v
-                .text()
-                .map_or(1, |t| t.split_whitespace().take(MAX_WORDS).count().max(1));
-            u32::try_from(words * columns.len() * 4).unwrap_or(u32::MAX)
-        }
-        Kind::Comment => {
-            let words = v
-                .text()
-                .map_or(1, |t| t.split_whitespace().take(MAX_WORDS).count().max(1));
-            u32::try_from(words * 8).unwrap_or(u32::MAX)
-        }
-        Kind::Label if contains => 8,
-        Kind::Watcher | Kind::Parent | Kind::Ext(_) => 2,
-        Kind::User { .. } if !contains => 2,
-        _ if contains => 3,
+        Kind::Text { columns } => per_word(
+            columns
+                .iter()
+                .map(|c| if *c == "i.summary" { 12 } else { 36 })
+                .sum(),
+        ),
+        Kind::Comment => per_word(26),
+        Kind::Label if contains => 50,
+        Kind::Watcher | Kind::Parent | Kind::Ext(_) | Kind::User { .. } => 2,
+        _ if contains => 2,
         _ => 1,
     }
 }
@@ -302,6 +312,22 @@ impl Compiler<'_> {
     }
 
     fn clause(&mut self, c: &Clause) -> Result<String, OqlError> {
+        // An unsupported JQL function says so, whatever the field
+        // (`sprint IN openSprints()` reports the function, not the field).
+        let values: &[Value] = match &c.operand {
+            Operand::One(v) => std::slice::from_ref(v),
+            Operand::List(vs) => vs,
+            Operand::None => &[],
+        };
+        for v in values {
+            if let ValueKind::Call { name, .. } = &v.kind
+                && let Some((_, message)) = super::ext::PLANNED
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                return Err(value_error(v, *message));
+            }
+        }
         let field = fields::find(&c.field.value).ok_or_else(|| unknown_field(&c.field))?;
         if !field.filterable() {
             return Err(field_error(
@@ -870,9 +896,10 @@ pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String>
 }
 
 /// Compare a `date` column (e.g. `due`) with a value, as a date comparison.
-/// Against an instant, a date counts as its first moment (midnight UTC), as
-/// in JQL: `due < endOfWeek()` includes Sunday, `due <= now()` includes
-/// today, `due > now()` starts tomorrow. `=` means the same day.
+/// An instant stands for its day (UTC), except that `<` keeps the JQL
+/// reading of a due date as the day's first moment, so `due < endOfWeek()`
+/// includes Sunday. Otherwise `due = now()` is today, `due >= now()` today or
+/// later (`>` or `=`), `due > now()` from tomorrow, `due <= now()` up to today.
 fn day_comparison(op: Op, when: When) -> (Op, NaiveDate) {
     match when {
         When::Day(d) => (op, d),
@@ -882,8 +909,6 @@ fn day_comparison(op: Op, when: When) -> (Op, NaiveDate) {
             let op = match op {
                 // D 00:00 < t: before the day, or on it unless t is its midnight.
                 Op::Lt if !midnight => Op::Le,
-                // D 00:00 >= t: after the day, or on it if t is its midnight.
-                Op::Ge if !midnight => Op::Gt,
                 other => other,
             };
             (op, d)
@@ -1124,7 +1149,7 @@ mod tests {
             &ctx(),
         )
         .expect("ok");
-        assert!(plan.cost < MAX_COST / 4, "{}", plan.cost);
+        assert!(plan.cost < MAX_COST / 2, "{}", plan.cost);
         let list = format!(
             "key IN ({})",
             (1..=200)
@@ -1144,9 +1169,18 @@ mod tests {
             "standardIssueTypes()",
             "linkedIssues(OXI-1)",
         ] {
-            let e = err(&format!("key IN ({f})"));
-            assert!(e.message.contains("not supported"), "{f}: {e:?}");
+            for oql in [
+                format!("key IN ({f})"),
+                format!("key in {f}"),
+                format!("sprint in {f}"),
+                format!("type NOT IN {f}"),
+            ] {
+                let e = err(&oql);
+                assert!(e.message.contains("not supported"), "{oql}: {e:?}");
+            }
         }
+        // Without a function, `IN` still needs a list.
+        assert!(err("key IN OXI-1").message.contains("expected `(`"));
         let (plan, sql) = check("summary ~ \"log*\"", &ctx()).expect("ok");
         assert_eq!(sql.params[1], Param::Text("%log%".into()));
         assert_eq!(plan.warnings.len(), 1);
@@ -1167,7 +1201,7 @@ mod tests {
             ("due < endOfDay()", "i.due_date <= $2::date", "2026-11-26"),
             ("due <= now()", "i.due_date <= $2::date", "2026-11-26"),
             ("due > now()", "i.due_date > $2::date", "2026-11-26"),
-            ("due >= now()", "i.due_date > $2::date", "2026-11-26"),
+            ("due >= now()", "i.due_date >= $2::date", "2026-11-26"),
             (
                 "due >= startOfWeek()",
                 "i.due_date >= $2::date",
