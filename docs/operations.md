@@ -129,7 +129,8 @@ Guidance:
 - **CPU**: password hashing (Argon2id) makes logins the most CPU-intensive
   requests. The default request is `100m`; size requests from the real load
   you observe, because the HPA computes utilization from them.
-- **Memory**: MEMNOTE The 512 MiB limit leaves headroom for large imports and
+- **Memory**: an idle pod used about 3 MiB in local testing; usage grows with
+  concurrent requests and large jobs. The 512 MiB limit leaves headroom for large imports and
   exports. Adjust it from observed usage (`container_memory_working_set_bytes`).
 - **Background jobs** run on every pod (`OXIDOCKET_WORKERS` each) and are
   claimed with `SKIP LOCKED`, so more pods means more job throughput. Watch
