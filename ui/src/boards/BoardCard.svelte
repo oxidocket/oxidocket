@@ -9,10 +9,10 @@
 
   /**
    * @type {{ card: any, lookups: any, density: 'comfortable'|'compact', selected?: boolean, open?: boolean,
-   *          flash?: boolean, lifted?: boolean, ghost?: boolean, tabindex?: number, describedby?: string,
+   *          flash?: boolean, lifted?: boolean, ghost?: boolean, fixed?: boolean, tabindex?: number, describedby?: string,
    *          onopen?: (e: MouseEvent) => void, onkeydown?: (e: KeyboardEvent) => void, onfocus?: () => void }}
    */
-  let { card, lookups, density, selected = false, open = false, flash = false, lifted = false, ghost = false, tabindex = -1, describedby, onopen, onkeydown, onfocus } = $props();
+  let { card, lookups, density, selected = false, open = false, flash = false, lifted = false, ghost = false, fixed = false, tabindex = -1, describedby, onopen, onkeydown, onfocus } = $props();
 
   const type = $derived(lookups.types?.[card.type_id] ?? { name: 'Issue', icon: 'ticket', color: 'var(--text-muted)' });
   const user = $derived(card.assignee_id ? (lookups.users?.[card.assignee_id] ?? { id: card.assignee_id, display_name: 'Someone' }) : null);
@@ -31,6 +31,7 @@
   class:flash
   class:lifted
   class:ghost
+  class:fixed
   href="/issues/{encodeURIComponent(card.key)}"
   data-card={card.id}
   {tabindex}
@@ -68,10 +69,12 @@
 </a>
 
 <style>
+  /* Cards are as tall as their content; in long (virtualized) columns they
+     have a fixed height, the title keeping room for two lines. */
   .card {
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: flex-start;
     gap: var(--space-2);
     box-sizing: border-box;
     width: 100%;
@@ -91,8 +94,11 @@
       box-shadow var(--dur-1) var(--ease-out),
       background var(--dur-1) var(--ease-out);
   }
-  .card.comfortable {
+  .card.comfortable.fixed {
     height: 96px;
+  }
+  .card.fixed .summary.two {
+    min-height: calc(2 * 1.35em);
   }
   .card.compact {
     height: 40px;

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyEvent,
   applyMoved,
+  allowedColumns,
   applyStats,
   appendPage,
   cardFromIssue,
@@ -274,6 +275,19 @@ describe('swimlanes', () => {
     expect(keys(model, 'c1', 'u1')).toEqual([]);
     expect(keys(model, 'c1', 'none')).toEqual(['A-2', 'A-1']);
     expect(model.lanes.find((l) => l.id === 'u1').count).toBe(0);
+  });
+});
+
+describe('workflow', () => {
+  it('allows the columns showing a status every moving card may move to', () => {
+    const m = fromView(view());
+    // From To Do only Doing is allowed; from Doing only Done.
+    const targets = (from) => ({ [S.todo]: [S.todo, S.doing], [S.doing]: [S.doing, S.done] })[from] ?? [];
+    const a1 = m.cells.get(cellKey('c1', 'all')).cards[0];
+    const a3 = m.cells.get(cellKey('c2', 'all')).cards[0];
+    expect([...allowedColumns(m, [a1], targets)].sort()).toEqual(['c1', 'c2']);
+    expect([...allowedColumns(m, [a1, a3], targets)].sort()).toEqual(['c2']);
+    expect(allowedColumns(m, [a1], null)).toBeNull();
   });
 });
 

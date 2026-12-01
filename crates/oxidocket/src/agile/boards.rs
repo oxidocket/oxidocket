@@ -502,7 +502,7 @@ pub async fn set_columns(
         events,
         board.project_id,
         "board.updated",
-        json!({ "id": board_id, "fields": ["columns"] }),
+        json!({ "id": board_id, "fields": ["columns"], "actor_id": actor }),
     )
     .await?;
     Ok(after)
@@ -851,7 +851,7 @@ pub async fn update(
         events,
         before.project_id,
         "board.updated",
-        json!({ "id": board_id, "fields": fields }),
+        json!({ "id": board_id, "fields": fields, "actor_id": actor }),
     )
     .await?;
     get(conn, board_id).await

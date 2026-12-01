@@ -251,7 +251,20 @@
     background: var(--surface-3);
     color: var(--text);
   }
+  /* Phones: one row that scrolls sideways, instead of three wrapped rows. */
   @media (max-width: 720px) {
+    .bar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 2px;
+    }
+    .bar > :global(*) {
+      flex-shrink: 0;
+    }
+    .grow {
+      display: none;
+    }
     .search input {
       width: 110px;
     }

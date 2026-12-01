@@ -23,9 +23,10 @@ export function pickUp(model, ids) {
 /**
  * @param {DragState} s
  * @param {'up'|'down'|'left'|'right'|'home'|'end'} dir
+ * @param {{ allowed?: Set<string>|null }} [opts] columns the cards may go to (others are skipped)
  * @returns {DragState}
  */
-export function step(model, s, dir) {
+export function step(model, s, dir, { allowed = null } = {}) {
   const { col, lane, index } = s.target;
   const size = (c, l) => rest(model, c, l, s.ids).length;
   const cols = model.columns.map((c) => c.id);
@@ -44,7 +45,10 @@ export function step(model, s, dir) {
       break;
     case 'left':
     case 'right': {
-      const next = cols[ci + (dir === 'left' ? -1 : 1)];
+      const delta = dir === 'left' ? -1 : 1;
+      let j = ci + delta;
+      while (cols[j] && allowed && !allowed.has(cols[j])) j += delta;
+      const next = cols[j];
       if (next) target = { col: next, lane, index: Math.min(index, size(next, lane)) };
       break;
     }

@@ -1,11 +1,13 @@
 <script>
   // The cards of one board cell (a column, or a column within a swimlane).
-  // Rows have a fixed height, are positioned absolutely (so a drop slot
-  // opening up slides the cards below it), and only those in view are
-  // mounted when `virtual` (one scrolling list per column). The focused card
-  // and the drop slot always stay mounted. More cards load as you near the
-  // end (and from the button, for keyboards and screen readers).
+  // Short lists flow naturally: each card is as tall as its content. Long
+  // ones (`virtual`) use fixed-height rows positioned absolutely, and only
+  // those in view are mounted; the focused card and the drop slot always
+  // stay mounted. Either way a drop slot opening up slides the cards below
+  // it. More cards load as you near the end (and from the button, for
+  // keyboards and screen readers). `scroll`: the list scrolls by itself.
   import { untrack } from 'svelte';
+  import { flip } from 'svelte/animate';
   import BoardCard from './BoardCard.svelte';
   import Spinner from '../components/Spinner.svelte';
   import { visibleRows } from '../lib/board/virtual.js';
@@ -13,7 +15,7 @@
 
   /**
    * @type {{ cards: any[], col: string, lane: string, label: string, lookups: any, density: 'comfortable'|'compact',
-   *          rowHeight: number, virtual?: boolean, slot?: { index: number, cards: any[] } | null, count: number,
+   *          rowHeight: number, virtual?: boolean, scroll?: boolean, slot?: { index: number, cards: any[], height?: number } | null, count: number,
    *          hasMore: boolean, loadingMore: boolean, onloadmore: () => void, selection: Set<string>, openKey: string|null,
    *          flash: Set<string>, focusId: string|null, blocked?: boolean, describedby?: string, emptyText?: string,
    *          onopen: (card: any, e: MouseEvent) => void, onkeydown: (card: any, e: KeyboardEvent) => void, onfocus: (card: any) => void }}
@@ -27,6 +29,7 @@
     density,
     rowHeight,
     virtual = false,
+    scroll = false,
     slot = null,
     count,
     hasMore,
@@ -78,24 +81,18 @@
   // Load more as the end comes into view.
   $effect(() => {
     if (!footer || !hasMore) return;
-    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && untrack(() => !loadingMore && onloadmore()), { root: virtual ? list : null, rootMargin: '600px' });
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && untrack(() => !loadingMore && onloadmore()), { root: virtual || scroll ? list : null, rootMargin: '600px' });
     io.observe(footer);
     return () => io.disconnect();
   });
 
-  /** Scroll the list so a card's row is in view (keyboard focus). */
-  export function reveal(cardId) {
-    const i = cards.findIndex((c) => c.id === cardId);
-    if (i < 0 || !list || !virtual) return;
-    const top = i * rowHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (top + rowHeight > list.scrollTop + list.clientHeight) list.scrollTop = top + rowHeight - list.clientHeight;
-  }
+  const motion = () => (matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 160);
 </script>
 
 <div
   class="list"
   class:virtual
+  class:scroll
   class:blocked
   class:empty={!rows}
   bind:this={list}
@@ -107,34 +104,47 @@
   onscroll={() => (scrollTop = list.scrollTop)}
 >
   {#if !rows && emptyText}<p class="empty-hint">{emptyText}</p>{/if}
-  <div class="rows" style:height="{rows * rowHeight}px">
-    {#each items as it (it.key)}
-      <div class="row" role="listitem" style:translate="0 {it.r * rowHeight}px" style:height="{rowHeight}px">
-        {#if it.slot}
-          <div class="slot" class:has-cards={slot.cards.length} style:height="{rowHeight - 8}px">
-            {#if slot.cards.length}
-              <BoardCard card={slot.cards[0]} {lookups} {density} lifted tabindex={-1} />
-              {#if slot.cards.length > 1}<span class="stack" aria-hidden="true">{slot.cards.length}</span>{/if}
-            {/if}
-          </div>
-        {:else}
-          <BoardCard
-            card={it.card}
-            {lookups}
-            {density}
-            {describedby}
-            selected={selection.has(it.card.id)}
-            open={openKey === it.card.key}
-            flash={flash.has(it.card.id)}
-            tabindex={focusId === it.card.id ? 0 : -1}
-            onopen={(e) => onopen(it.card, e)}
-            onkeydown={(e) => onkeydown(it.card, e)}
-            onfocus={() => onfocus(it.card)}
-          />
-        {/if}
-      </div>
-    {/each}
-  </div>
+  {#snippet cardOf(card)}
+    <BoardCard
+      {card}
+      {lookups}
+      {density}
+      {describedby}
+      fixed={virtual}
+      selected={selection.has(card.id)}
+      open={openKey === card.key}
+      flash={flash.has(card.id)}
+      tabindex={focusId === card.id ? 0 : -1}
+      onopen={(e) => onopen(card, e)}
+      onkeydown={(e) => onkeydown(card, e)}
+      onfocus={() => onfocus(card)}
+    />
+  {/snippet}
+  {#snippet slotBox()}
+    <div class="slot" class:has-cards={slot.cards.length} style:height={slot.cards.length ? undefined : `${virtual ? rowHeight - 8 : (slot.height ?? 64)}px`}>
+      {#if slot.cards.length}
+        <BoardCard card={slot.cards[0]} {lookups} {density} fixed={virtual} lifted tabindex={-1} />
+        {#if slot.cards.length > 1}<span class="stack" aria-hidden="true">{slot.cards.length}</span>{/if}
+      {/if}
+    </div>
+  {/snippet}
+  {#if virtual}
+    <div class="rows" style:height="{rows * rowHeight}px">
+      {#each items as it (it.key)}
+        <div class="row" role="listitem" style:translate="0 {it.r * rowHeight}px" style:height="{rowHeight}px">
+          {#if it.slot}{@render slotBox()}{:else}{@render cardOf(it.card)}{/if}
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="flow">
+      {#each items as it (it.key)}
+        <div class="item" role="listitem" animate:flip={{ duration: motion }}>
+          {#if it.slot}{@render slotBox()}{:else}{@render cardOf(it.card)}{/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
   {#if hasMore}
     <div class="more" bind:this={footer}>
       {#if loadingMore}
@@ -154,13 +164,19 @@
     border-radius: var(--radius-md);
     transition: background var(--dur-1) var(--ease-out);
   }
-  .list.virtual {
+  .list.virtual,
+  .list.scroll {
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     flex: 1;
     min-height: 0;
     scrollbar-width: thin;
+  }
+  .flow {
+    display: grid;
+    gap: 8px;
+    padding-bottom: 8px;
   }
   .list.blocked {
     background: color-mix(in srgb, var(--danger) 7%, transparent);

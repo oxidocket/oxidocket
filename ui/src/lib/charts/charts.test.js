@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatTick, linePath, linear, nearestIndex, niceMax, ticks } from './scale.js';
+import { formatTick, linePath, linear, nearestIndex, niceMax, spreadLabels, ticks } from './scale.js';
 import { burndownChart, burnupChart, cfdChart, cycleChart, formatHours, velocityChart } from './reports.js';
 
 describe('scales', () => {
@@ -31,6 +31,11 @@ describe('scales', () => {
     expect(linePath([])).toBe('');
   });
 
+  it('spreads labels apart, keeping their order', () => {
+    expect(spreadLabels([50, 10, 12, 14], 14)).toEqual([52, 10, 24, 38]);
+    expect(spreadLabels([0, 100], 14)).toEqual([0, 100]);
+  });
+
   it('finds the nearest x', () => {
     expect(nearestIndex([0, 10, 20], 14)).toBe(1);
     expect(nearestIndex([0, 10, 20], 16)).toBe(2);
@@ -49,6 +54,16 @@ describe('report charts', () => {
     expect(c.series[1].reference).toBe(true);
     expect(c.max).toBe(20);
     expect(c.unit).toBe('points');
+  });
+
+  it('a sprint starting later today (local time) still shows day 0 at the committed scope', () => {
+    const none = burndownChart({ unit: 'points', committed: 20, points: [] }, '2026-12-02');
+    expect(none.x).toEqual(['2026-12-02']);
+    expect(none.series.map((s) => s.values)).toEqual([[20], [20]]);
+    const future = burndownChart({ unit: 'points', committed: 20, points: [{ date: '2026-12-02', ideal: 20, remaining: null }, { date: '2026-12-03', ideal: 10, remaining: null }] });
+    expect(future.series[0].values).toEqual([20, null]);
+    const up = burnupChart({ unit: 'points', committed: 20, points: [] }, '2026-12-02');
+    expect(up.series.map((s) => s.values)).toEqual([[20], [0]]);
   });
 
   it('burnup: scope and completed', () => {
@@ -83,6 +98,20 @@ describe('report charts', () => {
     const c = cycleChart({ issues: [{ id: 'a', done_at: '2026-11-20T10:00:00Z', cycle_hours: 48, lead_hours: 72 }], cycle_time: { count: 1, p50: 48, p85: 60, p95: 70 } });
     expect(c.points).toEqual([{ id: 'a', x: '2026-11-20', y: 2, lead: 3 }]);
     expect(c.lines).toEqual([{ id: 'p50', label: '50% within 2 d', y: 2 }, { id: 'p85', label: '85% within 2.5 d', y: 2.5 }]);
+    expect(c.skipped).toBe(0);
+  });
+
+  it('cycle time: issues that skipped In Progress are counted, not plotted at zero', () => {
+    const c = cycleChart({
+      issues: [
+        { id: 'a', done_at: '2026-11-20T10:00:00Z', cycle_hours: 48, lead_hours: 72 },
+        { id: 'b', done_at: '2026-11-21T10:00:00Z', cycle_hours: null, lead_hours: 10 },
+      ],
+      issue_count: 3,
+      cycle_time: { count: 1, p50: 48, p85: 48 },
+    });
+    expect(c.points.map((p) => p.id)).toEqual(['a']);
+    expect(c.skipped).toBe(2);
   });
 
   it('formats durations', () => {

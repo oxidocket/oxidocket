@@ -3,7 +3,6 @@
   // cards; which issues the board shows (a filter, or an OQL query); sprint
   // rules for scrum boards; the columns; deleting the board.
   import Button from '../components/Button.svelte';
-  import Icon from '../components/Icon.svelte';
   import Input from '../components/Input.svelte';
   import Select from '../components/Select.svelte';
   import Textarea from '../components/Textarea.svelte';
@@ -44,7 +43,6 @@
   let busy = $state(false);
   let errors = $state.raw({});
   let columnsDirty = $state(false);
-  let oqlPending = $state(false);
 
   const scrum = $derived(board.kind === 'scrum');
   const generalDirty = $derived(JSON.stringify($state.snapshot(form)) !== JSON.stringify(saved));
@@ -85,8 +83,6 @@
       form = formOf(b);
       toast.success('Board settings saved');
       onchanged();
-      // A query scope is stored even when this server can't evaluate it yet.
-      oqlPending = !!b.filter_oql && (await api.get(`/boards/${board.id}/view?limit=1`).then((v) => !v.filter_applied, () => false));
     } catch (err) {
       errors = err.fieldErrors ?? {};
       if (!err.fieldErrors) toast.error(`The settings weren't saved: ${errorText(err)}`);
@@ -183,7 +179,6 @@
       </div>
     {:else if form.scope === 'oql'}
       <Textarea label="Query" bind:value={form.oql} rows={3} class="mono" placeholder={'type = Bug AND labels in (ui, api) AND assignee = currentUser()'} error={err('filter_oql')} hint="The same query language as search. Cards outside the query leave the board." />
-      {#if oqlPending}<p class="note"><Icon name="info" size={14} />Saved. This server can't evaluate queries yet, so the board shows every issue until query search is available.</p>{/if}
     {/if}
 
     <div class="actions">
@@ -193,7 +188,7 @@
   </form>
 
   <div class="card">
-    <ColumnEditor {board} statuses={meta.statuses} bind:dirty={columnsDirty} onsaved={onchanged} />
+    <ColumnEditor {board} {meta} statuses={meta.statuses} bind:dirty={columnsDirty} onsaved={onchanged} />
   </div>
 
   <section class="card danger" aria-labelledby="danger-title">
@@ -298,14 +293,6 @@
   }
   .settings :global(textarea.mono) {
     font-family: var(--font-mono);
-  }
-  .note {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1-5);
-    margin: var(--space-2) 0 0;
-    color: var(--warn);
-    font-size: var(--text-sm);
   }
   .actions {
     display: flex;

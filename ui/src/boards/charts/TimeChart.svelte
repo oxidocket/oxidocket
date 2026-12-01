@@ -5,7 +5,7 @@
   // point) and shows every value there. Keyboard: focus the plot and use
   // the arrow keys. The table view (in ChartCard) carries every value too.
   import { parseIso } from '../../lib/dates.js';
-  import { bandPath, formatTick, linePath, linear, nearestIndex, niceMax, ticks } from '../../lib/charts/scale.js';
+  import { bandPath, formatTick, linePath, linear, nearestIndex, niceMax, spreadLabels, ticks } from '../../lib/charts/scale.js';
 
   /**
    * @type {{ x?: string[], series?: Array<{ id: string, name: string, values: (number|null)[], color?: string, reference?: boolean, area?: boolean }>,
@@ -54,11 +54,20 @@
           .filter(Boolean)
       : [],
   );
-  // Keep end labels from overlapping: nudge apart, keeping order.
+  // Bands are named at their right end too (identity never rests on colour alone).
+  const bandEnds = $derived(
+    layers
+      .map((l) => {
+        const i = l.values.length - 1;
+        return i < 0 || !(l.values[i] > 0) ? null : { id: l.id, name: l.name, v: l.values[i], x: plotW, y: (ys(l.top[i]) + ys(l.base[i])) / 2, band: true };
+      })
+      .filter(Boolean),
+  );
+  // Labels never overlap: moved apart, keeping their order.
   const endLabels = $derived.by(() => {
-    const sorted = [...ends].sort((a, b) => a.y - b.y);
-    for (let i = 1; i < sorted.length; i++) if (sorted[i].y - sorted[i - 1].y < 14) sorted[i] = { ...sorted[i], ly: (sorted[i - 1].ly ?? sorted[i - 1].y) + 14 };
-    return sorted.map((e) => ({ ...e, ly: e.ly ?? e.y }));
+    const all = [...ends, ...bandEnds];
+    const ly = spreadLabels(all.map((e) => e.y), 14);
+    return all.map((e, i) => ({ ...e, ly: ly[i] }));
   });
 
   // ------------------------------------------------------------ crosshair
@@ -129,7 +138,7 @@
       {/each}
       {#if today && day(today) >= day(allDays[0] ?? today) && day(today) <= day(allDays.at(-1) ?? today)}
         <line class="today" x1={xs(day(today))} x2={xs(day(today))} y1="0" y2={plotH} />
-        <text class="tick" x={xs(day(today)) + 4} y="8">Today</text>
+        <text class="tick" x={xs(day(today)) + 4} y={plotH - 6}>Today</text>
       {/if}
 
       {#each layers as l (l.id)}

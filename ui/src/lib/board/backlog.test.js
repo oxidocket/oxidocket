@@ -84,18 +84,6 @@ describe('backlog store', () => {
     expect(keys(snap(), 's2')).toEqual(['A-3', 'A-2']);
   });
 
-  it('asks before taking an issue from another board\'s active sprint, then forces', async () => {
-    const route = vi.fn(({ body }) => (body.force ? {} : Promise.reject(apiError(409, { title: 'Conflict', detail: 'A-4 is in the active sprint "X" of board "Y"; pass "force": true to move it' }))));
-    const { store, snap } = setup({ 'POST /sprints/s1/issues': route });
-    await store.load();
-    const r = await store.move(['id-A-4'], { list: 's1', index: 1 });
-    expect(r).toMatchObject({ ok: false, needsForce: expect.stringContaining('active sprint "X"') });
-    expect(keys(snap(), 'backlog')).toEqual(['A-4', 'A-5']);
-    const again = await store.move(['id-A-4'], { list: 's1', index: 1 }, { force: true });
-    expect(again.ok).toBe(true);
-    expect(route.mock.calls.at(-1)[0].body).toMatchObject({ force: true });
-  });
-
   it('rolls back a refused move', async () => {
     const { store, snap } = setup({ 'POST /sprints/s1/issues': () => Promise.reject(apiError(422, { title: 'x', errors: { issues: ['A-4 is outside the board filter'] } })) });
     await store.load();

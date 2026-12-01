@@ -10,7 +10,7 @@
 import { tick } from 'svelte';
 import { cellKey } from '../lib/board/model.js';
 import { describeDrop, pickUp, step } from '../lib/board/keyboardDrag.js';
-import { slotAt } from '../lib/board/virtual.js';
+import { slotAt, slotFromCenters } from '../lib/board/virtual.js';
 import { createPointerDrag, scrollablesAt } from './pointerDrag.js';
 
 const KEY_DIR = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Home: 'home', End: 'end' };
@@ -27,6 +27,7 @@ const KEY_DIR = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRigh
  *   open: (card: any) => void,
  *   describe?: (model: any, s: any) => string, the drop position in words
  *   noun?: [string, string],                   'card', 'cards'
+ *   allowed?: (cards: any[]) => Set<string>|null,  columns the cards may go to (workflow)
  * }} SurfaceOptions
  */
 
@@ -98,7 +99,8 @@ export class DragSurface {
     const s = pickUp(display, ids);
     if (!s) return;
     this.o.hold();
-    this.drag = { mode, ids, cards: ids.map((id) => this.o.findCard(id)).filter(Boolean), origin: s.origin, target: s.target, ...extra };
+    const cards = ids.map((id) => this.o.findCard(id)).filter(Boolean);
+    this.drag = { mode, ids, cards, origin: s.origin, target: s.target, allowed: this.o.allowed?.(cards) ?? null, ...extra };
     // The picked-up cards leave their list: the container keeps focus meanwhile.
     if (mode === 'keyboard') tick().then(() => this.root?.focus({ preventScroll: true }));
     const n = ids.length;
@@ -131,8 +133,20 @@ export class DragSurface {
     const list = under?.closest('[data-list]') ?? under?.closest('[data-drop]')?.querySelector('[data-list]');
     if (!list) return void (this.drag = { ...this.drag, target: null });
     const { col, lane } = /** @type {HTMLElement} */ (list).dataset;
-    const rect = list.getBoundingClientRect();
-    const index = slotAt({ y, top: rect.top, scrollTop: list.scrollTop, rowHeight: this.o.rowHeight(), count: this.shownCards(col, lane, this.drag.ids).length });
+    // The workflow doesn't allow these cards there: no drop slot.
+    if (this.drag.allowed && !this.drag.allowed.has(col)) return void (this.drag = { ...this.drag, target: null });
+    let index;
+    if (list.classList.contains('virtual')) {
+      const rect = list.getBoundingClientRect();
+      index = slotAt({ y, top: rect.top, scrollTop: list.scrollTop, rowHeight: this.o.rowHeight(), count: this.shownCards(col, lane, this.drag.ids).length });
+    } else {
+      // Naturally sized cards: measure them (the open slot's own card is not one of them).
+      const centers = [...list.querySelectorAll('.item > [data-card]')].map((el) => {
+        const r = el.getBoundingClientRect();
+        return r.top + r.height / 2;
+      });
+      index = slotFromCenters(centers, y);
+    }
     const t = this.drag.target;
     if (!t || t.col !== col || t.lane !== lane || t.index !== index) this.drag = { ...this.drag, target: { col, lane, index } };
   }
@@ -140,7 +154,7 @@ export class DragSurface {
   /** The drop slot of a cell, if the drag is over it. */
   slotFor = (col, lane) => {
     const d = this.drag;
-    return d?.target && d.target.col === col && d.target.lane === lane ? { index: d.target.index, cards: d.mode === 'keyboard' ? d.cards : [] } : null;
+    return d?.target && d.target.col === col && d.target.lane === lane ? { index: d.target.index, cards: d.mode === 'keyboard' ? d.cards : [], height: d.height } : null;
   };
 
   focusCard = (id) => {
@@ -201,7 +215,7 @@ export class DragSurface {
     e.stopPropagation();
     if (dir) {
       const display = this.o.display();
-      this.drag = { ...this.drag, ...step(display, this.drag, dir) };
+      this.drag = { ...this.drag, ...step(display, this.drag, dir, { allowed: this.drag.allowed }) };
       this.say(this.describe(display, this.drag));
       tick().then(() => this.root?.querySelector('.slot')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     } else if (e.key === 'Escape' || e.key === 'Tab') this.cancel();

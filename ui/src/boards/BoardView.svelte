@@ -16,9 +16,10 @@
   import TypeIcon from '../issues/TypeIcon.svelte';
   import { api } from '../lib/api.js';
   import { createBoardStore, viewCache } from '../lib/board/store.js';
-  import { cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
+  import { allowedColumns, cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
   import { describeDrop } from '../lib/board/keyboardDrag.js';
   import { matchesQuick, parseQuick } from '../lib/board/quickFilters.js';
+  import { useVirtual } from '../lib/board/virtual.js';
   import { formatCount, formatPoints } from '../lib/format.js';
   import { tooltip } from '../lib/tooltip.js';
   import { live } from '../state/live.svelte.js';
@@ -77,6 +78,7 @@
     hold: () => store?.hold(),
     release: () => store?.release(),
     open: (card) => onopen(card.key),
+    allowed: (cards) => allowedColumns(model, cards, meta.restricted ? (s) => meta.targets(s).map((x) => x.id) : null),
     drop: (ids, shownTarget) => {
       const target = toModelTarget(model, display, shownTarget, ids);
       const blocked = hardBlocked(ids, target);
@@ -114,7 +116,7 @@
       wipDialog = { wip: r.wip, ids: ids.filter((id) => r.failed.includes(findCard(snap.model, id)?.key)), target };
     } else if (!r.ok) {
       const head = r.moved.length ? `Moved ${r.moved.length} of ${names.length}. ` : '';
-      if (!r.error?.blocked && !r.error?.maintenance && !r.error?.identityChanged) toast.error(`${head}${r.failed[0] ?? ''} wasn't moved: ${errorText(r.error) || r.message}`);
+      if (!r.error?.blocked && !r.error?.maintenance && !r.error?.identityChanged) toast.error(`${head}${r.failed[0] ?? ''} wasn't moved: ${r.message.charAt(0).toUpperCase()}${r.message.slice(1)}`);
       surface.say(`${head}Not moved: ${r.message}`);
     } else if (r.moved.length) {
       surface.say(`Moved ${names.length > 1 ? `${names.length} cards` : names[0]} to ${describeDrop(snap.model, { ids, target })}.`);
@@ -189,9 +191,6 @@
 {:else if model}
   <QuickFilters {model} {quick} selection={surface.selection} onclearselection={surface.clearSelection} />
 
-  {#if model.board.filter_oql && !model.filterApplied}
-    <p class="notice"><Icon name="info" size={14} />This board's query filter is saved but not applied yet: query search isn't available on this server. Showing every issue of the project.</p>
-  {/if}
   {#if model.board.kind === 'scrum' && !model.sprints.length}
     <EmptyState level={2} icon="calendar" title="No active sprint">
       Plan a sprint in the backlog, then start it to work on it here.
@@ -203,7 +202,7 @@
     <div class="board" class:lanes={lanesOn} class:dragging={!!drag} bind:this={surface.root} role="region" aria-label="Board {model.board.name}" tabindex="-1" style:--row-h="{rowH}px" onpointerdown={surface.pointer.pointerdown} onkeydown={surface.onRootKey}>
       <div class="heads" style:--cols={model.columns.length}>
         {#each model.columns as c (c.id)}
-          <div class="col-head wip-{c.wip}" class:hard={c.enforce === 'hard'} class:blocked={blockedCol?.id === c.id} data-drop>
+          <div class="col-head wip-{c.wip}" class:hard={c.enforce === 'hard'} class:blocked={blockedCol?.id === c.id} class:disallowed={drag?.allowed && !drag.allowed.has(c.id)} data-drop>
             <h2 class="col-name">{c.name}</h2>
             <span class="count" {@attach tooltip(wipTip(c))} aria-label={wipTip(c)}>
               {#if c.wip === 'over'}<Icon name="alert" size={12} />{:else if c.enforce === 'hard' && c.max_wip != null}<Icon name="lock" size={11} />{/if}
@@ -227,7 +226,7 @@
           <div class="cells" style:--cols={model.columns.length}>
             {#each model.columns as c (c.id)}
               {@const cell = model.cells.get(cellKey(c.id, lane.id))}
-              <div class="column" data-drop>
+              <div class="column" class:disallowed={drag?.allowed && !drag.allowed.has(c.id)} data-drop>
                 <CardList
                   cards={surface.shownCards(c.id, lane.id, drag?.ids ?? [])}
                   col={c.id}
@@ -236,7 +235,8 @@
                   lookups={model.lookups}
                   density={density.value}
                   rowHeight={rowH}
-                  virtual={!lanesOn}
+                  virtual={!lanesOn && useVirtual(cell?.cards.length ?? 0)}
+                  scroll={!lanesOn}
                   slot={surface.slotFor(c.id, lane.id)}
                   count={cell?.count ?? 0}
                   hasMore={!!cell?.next}
@@ -268,7 +268,7 @@
   </div>
 {/if}
 
-<Dialog open={!!wipDialog} title={wipDialog ? `${wipDialog.wip.column} is full` : ''} size="sm" onclose={() => (wipDialog = null)}>
+<Dialog open={!!wipDialog} title={wipDialog ? (wipDialog.wip.board_id !== model?.board.id ? `${wipDialog.wip.column} on ${wipDialog.wip.board} is full` : `${wipDialog.wip.column} is full`) : ''} size="sm" onclose={() => (wipDialog = null)}>
   {#if wipDialog}
     <p>
       {wipDialog.wip.column}{wipDialog.wip.board_id !== model?.board.id ? ` on the board "${wipDialog.wip.board}"` : ''} has a hard limit of
@@ -283,14 +283,6 @@
 </Dialog>
 
 <style>
-  .notice {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1-5);
-    margin: 0 0 var(--space-3);
-    font-size: var(--text-sm);
-    color: var(--text-muted);
-  }
   .board {
     /* Columns share the width, down to this minimum; then the board scrolls sideways. */
     --col-w: 264px;
@@ -303,6 +295,10 @@
   /* During a keyboard move the board holds focus; the lifted card in the slot shows where. */
   .board:focus {
     outline: none;
+  }
+  /* Swimlanes: a cell is as tall as its own cards (an empty one stays small). */
+  .board.lanes .cells {
+    align-items: start;
   }
   .board:not(.lanes) {
     display: flex;
@@ -335,6 +331,11 @@
     padding: var(--space-2) 0;
     border-radius: var(--radius-lg);
     background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  }
+  /* During a drag: columns the workflow doesn't allow these cards into. */
+  .disallowed {
+    opacity: 0.4;
+    transition: opacity var(--dur-2) var(--ease-out);
   }
   .skeleton {
     display: flex;

@@ -270,9 +270,10 @@ fn proposed(before: &ProposedValues, changes: &IssueChanges) -> ProposedValues {
     v
 }
 
-/// Hard limits the move would exceed. Limits of this board may be
-/// overridden by a project admin (returned, for the audit); an override
-/// never covers another board's limits.
+/// Hard limits the move would exceed (on this board or any other board of
+/// the project showing the target status). A project admin may override
+/// them, on any board; the overridden limits are returned for the audit.
+/// Another board's limit is reported first, so the client can name it.
 async fn check_hard(
     conn: &mut PgConnection,
     board: &Board,
@@ -290,10 +291,8 @@ async fn check_hard(
     .await?;
     let (here, elsewhere): (Vec<_>, Vec<_>) =
         hard.into_iter().partition(|v| v.board_id == board.id);
-    if let Some(v) = elsewhere.into_iter().next() {
-        return Err(MoveError::Wip(v)); // can_override: false (another board)
-    }
-    let Some(first) = here.first() else {
+    let exceeded: Vec<_> = elsewhere.into_iter().chain(here).collect();
+    let Some(first) = exceeded.first() else {
         return Ok(Vec::new());
     };
     let can_override = role >= ProjectRole::Admin;
@@ -306,7 +305,7 @@ async fn check_hard(
     if !can_override {
         return Err(ApiError::forbidden("only project admins can override WIP limits").into());
     }
-    Ok(here)
+    Ok(exceeded)
 }
 
 /// Column and lane counts after the move, for the cells involved.

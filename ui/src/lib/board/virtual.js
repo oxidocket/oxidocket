@@ -1,6 +1,16 @@
 // Windowing for long board columns: cards have a fixed height per density,
 // so the rows in view follow from the scroll position alone.
 
+/** Columns longer than this are virtualized (fixed-height rows); shorter ones size cards naturally. */
+export const VIRTUAL_AFTER = 50;
+export const useVirtual = (count) => count > VIRTUAL_AFTER;
+
+/** The drop slot in a naturally sized list: before the first card whose middle is below `y`. */
+export function slotFromCenters(centers, y) {
+  const i = centers.findIndex((c) => c > y);
+  return i < 0 ? centers.length : i;
+}
+
 /**
  * The drop slot under a pointer in a list of fixed-height rows (`count`
  * rows besides the moving cards). The open slot takes a row, and rows after

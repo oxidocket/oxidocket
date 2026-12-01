@@ -12,9 +12,11 @@
   import { confirmAction } from '../state/confirm.svelte.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import { live } from '../state/live.svelte.js';
+  import { session } from '../state/session.svelte.js';
 
-  /** @type {{ board: any, statuses: any[], onsaved: (board: any) => void, dirty?: boolean }} */
-  let { board, statuses, onsaved, dirty = $bindable(false) } = $props();
+  /** @type {{ board: any, statuses: any[], meta: any, onsaved: (board: any) => void, dirty?: boolean }} */
+  let { board, statuses, meta, onsaved, dirty = $bindable(false) } = $props();
 
   // The version being edited, and the edits (a newer board replaces them only when unedited, below).
   // svelte-ignore state_referenced_locally
@@ -23,8 +25,27 @@
   let layout = $state.raw(layoutOf(board));
   let saving = $state(false);
   let serverErrors = $state.raw({});
-  /** Someone saved the columns while you edited: their board. */
+  /** Someone saved the columns while you edited: their board, and who it was. */
   let theirs = $state.raw(null);
+  let theirsBy = $state('');
+  /** The server refused the layout for another reason (e.g. a hard limit on a viewer-dependent query). */
+  let refused = $state('');
+
+  // Tell an editor at once when someone else saves this board's columns.
+  $effect(() => {
+    const pid = meta.project?.id;
+    if (!pid) return;
+    return live.subscribe([`project:${pid}`], async (ev) => {
+      const d = ev.data ?? {};
+      if (ev.kind !== 'board.updated' || d.id !== board.id || !d.fields?.includes('columns') || d.actor_id === session.user?.id || !dirty) return;
+      const b = await api.get(`/boards/${board.id}`).catch(() => null);
+      if (b && b.version !== base.version) {
+        theirs = b;
+        const u = meta.user(d.actor_id);
+        theirsBy = u ? u.display_name || u.username : '';
+      }
+    });
+  });
 
   // A newer board from outside (live update) replaces an unedited layout.
   $effect(() => {
@@ -58,6 +79,7 @@
     if (Object.keys(local).length) return;
     saving = true;
     serverErrors = {};
+    refused = '';
     try {
       const saved = await api.put(`/boards/${board.id}/columns`, toPayload(layout), { headers: { 'If-Match': `"${version}"` } });
       base = saved;
@@ -66,8 +88,12 @@
       toast.success('Columns saved');
       onsaved(saved);
     } catch (e) {
-      if (e.status === 409) {
+      const detail = e.problem?.detail ?? '';
+      if (e.status === 409 && /the board changed/.test(detail)) {
         theirs = await api.get(`/boards/${board.id}`).catch(() => null);
+        theirsBy = '';
+      } else if (e.status === 409) {
+        refused = detail || errorText(e);
       } else if (e.fieldErrors) serverErrors = e.fieldErrors;
       else toast.error(`The columns weren't saved: ${errorText(e)}`);
     } finally {
@@ -100,12 +126,13 @@
   {#if theirs}
     <div class="conflict" role="alert">
       <Icon name="alert" size={16} />
-      <span>Someone else changed this board's columns while you were editing.</span>
+      <span>{theirsBy || 'Someone else'} changed this board's columns while you were editing.</span>
       <Button size="sm" variant="ghost" onclick={useTheirs}>Use their version</Button>
       <Button size="sm" onclick={() => save(theirs.version)}>Save mine over theirs</Button>
     </div>
   {/if}
   {#if errors.columns}<p class="error" role="alert">{errors.columns[0]}</p>{/if}
+  {#if refused}<p class="refused" role="alert"><Icon name="alert" size={14} />{refused.charAt(0).toUpperCase() + refused.slice(1)}</p>{/if}
 
   <ol class="columns">
     {#each layout as c, i (c.key)}
@@ -202,6 +229,14 @@
   }
   .conflict span {
     flex: 1;
+  }
+  .refused {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    margin: 0 0 var(--space-3);
+    color: var(--danger);
+    font-size: var(--text-sm);
   }
   .columns {
     display: grid;

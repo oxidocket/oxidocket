@@ -456,12 +456,31 @@
       width: 100%;
     }
   }
+  /* Phones: one compact header row of title and actions, then the tabs. */
   @media (max-width: 560px) {
-    .head {
-      flex-wrap: wrap;
+    .board-page {
+      padding: var(--space-3) var(--space-3) 0;
     }
-    .actions {
-      width: 100%;
+    .swatch {
+      display: none;
+    }
+    h1 {
+      font-size: var(--text-xl);
+    }
+    .titles {
+      min-width: 0;
+    }
+    .head {
+      flex-wrap: nowrap;
+      margin-bottom: var(--space-2);
+    }
+    /* Create issue as an icon; the issue list is one tap away in the sidebar. */
+    .actions :global(.label),
+    .actions :global(a) {
+      display: none;
+    }
+    .sprint .goal {
+      display: none;
     }
   }
   @media (prefers-reduced-motion: reduce) {

@@ -117,9 +117,9 @@ export function createBacklogStore({ api, boardId, onChange, timers = globalThis
 
   /**
    * Move issues (in this order) to a list at `index` (counted without them).
-   * @returns {Promise<{ ok: boolean, needsForce?: string, message?: string, error?: any }>}
+   * @returns {Promise<{ ok: boolean, message?: string, error?: any }>}
    */
-  async function move(ids, { list: target, index }, { force = false } = {}) {
+  async function move(ids, { list: target, index }) {
     const before = snap.lists;
     const found = ids.map((id) => findCard(before, id)).filter(Boolean);
     if (!found.length) return { ok: true };
@@ -139,7 +139,9 @@ export function createBacklogStore({ api, boardId, onChange, timers = globalThis
       if (sources.length === 1 && sources[0] === target) {
         await api.post(`/boards/${boardId}/rank`, { issues: keys, ...place });
       } else if (target !== BACKLOG) {
-        await api.post(`/sprints/${target}/issues`, { issues: keys, ...place, ...(force ? { force: true } : {}) });
+        // The backlog lists only issues in no open sprint, so none is in another
+        // board's active sprint: no `force` is ever needed from here.
+        await api.post(`/sprints/${target}/issues`, { issues: keys, ...place });
       } else {
         for (const s of sources.filter((s) => s !== BACKLOG)) {
           await api.post(`/sprints/${s}/issues/remove`, { issues: found.filter((f) => f.list === s).map((f) => f.card.key) });
@@ -150,8 +152,6 @@ export function createBacklogStore({ api, boardId, onChange, timers = globalThis
     } catch (e) {
       emit({ lists: before });
       dirty = true; // a partly applied move: get the truth
-      const detail = e?.problem?.detail ?? '';
-      if (e?.status === 409 && /"force"/.test(detail)) return { ok: false, needsForce: detail.replace(/;? ?pass "force": true to move it/, '').trim(), error: e };
       return { ok: false, message: failureText(e), error: e };
     } finally {
       busy--;

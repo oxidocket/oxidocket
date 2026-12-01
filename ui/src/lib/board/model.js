@@ -153,6 +153,22 @@ export function neighbours(model, target, movingIds) {
   return { before: rest[index]?.key ?? null, after: rest[index - 1]?.key ?? null };
 }
 
+/**
+ * Columns every moving card may go to under the workflow: those showing
+ * the card's status or a status it may move to. `targets(statusId)` lists
+ * the allowed statuses (itself included); null when unrestricted.
+ * @returns {Set<string>|null}
+ */
+export function allowedColumns(model, cards, targets) {
+  if (!targets) return null;
+  const ok = new Set(model.columns.map((c) => c.id));
+  for (const card of cards) {
+    const to = new Set(targets(card.status_id));
+    for (const c of model.columns) if (!c.status_ids.some((s) => s === card.status_id || to.has(s))) ok.delete(c.id);
+  }
+  return ok;
+}
+
 /** The model with only the cards `keep` accepts (quick filters); counts stay true totals. */
 export function filterModel(model, keep) {
   if (!keep) return model;

@@ -53,6 +53,13 @@ describe('keyboard drag', () => {
     expect(step(m, s, 'left').target).toEqual({ col: 'c1', lane: 'all', index: 1 });
   });
 
+  it('skips columns the cards may not move to', () => {
+    const m = model();
+    const s = pickUp(m, ['id-C']);
+    expect(step(m, s, 'right', { allowed: new Set(['c1']) }).target.col).toBe('c1');
+    expect(step(m, s, 'right', { allowed: new Set(['c1', 'c2']) }).target.col).toBe('c2');
+  });
+
   it('crosses into the next or previous lane at the edges', () => {
     const m = model([{ id: 'u1', label: 'Ada' }, { id: 'none', label: 'Unassigned' }]);
     let s = pickUp(m, ['id-B']);

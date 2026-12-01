@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { slotAt, visibleRows } from './virtual.js';
+import { slotAt, slotFromCenters, useVirtual, visibleRows } from './virtual.js';
+
+describe('naturally sized lists', () => {
+  it('drops before the first card whose middle is below the pointer', () => {
+    const centers = [40, 130, 260];
+    expect(slotFromCenters(centers, 10)).toBe(0);
+    expect(slotFromCenters(centers, 100)).toBe(1);
+    expect(slotFromCenters(centers, 200)).toBe(2);
+    expect(slotFromCenters(centers, 999)).toBe(3);
+    expect(slotFromCenters([], 50)).toBe(0);
+  });
+
+  it('virtualizes only long columns', () => {
+    expect(useVirtual(50)).toBe(false);
+    expect(useVirtual(51)).toBe(true);
+  });
+});
 
 describe('slotAt', () => {
   it('maps a pointer position to a drop slot, stable while over the open slot', () => {

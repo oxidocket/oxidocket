@@ -2,6 +2,7 @@
   // Board reports. One row of filters scopes every chart below it: the time
   // zone the days are counted in, and (scrum) the sprint and the unit, or
   // (flow) the date range. Each chart has a table view with every value.
+  import { untrack } from 'svelte';
   import Select from '../components/Select.svelte';
   import ChartCard from './charts/ChartCard.svelte';
   import TimeChart from './charts/TimeChart.svelte';
@@ -64,21 +65,31 @@
   }
 
   const q = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString();
+  // Each report reloads when its own inputs change, and only then: the
+  // fetches run untracked (they read and write the reports' own state).
   $effect(() => {
     if (!scrum || !sprint) return;
     const params = q({ unit, tz });
-    fetchInto(burndown, `/sprints/${sprint.id}/burndown?${params}`, (r) => !r.points.length, burndownChart);
-    fetchInto(burnup, `/sprints/${sprint.id}/burnup?${params}`, (r) => !r.points.length, burnupChart);
+    const { id, start_date: start } = sprint;
+    untrack(() => {
+      const noDays = (r) => !r.points.length && !start;
+      fetchInto(burndown, `/sprints/${id}/burndown?${params}`, noDays, (r) => burndownChart(r, start));
+      fetchInto(burnup, `/sprints/${id}/burnup?${params}`, noDays, (r) => burnupChart(r, start));
+    });
   });
   $effect(() => {
     if (!scrum) return;
     const u = unit;
-    fetchInto(velocity, `/boards/${board.id}/velocity`, (r) => !r.sprints.length, (r) => velocityChart(r, u));
+    const path = `/boards/${board.id}/velocity`;
+    untrack(() => fetchInto(velocity, path, (r) => !r.sprints.length, (r) => velocityChart(r, u)));
   });
   $effect(() => {
     const params = q({ from: addDays(todayIso(), -(days - 1)), tz });
-    fetchInto(cfd, `/boards/${board.id}/cfd?${params}`, (r) => !r.dates.length, cfdChart);
-    fetchInto(cycle, `/boards/${board.id}/cycle-time?${params}`, (r) => !r.issues.length, (r) => ({ ...cycleChart(r), raw: r }));
+    const id = board.id;
+    untrack(() => {
+      fetchInto(cfd, `/boards/${id}/cfd?${params}`, (r) => !r.dates.length, cfdChart);
+      fetchInto(cycle, `/boards/${id}/cycle-time?${params}`, (r) => !r.issues.length, (r) => ({ ...cycleChart(r), raw: r }));
+    });
   });
 
   const colored = (series, colors) => series.map((s) => ({ ...s, color: colors[s.id] }));
@@ -161,14 +172,14 @@
 
   <ChartCard
     title="Cycle time"
-    subtitle={cy ? `${cy.points.length} issues finished · median ${formatHours(cy.raw.cycle_time.p50)} · 85th percentile ${formatHours(cy.raw.cycle_time.p85)}` : 'Days from starting work to done, per finished issue'}
+    subtitle={cy ? `${cy.points.length} issues · median ${formatHours(cy.raw.cycle_time.p50)} · 85th percentile ${formatHours(cy.raw.cycle_time.p85)}${cy.skipped ? ` · ${cy.skipped} ${cy.skipped === 1 ? 'issue' : 'issues'} skipped In Progress (not plotted)` : ''}` : 'Days from starting work to done, per finished issue'}
     status={cycle.status}
     reloading={cycle.reloading}
     errorText={cycle.error}
     emptyText="No issues finished in this range."
   >
     {#snippet chart()}<TimeChart points={cy.points} lines={cy.lines} max={cy.max} unit="days" label="Cycle time" pointText={(p) => `cycle · ${p.lead} d lead`} />{/snippet}
-    {#snippet table()}<DataTable caption="Cycle time" columns={['Finished', 'Cycle time', 'Lead time']} rows={[...cy.raw.issues].sort((a, b) => a.done_at.localeCompare(b.done_at)).map((i) => [short(i.done_at.slice(0, 10)), formatHours(i.cycle_hours), formatHours(i.lead_hours)])} />{/snippet}
+    {#snippet table()}<DataTable caption="Cycle time" columns={['Finished', 'Cycle time', 'Lead time']} rows={[...cy.raw.issues].sort((a, b) => a.done_at.localeCompare(b.done_at)).map((i) => [short(i.done_at.slice(0, 10)), i.cycle_hours == null ? 'Skipped In Progress' : formatHours(i.cycle_hours), formatHours(i.lead_hours)])} />{/snippet}
   </ChartCard>
 </div>
 

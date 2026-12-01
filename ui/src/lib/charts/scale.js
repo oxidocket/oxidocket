@@ -72,4 +72,16 @@ export function nearestIndex(xs, px) {
   return best;
 }
 
+/** Label positions moved down until they are at least `gap` apart, keeping their order. */
+export function spreadLabels(ys, gap) {
+  const order = ys.map((y, i) => [y, i]).sort((a, b) => a[0] - b[0]);
+  const out = [...ys];
+  let last = -Infinity;
+  for (const [y, i] of order) {
+    out[i] = Math.max(y, last + gap);
+    last = out[i];
+  }
+  return out;
+}
+
 const round = (n) => Math.round(n * 10) / 10;

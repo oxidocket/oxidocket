@@ -9,7 +9,7 @@ const speed = (d) => Math.ceil(((EDGE - Math.max(0, d)) / EDGE) * 18);
 
 /**
  * @param {{ item: (target: Element) => Element|null, enabled: () => boolean,
- *           begin: (el: Element, geo: { x: number, y: number, dx: number, dy: number, width: number }) => boolean,
+ *           begin: (el: Element, geo: { x: number, y: number, dx: number, dy: number, width: number, height: number }) => boolean,
  *           over: (x: number, y: number) => void, drop: () => void, cancel: () => void,
  *           scrollables: (x: number, y: number) => Element[] }} opts
  */
@@ -27,7 +27,7 @@ export function createPointerDrag({ item, enabled, begin, over, drop, cancel, sc
     pending = null;
     if (!p) return;
     clearTimeout(p.timer);
-    if (!begin(p.el, { x, y, dx: p.dx, dy: p.dy, width: p.width })) return stop();
+    if (!begin(p.el, { x, y, dx: p.dx, dy: p.dy, width: p.width, height: p.height })) return stop();
     active = true;
     window.addEventListener('touchmove', preventTouch, { passive: false });
     document.documentElement.classList.add('board-dragging');
@@ -99,7 +99,7 @@ export function createPointerDrag({ item, enabled, begin, over, drop, cancel, sc
       const el = item(e.target);
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      pending = { el, x: e.clientX, y: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, width: rect.width, type: e.pointerType, timer: 0 };
+      pending = { el, x: e.clientX, y: e.clientY, dx: e.clientX - rect.left, dy: e.clientY - rect.top, width: rect.width, height: rect.height, type: e.pointerType, timer: 0 };
       if (e.pointerType === 'touch') pending.timer = setTimeout(() => pending && start(pending.x, pending.y), 260);
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);

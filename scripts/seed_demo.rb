@@ -257,7 +257,10 @@ if empty?(api, "OXI")
   stories = []
   60.times do |i|
     parent = epics[i % epics.size]
-    issue = make_issue(api, "OXI", m, i + 3, parent: i < 30 ? parent["key"] : nil, description: (i % 4).zero? ? DESCRIPTION : "")
+    # Stories start in To Do (a few already in progress): cycle time then
+    # measures the work done in the sprints, as on a real team.
+    status = m[:statuses].find { |s| s["name"] == ((i % 5).zero? ? "In Progress" : "To Do") }
+    issue = make_issue(api, "OXI", m, i + 3, parent: i < 30 ? parent["key"] : nil, status_id: status["id"], description: (i % 4).zero? ? DESCRIPTION : "")
     stories << issue
   end
   stories.first(8).each_with_index do |s, i|
@@ -357,8 +360,10 @@ if api.get("/boards/#{scrum['id']}/sprints").empty?
     next if n == 4
 
     # Finish most of it; the rest carries over to the backlog.
+    # Work starts (In Progress) before it is done, so cycle times are real.
+    picked.each { |issue| api.patch("/issues/#{issue['key']}", { status_id: st["In Progress"] }) }
     picked.each_with_index do |issue, i|
-      api.patch("/issues/#{issue['key']}", { status_id: i % 4 == 3 ? st["In Progress"] : st["Done"] })
+      api.patch("/issues/#{issue['key']}", { status_id: st["Done"] }) unless i % 4 == 3
     end
     api.post("/sprints/#{sprint['id']}/complete", { move_incomplete_to: "backlog" })
   end

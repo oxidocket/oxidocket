@@ -1,11 +1,21 @@
 // Board report responses as chart-ready data (tested in charts.test.js).
 // Series ids are stable so colors follow the entity, never its rank.
 
+/**
+ * Day 0 of a sprint that hasn't reached its first day yet (in the viewer's
+ * time zone) has no replayed value: it starts at the committed scope.
+ */
+function withDayZero(points, start, zero) {
+  if (!points.length) return start ? [{ date: start, ...zero }] : [];
+  return points.map((p, i) => (i === 0 ? { ...zero, ...Object.fromEntries(Object.entries(p).filter(([, v]) => v != null)) } : p));
+}
+
 /** Burndown: remaining work per day against the ideal line (a reference, not a series). */
-export function burndownChart(data) {
-  const x = data.points.map((p) => p.date);
-  const remaining = data.points.map((p) => p.remaining ?? null);
-  const ideal = data.points.map((p) => p.ideal);
+export function burndownChart(data, start = null) {
+  const pts = withDayZero(data.points, start, { ideal: data.committed ?? 0, remaining: data.committed ?? 0 });
+  const x = pts.map((p) => p.date);
+  const remaining = pts.map((p) => p.remaining ?? null);
+  const ideal = pts.map((p) => p.ideal);
   return {
     unit: data.unit,
     x,
@@ -18,12 +28,13 @@ export function burndownChart(data) {
 }
 
 /** Burnup: scope and completed work per day. */
-export function burnupChart(data) {
-  const scope = data.points.map((p) => p.scope ?? null);
-  const completed = data.points.map((p) => p.completed ?? null);
+export function burnupChart(data, start = null) {
+  const pts = withDayZero(data.points, start, { scope: data.committed ?? 0, completed: 0 });
+  const scope = pts.map((p) => p.scope ?? null);
+  const completed = pts.map((p) => p.completed ?? null);
   return {
     unit: data.unit,
-    x: data.points.map((p) => p.date),
+    x: pts.map((p) => p.date),
     series: [
       { id: 'scope', name: 'Scope', values: scope },
       { id: 'completed', name: 'Completed', values: completed },
@@ -70,10 +81,16 @@ export function cfdChart(data) {
   return { x: data.dates, layers, max: Math.max(0, ...base) };
 }
 
-/** Cycle time: one point per finished issue (days), with the 50th and 85th percentile. */
+/**
+ * Cycle time: one point per finished issue (days), with the 50th and 85th
+ * percentile. Issues never in progress have no cycle time: they are counted
+ * (`skipped`), not plotted at zero.
+ */
 export function cycleChart(data) {
   const days = (h) => Math.round((h / 24) * 10) / 10;
-  const points = data.issues.map((i) => ({ id: i.id, x: i.done_at.slice(0, 10), y: days(i.cycle_hours), lead: days(i.lead_hours) }));
+  const points = data.issues.filter((i) => i.cycle_hours != null).map((i) => ({ id: i.id, x: i.done_at.slice(0, 10), y: days(i.cycle_hours), lead: days(i.lead_hours) }));
+  const total = data.issue_count ?? data.issues.length;
+  const skipped = Math.max(0, total - (data.cycle_time?.count ?? points.length));
   const p = data.cycle_time ?? {};
   const lines = [
     ['p50', '50%', p.p50],
@@ -81,7 +98,7 @@ export function cycleChart(data) {
   ]
     .filter(([, , v]) => v != null)
     .map(([id, share, v]) => ({ id, label: `${share} within ${formatHours(v)}`, y: days(v) }));
-  return { points, lines, max: Math.max(0, ...points.map((pt) => pt.y), ...lines.map((l) => l.y)) };
+  return { points, lines, skipped, max: Math.max(0, ...points.map((pt) => pt.y), ...lines.map((l) => l.y)) };
 }
 
 const one = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });

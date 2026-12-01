@@ -11,12 +11,13 @@
   /** @type {{ open: boolean, sprint: any, sprints: any[], totals: { count: number, done: number, points: number, donePoints: number } | null, oncompleted?: () => void }} */
   let { open = $bindable(false), sprint, sprints, totals, oncompleted } = $props();
 
-  let target = $state('backlog');
+  let target = $state('next');
   let busy = $state(false);
   let error = $state('');
   $effect(() => {
     if (open) {
-      target = 'backlog';
+      // Unfinished work usually carries over to the next sprint.
+      target = 'next';
       error = '';
     }
   });

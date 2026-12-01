@@ -98,16 +98,11 @@
     untrack(() => surface.syncFocus());
   });
 
-  async function move(ids, target, opts = {}) {
+  async function move(ids, target) {
     if (!store) return;
     const keys = ids.map((id) => find(id)?.key).filter(Boolean);
-    const r = await store.move(ids, target, opts);
+    const r = await store.move(ids, target);
     const label = keys.length > 1 ? `${keys.length} issues` : keys[0];
-    if (r.needsForce) {
-      const yes = await confirmAction({ title: 'Move it from the other sprint?', body: `${r.needsForce}. Moving it takes it out of that sprint.`, confirmLabel: 'Move it here' });
-      if (yes) return move(ids, target, { force: true });
-      return surface.say('Not moved.');
-    }
     if (!r.ok) {
       if (!r.error?.blocked && !r.error?.maintenance && !r.error?.identityChanged) toast.error(`${label} wasn't moved: ${r.message}`);
       return surface.say(`Not moved: ${r.message}`);
