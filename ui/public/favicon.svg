@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-labelledby="odk-fav-title">
+  <title id="odk-fav-title">OxiDocket</title>
+  <!-- Small-size variant of oxidocket-mark.svg for 16/32px favicons: upright
+       (no anti-aliased tilt), 2px padding, a heavier check and no perforation
+       dots, which turn to mush below 32px. -->
+  <defs>
+    <linearGradient id="odk-fav-patina" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e0864a"/>
+      <stop offset="0.27" stop-color="#d0743d"/>
+      <stop offset="0.29" stop-color="#3db487"/>
+      <stop offset="1" stop-color="#228f67"/>
+    </linearGradient>
+    <mask id="odk-fav-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32">
+      <rect width="32" height="32" fill="#fff"/>
+      <path d="M12 16.2 15.4 19.6 22.4 12.4" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <path mask="url(#odk-fav-cut)" fill="url(#odk-fav-patina)"
+        d="M5.5 6H26.5A3.5 3.5 0 0 1 30 9.5V12.6A3.4 3.4 0 0 0 30 19.4V22.5A3.5 3.5 0 0 1 26.5 26H5.5A3.5 3.5 0 0 1 2 22.5V19.4A3.4 3.4 0 0 0 2 12.6V9.5A3.5 3.5 0 0 1 5.5 6Z"/>
+</svg>

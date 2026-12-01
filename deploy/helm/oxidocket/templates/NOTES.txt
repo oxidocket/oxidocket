@@ -1,0 +1,53 @@
+OxiDocket {{ .Chart.AppVersion }} is deployed as "{{ include "oxidocket.fullname" . }}" in namespace {{ .Release.Namespace }}.
+{{- if .Values.postgresql.enabled }}
+
+  WARNING: the bundled PostgreSQL is for EVALUATION ONLY (single pod, no
+  backups). For production use a managed PostgreSQL 17 and
+  secrets.existingSecret. See docs/deploy.md.
+{{- end }}
+{{- if .Values.redis.enabled }}
+
+  NOTE: the bundled Redis is for evaluation only (no persistence).
+{{- end }}
+{{- if and .Values.secrets.existingSecret (or .Values.secrets.databaseUrl .Values.secrets.secretKey .Values.secrets.bootstrapAdminPassword .Values.metrics.token .Values.redis.url) }}
+
+  NOTE: secrets.existingSecret is set, so secrets.* values, metrics.token and
+  redis.url are ignored. Put those keys in Secret "{{ .Values.secrets.existingSecret }}".
+{{- end }}
+{{- if and (not .Values.ingress.enabled) (eq (include "oxidocket.trustedProxyHops" .) "0") }}
+
+  NOTE: config.trustedProxyHops resolved to 0 (no chart Ingress). If users
+  reach OxiDocket through any reverse proxy or Ingress you manage, set it to
+  the number of proxy hops, or the per-IP login limit will treat all users as one IP.
+{{- end }}
+{{- if not .Values.config.publicUrl }}
+
+  NOTE: config.publicUrl is empty. Set it to the external https:// URL so
+  SSO callbacks, links and Secure cookies work.
+{{- end }}
+
+Open it:
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/
+{{- end }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "oxidocket.fullname" . }} 8080:{{ .Values.service.port }}
+  then browse to http://localhost:8080/
+{{- end }}
+{{- if .Values.secrets.bootstrapAdminPassword }}
+
+Sign in as "admin" with secrets.bootstrapAdminPassword, then change it and
+remove the value (it is only used while the database has no users).
+{{- else }}
+
+First administrator: unless your Secret has bootstrap-admin-password, nobody
+can sign in yet. Create the account (the password is read from stdin):
+  printf '%s' "$ADMIN_PASSWORD" | kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ include "oxidocket.fullname" . }} -- oxidocket create-admin admin
+{{- end }}
+
+Health:     kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if eq (include "oxidocket.migrationsMode" .) "job" }}
+Migrations: kubectl -n {{ .Release.Namespace }} logs job/{{ include "oxidocket.migrationJobName" . }}   (removed once it succeeds)
+{{- end }}
+Docs:       https://github.com/oxidocket/oxidocket/blob/main/docs/operations.md

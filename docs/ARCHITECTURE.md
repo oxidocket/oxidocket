@@ -1,0 +1,222 @@
+# OxiDocket Architecture
+
+OxiDocket is an API-first project manager (issues, workflows, boards, sprints,
+search), written in Rust (axum + sqlx), with PostgreSQL as its only required
+dependency. It is packaged as one stateless container that scales horizontally
+on Kubernetes. The web UI (Svelte 5, plain JavaScript) is a client of the
+public API and has no private back door.
+
+```
+            ┌───────────── Kubernetes ─────────────┐
+ browser ─► │ Ingress ─► Service ─► oxidocket pods │──► PostgreSQL
+ API/CLI ─► │            (N replicas, stateless)   │    (data, sessions, jobs,
+            │  each pod: HTTP API + static UI      │     LISTEN/NOTIFY events)
+            │            + job workers + SSE fan-out│
+            └──────────────────────────────────────┘    Redis (optional, later)
+```
+
+## Principles
+
+1. **Everything is API.** Every capability is a documented `/api/v1` endpoint.
+   Routes are registered with `utoipa_axum::routes!`, so they *cannot* be
+   missing from the OpenAPI document (`/api/v1/openapi.json`). The test
+   `openapi_operations_are_complete_and_unique` requires an operation id, tag,
+   summary (doc comment) and responses on every operation. The UI uses only
+   `ui/src/lib/api.js`.
+2. **Stateless pods.** Sessions, jobs, locks and events all live in Postgres.
+   Any pod can serve any request; SIGTERM drains gracefully.
+3. **Security first.** Argon2id passwords. Tokens are stored as SHA-256 only.
+   CSRF protection: the session cookie is `SameSite=Lax` and unsafe methods
+   must send `X-Requested-With: oxidocket`. Strict CSP with no third-party
+   scripts. Private projects return 404 to outsiders. Every privileged change
+   is written to `audit_log` in the same transaction. Dynamic SQL needs
+   `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
+   Markdown (issue descriptions, comments) is stored and returned raw: every
+   client must render it through a sanitizer, never as trusted HTML.
+   Images from other sites reveal a reader's IP address and reading time to
+   that site, so the web UI shows them as links unless the user opts in
+   (Settings, Appearance). An instance-wide policy (block, or proxy through
+   the server) is a planned admin setting.
+4. **Users own their data.** Projects or the whole instance export to a
+   versioned, documented archive and import back losslessly. The round-trip
+   (export, import, export) must produce identical output.
+5. **Supply-chain hygiene.** Every crate and npm package must be at least 7
+   days old (`ruby scripts/age_gate.rb`). Install npm packages with
+   `npm run install:aged -- <pkg>` in `ui/`. For Cargo, add with `cargo add`
+   and then run `ruby scripts/age_gate.rb --fix`.
+
+## Layout
+
+```
+crates/oxidocket/
+  migrations/            numbered SQL migrations (see ranges below)
+  src/
+    main.rs              `oxidocket serve | migrate | openapi`
+    app.rs               router assembly, middleware, health, static UI, job registry
+    config.rs            OXIDOCKET_* env configuration
+    error.rs             ApiError -> RFC 9457 problem+json
+    state.rs             AppState { db, config, events, jobs }
+    audit.rs             audit::record(tx, Entry { .. })
+    auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
+    coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
+    api/                 one module per feature; api/mod.rs merges their routers
+  tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
+ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
+deploy/                  Containerfile, Kubernetes manifests / Helm chart
+scripts/                 check.rb (quality gate), age_gate.rb
+docs/                    this file, API and admin guides
+```
+
+## Conventions (read before writing code)
+
+**API shape**
+- Base path `/api/v1`. JSON in and out. Field names use `snake_case`.
+- IDs are UUIDv7. Issues also have human keys (`OXI-42`). Endpoints accept
+  either form where natural.
+- Status codes: list/get 200, create 201 (returns the resource), update 200
+  (returns the resource), delete 204.
+- Errors: return `ApiError`. Validation errors use
+  `ApiError::Validation(field -> messages)` with status 422, which the UI maps
+  to inline field errors.
+- Lists: `PageParams` (`?limit&cursor`) and `Page<T>` (`{items, next_cursor}`)
+  from `api::pagination`. Use keyset pagination, never OFFSET.
+- Partial updates use `PATCH` with every field optional. Use
+  `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
+  only where clearing a value to null is meaningful.
+- Each handler has a `///` doc comment (it becomes the OpenAPI summary), a
+  `tag`, and a camelCase `operation_id` such as `listProjects` or `createIssue`.
+
+**Auth in handlers**
+- `user: AuthUser` requires authentication. `Option<AuthUser>` allows
+  anonymous callers. `admin: AdminUser` requires an administrator; such
+  handlers add `extensions(("x-oxidocket-admin" = json!(true)))` to their
+  `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails on drift).
+- Project access: `auth::authz::require_project_role(&db, &user, project_id, ProjectRole::Member)`.
+  Use `Viewer` for reads, `Member` for issue edits, and `Admin` for project
+  settings.
+- Switched accounts: tabs of one browser share the session cookie, so a tab
+  can be showing a user the cookie no longer belongs to. The UI sends
+  `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
+  credential, a different value is refused with 409 `identity_changed`
+  (nothing is done) and the UI offers to reload as the new user. Requests
+  without the header and API tokens are unaffected.
+
+**Database**
+- Use runtime-checked queries (`sqlx::query_as::<_, T>("...")` with
+  `#[derive(sqlx::FromRow)]`). Do not use the compile-time `query!` macros;
+  builds must not need a live database.
+- Multi-statement changes go in one transaction. Audit entries and
+  `events.publish` go in the same transaction.
+- Each team owns a migration number range and creates files named
+  `NNNN_description.sql` inside it. Never edit a migration after it is merged.
+
+| Range     | Owner                                                   |
+|-----------|---------------------------------------------------------|
+| 0001–0099 | foundation (users, sessions, tokens, projects, members, audit, jobs) |
+| 0100–0199 | identity: local auth, users, groups, API tokens, preferences |
+| 0200–0299 | SSO: LDAP, OIDC, SAML providers                         |
+| 0300–0499 | work tracking: issue types, workflows, issues, comments, links, history |
+| 0500–0599 | agile: boards, sprints, backlog ranking                 |
+| 0600–0699 | search and saved filters                                |
+| 0700–0799 | import/export                                           |
+| 0800–0899 | administration: settings, notifications, webhooks       |
+| 0900–0999 | attachments, custom fields, misc                        |
+
+**Realtime**: publish an `Event { topic, kind, data }` with
+`state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
+`issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
+UI refetches what it needs. Issue and comment events carry `actor_id` (who
+made the change). To announce one change on several topics, publish
+`event.on_topic(other)` copies: events sharing an `id` must be identical
+apart from `topic` (clients dedupe on `id`). The SSE endpoint must check that the subscriber
+can see each topic. Delivery on a pod is routed by topic
+(`Events::subscribe_topics`): each subscriber has its own bounded buffer, so a
+burst on other topics never makes it lag. In the UI, follow topics through the shared hub in
+`ui/src/state/live.svelte.js` (one stream per tab, reconnects with backoff,
+`resync` after gaps); keep issues in the shared store
+(`ui/src/state/issues.svelte.js`) so edits show on every screen, and use
+`lib/issueList.js` for filtered, live issue lists.
+
+**Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
+(migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
+every query that filters by visibility use it, so the rule lives in one place.
+
+**Ranks**: orderable things (issues; boards later) use `work::rank`:
+fixed-width base-36 strings that sort with plain string comparison. Implement
+`rank::RankStore` for your table and call `rank::place`: it puts an item next
+to an anchor and, when the gap is full, respaces only a small window around it.
+Publish the returned changes (other than the moved item) as a `*.reranked`
+event listing `{id, rank}` so clients patch them in place.
+
+**Notifications**: issue and comment writes call `notifications::issue_changed`
+(and friends) in their transaction, which only enqueues a `notifications.fanout`
+job; the job decides who is told (mentions, the new assignee, watchers), never
+the actor, only people who can see the project, and pushes
+`notification.created` on `user:<id>`, folding every event by the same actor
+on an issue into one unread entry. `@mentions` stay plain Markdown text; the
+server and UI parsers share the vectors in
+`crates/oxidocket/tests/fixtures/mentions.json`.
+
+**Background work**: register a handler in `app::job_registry()` and enqueue it
+with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
+poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be
+idempotent because they are retried with backoff.
+
+**Testing (TDD)**: write the failing test first. API tests use
+`tests/common::TestApp` through the full router with `#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]`,
+so every test gets its own throwaway database. Cover permissions
+(outsider, viewer, member, admin), validation errors and the happy path.
+
+**Test database**: sqlx names per-test databases after the test path, so
+parallel checkouts sharing one Postgres collide. Use a private, per-checkout
+container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
+(`down` removes it).
+
+**Quality gate**: `ruby scripts/check.rb` runs fmt, clippy `-D warnings`
+(pedantic), Rust tests, UI tests and build, and the dependency age gate. It
+must pass before every commit.
+
+## UI
+
+- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite.
+  There is no CSS framework: the design tokens are CSS custom properties.
+- **Dark theme by default** ("light attracts bugs"). Light theme is
+  selectable, saved in the user's preferences, and follows
+  `prefers-color-scheme` only when set to "system". Accent colour is green.
+- The UI must be keyboard-first: a command palette (`Ctrl/⌘-K`),
+  single-key shortcuts and focus-visible styling. It should feel fast through
+  optimistic updates and live updates over SSE, and meet WCAG AA contrast in
+  both themes.
+- Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
+  (framework-free, tested logic: the board model, the live store, keyboard
+  drag, backlog, column editor). Drag and drop (pointer and keyboard) is
+  shared through `boards/dragSurface.svelte.js`. Charts are hand-drawn SVG
+  (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
+  which are validated for colour-vision deficiency in both themes; every
+  chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
+- Import and export screens live in `ui/src/portability/` (logic in
+  `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
+  its download (project settings, admin console); the admin console's
+  Import & export section hosts the import wizard (upload with progress,
+  dry-run review, apply). Uploads use `api.upload`, which reports progress
+  and shares the write guard, headers and errors of every other request.
+- **Saving: one confirmation pattern.** Every successful save, create,
+  delete or state change the user asked for confirms with a toast from
+  `saved(what, { verb, detail, undo })` in `ui/src/state/toasts.svelte.js`
+  ("Profile saved", "Mia deactivated"). When the change can be reverted, pass
+  `undo`: the Undo button appears **in that toast only**, never inline as
+  well. Failures use `toast.error` (or `failToast`) and leave the form as it
+  was. No silent saves. The one exception is a change that shows itself
+  at once across the whole screen (switching the theme).
+- Development: run `oxidocket serve`, then `npm run dev` in `ui/` (Vite
+  proxies `/api`). Production: the server serves `ui/dist` from
+  `OXIDOCKET_UI_DIR`.
+
+## Running locally
+
+```sh
+export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
+export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please'   # first run only
+export OXIDOCKET_LOG_FORMAT=pretty OXIDOCKET_UI_DIR=ui/dist
+cargo run -- serve
+```

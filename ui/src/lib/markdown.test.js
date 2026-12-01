@@ -1,0 +1,191 @@
+// @vitest-environment jsdom
+import { describe, expect, it } from 'vitest';
+import { capNesting, defuseEmphasis, renderMarkdown, renderSafely } from './markdown.js';
+
+const html = (md) => renderMarkdown(md);
+/** Parse output into a fragment so assertions don't depend on serialisation details. */
+const dom = (md) => {
+  const t = document.createElement('template');
+  t.innerHTML = html(md);
+  return t.content;
+};
+const remote = (md) => {
+  const t = document.createElement('template');
+  t.innerHTML = renderMarkdown(md, { remoteImages: true });
+  return t.content;
+};
+const attrsEverywhere = (frag) => [...frag.querySelectorAll('*')].flatMap((el) => [...el.attributes].map((a) => a.name));
+
+describe('renderMarkdown', () => {
+  it('renders common Markdown', () => {
+    const f = dom('# Title\n\nSome **bold**, _em_, `code` and ~~gone~~.\n\n- one\n- two\n\n1. a\n2. b\n\n> quote\n\n```js\nlet x = 1 < 2;\n```');
+    expect(f.querySelector('h1').textContent).toBe('Title');
+    expect(f.querySelector('strong').textContent).toBe('bold');
+    expect(f.querySelector('em').textContent).toBe('em');
+    expect(f.querySelector('code').textContent).toBe('code');
+    expect(f.querySelector('del').textContent).toBe('gone');
+    expect(f.querySelectorAll('ul li')).toHaveLength(2);
+    expect(f.querySelectorAll('ol li')).toHaveLength(2);
+    expect(f.querySelector('blockquote')).not.toBeNull();
+    expect(f.querySelector('pre code').textContent).toBe('let x = 1 < 2;\n');
+  });
+
+  it('renders GFM tables and task lists', () => {
+    const f = dom('| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- [ ] todo');
+    expect(f.querySelectorAll('td')).toHaveLength(2);
+    const boxes = f.querySelectorAll('input[type="checkbox"]');
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0].checked).toBe(true);
+    expect(boxes[0].disabled).toBe(true);
+  });
+
+  it('returns an empty string for empty input', () => {
+    expect(html('')).toBe('');
+    expect(html(null)).toBe('');
+    expect(html(undefined)).toBe('');
+  });
+
+  it('opens safe links in a new tab without leaking the opener', () => {
+    const a = dom('[docs](https://example.com/x?y=1)').querySelector('a');
+    expect(a.getAttribute('href')).toBe('https://example.com/x?y=1');
+    expect(a.getAttribute('target')).toBe('_blank');
+    expect(a.getAttribute('rel')).toBe('noopener noreferrer nofollow');
+  });
+
+  it('keeps app-relative links and mailto', () => {
+    expect(dom('[i](/issues/OXI-1)').querySelector('a').getAttribute('href')).toBe('/issues/OXI-1');
+    expect(dom('[m](mailto:a@b.c)').querySelector('a').getAttribute('href')).toBe('mailto:a@b.c');
+    expect(dom('<https://x.io>').querySelector('a').getAttribute('href')).toBe('https://x.io');
+  });
+});
+
+describe('renderMarkdown XSS', () => {
+  const payloads = [
+    '<script>alert(1)</script>',
+    '<img src=x onerror=alert(1)>',
+    '<svg onload=alert(1)>',
+    '<iframe src="javascript:alert(1)"></iframe>',
+    '<a href="javascript:alert(1)">x</a>',
+    '<details open ontoggle=alert(1)>',
+    '<style>body{display:none}</style>',
+    '<form action="https://evil"><input name=x></form>',
+    '<math><mi xlink:href="javascript:alert(1)">x</mi></math>',
+    '<div id="main" class="x" style="position:fixed">clobber</div>',
+    '<noscript><p title="</noscript><img src=x onerror=alert(1)>">',
+    '<!--><img src=x onerror=alert(1)>-->',
+  ];
+
+  it.each(payloads)('neutralises raw HTML: %s', (p) => {
+    const f = dom(p);
+    // Raw HTML is shown as text, never parsed into elements.
+    expect(f.querySelectorAll('script, img, svg, iframe, style, form, input, math, details, noscript, div')).toHaveLength(0);
+    expect(attrsEverywhere(f).filter((a) => /^on|^style$|^id$|^class$|^name$/.test(a))).toEqual([]);
+  });
+
+  const badLinks = [
+    '[x](javascript:alert(1))',
+    '[x](JaVaScRiPt:alert(1))',
+    '[x](  javascript:alert(1))',
+    '[x](java&#x09;script:alert(1))',
+    '[x](&#106;avascript:alert(1))',
+    '[x](vbscript:msgbox(1))',
+    '[x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)',
+    '[x](//evil.example/path)',
+    '[x](file:///etc/passwd)',
+    '<javascript:alert(1)>',
+    '[x][r]\n\n[r]: javascript:alert(1)',
+  ];
+
+  it.each(badLinks)('drops dangerous link targets: %s', (md) => {
+    for (const a of dom(md).querySelectorAll('a')) {
+      const href = a.getAttribute('href');
+      expect(href === null || /^(https?:|mailto:|\/(?!\/)|#)/i.test(href)).toBe(true);
+    }
+    expect(html(md)).not.toMatch(/(href|src)="\s*(javascript|vbscript|data):/i);
+  });
+
+  it('links remote images instead of loading them unless allowed (they reveal your IP)', () => {
+    const blocked = dom('![cat](https://img.example/cat.png)');
+    expect(blocked.querySelector('img')).toBeNull();
+    const a = blocked.querySelector('a');
+    expect(a.getAttribute('href')).toBe('https://img.example/cat.png');
+    expect(a.textContent).toBe('Image: cat (img.example)');
+    // Same-origin images are not remote.
+    expect(dom('![logo](/assets/logo.png)').querySelector('img').getAttribute('src')).toBe('/assets/logo.png');
+  });
+
+  it('only loads images over https, without a referrer', () => {
+    const ok = remote('![cat](https://img.example/cat.png "Cat")').querySelector('img');
+    expect(ok.getAttribute('src')).toBe('https://img.example/cat.png');
+    expect(ok.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(ok.getAttribute('loading')).toBe('lazy');
+    for (const md of ['![x](javascript:alert(1))', '![x](http://tracker/p.gif)', '![x](data:image/svg+xml,<svg onload=alert(1)>)']) {
+      const img = remote(md).querySelector('img');
+      expect(img?.getAttribute('src') ?? null).toBeNull();
+    }
+  });
+
+  it('escapes attribute breakouts in titles and alt text', () => {
+    const f = remote('[x](https://a.b "\" onmouseover=\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
+    expect(attrsEverywhere(f).some((a) => a.startsWith('on'))).toBe(false);
+  });
+});
+
+describe('hostile structure', () => {
+  it('renders absurdly deep nesting without blowing the stack', () => {
+    for (const md of ['> '.repeat(3000) + 'deep quote', '- '.repeat(5000) + 'deep list', '  '.repeat(4000) + '- indented']) {
+      const started = Date.now();
+      const out = renderMarkdown(md);
+      expect(out).toContain('deep'.slice(0, 2));
+      expect(Date.now() - started).toBeLessThan(2000);
+    }
+  });
+
+  it.each([
+    ['_a runs', '_a'.repeat(50000)],
+    ['*a runs', '*a'.repeat(50000)],
+    ['**a runs', '**a'.repeat(33000)],
+    ['~~a runs', '~~a'.repeat(33000)],
+    ['brackets', '['.repeat(100000)],
+    ['backticks', '`a'.repeat(50000)],
+    ['angle brackets', '<a'.repeat(50000)],
+    ['link openers', '[a]('.repeat(25000)],
+  ])('renders %s within the frame budget', (_, md) => {
+    renderMarkdown('warm up *the* parser');
+    const started = performance.now();
+    const out = renderMarkdown(md);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(out.length).toBeGreaterThan(0);
+  });
+
+  it('escapes delimiters only in paragraphs that have absurdly many, never in code', () => {
+    const heavy = '_a'.repeat(400);
+    const escaped = '\\_a'.repeat(400);
+    expect(defuseEmphasis(heavy)).toBe(escaped);
+    expect(defuseEmphasis(`normal _one_\n\n${heavy}`)).toBe(`normal _one_\n\n${escaped}`);
+    const fenced = ['```', heavy, '```'].join('\n');
+    expect(defuseEmphasis(fenced)).toBe(fenced);
+  });
+
+  it('still renders ordinary emphasis', () => {
+    expect(renderMarkdown('some _emphasis_ and **strong** text')).toContain('<em>emphasis</em>');
+  });
+
+  it('caps nesting markers and indentation but keeps the text', () => {
+    expect(capNesting('> '.repeat(100) + 'x')).toBe('> '.repeat(16) + 'x');
+    expect(capNesting('- '.repeat(100) + 'x')).toBe('- '.repeat(16) + 'x');
+    expect(capNesting(' '.repeat(500) + 'x')).toBe(' '.repeat(64) + 'x');
+    expect(capNesting('> - nested\n    code')).toBe('> - nested\n    code');
+  });
+
+  it('falls back to escaped text when the parser fails', () => {
+    const out = renderSafely('<b>hi</b> & bye', () => {
+      throw new RangeError('Maximum call stack size exceeded');
+    });
+    expect(out).toBe('<pre class="markdown-fallback">&lt;b&gt;hi&lt;/b&gt; &amp; bye</pre>');
+  });
+
+  it('drops bidi override controls that can disguise text', () => {
+    expect(renderMarkdown('safe \u202Eevil\u202C text \u2066x\u2069')).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
+  });
+});

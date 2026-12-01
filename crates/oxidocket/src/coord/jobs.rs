@@ -1,0 +1,480 @@
+//! Durable background jobs (imports, exports, notifications, LDAP sync, ...).
+//!
+//! * Enqueue inside your transaction with [`enqueue`]; the job becomes
+//!   visible on commit and wakes workers on every pod via NOTIFY.
+//! * Handlers are registered by `kind` in [`crate::app::job_registry`].
+//! * Claims use `FOR UPDATE SKIP LOCKED`; a crashed pod's jobs are re-queued
+//!   once their lease (`locked_until`) expires. Handlers must be idempotent.
+
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{PgExecutor, PgPool};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+pub const CHANNEL: &str = "oxidocket_jobs";
+const LEASE: Duration = Duration::from_secs(300);
+const POLL: Duration = Duration::from_secs(5);
+
+static WAKE: Notify = Notify::const_new();
+
+pub(crate) fn wake() {
+    WAKE.notify_waiters();
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
+pub struct Job {
+    pub id: Uuid,
+    pub kind: String,
+    pub payload: Value,
+    /// `queued` | `running` | `succeeded` | `failed` | `cancelled`
+    pub status: String,
+    pub progress: f32,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub last_error: Option<String>,
+    pub result: Option<Value>,
+    pub created_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Queued jobs of a limited lane: what they are waiting for, e.g.
+    /// `portability.import 0192… (42% done)` for administrators and
+    /// `1 other export/import job` for others. Filled by [`explain_wait`].
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+}
+
+/// Columns matching [`Job`], for queries that select jobs.
+pub const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
+
+pub type HandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
+pub type Handler = Arc<dyn Fn(AppState, Job) -> HandlerFuture + Send + Sync>;
+
+/// A job failure that retrying cannot fix (invalid input, a conflict): the
+/// job fails at once instead of being retried with backoff. Return it (or wrap
+/// it with `anyhow` context) from a handler.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Permanent(pub String);
+
+/// Kinds that share a per-pod concurrency limit.
+#[derive(Clone)]
+struct Lane {
+    kinds: Vec<&'static str>,
+    permits: Arc<Semaphore>,
+}
+
+#[derive(Default, Clone)]
+pub struct JobRegistry {
+    handlers: HashMap<&'static str, Handler>,
+    lanes: Vec<Lane>,
+}
+
+impl JobRegistry {
+    pub fn register<F, Fut>(&mut self, kind: &'static str, f: F) -> &mut Self
+    where
+        F: Fn(AppState, Job) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Value>> + Send + 'static,
+    {
+        self.handlers
+            .insert(kind, Arc::new(move |s, j| Box::pin(f(s, j))));
+        self
+    }
+
+    /// Run at most `max` jobs of these kinds at once on this pod (heavy work
+    /// such as imports and exports), so they cannot occupy every worker.
+    /// Workers simply do not claim them while the lane is full.
+    pub fn limit(&mut self, kinds: &[&'static str], max: usize) -> &mut Self {
+        self.lanes.push(Lane {
+            kinds: kinds.to_vec(),
+            permits: Arc::new(Semaphore::new(max.max(1))),
+        });
+        self
+    }
+
+    /// Take a permit in every lane with room. Returns the permits and the
+    /// kinds that must not be claimed now.
+    fn reserve(&self) -> (Vec<(&Lane, OwnedSemaphorePermit)>, Vec<&'static str>) {
+        let mut permits = Vec::new();
+        let mut full = Vec::new();
+        for lane in &self.lanes {
+            match lane.permits.clone().try_acquire_owned() {
+                Ok(p) => permits.push((lane, p)),
+                Err(_) => full.extend(lane.kinds.iter().copied()),
+            }
+        }
+        (permits, full)
+    }
+
+    /// The kinds that share `kind`'s lane, if it has one.
+    pub fn lane_of(&self, kind: &str) -> Option<&[&'static str]> {
+        self.lanes
+            .iter()
+            .find(|l| l.kinds.contains(&kind))
+            .map(|l| l.kinds.as_slice())
+    }
+
+    pub fn kinds(&self) -> impl Iterator<Item = &&'static str> {
+        self.handlers.keys()
+    }
+
+    fn get(&self, kind: &str) -> Option<Handler> {
+        self.handlers.get(kind).cloned()
+    }
+}
+
+/// Queue a job. Pass a transaction to make it atomic with your change.
+pub async fn enqueue<'e>(
+    db: impl PgExecutor<'e>,
+    kind: &str,
+    payload: Value,
+    created_by: Option<Uuid>,
+) -> sqlx::Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by) VALUES ($1, $2, $3, $4))
+         SELECT pg_notify($5, '')",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(payload)
+    .bind(created_by)
+    .bind(CHANNEL)
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
+pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<Job>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// For a queued job of a limited lane, say what it waits for. With `detail`
+/// (administrators) the running jobs are named with their progress; others
+/// only learn how many there are, e.g. `2 other export/import jobs`.
+pub async fn explain_wait(
+    db: &PgPool,
+    registry: &JobRegistry,
+    job: &mut Job,
+    detail: bool,
+) -> sqlx::Result<()> {
+    if job.status != "queued" {
+        return Ok(());
+    }
+    let Some(kinds) = registry.lane_of(&job.kind) else {
+        return Ok(());
+    };
+    let running: Vec<(Uuid, String, f32)> = sqlx::query_as(
+        "SELECT id, kind, progress FROM jobs WHERE status = 'running' AND kind = ANY($1)
+          ORDER BY created_at",
+    )
+    .bind(kinds)
+    .fetch_all(db)
+    .await?;
+    if running.is_empty() {
+        return Ok(());
+    }
+    job.waiting_for = Some(if detail {
+        running
+            .iter()
+            .take(3)
+            .map(|(id, kind, p)| format!("{kind} {id} ({:.0}% done)", p * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        // `portability.export`, `portability.import` -> `export/import`.
+        let lane: Vec<&str> = kinds
+            .iter()
+            .map(|k| k.rsplit('.').next().unwrap_or(k))
+            .collect();
+        others_waiting(running.len(), &lane.join("/"))
+    });
+    Ok(())
+}
+
+/// `1 other export/import job`, `2 other export/import jobs`.
+fn others_waiting(n: usize, lane: &str) -> String {
+    format!("{n} other {lane} job{}", if n == 1 { "" } else { "s" })
+}
+
+/// Cancel a job that has not started yet. Returns whether it was cancelled.
+pub async fn cancel<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'queued'")
+        .bind(id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// Report progress (0..=1) from inside a handler; drives UI progress bars.
+pub async fn set_progress(db: &PgPool, id: Uuid, progress: f32) -> sqlx::Result<()> {
+    sqlx::query("UPDATE jobs SET progress = $2, locked_until = now() + make_interval(secs => $3) WHERE id = $1")
+        .bind(id)
+        .bind(progress.clamp(0.0, 1.0))
+        .bind(LEASE.as_secs_f64())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn claim(db: &PgPool, worker: &str, skip: &[&str]) -> sqlx::Result<Option<Job>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_by = $1,
+                locked_until = now() + make_interval(secs => $2)
+          WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= now() AND kind <> ALL($3)
+                       ORDER BY run_at FOR UPDATE SKIP LOCKED LIMIT 1)
+      RETURNING {JOB_COLUMNS}"
+    )))
+    .bind(worker)
+    .bind(LEASE.as_secs_f64())
+    .bind(skip)
+    .fetch_optional(db)
+    .await
+}
+
+/// Undo a claim for a job that never started (the attempt is not counted) and
+/// wake workers on other pods so it is picked up without waiting for a poll.
+async fn release(db: &PgPool, job: &Job, worker: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH r AS (UPDATE jobs SET status = 'queued', attempts = attempts - 1,
+                           locked_by = NULL, locked_until = NULL
+                     WHERE id = $1 AND status = 'running' AND locked_by = $2)
+         SELECT pg_notify($3, '')",
+    )
+    .bind(job.id)
+    .bind(worker)
+    .bind(CHANNEL)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Re-queue jobs whose worker died mid-run.
+async fn reap_expired(db: &PgPool) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE jobs SET status = 'queued', locked_by = NULL, locked_until = NULL
+          WHERE status = 'running' AND locked_until < now()",
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// Record the outcome of this worker's run. Only the run that still holds
+/// the lease is updated: once it expired and another worker took the job
+/// over, a late outcome is dropped (`Ok(false)`) rather than written over
+/// the new run.
+async fn finish(
+    db: &PgPool,
+    job: &Job,
+    worker: &str,
+    outcome: &anyhow::Result<Value>,
+) -> sqlx::Result<bool> {
+    let updated = match outcome {
+        Ok(result) => sqlx::query(
+            "UPDATE jobs SET status = 'succeeded', progress = 1, result = $2, finished_at = now(),
+                        locked_by = NULL, locked_until = NULL
+                  WHERE id = $1 AND status = 'running' AND locked_by = $3",
+        )
+        .bind(job.id)
+        .bind(result.clone())
+        .bind(worker)
+        .execute(db)
+        .await?,
+        Err(err) => {
+            let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
+            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
+            // Exponential backoff: 10s, 40s, 90s, ...
+            let backoff = 10.0 * f64::from(job.attempts.pow(2));
+            sqlx::query(
+                "UPDATE jobs SET status = CASE WHEN $2 THEN 'queued' ELSE 'failed' END,
+                        last_error = $3, run_at = now() + make_interval(secs => $4),
+                        finished_at = CASE WHEN $2 THEN NULL ELSE now() END,
+                        locked_by = NULL, locked_until = NULL
+                  WHERE id = $1 AND status = 'running' AND locked_by = $5",
+            )
+            .bind(job.id)
+            .bind(retry)
+            .bind(format!("{err:#}"))
+            .bind(backoff)
+            .bind(worker)
+            .execute(db)
+            .await?
+        }
+    };
+    Ok(updated.rows_affected() > 0)
+}
+
+/// Claim and run one job if available. Returns whether a job ran.
+pub async fn run_once(state: &AppState, worker: &str) -> sqlx::Result<bool> {
+    let (mut permits, full) = state.jobs.reserve();
+    let Some(job) = claim(&state.db, worker, &full).await? else {
+        return Ok(false);
+    };
+    // Keep only the permit of the claimed job's lane (held until it ends).
+    permits.retain(|(lane, _)| lane.kinds.contains(&job.kind.as_str()));
+    let _permit = permits.pop();
+    // The worker loop checks for shutdown before claiming, but a claim already
+    // under way when SIGTERM arrives can still land. Never *start* a job once
+    // shutdown has begun: hand it back untouched for another pod.
+    if state.shutdown.is_triggered() {
+        release(&state.db, &job, worker).await?;
+        return Ok(false);
+    }
+    let outcome = match state.jobs.get(&job.kind) {
+        Some(handler) => {
+            // Run in its own task so a panicking handler fails the job, not the worker.
+            match tokio::spawn(handler(state.clone(), job.clone())).await {
+                Ok(res) => res,
+                Err(e) => Err(anyhow::anyhow!("job handler panicked: {e}")),
+            }
+        }
+        None => Err(anyhow::anyhow!(
+            "no handler registered for job kind {:?}",
+            job.kind
+        )),
+    };
+    record_outcome(&state.db, &job, worker, &outcome, &state.shutdown).await?;
+    Ok(true)
+}
+
+/// Waits between attempts to record a job's outcome while the database is
+/// unreachable: 0.5 s, doubling up to 30 s.
+fn record_delays() -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(Duration::from_millis(500)), |d| {
+        Some((*d * 2).min(Duration::from_secs(30)))
+    })
+}
+
+/// Record how a job ended. While the database is unreachable the write is
+/// retried ([`record_delays`]), so the job is requeued or finished as soon
+/// as it is back, rather than staying `running` until its lease expires.
+/// It gives up once the lease would have expired anyway (the reaper then
+/// requeues the job) or when the pod shuts down.
+pub async fn record_outcome(
+    db: &PgPool,
+    job: &Job,
+    worker: &str,
+    outcome: &anyhow::Result<Value>,
+    shutdown: &crate::coord::shutdown::Shutdown,
+) -> sqlx::Result<()> {
+    let started = std::time::Instant::now();
+    let mut delays = record_delays();
+    loop {
+        let e = match finish(db, job, worker, outcome).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                tracing::warn!(job = %job.id, worker, "job outcome dropped: another worker owns the job now");
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        let delay = delays.next().unwrap_or(Duration::from_secs(30));
+        if started.elapsed() + delay > LEASE || shutdown.is_triggered() {
+            return Err(e);
+        }
+        tracing::warn!(job = %job.id, error = %e, retry_in = ?delay, "could not record the job outcome");
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Spawn `n` workers for this pod. Once `state.shutdown` begins, each worker
+/// finishes its current job and exits without claiming another; await the
+/// returned handles with [`drain`].
+pub fn spawn_workers(state: &AppState, n: usize) -> Vec<JoinHandle<()>> {
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
+    (0..n)
+        .map(|i| {
+            let state = state.clone();
+            let worker = format!("{host}#{i}");
+            tokio::spawn(async move {
+                while !state.shutdown.is_triggered() {
+                    if i == 0
+                        && let Err(e) = reap_expired(&state.db).await
+                    {
+                        tracing::warn!(error = %e, "job reaper failed");
+                    }
+                    match run_once(&state, &worker).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!(error = %e, "job worker error"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::timeout(POLL, WAKE.notified()) => {}
+                        () = state.shutdown.triggered() => {}
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// Wait for workers to finish their in-flight jobs. Bound it with a timeout:
+/// a job cut off by SIGKILL is re-queued when its lease expires.
+pub async fn drain(workers: Vec<JoinHandle<()>>) {
+    for worker in workers {
+        if let Err(e) = worker.await {
+            tracing::warn!(error = %e, "job worker ended abnormally");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_backs_off_to_thirty_seconds() {
+        let secs: Vec<f64> = record_delays().take(9).map(|d| d.as_secs_f64()).collect();
+        assert_eq!(secs, [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]);
+    }
+
+    #[test]
+    fn waiting_counts_are_plural_only_when_more_than_one() {
+        assert_eq!(
+            others_waiting(1, "export/import"),
+            "1 other export/import job"
+        );
+        assert_eq!(
+            others_waiting(2, "export/import"),
+            "2 other export/import jobs"
+        );
+    }
+
+    #[test]
+    fn a_full_lane_excludes_its_kinds_until_a_permit_is_returned() {
+        let mut reg = JobRegistry::default();
+        reg.limit(&["export", "import"], 1);
+        let (permits, full) = reg.reserve();
+        assert_eq!(permits.len(), 1);
+        assert_eq!(full, Vec::<&str>::new());
+        let (none, full_now) = reg.reserve();
+        assert_eq!(none.len(), 0);
+        assert_eq!(full_now, ["export", "import"]);
+        drop(permits);
+        assert_eq!(reg.reserve().1, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn permanent_failures_are_recognised_through_context() {
+        let err = anyhow::Error::new(Permanent("bad input".into())).context("import");
+        assert!(err.is::<Permanent>());
+        assert!(!anyhow::anyhow!("network").is::<Permanent>());
+    }
+}

@@ -1,0 +1,21 @@
+// Route table. Each screen is a lazily loaded chunk (route-level code splitting).
+// `public` routes render without the app shell and without a session.
+
+/** @type {import('./lib/router.js').RouteDef[]} */
+export const routes = [
+  { path: '/login', name: 'login', title: 'Sign in', public: true, load: () => import('./routes/Login.svelte') },
+  { path: '/signup', name: 'signup', title: 'Create account', public: true, load: () => import('./routes/Signup.svelte') },
+  { path: '/', name: 'home', title: 'Home', load: () => import('./routes/Home.svelte') },
+  { path: '/projects', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },
+  { path: '/projects/:key', name: 'project', title: 'Project', load: () => import('./routes/Project.svelte') },
+  { path: '/projects/:key/boards/:board?/:tab?', name: 'board', title: 'Board', load: () => import('./routes/Board.svelte') },
+  { path: '/projects/:key/settings/:tab?', name: 'projectSettings', title: 'Project settings', load: () => import('./routes/ProjectSettings.svelte') },
+  { path: '/search', name: 'search', title: 'Search', load: () => import('./routes/Search.svelte') },
+  { path: '/filters/:tab?', name: 'filters', title: 'Filters', load: () => import('./routes/Filters.svelte') },
+  { path: '/notifications', name: 'notifications', title: 'Notifications', load: () => import('./routes/Notifications.svelte') },
+  { path: '/issues/:key', name: 'issue', title: 'Issue', load: () => import('./routes/Issue.svelte') },
+  { path: '/settings/:tab?', name: 'settings', title: 'Settings', load: () => import('./routes/Settings.svelte') },
+  { path: '/explorer/:op?', name: 'explorer', title: 'API explorer', load: () => import('./routes/ApiExplorer.svelte') },
+  { path: '/admin/:section?/:id?', name: 'admin', title: 'Administration', load: () => import('./routes/admin/Admin.svelte') },
+  { path: '*', name: 'notFound', title: 'Not found', load: () => import('./routes/NotFound.svelte') },
+];

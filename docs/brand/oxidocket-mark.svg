@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="odk-title">
+  <title id="odk-title">OxiDocket</title>
+  <!-- A docket ticket mid-oxidation: the copper stub patinates into verdigris
+       past the perforation. The check and perforation are knocked out so the
+       mark sits on any background. -->
+  <defs>
+    <linearGradient id="odk-patina" x1="0" y1="0" x2="1" y2="0.18">
+      <stop offset="0" stop-color="#e0864a"/>
+      <stop offset="0.265" stop-color="#d0743d"/>
+      <stop offset="0.315" stop-color="#3db487"/>
+      <stop offset="1" stop-color="#228f67"/>
+    </linearGradient>
+    <mask id="odk-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <g fill="#000">
+        <circle cx="21" cy="20.5" r="1.6"/><circle cx="21" cy="26.2" r="1.6"/>
+        <circle cx="21" cy="31.9" r="1.6"/><circle cx="21" cy="37.6" r="1.6"/>
+        <circle cx="21" cy="43.3" r="1.6"/>
+      </g>
+      <path d="M28.5 32.5 35.5 39.5 49 24.5" fill="none" stroke="#000" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <path transform="rotate(-8 32 32)" mask="url(#odk-cut)" fill="url(#odk-patina)"
+        d="M12 14.5H52A6 6 0 0 1 58 20.5V27A5 5 0 0 0 58 37V43.5A6 6 0 0 1 52 49.5H12A6 6 0 0 1 6 43.5V37A5 5 0 0 0 6 27V20.5A6 6 0 0 1 12 14.5Z"/>
+</svg>

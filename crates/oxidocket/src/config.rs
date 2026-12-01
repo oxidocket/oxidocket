@@ -1,0 +1,252 @@
+//! Runtime configuration, read from `OXIDOCKET_*` environment variables.
+//!
+//! Twelve-factor style: everything a container needs is an env var, with safe
+//! defaults for local development. Secrets are never logged (see `Debug`).
+
+use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
+
+#[derive(Clone)]
+pub struct Config {
+    /// `OXIDOCKET_DATABASE_URL` (falls back to `DATABASE_URL`).
+    pub database_url: String,
+    /// `OXIDOCKET_LISTEN` (default `0.0.0.0:8080`).
+    pub listen: SocketAddr,
+    /// `OXIDOCKET_PUBLIC_URL`: externally visible base URL, used for SSO
+    /// callbacks, links in emails, and cookie security decisions.
+    pub public_url: String,
+    /// `OXIDOCKET_UI_DIR`: directory holding the built web UI (optional).
+    pub ui_dir: Option<PathBuf>,
+    /// `OXIDOCKET_DB_MAX_CONNECTIONS` (default 20).
+    pub db_max_connections: u32,
+    /// `OXIDOCKET_SESSION_TTL_HOURS` (default 336 = 14 days).
+    pub session_ttl: Duration,
+    /// `OXIDOCKET_REDIS_URL`: optional; when unset, Postgres coordinates.
+    pub redis_url: Option<String>,
+    /// `OXIDOCKET_WORKERS` (default 4): background job concurrency per pod.
+    pub workers: usize,
+    /// `OXIDOCKET_LOG_FORMAT`: `json` (default in containers) or `pretty`.
+    pub log_json: bool,
+    /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
+    /// `admin` account is created on startup with this password.
+    pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_SECRET_KEY`: 32 random bytes, base64-encoded (`openssl rand
+    /// -base64 32`). Encrypts stored secrets such as SSO bind passwords and
+    /// client secrets. Required before secrets can be saved or used.
+    pub secret_key: Option<crate::sso::secrets::SecretKey>,
+    /// `OXIDOCKET_FORCE_LOCAL_LOGIN=1`: emergency override that re-enables
+    /// username/password login even if an administrator disabled it.
+    pub force_local_login: bool,
+    /// `OXIDOCKET_ALLOW_SIGNUP` (default false): allow self-registration.
+    pub allow_signup: bool,
+    /// `OXIDOCKET_TRUSTED_PROXY_HOPS` (default 0): how many reverse proxies
+    /// (ingress, load balancer) append to `X-Forwarded-For`. The client IP is
+    /// taken that many entries from the right; 0 ignores the header.
+    pub trusted_proxy_hops: usize,
+    /// Brute-force limits for login and signup.
+    pub login_limits: LoginLimits,
+    /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
+    /// separate listener for Prometheus `/metrics`, never on the public port.
+    pub metrics_listen: Option<SocketAddr>,
+    /// `OXIDOCKET_METRICS_TOKEN`: if set, scrapes must send `Authorization: Bearer <token>`.
+    pub metrics_token: Option<String>,
+    /// `OXIDOCKET_DOCS_URL`: base URL of the documentation for this release
+    /// (ends with `/`). Clients join relative doc paths such as
+    /// `operations.md#upgrading` onto it. Unset: no doc links.
+    pub docs_url: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &"<redacted>")
+            .field("listen", &self.listen)
+            .field("public_url", &self.public_url)
+            .field("ui_dir", &self.ui_dir)
+            .field("db_max_connections", &self.db_max_connections)
+            .field("session_ttl", &self.session_ttl)
+            .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
+            .field("workers", &self.workers)
+            .field("log_json", &self.log_json)
+            .field("force_local_login", &self.force_local_login)
+            .field("allow_signup", &self.allow_signup)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("login_limits", &self.login_limits)
+            .field("metrics_listen", &self.metrics_listen)
+            .field("docs_url", &self.docs_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failed-attempt limits within a sliding window, enforced in Postgres so
+/// they hold across every pod.
+///
+/// The tight per-account limit is scoped to one client address (IPv6: one
+/// /64), so a single anonymous attacker cannot lock a user out from
+/// everywhere. Past `per_user` failures from all addresses, every further
+/// attempt on the account is progressively delayed. At the much higher
+/// `per_account` ceiling the account is locked until the window passes or an
+/// admin unlocks it (see `api::auth::limiter`).
+#[derive(Debug, Clone, Copy)]
+pub struct LoginLimits {
+    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per account from
+    /// one client IP. Also the per-IP signup limit, the authenticated
+    /// password-change limit, and the point where slow-down starts.
+    pub per_user: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_IP` (default 50): failures per client IP.
+    pub per_ip: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (default 100): failures per account
+    /// from all IPs together before it is locked for the rest of the window
+    /// (admins can unlock with `POST /users/{id}/unlock`).
+    pub per_account: u32,
+    /// `OXIDOCKET_LOGIN_WINDOW_MINUTES` (default 15).
+    pub window: Duration,
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        Self {
+            per_user: 10,
+            per_ip: 50,
+            per_account: 100,
+            window: Duration::from_mins(15),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid configuration: {0}")]
+pub struct ConfigError(String);
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ConfigError> {
+    match var(name) {
+        Some(v) => v
+            .parse()
+            .map_err(|_| ConfigError(format!("{name}={v:?} could not be parsed"))),
+        None => Ok(default),
+    }
+}
+
+/// Boolean flags accept `true/false`, `1/0`, `yes/no` and `on/off`.
+fn flag(name: &str, default: bool) -> Result<bool, ConfigError> {
+    match var(name).map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(default),
+        Some(v) => match v.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError(format!("{name}={v:?} is not a boolean"))),
+        },
+    }
+}
+
+/// `OXIDOCKET_LISTEN`, on its own so `oxidocket healthcheck` needs no other config.
+pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
+    parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
+}
+
+impl Config {
+    /// Interpret `OXIDOCKET_METRICS_LISTEN`: `host:port` enables the listener;
+    /// unset, `off`, `false` or `disabled` leaves it off.
+    /// Interpret `OXIDOCKET_DOCS_URL`: an `http(s)://` URL, normalised to end
+    /// with `/` so relative paths join onto it.
+    pub fn docs_url_from(value: Option<&str>) -> Result<Option<String>, ConfigError> {
+        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let ok = (v.starts_with("https://") || v.starts_with("http://"))
+            && v.len() > "https://".len()
+            && !v.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !ok {
+            return Err(ConfigError(format!(
+                "OXIDOCKET_DOCS_URL={v:?} must be an http(s):// URL"
+            )));
+        }
+        Ok(Some(if v.ends_with('/') {
+            v.to_owned()
+        } else {
+            format!("{v}/")
+        }))
+    }
+
+    pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
+        match value.map(str::trim) {
+            None | Some("off" | "false" | "disabled") => Ok(None),
+            Some(v) => v.parse().map(Some).map_err(|_| {
+                ConfigError(format!(
+                    "OXIDOCKET_METRICS_LISTEN={v:?} must be host:port or `off`"
+                ))
+            }),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let database_url = var("OXIDOCKET_DATABASE_URL")
+            .or_else(|| var("DATABASE_URL"))
+            .ok_or_else(|| ConfigError("OXIDOCKET_DATABASE_URL is required".into()))?;
+        let listen = listen_from_env()?;
+        let public_url = var("OXIDOCKET_PUBLIC_URL")
+            .unwrap_or_else(|| format!("http://localhost:{}", listen.port()))
+            .trim_end_matches('/')
+            .to_owned();
+        Ok(Self {
+            database_url,
+            listen,
+            public_url,
+            ui_dir: var("OXIDOCKET_UI_DIR").map(PathBuf::from),
+            db_max_connections: parse("OXIDOCKET_DB_MAX_CONNECTIONS", 20)?,
+            session_ttl: Duration::from_secs(parse("OXIDOCKET_SESSION_TTL_HOURS", 336u64)? * 3600),
+            redis_url: var("OXIDOCKET_REDIS_URL"),
+            workers: parse("OXIDOCKET_WORKERS", 4)?,
+            log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
+            bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            secret_key: var("OXIDOCKET_SECRET_KEY")
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))?,
+            force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
+            allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
+            trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
+            login_limits: LoginLimits {
+                per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
+                per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
+                per_account: parse("OXIDOCKET_LOGIN_MAX_PER_ACCOUNT", 100)?,
+                window: Duration::from_mins(parse("OXIDOCKET_LOGIN_WINDOW_MINUTES", 15u64)?),
+            },
+            metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
+            metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
+            docs_url: Self::docs_url_from(var("OXIDOCKET_DOCS_URL").as_deref())?,
+        })
+    }
+
+    /// Configuration for tests: no listener, no UI, Postgres coordination.
+    pub fn for_tests(database_url: impl Into<String>) -> Self {
+        Self {
+            database_url: database_url.into(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            public_url: "http://localhost:8080".into(),
+            ui_dir: None,
+            db_max_connections: 5,
+            session_ttl: Duration::from_secs(3600),
+            redis_url: None,
+            workers: 1,
+            log_json: false,
+            bootstrap_admin_password: None,
+            secret_key: Some(crate::sso::secrets::SecretKey::from_bytes([7; 32])),
+            force_local_login: false,
+            allow_signup: false,
+            trusted_proxy_hops: 0,
+            login_limits: LoginLimits::default(),
+            metrics_listen: None,
+            metrics_token: None,
+            docs_url: None,
+        }
+    }
+
+    /// Cookies get the `Secure` flag whenever we are served over HTTPS.
+    pub fn secure_cookies(&self) -> bool {
+        self.public_url.starts_with("https://")
+    }
+}

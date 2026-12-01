@@ -1,0 +1,291 @@
+<script>
+  // Fast issue creation: `c` anywhere, or "Create issue" in the palette.
+  // Type a summary and press Enter; pick type, status, assignee, priority and
+  // labels without leaving the keyboard. "Create another" keeps the dialog
+  // open with the same choices for a quick run of issues.
+  import Dialog from '../components/Dialog.svelte';
+  import Button from '../components/Button.svelte';
+  import Input from '../components/Input.svelte';
+  import Avatar from '../components/Avatar.svelte';
+  import Icon from '../components/Icon.svelte';
+  import Lozenge from '../components/Lozenge.svelte';
+  import PickButton from './PickButton.svelte';
+  import MarkdownEditor from './MarkdownEditor.svelte';
+  import TypeIcon from './TypeIcon.svelte';
+  import PriorityIcon from './PriorityIcon.svelte';
+  import { api, ApiError } from '../lib/api.js';
+  import { focusFirstInvalid } from '../lib/forms.js';
+  import { pickCreateProject } from '../lib/home.js';
+  import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
+  import { confirmAction, confirmState } from '../state/confirm.svelte.js';
+  import { writesPaused } from '../state/instance.svelte.js';
+  import { projectMeta } from '../state/projectMeta.svelte.js';
+  import { projects, loadProjects } from '../state/projects.svelte.js';
+  import { session } from '../state/session.svelte.js';
+  import { assigneeItems, ensureAssignable, loadPeople } from '../state/people.svelte.js';
+  import { issueStore, priorityOf, errorText, failToast } from '../state/issues.svelte.js';
+  import { navigate } from '../state/nav.svelte.js';
+  import { toast } from '../state/toasts.svelte.js';
+  import { statusItems, typeItems, priorityItems, labelItems, validLabel } from './pickerItems.js';
+
+  let open = $state(false);
+  let projectKey = $state('');
+  /** The project the dialog was opened for (the current screen's), if any. */
+  let requested = '';
+  let summary = $state('');
+  let description = $state('');
+  let typeId = $state(null);
+  let statusId = $state(null);
+  let assigneeId = $state(null);
+  let priority = $state('medium');
+  let labels = $state([]);
+  let parent = $state('');
+  let another = $state(false);
+  let busy = $state(false);
+  let errors = $state({});
+  let count = $state(0);
+  /** @type {HTMLFormElement} */ let form = $state();
+  /** @type {HTMLInputElement} */ let summaryInput = $state();
+
+  const meta = $derived(projectKey ? projectMeta(projectKey) : null);
+  const creatable = $derived(projects.items.filter((p) => !p.is_archived && ['member', 'admin'].includes(p.my_role)));
+  const type = $derived(meta?.types.find((t) => t.id === typeId));
+  const status = $derived(meta?.statuses.find((s) => s.id === statusId));
+  const assignee = $derived(assigneeId ? (meta?.user(assigneeId) ?? null) : null);
+
+  // Open from the shared request (shortcut, palette, "add sub-issue").
+  $effect(() => {
+    const req = issueUi.create;
+    if (!req) return;
+    issueUi.create = null;
+    loadProjects();
+    loadPeople();
+    requested = req.projectKey ?? '';
+    projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
+    summary = description = '';
+    labels = [];
+    parent = req.parent ?? '';
+    statusId = req.statusId ?? null;
+    typeId = req.typeId ?? null;
+    assigneeId = null;
+    priority = 'medium';
+    errors = {};
+    count = 0;
+    open = true;
+  });
+
+  // Only projects you can create in: fall back to the first one when the
+  // requested project (e.g. the one you are viewing) is not among them.
+  $effect(() => {
+    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
+  });
+
+  // Defaults from the project: first standard type and first status.
+  $effect(() => {
+    if (!meta) return;
+    meta.load().then(() => {
+      if (!meta.types.some((t) => t.id === typeId)) typeId = (meta.types.find((t) => t.level === 0) ?? meta.types[0])?.id ?? null;
+      if (!meta.statuses.some((s) => s.id === statusId)) statusId = meta.statuses[0]?.id ?? null;
+    });
+  });
+
+  const knownLabels = $derived(open ? issueStore.knownLabels() : []);
+
+  /** Typed something? Then closing asks first. */
+  const dirty = $derived(!!(summary.trim() || description.trim()));
+
+  async function requestClose() {
+    if (dirty && !(await confirmAction({ title: 'Discard this issue?', body: 'What you typed will be lost.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
+    summary = description = '';
+    open = false;
+  }
+
+  async function submit(e) {
+    e?.preventDefault();
+    if (busy || !meta) return;
+    if (!summary.trim()) {
+      errors = { summary: ['is required'] };
+      return focusFirstInvalid(form);
+    }
+    busy = true;
+    errors = {};
+    try {
+      if (!(await ensureAssignable(meta, assigneeId))) return;
+      const body = {
+        summary: summary.trim(),
+        description,
+        type_id: typeId ?? undefined,
+        status_id: statusId ?? undefined,
+        priority,
+        assignee_id: assigneeId ?? undefined,
+        labels,
+        parent: parent || undefined,
+      };
+      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body));
+      rememberProject(projectKey);
+      count += 1;
+      toast.success(`Created ${issue.key}`, { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } });
+      if (another) {
+        summary = description = '';
+        summaryInput?.focus();
+      } else open = false;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422) {
+        errors = err.fieldErrors;
+        focusFirstInvalid(form);
+      } else failToast(`The issue wasn't created`, err);
+    } finally {
+      busy = false;
+    }
+  }
+
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    // ⌘/Ctrl+Enter creates from anywhere in the dialog, footer included.
+    if (open && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      form?.requestSubmit();
+    } else if (open && dirty && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request) {
+      // Pickers and editors handle their own Escape first.
+      e.preventDefault();
+      requestClose();
+    }
+  }}
+/>
+
+<Dialog bind:open dismissible={!dirty} title="Create issue" size="lg" class="create-issue">
+  <form bind:this={form} id="create-issue" class="form" onsubmit={submit} novalidate>
+    <div class="where">
+      {#if creatable.length > 1}
+        <PickButton
+          variant="chip"
+          label="Project"
+          items={creatable.map((p) => ({ id: p.key, label: p.name, hint: p.key }))}
+          value={projectKey}
+          onselect={(k) => (projectKey = k)}
+        >
+          <Icon name="projects" size={15} />{creatable.find((p) => p.key === projectKey)?.name ?? 'Choose a project'}
+        </PickButton>
+      {:else if meta?.project}
+        <span class="proj"><Icon name="projects" size={15} />{meta.project.name}</span>
+      {/if}
+      {#if parent}<span class="parent"><Icon name="subtask" size={15} />Sub-issue of <span class="mono">{parent}</span></span>{/if}
+    </div>
+
+    {#if !creatable.length && projects.status === 'ready'}
+      <p class="muted">You need to be a member of a project to create issues in it.</p>
+    {:else}
+      <Input
+        bind:ref={summaryInput}
+        bind:value={summary}
+        label="Summary"
+        hideLabel
+        placeholder="What needs doing?"
+        error={errors.summary}
+        maxlength={255}
+        autofocus
+        class="summary"
+      />
+
+      <div class="chips" role="group" aria-label="Issue fields">
+        {#if meta}
+          <PickButton variant="chip" label="Type" items={typeItems(meta.types)} value={typeId} onselect={(v) => (typeId = v)}>
+            {#if type}<TypeIcon {type} tip={false} />{type.name}{:else}Type{/if}
+          </PickButton>
+          <PickButton variant="chip" label="Status" items={statusItems(meta.statuses)} value={statusId} onselect={(v) => (statusId = v)}>
+            {#if status}<Lozenge category={status.category} dotColor={status.color}>{status.name}</Lozenge>{:else}Status{/if}
+          </PickButton>
+          <PickButton variant="chip" label="Assignee" items={assigneeItems(meta, session.user)} value={assigneeId} onselect={(v) => (assigneeId = v)}>
+            {#if assignee}<Avatar user={assignee} size={18} decorative />{assignee.display_name || assignee.username}{:else}<Icon name="user" size={15} />Unassigned{/if}
+          </PickButton>
+          <PickButton variant="chip" label="Priority" items={priorityItems()} value={priority} onselect={(v) => (priority = v)}>
+            <PriorityIcon {priority} size={15} />{priorityOf(priority).label}
+          </PickButton>
+          <PickButton
+            variant="chip"
+            label="Labels"
+            multi
+            items={labelItems([...new Set([...knownLabels, ...labels])])}
+            value={labels}
+            create={(t) => (validLabel(t) ? { id: t, label: t } : null)}
+            placeholder="Find or add a label…"
+            emptyText="Type to add a label"
+            onselect={(v) => (labels = v)}
+          >
+            <Icon name="tag" size={15} />{labels.length ? labels.join(', ') : 'Labels'}
+          </PickButton>
+        {/if}
+      </div>
+      {#if errors.labels || errors.assignee_id || errors.type_id || errors.status_id || errors.parent}
+        <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
+      {/if}
+
+      <MarkdownEditor project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
+    {/if}
+  </form>
+  {#snippet footer()}
+    <label class="another">
+      <input type="checkbox" bind:checked={another} />
+      Create another
+      {#if count && another}<span class="muted">({count} created)</span>{/if}
+    </label>
+    <Button variant="ghost" onclick={requestClose}>Cancel</Button>
+    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || writesPaused()}>Create issue</Button>
+  {/snippet}
+</Dialog>
+
+<style>
+  .form {
+    display: grid;
+    gap: var(--space-4);
+  }
+  .where {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .proj,
+  .parent {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1-5);
+  }
+  .form :global(.summary input) {
+    height: 46px;
+    font-family: var(--font-display);
+    font-size: var(--text-xl);
+    font-weight: var(--weight-semibold);
+    letter-spacing: -0.01em;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .chips :global(.pick) {
+    max-width: 240px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .error {
+    color: var(--danger);
+    font-size: var(--text-sm);
+  }
+  .another {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-right: auto;
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+  .another input {
+    accent-color: var(--accent-solid);
+  }
+</style>

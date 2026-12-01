@@ -1,0 +1,451 @@
+//! Projects: create (with default issue types and workflow), read, update and
+//! archive.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{PgConnection, PgExecutor};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{FieldErrors, issue_types, publish_project, statuses};
+use crate::{
+    audit,
+    auth::authz::ProjectRole,
+    coord::events::Events,
+    error::{ApiError, ApiResult},
+    users::UserRef,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum Visibility {
+    /// Members only.
+    Private,
+    /// Every signed-in user may view.
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Project {
+    pub id: Uuid,
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub lead: Option<UserRef>,
+    pub visibility: Visibility,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+    pub is_archived: bool,
+    /// When restricted, issues may only move along the workflow's transitions.
+    pub transitions_restricted: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// The caller's effective role (`null` only for system-level listings).
+    pub my_role: Option<ProjectRole>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    key: String,
+    name: String,
+    description: String,
+    visibility: Visibility,
+    color: Option<String>,
+    icon: Option<String>,
+    is_archived: bool,
+    transitions_restricted: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    lead_id: Option<Uuid>,
+    lead_username: Option<String>,
+    lead_display_name: Option<String>,
+    lead_avatar_url: Option<String>,
+    my_role: Option<ProjectRole>,
+}
+
+impl From<Row> for Project {
+    fn from(r: Row) -> Self {
+        Self {
+            lead: super::user_ref(
+                r.lead_id,
+                r.lead_username,
+                r.lead_display_name,
+                r.lead_avatar_url,
+            ),
+            id: r.id,
+            key: r.key,
+            name: r.name,
+            description: r.description,
+            visibility: r.visibility,
+            color: r.color,
+            icon: r.icon,
+            is_archived: r.is_archived,
+            transitions_restricted: r.transitions_restricted,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            my_role: r.my_role,
+        }
+    }
+}
+
+/// Projects with the role of user `$1` in each (`my_role`, null if hidden).
+macro_rules! select {
+    ($rest:literal) => {
+        concat!(
+            "SELECT * FROM (
+                 SELECT p.id, p.key, p.name, p.description, p.visibility, p.color, p.icon,
+                        p.is_archived, p.transitions_restricted, p.created_at, p.updated_at,
+                        l.id AS lead_id, l.username AS lead_username,
+                        l.display_name AS lead_display_name, l.avatar_url AS lead_avatar_url,
+                        project_role_of($1, p.id) AS my_role
+                   FROM projects p
+              LEFT JOIN users l ON l.id = p.lead_id
+             ) p ",
+            $rest
+        )
+    };
+}
+
+/// Who is asking: used to compute `my_role` and visibility.
+#[derive(Debug, Clone, Copy)]
+pub struct Viewer {
+    pub user_id: Uuid,
+}
+
+impl From<&crate::auth::AuthUser> for Viewer {
+    fn from(u: &crate::auth::AuthUser) -> Self {
+        Self { user_id: u.id }
+    }
+}
+
+pub async fn get<'e>(db: impl PgExecutor<'e>, viewer: Viewer, id: Uuid) -> ApiResult<Project> {
+    let row: Row = sqlx::query_as(select!("WHERE p.id = $2"))
+        .bind(viewer.user_id)
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    Ok(row.into())
+}
+
+/// Visible projects ordered by key, after `after_key`, at most `limit + 1` rows.
+pub async fn list<'e>(
+    db: impl PgExecutor<'e>,
+    viewer: Viewer,
+    include_archived: bool,
+    after_key: Option<&str>,
+    limit: u32,
+) -> ApiResult<Vec<Project>> {
+    let rows: Vec<Row> = sqlx::query_as(select!(
+        "WHERE p.my_role IS NOT NULL
+           AND ($2 OR NOT p.is_archived)
+           AND ($3::text IS NULL OR p.key > $3)
+         ORDER BY p.key LIMIT $4"
+    ))
+    .bind(viewer.user_id)
+    .bind(include_archived)
+    .bind(after_key)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewProject {
+    /// 2-10 characters: an uppercase letter, then uppercase letters or digits.
+    pub key: String,
+    pub name: String,
+    #[serde(default, deserialize_with = "crate::api::body::null_as_default")]
+    #[schema(nullable)]
+    pub description: String,
+    /// Defaults to the creator.
+    pub lead_id: Option<Uuid>,
+    /// Defaults to the instance setting `default_project_visibility`.
+    pub visibility: Option<Visibility>,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+}
+
+pub fn valid_key(key: &str) -> bool {
+    (2..=10).contains(&key.len())
+        && key.starts_with(|c: char| c.is_ascii_uppercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+pub(super) fn check_common(
+    errors: &mut FieldErrors,
+    description: Option<&str>,
+    color: Option<&str>,
+    icon: Option<&str>,
+) {
+    if let Some(d) = description {
+        errors.no_nul("description", d);
+    }
+    if description.is_some_and(|d| d.chars().count() > 10_000) {
+        errors.add("description", "must be at most 10000 characters");
+    }
+    if let Some(c) = color {
+        errors.color("color", c);
+    }
+    if let Some(i) = icon {
+        errors.icon("icon", i);
+    }
+}
+
+async fn check_lead(
+    conn: &mut PgConnection,
+    errors: &mut FieldErrors,
+    lead: Uuid,
+) -> ApiResult<()> {
+    if !super::is_active_user(&mut *conn, lead).await? {
+        errors.add("lead_id", "no such active user");
+    }
+    Ok(())
+}
+
+/// Create a project; the creator becomes its admin. Seeds the default issue
+/// types and workflow.
+pub async fn create(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Viewer,
+    new: NewProject,
+) -> ApiResult<Project> {
+    let mut errors = FieldErrors::default();
+    let key = new.key.trim().to_owned();
+    if !valid_key(&key) {
+        errors.add(
+            "key",
+            "must be 2-10 characters: an uppercase letter followed by uppercase letters or digits",
+        );
+    }
+    let name = errors.text("name", &new.name, 1, 80);
+    check_common(
+        &mut errors,
+        Some(&new.description),
+        new.color.as_deref(),
+        new.icon.as_deref(),
+    );
+    let lead = new.lead_id.unwrap_or(actor.user_id);
+    check_lead(conn, &mut errors, lead).await?;
+    errors.finish()?;
+
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await?;
+    if taken {
+        return Err(ApiError::Validation(
+            [("key".to_owned(), vec!["is already in use".to_owned()])].into(),
+        ));
+    }
+
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(&key)
+    .bind(&name)
+    .bind(new.description.trim())
+    .bind(lead)
+    .bind(new.visibility.unwrap_or(Visibility::Private))
+    .bind(&new.color)
+    .bind(&new.icon)
+    .bind(actor.user_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| match ApiError::from(e) {
+        ApiError::Conflict(_) => ApiError::invalid("key", "is already in use"),
+        other => other,
+    })?;
+    sqlx::query("INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, 'admin')")
+        .bind(id)
+        .bind(actor.user_id)
+        .execute(&mut *conn)
+        .await?;
+    issue_types::seed_defaults(conn, id).await?;
+    statuses::seed_defaults(conn, id).await?;
+
+    audit::record(
+        &mut *conn,
+        audit::Entry {
+            actor_id: Some(actor.user_id),
+            action: "project.create",
+            target_type: "project",
+            target_id: id.to_string(),
+            project_id: Some(id),
+            data: json!({ "key": key, "name": name }),
+        },
+    )
+    .await?;
+    publish_project(
+        conn,
+        events,
+        id,
+        "project.created",
+        json!({ "id": id, "key": key }),
+    )
+    .await?;
+    get(&mut *conn, actor, id).await
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPatch {
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::null_clears")]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<Uuid>)]
+    pub lead_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub visibility: Option<Visibility>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub color: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub icon: Option<Option<String>>,
+    /// `false` unarchives the project.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub is_archived: Option<bool>,
+}
+
+/// Apply a partial update. Keys are immutable (issue keys derive from them).
+pub async fn update(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Viewer,
+    id: Uuid,
+    patch: ProjectPatch,
+) -> ApiResult<Project> {
+    let mut errors = FieldErrors::default();
+    let name = patch.name.as_deref().map(|n| errors.text("name", n, 1, 80));
+    check_common(
+        &mut errors,
+        patch.description.as_deref(),
+        patch.color.as_ref().and_then(Option::as_deref),
+        patch.icon.as_ref().and_then(Option::as_deref),
+    );
+    if let Some(Some(lead)) = patch.lead_id {
+        check_lead(conn, &mut errors, lead).await?;
+    }
+    errors.finish()?;
+
+    let before = get(&mut *conn, actor, id).await?;
+    sqlx::query(
+        "UPDATE projects SET
+            name = COALESCE($2, name),
+            description = COALESCE($3, description),
+            lead_id = CASE WHEN $4 THEN $5 ELSE lead_id END,
+            visibility = COALESCE($6, visibility),
+            color = CASE WHEN $7 THEN $8 ELSE color END,
+            icon = CASE WHEN $9 THEN $10 ELSE icon END,
+            is_archived = COALESCE($11, is_archived),
+            updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(patch.description.as_deref().map(str::trim))
+    .bind(patch.lead_id.is_some())
+    .bind(patch.lead_id.flatten())
+    .bind(patch.visibility)
+    .bind(patch.color.is_some())
+    .bind(patch.color.clone().flatten())
+    .bind(patch.icon.is_some())
+    .bind(patch.icon.clone().flatten())
+    .bind(patch.is_archived)
+    .execute(&mut *conn)
+    .await?;
+    let after = get(&mut *conn, actor, id).await?;
+
+    let changed = changed_fields(&before, &after);
+    if !changed.is_empty() {
+        let action = match (before.is_archived, after.is_archived) {
+            (false, true) => "project.archive",
+            (true, false) => "project.unarchive",
+            _ => "project.update",
+        };
+        audit::record(
+            &mut *conn,
+            audit::Entry {
+                actor_id: Some(actor.user_id),
+                action,
+                target_type: "project",
+                target_id: id.to_string(),
+                project_id: Some(id),
+                data: json!({ "fields": changed }),
+            },
+        )
+        .await?;
+        publish_project(
+            conn,
+            events,
+            id,
+            "project.updated",
+            json!({ "id": id, "fields": changed }),
+        )
+        .await?;
+    }
+    Ok(after)
+}
+
+/// Archive (the API's "delete"): hides the project from default listings and
+/// freezes its content.
+pub async fn archive(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Viewer,
+    id: Uuid,
+) -> ApiResult<Project> {
+    let patch = ProjectPatch {
+        is_archived: Some(true),
+        ..ProjectPatch::default()
+    };
+    update(conn, events, actor, id, patch).await
+}
+
+fn changed_fields(before: &Project, after: &Project) -> Vec<&'static str> {
+    let (b, a) = (
+        serde_json::to_value(before).unwrap_or_default(),
+        serde_json::to_value(after).unwrap_or_default(),
+    );
+    [
+        "name",
+        "description",
+        "lead",
+        "visibility",
+        "color",
+        "icon",
+        "is_archived",
+    ]
+    .into_iter()
+    .filter(|f| b[f] != a[f])
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_key;
+
+    #[test]
+    fn validates_keys() {
+        for ok in ["OX", "OXI", "A1", "ABCDEFGHIJ", "Q2PLAN"] {
+            assert!(valid_key(ok), "{ok}");
+        }
+        for bad in ["", "O", "ox", "1X", "OX-1", "ABCDEFGHIJK", "OX I", "ÖX"] {
+            assert!(!valid_key(bad), "{bad}");
+        }
+    }
+}

@@ -1,0 +1,605 @@
+//! Export: stream a consistent snapshot of some projects (or the instance)
+//! into a `.tar.zst` stored in the chunk table, in bounded memory.
+//!
+//! Two passes over one `REPEATABLE READ` snapshot: the first measures each
+//! file (size, line count, SHA-256) so the manifest can come first; the
+//! second writes the archive, and fails if any file differs from what the
+//! first pass measured. Rows are fetched in batches with `ORDER BY` matching
+//! `Dataset::sort`; encoding, hashing and compression run on blocking
+//! threads.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, postgres::PgRow};
+use uuid::Uuid;
+
+use super::{
+    Heartbeat, blocking,
+    codec::{self, MemberStats, Packer},
+    export_limit,
+    format::{
+        AccountRecord, CommentRecord, Entity, FilterStarRecord, HistoryRecord, Includes,
+        IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord,
+        NotificationSettingsRecord, ProjectRecord, ProviderRecord, SavedFilterRecord, Scope,
+        ScopeKind, SettingsRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord,
+        Weight,
+    },
+    io_err,
+    store::{self, NewArchive},
+};
+use crate::{
+    admin::settings::Settings,
+    agile::import::{self as agile_import, AgileData},
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+
+/// The export job's payload (ids and flags only: it is shown to the requester).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportJob {
+    pub scope: ScopeKind,
+    /// Project scope: the projects exported together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<Uuid>,
+    /// User emails (project scope: a matching hint for the importer).
+    pub include_emails: bool,
+    /// Password hashes (instance scope, explicit admin opt-in).
+    pub include_password_hashes: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct UserRow {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    email: Option<String>,
+    avatar_url: Option<String>,
+    auth_source: String,
+    external_id: Option<String>,
+    is_admin: bool,
+    is_active: bool,
+    preferences: Value,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    last_login_at: Option<DateTime<Utc>>,
+    password_hash: Option<String>,
+}
+
+impl UserRow {
+    fn into_record(self, req: &ExportJob) -> UserRecord {
+        let instance = req.scope == ScopeKind::Instance;
+        UserRecord {
+            id: self.id,
+            username: self.username,
+            display_name: self.display_name,
+            email: self.email.filter(|_| req.include_emails),
+            avatar_url: self.avatar_url,
+            auth_source: instance.then_some(self.auth_source),
+            external_id: self.external_id.filter(|_| instance),
+            account: instance.then(|| AccountRecord {
+                is_admin: self.is_admin,
+                is_active: self.is_active,
+                preferences: self.preferences,
+                created_at: self.created_at,
+                updated_at: self.updated_at,
+                last_login_at: self.last_login_at,
+                password_hash: self.password_hash.filter(|_| req.include_password_hashes),
+            }),
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SettingsRow {
+    settings: Value,
+    local_login_enabled: bool,
+}
+
+impl From<SettingsRow> for SettingsRecord {
+    /// The normalized document, so a restore (which saves it normalized)
+    /// exports byte-identically.
+    fn from(r: SettingsRow) -> Self {
+        Self {
+            settings: Value::Object(Settings::from_stored(&r.settings).0.to_map()),
+            local_login_enabled: r.local_login_enabled,
+        }
+    }
+}
+
+/// Issues of the exported projects (`$1`).
+const ISSUES_OF: &str = "SELECT id FROM issues WHERE project_id = ANY($1)";
+
+/// Every user the exported projects refer to (outside history values).
+fn referenced_users_sql() -> String {
+    format!(
+        "SELECT coalesce(array_agg(DISTINCT u), '{{}}') FROM (
+             SELECT lead_id AS u FROM projects WHERE id = ANY($1)
+             UNION ALL SELECT created_by FROM projects WHERE id = ANY($1)
+             UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
+             UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
+             UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
+             UNION ALL SELECT author_id FROM comments WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT created_by FROM issue_links
+                        WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})
+             UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT actor_id FROM issue_history WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
+             UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
+             UNION ALL SELECT owner_id FROM saved_filters
+                        WHERE visibility = 'project' AND project_id = ANY($1)
+             UNION ALL SELECT s.user_id FROM saved_filter_stars s JOIN saved_filters f ON f.id = s.filter_id
+                        WHERE f.visibility = 'project' AND f.project_id = ANY($1)
+         ) x WHERE u IS NOT NULL"
+    )
+}
+
+/// Where encoded lines go: measured (pass 1) or packed (pass 2).
+enum Sink {
+    Measure(MemberStats),
+    Pack(Box<Packer>),
+}
+
+impl Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Measure(stats) => {
+                stats.write(data);
+                Ok(Vec::new())
+            }
+            Self::Pack(packer) => {
+                packer.write(data)?;
+                packer.take_chunks()
+            }
+        }
+    }
+}
+
+/// The output side of a pass: the sink and (pass 2) the chunk writer.
+struct Out<'a> {
+    write: Option<&'a mut PgConnection>,
+    archive_id: Uuid,
+    seq: i32,
+    sink: Option<Sink>,
+}
+
+impl Out<'_> {
+    /// Encode a batch on a blocking thread and store the finished chunks.
+    async fn flush<T: Serialize + Send + 'static>(&mut self, rows: Vec<T>) -> ApiResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut sink = self
+            .sink
+            .take()
+            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no sink")))?;
+        let (sink, chunks) = blocking(move || {
+            let mut buf = Vec::new();
+            for row in &rows {
+                super::format::line(row, &mut buf);
+            }
+            let chunks = sink.write(&buf).map_err(io_err)?;
+            Ok((sink, chunks))
+        })
+        .await?;
+        self.sink = Some(sink);
+        self.store(chunks).await
+    }
+
+    async fn store(&mut self, chunks: Vec<Vec<u8>>) -> ApiResult<()> {
+        if let Some(conn) = self.write.as_deref_mut() {
+            for c in chunks {
+                store::put_chunk(conn, self.archive_id, self.seq, &c).await?;
+                self.seq += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rows per encoded batch. Small batches keep memory flat: with 256 rows of
+/// 100 KB descriptions the allocator retained ~700 MB across batches
+/// (measured); with 16 an export of a 378 MB project peaks near 115 MB.
+const BATCH: usize = 16;
+/// …or fewer, once they hold this much (a few huge history values).
+const BATCH_BYTES: usize = 8 << 20;
+
+/// Stream rows of `sql` (bound to `$1` when `bind` is given) into `out`.
+async fn rows<T, R>(
+    read: &mut PgConnection,
+    sql: String,
+    bind: Option<&[Uuid]>,
+    out: &mut Out<'_>,
+    map: impl Fn(T) -> R,
+) -> ApiResult<()>
+where
+    T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    R: Serialize + Weight + Send + 'static,
+{
+    let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
+    if let Some(ids) = bind {
+        query = query.bind(ids.to_vec());
+    }
+    let mut stream = query.fetch(&mut *read);
+    let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
+    while let Some(row) = stream.try_next().await? {
+        let row = map(row);
+        bytes += row.weight();
+        batch.push(row);
+        if batch.len() >= BATCH || bytes >= BATCH_BYTES {
+            out.flush(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))
+                .await?;
+            bytes = 0;
+        }
+    }
+    drop(stream);
+    out.flush(batch).await
+}
+
+/// What to export, fixed at the start of the snapshot.
+struct Plan<'a> {
+    req: &'a ExportJob,
+    projects: Vec<Uuid>,
+    users: Vec<Uuid>,
+    /// Boards and sprints of the exported projects (read once, in the
+    /// agile team's canonical order).
+    agile: AgileData,
+}
+
+/// Stream one entity's file (in canonical order) into `out`.
+#[allow(clippy::too_many_lines)] // one arm per entity file
+async fn entity(
+    read: &mut PgConnection,
+    out: &mut Out<'_>,
+    e: Entity,
+    p: &Plan<'_>,
+) -> ApiResult<()> {
+    let instance = p.req.scope == ScopeKind::Instance;
+    let ids = Some(p.projects.as_slice());
+    match e {
+        Entity::Users => {
+            let sql = "SELECT id, username, display_name, email, avatar_url, auth_source, external_id, is_admin,
+                        is_active, preferences, created_at, updated_at, last_login_at, password_hash
+                   FROM users WHERE id = ANY($1) ORDER BY id";
+            rows(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
+                r.into_record(p.req)
+            })
+            .await
+        }
+        Entity::Settings if instance => {
+            let sql = "SELECT s.settings, a.local_login_enabled FROM instance_settings s, auth_settings a";
+            rows(read, sql.to_owned(), None, out, |r: SettingsRow| {
+                SettingsRecord::from(r)
+            })
+            .await
+        }
+        Entity::Providers if instance => {
+            let sql = "SELECT id, kind, name, enabled, position, config, created_at, updated_at
+                         FROM auth_providers ORDER BY id";
+            rows(read, sql.to_owned(), None, out, |r: ProviderRecord| r).await
+        }
+        Entity::NotificationSettings if instance => {
+            let sql =
+                "SELECT user_id, mentioned, assigned, commented, updated, resolved, updated_at
+                         FROM notification_settings WHERE user_id = ANY($1) ORDER BY user_id";
+            rows(
+                read,
+                sql.to_owned(),
+                Some(&p.users),
+                out,
+                |r: NotificationSettingsRecord| r,
+            )
+            .await
+        }
+        Entity::Settings | Entity::Providers | Entity::NotificationSettings => Ok(()),
+        Entity::Projects => {
+            let sql =
+                "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
+                              transitions_restricted, issue_seq, created_by, created_at, updated_at
+                         FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"";
+            rows(read, sql.to_owned(), ids, out, |r: ProjectRecord| r).await
+        }
+        Entity::Members => {
+            let sql = "SELECT project_id, user_id, role, added_at FROM project_members
+                        WHERE project_id = ANY($1) ORDER BY project_id, user_id";
+            rows(read, sql.to_owned(), ids, out, |r: MemberRecord| r).await
+        }
+        Entity::IssueTypes => {
+            let sql = "SELECT id, project_id, name, description, icon, color, level, position, created_at
+                         FROM issue_types WHERE project_id = ANY($1) ORDER BY project_id, position, id";
+            rows(read, sql.to_owned(), ids, out, |r: IssueTypeRecord| r).await
+        }
+        Entity::Statuses => {
+            let sql = "SELECT id, project_id, name, category, color, position, created_at
+                         FROM statuses WHERE project_id = ANY($1) ORDER BY project_id, position, id";
+            rows(read, sql.to_owned(), ids, out, |r: StatusRecord| r).await
+        }
+        Entity::Transitions => {
+            let sql = "SELECT project_id, from_status_id, to_status_id FROM workflow_transitions
+                        WHERE project_id = ANY($1) ORDER BY project_id, from_status_id, to_status_id";
+            rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
+        }
+        Entity::Issues => {
+            let sql =
+                "SELECT id, project_id, number, type_id, status_id, summary, description, priority,
+                              assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
+                              created_at, updated_at, resolved_at
+                         FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number";
+            rows(read, sql.to_owned(), ids, out, |r: IssueRecord| r).await
+        }
+        Entity::Comments => {
+            let sql = format!(
+                "SELECT id, issue_id, author_id, body, created_at, updated_at FROM comments
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id"
+            );
+            rows(read, sql, ids, out, |r: CommentRecord| r).await
+        }
+        Entity::Links => {
+            // Both ends must be exported; the rest are counted as dropped.
+            let sql = format!(
+                "SELECT id, source_id, target_id, kind, created_by, created_at FROM issue_links
+                  WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF}) ORDER BY id"
+            );
+            rows(read, sql, ids, out, |r: LinkRecord| r).await
+        }
+        Entity::Watchers => {
+            let sql = format!(
+                "SELECT issue_id, user_id, added_at FROM issue_watchers
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, user_id"
+            );
+            rows(read, sql, ids, out, |r: WatcherRecord| r).await
+        }
+        Entity::History => {
+            // Insertion order breaks ties; imports re-insert in file order.
+            let sql = format!(
+                "SELECT issue_id, actor_id, at, field, old_value, new_value FROM issue_history
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id"
+            );
+            rows(read, sql, ids, out, |r: HistoryRecord| r).await
+        }
+        Entity::Boards => cached(out, &p.agile.boards).await,
+        Entity::BoardColumns => cached(out, &p.agile.columns).await,
+        Entity::BoardRanks => cached(out, &p.agile.board_ranks).await,
+        Entity::Sprints => cached(out, &p.agile.sprints).await,
+        Entity::SprintIssues => cached(out, &p.agile.sprint_issues).await,
+        Entity::SavedFilters => {
+            let sql = format!(
+                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at
+                   FROM saved_filters WHERE {} ORDER BY id",
+                filters_where(instance)
+            );
+            rows(read, sql, ids, out, |r: SavedFilterRecord| r).await
+        }
+        Entity::FilterStars => {
+            let sql = format!(
+                "SELECT user_id, filter_id, starred_at FROM saved_filter_stars
+                  WHERE filter_id IN (SELECT id FROM saved_filters WHERE {}) ORDER BY filter_id, user_id",
+                filters_where(instance)
+            );
+            rows(read, sql, ids, out, |r: FilterStarRecord| r).await
+        }
+    }
+}
+
+/// Saved filters in scope: all of them, or those shared with the projects.
+fn filters_where(instance: bool) -> &'static str {
+    if instance {
+        "$1::uuid[] IS NOT NULL"
+    } else {
+        "visibility = 'project' AND project_id = ANY($1)"
+    }
+}
+
+/// Encode already-loaded records in batches.
+async fn cached<T: Clone + Serialize + Send + 'static>(
+    out: &mut Out<'_>,
+    items: &[T],
+) -> ApiResult<()> {
+    for batch in items.chunks(BATCH) {
+        out.flush(batch.to_vec()).await?;
+    }
+    Ok(())
+}
+
+pub fn filename(scope: &Scope, at: DateTime<Utc>) -> String {
+    let name = match scope.project_keys.as_slice() {
+        [] => "instance".to_owned(),
+        [one] => one.to_lowercase(),
+        [first, rest @ ..] => format!("{}-and-{}-more", first.to_lowercase(), rest.len()),
+    };
+    format!("oxidocket-{name}-{}.tar.zst", at.format("%Y%m%dT%H%M%SZ"))
+}
+
+pub fn download_url(id: Uuid) -> String {
+    format!("/api/v1/exports/{id}/download")
+}
+
+/// Export into the chunk table under `archive_id`. Returns the job result.
+#[allow(clippy::too_many_lines)] // the two passes read best together
+pub async fn run(
+    state: &AppState,
+    archive_id: Uuid,
+    requester: Uuid,
+    req: &ExportJob,
+    beat: &Heartbeat,
+) -> ApiResult<Value> {
+    // Both connections now (see job_connection_pair); the writer starts in pass 2.
+    let (mut read_conn, mut write_conn) = super::job_connection_pair(&state.portability_db).await?;
+    let mut read = sqlx::Connection::begin(&mut *read_conn).await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *read)
+        .await?;
+    let instance = req.scope == ScopeKind::Instance;
+    let projects: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, key FROM projects WHERE $1 OR id = ANY($2) ORDER BY key COLLATE \"C\"",
+    )
+    .bind(instance)
+    .bind(&req.project_ids)
+    .fetch_all(&mut *read)
+    .await?;
+    if !instance && projects.len() != req.project_ids.len() {
+        return Err(ApiError::not_found("project"));
+    }
+    let project_ids: Vec<Uuid> = projects.iter().map(|p| p.0).collect();
+    let users: Vec<Uuid> = if instance {
+        sqlx::query_scalar("SELECT coalesce(array_agg(id), '{}') FROM users")
+            .fetch_one(&mut *read)
+            .await?
+    } else {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(referenced_users_sql()))
+            .bind(&project_ids)
+            .fetch_one(&mut *read)
+            .await?
+    };
+    let dropped_links: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM issue_links
+          WHERE (source_id IN ({ISSUES_OF})) <> (target_id IN ({ISSUES_OF}))"
+    )))
+    .bind(&project_ids)
+    .fetch_one(&mut *read)
+    .await?;
+    let mut agile = AgileData::default();
+    for id in &project_ids {
+        let one = agile_import::export_project(&mut read, *id).await?;
+        agile.boards.extend(one.boards);
+        agile.columns.extend(one.columns);
+        agile.board_ranks.extend(one.board_ranks);
+        agile.sprints.extend(one.sprints);
+        agile.sprint_issues.extend(one.sprint_issues);
+    }
+    let plan = Plan {
+        req,
+        projects: project_ids.clone(),
+        users,
+        agile,
+    };
+    #[allow(clippy::cast_precision_loss)] // progress only
+    let step = |i: usize| (i + 1) as f32 / Entity::ALL.len() as f32;
+
+    // Pass 1: measure every file.
+    let mut entries = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for (i, e) in Entity::ALL
+        .iter()
+        .filter(|e| instance || !e.instance_only_file())
+        .enumerate()
+    {
+        let mut out = Out {
+            write: None,
+            archive_id,
+            seq: 0,
+            sink: Some(Sink::Measure(MemberStats::default())),
+        };
+        entity(&mut read, &mut out, *e, &plan).await?;
+        let Some(Sink::Measure(measured)) = out.sink else {
+            unreachable!("pass 1 measures")
+        };
+        let entry = measured.finish();
+        counts.insert(e.count_key().to_owned(), entry.records);
+        entries.insert(e.file().to_owned(), entry);
+        beat.set(0.05 + 0.45 * step(i));
+    }
+    let scope = Scope {
+        kind: req.scope,
+        project_keys: if instance {
+            Vec::new()
+        } else {
+            projects.iter().map(|p| p.1.clone()).collect()
+        },
+    };
+    let includes = Includes {
+        emails: req.include_emails,
+        password_hashes: req.include_password_hashes && instance,
+    };
+    let created_at = Utc::now();
+    let manifest = codec::manifest(
+        scope.clone(),
+        includes,
+        created_at,
+        counts.clone(),
+        entries.clone(),
+    );
+
+    // Pass 2: write the archive.
+    let mut write = sqlx::Connection::begin(&mut *write_conn).await?;
+    store::create(
+        &mut write,
+        NewArchive {
+            id: archive_id,
+            kind: "export",
+            scope: req.scope,
+            source: "oxidocket",
+            project_ids: if instance { Vec::new() } else { project_ids },
+            created_by: requester,
+            filename: filename(&scope, created_at),
+        },
+    )
+    .await?;
+    let limit = export_limit();
+    let mut packer = blocking(move || {
+        let mut p = Packer::new(limit).map_err(io_err)?;
+        p.member(MANIFEST, &codec::manifest_bytes(&manifest).map_err(io_err)?)
+            .map_err(io_err)?;
+        Ok(Box::new(p))
+    })
+    .await?;
+    let mut seq = 0;
+    for (i, e) in Entity::ALL
+        .iter()
+        .filter(|e| instance || !e.instance_only_file())
+        .enumerate()
+    {
+        packer
+            .begin(e.file(), entries[e.file()].clone())
+            .map_err(io_err)?;
+        let mut out = Out {
+            write: Some(&mut write),
+            archive_id,
+            seq,
+            sink: Some(Sink::Pack(packer)),
+        };
+        entity(&mut read, &mut out, *e, &plan).await?;
+        seq = out.seq;
+        let Some(Sink::Pack(returned)) = out.sink else {
+            unreachable!("pass 2 packs")
+        };
+        packer = returned;
+        packer.end().map_err(io_err)?;
+        beat.set(0.5 + 0.45 * step(i));
+    }
+    read.commit().await?;
+    super::close_job_connection(read_conn).await;
+    let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
+    let mut out = Out {
+        write: Some(&mut write),
+        archive_id,
+        seq,
+        sink: None,
+    };
+    out.store(chunks).await?;
+    let stored = store::complete(&mut write, archive_id, size, &sha256).await?;
+    write.commit().await?;
+    super::close_job_connection(write_conn).await;
+
+    let mut warnings = Vec::new();
+    if dropped_links > 0 {
+        warnings.push(json!({
+            "code": "links_dropped",
+            "message": format!("{dropped_links} links to issues in projects outside the export were left out"),
+            "count": dropped_links,
+        }));
+    }
+    Ok(json!({
+        "archive_id": stored.id,
+        "filename": stored.filename,
+        "bytes": stored.size_bytes,
+        "sha256": stored.sha256,
+        "expires_at": stored.expires_at,
+        "download_url": download_url(stored.id),
+        "counts": counts,
+        "warnings": warnings,
+    }))
+}

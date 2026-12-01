@@ -1,0 +1,40 @@
+// Reactive router state. Components read `nav`; everything navigates via `navigate`.
+import { createRouter } from '../lib/router.js';
+import { routes } from '../routes.js';
+
+export const nav = $state({
+  path: '/',
+  href: '/',
+  /** @type {Record<string, string|undefined>} */ params: {},
+  /** @type {Record<string, string>} */ query: {},
+  /** @type {any} */ route: null,
+});
+
+/** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
+export const page = $state({ title: '', /** the project a screen belongs to, by name */ project: '', /** the screen found nothing (titled "Not found") */ missing: false });
+
+const router = createRouter(routes, {
+  onChange: (loc) => {
+    if (loc.path !== nav.path) Object.assign(page, { title: '', project: '', missing: false });
+    Object.assign(nav, loc);
+  },
+  guard: (href) => leaveGuard?.(href) ?? true,
+});
+
+/** @param {string} href @param {{ replace?: boolean, scroll?: boolean }} [opts] */
+export const navigate = (href, opts) => router.navigate(href, opts);
+export const startRouter = () => router.start();
+
+let leaveGuard = null;
+/**
+ * A screen with unsaved edits vetoes leaving: `fn(href)` returns false to
+ * stay (and asks the user); continue with `navigate(href, { force: true })`.
+ * Returns a function that removes the guard.
+ */
+export function setLeaveGuard(fn) {
+  leaveGuard = fn;
+  return () => leaveGuard === fn && (leaveGuard = null);
+}
+
+/** Is `href` the current section? Used for nav highlighting. */
+export const isActive = (href) => (href === '/' ? nav.path === '/' : nav.path === href || nav.path.startsWith(href + '/'));

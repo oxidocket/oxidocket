@@ -1,0 +1,253 @@
+//! Assembles the HTTP application: API, health probes, static UI, and the
+//! cross-cutting middleware stack.
+
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderName, HeaderValue, StatusCode, header},
+    response::IntoResponse,
+    routing::get,
+};
+use tower::ServiceBuilder;
+use tower_http::{
+    compression::CompressionLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    services::{ServeDir, ServeFile},
+    set_header::SetResponseHeaderLayer,
+    trace::TraceLayer,
+};
+
+use crate::{api, coord::jobs::JobRegistry, error::ApiError, state::AppState};
+
+pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Background job handlers, by kind. Features register theirs here.
+pub fn job_registry() -> JobRegistry {
+    #[allow(unused_mut)]
+    let mut reg = JobRegistry::default();
+    // JOB HANDLERS (one per line): reg.register("kind", feature::handler);
+    crate::portability::register_jobs(&mut reg);
+    reg.register(crate::notifications::JOB, crate::notifications::run_job);
+    reg
+}
+
+/// Content-Security-Policy for everything we serve. The UI is same-origin
+/// only: no inline scripts, no third-party code.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; \
+frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+
+pub fn build(state: &AppState) -> Router {
+    let (api_router, openapi) = api::router().split_for_parts();
+    let openapi_json = serde_json::to_value(&openapi).unwrap_or_default();
+
+    let mut app = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
+        .route(
+            "/api/v1/openapi.json",
+            get(move || async move { Json(openapi_json) }),
+        )
+        .merge(api_router)
+        .route("/api", get(api_not_found))
+        .route(
+            "/api/{*rest}",
+            get(api_not_found)
+                .post(api_not_found)
+                .put(api_not_found)
+                .patch(api_not_found)
+                .delete(api_not_found),
+        )
+        .with_state(state.clone());
+
+    if let Some(dir) = &state.config.ui_dir {
+        // SPA: real files are served as-is; any other path gets index.html.
+        let index = dir.join("index.html");
+        let ui = Router::new()
+            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+            .layer(axum::middleware::from_fn(ui_cache_control));
+        app = app.fallback_service(ui);
+    }
+
+    let security_headers = ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ));
+
+    app.layer(
+        ServiceBuilder::new()
+            .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
+            .layer(TraceLayer::new_for_http().make_span_with(request_span))
+            .layer(PropagateRequestIdLayer::new(REQUEST_ID))
+            .layer(security_headers)
+            .layer(axum::middleware::from_fn(api_cache_control))
+            .layer(CompressionLayer::new())
+            // Inside compression, so it reads (and replaces) uncompressed bodies.
+            .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
+            .layer(axum::middleware::from_fn(request_timeout))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::admin::maintenance::guard,
+            )),
+    )
+    // Outermost, so timeouts and other middleware responses are counted too.
+    .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::metrics::track,
+    ))
+}
+
+/// Requests get 60 seconds; archive uploads, which stream large bodies,
+/// get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+async fn request_timeout(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let limit = if api::portability::is_upload(req.method(), req.uri().path()) {
+        crate::portability::upload_timeout()
+    } else {
+        Duration::from_secs(60)
+    };
+    tokio::time::timeout(limit, next.run(req))
+        .await
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                format!("the request took longer than {} seconds", limit.as_secs()),
+            )
+                .into_response()
+        })
+}
+
+/// Cache policy for the static UI. Vite content-hashes everything under
+/// `assets/`, so those files can be cached forever; documents and unhashed
+/// files (index.html, theme-boot.js, icons) revalidate so deploys apply at
+/// once. An `assets/` miss falls back to index.html and must not be pinned.
+async fn ui_cache_control(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let hashed = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    let is_html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    let ok = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
+    if ok && !res.headers().contains_key(header::CACHE_CONTROL) {
+        let policy = if hashed && !is_html {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    }
+    res
+}
+
+/// Cache policy for the API. Responses depend on the caller's cookie or
+/// token, so by default nothing is stored (`no-store`). A response with an
+/// `ETag` may be kept privately and revalidated (`private, no-cache`), so
+/// conditional requests keep working. Handlers that set `Cache-Control`
+/// themselves (archive downloads, SSO pages) keep theirs. Every API response
+/// varies by credentials.
+async fn api_cache_control(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !req.uri().path().starts_with("/api/") {
+        return next.run(req).await;
+    }
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let policy = if headers.contains_key(header::ETAG) {
+            "private, no-cache"
+        } else {
+            "no-store"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+    }
+    headers.append(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    res
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("endpoint")
+}
+
+/// Readiness: can we reach the database? Kubernetes stops routing to us if not.
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let ping = sqlx::query("SELECT 1").execute(&state.db);
+    match tokio::time::timeout(crate::db::PROBE_TIMEOUT, ping).await {
+        Ok(Ok(_)) => (StatusCode::OK, "ready"),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "readiness check failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+        }
+        Err(_) => {
+            tracing::warn!("readiness check timed out");
+            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+        }
+    }
+}
+
+/// Request span with the path only: query strings can carry OAuth codes,
+/// SSO tickets and other secrets that must never reach the logs.
+fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let request_id = req
+        .headers()
+        .get(&REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    tracing::info_span!(
+        "request",
+        method = %req.method(),
+        path = %req.uri().path(),
+        request_id = %request_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_spans_never_record_query_strings() {
+        // A subscriber is needed for span metadata to be recorded.
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/auth/oidc/x/callback?code=SECRET&state=S")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let span = request_span(&req);
+        let fields: Vec<String> = span
+            .metadata()
+            .map(|m| m.fields().iter().map(|f| f.name().to_owned()).collect())
+            .unwrap_or_default();
+        assert!(fields.contains(&"path".to_owned()));
+        assert!(!fields.iter().any(|f| f == "uri" || f == "query"));
+    }
+}

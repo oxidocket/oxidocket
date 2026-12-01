@@ -1,0 +1,227 @@
+//! Project membership. A project always keeps at least one admin member.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{PgConnection, PgExecutor};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{lock_project, publish_project};
+use crate::{
+    audit,
+    auth::authz::ProjectRole,
+    coord::events::Events,
+    error::{ApiError, ApiResult},
+    users::UserRef,
+};
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Member {
+    pub user: UserRef,
+    pub role: ProjectRole,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    avatar_url: Option<String>,
+    role: ProjectRole,
+    added_at: DateTime<Utc>,
+}
+
+impl From<Row> for Member {
+    fn from(r: Row) -> Self {
+        Self {
+            user: UserRef {
+                id: r.id,
+                username: r.username,
+                display_name: r.display_name,
+                avatar_url: r.avatar_url,
+            },
+            role: r.role,
+            added_at: r.added_at,
+        }
+    }
+}
+
+macro_rules! select {
+    ($rest:literal) => {
+        concat!(
+            "SELECT u.id, u.username, u.display_name, u.avatar_url, m.role, m.added_at
+               FROM project_members m JOIN users u ON u.id = m.user_id
+              WHERE m.project_id = $1 ",
+            $rest
+        )
+    };
+}
+
+pub async fn list<'e>(db: impl PgExecutor<'e>, project_id: Uuid) -> ApiResult<Vec<Member>> {
+    let rows: Vec<Row> = sqlx::query_as(select!("ORDER BY lower(u.display_name), u.id"))
+        .bind(project_id)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub async fn get<'e>(
+    db: impl PgExecutor<'e>,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<Member> {
+    let row: Row = sqlx::query_as(select!("AND m.user_id = $2"))
+        .bind(project_id)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("member"))?;
+    Ok(row.into())
+}
+
+async fn record(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    action: &str,
+    user_id: Uuid,
+    role: Option<ProjectRole>,
+) -> ApiResult<()> {
+    audit::record(
+        &mut *conn,
+        audit::Entry {
+            actor_id: Some(actor),
+            action: &format!("project.member_{action}"),
+            target_type: "user",
+            target_id: user_id.to_string(),
+            project_id: Some(project_id),
+            data: json!({ "role": role }),
+        },
+    )
+    .await?;
+    publish_project(
+        conn,
+        events,
+        project_id,
+        &format!("member.{action}"),
+        match role {
+            Some(role) => json!({ "user_id": user_id, "role": role }),
+            None => json!({ "user_id": user_id }),
+        },
+    )
+    .await
+}
+
+pub async fn add(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+    role: ProjectRole,
+) -> ApiResult<Member> {
+    if !super::is_active_user(&mut *conn, user_id).await? {
+        return Err(ApiError::invalid("user_id", "no such active user"));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .bind(role)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(ApiError::conflict("the user is already a member"));
+    }
+    record(
+        conn,
+        events,
+        actor,
+        project_id,
+        "added",
+        user_id,
+        Some(role),
+    )
+    .await?;
+    get(&mut *conn, project_id, user_id).await
+}
+
+/// Fails if removing `user_id`'s admin role would leave no admin member.
+async fn ensure_other_admin(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    lock_project(conn, project_id).await?;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_members m JOIN users u ON u.id = m.user_id
+          WHERE m.project_id = $1 AND m.role = 'admin' AND m.user_id <> $2 AND u.is_active",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if others == 0 {
+        return Err(ApiError::conflict("a project must keep at least one admin"));
+    }
+    Ok(())
+}
+
+pub async fn change_role(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+    role: ProjectRole,
+) -> ApiResult<Member> {
+    let current = get(&mut *conn, project_id, user_id).await?;
+    if current.role == role {
+        return Ok(current);
+    }
+    if current.role == ProjectRole::Admin {
+        ensure_other_admin(conn, project_id, user_id).await?;
+    }
+    sqlx::query("UPDATE project_members SET role = $3 WHERE project_id = $1 AND user_id = $2")
+        .bind(project_id)
+        .bind(user_id)
+        .bind(role)
+        .execute(&mut *conn)
+        .await?;
+    record(
+        conn,
+        events,
+        actor,
+        project_id,
+        "updated",
+        user_id,
+        Some(role),
+    )
+    .await?;
+    get(&mut *conn, project_id, user_id).await
+}
+
+pub async fn remove(
+    conn: &mut PgConnection,
+    events: &Events,
+    actor: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    let current = get(&mut *conn, project_id, user_id).await?;
+    if current.role == ProjectRole::Admin {
+        ensure_other_admin(conn, project_id, user_id).await?;
+    }
+    sqlx::query("DELETE FROM project_members WHERE project_id = $1 AND user_id = $2")
+        .bind(project_id)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    record(conn, events, actor, project_id, "removed", user_id, None).await
+}
