@@ -78,6 +78,9 @@ async fn list_users(
         return Err(ApiError::invalid("q", "must not contain NUL characters"));
     }
     let after: Option<(String, Uuid)> = page.after()?;
+    if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
+        return Err(ApiError::invalid("cursor", "malformed cursor"));
+    }
     let rows: Vec<User> = sqlx::query_as(concat!(
         "SELECT ",
         user_columns!(),

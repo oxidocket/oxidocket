@@ -106,6 +106,10 @@ pub async fn get_by_key(db: &PgPool, key: &str) -> ApiResult<User> {
     if let Ok(id) = key.parse::<Uuid>() {
         return get(db, id).await;
     }
+    // Anything that cannot be a username (NUL, '@', spaces) cannot exist.
+    if !username_errors(key).is_empty() {
+        return Err(ApiError::not_found("user"));
+    }
     sqlx::query_as::<_, User>(concat!(
         "SELECT ",
         user_columns!(),

@@ -1256,6 +1256,13 @@ async fn users_directory_searches_paginates_and_protects_emails(pool: PgPool) {
         .send()
         .await
         .assert_status(422);
+    // A hand-crafted cursor carrying NUL is malformed, not a server error.
+    let cursor = oxidocket::api::pagination::encode_cursor(&("a\0", uuid::Uuid::nil()));
+    app.get(&format!("/api/v1/users?cursor={cursor}"))
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(422);
 
     // Emails are hidden from other non-admin users.
     let res = app.get("/api/v1/users?q=bob").token(&alice).send().await;
@@ -1297,6 +1304,14 @@ async fn get_user_by_id_or_username(pool: PgPool) {
         .await
         .assert_status(404);
     app.get("/api/v1/users/bob").send().await.assert_status(401);
+    // Keys that cannot be a username (NUL, '@', ...) are simply not found.
+    for key in ["a%00b", "a@b.co", "%20"] {
+        app.get(&format!("/api/v1/users/{key}"))
+            .token(&alice)
+            .send()
+            .await
+            .assert_status(404);
+    }
 
     // Deactivated users stay resolvable (as in the list), flagged inactive.
     sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
