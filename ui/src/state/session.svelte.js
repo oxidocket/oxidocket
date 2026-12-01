@@ -41,8 +41,19 @@ function adopt(me) {
  * so anonymous page loads don't log a 401 in the console.
  */
 async function probeSession() {
-  const probe = await api.get('/auth/session', { auth: false });
-  return probe?.signed_in ? probe.me : null;
+  try {
+    const probe = await api.get('/auth/session', { auth: false });
+    return probe?.signed_in ? probe.me : null;
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+  }
+  // An older server without the probe (e.g. mid rolling upgrade): ask /me.
+  try {
+    return await api.get('/me', { auth: false });
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return null;
+    throw e;
+  }
 }
 
 let sessionLoad = null;

@@ -34,6 +34,25 @@ describe('loadSession', () => {
     expect(session.prefs.theme).toBe('dark');
   });
 
+  it('falls back to GET /me when an older server lacks the probe (rolling upgrade)', async () => {
+    api.get.mockImplementation(async (path) => {
+      if (path === '/auth/session') throw new ApiError(404, { title: 'Not Found' });
+      if (path === '/me') return ada;
+      throw new Error(path);
+    });
+    await loadSession();
+    expect(session.status).toBe('authed');
+    expect(session.user.username).toBe('ada');
+  });
+
+  it('…and treats a 401 from that fallback as signed out', async () => {
+    api.get.mockImplementation(async (path) => {
+      throw new ApiError(path === '/auth/session' ? 404 : 401, { title: 'x' });
+    });
+    await loadSession();
+    expect(session.status).toBe('anon');
+  });
+
   it('reports an unreachable server', async () => {
     api.get.mockRejectedValue(new ApiError(503, { title: 'Service Unavailable' }));
     await loadSession();

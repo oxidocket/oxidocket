@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { crumbsFor, documentTitle, titleSettled } from './crumbs.js';
+import { crumbsFor, documentTitle, titlePlan, titleSettled } from './crumbs.js';
 
 const project = { route: { name: 'project', title: 'Project' }, params: { key: 'OXI' } };
 
@@ -37,6 +37,26 @@ describe('crumbsFor / documentTitle', () => {
   it('names settings sections', () => {
     const c = crumbsFor({ route: { name: 'settings' }, params: { tab: 'tokens' } });
     expect(c.map((x) => x.label)).toEqual(['Settings', 'API tokens']);
+  });
+});
+
+describe('unknown settings tabs', () => {
+  it('are titled as not found, not as the default tab', () => {
+    const c = crumbsFor({ route: { name: 'settings' }, params: { tab: 'data' } });
+    expect(documentTitle(c)).toBe('Not found – Settings – OxiDocket');
+  });
+});
+
+describe('titlePlan', () => {
+  const settings = { route: { name: 'projectSettings' }, params: { key: 'WR' } };
+  it('never writes before the instance name is known, not even as a fallback', () => {
+    expect(titlePlan(settings, {}, 'loading')).toBe('wait');
+    expect(titlePlan(settings, {}, 'idle')).toBe('wait');
+  });
+  it('waits a while for a named page, then falls back to the interim title', () => {
+    expect(titlePlan(settings, {}, 'ready')).toBe('fallback');
+    expect(titlePlan(settings, { title: 'Website Relaunch' }, 'ready')).toBe('write');
+    expect(titlePlan({ route: { name: 'home' }, params: {} }, {}, 'error')).toBe('write');
   });
 });
 
