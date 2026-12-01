@@ -22,7 +22,7 @@ use crate::{
         body::{JsonBody, QueryParams},
         pagination::{Page, PageParams},
     },
-    auth::AuthUser,
+    auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
     search::{
         error::{OqlProblem, SearchError, SearchResult},
@@ -35,9 +35,11 @@ use crate::{
             compile::{self, Ctx},
         },
         quick::{self, QuickResults},
+        recent,
         suggest::{self, Suggestions},
     },
     state::AppState,
+    work::{access, issues::Issue},
 };
 
 fn ctx(user: &AuthUser) -> Ctx {
@@ -491,8 +493,62 @@ async fn filter_issues(
     Ok(found)
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RecentView {
+    /// The issue viewed: key (`OXI-12`) or id.
+    issue: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct RecentIssues {
+    /// Most recent first; only issues you can still see.
+    items: Vec<Issue>,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct RecentQuery {
+    /// How many, 1..=20 (default 10).
+    limit: Option<u32>,
+}
+
+/// Issues you viewed recently (kept per user, on the server).
+#[utoipa::path(
+    get, path = "/search/recent", tag = "search", operation_id = "recentIssues",
+    params(RecentQuery),
+    responses((status = 200, body = RecentIssues), (status = 401, body = Problem))
+)]
+async fn recent_issues(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<RecentQuery>,
+) -> ApiResult<Json<RecentIssues>> {
+    let limit = q.limit.unwrap_or(10).clamp(1, 20);
+    Ok(Json(RecentIssues {
+        items: recent::list(&state.db, user.id, i64::from(limit)).await?,
+    }))
+}
+
+/// Record that you viewed an issue (the issue screens do this as you open one).
+#[utoipa::path(
+    post, path = "/search/recent", tag = "search", operation_id = "recordRecentIssue",
+    request_body = RecentView,
+    responses((status = 204), (status = 401, body = Problem), (status = 404, body = Problem), (status = 422, body = Problem))
+)]
+async fn record_recent_issue(
+    State(state): State<AppState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<RecentView>,
+) -> ApiResult<StatusCode> {
+    let issue = access::issue(&state.db, &user, &body.issue, ProjectRole::Viewer).await?;
+    recent::record(&state.db, user.id, issue.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .routes(routes!(recent_issues, record_recent_issue))
         .routes(routes!(search_issues, search_issues_get))
         .routes(routes!(validate))
         .routes(routes!(suggest_oql))

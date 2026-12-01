@@ -651,6 +651,131 @@ async fn values_no_visible_project_has_are_warned_about(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn searches_count_only_what_the_caller_may_see(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let other = team(&app, "HID").await;
+    for n in 0..3 {
+        create_issue(
+            &app,
+            &other.admin,
+            "HID",
+            json!({ "summary": format!("Hidden {n}") }),
+        )
+        .await;
+    }
+    let total = |u: &TestUser, query: &str| {
+        let (app, u, url) = (&app, u.clone(), format!("/api/v1/search/issues?{query}"));
+        async move {
+            let res = app.get(&url).token(&u).send().await;
+            res.assert_status(200);
+            res.json.clone()
+        }
+    };
+    // OXI has five issues; HID's three are invisible to OXI's member.
+    let page = total(&t.member, "oql=&limit=2").await;
+    assert_eq!(page["total"], json!({ "count": 5, "exact": true }));
+    let cursor = page["next_cursor"].as_str().expect("cursor").to_owned();
+    // Counted once per search, on the first page.
+    assert!(total(&t.member, &format!("oql=&limit=2&cursor={cursor}")).await["total"].is_null());
+    assert_eq!(
+        total(&other.admin, "oql=").await["total"],
+        json!({ "count": 3, "exact": true })
+    );
+    assert_eq!(
+        total(&t.outsider, "oql=").await["total"],
+        json!({ "count": 0, "exact": true })
+    );
+    assert_eq!(
+        total(&t.member, "oql=status%20%3D%20Done").await["total"]["count"],
+        total(&t.member, "oql=status%20%3D%20Done&limit=200").await["items"]
+            .as_array()
+            .map_or(0, Vec::len)
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn recently_viewed_issues_are_kept_per_user_and_stay_private(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let other = team(&app, "HID").await;
+    create_issue(&app, &other.admin, "HID", json!({ "summary": "Hidden" })).await;
+    let view = |u: &TestUser, issue: &str| {
+        let (app, u, body) = (&app, u.clone(), json!({ "issue": issue }));
+        async move {
+            app.post("/api/v1/search/recent")
+                .token(&u)
+                .json(body)
+                .send()
+                .await
+                .status
+                .as_u16()
+        }
+    };
+    let recent = |u: &TestUser| {
+        let (app, u) = (&app, u.clone());
+        async move {
+            let res = app.get("/api/v1/search/recent").token(&u).send().await;
+            res.assert_status(200);
+            res.json["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| i["key"].as_str().unwrap_or("").to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(recent(&t.member).await, Vec::<String>::new());
+    for key in ["OXI-1", "OXI-2", "OXI-1", "OXI-3"] {
+        assert_eq!(view(&t.member, key).await, 204);
+    }
+    // Most recent first, each once.
+    assert_eq!(recent(&t.member).await, ["OXI-3", "OXI-1", "OXI-2"]);
+    assert_eq!(recent(&t.viewer).await, Vec::<String>::new());
+    // Issues you cannot see are 404, like everywhere, and never listed.
+    assert_eq!(view(&t.member, "HID-1").await, 404);
+    assert_eq!(view(&t.member, "NOPE-9").await, 404);
+    assert_eq!(
+        app.post("/api/v1/search/recent")
+            .token(&t.member)
+            .json(json!({}))
+            .send()
+            .await
+            .status
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        app.get("/api/v1/search/recent")
+            .send()
+            .await
+            .status
+            .as_u16(),
+        401
+    );
+    // Losing access hides them from the list.
+    assert_eq!(view(&other.admin, "HID-1").await, 204);
+    assert_eq!(recent(&other.admin).await, ["HID-1"]);
+    sqlx::query("DELETE FROM project_members WHERE user_id = $1::uuid")
+        .bind(other.admin.id.to_string())
+        .execute(app.db())
+        .await
+        .expect("remove");
+    sqlx::query("UPDATE projects SET visibility = 'private' WHERE key = 'HID'")
+        .execute(app.db())
+        .await
+        .expect("private");
+    assert_eq!(recent(&other.admin).await, Vec::<String>::new());
+    // Only the latest few are kept.
+    for _ in 0..3 {
+        for key in ["OXI-1", "OXI-2", "OXI-3", "OXI-4", "OXI-5"] {
+            view(&t.member, key).await;
+        }
+    }
+    assert!(recent(&t.member).await.len() <= 5);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn validate_reports_position_and_hint(pool: PgPool) {
     let app = TestApp::new(pool);
     let u = fixture(&app).await.member;
@@ -2376,6 +2501,17 @@ async fn oql_board_scopes_are_capped_in_rank_order(pool: PgPool) {
         .await;
     assert_eq!(v.json["truncated"], false);
     assert_eq!(v.json["total"], 1);
+    // A search over more than 10,000 matches says "at least" rather than counting on.
+    let res = app
+        .get("/api/v1/search/issues?oql=project%20%3D%20AAA&limit=5")
+        .token(&t.member)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json["total"],
+        json!({ "count": 10_000, "exact": false })
+    );
 }
 
 /// The generic plan (`EXPLAIN (GENERIC_PLAN)`) of `text` on `conn` (Postgres 16+).

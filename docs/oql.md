@@ -15,12 +15,13 @@ The web UI and API clients use the same endpoints (all under `/api/v1`):
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query; returns `{items, next_cursor, warnings}` with issues in the list shape of `GET /projects/{key}/issues`. `warnings` lists parts of the query that may not do what you meant (e.g. an ignored `*`). |
+| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query; returns `{items, next_cursor, warnings, total}` with issues in the list shape of `GET /projects/{key}/issues`. `warnings` lists parts of the query that may not do what you meant (e.g. an ignored `*`). `total` (first page only) is `{count, exact}`: exact up to 10,000, otherwise `{count: 10000, exact: false}` ("10,000+"); null if counting took too long. Only issues you can see are counted. |
 | `GET /search/issues?oql=&limit=&cursor=&include=` | The same, for clients that can only `GET` (e.g. read-only tokens). |
 | `GET /search/validate?oql=` | `{valid, error: {message, position, length, hint}}` without running the query. |
 | `GET /search/suggest?oql=&cursor_pos=` | Autocomplete for the token at the cursor. |
 | `GET /search?q=` | Quick search (command palette): issues and projects. |
 | `/filters` | Saved filters; see below. |
+| `GET /search/recent?limit=`, `POST /search/recent` `{issue}` | Issues you viewed recently (most recent first, up to 20 kept per user, only those you can still see); the issue screens record a view as you open one. Recording an issue you cannot see is a 404. |
 
 `include` accepts `description` (left out of results by default). `limit` is
 1 to 200 (default 50). Pass a page's `next_cursor` to get the next page of the

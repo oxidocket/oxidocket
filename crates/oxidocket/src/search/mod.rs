@@ -13,6 +13,7 @@ pub mod keyset;
 pub mod names;
 pub mod oql;
 pub mod quick;
+pub mod recent;
 pub mod suggest;
 
 /// An ILIKE pattern matching text that starts with `q` (wildcards escaped).
