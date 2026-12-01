@@ -9,108 +9,108 @@
 </script>
 
 {#if html}
-  <div class="md" class:compact>{@html html}</div>
+  <div class="markdown" class:compact>{@html html}</div>
 {:else if empty}
-  <p class="md-empty">{empty}</p>
+  <p class="markdown-empty">{empty}</p>
 {/if}
 
 <style>
-  .md {
+  .markdown {
     font-size: var(--text-md);
     line-height: 1.6;
     overflow-wrap: anywhere;
     max-width: 75ch;
   }
-  .md > :global(:first-child) {
+  .markdown > :global(:first-child) {
     margin-top: 0;
   }
-  .md > :global(:last-child) {
+  .markdown > :global(:last-child) {
     margin-bottom: 0;
   }
-  .md :global(p),
-  .md :global(ul),
-  .md :global(ol),
-  .md :global(blockquote),
-  .md :global(pre),
-  .md :global(table) {
+  .markdown :global(p),
+  .markdown :global(ul),
+  .markdown :global(ol),
+  .markdown :global(blockquote),
+  .markdown :global(pre),
+  .markdown :global(table) {
     margin: 0 0 var(--space-3);
   }
   .compact :global(p) {
     margin-bottom: var(--space-2);
   }
-  .md :global(h1),
-  .md :global(h2),
-  .md :global(h3),
-  .md :global(h4),
-  .md :global(h5),
-  .md :global(h6) {
+  .markdown :global(h1),
+  .markdown :global(h2),
+  .markdown :global(h3),
+  .markdown :global(h4),
+  .markdown :global(h5),
+  .markdown :global(h6) {
     margin: var(--space-5) 0 var(--space-2);
     font-size: var(--text-lg);
   }
-  .md :global(h1) {
+  .markdown :global(h1) {
     font-size: var(--text-xl);
   }
-  .md :global(ul),
-  .md :global(ol) {
+  .markdown :global(ul),
+  .markdown :global(ol) {
     padding-left: var(--space-6);
   }
-  .md :global(li + li) {
+  .markdown :global(li + li) {
     margin-top: var(--space-1);
   }
-  .md :global(li:has(> input[type='checkbox'])) {
+  .markdown :global(li:has(> input[type='checkbox'])) {
     list-style: none;
     margin-left: calc(-1 * var(--space-5));
   }
-  .md :global(input[type='checkbox']) {
+  .markdown :global(input[type='checkbox']) {
     margin: 0 var(--space-2) 0 0;
     accent-color: var(--accent-solid);
     vertical-align: -1px;
   }
-  .md :global(blockquote) {
+  .markdown :global(blockquote) {
     padding-left: var(--space-3);
     border-left: 3px solid var(--border-strong);
     color: var(--text-muted);
   }
-  .md :global(code) {
+  .markdown :global(code) {
     padding: 1px 5px;
     border-radius: var(--radius-xs);
     background: var(--surface-3);
   }
-  .md :global(pre) {
+  .markdown :global(pre) {
     padding: var(--space-3);
     border-radius: var(--radius-md);
     background: var(--surface-2);
     border: 1px solid var(--border);
     overflow-x: auto;
   }
-  .md :global(pre code) {
+  .markdown :global(pre code) {
     padding: 0;
     background: none;
   }
-  .md :global(table) {
+  .markdown :global(table) {
     border-collapse: collapse;
     display: block;
     overflow-x: auto;
   }
-  .md :global(th),
-  .md :global(td) {
+  .markdown :global(th),
+  .markdown :global(td) {
     padding: var(--space-1-5) var(--space-3);
     border: 1px solid var(--border);
     text-align: left;
   }
-  .md :global(th) {
+  .markdown :global(th) {
     background: var(--surface-2);
   }
-  .md :global(hr) {
+  .markdown :global(hr) {
     border: 0;
     border-top: 1px solid var(--border);
     margin: var(--space-4) 0;
   }
-  .md :global(img) {
+  .markdown :global(img) {
     max-width: 100%;
     border-radius: var(--radius-sm);
   }
-  .md-empty {
+  .markdown-empty {
     color: var(--text-faint);
     font-style: italic;
   }

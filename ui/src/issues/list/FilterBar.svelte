@@ -201,6 +201,8 @@
   .on {
     color: var(--accent-soft-text);
   }
+  /* A chip that is filtering looks switched on. */
+  .chips :global(.pick.chip:has(.on)),
   .toggle[aria-pressed='true'] {
     border-color: transparent;
     background: var(--accent-soft);

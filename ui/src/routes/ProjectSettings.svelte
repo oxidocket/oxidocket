@@ -1,6 +1,254 @@
 <script>
+  // Project settings for project admins: details, members, statuses, issue
+  // types, and archiving.
+  import Button from '../components/Button.svelte';
+  import EmptyState from '../components/EmptyState.svelte';
+  import Icon from '../components/Icon.svelte';
+  import Input from '../components/Input.svelte';
+  import Select from '../components/Select.svelte';
+  import Skeleton from '../components/Skeleton.svelte';
+  import Textarea from '../components/Textarea.svelte';
+  import Dialog from '../components/Dialog.svelte';
+  import Members from '../issues/settings/Members.svelte';
+  import Statuses from '../issues/settings/Statuses.svelte';
+  import Types from '../issues/settings/Types.svelte';
+  import { api, ApiError } from '../lib/api.js';
+  import { VISIBILITY } from '../lib/projects.js';
+  import { page } from '../state/nav.svelte.js';
+  import { projectMeta } from '../state/projectMeta.svelte.js';
+  import { loadProjects } from '../state/projects.svelte.js';
+  import { errorText } from '../state/issues.svelte.js';
+  import { toast } from '../state/toasts.svelte.js';
+
   /** @type {{ params: { key: string, tab?: string } }} */
   let { params } = $props();
+
+  const TABS = [
+    { id: 'general', label: 'Details', icon: 'projects' },
+    { id: 'members', label: 'Members', icon: 'users' },
+    { id: 'statuses', label: 'Statuses', icon: 'layers' },
+    { id: 'types', label: 'Issue types', icon: 'ticket' },
+  ];
+  const meta = $derived(projectMeta(params.key));
+  const tab = $derived(TABS.some((t) => t.id === params.tab) ? params.tab : 'general');
+  const base = $derived(`/projects/${encodeURIComponent(meta.key)}`);
+
+  let form = $state({ name: '', description: '', visibility: 'private' });
+  let errors = $state({});
+  let saving = $state(false);
+  let confirmArchive = $state(false);
+  let archiving = $state(false);
+
+  $effect(() => {
+    meta.load();
+  });
+  $effect(() => meta.follow());
+  $effect(() => {
+    if (meta.project) page.title = meta.project.name;
+  });
+  // Fill the form whenever the project (re)loads.
+  $effect(() => {
+    const p = meta.project;
+    if (p) form = { name: p.name, description: p.description ?? '', visibility: p.visibility };
+  });
+
+  async function save(e) {
+    e.preventDefault();
+    saving = true;
+    errors = {};
+    try {
+      meta.project = await api.patch(base, { name: form.name.trim(), description: form.description, visibility: form.visibility });
+      loadProjects({ force: true });
+      toast.success('Saved');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422) errors = err.fieldErrors;
+      else toast.error(errorText(err));
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function setArchived(archived) {
+    archiving = true;
+    try {
+      if (archived) await api.delete(base);
+      else await api.patch(base, { is_archived: false });
+      await meta.reloadProject();
+      loadProjects({ force: true });
+      confirmArchive = false;
+      toast.success(archived ? `Archived ${meta.project.name}` : `Restored ${meta.project.name}`);
+    } catch (err) {
+      toast.error(errorText(err));
+    } finally {
+      archiving = false;
+    }
+  }
 </script>
 
-<div class="page"><h1>{params.key} settings</h1></div>
+<div class="page settings">
+  {#if meta.status === 'loading' || meta.status === 'idle'}
+    <Skeleton width="260px" height="28px" />
+    <div style="height:24px"></div>
+    <Skeleton lines={6} />
+  {:else if meta.status !== 'ready'}
+    <div class="panel"><EmptyState level={1} icon="search" title="No project called {params.key}">It may have been renamed, or you might not have access.</EmptyState></div>
+  {:else if !meta.isAdmin}
+    <div class="panel">
+      <EmptyState level={1} icon="lock" title="Only project admins can change settings">
+        Ask an admin of {meta.project.name} to change members, statuses or issue types.
+        {#snippet actions()}<Button href="/projects/{encodeURIComponent(meta.key)}">Back to {meta.project.name}</Button>{/snippet}
+      </EmptyState>
+    </div>
+  {:else}
+    <header class="page-header">
+      <div>
+        <h1 tabindex="-1">Settings</h1>
+        <p>How <a href="/projects/{encodeURIComponent(meta.key)}">{meta.project.name}</a> works: who's in it, the steps issues go through and the kinds of work it tracks.</p>
+      </div>
+    </header>
+
+    <div class="layout">
+      <nav aria-label="Project settings sections">
+        <ul role="list">
+          {#each TABS as t (t.id)}
+            <li>
+              <a href="/projects/{encodeURIComponent(meta.key)}/settings/{t.id}" aria-current={tab === t.id ? 'page' : undefined}>
+                <Icon name={t.icon} size={16} />{t.label}
+              </a>
+            </li>
+          {/each}
+        </ul>
+      </nav>
+
+      <div class="content">
+        {#if tab === 'general'}
+          <section class="panel card" aria-labelledby="gen-h">
+            <h2 id="gen-h">Details</h2>
+            <p class="lede">The key {meta.project.key} prefixes every issue number and can't be changed.</p>
+            <form class="form" onsubmit={save} novalidate>
+              <Input label="Name" bind:value={form.name} error={errors.name} maxlength={80} disabled={meta.project.is_archived} />
+              <Textarea label="Description" bind:value={form.description} error={errors.description} optional rows={3} disabled={meta.project.is_archived} />
+              <Select
+                label="Who can see it"
+                bind:value={form.visibility}
+                error={errors.visibility}
+                options={Object.entries(VISIBILITY).map(([value, v]) => ({ value, label: v.label }))}
+                disabled={meta.project.is_archived}
+              />
+              <div class="actions"><Button variant="primary" type="submit" loading={saving} disabled={meta.project.is_archived}>Save changes</Button></div>
+            </form>
+          </section>
+
+          <section class="panel card danger-zone" aria-labelledby="arch-h">
+            <h2 id="arch-h">{meta.project.is_archived ? 'Restore project' : 'Archive project'}</h2>
+            {#if meta.project.is_archived}
+              <p class="lede">This project is archived: its issues are read-only and it's hidden from the sidebar. Restoring makes it editable again.</p>
+              <Button icon="refresh" loading={archiving} onclick={() => setArchived(false)}>Restore project</Button>
+            {:else}
+              <p class="lede">Archiving makes every issue read-only and hides the project from the sidebar. Nothing is deleted, and you can restore it here.</p>
+              <Button variant="danger" icon="archive" onclick={() => (confirmArchive = true)}>Archive project</Button>
+            {/if}
+          </section>
+        {:else if tab === 'members'}
+          <Members {meta} />
+        {:else if tab === 'statuses'}
+          <Statuses {meta} />
+        {:else}
+          <Types {meta} />
+        {/if}
+      </div>
+    </div>
+  {/if}
+</div>
+
+<Dialog bind:open={confirmArchive} title="Archive {meta.project?.name}?" size="sm" description="Its issues become read-only and it leaves the sidebar. You can restore it from these settings.">
+  {#snippet footer()}
+    <Button variant="ghost" onclick={() => (confirmArchive = false)}>Keep it active</Button>
+    <Button variant="danger" loading={archiving} onclick={() => setArchived(true)}>Archive project</Button>
+  {/snippet}
+</Dialog>
+
+<style>
+  .layout {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: var(--space-8);
+    align-items: start;
+  }
+  nav {
+    position: sticky;
+    top: calc(var(--topbar-height) + var(--space-6));
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 2px;
+  }
+  nav a {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2-5);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+    font-weight: var(--weight-medium);
+    text-decoration: none;
+  }
+  nav a:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  nav a[aria-current='page'] {
+    background: var(--surface-3);
+    color: var(--text);
+  }
+  nav a[aria-current='page'] :global(.icon) {
+    color: var(--accent);
+  }
+  .content {
+    display: grid;
+    gap: var(--space-6);
+    min-width: 0;
+  }
+  .content :global(.card) {
+    padding: var(--space-6);
+  }
+  .content :global(.card > h2) {
+    font-size: var(--text-lg);
+  }
+  .content :global(.card > .lede) {
+    color: var(--text-muted);
+    margin: var(--space-1) 0 var(--space-5);
+    max-width: 62ch;
+  }
+  .form {
+    display: grid;
+    gap: var(--space-4);
+  }
+  .actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .danger-zone {
+    border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  }
+  @media (max-width: 900px) {
+    .layout {
+      grid-template-columns: 1fr;
+      gap: var(--space-4);
+    }
+    nav {
+      position: static;
+    }
+    ul {
+      grid-auto-flow: column;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    nav a {
+      white-space: nowrap;
+    }
+  }
+</style>
