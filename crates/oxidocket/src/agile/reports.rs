@@ -690,12 +690,15 @@ pub struct CyclePoint {
     pub id: Uuid,
     pub done_at: DateTime<Utc>,
     pub lead_hours: f64,
-    pub cycle_hours: f64,
+    /// `null` when the issue never was in progress (e.g. straight from
+    /// To Do to Done): it has no cycle time and is left out of `cycle_time`.
+    pub cycle_hours: Option<f64>,
 }
 
 /// Lead time (created → done) and cycle time (work started → done) of the
-/// issues finished in the range. Work starts when an issue first leaves the
-/// `todo` category; done is the last move into `done`.
+/// issues finished in the range. Work starts when an issue first enters an
+/// `in_progress` status (at creation if it was created in one); done is the
+/// last move into `done`. Issues never in progress have no cycle time.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CycleTime {
     pub time_zone: String,
@@ -740,26 +743,28 @@ fn hours(d: TimeDelta) -> f64 {
     round2(d.num_seconds() as f64 / 3600.0)
 }
 
-/// `(done_at, started_at)` of a finished issue, or `None` if it is not done.
-fn finished(i: &IssueTimes) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+/// `(done_at, started_at)` of a finished issue (no start if it was never in
+/// progress), or `None` if it is not done.
+fn finished(i: &IssueTimes) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
     let now = i.status.changes.last().map_or(&i.status.initial, |c| &c.1);
     if !now.done() {
         return None;
     }
     let mut prev = &i.status.initial;
     let mut done_at = None;
-    let mut started = (prev.category != Some(StatusCategory::Todo)).then_some(i.created_at);
+    let in_progress = |s: &StatusVal| s.category == Some(StatusCategory::InProgress);
+    let mut started = in_progress(prev).then_some(i.created_at);
     for (at, s) in &i.status.changes {
         if s.done() && !prev.done() {
             done_at = Some(*at);
         }
-        if started.is_none() && s.category != Some(StatusCategory::Todo) {
+        if started.is_none() && in_progress(s) {
             started = Some(*at);
         }
         prev = s;
     }
     let done_at = done_at.or(i.resolved_at).unwrap_or(i.created_at);
-    Some((done_at, started.unwrap_or(done_at).min(done_at)))
+    Some((done_at, started.map(|s| s.min(done_at))))
 }
 
 pub async fn cycle_time(
@@ -784,13 +789,13 @@ pub async fn cycle_time(
                 id: *id,
                 done_at,
                 lead_hours: hours(done_at - i.created_at),
-                cycle_hours: hours(done_at - started),
+                cycle_hours: started.map(|s| hours(done_at - s)),
             })
         })
         .collect();
     points.sort_by_key(|p| (p.done_at, p.id));
     let lead_time = percentiles(points.iter().map(|p| p.lead_hours).collect());
-    let cycle_time = percentiles(points.iter().map(|p| p.cycle_hours).collect());
+    let cycle_time = percentiles(points.iter().filter_map(|p| p.cycle_hours).collect());
     let issue_count = points.len();
     let points = points.split_off(issue_count.saturating_sub(MAX_SCATTER));
     Ok(CycleTime {
@@ -807,6 +812,58 @@ pub async fn cycle_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(category: StatusCategory) -> StatusVal {
+        StatusVal {
+            id: None,
+            name: format!("{category:?}"),
+            category: Some(category),
+        }
+    }
+
+    fn issue(initial: StatusCategory, changes: &[(i64, StatusCategory)]) -> IssueTimes {
+        let t0 = DateTime::<Utc>::from_timestamp(1_767_225_600, 0).unwrap();
+        IssueTimes {
+            created_at: t0,
+            resolved_at: None,
+            status: Timeline {
+                initial: status(initial),
+                changes: changes
+                    .iter()
+                    .map(|(h, c)| (t0 + Duration::hours(*h), status(*c)))
+                    .collect(),
+            },
+            estimate: Timeline {
+                initial: None,
+                changes: vec![],
+            },
+            sprint: Timeline {
+                initial: None,
+                changes: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn cycle_starts_when_work_starts() {
+        use StatusCategory::{Done, InProgress, Todo};
+        let t0 = DateTime::<Utc>::from_timestamp(1_767_225_600, 0).unwrap();
+        let h = |n| t0 + Duration::hours(n);
+        // To Do → In Progress at 10h → Done at 40h: 30 hours of work.
+        assert_eq!(
+            finished(&issue(Todo, &[(10, InProgress), (40, Done)])),
+            Some((h(40), Some(h(10))))
+        );
+        // Straight from To Do to Done: never in progress, no cycle time.
+        assert_eq!(finished(&issue(Todo, &[(40, Done)])), Some((h(40), None)));
+        // Created in progress: work started at creation.
+        assert_eq!(
+            finished(&issue(InProgress, &[(40, Done)])),
+            Some((h(40), Some(h(0))))
+        );
+        // Not done: not finished.
+        assert_eq!(finished(&issue(Todo, &[(10, InProgress)])), None);
+    }
 
     #[test]
     fn nearest_rank_percentiles() {

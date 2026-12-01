@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -551,6 +551,9 @@ pub struct BoardView {
     /// `false` when the board has an OQL filter that could not be evaluated
     /// (no search engine available): the cards are then unfiltered.
     pub filter_applied: bool,
+    /// The OQL filter matched more issues than a board holds (10,000); the
+    /// first ones in project rank order are shown.
+    pub truncated: bool,
     pub lanes: Vec<Lane>,
     pub columns: Vec<ColumnView>,
     pub lookups: Lookups,
@@ -596,17 +599,16 @@ pub struct Prepared {
     pub filter_applied: bool,
 }
 
-/// Resolve the scope (OQL first, then sprints) of a board for `user_id`.
-/// `conn` serves the rest of the request; `db` is only used to evaluate an
-/// OQL filter (which needs its own connection).
+/// Add the sprint scope to a board's scope (already evaluated with
+/// [`Scope::of_board`], *before* acquiring `conn`: evaluating OQL needs other
+/// connections and search slots, so holding one meanwhile could stall the
+/// pool).
 pub async fn prepare(
-    db: &PgPool,
     conn: &mut PgConnection,
-    user_id: Uuid,
     board: Board,
+    (mut scope, filter_applied): (Scope, bool),
     sprint: Option<Uuid>,
 ) -> ApiResult<Prepared> {
-    let (mut scope, filter_applied) = Scope::of_board(db, user_id, &board).await?;
     let sprints = sprint_scope(conn, &board, sprint).await?;
     scope.sprint_ids = sprints.as_ref().map(|s| s.iter().map(|s| s.id).collect());
     Ok(Prepared {
@@ -726,6 +728,7 @@ pub async fn render(
         sprints,
         filter_applied,
     } = p;
+    let scope_truncated = scope.oql_truncated;
     let kind = board.swimlanes;
     let mapped = board.mapped_status_ids();
     let cell_rows = cells(conn, &scope, &mapped, kind).await?;
@@ -809,6 +812,7 @@ pub async fn render(
         board,
         sprints: sprints.unwrap_or_default(),
         filter_applied,
+        truncated: scope_truncated,
         lanes,
         columns,
         lookups,

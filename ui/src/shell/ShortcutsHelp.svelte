@@ -2,7 +2,7 @@
   // The `?` overlay: every keyboard shortcut, read from the command registry.
   import Dialog from '../components/Dialog.svelte';
   import Kbd from '../components/Kbd.svelte';
-  import { baseCommands } from '../state/commands.js';
+  import { allCommands } from '../state/commands.js';
   import { ui } from '../state/ui.svelte.js';
 
   const extras = [
@@ -13,7 +13,7 @@
 
   const groups = $derived.by(() => {
     const map = new Map();
-    for (const c of [...baseCommands().filter((c) => c.keys), ...extras]) {
+    for (const c of [...allCommands().filter((c) => c.keys), ...extras]) {
       if (!map.has(c.group)) map.set(c.group, []);
       map.get(c.group).push(c);
     }

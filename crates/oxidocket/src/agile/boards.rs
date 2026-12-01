@@ -459,6 +459,14 @@ pub async fn set_columns(
             board.version
         )));
     }
+    if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
+        && let Some(q) = board.filter_oql.as_deref()
+        && let Some(why) = super::filter::inspect_oql(q)
+            .ok()
+            .and_then(|i| i.hard_wip_problem())
+    {
+        return Err(ApiError::conflict(why));
+    }
     let mut errors = FieldErrors::default();
     validate_columns(
         conn,
@@ -494,7 +502,7 @@ pub async fn set_columns(
         events,
         board.project_id,
         "board.updated",
-        json!({ "id": board_id, "fields": ["columns"] }),
+        json!({ "id": board_id, "fields": ["columns"], "actor_id": actor }),
     )
     .await?;
     Ok(after)
@@ -577,12 +585,25 @@ async fn validate_scope(
     filter: Option<&BoardFilter>,
     oql: Option<&str>,
     hide_done: Option<i32>,
-) -> ApiResult<()> {
+) -> ApiResult<super::filter::OqlInfo> {
     if let Some(f) = filter {
         f.validate(conn, errors, project_id).await?;
     }
+    let mut info = super::filter::OqlInfo::unchecked();
     if let Some(q) = oql {
         errors.text("filter_oql", q, 1, super::filter::MAX_OQL);
+        // Compiles, within the cost budget (when search is available).
+        match super::filter::inspect_oql(q) {
+            Ok(i) => info = i,
+            Err(ApiError::Validation(map)) => {
+                for (field, messages) in map {
+                    for m in messages {
+                        errors.add(&field, m);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
     if filter.is_some() && oql.is_some() {
         errors.add("filter_oql", "give either filter or filter_oql, not both");
@@ -590,7 +611,28 @@ async fn validate_scope(
     if hide_done.is_some_and(|d| !(0..=3650).contains(&d)) {
         errors.add("hide_done_after_days", "must be between 0 and 3650");
     }
-    Ok(())
+    Ok(info)
+}
+
+/// Refuse OQL a board with hard limits in `columns` cannot use
+/// (viewer-dependent, on related rows, or over the stricter budget).
+fn refuse_for_hard_wip(
+    errors: &mut FieldErrors,
+    info: &super::filter::OqlInfo,
+    columns: &[Column],
+) {
+    if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
+        && let Some(why) = info.hard_wip_problem()
+    {
+        errors.add("filter_oql", why);
+    }
+}
+
+/// Whether any column has a hard limit (`enforce: hard` with a maximum).
+fn has_hard_limit(columns: impl IntoIterator<Item = (WipEnforce, Option<i32>)>) -> bool {
+    columns
+        .into_iter()
+        .any(|(e, max)| e == WipEnforce::Hard && max.is_some())
 }
 
 async fn check_single_active(
@@ -632,7 +674,7 @@ pub async fn create(
         .unwrap_or((b.kind == BoardKind::Kanban).then_some(DEFAULT_HIDE_DONE_DAYS));
     let manager = b.sprint_manager_role.unwrap_or(ProjectRole::Member);
     check_manager_role(&mut errors, manager);
-    validate_scope(
+    let oql_info = validate_scope(
         conn,
         &mut errors,
         project_id,
@@ -646,6 +688,11 @@ pub async fn create(
         None => default_columns(conn, project_id).await?,
     };
     validate_columns(conn, &mut errors, None, project_id, &mut columns).await?;
+    if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
+        && let Some(why) = oql_info.hard_wip_problem()
+    {
+        errors.add("filter_oql", why);
+    }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM boards WHERE project_id = $1")
         .bind(project_id)
         .fetch_one(&mut *conn)
@@ -724,7 +771,7 @@ pub async fn update(
     let hide_done = c
         .hide_done_after_days
         .unwrap_or(before.hide_done_after_days);
-    validate_scope(
+    let oql_info = validate_scope(
         conn,
         &mut errors,
         before.project_id,
@@ -733,6 +780,7 @@ pub async fn update(
         hide_done,
     )
     .await?;
+    refuse_for_hard_wip(&mut errors, &oql_info, &before.columns);
     let swimlanes = c.swimlanes.unwrap_or(before.swimlanes);
     let ordering = c.ordering.unwrap_or(before.ordering);
     let parallel = c
@@ -803,7 +851,7 @@ pub async fn update(
         events,
         before.project_id,
         "board.updated",
-        json!({ "id": board_id, "fields": fields }),
+        json!({ "id": board_id, "fields": fields, "actor_id": actor }),
     )
     .await?;
     get(conn, board_id).await

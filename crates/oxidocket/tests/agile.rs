@@ -750,6 +750,90 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
 // -------------------------------------------------------------------- moves
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn events_sharing_an_id_are_one_event_re_addressed(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "MVA").await;
+    let created = issue(&app, &t.member, "MVA", "a").await;
+    let board = kanban(&app, &t).await;
+    let project = format!("project:{}", t.id());
+    let issue_topic = format!("issue:{}", created["id"].as_str().unwrap());
+    let mut rx = app.state.events.subscribe();
+    drain(&app, &mut rx, &project).await;
+
+    // A mix of changes that publish on both the issue and project topics.
+    app.patch("/api/v1/issues/MVA-1")
+        .token(&t.member)
+        .json(json!({ "priority": "high" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post("/api/v1/issues/MVA-1/comments")
+        .token(&t.member)
+        .json(json!({ "body": "hi" }))
+        .send()
+        .await
+        .assert_status(201);
+    mv(
+        &app,
+        &t.member,
+        &board,
+        json!({ "issue": "MVA-1", "to_column": col(&board, "In Progress") }),
+    )
+    .await
+    .assert_status(200);
+
+    // Everything up to a marker on the project topic, on any topic.
+    let marker = Event::new(&project, "test.marker", json!({ "n": Uuid::now_v7() }));
+    app.state
+        .events
+        .publish(app.db(), &marker)
+        .await
+        .expect("marker");
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out")
+            .expect("channel");
+        if ev.kind == marker.kind {
+            break;
+        }
+        seen.push(ev);
+    }
+    // The invariant: the same id means the same event (kind and data), only
+    // addressed to another topic.
+    for a in &seen {
+        for b in &seen {
+            if a.id.is_some() && a.id == b.id {
+                assert_eq!(a.kind, b.kind, "{a:?} vs {b:?}");
+                assert_eq!(a.data, b.data, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    // A board move reaches both topics as board.card_moved, saying who moved it.
+    let on_project = seen
+        .iter()
+        .find(|e| e.topic == project && e.kind == "board.card_moved")
+        .expect("board.card_moved on the project topic");
+    let on_issue = seen
+        .iter()
+        .find(|e| e.topic == issue_topic && e.kind == "board.card_moved")
+        .expect("board.card_moved on the issue topic");
+    assert!(on_project.id.is_some());
+    assert_eq!(on_issue.id, on_project.id);
+    assert_eq!(on_issue.data["actor_id"], t.member.id.to_string());
+    assert_eq!(on_issue.data["fields"], json!(["status"]));
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e.kind == "issue.updated" && e.id == on_project.id),
+        "no separate issue.updated for the move"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
@@ -1154,16 +1238,6 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
     .await;
     res.assert_status(409);
     assert_eq!(res.json["wip"]["board_id"], id(&other));
-    // An admin override on `board` covers `board` only: K2's limit still holds.
-    let res = mv(
-        &app,
-        &t.admin,
-        &board,
-        json!({ "issue": "WIP-4", "to_column": col(&board, "Done"), "override": true }),
-    )
-    .await;
-    res.assert_status(409);
-    assert_eq!(res.json["wip"]["board_id"], id(&other));
     assert_eq!(res.json["wip"]["can_override"], false);
     // The override audit names the board, column and limit it exceeded.
     let data: Value = sqlx::query_scalar(
@@ -1177,6 +1251,33 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
     assert_eq!(exceeded["column_id"], to);
     assert_eq!(exceeded["column"], "In Progress");
     assert_eq!(exceeded["max_wip"], 1);
+    // A project admin may override another board's hard limit too: it is
+    // offered (naming that board) and, when used, audited against it.
+    let res = mv(
+        &app,
+        &t.admin,
+        &board,
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done") }),
+    )
+    .await;
+    res.assert_status(409);
+    assert_eq!(res.json["wip"]["board_id"], id(&other));
+    assert_eq!(res.json["wip"]["can_override"], true);
+    mv(
+        &app,
+        &t.admin,
+        &board,
+        json!({ "issue": "WIP-4", "to_column": col(&board, "Done"), "override": true }),
+    )
+    .await
+    .assert_status(200);
+    let data: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'board.wip_override' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(data["exceeded"][0]["board_id"], id(&other));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -2292,7 +2393,8 @@ async fn reports_match_hand_computed_fixtures(pool: PgPool) {
         "from",
     );
 
-    // Cycle/lead time (hours). Lead: A 135, B 179, D 204. Cycle: A 29, B 0, D 0.
+    // Cycle/lead time (hours). Lead: A 135, B 179, D 204. Cycle: A 29; B and
+    // D went straight from To Do to Done, so they have no cycle time.
     let res = app
         .get(&format!(
             "/api/v1/boards/{board_id}/cycle-time?from=2026-01-01&to=2026-01-10"
@@ -2320,9 +2422,18 @@ async fn reports_match_hand_computed_fixtures(pool: PgPool) {
             cycle["p75"].as_f64(),
             cycle["mean"].as_f64()
         ),
-        (Some(0.0), Some(29.0), Some(9.67))
+        (Some(29.0), Some(29.0), Some(29.0))
     );
+    assert_eq!(cycle["count"], 1);
     assert_eq!(res.json["issues"][0]["id"], a.to_string());
+    assert_eq!(res.json["issues"][0]["cycle_hours"], 29.0);
+    let skipped: Vec<_> = res.json["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["cycle_hours"].is_null())
+        .collect();
+    assert_eq!(skipped.len(), 2);
     // Outside the range: nothing.
     let res = app
         .get(&format!(
@@ -2865,6 +2976,14 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
     drain(&app, &mut rx, &topic).await;
+    // A column change says who made it (editors name them in a conflict).
+    put("*").await.assert_status(200);
+    let events = drain(&app, &mut rx, &topic).await;
+    let saved = events
+        .iter()
+        .find(|e| e.kind == "board.updated")
+        .expect("board.updated");
+    assert_eq!(saved.data["actor_id"], t.admin.id.to_string());
     let review = status_id(&app, &t.admin, "VER", "In Review").await;
     app.delete(&format!("/api/v1/projects/VER/statuses/{review}"))
         .token(&t.admin)
@@ -2883,7 +3002,7 @@ async fn column_layout_uses_if_match_and_status_deletes_announce_changes(pool: P
         .token(&t.admin)
         .send()
         .await;
-    assert_eq!(after.json["version"], 5);
+    assert_eq!(after.json["version"], 6);
     assert_eq!(after.json["columns"][2]["status_ids"], json!([]));
 }
 

@@ -1,6 +1,7 @@
 <script>
   import Icon from '../../components/Icon.svelte';
   import { theme, setTheme, THEME_META } from '../../state/theme.svelte.js';
+  import { savePrefs, session } from '../../state/session.svelte.js';
 
   const DESCRIPTIONS = {
     dark: 'The default. Easy on the eyes, and light attracts bugs.',
@@ -52,6 +53,15 @@
       </label>
     {/each}
   </div>
+</section>
+
+<section class="panel card" aria-labelledby="images-title">
+  <h2 id="images-title">Images in issues</h2>
+  <p class="lede">Pictures in descriptions and comments are often hosted on other sites. Loading them tells those sites your IP address and when you read the issue, so they show as links unless you choose otherwise.</p>
+  <label class="toggle">
+    <input type="checkbox" checked={session.prefs.remote_images === true} onchange={(e) => savePrefs({ remote_images: e.currentTarget.checked })} />
+    Load images from other sites
+  </label>
 </section>
 
 <style>
@@ -196,5 +206,16 @@
     padding: 0 var(--space-1) var(--space-1);
     font-size: var(--text-sm);
     color: var(--text-muted);
+  }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    cursor: pointer;
+  }
+  .toggle input {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent-solid);
   }
 </style>

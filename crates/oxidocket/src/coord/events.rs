@@ -39,7 +39,13 @@ impl Event {
         }
     }
 
-    /// The same change (same `id`) addressed to another topic.
+    /// The same event addressed to another topic.
+    ///
+    /// Invariant: events that share an `id` are one event, identical in
+    /// `kind` and `data`, differing only in `topic`. Clients rely on it to
+    /// handle a change once when they follow several topics (they dedupe on
+    /// `id`), so never build a different event with a reused id; publish a
+    /// new [`Event::new`] instead.
     #[must_use]
     pub fn on_topic(&self, topic: impl Into<String>) -> Self {
         Self {

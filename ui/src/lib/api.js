@@ -65,9 +65,36 @@ export class ApiError extends Error {
 }
 
 let unauthorized = null;
+let beforeWrite = null;
+
+/**
+ * Register a check run before every write (anything but GET). Returning a
+ * message refuses the write: e.g. while another tab has switched accounts,
+ * nothing is sent as the wrong person. Calls with `auth: false` (sign-in,
+ * sign-out) always go through.
+ * The check may return a promise: the write then waits for it.
+ * @param {(() => string|null|Promise<string|null>) | null} check
+ */
+export function onBeforeWrite(check) {
+  beforeWrite = check;
+}
 /** Register a handler for 401s on authenticated calls (session expired). */
 export function onUnauthorized(handler) {
   unauthorized = handler;
+}
+
+// The user this page shows. Sent on writes so the server refuses them (409
+// `identity_changed`) if this browser's session now belongs to someone
+// else (another tab or an SSO login switched accounts).
+let displayedUser = null;
+let identityChanged = null;
+/** @param {string|null} id the signed-in user this page shows */
+export function setDisplayedUser(id) {
+  displayedUser = id;
+}
+/** Register a handler for writes refused because the account changed (409 `identity_changed`). */
+export function onIdentityChanged(handler) {
+  identityChanged = handler;
 }
 
 let maintenanceHandler = null;
@@ -117,15 +144,26 @@ async function doFetch(path, init) {
  * @param {any} [body]
  * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean }} [opts]
  *   `auth: false` marks calls where a 401 is an expected answer (login).
- *   `full: true` resolves to `{ data, etag, headers }` instead of the body.
+ *   `full: true` resolves to `{ data, etag, headers }` instead of the body
+ *   (`{ data: null, notModified: true, etag }` for a 304).
  */
 async function request(method, path, body, opts = {}) {
-  const res = await doFetch(path, buildInit(method, body, undefined, opts));
+  const refusal = method !== 'GET' && opts.auth !== false ? await beforeWrite?.() : null;
+  if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
+  const write = method !== 'GET' && opts.auth !== false;
+  const headers = write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
+  const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
+  // A conditional read (`If-None-Match`) whose answer hasn't changed.
+  if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
   const data = await readBody(res);
   if (!res.ok) {
     if (res.status === 401 && opts.auth !== false) unauthorized?.();
     const err = new ApiError(res.status, typeof data === 'object' && data ? data : { detail: data }, res.headers);
     if (err.maintenance) maintenanceHandler?.(err);
+    if (res.status === 409 && err.problem?.type === 'identity_changed') {
+      err.identityChanged = true;
+      identityChanged?.(err);
+    }
     throw err;
   }
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;

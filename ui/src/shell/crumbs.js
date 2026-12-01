@@ -15,6 +15,21 @@ export function crumbsFor(nav, page = {}) {
   switch (name) {
     case 'project':
       return [{ label: 'Projects', href: '/projects' }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+    case 'issue': {
+      const project = (key ?? '').split('-')[0].toUpperCase();
+      return [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href: `/projects/${encodeURIComponent(project)}`, mono: !page.project }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+    }
+    case 'projectSettings':
+      return [{ label: 'Projects', href: '/projects' }, { label: page.title || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.title }, { label: 'Settings' }];
+    case 'board': {
+      const project = { label: page.project || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.project };
+      const head = [{ label: 'Projects', href: '/projects' }, project];
+      const board = nav.params.board;
+      if (!board) return [...head, { label: 'Boards' }];
+      const tabLabel = { backlog: 'Backlog', reports: 'Reports', settings: 'Settings' }[tab ?? ''];
+      const name = page.title || 'Board';
+      return tabLabel ? [...head, { label: name, href: `/projects/${encodeURIComponent(key ?? '')}/boards/${board}` }, { label: tabLabel }] : [...head, { label: name }];
+    }
     case 'settings':
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
     case 'explorer':

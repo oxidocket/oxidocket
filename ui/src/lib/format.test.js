@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { describeAgent, hueFor, initials, isSafeUrl, relativeTime, safeColor } from './format.js';
+import { describeAgent, formatCount, formatPoints, hueFor, initials, isSafeUrl, relativeTime, safeColor } from './format.js';
+
+describe('numbers', () => {
+  it('groups counts and trims points to one decimal', () => {
+    expect(formatCount(20345)).toBe('20,345');
+    expect(formatCount(0)).toBe('0');
+    expect(formatPoints(12)).toBe('12');
+    expect(formatPoints(12.25)).toBe('12.3');
+    expect(formatPoints(null)).toBe('0');
+  });
+});
 
 describe('isSafeUrl', () => {
   it('accepts https and same-origin paths', () => {

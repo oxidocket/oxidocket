@@ -43,6 +43,7 @@ pub enum Param {
     Timestamp(DateTime<Utc>),
     Date(NaiveDate),
     UuidArray(Vec<Uuid>),
+    TextArray(Vec<String>),
 }
 
 impl Param {
@@ -50,6 +51,7 @@ impl Param {
         match self {
             Self::Uuid(_) => "uuid",
             Self::UuidArray(_) => "uuid[]",
+            Self::TextArray(_) => "text[]",
             Self::Text(_) => "text",
             Self::Int(_) => "int8",
             Self::Float(_) => "float8",
@@ -138,6 +140,40 @@ pub struct Plan {
     pub warnings: Vec<OqlError>,
     /// The query's cost (at most [`MAX_COST`]).
     pub cost: u32,
+    /// Fields used whose values live in related rows (see
+    /// `Field::depends_on_related_rows`), in order of first use.
+    pub related_fields: Vec<&'static str>,
+    /// Projects, statuses and issue types named in the query (not ids, not
+    /// `~`): checked against the caller's projects by `search::names`.
+    pub names: Vec<NameRef>,
+}
+
+/// What a name in a query refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    Project,
+    Status,
+    IssueType,
+}
+
+impl NameKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Status => "status",
+            Self::IssueType => "type",
+        }
+    }
+}
+
+/// A name as written in the query, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRef {
+    pub kind: NameKind,
+    pub value: String,
+    /// Character offset and length of the value in the query.
+    pub position: usize,
+    pub length: usize,
 }
 
 /// Default when a query has no `ORDER BY`: newest first.
@@ -149,6 +185,8 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         sql,
         cost: 0,
         warnings: Vec::new(),
+        related_fields: Vec::new(),
+        names: Vec::new(),
     };
     let predicate = q.filter.as_ref().map(|e| c.expr(e)).transpose()?;
     let (order, order_id) = if q.order.is_empty() {
@@ -163,6 +201,8 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         order_id,
         warnings: c.warnings,
         cost: c.cost,
+        related_fields: c.related_fields,
+        names: c.names,
     })
 }
 
@@ -210,7 +250,6 @@ const JQL_FIELDS: &[(&str, &str)] = &[
         "resolution",
         "use `resolved IS EMPTY` for unresolved issues, or `resolved IS NOT EMPTY`",
     ),
-    ("sprint", "sprints are not available on this server yet"),
     ("fixversion", "versions are not supported yet"),
     ("affectedversion", "versions are not supported yet"),
     (
@@ -240,6 +279,8 @@ struct Compiler<'a> {
     sql: &'a mut Sql,
     cost: u32,
     warnings: Vec<OqlError>,
+    related_fields: Vec<&'static str>,
+    names: Vec<NameRef>,
 }
 
 /// What a predicate costs, roughly in milliseconds of database time on
@@ -344,6 +385,9 @@ impl Compiler<'_> {
             }
         }
         let field = fields::find(&c.field.value).ok_or_else(|| unknown_field(&c.field))?;
+        if field.depends_on_related_rows() && !self.related_fields.contains(&field.name) {
+            self.related_fields.push(field.name);
+        }
         if !field.filterable() {
             return Err(field_error(
                 &c.field,
@@ -434,7 +478,7 @@ impl Compiler<'_> {
                 ))
             }
             Kind::Project => self.named(
-                field,
+                (field, NameKind::Project),
                 op,
                 v,
                 "i.project_id",
@@ -445,12 +489,22 @@ impl Compiler<'_> {
                     format!("(p.key = {key} OR lower(p.name) = lower({name}))")
                 },
             ),
-            Kind::Status => self.named(field, op, v, "i.status_id", &["s.name"], |sql, text| {
-                format!("lower(s.name) = lower({})", sql.bind_text(text))
-            }),
-            Kind::IssueType => self.named(field, op, v, "i.type_id", &["t.name"], |sql, text| {
-                format!("lower(t.name) = lower({})", sql.bind_text(text))
-            }),
+            Kind::Status => self.named(
+                (field, NameKind::Status),
+                op,
+                v,
+                "i.status_id",
+                &["s.name"],
+                |sql, text| format!("lower(s.name) = lower({})", sql.bind_text(text)),
+            ),
+            Kind::IssueType => self.named(
+                (field, NameKind::IssueType),
+                op,
+                v,
+                "i.type_id",
+                &["t.name"],
+                |sql, text| format!("lower(t.name) = lower({})", sql.bind_text(text)),
+            ),
             Kind::Category => {
                 let category = choice(field, v, CATEGORIES)?;
                 Ok(format!(
@@ -633,7 +687,7 @@ impl Compiler<'_> {
     /// Fields matched by name or id, with `~` searching the given columns.
     fn named(
         &mut self,
-        field: &Field,
+        (field, kind): (&Field, NameKind),
         op: Op,
         v: &Value,
         id_column: &str,
@@ -654,6 +708,12 @@ impl Compiler<'_> {
         if let Ok(id) = Uuid::try_parse(&text) {
             return Ok(format!("{id_column} = {}", self.sql.bind(Param::Uuid(id))));
         }
+        self.names.push(NameRef {
+            kind,
+            value: text.clone(),
+            position: v.start,
+            length: v.end - v.start,
+        });
         Ok(by_name(self.sql, text))
     }
 
@@ -794,17 +854,40 @@ impl Compiler<'_> {
             if !args.is_empty() {
                 return Err(value_error(v, format!("{}() takes no arguments", f.name)));
             }
-            return Ok(format!("({})", f.sql.replace("{user}", USER)));
+            return Ok(ext_related(e, &f.condition.replace("{user}", USER)));
         }
         let text = literal(field, v)?;
         Ok(if let Ok(id) = Uuid::try_parse(&text) {
             let id = self.sql.bind(Param::Uuid(id));
-            format!("({})", e.by_id.replace("{id}", &id))
+            ext_related(e, &e.by_id.replace("{id}", &id))
         } else {
             let name = self.sql.bind_text(text);
-            format!("({})", e.by_name.replace("{name}", &name))
+            ext_related(e, &e.by_name.replace("{name}", &name))
         })
     }
+}
+
+/// A contributed field's rows meeting `condition` exist for issue `i`.
+/// Generated here, never by the contributor: rows are restricted to the
+/// visible projects first, and their content is only tested inside the
+/// CASE that checks the project (see `ext` and `guard::visible_first`).
+fn ext_related(e: &ExtField, condition: &str) -> String {
+    let exists = e
+        .sources
+        .iter()
+        .map(|s| {
+            format!(
+                "EXISTS (SELECT 1 FROM {from} WHERE {link} AND {project} = ANY({VISIBLE_PROJECTS})
+                   AND CASE WHEN {project} = ANY({VISIBLE_PROJECTS})
+                            THEN ({filter}) AND ({condition}) ELSE false END)",
+                from = s.from,
+                link = s.link,
+                project = s.project,
+                filter = s.filter,
+            )
+        })
+        .collect();
+    join(exists, " OR ")
 }
 
 /// `field IS EMPTY`.
@@ -823,7 +906,7 @@ fn empty_sql(field: &Field) -> String {
             columns.iter().map(|c| format!("{c} = ''")).collect(),
             " AND ",
         ),
-        Kind::Ext(e) => format!("({})", e.empty),
+        Kind::Ext(e) => format!("(NOT {})", ext_related(e, e.empty)),
         // Never reached: these fields are not nullable.
         Kind::Project
         | Kind::Key
@@ -851,6 +934,22 @@ fn misplaced_call(field: &Field, v: &Value, name: &str) -> OqlError {
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
     {
         return value_error(v, *message);
+    }
+    if let Some(owner) = fields::all().find(|f| match f.kind {
+        Kind::Ext(e) => e
+            .functions
+            .iter()
+            .any(|x| x.name.eq_ignore_ascii_case(name)),
+        _ => false,
+    }) {
+        return value_error(
+            v,
+            format!(
+                "{name}() can only be used with `{}`, not `{}`",
+                owner.name, field.name
+            ),
+        )
+        .hint(format!("e.g. {} IN {name}()", owner.name));
     }
     match fields::find_function(name) {
         Some(f) => value_error(
@@ -1028,7 +1127,7 @@ mod tests {
         let e = err("status = me()");
         assert!(e.message.contains("cannot be used with `status`"));
         let e = err("created = currentSprint()");
-        assert!(e.message.contains("sprints"));
+        assert!(e.message.contains("only be used with `sprint`"), "{e:?}");
         let e = err("ORDER BY label");
         assert!(e.hint.unwrap().contains("sortable fields"));
         let e = err("rank = 1");
@@ -1199,7 +1298,7 @@ mod tests {
         let e = err("resolution = Unresolved");
         assert!(e.hint.unwrap().contains("resolved IS EMPTY"));
         for f in [
-            "openSprints()",
+            "membersOf(devs)",
             "standardIssueTypes()",
             "linkedIssues(OXI-1)",
         ] {
@@ -1262,22 +1361,29 @@ mod tests {
     }
 
     #[test]
-    fn contributed_fields_compile_with_bound_placeholders() {
-        use super::super::ext::ExtFunction;
+    fn contributed_fields_compile_with_bound_placeholders_and_the_guard() {
+        use super::super::ext::{ExtFunction, ExtSource};
         static SPRINT: Field = Field {
             name: "sprint",
             aliases: &[],
             doc: "",
             kind: Kind::Ext(&ExtField {
-                by_id: "EXISTS (SELECT 1 FROM sprint_issues si WHERE si.issue_id = i.id AND si.sprint_id = {id})",
-                by_name: "EXISTS (SELECT 1 FROM sprints sp WHERE lower(sp.name) = lower({name}))",
-                empty: "NOT EXISTS (SELECT 1 FROM sprint_issues si WHERE si.issue_id = i.id)",
+                sources: &[ExtSource {
+                    from: "sprint_issues si JOIN sprints sp ON sp.id = si.sprint_id",
+                    link: "si.issue_id = i.id",
+                    project: "si.project_id",
+                    filter: "true",
+                }],
+                by_id: "sp.id = {id}",
+                by_name: "lower(sp.name) = lower({name})",
+                empty: "true",
                 functions: &[ExtFunction {
                     name: "currentSprint",
                     doc: "",
-                    sql: "EXISTS (SELECT 1 FROM sprints sp WHERE sp.state = 'active' AND sp.owner = {user})",
+                    condition: "sp.state = 'active' AND sp.owner = {user}",
                 }],
                 suggest: None,
+                related_rows: true,
             }),
             nullable: true,
             sort: &[],
@@ -1299,6 +1405,8 @@ mod tests {
             sql: &mut sql,
             cost: 0,
             warnings: Vec::new(),
+            related_fields: Vec::new(),
+            names: Vec::new(),
         };
         let by_fn = c
             .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))
@@ -1311,7 +1419,19 @@ mod tests {
         let by_id = c
             .predicate(&SPRINT, Op::Eq, &value(&format!("x = {}", Uuid::nil())))
             .expect("id");
-        assert!(by_id.contains("si.sprint_id = $3::uuid"), "{by_id}");
+        assert!(by_id.contains("sp.id = $3::uuid"), "{by_id}");
+        // The search, not the contributor, restricts related rows to visible
+        // projects and tests their content only inside the CASE guard.
+        for generated in [&by_fn, &by_name, &by_id] {
+            let guard = format!("CASE WHEN si.project_id = ANY({VISIBLE_PROJECTS})");
+            let at = generated.find(&guard).expect("guard");
+            assert!(generated.contains(&format!("si.project_id = ANY({VISIBLE_PROJECTS})")));
+            for content in ["sp.state", "lower(sp.name)", "sp.id = $"] {
+                if let Some(pos) = generated.find(content) {
+                    assert!(at < pos, "{content} before the guard: {generated}");
+                }
+            }
+        }
         assert!(empty_sql(&SPRINT).starts_with("(NOT EXISTS"));
         let e = c
             .predicate(&SPRINT, Op::Eq, &value("x = me()"))
