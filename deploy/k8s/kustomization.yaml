@@ -1,0 +1,31 @@
+# Plain-manifest install for clusters without Helm:
+#
+#   kubectl create namespace oxidocket
+#   kubectl -n oxidocket create secret generic oxidocket \
+#     --from-literal=database-url='postgres://USER:PASS@HOST:5432/oxidocket' \
+#     --from-literal=secret-key="$(openssl rand -hex 32)" \
+#     --from-literal=bootstrap-admin-password='change-me-please'
+#   kubectl apply -k deploy/k8s -n oxidocket
+#
+# oxidocket.yaml is generated from the Helm chart; customise it here with
+# kustomize patches rather than editing it. See docs/deploy.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - oxidocket.yaml
+
+# namespace: oxidocket
+
+images:
+  - name: ghcr.io/oxidocket/oxidocket
+    newTag: "0.1.0"
+    # digest: sha256:...
+
+patches:
+  # The externally visible URL (SSO callbacks, links, Secure cookies).
+  - target: {kind: Deployment, name: oxidocket}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: OXIDOCKET_PUBLIC_URL, value: "https://oxidocket.example.com"}

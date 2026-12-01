@@ -1,0 +1,237 @@
+# OxiDocket Helm chart values. Every key is validated by values.schema.json.
+# Production checklist: set config.publicUrl, provide secrets.existingSecret
+# (or secrets.databaseUrl), enable ingress, and keep postgresql.enabled=false.
+
+# -- Number of pods when autoscaling is disabled. Pods are stateless.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/oxidocket/oxidocket
+  # -- Defaults to the chart's appVersion.
+  tag: ""
+  # -- Optional immutable digest (sha256:...). Wins over tag when set.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Non-secret application settings (become OXIDOCKET_* env vars; see docs/operations.md).
+config:
+  # -- Externally visible base URL, e.g. https://oxidocket.example.com.
+  # Used for SSO callbacks and links; https:// turns on Secure cookies.
+  publicUrl: ""
+  # -- json (recommended) or pretty.
+  logFormat: json
+  # -- RUST_LOG filter, e.g. "info,oxidocket=debug". Empty uses the built-in default.
+  logLevel: ""
+  # -- Background job workers per pod.
+  workers: 4
+  # -- Database connections per pod. Keep maxReplicas x this below Postgres max_connections.
+  dbMaxConnections: 20
+  # -- Session lifetime in hours (default 14 days).
+  sessionTtlHours: 336
+
+# -- Extra environment variables for the app and migration containers.
+extraEnv: []
+# - name: OXIDOCKET_SOMETHING
+#   value: "x"
+
+# -- Extra envFrom sources (ConfigMaps/Secrets) for the app and migration containers.
+extraEnvFrom: []
+
+secrets:
+  # -- Name of a Secret you manage (recommended for production, e.g. via
+  # External Secrets or Sealed Secrets). It must contain the `database-url`
+  # key; the other keys are optional. When set, the chart creates no Secret.
+  existingSecret: ""
+  # -- Key names inside the Secret.
+  keys:
+    databaseUrl: database-url
+    secretKey: secret-key
+    bootstrapAdminPassword: bootstrap-admin-password
+    redisUrl: redis-url
+    metricsToken: metrics-token
+  # -- Used only when existingSecret is empty: postgres://user:pass@host:5432/db
+  databaseUrl: ""
+  # -- OXIDOCKET_SECRET_KEY. Empty generates a random key that is kept across upgrades.
+  secretKey: ""
+  # -- Creates an `admin` account on first start when the database has no users.
+  bootstrapAdminPassword: ""
+
+migrations:
+  # -- `job`: a pre-install/pre-upgrade hook Job runs `oxidocket migrate` and
+  # pods start with OXIDOCKET_SKIP_MIGRATIONS=1. `app`: every pod migrates on
+  # start (serialized by an advisory lock). Forced to `app` when the bundled
+  # postgresql is enabled, because hooks run before the database exists.
+  mode: job
+  job:
+    backoffLimit: 3
+    activeDeadlineSeconds: 900
+    ttlSecondsAfterFinished: 86400
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 256Mi}
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  # -- e.g. cert-manager.io/cluster-issuer: letsencrypt. The app streams
+  # live updates over SSE, so raise proxy read timeouts if your controller needs it.
+  annotations: {}
+  hosts:
+    - host: oxidocket.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  # - secretName: oxidocket-tls
+  #   hosts: [oxidocket.example.com]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  # -- Optional; null disables the memory target.
+  targetMemoryUtilizationPercentage: null
+  # -- Optional HPA scaling behavior (autoscaling/v2).
+  behavior: {}
+
+podDisruptionBudget:
+  enabled: true
+  # -- maxUnavailable (not minAvailable) so a single replica never blocks node drains.
+  maxUnavailable: 1
+
+topologySpread:
+  # -- Spread pods across zones and nodes (best effort).
+  enabled: true
+  maxSkew: 1
+  whenUnsatisfiable: ScheduleAnyway
+
+# -- Seconds Kubernetes waits after SIGTERM. Must exceed preStopSleepSeconds
+# plus the time in-flight requests need to finish.
+terminationGracePeriodSeconds: 45
+# -- Keep serving while load balancers notice the pod is going away.
+preStopSleepSeconds: 10
+
+probes:
+  startup:
+    periodSeconds: 2
+    timeoutSeconds: 3
+    # -- 2s x 90 = 3 minutes for migrations (mode=app) and warm-up.
+    failureThreshold: 90
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: ["ALL"]
+
+serviceAccount:
+  create: true
+  # -- Defaults to the release fullname.
+  name: ""
+  annotations: {}
+  # -- OxiDocket never talks to the Kubernetes API.
+  automountToken: false
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+metrics:
+  # -- Serve Prometheus /metrics on a separate port (never via the Service's http port or Ingress).
+  enabled: true
+  port: 9090
+  # -- Optional bearer token required for scrapes (stored in the Secret as metrics-token).
+  token: ""
+  # -- Adds prometheus.io/* scrape annotations to the pods.
+  podAnnotations: true
+  serviceMonitor:
+    # -- Create a prometheus-operator ServiceMonitor.
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+networkPolicy:
+  enabled: true
+  ingress:
+    # -- Who may reach the http port. Empty = anyone (the Ingress controller
+    # needs it). Example: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}}]
+    from: []
+    # -- Who may scrape the metrics port. Default: any pod in the cluster.
+    metricsFrom:
+      - namespaceSelector: {}
+  egress:
+    # -- Restrict outbound traffic. Off by default because SSO (OIDC/SAML/LDAP),
+    # webhooks and external databases need destinations only you know.
+    restrict: false
+    # -- When restrict=true: TCP ports allowed to any destination
+    # (PostgreSQL, Redis, HTTPS for OIDC/SAML/webhooks, LDAP, LDAPS).
+    allowedPorts: [5432, 6379, 443, 389, 636]
+    # -- Extra raw egress rules.
+    extra: []
+
+# Bundled PostgreSQL: FOR EVALUATION ONLY. A single pod, no backups, no HA,
+# no tuning. Production must use a managed or operator-run PostgreSQL 17
+# (CloudNativePG, Crunchy, RDS, Cloud SQL, ...) via secrets.existingSecret.
+postgresql:
+  enabled: false
+  image: docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+  database: oxidocket
+  username: oxidocket
+  # -- Empty generates a random password that is kept across upgrades.
+  password: ""
+  persistence:
+    size: 8Gi
+    # -- Empty uses the cluster default StorageClass.
+    storageClass: ""
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+
+# Redis is optional: OxiDocket coordinates through PostgreSQL by default.
+redis:
+  # -- Bundled single-pod Redis (evaluation only, no persistence).
+  enabled: false
+  # -- External Redis URL (stored in the Secret). Ignored when redis.enabled.
+  url: ""
+  image: docker.io/library/redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}

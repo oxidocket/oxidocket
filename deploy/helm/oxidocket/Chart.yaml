@@ -1,0 +1,18 @@
+apiVersion: v2
+name: oxidocket
+description: OxiDocket, open-source API-first project management. Stateless pods on PostgreSQL.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/oxidocket/oxidocket
+sources:
+  - https://github.com/oxidocket/oxidocket
+icon: https://raw.githubusercontent.com/oxidocket/oxidocket/main/ui/public/logo.svg
+keywords:
+  - project-management
+  - issue-tracker
+  - agile
+  - kanban
+annotations:
+  artifacthub.io/license: AGPL-3.0-or-later
