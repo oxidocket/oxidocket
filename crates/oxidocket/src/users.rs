@@ -452,6 +452,24 @@ pub async fn revoke_all_tokens<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> Ap
     .rows_affected())
 }
 
+/// Tell open event streams of `user_id` to re-validate their credential now
+/// (`token.revoked` or `session.revoked` on the `user:<id>` topic; delivered
+/// on commit).
+pub async fn announce_revocation(
+    conn: &mut sqlx::PgConnection,
+    events: &crate::coord::events::Events,
+    user_id: Uuid,
+    kind: &str,
+) -> ApiResult<()> {
+    let event = crate::coord::events::Event::new(
+        format!("user:{user_id}"),
+        kind,
+        serde_json::json!({ "user_id": user_id }),
+    );
+    events.publish(&mut *conn, &event).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

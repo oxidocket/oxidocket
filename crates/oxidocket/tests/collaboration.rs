@@ -449,3 +449,32 @@ async fn mutual_blocks_and_watching_archived_projects_are_refused(pool: PgPool) 
         .await
         .assert_status(204);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn concurrent_opposite_blocks_links_cannot_both_win(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "RAC").await;
+    for n in 0..20 {
+        issue(&app, &t.member, "RAC", &format!("i{n}")).await;
+    }
+    for pair in 0..10 {
+        let (a, b) = (
+            format!("RAC-{}", pair * 2 + 1),
+            format!("RAC-{}", pair * 2 + 2),
+        );
+        let one = app
+            .post(&format!("/api/v1/issues/{a}/links"))
+            .token(&t.member)
+            .json(json!({ "kind": "blocks", "issue": b }))
+            .send();
+        let two = app
+            .post(&format!("/api/v1/issues/{b}/links"))
+            .token(&t.member)
+            .json(json!({ "kind": "blocks", "issue": a }))
+            .send();
+        let (one, two) = tokio::join!(one, two);
+        let mut codes = [one.status.as_u16(), two.status.as_u16()];
+        codes.sort_unstable();
+        assert_eq!(codes, [201, 409], "pair {pair}");
+    }
+}

@@ -120,11 +120,13 @@ impl Credential {
 }
 
 /// Events that can change who may see what: re-check access at once.
-const ACCESS_EVENTS: [&str; 4] = [
+const ACCESS_EVENTS: [&str; 6] = [
     "member.removed",
     "member.updated",
     "project.updated",
     "issue.deleted",
+    "token.revoked",
+    "session.revoked",
 ];
 
 async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) -> ApiResult<()> {
@@ -151,6 +153,9 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
 
 struct Subscription {
     rx: broadcast::Receiver<Event>,
+    /// `project:<id>` of every followed project and of every followed issue's
+    /// project: their access changes (e.g. going private) re-check at once.
+    watched_projects: HashSet<String>,
     /// Ends the stream on SIGTERM, so open streams do not hold up graceful
     /// shutdown (clients reconnect to another pod).
     shutdown: Shutdown,
@@ -168,7 +173,9 @@ impl Subscription {
     /// of this user anywhere, or an access-relevant change on a followed topic.)
     fn affects_access(&self, ev: &Event) -> bool {
         ACCESS_EVENTS.contains(&ev.kind.as_str())
-            && (self.topics.contains(&ev.topic)
+            && (self.watched_projects.contains(&ev.topic)
+                || self.topics.contains(&ev.topic)
+                || ev.topic == format!("user:{}", self.user.id)
                 || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
     }
 
@@ -255,12 +262,27 @@ async fn stream_events(
     // Subscribe before replying so nothing published after `ready` is missed.
     let rx = state.events.subscribe();
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| format!("{k}:{id}")).collect();
+    let issue_ids: Vec<Uuid> = parsed
+        .iter()
+        .filter(|(k, _)| k == "issue")
+        .map(|(_, id)| *id)
+        .collect();
+    let mut watched_projects: HashSet<String> =
+        sqlx::query_scalar::<_, Uuid>("SELECT DISTINCT project_id FROM issues WHERE id = ANY($1)")
+            .bind(&issue_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(|id| format!("project:{id}"))
+            .collect();
+    watched_projects.extend(topics.iter().filter(|t| t.starts_with("project:")).cloned());
     let ready = sse_event("ready", &json!({ "topics": topics }));
     let mut recheck = tokio::time::interval(RECHECK);
     recheck.reset(); // the first tick would fire immediately
     let sub = Subscription {
         rx,
         shutdown: state.shutdown.clone(),
+        watched_projects,
         topics,
         parsed,
         db: state.db.clone(),

@@ -178,6 +178,16 @@ async fn list_issues(
 ) -> ApiResult<Json<Page<Issue>>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
+    if let Some(unknown) = q
+        .include
+        .as_deref()
+        .and_then(|i| split(i).find(|f| *f != "description"))
+    {
+        return Err(ApiError::invalid(
+            "include",
+            format!("unknown include {unknown:?} (allowed: description)"),
+        ));
+    }
     let with_description = q
         .include
         .as_deref()

@@ -182,7 +182,7 @@ pub fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-fn check_common(
+pub(super) fn check_common(
     errors: &mut FieldErrors,
     description: Option<&str>,
     color: Option<&str>,

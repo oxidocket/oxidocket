@@ -290,3 +290,52 @@ async fn a_revoked_token_ends_the_stream_on_the_next_check(pool: PgPool) {
     assert_eq!(kind, "revoked");
     assert!(data["reason"].as_str().unwrap().contains("authentication"));
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn issue_streams_end_when_their_project_goes_private(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "PUB").await;
+    app.patch("/api/v1/projects/PUB")
+        .token(&t.admin)
+        .json(json!({ "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(200);
+    let i = issue(&app, &t.admin, "PUB", "x").await;
+    // The outsider sees the internal project's issue...
+    let (status, mut sse, _) = open(
+        &app,
+        Some(&t.outsider),
+        &format!("issue:{}", i["id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(sse.next().await.0, "ready");
+    // ...until the project becomes private: the stream ends at once.
+    app.patch("/api/v1/projects/PUB")
+        .token(&t.admin)
+        .json(json!({ "visibility": "private" }))
+        .send()
+        .await
+        .assert_status(200);
+    assert_eq!(sse.next().await.0, "revoked");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn revoking_a_token_ends_its_streams_at_once(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "REV").await;
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
+    assert_eq!(sse.next().await.0, "ready");
+    let tokens = app.get("/api/v1/me/tokens").token(&t.viewer).send().await;
+    let id = tokens.json["items"][0]["id"].as_str().unwrap().to_owned();
+    // A token may revoke itself.
+    app.delete(&format!("/api/v1/me/tokens/{id}"))
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(sse.next().await.0, "revoked");
+}

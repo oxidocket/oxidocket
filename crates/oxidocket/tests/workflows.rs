@@ -245,6 +245,23 @@ async fn status_crud_reorder_and_category_changes(pool: PgPool) {
         .send()
         .await;
     assert!(got.json["resolved_at"].is_string());
+    // ...and the change is in the issue's history.
+    let activity = app
+        .get(&format!(
+            "/api/v1/issues/{}/activity",
+            i["id"].as_str().unwrap()
+        ))
+        .token(&t.admin)
+        .send()
+        .await;
+    let last = activity.json["items"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["field"], "resolved_at");
+    assert!(last["old"].is_null() && last["new"].is_string(), "{last}");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

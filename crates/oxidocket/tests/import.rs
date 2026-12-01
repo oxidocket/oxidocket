@@ -5,9 +5,18 @@ mod work_support;
 
 use chrono::{TimeZone, Utc};
 use common::TestApp;
-use oxidocket::work::{
-    import::{self, ImportedChange, ImportedComment, ImportedIssue},
-    issues::Priority,
+use oxidocket::{
+    auth::authz::ProjectRole,
+    work::{
+        import::{
+            self, ImportedChange, ImportedComment, ImportedIssue, ImportedIssueType,
+            ImportedProject, ImportedStatus,
+        },
+        issues::Priority,
+        projects::Visibility,
+        rank,
+        statuses::{StatusCategory, Transition},
+    },
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -137,4 +146,189 @@ async fn imported_issues_keep_numbers_authors_and_timestamps(pool: PgPool) {
     )
     .await;
     assert!(again.is_err());
+}
+
+fn imported(id: Uuid, number: i64, type_id: Uuid, status_id: Uuid) -> ImportedIssue {
+    let at = Utc.with_ymd_and_hms(2021, 5, 6, 7, 8, 9).unwrap();
+    ImportedIssue {
+        id,
+        number,
+        type_id,
+        status_id,
+        summary: format!("issue {number}"),
+        description: String::new(),
+        priority: Priority::Medium,
+        assignee_id: None,
+        reporter_id: None,
+        labels: vec![],
+        due_date: None,
+        estimate: None,
+        parent_id: None,
+        rank: None,
+        created_at: at,
+        updated_at: at,
+        resolved_at: None,
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let owner = app.user("owner").await;
+    let at = Utc.with_ymd_and_hms(2019, 1, 1, 0, 0, 0).unwrap();
+    let (project, epic, story, todo, done) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let mut tx = app.db().begin().await.unwrap();
+    import::insert_project(
+        &mut tx,
+        ImportedProject {
+            id: project,
+            key: "OLD".into(),
+            name: "Old project".into(),
+            description: String::new(),
+            lead_id: Some(owner.id),
+            visibility: Visibility::Private,
+            color: None,
+            icon: None,
+            is_archived: false,
+            transitions_restricted: true,
+            created_by: Some(owner.id),
+            created_at: at,
+            updated_at: at,
+        },
+    )
+    .await
+    .unwrap();
+    import::insert_member(&mut tx, project, owner.id, ProjectRole::Admin, at)
+        .await
+        .unwrap();
+    for (id, name, level) in [(epic, "Epic", 1), (story, "Story", 0)] {
+        let t = ImportedIssueType {
+            id,
+            name: name.into(),
+            description: String::new(),
+            icon: "bolt".into(),
+            color: "#a855f7".into(),
+            level,
+            position: 0,
+            created_at: at,
+        };
+        import::insert_issue_type(&mut tx, project, t)
+            .await
+            .unwrap();
+    }
+    for (id, name, category) in [
+        (todo, "Open", StatusCategory::Todo),
+        (done, "Closed", StatusCategory::Done),
+    ] {
+        let st = ImportedStatus {
+            id,
+            name: name.into(),
+            category,
+            color: "#64748b".into(),
+            position: 0,
+            created_at: at,
+        };
+        import::insert_status(&mut tx, project, st).await.unwrap();
+    }
+    import::set_transitions(
+        &mut tx,
+        project,
+        &[Transition {
+            from_status_id: todo,
+            to_status_id: done,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (e, s1, s2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    import::insert_issue(
+        &mut tx,
+        &app.state.events,
+        project,
+        ImportedIssue {
+            rank: Some(rank::encode(10)),
+            ..imported(e, 1, epic, todo)
+        },
+    )
+    .await
+    .unwrap();
+    import::insert_issue(
+        &mut tx,
+        &app.state.events,
+        project,
+        imported(s1, 2, story, todo),
+    )
+    .await
+    .unwrap();
+    import::insert_issue(
+        &mut tx,
+        &app.state.events,
+        project,
+        imported(s2, 3, story, done),
+    )
+    .await
+    .unwrap();
+    import::set_parent(&mut tx, s1, Some(e)).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // Hierarchy rules hold for imports too: a story cannot parent a story or an epic.
+    let mut tx = app.db().begin().await.unwrap();
+    assert!(import::set_parent(&mut tx, s2, Some(s1)).await.is_err());
+    assert!(import::set_parent(&mut tx, e, Some(s1)).await.is_err());
+    // A rank already used is an error, not a silent append.
+    let dup = ImportedIssue {
+        rank: Some(rank::encode(10)),
+        ..imported(Uuid::now_v7(), 4, story, todo)
+    };
+    assert!(
+        import::insert_issue(&mut tx, &app.state.events, project, dup)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = app.db().begin().await.unwrap();
+    let bad = ImportedIssue {
+        labels: vec!["has space".into()],
+        ..imported(Uuid::now_v7(), 5, story, todo)
+    };
+    assert!(
+        import::insert_issue(&mut tx, &app.state.events, project, bad)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+
+    // Exactly what was imported: no seeded types or statuses, original ids.
+    let types = app
+        .get("/api/v1/projects/OLD/issue-types")
+        .token(&owner)
+        .send()
+        .await;
+    assert_eq!(types.json.as_array().unwrap().len(), 2);
+    assert_eq!(types.json[0]["id"], epic.to_string());
+    let wf = app
+        .get("/api/v1/projects/OLD/workflow")
+        .token(&owner)
+        .send()
+        .await;
+    assert_eq!(wf.json["statuses"].as_array().unwrap().len(), 2);
+    assert_eq!(wf.json["restricted"], true);
+    let story_issue = app.get("/api/v1/issues/OLD-2").token(&owner).send().await;
+    assert_eq!(story_issue.json["parent"]["key"], "OLD-1");
+    assert_eq!(
+        app.get("/api/v1/projects/OLD")
+            .token(&owner)
+            .send()
+            .await
+            .json["my_role"],
+        "admin"
+    );
+    assert_eq!(issue(&app, &owner, "OLD", "next").await["key"], "OLD-4");
 }
