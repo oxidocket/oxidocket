@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyEvent,
   applyMoved,
+  applyStats,
   appendPage,
   cardFromIssue,
   cellKey,
@@ -106,6 +107,25 @@ describe('board model', () => {
     expect(keys(m, 'c1')).toEqual(['A-1', 'A-7', 'A-2', 'A-8']);
   });
 
+  it('can show a card without counting it (its count is already in the totals)', () => {
+    const m = placeCard(fromView(view()), card('A-9', S.todo, 'a5'), { col: 'c1', lane: 'all' }, { count: false });
+    expect(keys(m, 'c1')).toEqual(['A-1', 'A-9', 'A-2']);
+    expect(m.cells.get(cellKey('c1', 'all')).count).toBe(2);
+    expect(m.columns[0].count).toBe(2);
+    expect(m.total).toBe(3);
+  });
+
+  it('takes true counts and WIP from a fresh view', () => {
+    const fresh = view({ cols: [{ id: 'c1', name: 'To Do', status_ids: [S.todo], count: 40, cards: [] }, { id: 'c2', name: 'Doing', status_ids: [S.doing], max_wip: 2, enforce: 'hard', count: 1, cards: [] }, { id: 'c3', name: 'Done', status_ids: [S.done], count: 7, cards: [] }] });
+    fresh.columns[0].wip = 'ok';
+    fresh.total = 48;
+    const m = applyStats(fromView(view()), fresh);
+    expect(m.columns.map((c) => c.count)).toEqual([40, 1, 7]);
+    expect(m.cells.get(cellKey('c1', 'all')).count).toBe(40);
+    expect(keys(m, 'c1')).toEqual(['A-1', 'A-2']);
+    expect(m.total).toBe(48);
+  });
+
   it('removes a card and adjusts counts', () => {
     let m = removeCard(fromView(view()), 'id-A-3');
     expect(keys(m, 'c2')).toEqual([]);
@@ -173,8 +193,19 @@ describe('live events', () => {
   it("places another board's move by status, and fetches cards it doesn't know", () => {
     let r = applyEvent(fromView(view()), moved({ board_id: 'other', to_column: 'x9', status_id: S.done, rank: null }));
     expect(keys(r.model, 'c3')).toEqual(['A-1']);
+    expect(r.reconcile).toBe(false);
     r = applyEvent(r.model, moved({ id: 'id-NEW', key: 'A-77', status_id: S.todo }));
     expect(r.fetch).toEqual(['A-77']);
+  });
+
+  it("leaves counts to the server for cards it doesn't hold (they may be counted beyond the loaded window)", () => {
+    const m = fromView(view());
+    const moves = applyEvent(m, moved({ id: 'id-NEW', key: 'A-77', from_column: 'c1', to_column: 'c2' }));
+    expect(moves.model.columns.map((c) => c.count)).toEqual([2, 1, 0]);
+    expect(moves.reconcile).toBe(true);
+    expect(applyEvent(m, { kind: 'issue.updated', data: { id: 'id-ZZ', key: 'A-99', fields: ['status'] } }).reconcile).toBe(true);
+    expect(applyEvent(m, { kind: 'issue.deleted', data: { id: 'id-ZZ', key: 'A-99' } }).reconcile).toBe(true);
+    expect(applyEvent(m, { kind: 'issue.updated', data: { id: 'id-A-2', key: 'A-2', fields: ['summary'] } }).reconcile).toBe(false);
   });
 
   it('drops a card moved to a status the board does not show', () => {

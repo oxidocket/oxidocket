@@ -8,7 +8,7 @@
   import Input from '../components/Input.svelte';
   import Textarea from '../components/Textarea.svelte';
   import { api } from '../lib/api.js';
-  import { addDays } from '../lib/dates.js';
+  import { addDays, parseIso } from '../lib/dates.js';
   import { capacityNote, todayIso } from '../lib/board/sprints.js';
   import { errorText } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
@@ -31,8 +31,15 @@
     if (!open || !sprint) return;
     name = sprint.name;
     goal = sprint.goal ?? '';
-    start = sprint.start_date ?? (mode === 'start' ? todayIso() : '');
-    end = sprint.end_date ?? (mode === 'start' ? addDays(start, 13) : '');
+    if (mode === 'start') {
+      // Starting means today; keep the planned length (two weeks if none).
+      const planned = sprint.start_date && sprint.end_date ? Math.round((parseIso(sprint.end_date) - parseIso(sprint.start_date)) / 86_400_000) : 13;
+      start = todayIso();
+      end = addDays(start, Math.max(0, planned));
+    } else {
+      start = sprint.start_date ?? '';
+      end = sprint.end_date ?? '';
+    }
     error = '';
     errors = {};
   });

@@ -121,10 +121,11 @@ export function removeCard(model, cardId) {
 /**
  * Put a card in a cell: at `index` (a drop), or where its rank sorts. A card
  * that sorts after the loaded window of a partly loaded cell is counted only.
- * Counts, points and WIP follow.
+ * Counts, points and WIP follow, unless `count: false` (a card the board
+ * didn't hold may already be in the totals: the server's counts decide).
  * @param {Target} target
  */
-export function placeCard(model, card, target) {
+export function placeCard(model, card, target, { count = true } = {}) {
   const known = !!cellOf(model, card.id);
   const m = known ? copy(removeCard(model, card.id)) : copy(model);
   if (known) m.total += 1;
@@ -137,8 +138,10 @@ export function placeCard(model, card, target) {
   }
   const cards = index < 0 ? cell.cards : [...cell.cards.slice(0, index), card, ...cell.cards.slice(index)];
   m.cells.set(key, { ...cell, cards });
-  adjust(m, target.col, target.lane, 1, pts(card));
-  if (!known) m.total += 1;
+  if (known || count) {
+    adjust(m, target.col, target.lane, 1, pts(card));
+    if (!known) m.total += 1;
+  }
   return m;
 }
 
@@ -181,6 +184,27 @@ function patchCard(model, cardId, patch) {
   const key = cellKey(at.col, at.lane);
   const cell = m.cells.get(key);
   m.cells.set(key, { ...cell, cards: cell.cards.map((c, i) => (i === at.index ? { ...c, ...patch } : c)) });
+  return m;
+}
+
+/** True counts, points and WIP from a fresh view (`?limit=1` is enough); the loaded cards stay. */
+export function applyStats(model, view) {
+  const m = copy(model);
+  const cols = new Map(view.columns.map((c) => [c.id, c]));
+  m.columns = m.columns.map((c) => {
+    const v = cols.get(c.id);
+    return v ? { ...c, count: v.count, points: v.points, wip: v.wip, min_wip: v.min_wip, max_wip: v.max_wip, enforce: v.enforce } : c;
+  });
+  const lanes = new Map(view.lanes.map((l) => [l.id, l]));
+  m.lanes = m.lanes.map((l) => (lanes.has(l.id) ? { ...l, count: lanes.get(l.id).count, points: lanes.get(l.id).points } : l));
+  for (const c of view.columns) {
+    for (const l of c.lanes) {
+      const key = cellKey(c.id, l.lane);
+      const cell = m.cells.get(key);
+      if (cell) m.cells.set(key, { ...cell, count: l.count, points: l.points });
+    }
+  }
+  m.total = view.total;
   return m;
 }
 
@@ -240,10 +264,10 @@ export function cardFromIssue(issue) {
  * or take it off if no column shows its status. Returns `reload` when it
  * belongs in a lane the board doesn't have yet.
  */
-export function settleCard(model, card, { col = columnForStatus(model, card.status_id), lane = laneFor(model.board.swimlanes, card) } = {}) {
+export function settleCard(model, card, { col = columnForStatus(model, card.status_id), lane = laneFor(model.board.swimlanes, card), count = true } = {}) {
   if (!col) return { model: removeCard(model, card.id), reload: false };
   if (!model.lanes.some((l) => l.id === lane)) return { model: removeCard(model, card.id), reload: true };
-  return { model: placeCard(model, card, { col, lane }), reload: false };
+  return { model: placeCard(model, card, { col, lane }, { count }), reload: false };
 }
 
 const has = (list) => Array.isArray(list) && list.length > 0;
@@ -285,12 +309,13 @@ function rerank(model, ranks) {
  * Apply a live event. Returns the new model, keys of cards to fetch (the
  * event doesn't carry everything a card shows), and whether to reload the
  * view (the board's layout or sprints changed, or a change was too large to
- * describe).
- * @returns {{ model: any, fetch: string[], reload: boolean }}
+ * describe), and whether to `reconcile` counts with the server (the event
+ * was about a card this model doesn't hold, which may still be counted).
+ * @returns {{ model: any, fetch: string[], reload: boolean, reconcile: boolean }}
  */
 export function applyEvent(model, ev) {
   const d = ev.data ?? {};
-  const none = { model, fetch: [], reload: false };
+  const none = { model, fetch: [], reload: false, reconcile: false };
   const ownBoard = d.board_id === model.board.id;
   switch (ev.kind) {
     case 'board.card_moved': {
@@ -298,20 +323,12 @@ export function applyEvent(model, ev) {
       const sharedRank = ownBoard || (d.rank_scope === 'project' && model.board.ordering === 'project');
       const fields = { status_id: d.status_id, assignee_id: d.assignee_id ?? null, priority: d.priority, parent_id: d.parent_id ?? null, type_id: d.type_id };
       const col = ownBoard && model.columns.some((c) => c.id === d.to_column) ? d.to_column : columnForStatus(model, d.status_id);
-      if (!card) {
-        // Counted in its old column but not loaded: keep the count honest.
-        let m = model;
-        if (ownBoard && d.from_column && model.board.swimlanes === 'none') {
-          m = copy(model);
-          adjust(m, d.from_column, 'all', -1, 0);
-          m.total -= 1;
-        }
-        return { model: m, fetch: col ? [d.key] : [], reload: false };
-      }
+      // Not loaded here, but maybe counted: show it if it lands in view, and let the server recount.
+      if (!card) return { ...none, fetch: col ? [d.key] : [], reconcile: true };
       const next = { ...card, ...fields, rank: sharedRank ? (d.rank ?? card.rank) : card.rank };
       const lane = ownBoard && d.lane ? d.lane : laneFor(model.board.swimlanes, next);
       const r = settleCard(model, next, { col, lane });
-      return { ...r, fetch: [] };
+      return { ...r, fetch: [], reconcile: false };
     }
     case 'board.reranked':
       if (!ev.data || !Array.isArray(d.ranks)) return { ...none, reload: true };
@@ -324,10 +341,10 @@ export function applyEvent(model, ev) {
     case 'issue.created': {
       const shown = findCard(model, d.id);
       const relevant = ev.kind === 'issue.created' || !shown || (d.fields ?? []).some((f) => CARD_FIELDS.has(f));
-      return { ...none, fetch: relevant && d.key ? [d.key] : [] };
+      return { ...none, fetch: relevant && d.key ? [d.key] : [], reconcile: !shown };
     }
     case 'issue.deleted':
-      return { ...none, model: removeCard(model, d.id) };
+      return findCard(model, d.id) ? { ...none, model: removeCard(model, d.id) } : { ...none, reconcile: true };
     case 'board.updated':
     case 'board.deleted':
       return { ...none, reload: d.id === model.board.id };

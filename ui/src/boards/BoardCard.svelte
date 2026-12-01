@@ -18,7 +18,7 @@
   const user = $derived(card.assignee_id ? (lookups.users?.[card.assignee_id] ?? { id: card.assignee_id, display_name: 'Someone' }) : null);
   const parent = $derived(card.parent_id ? lookups.parents?.[card.parent_id] : null);
   const label = $derived(
-    [`${card.key}: ${card.summary}`, type.name, `${card.priority} priority`, user ? `assigned to ${user.display_name || user.username}` : 'unassigned', card.estimate != null ? `${card.estimate} points` : null, selected ? 'selected' : null]
+    [`${card.key}: ${card.summary}`, type.name, `${card.priority} priority`, user ? `assigned to ${user.display_name || user.username}` : 'unassigned', card.estimate != null ? `${card.estimate} ${card.estimate === 1 ? 'point' : 'points'}` : null, selected ? 'selected' : null]
       .filter(Boolean)
       .join(', '),
   );

@@ -13,6 +13,7 @@
 import {
   applyEvent,
   applyMoved,
+  applyStats,
   appendPage,
   cardFromIssue,
   cellKey,
@@ -42,6 +43,7 @@ function remember(cache, key, entry) {
   while (cache.size > CACHED_VIEWS) cache.delete(cache.keys().next().value);
 }
 const OWN_MS = 5000;
+const RECONCILE_MS = 800;
 
 /** Why a request failed, in words (field errors first: they say the most). */
 export function failureText(e) {
@@ -51,9 +53,10 @@ export function failureText(e) {
 
 /**
  * @param {{ api: any, boardId: string, sprintId?: string|null, limit?: number, me?: string|null,
- *           cache?: Map<string, any>|null, onChange: (snap: any) => void }} opts
+ *           cache?: Map<string, any>|null, onChange: (snap: any) => void,
+ *           timers?: { setTimeout: Function, clearTimeout: Function } }} opts
  */
-export function createBoardStore({ api, boardId, sprintId = null, limit = 200, me = null, cache = null, onChange }) {
+export function createBoardStore({ api, boardId, sprintId = null, limit = 200, me = null, cache = null, onChange, timers = globalThis }) {
   let snap = { status: 'loading', model: null, error: null, loading: new Set(), flash: new Set() };
   let etag = null;
   let held = false;
@@ -64,9 +67,11 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
   const own = new Map(); // card id → time of our last move
   const work = new Set();
   const fetching = new Set();
-  const timers = new Set();
+  const flashTimers = new Set();
   let loading = null;
   let reloadAgain = false;
+  let recountTimer = null;
+  let recountPending = false;
 
   const emit = (patch) => {
     if (destroyed) return;
@@ -99,12 +104,12 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
     if (!fresh.length) return;
     emit({ flash: new Set([...snap.flash, ...fresh]) });
     const t = setTimeout(() => {
-      timers.delete(t);
+      flashTimers.delete(t);
       const next = new Set(snap.flash);
       fresh.forEach((id) => next.delete(id));
       emit({ flash: next });
     }, FLASH_MS);
-    timers.add(t);
+    flashTimers.add(t);
   }
 
   /** Load the view, or revalidate it (304: nothing changed). Concurrent calls coalesce. */
@@ -159,6 +164,25 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
 
   // ------------------------------------------------------------- live events
 
+  // Counts of cards this store doesn't hold come from the server: a small,
+  // debounced `?limit=1` view (never during a drag).
+  function reconcileSoon() {
+    if (held) return void (recountPending = true);
+    timers.clearTimeout(recountTimer);
+    recountTimer = timers.setTimeout(() => {
+      recountTimer = null;
+      if (destroyed) return;
+      const q = new URLSearchParams({ limit: '1' });
+      if (sprintId) q.set('sprint', sprintId);
+      track(
+        api.get(`/boards/${boardId}/view?${q}`).then(
+          (v) => snap.model && setModel(applyStats(snap.model, v)),
+          () => {},
+        ),
+      );
+    }, RECONCILE_MS);
+  }
+
   function apply(ev) {
     const r = applyEvent(snap.model, ev);
     if (r.model !== snap.model) {
@@ -168,6 +192,7 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
     const fetch = snap.model.board.kind === 'scrum' && ev.data?.board_id !== boardId ? r.fetch.filter((k) => shownKey(k)) : r.fetch;
     fetch.forEach(fetchCard);
     if (r.reload) load();
+    else if (r.reconcile) reconcileSoon();
   }
 
   const shownKey = (key) => [...snap.model.cells.values()].some((c) => c.cards.some((x) => x.key === key));
@@ -194,7 +219,8 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
           const scope = inScope(snap.model, card);
           if (scope === null) return void load();
           if (!scope) return setModel(removeCard(snap.model, card.id));
-          const r = settleCard(snap.model, card);
+          // A card we didn't hold may already be in the counts: show it, let the server recount.
+          const r = settleCard(snap.model, card, { count: !!prev });
           setModel(r.model);
           if (r.reload) load();
         } catch (e) {
@@ -216,6 +242,10 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
   /** Resume live updates and apply what arrived meanwhile. */
   function release() {
     held = false;
+    if (recountPending) {
+      recountPending = false;
+      reconcileSoon();
+    }
     const pending = queue;
     queue = [];
     pending.forEach(handle);
@@ -329,7 +359,8 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
     },
     destroy() {
       destroyed = true;
-      timers.forEach(clearTimeout);
+      timers.clearTimeout(recountTimer);
+      flashTimers.forEach(clearTimeout);
     },
   };
 }

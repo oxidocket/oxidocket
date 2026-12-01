@@ -36,7 +36,7 @@
     try {
       await api.post(`/sprints/${sprint.id}/complete`, { move_incomplete_to: target });
       open = false;
-      const where = options.find((o) => o.value === target)?.label.toLowerCase() ?? 'the backlog';
+      const where = target === 'backlog' ? 'the backlog' : target === 'next' ? (next ? next.name : 'a new sprint') : (others.find((s) => s.id === target)?.name ?? 'another sprint');
       toast.success(`${sprint.name} completed${left ? `: ${formatCount(left)} unfinished ${left === 1 ? 'issue' : 'issues'} moved to ${where}` : ''}`);
       oncompleted?.();
     } catch (e) {

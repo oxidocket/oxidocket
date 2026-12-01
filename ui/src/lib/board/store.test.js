@@ -259,6 +259,32 @@ describe('board store: live events', () => {
     expect(keys(snap(), 'c1')).toEqual(['A-3']);
   });
 
+  it("shows a card it didn't hold without counting it twice, then takes the server's counts", async () => {
+    vi.useFakeTimers();
+    try {
+      const fresh = VIEW();
+      fresh.columns[0].count = 41;
+      fresh.columns[0].lanes[0].count = 41;
+      fresh.total = 42;
+      const { api, store, snap } = setup({
+        'GET /issues/A-99': () => ({ id: 'id-A-99', key: 'A-99', summary: 'x', type: { id: 't1' }, status: { id: S.todo }, priority: 'medium', labels: [], rank: 'bb' }),
+      });
+      await store.load();
+      api.get = vi.fn(async (path, opts) => (path.startsWith('/issues/') ? { id: 'id-A-99', key: 'A-99', summary: 'x', type: { id: 't1' }, status: { id: S.todo }, priority: 'medium', labels: [], rank: 'bb' } : path.includes('limit=1') ? fresh : { data: VIEW(), etag: 'W/"1"' }));
+      store.handle({ kind: 'issue.updated', data: { id: 'id-A-99', key: 'A-99', fields: ['status'] } });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(keys(snap(), 'c1')).toEqual(['A-1', 'A-2', 'A-99', 'A-3']);
+      expect(snap().model.columns[0].count).toBe(3);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(api.get.mock.calls.some(([p]) => p === '/boards/b1/view?limit=1')).toBe(true);
+      expect(snap().model.columns[0].count).toBe(41);
+      expect(snap().model.total).toBe(42);
+      store.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('skips unknown cards on a scrum board: only sprint changes add cards there', async () => {
     const view = viewOf([{ id: 'c1', name: 'To Do', status_ids: [S.todo], cards: [] }], { kind: 'scrum', sprints: [{ id: 'sp1' }] });
     const { api, store } = setup({}, view);

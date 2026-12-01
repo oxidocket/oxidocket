@@ -30,7 +30,7 @@
   </header>
   {#if status === 'ready' && legend.length > 1 && !asTable}
     <ul class="legend" aria-label="Legend">
-      {#each legend as l (l.name)}
+      {#each legend as l, i (i)}
         <li><span class="key {l.kind}" style:background={l.kind === 'reference' ? undefined : l.color}></span>{l.name}</li>
       {/each}
     </ul>

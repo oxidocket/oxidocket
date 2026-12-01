@@ -168,7 +168,7 @@
   {#if tip}
     <div class="tip" role="status" style:left="{Math.min(pad.left + tip.x + 12, width - 190)}px" style:top="{tip.y == null ? pad.top : pad.top + tip.y - 12}px">
       <div class="tip-title">{tip.title}</div>
-      {#each tip.rows as r (r.name)}
+      {#each tip.rows as r, i (i)}
         <div class="tip-row"><span class="key" class:reference={r.reference} style:background={r.reference ? undefined : r.color}></span><strong>{r.value}{unit ? ` ${unit}` : ''}</strong><span>{r.name}</span></div>
       {/each}
     </div>

@@ -79,7 +79,7 @@
   {#if hover >= 0 && categories[hover] != null}
     <div class="tip" role="status" style:left="{Math.min(pad.left + hover * band + band / 2 + 8, width - 190)}px" style:top="{pad.top}px">
       <div class="tip-title">{categories[hover]}</div>
-      {#each series as s (s.id)}
+      {#each series as s, i (i)}
         <div class="tip-row"><span class="key" style:background={s.color}></span><strong>{formatTick(s.values[hover])}{unit ? ` ${unit}` : ''}</strong><span>{s.name}</span></div>
       {/each}
     </div>

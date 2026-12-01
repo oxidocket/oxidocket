@@ -82,6 +82,14 @@
   $effect(() => {
     if (board) rememberBoard(meta.key, board.id);
   });
+  // A board created since the list was loaded (elsewhere, or in another tab): refetch the list once.
+  let refetchedFor = $state(null);
+  const boardsFresh = $derived(!params.board || !!board || refetchedFor === params.board);
+  $effect(() => {
+    if (!params.board || !boards || board || refetchedFor === params.board) return;
+    const id = params.board;
+    meta.loadBoards({ force: true }).finally(() => (refetchedFor = id));
+  });
 
   // Sprints of a scrum board, for the header and the complete dialog.
   let sprints = $state.raw([]);
@@ -169,6 +177,8 @@
         {#if meta.isAdmin}<Button variant="primary" icon="plus" onclick={() => (createOpen = true)}>Create a board</Button>{:else}<span class="muted">Ask a project admin to create one.</span>{/if}
       {/snippet}
     </EmptyState>
+  {:else if project && params.board && !board && !boardsFresh}
+    <Skeleton lines={6} />
   {:else if project && params.board && !board}
     <EmptyState level={1} icon="search" title="This board doesn't exist">
       It may have been deleted, or it belongs to another project.
@@ -229,7 +239,7 @@
     <div class="content" class:fill={tab === 'board'}>
       {#if tab === 'board'}
         {#key board.id + (shownSprint?.id ?? '')}
-          <BoardView boardId={board.id} sprintId={sprintParam} {meta} projectId={project.id} {openKey} backlogHref={tabHref('backlog')} onopen={openIssue} onstate={(s) => (boardSnap = s)} />
+          <BoardView boardId={board.id} sprintId={active.length > 1 ? (shownSprint?.id ?? null) : sprintParam} {meta} projectId={project.id} {openKey} backlogHref={tabHref('backlog')} onopen={openIssue} onstate={(s) => (boardSnap = s)} />
         {/key}
       {:else if tab === 'backlog'}
         {#key board.id}<Backlog {board} {meta} projectId={project.id} {openKey} onopen={openIssue} onchanged={loadSprints} />{/key}
