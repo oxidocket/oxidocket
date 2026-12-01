@@ -44,7 +44,10 @@ export class ApiError extends Error {
     const retryAfter = parseRetryAfter(headers?.get('retry-after'));
     super(
       maintenance
-        ? sentences(problem.detail || `${instanceName} is in maintenance mode, so changes are paused`, `Try again ${retryPhrase(retryAfter)}`)
+        ? // The server's detail already says when to retry; only our fallback needs it.
+          problem.detail?.trim()
+          ? sentences(problem.detail)
+          : sentences(`${instanceName} is in maintenance mode, so changes are paused`, `Try again ${retryPhrase(retryAfter)}`)
         : problem?.detail || problem?.title || `HTTP ${status}`,
     );
     this.name = 'ApiError';

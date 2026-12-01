@@ -121,7 +121,8 @@ describe('api.send (explorer)', () => {
 });
 
 describe('maintenance mode (503)', () => {
-  const maintenance = (retryAfter, detail = 'Upgrading the database.') =>
+  // The server's detail already says when to retry (e.g. "… Try again in about 10 minutes.").
+  const maintenance = (retryAfter, detail = 'Upgrading the database. Try again in about 10 minutes.') =>
     new Response(JSON.stringify({ type: 'maintenance', title: 'Service Unavailable', status: 503, detail }), {
       status: 503,
       headers: { 'content-type': 'application/problem+json', ...(retryAfter == null ? {} : { 'retry-after': String(retryAfter) }) },
@@ -151,11 +152,18 @@ describe('maintenance mode (503)', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('uses the server’s detail as is, without adding its own retry text', async () => {
+    fetchMock.mockResolvedValue(maintenance(600, 'Upgrading the database. Try again in about 10 minutes.'));
+    const err = await api.post('/x', {}).catch((e) => e);
+    expect(err.message).toBe('Upgrading the database. Try again in about 10 minutes.');
+    expect(err.message.match(/Try again/g)).toHaveLength(1);
+  });
+
   it('copes with a missing or HTTP-date Retry-After', async () => {
-    fetchMock.mockResolvedValue(maintenance(null));
+    fetchMock.mockResolvedValue(maintenance(null, ''));
     const a = await api.patch('/me', {}).catch((e) => e);
     expect(a.retryAfter).toBeNull();
-    expect(a.message).toBe('Upgrading the database. Try again in a few minutes.');
+    expect(a.message).toBe('OxiDocket is in maintenance mode, so changes are paused. Try again in a few minutes.');
     fetchMock.mockResolvedValue(maintenance(new Date(Date.now() + 90_000).toUTCString()));
     const b = await api.patch('/me', {}).catch((e) => e);
     expect(b.retryAfter).toBeGreaterThan(60);
@@ -173,10 +181,10 @@ describe('maintenance mode (503)', () => {
     setInstanceName('OxiDocket');
   });
 
-  it('joins a detail without final punctuation as two sentences', async () => {
+  it('ends a detail without final punctuation with a full stop', async () => {
     fetchMock.mockResolvedValue(maintenance(600, 'Upgrading the database'));
     const err = await api.post('/x', {}).catch((e) => e);
-    expect(err.message).toBe('Upgrading the database. Try again in about 10 minutes.');
+    expect(err.message).toBe('Upgrading the database.');
   });
 });
 

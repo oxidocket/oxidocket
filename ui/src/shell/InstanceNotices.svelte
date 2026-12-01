@@ -79,29 +79,45 @@
 {/if}
 
 <style>
+  /* Maintenance is a state of the system, not an announcement: a neutral strip
+     with a copper hazard edge, so it never reads as another warning banner. */
   .maint {
+    position: relative;
     display: flex;
     align-items: flex-start;
     gap: var(--space-2-5);
     padding: var(--space-2) var(--space-4) var(--space-2) var(--space-6);
-    background: var(--warn-soft);
-    color: var(--warn);
+    background: var(--surface-2);
+    color: var(--text);
     border-bottom: 1px solid var(--border);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
     line-height: 1.45;
   }
+  .maint::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    background: repeating-linear-gradient(-45deg, var(--copper) 0 5px, transparent 5px 10px);
+  }
   .maint :global(.icon) {
     flex: none;
     margin-top: 2px;
+    color: var(--copper);
   }
   .maint strong {
     font-weight: var(--weight-bold);
   }
   .maint a {
-    color: inherit;
+    color: var(--accent);
     font-weight: var(--weight-semibold);
     margin-left: var(--space-1);
+  }
+  .when {
+    color: var(--text-muted);
   }
   @media (max-width: 900px) {
     .maint {

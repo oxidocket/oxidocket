@@ -115,7 +115,7 @@ export function fieldErrors(errors = {}) {
   const other = [];
   for (const [path, messages] of Object.entries(errors ?? {})) {
     const field = ALIASES[path] ?? path;
-    if (field in FIELD_LABELS) byField[field] = [...(byField[field] ?? []), ...messages];
+    if (field in FIELD_LABELS) byField[field] = [...new Set([...(byField[field] ?? []), ...messages])];
     else other.push({ path, label: FIELD_LABELS[path] ?? path, messages });
   }
   return { byField, other };

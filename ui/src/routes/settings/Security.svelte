@@ -10,6 +10,8 @@
   import { describeAgent, formatDateTime, relativeTime } from '../../lib/format.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import PausedNote from '../../components/PausedNote.svelte';
+  import { writesPaused } from '../../state/instance.svelte.js';
 
   const MIN = 12;
   const managed = $derived(session.user?.auth_source && session.user.auth_source !== 'local');
@@ -109,7 +111,8 @@
         <label class="check span"><input type="checkbox" bind:checked={revokeTokens} /> Also revoke all my API tokens</label>
       </div>
       <div class="actions">
-        <Button variant="primary" type="submit" loading={busy}>Change password</Button>
+        <PausedNote />
+        <Button variant="primary" type="submit" loading={busy} disabled={writesPaused()}>Change password</Button>
       </div>
     </form>
   {/if}

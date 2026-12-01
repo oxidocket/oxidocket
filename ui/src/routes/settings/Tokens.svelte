@@ -17,6 +17,8 @@
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import PausedNote from '../../components/PausedNote.svelte';
+  import { writesPaused } from '../../state/instance.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
   let { query } = $props();
@@ -203,8 +205,9 @@
     {#if secret}
       <Button variant="primary" onclick={() => (createOpen = false)}>{copied ? 'Done' : "I've saved it"}</Button>
     {:else}
+      <PausedNote />
       <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
-      <Button variant="primary" type="submit" form="create-token" loading={busy}>Create token</Button>
+      <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
     {/if}
   {/snippet}
 </Dialog>

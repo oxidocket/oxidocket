@@ -48,12 +48,6 @@ export async function fetchPage(path, params = new URLSearchParams(), { cursor, 
 
 export const hasPath = (doc, path) => !!doc?.paths?.[path];
 
-/** Does `GET path` take all of these query parameters? */
-export function hasParams(doc, path, names) {
-  const params = doc?.paths?.[path]?.get?.parameters ?? [];
-  return names.every((n) => params.some((p) => p.in === 'query' && p.name === n));
-}
-
 /** Optional admin APIs this server offers (SSO may land later). */
 export async function adminFeatures() {
   const doc = await loadOpenApi().catch(() => null);
@@ -62,7 +56,5 @@ export async function adminFeatures() {
     authSettings: hasPath(doc, `${BASE}/admin/auth-settings`),
     providerImpact: hasPath(doc, `${BASE}/admin/auth-providers/{id}/impact`),
     identities: hasPath(doc, `${BASE}/admin/users/{id}/identities`),
-    /** GET /users filters by role and sign-in method on the server. */
-    userFilters: hasParams(doc, `${BASE}/users`, ['is_admin', 'auth_source']),
   };
 }

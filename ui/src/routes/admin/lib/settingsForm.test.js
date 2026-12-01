@@ -125,6 +125,12 @@ describe('fieldErrors', () => {
     expect(byField['banner.message']).toEqual(['must be an object']);
     expect(other).toEqual([{ path: 'mystery.key', label: 'mystery.key', messages: ['is not a known setting'] }]);
   });
+
+  it('shows each message once, even when a bare key and its field say the same', () => {
+    const { byField } = fieldErrors({ signup: ['must list at least one domain'], 'signup.mode': ['must list at least one domain'], 'signup.allowed_domains': ['bad', 'bad'] });
+    expect(byField['signup.mode']).toEqual(['must list at least one domain']);
+    expect(byField['signup.allowed_domains']).toEqual(['bad']);
+  });
 });
 
 describe('hiddenFieldErrors', () => {

@@ -10,8 +10,9 @@
   import { api } from '../../lib/api.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
   import { formatBytes, formatCount, formatDuration, plural } from './lib/text.js';
-  import { docsUrl, presentCheck } from './lib/doctor.js';
-  import { instance } from '../../state/instance.svelte.js';
+  import { checkAction, docsUrl } from './lib/doctor.js';
+  import IconButton from '../../components/IconButton.svelte';
+  import { copyText } from '../../lib/clipboard.js';
 
   const RANK = { fail: 0, warn: 1, ok: 2 };
   const GLYPH = { ok: 'check', warn: 'alert', fail: 'x' };
@@ -26,7 +27,7 @@
 
   // Docs links appear only when the server says where its docs live.
   let meta = $state(null);
-  const docsRoot = $derived(meta?.docs_url ?? instance.docs_url ?? null);
+  const docsRoot = $derived(meta?.docs_url ?? null);
 
   async function load() {
     checking = true;
@@ -44,7 +45,7 @@
   });
 
   const checks = $derived(
-    (report?.checks ?? []).map((c) => ({ ...c, ...presentCheck(c) })).sort((a, b) => RANK[a.status] - RANK[b.status] || a.title.localeCompare(b.title)),
+    (report?.checks ?? []).map((c) => ({ ...c, action: checkAction(c) })).sort((a, b) => RANK[a.status] - RANK[b.status] || a.title.localeCompare(b.title)),
   );
   const problems = $derived(checks.filter((c) => c.status !== 'ok'));
   const passing = $derived(checks.filter((c) => c.status === 'ok'));
@@ -70,6 +71,12 @@
         <span class="visually-hidden">{c.status === 'ok' ? 'Passing.' : ''}</span>
       </div>
       <p class="hint"><Hint text={c.hint} /></p>
+      {#if c.snippet && c.status !== 'ok'}
+        <div class="snippet">
+          <pre><code>{c.snippet}</code></pre>
+          <IconButton icon="copy" label="Copy the fix for {c.title}" size="sm" variant="secondary" onclick={() => copyText(c.snippet, 'Copied')} />
+        </div>
+      {/if}
     </div>
     {#if c.status !== 'ok' && (c.action || url)}
       <div class="next">
@@ -367,6 +374,25 @@
   .quiet .check {
     padding-top: var(--space-3);
     padding-bottom: var(--space-3);
+  }
+  .snippet {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+    max-width: 78ch;
+  }
+  .snippet pre {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .next {
     display: flex;

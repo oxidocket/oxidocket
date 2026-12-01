@@ -4,7 +4,7 @@
   // administrator; lib/markdown.js sanitises it before it becomes HTML.
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
-  import { renderMarkdown } from '../lib/markdown.js';
+  import { renderBanner } from '../lib/banner.js';
 
   const ICONS = { info: 'info', warning: 'alert', critical: 'alert' };
   const LABELS = { info: 'Announcement', warning: 'Warning', critical: 'Important' };
@@ -12,7 +12,7 @@
   /** @type {{ banner: { message: string, severity: 'info'|'warning'|'critical' }, ondismiss?: () => void, preview?: boolean }} */
   let { banner, ondismiss, preview = false } = $props();
   const severity = $derived(ICONS[banner.severity] ? banner.severity : 'info');
-  const html = $derived(renderMarkdown(banner.message));
+  const html = $derived(renderBanner(banner.message));
 </script>
 
 <div class="banner {severity}" class:preview role={preview ? undefined : severity === 'info' ? 'status' : 'alert'} aria-label={LABELS[severity]}>
@@ -66,9 +66,6 @@
     padding: 0 4px;
     border-radius: var(--radius-xs);
     background: color-mix(in srgb, currentColor 14%, transparent);
-  }
-  .msg :global(img) {
-    display: none;
   }
   .info {
     background: var(--info-soft);
