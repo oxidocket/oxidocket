@@ -10,7 +10,7 @@ use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{FieldErrors, issues, publish_project};
+use super::{FieldErrors, issues, lock_project, publish_project};
 use crate::{
     audit,
     coord::events::Events,
@@ -423,8 +423,11 @@ pub async fn delete(
     id: Uuid,
     replacement: Option<Uuid>,
 ) -> ApiResult<()> {
+    // Project lock first (lock order: project, then rows), so this serialises
+    // with bulk updates, which lock the same issue rows in another order.
+    lock_project(conn, project_id).await?;
     get(&mut *conn, project_id, id).await?;
-    // Lock the status first: moves into it (which need a key-share lock on it
+    // Then the status: moves into it (which need a key-share lock on it
     // for the foreign key) wait, then fail cleanly once it is gone, instead of
     // committing after the scan below and leaving issues in a deleted status.
     sqlx::query("SELECT 1 FROM statuses WHERE id = $1 FOR UPDATE")

@@ -995,3 +995,65 @@ async fn lists_leave_out_descriptions_unless_asked(pool: PgPool) {
         .await;
     assert_eq!(one.json["description"], "long text");
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn bulk_updates_and_status_deletion_do_not_deadlock(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BSD").await;
+    let gone = app
+        .post("/api/v1/projects/BSD/statuses")
+        .token(&t.admin)
+        .json(json!({ "name": "Gone", "category": "todo", "color": "#123456" }))
+        .send()
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let todo = status_id(&app, &t.admin, "BSD", "To Do").await;
+    for n in 0..20 {
+        create_issue(
+            &app,
+            &t.admin,
+            "BSD",
+            json!({ "summary": format!("i{n}"), "status_id": gone }),
+        )
+        .await;
+    }
+    // Force the interleaving that used to deadlock: hold BSD-10 so the bulk
+    // update (descending order) stops there holding BSD-20..11, start the
+    // deletion (ascending scan, takes BSD-1..9), then release BSD-10.
+    let mut hold = app.db().begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM issues WHERE number = 10 FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .expect("hold");
+    let order: Vec<String> = (1..=20).rev().map(|n| format!("BSD-{n}")).collect();
+    let bulk = app
+        .post("/api/v1/projects/BSD/issues/bulk-update")
+        .token(&t.admin)
+        .json(json!({ "issues": order, "changes": { "priority": "high" } }))
+        .send();
+    let delete = async {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        app.delete(&format!(
+            "/api/v1/projects/BSD/statuses/{gone}?replacement={todo}"
+        ))
+        .token(&t.admin)
+        .send()
+        .await
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        hold.commit().await.expect("commit");
+    };
+    let (bulk, delete, ()) = tokio::join!(bulk, delete, release);
+    bulk.assert_status(200);
+    delete.assert_status(204);
+    let list = app
+        .get("/api/v1/projects/BSD/issues?status=To%20Do")
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(keys(&list.json).len(), 20);
+}
