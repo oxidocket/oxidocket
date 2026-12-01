@@ -242,3 +242,18 @@ async fn problem_json_rewrite_works_with_gzip_clients(pool: PgPool) {
         "garbled detail: {detail:?}"
     );
 }
+
+/// Unstorable text (NUL) from any feature maps to 400, never a 500.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nul_bytes_in_text_are_a_client_error(pool: PgPool) {
+    let err = sqlx::query("SELECT $1::text")
+        .bind("a\0b")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    let api: oxidocket::error::ApiError = err.into();
+    assert!(
+        matches!(api, oxidocket::error::ApiError::BadRequest(_)),
+        "got {api:?}"
+    );
+}

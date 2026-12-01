@@ -136,6 +136,11 @@ impl From<sqlx::Error> for ApiError {
             sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
                 Self::BadRequest("a referenced resource does not exist".into())
             }
+            // 22021: invalid byte sequence (e.g. NUL in text). Defence in
+            // depth: features should validate input, but never 500 on it.
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("22021") => {
+                Self::BadRequest("text contains characters that cannot be stored (e.g. NUL)".into())
+            }
             _ => Self::Internal(err.into()),
         }
     }
