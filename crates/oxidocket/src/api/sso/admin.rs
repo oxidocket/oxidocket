@@ -21,7 +21,7 @@ use crate::{
     config::Config,
     error::{ApiError, ApiResult, Problem},
     sso::{
-        self, Provider, ProviderConfig, ProviderKind, Secrets,
+        self, Provider, ProviderConfig, ProviderKind, Secrets, guards,
         ldap::{self, BIND_PASSWORD},
         oidc,
         saml::{self, SP_PRIVATE_KEY},
@@ -52,6 +52,10 @@ pub struct AuthProvider {
     /// SAML only: our entity ID and metadata URL.
     pub sp_entity_id: Option<String>,
     pub sp_metadata_url: Option<String>,
+    /// Only when this request disabled the provider: active users who sign
+    /// in only through it and are now locked out (see `.../impact`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected_users: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -83,6 +87,7 @@ impl AuthProvider {
             callback_url,
             sp_entity_id,
             sp_metadata_url,
+            affected_users: None,
             created_at: p.created_at,
             updated_at: p.updated_at,
         }
@@ -440,6 +445,12 @@ async fn update_provider(
     let names: Vec<&String> = secrets.keys().collect();
 
     let mut tx = state.db.begin().await?;
+    let disabling = current.enabled && body.enabled == Some(false);
+    let impact = if disabling {
+        Some(refuse_admin_lockout(&mut tx, id).await?)
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE auth_providers SET name = COALESCE($2, name), enabled = COALESCE($3, enabled),
                 position = COALESCE($4, position), config = $5, secrets = $6, secret_names = $7,
@@ -476,10 +487,49 @@ async fn update_provider(
     .await?;
     tx.commit().await?;
     oidc::forget(id);
-    Ok(Json(AuthProvider::new(
-        &load(&state, id).await?,
-        &state.config,
-    )))
+    let mut view = AuthProvider::new(&load(&state, id).await?, &state.config);
+    view.affected_users = impact.map(|i| i.affected_users);
+    Ok(Json(view))
+}
+
+/// Refuse to disable or delete a provider that is the last way any active
+/// administrator can sign in; otherwise return what the change does.
+async fn refuse_admin_lockout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> ApiResult<guards::ProviderImpact> {
+    let impact = guards::provider_impact(tx, id).await?;
+    if impact.locks_out_all_admins {
+        return Err(ApiError::conflict(
+            "no administrator could sign in without this provider; enable local login and make \
+             sure an administrator has a password, or link an administrator to another provider \
+             first",
+        ));
+    }
+    Ok(impact)
+}
+
+/// What disabling or deleting this provider would do (dry run): how many
+/// active users would be locked out, and whether it is refused because no
+/// administrator could sign in afterwards.
+#[utoipa::path(
+    get, path = "/admin/auth-providers/{id}/impact", tag = TAG, operation_id = "getAuthProviderImpact",
+    params(("id" = Uuid, Path, description = "Provider id")),
+    responses(
+        (status = 200, body = guards::ProviderImpact), (status = 401, body = Problem),
+        (status = 403, body = Problem), (status = 404, body = Problem)
+    )
+)]
+async fn provider_impact(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<guards::ProviderImpact>> {
+    load(&state, id).await?;
+    let mut tx = state.db.begin().await?;
+    let impact = guards::provider_impact(&mut tx, id).await?;
+    tx.rollback().await?;
+    Ok(Json(impact))
 }
 
 /// Delete an identity provider. Users it created keep their accounts but can
@@ -496,6 +546,9 @@ async fn delete_provider(
 ) -> ApiResult<StatusCode> {
     let p = load(&state, id).await?;
     let mut tx = state.db.begin().await?;
+    if p.enabled {
+        refuse_admin_lockout(&mut tx, id).await?;
+    }
     sqlx::query("DELETE FROM auth_providers WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -662,5 +715,6 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_providers, create_provider))
         .routes(routes!(get_provider, update_provider, delete_provider))
         .routes(routes!(test_provider))
+        .routes(routes!(provider_impact))
         .routes(routes!(get_settings, update_settings))
 }
