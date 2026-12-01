@@ -49,10 +49,11 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | `POST /admin/auth-providers` | create `{kind, name, enabled?, position?, config, secrets?}` |
 | `GET/PATCH/DELETE /admin/auth-providers/{id}` | `config` replaces the whole configuration. In `secrets`, a string sets a value, `null` clears it, and names you leave out keep their current value. |
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message}` |
+| `GET /admin/auth-providers/{id}/impact` | dry run for disabling/deleting: `{affected_users, affected_admins, locks_out_all_admins}`. A `PATCH` that disables the provider returns `affected_users` too. |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
 | `GET /admin/users/{id}/identities` | the external identity linked to a user (`[{provider_id, provider_name, kind, subject}]`) |
-| `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked). **Removes the local password and revokes all of the user's sessions and API tokens**: from then on the IdP is the only way in. |
-| `DELETE /admin/users/{id}/identities/{provider_id}` | unlink; the account becomes local again, without a password (reset it with `POST /users/{id}/reset-password`) |
+| `POST /admin/users/{id}/identities` | link `{provider_id, subject}` to a local account (409 if the user or the identity is already linked). **Removes the local password and revokes all of the user's sessions and API tokens**: from then on the IdP is the only way in. Refused for your own account (422: ask another administrator) and when it would leave no administrator who can sign in (409). |
+| `DELETE /admin/users/{id}/identities/{provider_id}` | unlink → `{sign_in_method, message}`: `none` means the account has neither a password nor an identity (reset it with `POST /users/{id}/reset-password`). Refused (409) when it would leave no administrator who can sign in. |
 
 Each provider response includes `callback_url`, which you register at the
 IdP (the OIDC redirect URI or the SAML ACS). SAML providers also include
@@ -61,6 +62,13 @@ IdP (the OIDC redirect URI or the SAML ACS). SAML providers also include
 Lock-out protection: you cannot disable local login unless an IdP is
 enabled. You cannot disable or delete the last enabled IdP while local login
 is off. Both attempts return 409.
+
+Administrators are protected too. An administrator *can sign in* when local
+login is enabled and the account has a password, or when it is linked to an
+enabled provider (`OXIDOCKET_FORCE_LOCAL_LOGIN` is the emergency exit, not
+counted on). Linking an identity (which clears the password; a new link is
+unproven until used), unlinking one, and disabling or deleting a provider
+are refused with 409 when afterwards no active administrator could sign in.
 
 Public endpoints used by the login screen:
 

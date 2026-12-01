@@ -1,7 +1,11 @@
 //! Maintenance mode: while it is on, API writes from anyone but an
-//! administrator (with the `admin` scope, for API tokens) get `503` with a problem body and `Retry-After`. Reads keep
-//! working, and the sign-in flows under `/auth/` (except signup) stay open
-//! so an administrator can always get in to switch it off.
+//! administrator (with the `admin` scope, for API tokens) get `503` with a
+//! problem body and `Retry-After`. Reads keep working.
+//!
+//! Writes that stay open for everyone (see [`is_exempt`]):
+//! * everything under `/api/v1/auth/` except `POST /auth/signup`: signing
+//!   in and out, so an administrator can always get in to switch it off;
+//! * `PUT /api/v1/me/preferences`: personal UI preferences such as the theme.
 //!
 //! The middleware also notes requests that carry `X-Forwarded-For`, which the
 //! doctor uses to spot a missing `OXIDOCKET_TRUSTED_PROXY_HOPS`.
@@ -9,7 +13,7 @@
 use axum::{
     Json,
     extract::{OptionalFromRequestParts, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -25,11 +29,12 @@ use crate::{
 /// `Retry-After` when no end time is set.
 pub const DEFAULT_RETRY_AFTER_SECS: i64 = 300;
 const DEFAULT_MESSAGE: &str =
-    "OxiDocket is undergoing maintenance. Changes are paused; you can keep reading.";
+    "OxiDocket is undergoing maintenance. Changes are paused; you can keep reading";
 
-/// Sign-in and sign-out stay open; creating accounts does not.
-pub fn is_exempt(path: &str) -> bool {
-    path.starts_with("/api/v1/auth/") && path != "/api/v1/auth/signup"
+/// Writes that maintenance mode never blocks (see the module docs).
+pub fn is_exempt(method: &Method, path: &str) -> bool {
+    (path.starts_with("/api/v1/auth/") && path != "/api/v1/auth/signup")
+        || (method == Method::PUT && path == "/api/v1/me/preferences")
 }
 
 /// Seconds until the expected end, clamped to 30 s .. 1 day.
@@ -39,12 +44,30 @@ pub fn retry_after(m: &Maintenance) -> i64 {
     })
 }
 
+/// The administrator's message (or a default) and when to try again, joined
+/// as sentences: "Upgrading the database. Try again in about 5 minutes."
+pub fn detail(m: &Maintenance) -> String {
+    let message = m.message.as_deref().unwrap_or(DEFAULT_MESSAGE).trim();
+    let minutes = (retry_after(m) + 59) / 60;
+    let retry = if minutes == 1 {
+        "Try again in about a minute.".to_owned()
+    } else {
+        format!("Try again in about {minutes} minutes.")
+    };
+    let sep = if message.ends_with(['.', '!', '?']) {
+        " "
+    } else {
+        ". "
+    };
+    format!("{message}{sep}{retry}")
+}
+
 fn unavailable(m: &Maintenance) -> Response {
     let body = Problem {
         kind: "maintenance".into(),
         title: "Service Unavailable".into(),
         status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-        detail: Some(m.message.clone().unwrap_or_else(|| DEFAULT_MESSAGE.into())),
+        detail: Some(detail(m)),
         errors: None,
     };
     let mut res = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
@@ -62,7 +85,7 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
         state.instance.note_forwarded_for();
     }
     let path = req.uri().path();
-    if is_safe(req.method()) || !path.starts_with("/api/") || is_exempt(path) {
+    if is_safe(req.method()) || !path.starts_with("/api/") || is_exempt(req.method(), path) {
         return next.run(req).await;
     }
     let maintenance = match settings::current(&state).await {
@@ -94,10 +117,12 @@ mod tests {
 
     #[test]
     fn exemptions_and_retry_after() {
-        assert!(is_exempt("/api/v1/auth/login"));
-        assert!(is_exempt("/api/v1/auth/ldap/x/login"));
-        assert!(!is_exempt("/api/v1/auth/signup"));
-        assert!(!is_exempt("/api/v1/users"));
+        assert!(is_exempt(&Method::POST, "/api/v1/auth/login"));
+        assert!(is_exempt(&Method::POST, "/api/v1/auth/ldap/x/login"));
+        assert!(!is_exempt(&Method::POST, "/api/v1/auth/signup"));
+        assert!(!is_exempt(&Method::POST, "/api/v1/users"));
+        assert!(is_exempt(&Method::PUT, "/api/v1/me/preferences"));
+        assert!(!is_exempt(&Method::PATCH, "/api/v1/me"));
 
         let mut m = Maintenance::default();
         assert_eq!(retry_after(&m), DEFAULT_RETRY_AFTER_SECS);
@@ -105,5 +130,25 @@ mod tests {
         assert!((590..=600).contains(&retry_after(&m)));
         m.expected_end_at = Some(Utc::now() - chrono::Duration::minutes(10));
         assert_eq!(retry_after(&m), 30);
+    }
+
+    #[test]
+    fn details_join_message_and_retry_as_sentences() {
+        let mut m = Maintenance {
+            message: Some("Upgrading the database".into()),
+            ..Maintenance::default()
+        };
+        assert_eq!(
+            detail(&m),
+            "Upgrading the database. Try again in about 5 minutes."
+        );
+        m.message = Some("Back soon!  ".into());
+        assert_eq!(detail(&m), "Back soon! Try again in about 5 minutes.");
+        m.message = Some("Done at 6.".into());
+        m.expected_end_at = Some(Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(detail(&m), "Done at 6. Try again in about a minute.");
+        m.message = None;
+        assert!(detail(&m).starts_with("OxiDocket is undergoing maintenance."));
+        assert!(!detail(&m).contains(".."));
     }
 }
