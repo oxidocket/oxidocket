@@ -37,3 +37,11 @@ export function applyFix(text, error) {
   const replacement = quoted ? `"${fix.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"` : quoteIfNeeded(fix);
   return { text: text.slice(0, start) + replacement + text.slice(end), cursor: start + replacement.length };
 }
+
+/**
+ * `error` and `oqlError` props for an OqlEditor from a failed save (an
+ * ApiError, or null), for the field `field` of the request.
+ */
+export function oqlFieldProps(e, field) {
+  return { error: e?.fieldErrors?.[field], oqlError: e?.problem?.oql_error ?? null };
+}

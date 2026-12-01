@@ -13,6 +13,7 @@
   import { ui } from '../state/ui.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
+  import { paletteSearch } from '../search/palette.svelte.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
@@ -34,9 +35,12 @@
 
   // Typing an issue key (OXI-42, or just 42 inside a project) offers it first.
   const jump = $derived(issueJumpCommand(query));
+  // Search adds starred filters as commands, and issues and projects found by quick search.
+  const found = $derived(paletteSearch.sections(query, jump ? jump.id.replace(/^jump-/, '') : null));
   const sections = $derived([
     ...(jump ? [{ group: 'Issue', items: [{ command: jump, indices: [] }] }] : []),
-    ...searchCommands(query, paletteCommands(apiCommands), recents),
+    ...found.sections,
+    ...searchCommands(query, paletteCommands([...apiCommands, ...found.commands]).filter((c) => !found.hide.has(c.id)), recents),
   ]);
   const flat = $derived(sections.flatMap((s) => s.items));
 
@@ -45,6 +49,7 @@
     query = '';
     active = 0;
     loadProjects();
+    paletteSearch.opened();
     if (!apiCommands.length) {
       loadOpenApi()
         .then((doc) => {
@@ -65,7 +70,7 @@
   });
 
   $effect(() => {
-    query;
+    paletteSearch.request(query);
     active = 0;
   });
 
@@ -113,8 +118,8 @@
         aria-controls="{uid}-list"
         aria-activedescendant={flat.length ? `${uid}-opt-${active}` : undefined}
         aria-autocomplete="list"
-        aria-label="Search commands, projects and API endpoints"
-        placeholder="Type a command, project or endpoint…"
+        aria-label="Search issues, commands, projects and API endpoints"
+        placeholder="Search issues, or type a command…"
         autocomplete="off"
         spellcheck="false"
         onkeydown={onKey}

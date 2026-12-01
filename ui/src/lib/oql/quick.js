@@ -31,6 +31,6 @@ export function quickSections(results, query, { actions, jumpKey = null }) {
   return [
     ...(issues.length ? [{ group: 'Matching issues', items: issues }] : []),
     ...(projects.length ? [{ group: 'Matching projects', items: projects }] : []),
-    { group: 'Search', items: [item({ id: 'quick-open-search', title: `Search all issues for “${query.trim()}”`, subtitle: oql, icon: 'search', run: () => actions.search(oql) })] },
+    { group: 'Search everywhere', items: [item({ id: 'quick-open-search', title: `Search all issues for “${query.trim()}”`, subtitle: oql, icon: 'search', run: () => actions.search(oql) })] },
   ];
 }

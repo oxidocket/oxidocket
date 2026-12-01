@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { toScalar, toUtf16 } from './offsets.js';
 import { tokenize, quoteIfNeeded } from './tokens.js';
-import { applySuggestion, didYouMean, applyFix } from './edit.js';
+import { applySuggestion, didYouMean, applyFix, oqlFieldProps } from './edit.js';
 import { paint } from './paint.js';
+import { prose } from './prose.js';
+
+describe('prose', () => {
+  it('splits server fragments into text and code', () => {
+    expect(prose('expected `,` or `)` in the list', { capital: true })).toEqual([
+      { code: false, t: 'Expected ' },
+      { code: true, t: ',' },
+      { code: false, t: ' or ' },
+      { code: true, t: ')' },
+      { code: false, t: ' in the list' },
+    ]);
+    expect(prose('a ` b')).toEqual([{ code: false, t: 'a ` b' }]);
+    expect(prose(null)).toEqual([]);
+  });
+});
 
 describe('paint', () => {
   const show = (segs) => segs.map((s) => `${s.type}${s.marks.length ? `[${s.marks.join(',')}]` : ''}:${s.text}`);
@@ -141,5 +156,14 @@ describe('did you mean', () => {
     expect(applyFix('status = "Progres"', err(9, 9, 'did you mean `In Progress`?'))).toEqual({ text: 'status = "In Progress"', cursor: 22 });
     expect(applyFix('"🐛" ~ x AND stauts = 1', err(12, 6, 'did you mean `status`?')).text).toBe('"🐛" ~ x AND status = 1');
     expect(applyFix('x', err(0, 1, 'nothing'))).toBe(null);
+  });
+});
+
+describe('oqlFieldProps', () => {
+  it('takes the field message and the located OQL problem from a failed save', () => {
+    const oql_error = { message: 'unknown field `x`', position: 0, length: 1, hint: null };
+    const e = { fieldErrors: { filter_oql: ['this OQL depends on who looks at the board'] }, problem: { oql_error } };
+    expect(oqlFieldProps(e, 'filter_oql')).toEqual({ error: ['this OQL depends on who looks at the board'], oqlError: oql_error });
+    expect(oqlFieldProps(null, 'filter_oql')).toEqual({ error: undefined, oqlError: null });
   });
 });

@@ -13,7 +13,7 @@ describe('quick search in the palette', () => {
 
   it('lists issues, then projects, then a way to search fully', () => {
     const sections = quickSections(results, 'login', { actions });
-    expect(sections.map((s) => s.group)).toEqual(['Matching issues', 'Matching projects', 'Search']);
+    expect(sections.map((s) => s.group)).toEqual(['Matching issues', 'Matching projects', 'Search everywhere']);
     const [issues, projects, search] = sections;
     expect(issues.items.map((i) => [i.command.title, i.command.hint])).toEqual([
       ['Login fails', 'OXI-4'],
@@ -31,7 +31,7 @@ describe('quick search in the palette', () => {
 
   it('leaves the exact key to the palette’s own “Open KEY” and skips empty groups', () => {
     const sections = quickSections({ query: 'oxi-4', issues: [issue('OXI-4', 'Login fails')], projects: [] }, 'oxi-4', { actions, jumpKey: 'OXI-4' });
-    expect(sections.map((s) => s.group)).toEqual(['Search']);
+    expect(sections.map((s) => s.group)).toEqual(['Search everywhere']);
   });
 
   it('offers nothing for stale or empty results', () => {
