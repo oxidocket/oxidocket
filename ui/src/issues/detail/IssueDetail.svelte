@@ -36,6 +36,7 @@
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { recordView } from '../../search/recent.js';
+  import { typedText } from '../../lib/typeahead.js';
 
   /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
   let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
@@ -281,15 +282,39 @@ function startDesc() {
  */
 let descClickTimer = 0;
 const DESC_CLICK_MS = 250;
-function onDescClick(e) {
+// Text typed during the delay, replayed into the editor once it opens.
+let typedAhead = '';
+function keepTyping(e) {
+  const text = typedText(e);
+  if (text == null) return;
+  typedAhead += text;
+  e.preventDefault();
+  e.stopPropagation();
+}
+function stopKeeping() {
   clearTimeout(descClickTimer);
+  window.removeEventListener('keydown', keepTyping, true);
+}
+function onDescClick(e) {
+  stopKeeping();
+  typedAhead = '';
   if (e.detail > 1 || !canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
+  window.addEventListener('keydown', keepTyping, true);
   descClickTimer = setTimeout(() => {
+    stopKeeping();
     if (window.getSelection()?.toString() || editingDesc) return;
     startDesc();
+    const area = root?.querySelector('.desc textarea');
+    if (typedAhead && area) {
+      area.focus();
+      area.setSelectionRange(area.value.length, area.value.length);
+      // As if typed: one undoable insertion.
+      if (!document.execCommand('insertText', false, typedAhead)) descDraft += typedAhead;
+    }
+    typedAhead = '';
   }, DESC_CLICK_MS);
 }
-$effect(() => () => clearTimeout(descClickTimer));
+$effect(() => () => stopKeeping());
 
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
 // with its base version. Unchanged text is not a draft.
