@@ -257,6 +257,26 @@ pub fn finish(
     open(config, headers, &tag(state), provider_id, state)
 }
 
+/// Mark an OIDC `state` as used after its token exchange succeeded. Returns
+/// `Ok(false)` if it was already used (a replayed callback), so a login can
+/// complete at most once per state even when the IdP accepts a code twice.
+/// Concurrent replays race on the primary key; exactly one wins.
+pub async fn claim_oidc_state(db: &PgPool, state: &str) -> sqlx::Result<bool> {
+    sqlx::query("DELETE FROM oidc_used_states WHERE expires_at < now()")
+        .execute(db)
+        .await?;
+    let claimed = sqlx::query(
+        "INSERT INTO oidc_used_states (state_hash, expires_at) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(token::hash(state))
+    .bind(Utc::now() + Duration::minutes(FLOW_TTL_MINUTES))
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(claimed == 1)
+}
+
 /// A fresh SAML `RelayState` (`2.<expiry>.<random>`, 56 bytes, within SAML's
 /// 80-byte limit) and the AuthnRequest ID derived from it for `provider_id`.
 pub fn saml_relay(config: &Config, provider_id: Uuid) -> Result<(String, String), FlowError> {

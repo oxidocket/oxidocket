@@ -353,6 +353,12 @@ async fn oidc_callback(
             return Ok(fail("idp_error"));
         }
     };
+    // Single use, enforced locally: a replayed callback (same cookie, same
+    // state) fails even if the IdP lets an authorization code be redeemed twice.
+    if !flow::claim_oidc_state(&state.db, state_param).await? {
+        tracing::warn!(provider = %id, "OIDC callback replayed");
+        return Ok(fail(flow::FlowError::Expired.code()));
+    }
     let ident = oidc::identity(&claims, provider.config.mapping());
     let user_id = match resolve(&state, &provider, &ident).await? {
         Ok(u) => u,
