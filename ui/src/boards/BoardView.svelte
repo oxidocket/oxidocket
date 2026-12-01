@@ -18,7 +18,7 @@
   import { createBoardStore, viewCache } from '../lib/board/store.js';
   import { allowedColumns, cellKey, filterModel, findCard, toModelTarget } from '../lib/board/model.js';
   import { describeDrop } from '../lib/board/keyboardDrag.js';
-  import { createWipNotices, planUndo, undoSkippedText, undoTargets } from '../lib/board/wipNotice.js';
+  import { createWipNotices, moveToastText, planUndo, undoSkippedText, undoTargets } from '../lib/board/wipNotice.js';
   import { matchesQuick, parseQuick } from '../lib/board/quickFilters.js';
   import { useVirtual } from '../lib/board/virtual.js';
   import { formatCount, formatPoints } from '../lib/format.js';
@@ -108,7 +108,14 @@
   }
 
   let wipDialog = $state(null);
-  // Soft limits: the first move past a column's limit in this session says so (with Undo); the column header shows it after that.
+  // The card the refused move was for: focus goes back to it when the dialog closes.
+  let wipCard = null;
+  $effect(() => {
+    if (wipDialog) wipCard = wipDialog.ids[0];
+  });
+  const wipReturn = () => (wipCard ? document.querySelector(`[data-list] [data-card="${CSS.escape(wipCard)}"]`) : null);
+  // Every move offers Undo; the first move past a column's soft limit in this
+  // session also says so (the column header shows it after that).
   const wipNotices = createWipNotices();
 
   async function run(ids, target, opts) {
@@ -125,11 +132,13 @@
     } else if (r.moved.length) {
       surface.say(`Moved ${names.length > 1 ? `${names.length} cards` : names[0]} to ${describeDrop(snap.model, { ids, target })}.`);
       const notice = wipNotices.take(r.wipWarning);
-      if (notice) {
+      // Moves made by Undo itself offer no Undo of their own.
+      if (!opts?.undoing) {
+        if (undoable) dismiss(undoable.toast);
         const move = { back, after: undoTargets(snap.model, ids), toast: 0 };
-        move.toast = toast.info(`${notice}. Press Z to undo.`, { action: { label: 'Undo', run: () => undo(move) } });
+        move.toast = toast.info(moveToastText(names, notice), { action: { label: 'Undo', run: () => undo(move) } });
         undoable = move;
-      }
+      } else if (notice) toast.info(notice);
     }
   }
 
@@ -145,7 +154,7 @@
     if (undoable === move) undoable = null;
     dismiss(move.toast);
     const { replay, skipped } = planUndo(snap.model, move.back, move.after);
-    for (const b of replay) await run(b.ids, b.target, {});
+    for (const b of replay) await run(b.ids, b.target, { undoing: true });
     if (skipped.length) {
       const text = undoSkippedText(skipped);
       toast.info(text);
@@ -306,7 +315,7 @@
   </div>
 {/if}
 
-<Dialog open={!!wipDialog} title={wipDialog ? (wipDialog.wip.board_id !== model?.board.id ? `${wipDialog.wip.column} on ${wipDialog.wip.board} is full` : `${wipDialog.wip.column} is full`) : ''} size="sm" onclose={() => (wipDialog = null)}>
+<Dialog open={!!wipDialog} title={wipDialog ? (wipDialog.wip.board_id !== model?.board.id ? `${wipDialog.wip.column} on ${wipDialog.wip.board} is full` : `${wipDialog.wip.column} is full`) : ''} size="sm" onclose={() => (wipDialog = null)} returnFocus={wipReturn}>
   {#if wipDialog}
     <p>
       {wipDialog.wip.column}{wipDialog.wip.board_id !== model?.board.id ? ` on the board "${wipDialog.wip.board}"` : ''} has a hard limit of

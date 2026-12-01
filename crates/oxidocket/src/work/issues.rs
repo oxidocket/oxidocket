@@ -859,20 +859,27 @@ async fn check_references(
 ) -> ApiResult<()> {
     let project_id = before.project_id;
     if v.status_id != before.status.id {
-        if statuses::get(&mut *conn, project_id, v.status_id)
-            .await
-            .is_err()
-        {
-            errors.add("status_id", "no such status in this project");
-        } else if enforce.transitions
-            && !statuses::transition_allowed(conn, project_id, before.status.id, v.status_id)
-                .await?
-        {
-            let msg = format!(
-                "the workflow does not allow moving from {}",
-                before.status.name
-            );
-            errors.add("status_id", msg);
+        match statuses::get(&mut *conn, project_id, v.status_id).await {
+            Err(_) => errors.add("status_id", "no such status in this project"),
+            Ok(target)
+                if enforce.transitions
+                    && !statuses::transition_allowed(
+                        conn,
+                        project_id,
+                        before.status.id,
+                        v.status_id,
+                    )
+                    .await? =>
+            {
+                errors.add(
+                    "status_id",
+                    format!(
+                        "the workflow does not allow moving from {} to {}",
+                        before.status.name, target.name
+                    ),
+                );
+            }
+            Ok(_) => {}
         }
     }
     let old_assignee = before.assignee.as_ref().map(|a| a.id);

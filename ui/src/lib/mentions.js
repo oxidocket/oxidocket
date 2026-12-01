@@ -117,10 +117,16 @@ export function mentionAtCaret(value, caret) {
   return { start: m.index + m[1].length, query: m[2] };
 }
 
-/** Insert `@username ` for the mention being typed; returns the new value and caret. */
+/**
+ * Insert `@username` for the mention being typed, with a space after it
+ * unless a space or punctuation follows already; returns the new value and
+ * the caret (after the space, if there is one).
+ */
 export function insertMention(value, { start, query }, username) {
   const end = start + 1 + query.length;
   const rest = value.slice(end);
-  const insert = `@${username}${/^\s/.test(rest) ? '' : ' '}`;
-  return { value: value.slice(0, start) + insert + rest, caret: start + insert.length + (/^\s/.test(rest) ? 1 : 0) };
+  const spaced = /^\s/.test(rest);
+  const punctuated = /^[.,;:!?)\]}'"]/.test(rest);
+  const insert = `@${username}${spaced || punctuated ? '' : ' '}`;
+  return { value: value.slice(0, start) + insert + rest, caret: start + insert.length + (spaced ? 1 : 0) };
 }

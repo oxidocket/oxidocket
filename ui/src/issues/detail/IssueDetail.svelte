@@ -224,16 +224,20 @@
   $effect(() => {
     if (status !== 'ready') return;
     const group = 'Open issue';
-    const field = (id, title, keys, name) => ({ id, title, group, keys, icon: 'pencil', palette: !!canEdit, run: () => canEdit && fields?.show(name) });
+    // Editing keys: in the palette and the ? help only for people who may edit.
+    const edit = { palette: !!canEdit, help: !!canEdit };
+    const field = (id, title, keys, name) => ({ id, title, group, keys, icon: 'pencil', ...edit, run: () => canEdit && fields?.show(name) });
     return registerCommands([
       field('issue-status', 'Change status', ISSUE_KEYS.status, 'status'),
       field('issue-assign', 'Change assignee', ISSUE_KEYS.assign, 'assignee'),
       field('issue-priority', 'Change priority', ISSUE_KEYS.priority, 'priority'),
       field('issue-labels', 'Change labels', ISSUE_KEYS.labels, 'labels'),
-      { id: 'issue-assign-me', title: 'Assign to me', group, keys: ISSUE_KEYS.assignMe, icon: 'user', palette: !!canEdit, run: () => canEdit && fields?.assignToMe() },
-      { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', palette: !!canEdit, run: () => timeline?.focusComposer() },
+      { id: 'issue-assign-me', title: 'Assign to me', group, keys: ISSUE_KEYS.assignMe, icon: 'user', ...edit, run: () => canEdit && fields?.assignToMe() },
+      { id: 'issue-comment', title: 'Comment', group, keys: ISSUE_KEYS.comment, icon: 'message', ...edit, run: () => timeline?.focusComposer() },
       { id: 'issue-copy-link', title: `Copy link to ${untrack(() => liveKey)}`, group, icon: 'link', run: copyLink },
-      { id: 'issue-edit-description', title: 'Edit description', group, keys: ISSUE_KEYS.editDescription, icon: 'pencil', palette: !!canEdit, run: () => canEdit && !editingDesc && startDesc() },
+      { id: 'issue-edit-description', title: 'Edit description', group, keys: ISSUE_KEYS.editDescription, icon: 'pencil', ...edit, run: () => canEdit && !editingDesc && startDesc() },
+      // Asks first, like the ⋯ menu.
+      ...(canDelete ? [{ id: 'issue-delete', title: `Delete ${untrack(() => liveKey)}`, group, icon: 'trash', keywords: 'delete remove issue', run: () => (confirmDelete = true) }] : []),
     ]);
   });
 
@@ -378,6 +382,9 @@ function keepMine() {
     stopDesc();
   }
 
+  // Is there a location to show above the title (side panel, or a parent)?
+  const hasTrail = $derived(mode === 'panel' || !!issue?.parent);
+
   function copyLink() {
     copyText(`${location.origin}/issues/${issue.key}`, `Copied a link to ${issue.key}`);
   }
@@ -433,18 +440,7 @@ function keepMine() {
       </EmptyState>
     </div>
   {:else if issue}
-    <header class="top">
-      <nav class="trail" aria-label="Issue location">
-        {#if meta.project && mode === 'panel'}
-          <a href="/projects/{encodeURIComponent(meta.project.key)}" class="proj"><ProjectSwatch project={meta.project} size={18} />{meta.project.name}</a>
-          <Icon name="chevron-right" size={14} />
-        {/if}
-        {#if issue.parent}
-          <a href="/issues/{encodeURIComponent(issue.parent.key)}" class="mono">{issue.parent.key}</a>
-          <Icon name="chevron-right" size={14} />
-        {/if}
-        {#if mode === 'panel' || issue.parent}<span class="keyline"><TypeIcon type={issue.type} size={15} /><span class="mono key">{issue.key}</span></span>{/if}
-      </nav>
+    {#snippet tools()}
       <div class="tools">
         <IconButton icon="link" label="Copy link" size="sm" onclick={copyLink} />
         {#if mode === 'panel'}
@@ -459,9 +455,26 @@ function keepMine() {
           <IconButton icon="x" label="Close" shortcut="Esc" size="sm" onclick={() => onclose?.()} />
         {/if}
       </div>
+    {/snippet}
+    <!-- The location trail (in the side panel, or under a parent) with the tools beside it; on a full page without a parent the tools sit on the title row instead of a row of their own. -->
+    {#if hasTrail}
+    <header class="top">
+      <nav class="trail" aria-label="Issue location">
+        {#if meta.project && mode === 'panel'}
+          <a href="/projects/{encodeURIComponent(meta.project.key)}" class="proj"><ProjectSwatch project={meta.project} size={18} />{meta.project.name}</a>
+          <Icon name="chevron-right" size={14} />
+        {/if}
+        {#if issue.parent}
+          <a href="/issues/{encodeURIComponent(issue.parent.key)}" class="mono">{issue.parent.key}</a>
+          <Icon name="chevron-right" size={14} />
+        {/if}
+        {#if mode === 'panel' || issue.parent}<span class="keyline"><TypeIcon type={issue.type} size={15} /><span class="mono key">{issue.key}</span></span>{/if}
+      </nav>
+      {@render tools()}
     </header>
+    {/if}
 
-    <div class="title" class:flash={flashed.has('summary')}>
+    <div class="title" class:flash={flashed.has('summary')} class:with-tools={!hasTrail}>
       {#if editingSummary}
         <input class="summary-input" aria-label="Summary" bind:value={summaryDraft} maxlength="255" onkeydown={onSummaryKey} onblur={saveSummary} {@attach autofocus} />
       {:else}
@@ -471,6 +484,7 @@ function keepMine() {
           {:else}{issue.summary}{/if}
         </svelte:element>
       {/if}
+      {#if !hasTrail}{@render tools()}{/if}
     </div>
 
     <div class="body">
@@ -611,6 +625,18 @@ function keepMine() {
   .title {
     margin: 0 0 var(--space-5) calc(-1 * var(--space-2));
     border-radius: var(--radius-sm);
+  }
+  .title.with-tools {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+  .title.with-tools > :first-child {
+    flex: 1;
+    min-width: 0;
+  }
+  .title.with-tools .tools {
+    margin-top: var(--space-1-5);
   }
   .summary {
     font-size: var(--text-2xl);

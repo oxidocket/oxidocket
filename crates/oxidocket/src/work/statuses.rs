@@ -182,6 +182,13 @@ pub struct NewStatus {
     pub color: String,
     /// Defaults to after the last status.
     pub position: Option<i32>,
+    /// In a restricted workflow: the statuses that may move into this one.
+    /// Omitted or `null`: every other status, so the new one is never
+    /// stranded. Ignored when any status may move to any other.
+    pub allow_from: Option<Vec<Uuid>>,
+    /// In a restricted workflow: the statuses this one may move to.
+    /// Omitted or `null`: every other status.
+    pub allow_to: Option<Vec<Uuid>>,
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -239,6 +246,16 @@ pub async fn create(
     let mut errors = FieldErrors::default();
     let name = errors.text("name", &new.name, 1, 40);
     errors.color("color", &new.color);
+    let existing: Vec<Uuid> = list(&mut *conn, project_id)
+        .await?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    for (field, ids) in [("allow_from", &new.allow_from), ("allow_to", &new.allow_to)] {
+        if ids.iter().flatten().any(|id| !existing.contains(id)) {
+            errors.add(field, "unknown status");
+        }
+    }
     errors.finish()?;
     let id = Uuid::now_v7();
     sqlx::query(
@@ -255,6 +272,33 @@ pub async fn create(
     .execute(&mut *conn)
     .await
     .map_err(name_conflict)?;
+    // A restricted workflow: connect it (every other status both ways unless
+    // narrowed), so no issue can be stranded in it or unable to reach it.
+    let restricted: bool =
+        sqlx::query_scalar("SELECT transitions_restricted FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if restricted {
+        let from = new.allow_from.unwrap_or_else(|| existing.clone());
+        let to = new.allow_to.unwrap_or_else(|| existing.clone());
+        let pairs: Vec<(Uuid, Uuid)> = from
+            .iter()
+            .map(|f| (*f, id))
+            .chain(to.iter().map(|t| (id, *t)))
+            .collect();
+        let (froms, tos): (Vec<Uuid>, Vec<Uuid>) = pairs.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO workflow_transitions (project_id, from_status_id, to_status_id)
+             SELECT $1, f, t FROM unnest($2::uuid[], $3::uuid[]) AS x(f, t)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(project_id)
+        .bind(froms)
+        .bind(tos)
+        .execute(&mut *conn)
+        .await?;
+    }
     audit_and_publish(
         conn,
         events,

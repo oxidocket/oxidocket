@@ -1,6 +1,7 @@
-// Soft WIP limits: a move past a column's limit succeeds, and the server
-// returns a structured `wip_warning`. People hear about it once per column
-// per browser session (with Undo); after that the column header shows it.
+// Moves and soft WIP limits. Every move offers Undo (a quiet toast, or `z`).
+// A move past a column's limit succeeds, and the server returns a structured
+// `wip_warning`: the toast says so once per column per browser session;
+// after that the column header shows it.
 
 import { cellKey, cellOf } from './model.js';
 
@@ -8,6 +9,12 @@ const KEY = 'oxidocket.board.wipWarned';
 
 /** "In Progress is over its limit (17/6)". */
 export const wipNoticeText = (w) => `${w.column} is over its limit (${w.count}/${w.max_wip})`;
+
+/** A move's toast: what moved, after the limit notice when there is one. */
+export function moveToastText(keys, notice = null) {
+  const what = keys.length > 1 ? `${keys.length} cards` : keys[0];
+  return notice ? `${notice}. Moved ${what}` : `Moved ${what}`;
+}
 
 /**
  * Remembers which columns already got their notice in this session.

@@ -56,6 +56,9 @@
   let timer = null;
   const listId = `${uid}-mentions`;
   const open = $derived(!!suggest?.items.length);
+  // Looked up, and nobody who can see the project matches what was typed.
+  const nobody = $derived(!!suggest?.searched && !!suggest.query && !suggest.items.length);
+  const NOBODY = 'No one by that name can see this project';
 
   function closeSuggest() {
     clearTimeout(timer);
@@ -76,7 +79,7 @@
       const ctrl = (lookup = new AbortController());
       try {
         const items = await suggestMentions(project, at.query, { signal: ctrl.signal });
-        if (suggest?.start === at.start && suggest.query === at.query) suggest = { ...suggest, items, active: 0 };
+        if (suggest?.start === at.start && suggest.query === at.query) suggest = { ...suggest, items, active: 0, searched: true };
       } catch {
         /* aborted or failed: no suggestions */
       }
@@ -184,8 +187,10 @@
           </li>
         {/each}
       </ul>
+    {:else if nobody}
+      <p class="mentions none" aria-hidden="true">{NOBODY}</p>
     {/if}
-    <span class="visually-hidden" aria-live="polite">{open ? `${suggest.items.length} ${suggest.items.length === 1 ? 'person' : 'people'} to mention. Up and down to choose, Enter to insert.` : ''}</span>
+    <span class="visually-hidden" aria-live="polite">{open ? `${suggest.items.length} ${suggest.items.length === 1 ? 'person' : 'people'} to mention. Up and down to choose, Enter to insert.` : nobody ? NOBODY : ''}</span>
   {:else}
     <div class="preview" tabindex="-1">
       <Markdown {project} source={value} empty="Nothing to preview yet." />
@@ -225,6 +230,12 @@
     border-radius: var(--radius-md);
     background: var(--surface-raised, var(--surface));
     box-shadow: var(--shadow-3, var(--shadow-1));
+  }
+  .mentions.none {
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
   .mentions li {
     display: flex;

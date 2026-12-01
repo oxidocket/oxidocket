@@ -38,6 +38,11 @@ export function dialogFocusTarget(panel) {
     return panel;
   }
   const field = visible(FIELD)[0];
+  // A radio: the chosen one of its group (where Tab would land), else the first.
+  if (field?.type === 'radio' && field.name) {
+    const group = visible(`input[type="radio"]`).filter((r) => r.name === field.name && r.form === field.form);
+    return group.find((r) => r.checked) ?? field;
+  }
   if (field) return field;
   const primary = primaryAction(panel);
   if (primary) return primary;

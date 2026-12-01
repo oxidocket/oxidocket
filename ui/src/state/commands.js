@@ -49,8 +49,12 @@ export function baseCommands() {
     { id: 'go-tokens', title: 'Go to API tokens', group: 'Navigation', icon: 'key', keys: 'g t', keywords: 'pat personal access', run: go('/settings/tokens') },
     { id: 'go-security', title: 'Go to password and sessions', group: 'Navigation', icon: 'shield', keywords: 'security sign out devices', run: go('/settings/security') },
 
-    // Hidden from the palette when it would be refused; the `c` key still explains why.
-    { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', palette: !createIssueRefusal(issueUi.contextProject), run: () => openCreateIssue() },
+    // Hidden from the palette and the ? help when it would be refused; the
+    // `c` key stays bound and explains why.
+    (() => {
+      const allowed = !createIssueRefusal(issueUi.contextProject);
+      return { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', palette: allowed, help: allowed, run: () => openCreateIssue() };
+    })(),
     {
       id: 'new-project',
       title: 'Create project',

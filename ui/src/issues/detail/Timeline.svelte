@@ -2,6 +2,7 @@
   // One timeline of comments and field changes, oldest first, with the
   // comment box at the end (members and admins can comment). Comments are Markdown; authors edit and delete
   // their own, project admins moderate.
+  import { keepInView } from '../../lib/scroll.js';
   import Avatar from '../../components/Avatar.svelte';
   import Icon from '../../components/Icon.svelte';
   import IconButton from '../../components/IconButton.svelte';
@@ -72,7 +73,9 @@ $effect(() => {
     if (idx < matching.length - limit) limit = matching.length - idx;
     tick().then(() => {
       const el = document.getElementById(`comment-${id}`);
-      el?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      // Content still loading above it would push it down: keep it in view
+      // until the page settles (or the reader scrolls).
+      if (el) keepInView(el, { smooth: !matchMedia('(prefers-reduced-motion: reduce)').matches });
       el?.focus({ preventScroll: true });
       flashed = id;
       setTimeout(() => (flashed = null), 2500);

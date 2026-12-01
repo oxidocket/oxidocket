@@ -5,6 +5,7 @@
 // Pure functions, tested in plan.test.js.
 
 import { formatCount } from '../format.js';
+import { plainText } from '../markdownText.js';
 import { describeSetting, settingLabel } from '../../routes/admin/lib/settingsForm.js';
 
 const ORDER = [
@@ -231,16 +232,8 @@ export function plainMessage(text = '') {
   );
 }
 
-/**
- * Markdown (banner text) as plain words: bold and code markup dropped.
- * `__` only counts at word edges, so snake__case__names stay intact.
- */
-export function plainText(text = '') {
-  return String(text)
-    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1')
-    .replace(/(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)/g, '$1')
-    .replace(/`([^`]+)`/g, '$1');
-}
+// Markdown (banner text, server messages) as plain words: shared with the palette.
+export { plainText };
 
 /** What happens to a project's issue keys and ids. */
 export const idsText = (preserved) => (preserved ? 'Issue keys kept' : 'Copied with new keys');

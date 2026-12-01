@@ -525,3 +525,117 @@ async fn reordering_statuses_keeps_the_workflow_version(pool: PgPool) {
         .await
         .assert_status(200);
 }
+
+/// A status added to a restricted workflow is never stranded: by default
+/// every other status may move into it and it may move to every other one;
+/// `allow_from` / `allow_to` narrow that (unknown statuses are refused).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_new_status_in_a_restricted_workflow_is_reachable(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WFN").await;
+    let todo = status_id(&app, &t.admin, "WFN", "To Do").await;
+    let done = status_id(&app, &t.admin, "WFN", "Done").await;
+    app.put("/api/v1/projects/WFN/workflow/transitions")
+        .token(&t.admin)
+        .json(json!({ "restricted": true, "transitions": [{ "from_status_id": todo, "to_status_id": done }] }))
+        .send()
+        .await
+        .assert_status(200);
+    let moves = |w: &serde_json::Value, id: &str| {
+        let ts = w["transitions"].as_array().unwrap();
+        let into = ts.iter().filter(|t| t["to_status_id"] == id).count();
+        let out = ts.iter().filter(|t| t["from_status_id"] == id).count();
+        (into, out)
+    };
+    let created = app
+        .post("/api/v1/projects/WFN/statuses")
+        .token(&t.admin)
+        .json(json!({ "name": "Blocked", "category": "in_progress", "color": "#ef4444" }))
+        .send()
+        .await;
+    created.assert_status(201);
+    let blocked = created.json["id"].as_str().unwrap().to_owned();
+    let w = app
+        .get("/api/v1/projects/WFN/workflow")
+        .token(&t.admin)
+        .send()
+        .await
+        .json
+        .clone();
+    let others = w["statuses"].as_array().unwrap().len() - 1;
+    assert_eq!(
+        moves(&w, &blocked),
+        (others, others),
+        "connected both ways by default"
+    );
+
+    let narrow = app
+        .post("/api/v1/projects/WFN/statuses")
+        .token(&t.admin)
+        .json(json!({ "name": "Waiting", "category": "in_progress", "color": "#eab308", "allow_from": [todo], "allow_to": [] }))
+        .send()
+        .await;
+    narrow.assert_status(201);
+    let waiting = narrow.json["id"].as_str().unwrap().to_owned();
+    let w = app
+        .get("/api/v1/projects/WFN/workflow")
+        .token(&t.admin)
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(moves(&w, &waiting), (1, 0));
+
+    let bad = app
+        .post("/api/v1/projects/WFN/statuses")
+        .token(&t.admin)
+        .json(json!({ "name": "Odd", "category": "todo", "color": "#64748b", "allow_to": ["01a00000-0000-7000-8000-000000000000"] }))
+        .send()
+        .await;
+    assert_invalid(&bad, "allow_to");
+
+    // Unrestricted workflows need no transitions: none are added.
+    let free = team(&app, "WFF").await;
+    app.post("/api/v1/projects/WFF/statuses")
+        .token(&free.admin)
+        .json(json!({ "name": "Blocked", "category": "in_progress", "color": "#ef4444" }))
+        .send()
+        .await
+        .assert_status(201);
+    let w = app
+        .get("/api/v1/projects/WFF/workflow")
+        .token(&free.admin)
+        .send()
+        .await
+        .json
+        .clone();
+    assert_eq!(w["transitions"], json!([]));
+}
+
+/// A refused move names where from and where to.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_refused_move_names_both_statuses(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WFR").await;
+    let todo = status_id(&app, &t.admin, "WFR", "To Do").await;
+    let doing = status_id(&app, &t.admin, "WFR", "In Progress").await;
+    let done = status_id(&app, &t.admin, "WFR", "Done").await;
+    app.put("/api/v1/projects/WFR/workflow/transitions")
+        .token(&t.admin)
+        .json(json!({ "restricted": true, "transitions": [{ "from_status_id": todo, "to_status_id": doing }] }))
+        .send()
+        .await
+        .assert_status(200);
+    let i = issue(&app, &t.member, "WFR", "Ship it").await;
+    let res = app
+        .patch(&format!("/api/v1/issues/{}", i["key"].as_str().unwrap()))
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await;
+    res.assert_status(422);
+    assert_eq!(
+        res.json["errors"]["status_id"],
+        json!(["the workflow does not allow moving from To Do to Done"])
+    );
+}
