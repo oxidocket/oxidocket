@@ -31,6 +31,8 @@ fn rejection_to_error(rejection: &JsonRejection) -> ApiError {
         return ApiError::bad_request(text);
     }
     let detail = text.strip_prefix(PREFIX).unwrap_or(&text);
+    // serde positions ("at line 1 column 34") mean nothing to people.
+    let detail = detail.rfind(" at line ").map_or(detail, |i| &detail[..i]);
     let (field, message) = split_field(detail);
     ApiError::invalid(field, message)
 }
@@ -58,14 +60,11 @@ mod tests {
     #[test]
     fn names_the_field() {
         assert_eq!(
-            split_field("priority: unknown variant `x` at line 1 column 3"),
-            (
-                "priority".into(),
-                "unknown variant `x` at line 1 column 3".into()
-            )
+            split_field("priority: unknown variant `x`"),
+            ("priority".into(), "unknown variant `x`".into())
         );
         assert_eq!(
-            split_field("missing field `summary` at line 1 column 2"),
+            split_field("missing field `summary`"),
             ("summary".into(), "is required".into())
         );
         assert_eq!(
