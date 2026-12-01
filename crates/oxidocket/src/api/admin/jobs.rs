@@ -1,6 +1,6 @@
 //! Background jobs console: list, inspect, retry, cancel, and queue stats.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     Json,
@@ -8,7 +8,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -58,6 +58,40 @@ pub struct AdminJob {
     pub cancellable: bool,
     /// The kind in words ("Export"); the kind itself when it has none.
     pub kind_label: String,
+    /// This job in words: the kind, made specific where the payload says
+    /// more ("Instance export", "Project export (WR)").
+    pub label: String,
+}
+
+/// Project ids a job's payload names (project exports).
+fn payload_projects(payload: &Value) -> impl Iterator<Item = Uuid> + '_ {
+    payload
+        .get("project_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.parse().ok())
+}
+
+/// A job in words; `keys` maps project ids to keys.
+fn job_label(job: &Job, keys: &HashMap<Uuid, String>) -> String {
+    if job.kind != crate::portability::EXPORT_JOB {
+        return kind_label(&job.kind).to_owned();
+    }
+    match job.payload.get("scope").and_then(Value::as_str) {
+        Some("instance") => "Instance export".to_owned(),
+        Some("project") => {
+            let named: Vec<&str> = payload_projects(&job.payload)
+                .filter_map(|id| keys.get(&id).map(String::as_str))
+                .collect();
+            if named.is_empty() {
+                "Project export".to_owned()
+            } else {
+                format!("Project export ({})", named.join(", "))
+            }
+        }
+        _ => kind_label(&job.kind).to_owned(),
+    }
 }
 
 /// Job kinds in words: the one vocabulary for the jobs console and the
@@ -135,7 +169,7 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
             in_words(r.run_at - now)
         ),
         "queued" if r.run_at > now => {
-            format!("Scheduled to run {}.", in_words(r.run_at - now))
+            format!("Waiting: its next run is {}.", in_words(r.run_at - now))
         }
         "queued" => "Waiting for a free worker. You can cancel it.".into(),
         "running" if r.locked_until.is_some_and(|t| t < now) => {
@@ -147,7 +181,7 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
             j.attempts,
             j.max_attempts
         ),
-        "succeeded" => "Finished successfully.".into(),
+        "succeeded" => "Done: it finished successfully.".into(),
         "failed" => format!(
             "Failed after {} attempt(s){}. Retry re-queues it with fresh attempts.",
             j.attempts,
@@ -164,6 +198,22 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
 async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
     let refs = users::refs_by_ids(&state.db, &ids).await?;
+    let mut project_ids: Vec<Uuid> = rows
+        .iter()
+        .flat_map(|r| payload_projects(&r.job.payload))
+        .collect();
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
+            .bind(&project_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect()
+    };
     let now = Utc::now();
     Ok(rows
         .into_iter()
@@ -173,6 +223,7 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
                 hint: hint(&r, registered, now),
                 cancellable: r.job.status == "queued" && housekeeping(&r.job.kind).is_none(),
                 kind_label: kind_label(&r.job.kind).to_owned(),
+                label: job_label(&r.job, &keys),
                 creator: r.job.created_by.and_then(|id| refs.get(&id).cloned()),
                 handler_registered: registered,
                 run_at: r.run_at,

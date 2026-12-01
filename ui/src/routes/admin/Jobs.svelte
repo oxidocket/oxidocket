@@ -76,7 +76,7 @@
     try {
       const updated = await api.post(`/admin/jobs/${encodeURIComponent(job.id)}/${action}`);
       pager.update((j) => (j.id === updated.id ? updated : j));
-      toast.success(action === 'retry' ? `Queued “${jobKind(job)}” to run again` : `Cancelled “${jobKind(job)}”`);
+      toast.success(action === 'retry' ? `“${jobKind(job)}” is waiting to run again` : `Cancelled “${jobKind(job)}”`);
       loadStats();
       return updated;
     } catch (e) {
@@ -95,7 +95,7 @@
 <div class="adm-head">
   <div>
     <h2>Jobs</h2>
-    <p>Work the server does in the background, like imports and exports. Failed jobs can be retried; queued ones cancelled.</p>
+    <p>Work the server does in the background, like imports and exports. Failed jobs can be retried; waiting ones cancelled.</p>
   </div>
   <div class="adm-actions refresh">
     <label class="auto"><input type="checkbox" bind:checked={auto} /> Auto-refresh</label>
@@ -106,7 +106,7 @@
 
 {#if stats}
   <div class="health panel">
-    <div><span class="k">Waiting</span><span class="v">{formatCount(stats.by_status.queued ?? 0)}</span><span class="s">{stats.oldest_queued_age_seconds > 0 ? `oldest for ${formatDuration(stats.oldest_queued_age_seconds)}` : stats.by_status.queued ? 'scheduled for later' : 'nothing waiting'}</span></div>
+    <div><span class="k">Waiting</span><span class="v">{formatCount(stats.by_status.queued ?? 0)}</span><span class="s">{stats.oldest_queued_age_seconds > 0 ? `oldest for ${formatDuration(stats.oldest_queued_age_seconds)}` : stats.by_status.queued ? 'all due later' : 'nothing waiting'}</span></div>
     <div><span class="k">Running</span><span class="v">{formatCount(stats.by_status.running ?? 0)}</span><span class="s" class:warn={stats.expired_leases > 0}>{stats.expired_leases ? `${stats.expired_leases} lost their worker` : 'all healthy'}</span></div>
     <div><span class="k">Failed today</span><span class="v" class:bad={stats.failed_last_24h > 0}>{formatCount(stats.failed_last_24h)}</span><span class="s">in the last 24 hours</span></div>
     <div><span class="k">All jobs</span><span class="v">{formatCount(stats.total)}</span><span class="s">{kinds.length === 1 ? '1 kind' : `${kinds.length} kinds`}</span></div>

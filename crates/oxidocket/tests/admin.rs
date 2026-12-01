@@ -1088,6 +1088,47 @@ async fn job_with(app: &TestApp, kind: &str, by: Option<Uuid>, sql_set: &str) ->
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn export_jobs_say_what_they_export(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let wr = app
+        .post("/api/v1/projects")
+        .token(&root)
+        .json(json!({ "key": "WR", "name": "Website" }))
+        .send()
+        .await;
+    wr.assert_status(201);
+    let wr_id = wr.json["id"].as_str().unwrap().to_owned();
+    let whole = jobs::enqueue(
+        app.db(),
+        "portability.export",
+        json!({ "scope": "instance", "include_emails": false, "include_password_hashes": false }),
+        None,
+    )
+    .await
+    .unwrap();
+    let one = jobs::enqueue(app.db(), "portability.export", json!({ "scope": "project", "project_ids": [wr_id], "include_emails": false, "include_password_hashes": false }), None)
+        .await
+        .unwrap();
+    let label = |id: Uuid| {
+        let req = app.get(&format!("/api/v1/admin/jobs/{id}")).token(&root);
+        async move { req.send().await.json["label"].as_str().unwrap().to_owned() }
+    };
+    assert_eq!(label(whole).await, "Instance export");
+    assert_eq!(label(one).await, "Project export (WR)");
+    let list = app.get("/api/v1/admin/jobs").token(&root).send().await;
+    assert!(
+        list.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["label"] == "Project export (WR)"),
+        "{}",
+        list.json
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn housekeeping_jobs_are_not_cancellable(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
