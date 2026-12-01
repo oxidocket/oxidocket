@@ -13,7 +13,7 @@
   import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
   import { safeRedirect } from './lib/router.js';
-  import { crumbsFor, documentTitle } from './shell/crumbs.js';
+  import { crumbsFor, documentTitle, titleSettled } from './shell/crumbs.js';
 
   const isPublic = $derived(!!nav.route?.public);
 
@@ -47,8 +47,15 @@
     else if (session.status === 'anon') resetProjects();
   });
 
+  // One writer for the tab title, and only once it is final (see titleSettled):
+  // no "OxiDocket" -> instance name or key -> project name flips. Pages that
+  // never report (a missing project) get the interim title after a moment.
+  let titleTimer;
   $effect(() => {
-    document.title = documentTitle(crumbsFor(nav, page), instance.name);
+    const title = documentTitle(crumbsFor(nav, page), instance.name);
+    clearTimeout(titleTimer);
+    if (titleSettled(nav, page, instance.status)) document.title = title;
+    else titleTimer = setTimeout(() => (document.title = title), 1500);
   });
 
   // Global shortcuts, only for signed-in users. While a modal is open only

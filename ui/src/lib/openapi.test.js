@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { curlFor, exampleFor, fillPath, groupByTag, objectProps, operations, refName, resolve, typeLabel } from './openapi.js';
+import { curlFor, exampleFor, fillPath, groupByTag, objectProps, operations, adminOnly, opTitle, plainText, refName, resolve, typeLabel } from './openapi.js';
 
 const doc = {
   openapi: '3.1.0',
@@ -157,6 +157,37 @@ describe('objectProps', () => {
   });
   it('returns null for non-objects', () => {
     expect(objectProps(doc, { type: 'string' })).toBeNull();
+  });
+});
+
+describe('adminOnly', () => {
+  const op = (apiPath, summary = '', description = '') => ({ apiPath, summary, description });
+  it.each([
+    [op('/admin/auth-providers', 'Create an identity provider.'), true],
+    [op('/users', 'Create a local user. Admin only.'), true],
+    [op('/projects/import', 'Upload a project archive (one or more projects; administrators, because'), true],
+    [op('/admin/export', 'Export the whole instance (administrators): every user'), true],
+    [op('/jobs/{id}', 'Get a background job. Visible to its creator and administrators.'), false],
+    [op('/users', 'List users, ordered by username. Only administrators can search by email,'), false],
+    [op('/projects', 'Create a project. You become its admin; default issue types and workflow are added.'), false],
+  ])('%o -> %s', (o, expected) => expect(adminOnly(o)).toBe(expected));
+});
+
+describe("plainText / opTitle", () => {
+  it("strips Markdown to readable text", () => {
+    expect(plainText("Export the audit log, honouring\n`GET /admin/audit` filters. **Fast**, _quiet_ and [linked](https://x.test).")).toBe("Export the audit log, honouring GET /admin/audit filters. Fast, quiet and linked.");
+    expect(plainText(null)).toBe("");
+  });
+  it("titles an operation by its first sentence, without the full stop", () => {
+    expect(opTitle({ id: "getUser", summary: "Get a user by id or username." })).toBe("Get a user by id or username");
+    expect(opTitle({ id: "updateAuthSettings", summary: "Update instance-wide login settings. Disabling local login requires\nmore." })).toBe("Update instance-wide login settings");
+    expect(opTitle({ id: "x", summary: "Uses `e.g.` and v1.2 safely. Next." })).toBe("Uses e.g. and v1.2 safely");
+  });
+  it("falls back to the operation id and caps long titles", () => {
+    expect(opTitle({ id: "getMeta", summary: "" })).toBe("getMeta");
+    const long = opTitle({ id: "x", summary: "a".repeat(120) });
+    expect(long.length).toBeLessThanOrEqual(72);
+    expect(long.endsWith("…")).toBe(true);
   });
 });
 

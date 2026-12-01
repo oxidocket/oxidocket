@@ -27,7 +27,9 @@
   let response = $state(null);
   let view = $state('body');
 
-  // Reset the form whenever the operation changes.
+  // Reset the form whenever the operation changes. Fields read through a
+  // function binding (`?? ''`), so a newly shown operation never binds
+  // `undefined` into Input before this effect runs.
   $effect(() => {
     op;
     values = {};
@@ -88,7 +90,7 @@
       {#each [...pathParams, ...queryParams] as p (p.in + p.name)}
         <Input
           label={p.name}
-          bind:value={values[p.name]}
+          bind:value={() => values[p.name] ?? '', (v) => (values[p.name] = v)}
           optional={!p.required}
           placeholder={p.in === 'path' ? 'required' : (p.schema?.type ?? '')}
           hint={p.description ?? (p.in === 'query' ? 'Query parameter' : 'Path parameter')}

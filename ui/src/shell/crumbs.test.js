@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { crumbsFor, documentTitle } from './crumbs.js';
+import { crumbsFor, documentTitle, titleSettled } from './crumbs.js';
 
 const project = { route: { name: 'project', title: 'Project' }, params: { key: 'OXI' } };
 
@@ -37,5 +37,31 @@ describe('crumbsFor / documentTitle', () => {
   it('names settings sections', () => {
     const c = crumbsFor({ route: { name: 'settings' }, params: { tab: 'tokens' } });
     expect(c.map((x) => x.label)).toEqual(['Settings', 'API tokens']);
+  });
+});
+
+describe('titleSettled', () => {
+  const settings = { route: { name: 'projectSettings' }, params: { key: 'WR' } };
+  const home = { route: { name: 'home' }, params: {} };
+  const op = { route: { name: 'explorer' }, params: { op: 'getUser' } };
+
+  it('waits for the instance name before writing any title', () => {
+    expect(titleSettled(home, {}, 'loading')).toBe(false);
+    expect(titleSettled(home, {}, 'idle')).toBe(false);
+    expect(titleSettled(home, {}, 'ready')).toBe(true);
+    expect(titleSettled(home, {}, 'error')).toBe(true); // the defaults are final
+  });
+
+  it('waits for project-scoped pages to report their name', () => {
+    expect(titleSettled(settings, {}, 'ready')).toBe(false); // would flash "Settings – WR"
+    expect(titleSettled(settings, { title: 'Website Relaunch' }, 'ready')).toBe(true);
+    expect(titleSettled({ route: { name: 'issue' }, params: { key: 'WR-1' } }, { title: 'WR-1 Fix' }, 'ready')).toBe(true);
+    expect(titleSettled({ route: { name: 'board' }, params: { key: 'WR' } }, {}, 'ready')).toBe(true); // board list
+    expect(titleSettled({ route: { name: 'board' }, params: { key: 'WR', board: 'b1' } }, {}, 'ready')).toBe(false);
+  });
+
+  it('titles explorer operations by their summary', () => {
+    expect(titleSettled(op, {}, 'ready')).toBe(false);
+    expect(documentTitle(crumbsFor(op, { title: 'Get a user by id or username' }))).toBe('Get a user by id or username – API explorer – OxiDocket');
   });
 });

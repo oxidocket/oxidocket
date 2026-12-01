@@ -9,12 +9,13 @@
   import SchemaView from './explorer/SchemaView.svelte';
   import JsonView from './explorer/JsonView.svelte';
   import TryIt from './explorer/TryIt.svelte';
+  import Markdown from '../issues/Markdown.svelte';
   import { BASE } from '../lib/api.js';
   import { reasonPhrase } from '../lib/http.js';
   import { filterList } from '../lib/fuzzy.js';
-  import { exampleFor, groupByTag, operations, refName } from '../lib/openapi.js';
+  import { exampleFor, groupByTag, operations, opTitle, refName } from '../lib/openapi.js';
   import { loadOpenApi } from '../lib/openapiDoc.js';
-  import { navigate } from '../state/nav.svelte.js';
+  import { navigate, page } from '../state/nav.svelte.js';
 
   /** @type {{ params: { op?: string } }} */
   let { params } = $props();
@@ -53,6 +54,10 @@
   const filtered = $derived(filterList(filter, ops, (o) => `${o.method} ${o.apiPath} ${o.id}`, (o) => `${o.summary} ${o.tag}`));
   const groups = $derived(doc ? groupByTag(doc, filtered) : []);
   const selected = $derived(ops.find((o) => o.id === params.op) ?? null);
+  // The tab title and breadcrumb name the operation in words, not by its id.
+  $effect(() => {
+    if (selected) page.title = opTitle(selected);
+  });
   const responses = $derived(selected ? Object.entries(selected.responses) : []);
 
   $effect(() => {
@@ -120,7 +125,7 @@
           <span class="m m-{selected.method.toLowerCase()} big">{selected.method}</span>
           <h1 class="mono">{selected.apiPath}</h1>
         </div>
-        <p class="summary">{selected.summary || 'No description.'}</p>
+        <div class="summary"><Markdown source={selected.summary} empty="No description." compact /></div>
         <div class="chips">
           <Lozenge tone={selected.isPublic ? 'info' : 'neutral'} dot={false}>
             <Icon name={selected.isPublic ? 'globe' : 'lock'} size={12} />{selected.isPublic ? 'Public' : 'Requires sign-in or token'}
@@ -132,7 +137,7 @@
 
       {#snippet reference()}
         <div class="ref">
-          {#if selected.description}<p>{selected.description}</p>{/if}
+          {#if selected.description}<Markdown source={selected.description} />{/if}
           {#if selected.parameters.length}
             <section>
               <h2>Parameters</h2>
@@ -143,7 +148,7 @@
                     <span class="pin">{p.in}</span>
                     <span class="ptype mono">{p.schema?.type ?? ''}{p.schema?.format ? ` (${p.schema.format})` : ''}</span>
                     {#if p.required}<span class="req">required</span>{/if}
-                    {#if p.description}<p class="muted">{p.description}</p>{/if}
+                    {#if p.description}<div class="muted pdesc"><Markdown source={p.description} compact /></div>{/if}
                   </li>
                 {/each}
               </ul>
@@ -393,9 +398,16 @@
     padding: var(--space-2) 0;
     border-top: 1px solid var(--border);
   }
-  .params li p {
+  .params li .pdesc {
     flex-basis: 100%;
     font-size: var(--text-sm);
+  }
+  /* Rendered Markdown takes the surrounding size and colour. */
+  .summary :global(.markdown),
+  .pdesc :global(.markdown) {
+    font-size: inherit;
+    color: inherit;
+    max-width: none;
   }
   .pname {
     font-weight: var(--weight-semibold);

@@ -124,6 +124,40 @@ export function exampleFor(doc, schema, seen = new Set(), name = undefined) {
   }
 }
 
+/**
+ * Is this operation for instance administrators only? Everything under
+ * /admin, plus operations whose docs say so ("Admin only.", "(administrators").
+ * Used to keep the palette from offering endpoints a user can't call; the
+ * server still authorises every request.
+ */
+export function adminOnly(op) {
+  if (/^\/admin(\/|$)/.test(op?.apiPath ?? '')) return true;
+  const text = `${op?.summary ?? ''} ${op?.description ?? ''}`;
+  return /\badmin only\b|\([^)]*\badministrators\b/i.test(text);
+}
+
+/** Markdown (as found in OpenAPI summaries) to plain readable text. */
+export function plainText(md) {
+  if (!md) return '';
+  return String(md)
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(\*|_)(\S(?:.*?\S)?)\1/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const TITLE_MAX = 72;
+
+/** A human title for an operation: the summary's first sentence, plain, no full stop. */
+export function opTitle(op) {
+  const text = plainText(op?.summary);
+  if (!text) return op?.id ?? '';
+  const first = text.split(/(?<=\.)\s+(?=[A-Z])/)[0].replace(/\.$/, '');
+  return first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 1).trimEnd()}…` : first;
+}
+
 /** A short human label for a schema's type: `string (uuid)`, `Project[]`, `UserRef | null`. */
 export function typeLabel(doc, schema) {
   if (!schema) return 'any';
