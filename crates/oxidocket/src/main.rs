@@ -4,10 +4,14 @@
 //! oxidocket serve     # run migrations (unless OXIDOCKET_SKIP_MIGRATIONS=1), API, UI, workers
 //! oxidocket migrate   # apply migrations and exit (Kubernetes Job / Helm hook)
 //! oxidocket openapi   # print the OpenAPI document as JSON
+//! oxidocket healthcheck  # exit 0 if the local server answers /healthz (container HEALTHCHECK)
 //! ```
 
 use anyhow::Context;
-use oxidocket::{api, app, bootstrap, config::Config, coord::jobs, db, state::AppState, telemetry};
+use oxidocket::{
+    api, app, bootstrap, config, config::Config, coord::jobs, db, healthcheck, metrics,
+    state::AppState, telemetry,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,9 +31,12 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("migrations applied");
             Ok(())
         }
+        "healthcheck" => healthcheck::probe(config::listen_from_env()?).await,
         "serve" => serve().await,
         other => {
-            eprintln!("unknown command {other:?}; expected serve | migrate | openapi");
+            eprintln!(
+                "unknown command {other:?}; expected serve | migrate | openapi | healthcheck"
+            );
             std::process::exit(2);
         }
     }
@@ -58,6 +65,9 @@ async fn serve() -> anyhow::Result<()> {
     state.events.spawn_listener(pool.clone());
     jobs::spawn_workers(&state, workers);
     bootstrap::spawn_housekeeping(pool);
+    metrics::spawn_server(&state)
+        .await
+        .context("starting metrics listener")?;
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "listening");

@@ -86,7 +86,11 @@ pub fn build(state: &AppState) -> Router {
             HeaderValue::from_static("DENY"),
         ));
 
-    app.layer(
+    app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::metrics::track,
+    ))
+    .layer(
         ServiceBuilder::new()
             .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
             .layer(TraceLayer::new_for_http())
