@@ -18,6 +18,8 @@ describe('crumbsFor / documentTitle', () => {
     expect(documentTitle(crumbsFor(issue, { title: 'OXI-42 Fix login' }))).toBe('OXI-42 Fix login – OXI – Projects – OxiDocket');
     // Like the project and settings crumbs, the project shows by name once known.
     expect(crumbsFor(issue, { title: 'OXI-42 Fix login', project: 'OxiDocket' })[1]).toEqual({ label: 'OxiDocket', href: '/projects/OXI', mono: false });
+    // The key leads the last crumb and is never cut; only the summary gives way.
+    expect(crumbsFor(issue, { title: 'OXI-42 Fix login' })[2]).toEqual({ label: 'OXI-42 Fix login', lead: 'OXI-42' });
   });
   it('names project settings', () => {
     const c = crumbsFor({ route: { name: 'projectSettings' }, params: { key: 'OXI' } }, { title: 'OxiDocket' });

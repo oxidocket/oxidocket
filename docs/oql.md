@@ -21,6 +21,7 @@ The web UI and API clients use the same endpoints (all under `/api/v1`):
 | `GET /search/suggest?oql=&cursor_pos=` | Autocomplete for the token at the cursor. |
 | `GET /search?q=` | Quick search (command palette): issues and projects. |
 | `/filters` | Saved filters; see below. |
+| `GET /search/facets?by=status&oql=` | `{items: [{name, category, color, count}], total}`: matches per status, most first (statuses with the same name and category in different projects count together). Only issues you can see count. |
 | `GET /search/recent?limit=`, `POST /search/recent` `{issue}` | Issues you viewed recently (most recent first, up to 20 kept per user, only those you can still see); the issue screens record a view as you open one. Recording an issue you cannot see is a 404. |
 
 `include` accepts `description` (left out of results by default). `limit` is

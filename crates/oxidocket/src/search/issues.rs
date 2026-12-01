@@ -196,6 +196,71 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     })
 }
 
+/// Matches per status (statuses of the same name and category in different
+/// projects are one), most first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StatusFacet {
+    pub name: String,
+    pub category: String,
+    pub color: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StatusFacets {
+    pub items: Vec<StatusFacet>,
+    /// All matches (the sum of the counts).
+    pub total: Total,
+}
+
+/// Count a query's matches per status, with the same predicate and
+/// visibility guard as [`search`]: only issues the caller can see count.
+pub async fn status_facets(db: &PgPool, ctx: &Ctx, oql: &str) -> SearchResult<StatusFacets> {
+    let (plan, mut sql) = compile::check(oql, ctx).map_err(SearchError::oql)?;
+    let mut tx = guard::timed(db).await?;
+    let scope = guard::scope(&mut tx, ctx.user_id).await?;
+    if scope.is_empty() {
+        return Ok(StatusFacets {
+            items: Vec::new(),
+            total: Total {
+                count: 0,
+                exact: true,
+            },
+        });
+    }
+    let visible = sql.visible(scope.projects.clone());
+    let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    let from = from_clause(&format!("{filter} s.name"));
+    let filter = guard::visible_first(&visible, &format!("({filter})"), scope.restricted);
+    let text = scope.sql(&format!(
+        "SELECT min(s.name) AS name, s.category, min(s.color) AS color, count(*) AS n
+           {from} WHERE {filter}
+          GROUP BY lower(s.name), s.category
+          ORDER BY n DESC, name"
+    ));
+    let rows: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(guard::db_error)?;
+    tx.commit().await?;
+    let items = rows
+        .iter()
+        .map(|r| {
+            Ok(StatusFacet {
+                name: r.try_get("name")?,
+                category: r.try_get("category")?,
+                color: r.try_get("color")?,
+                count: r.try_get("n")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let count = items.iter().map(|i| i.count).sum();
+    Ok(StatusFacets {
+        items,
+        total: Total { count, exact: true },
+    })
+}
+
 /// Count the matches (up to [`TOTAL_CAP`] + 1) with the same predicate and
 /// visibility guard as the page, so only visible issues are ever counted.
 /// Best effort: a count that takes too long gives `None`, not an error.

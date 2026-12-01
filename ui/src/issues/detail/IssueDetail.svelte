@@ -273,12 +273,23 @@ function startDesc() {
   flushSync(() => (editingDesc = true));
 }
 
-/** Click on the description to edit it; links, buttons and selecting text work as usual. */
+/**
+ * Click on the description to edit it; links, buttons and selecting text work
+ * as usual. A single click is only acted on after a moment, with the selection
+ * checked then: a double or triple click (selecting a word or a line) cancels
+ * it, and so does a drag that selected text.
+ */
+let descClickTimer = 0;
+const DESC_CLICK_MS = 250;
 function onDescClick(e) {
-  if (!canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
-  if (window.getSelection()?.toString()) return;
-  startDesc();
+  clearTimeout(descClickTimer);
+  if (e.detail > 1 || !canEdit || e.target.closest('a, button, input, textarea, summary, label')) return;
+  descClickTimer = setTimeout(() => {
+    if (window.getSelection()?.toString() || editingDesc) return;
+    startDesc();
+  }, DESC_CLICK_MS);
 }
+$effect(() => () => clearTimeout(descClickTimer));
 
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
 // with its base version. Unchanged text is not a draft.

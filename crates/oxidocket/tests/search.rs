@@ -695,6 +695,92 @@ async fn searches_count_only_what_the_caller_may_see(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn status_facets_count_every_status_the_caller_can_see(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let other = team(&app, "HID").await;
+    create_issue(&app, &other.admin, "HID", json!({ "summary": "Hidden" })).await;
+    let get = |u: &TestUser, query: &str| {
+        let (app, u, url) = (&app, u.clone(), format!("/api/v1/search/facets?{query}"));
+        async move { app.get(&url).token(&u).send().await }
+    };
+    let res = get(&t.member, "by=status&oql=").await;
+    res.assert_status(200);
+    let items = res.json["items"].as_array().expect("items").clone();
+    // Every status with matches, most first; counts add up to the total.
+    let sum: i64 = items.iter().map(|i| i["count"].as_i64().unwrap_or(0)).sum();
+    assert_eq!(sum, 5);
+    assert_eq!(res.json["total"], json!({ "count": 5, "exact": true }));
+    for i in &items {
+        let name = i["name"].as_str().expect("name");
+        assert!(i["category"].is_string() && i["color"].is_string(), "{i}");
+        let oql = urlencode(&format!("status = \"{name}\""));
+        let page = app
+            .get(&format!("/api/v1/search/issues?oql={oql}"))
+            .token(&t.member)
+            .send()
+            .await;
+        assert_eq!(page.json["total"]["count"], i["count"], "{name}");
+    }
+    let counts: Vec<i64> = items
+        .iter()
+        .map(|i| i["count"].as_i64().unwrap_or(0))
+        .collect();
+    assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
+    // Narrowed by the query, and only visible issues count.
+    let mine = get(&t.member, "by=status&oql=assignee%20%3D%20me()").await;
+    assert_eq!(mine.json["total"]["count"], 1);
+    assert_eq!(
+        get(&t.outsider, "by=status&oql=").await.json["items"],
+        json!([])
+    );
+    assert_eq!(
+        get(&other.admin, "by=status&oql=").await.json["total"]["count"],
+        1
+    );
+    // Only statuses can be faceted; bad OQL is the usual 422.
+    get(&t.member, "by=assignee&oql=").await.assert_status(422);
+    let bad = get(&t.member, "by=status&oql=stauts%20%3D%20x").await;
+    bad.assert_status(422);
+    assert!(bad.json["oql_error"].is_object());
+    app.get("/api/v1/search/facets?by=status")
+        .send()
+        .await
+        .assert_status(401);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn searching_by_post_keeps_working_in_maintenance(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let root = app.admin("root").await;
+    app.patch("/api/v1/admin/settings")
+        .token(&root)
+        .json(json!({ "maintenance": { "enabled": true } }))
+        .send()
+        .await
+        .assert_status(200);
+    // A search is a read, even as a POST (long queries); saving a filter is a write.
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(&t.member)
+        .json(json!({ "oql": "project = OXI" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["items"].as_array().map_or(0, Vec::len), 5);
+    app.post("/api/v1/filters")
+        .token(&t.member)
+        .json(json!({ "name": "Mine", "oql": "assignee = me()" }))
+        .send()
+        .await
+        .assert_status(503);
+    let doc = app.get("/api/v1/openapi.json").send().await.json;
+    assert!(doc["paths"]["/api/v1/search/issues"]["post"]["responses"]["503"].is_null());
+    assert!(doc["paths"]["/api/v1/filters"]["post"]["responses"]["503"].is_object());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn recently_viewed_issues_are_kept_per_user_and_stay_private(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = fixture(&app).await;

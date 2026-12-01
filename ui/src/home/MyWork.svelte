@@ -1,12 +1,14 @@
 <script>
   // "My work": open issues assigned to you, by status, most recently updated
-  // first. One search; a status with many issues links to the rest.
+  // first. Every open status shows with its exact count (GET /search/facets);
+  // one search fills the groups, and a status with nothing loaded yet gets
+  // its own first few. A status with more links to the rest.
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import IssueRow from './IssueRow.svelte';
   import { api } from '../lib/api.js';
-  import { groupMyWork } from '../lib/home.js';
+  import { myWorkGroups } from '../lib/home.js';
   import { patiently } from '../lib/oql/retry.js';
   import { searchHref } from '../lib/oql/url.js';
   import { countText } from '../lib/oql/total.js';
@@ -19,23 +21,27 @@
   const PER_GROUP = 5;
   const LOAD = 100;
 
-  let work = $state({ status: 'loading', items: [], total: null, hasMore: false, error: '' });
-  const groups = $derived(groupMyWork(work.items));
-  /** Exact counts per status when there are more issues than were loaded. */
-  let counts = $state({});
+  let work = $state({ status: 'loading', facets: [], items: [], total: null, error: '' });
+  /** Issues fetched for statuses the first page had none of: group key -> issues. */
+  let extra = $state({});
   const statusOql = (g) => `assignee = me() AND status = ${quoteIfNeeded(g.name)}`;
+  const groups = $derived(
+    myWorkGroups(work.facets, work.items).map((g) => (g.issues.length || !extra[g.key] ? g : { ...g, issues: extra[g.key] })),
+  );
+  const shown = $derived(groups.reduce((n, g) => n + g.count, 0));
 
   $effect(() => {
     const ctrl = new AbortController();
-    patiently(() => api.get(`/search/issues?oql=${encodeURIComponent(`${MINE} ORDER BY updated DESC`)}&limit=${LOAD}`, { signal: ctrl.signal }), { signal: ctrl.signal })
-      .then(async (page) => {
-        work = { status: 'ready', items: page.items, total: page.total ?? null, hasMore: !!page.next_cursor, error: '' };
-        if (!page.next_cursor) return;
-        // More than we show: count each status (one small search each, in turn).
-        for (const g of groupMyWork(page.items)) {
-          if (ctrl.signal.aborted) return;
-          const res = await api.get(`/search/issues?oql=${encodeURIComponent(statusOql(g))}&limit=1`, { signal: ctrl.signal }).catch(() => null);
-          if (res?.total) counts[g.key] = res.total;
+    const get = (url) => patiently(() => api.get(url, { signal: ctrl.signal }), { signal: ctrl.signal });
+    const q = encodeURIComponent(MINE);
+    Promise.all([get(`/search/facets?by=status&oql=${q}`), get(`/search/issues?oql=${encodeURIComponent(`${MINE} ORDER BY updated DESC`)}&limit=${LOAD}`)])
+      .then(async ([facets, page]) => {
+        work = { status: 'ready', facets: facets.items, items: page.items, total: facets.total, error: '' };
+        // Statuses beyond the first page: their own first few, in turn.
+        for (const g of myWorkGroups(facets.items, page.items)) {
+          if (ctrl.signal.aborted || g.issues.length) continue;
+          const res = await get(`/search/issues?oql=${encodeURIComponent(`${statusOql(g)} ORDER BY updated DESC`)}&limit=${PER_GROUP}`).catch(() => null);
+          if (res) extra[g.key] = res.items;
         }
       })
       .catch((e) => {
@@ -45,14 +51,13 @@
   });
 
   const groupHref = (g) => searchHref({ oql: `${statusOql(g)} ORDER BY updated DESC` });
-  const groupCount = (g) => (!work.hasMore ? String(g.count) : counts[g.key] ? `${counts[g.key].count.toLocaleString('en-US')}${counts[g.key].exact ? '' : '+'}` : '');
 </script>
 
 <section class="mywork" aria-labelledby="mywork-title">
   <div class="head">
     <h2 id="mywork-title">My work</h2>
-    {#if work.status === 'ready' && work.items.length}
-      <span class="count">{countText(work.total, work.items.length, work.hasMore)} open</span>
+    {#if work.status === 'ready' && groups.length}
+      <span class="count">{countText(work.total, work.items.length, false)} open</span>
       <a class="all" href={searchHref({ oql: `${MINE} ORDER BY updated DESC` })}>Open in search</a>
     {/if}
   </div>
@@ -79,16 +84,19 @@
         <div class="group">
           <h3 class="group-head">
             <Lozenge category={g.category} dotColor={g.color}>{g.name}</Lozenge>
-            <span class="n">{groupCount(g)}</span>
+            <span class="n">{g.count.toLocaleString('en-US')}</span>
           </h3>
           <ul role="list">
             {#each g.issues.slice(0, PER_GROUP) as issue (issue.id)}<li><IssueRow {issue} /></li>{/each}
           </ul>
-          {#if g.count > PER_GROUP || work.hasMore}
+          {#if g.count > Math.min(PER_GROUP, g.issues.length)}
             <a class="more" href={groupHref(g)}>All {g.name.toLowerCase()} issues assigned to you</a>
           {/if}
         </div>
       {/each}
+      {#if work.total && shown < work.total.count}
+        <a class="more" href={searchHref({ oql: `${MINE} ORDER BY updated DESC` })}>More in other statuses →</a>
+      {/if}
     </div>
   {/if}
 </section>

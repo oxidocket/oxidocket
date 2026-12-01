@@ -8,7 +8,8 @@ export const SETTINGS_TABS = [
   { id: 'tokens', label: 'API tokens', icon: 'key' },
 ];
 
-/** @returns {Array<{ label: string, href?: string, mono?: boolean }>} */
+/** `lead`: a prefix of the label that must stay whole (an issue key) when it is truncated.
+ * @returns {Array<{ label: string, href?: string, mono?: boolean, lead?: string }>} */
 export function crumbsFor(nav, page = {}) {
   const name = nav.route?.name;
   const { key, tab, op } = nav.params ?? {};
@@ -17,7 +18,10 @@ export function crumbsFor(nav, page = {}) {
       return [{ label: 'Projects', href: '/projects' }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
     case 'issue': {
       const project = (key ?? '').split('-')[0].toUpperCase();
-      return [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href: `/projects/${encodeURIComponent(project)}`, mono: !page.project }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+      // The title is "KEY summary": `lead` marks the key, which is never truncated.
+      const lead = page.title?.split(' ')[0];
+      const last = page.title ? { label: page.title, ...(lead && lead.toUpperCase() === (key ?? '').toUpperCase() ? { lead } : {}) } : { label: key ?? '', mono: true };
+      return [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href: `/projects/${encodeURIComponent(project)}`, mono: !page.project }, last];
     }
     case 'projectSettings':
       return [{ label: 'Projects', href: '/projects' }, { label: page.title || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.title }, { label: 'Settings' }];

@@ -28,7 +28,7 @@ use crate::{
         error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
         guard::{self, Class},
-        issues::{self, Request, SearchPage},
+        issues::{self, Request, SearchPage, StatusFacets},
         names,
         oql::{
             OqlError,
@@ -546,8 +546,45 @@ async fn record_recent_issue(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FacetQuery {
+    /// The OQL query (empty: every issue you can see).
+    #[serde(default)]
+    oql: String,
+    /// What to count by: `status` (the only facet so far).
+    by: String,
+}
+
+/// Count a query's matches per status (e.g. Home's "My work"), only issues you can see.
+#[utoipa::path(
+    get, path = "/search/facets", tag = "search", operation_id = "searchFacets",
+    params(FacetQuery),
+    responses(
+        (status = 200, body = StatusFacets), (status = 401, body = Problem),
+        (status = 422, body = OqlProblem, description = "Invalid OQL, or an unknown `by`"),
+        (status = 429, body = Problem, description = "Too many of your searches at once; see Retry-After")
+    )
+)]
+async fn search_facets(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(q): QueryParams<FacetQuery>,
+) -> SearchResult<Json<StatusFacets>> {
+    if q.by != "status" {
+        return Err(ApiError::invalid("by", "the only facet is \"status\"").into());
+    }
+    let (db, ctx) = (state.db.clone(), ctx(&user));
+    let facets = guard::run(&state.db, user.id, Class::Search, async move {
+        issues::status_facets(&db, &ctx, &q.oql).await
+    })
+    .await?;
+    Ok(Json(facets))
+}
+
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .routes(routes!(search_facets))
         .routes(routes!(recent_issues, record_recent_issue))
         .routes(routes!(search_issues, search_issues_get))
         .routes(routes!(validate))

@@ -4,6 +4,10 @@
 //! ([`filters`]). Every query is restricted to the projects the caller can
 //! see through `project_role_of`, resolved before any matching (see [`guard`]).
 
+/// `POST` endpoints that only read (a search with a long query in the body):
+/// maintenance mode lets them through like `GET`s (see `admin::maintenance`).
+pub const READ_ONLY_POSTS: &[&str] = &["/api/v1/search/issues"];
+
 pub mod boards;
 pub mod error;
 pub mod filters;

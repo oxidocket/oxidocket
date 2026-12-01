@@ -39,7 +39,11 @@
             {#if c.href && i < crumbs.length - 1}
               <a href={c.href} class:mono={c.mono}>{c.label}</a>
             {:else}
-              <span aria-current="page" class:mono={c.mono}>{c.label}</span>
+              {#if c.lead}
+                <span aria-current="page" class="led"><span class="lead">{c.lead}</span><span class="rest">{c.label.slice(c.lead.length)}</span></span>
+              {:else}
+                <span aria-current="page" class:mono={c.mono}>{c.label}</span>
+              {/if}
             {/if}
           </li>
         {/each}
@@ -140,6 +144,18 @@
     color: var(--text);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .crumbs .led {
+    display: flex;
+    min-width: 0;
+  }
+  .crumbs .lead {
+    flex: none;
+    overflow: visible;
+  }
+  .crumbs .rest {
+    min-width: 0;
+    white-space: pre;
   }
   .search {
     display: flex;

@@ -4,13 +4,25 @@
  * The "Get set up" steps that apply to this person. "Create a project" is
  * only offered to someone with no project to work in: members and viewers of
  * existing projects never see it (not even as "done").
- * @param {{ hasProjects: boolean, prefs: Record<string, any>, tokenCount: number|null }} s
+ * Instance admins also get the instance's first steps (`admin`: what is
+ * known about it; null counts are unknown, so not done). "Make it yours" is
+ * done once the theme preference differs from the instance default, however
+ * it was set (Settings, the API), or after picking one here.
+ * @param {{ hasProjects: boolean, prefs: Record<string, any>, tokenCount: number|null, defaultTheme?: string,
+ *           admin?: { userCount: number|null, providerCount: number|null, branded: boolean } | null }} s
  */
-export function setupSteps({ hasProjects, prefs, tokenCount }) {
+export function setupSteps({ hasProjects, prefs, tokenCount, defaultTheme = 'dark', admin = null }) {
   return [
+    ...(admin
+      ? [
+          { id: 'invite', title: 'Invite your team', body: 'Create accounts, or let people sign up from allowed email domains.', done: (admin.userCount ?? 0) > 1 },
+          { id: 'signin', title: 'Connect sign-in', body: 'Let people use your company accounts: OIDC, SAML or LDAP.', done: (admin.providerCount ?? 0) > 0 },
+          { id: 'branding', title: 'Brand the instance', body: 'Its name and logo appear on the sign-in page and in the sidebar.', done: !!admin.branded },
+        ]
+      : []),
     ...(hasProjects ? [] : [{ id: 'project', title: 'Create your first project', body: 'Projects hold issues, boards and sprints. Give it a short key like OXI. If your team already has one, ask an admin to add you.', done: false }]),
     { id: 'shortcuts', title: 'Learn three shortcuts', body: 'Press ⌘K or Ctrl-K for anything, g then p for projects, and ? for the rest.', done: !!prefs.seen_shortcuts },
-    { id: 'theme', title: 'Make it yours', body: 'Dark is the default. Light and system themes are one click away.', done: !!prefs.picked_theme },
+    { id: 'theme', title: 'Make it yours', body: 'Dark is the default. Light and system themes are one click away.', done: !!prefs.picked_theme || (!!prefs.theme && prefs.theme !== defaultTheme) },
     { id: 'token', title: 'Script it with the API', body: 'Everything in OxiDocket is an API call. Create a token to automate your workflow.', done: !!tokenCount },
   ];
 }
@@ -35,6 +47,24 @@ export function groupMyWork(issues) {
     g.count += 1;
   }
   return [...groups.values()].sort((a, b) => CATEGORY_ORDER[a.category] - CATEGORY_ORDER[b.category]);
+}
+
+/**
+ * My work's groups from status facets (GET /search/facets: every status with
+ * its exact count) and the issues loaded so far, which fill each group.
+ * Work in progress first, then the biggest; done statuses are left out.
+ * @param {Array<{ name: string, category: string, color?: string, count: number }>} facets
+ * @param {any[]} issues
+ */
+export function myWorkGroups(facets, issues) {
+  const loaded = new Map(groupMyWork(issues).map((g) => [g.key, g.issues]));
+  return facets
+    .filter((f) => f.category in CATEGORY_ORDER)
+    .map((f) => {
+      const key = `${f.category}:${f.name.toLowerCase()}`;
+      return { key, name: f.name, category: f.category, color: f.color, count: f.count, issues: loaded.get(key) ?? [] };
+    })
+    .sort((a, b) => CATEGORY_ORDER[a.category] - CATEGORY_ORDER[b.category] || b.count - a.count);
 }
 
 /**
