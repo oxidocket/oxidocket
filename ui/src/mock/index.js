@@ -46,8 +46,10 @@ const routes = [
   // ---- auth
   {
     method: 'GET', path: '/auth/providers', tag: 'auth', op: 'listAuthProviders', summary: 'Sign-in methods offered on the login screen. Public.', public: true, response: 'AuthProvider[]',
-    handler: ({ mode }) => {
+    handler: ({ mode, fallback }) => {
       if (mode === 'no-sso') throw notFound();
+      // With a real identity server, only local sign-in actually works.
+      if (fallback) return [{ id: 'local', kind: 'local', name: 'OxiDocket account' }];
       return [
         { id: 'local', kind: 'local', name: 'OxiDocket account' },
         { id: 'corp-ldap', kind: 'ldap', name: 'Corporate directory' },
@@ -121,6 +123,12 @@ const routes = [
     },
   },
   {
+    method: 'DELETE', path: '/me/tokens', tag: 'tokens', op: 'revokeAllTokens', summary: 'Revoke all of your tokens. Browser sessions only.', status: 204,
+    handler: ({ db, user }) => {
+      db.tokens = db.tokens.filter((t) => t.user_id !== user.id);
+    },
+  },
+  {
     method: 'DELETE', path: '/me/tokens/{id}', tag: 'tokens', op: 'revokeToken', summary: 'Revoke a personal access token.', status: 204,
     handler: ({ db, user, params }) => {
       const before = db.tokens.length;
@@ -141,10 +149,11 @@ const routes = [
   },
   // ---- users
   {
-    method: 'GET', path: '/users', tag: 'users', op: 'listUsers', summary: 'Search users (for assignee pickers).', response: 'UserPage', query: ['q', 'limit', 'cursor'],
+    method: 'GET', path: '/users', tag: 'users', op: 'listUsers', summary: 'Search users (includes deactivated ones unless is_active=true).', response: 'UserPage', query: ['q', 'is_active', 'limit', 'cursor'],
     handler: ({ db, query }) => {
       const q = (query.q ?? '').toLowerCase();
-      return { items: db.users.filter((u) => !q || `${u.username} ${u.display_name} ${u.email}`.toLowerCase().includes(q)).map(publicUser), next_cursor: null };
+      const active = query.is_active === undefined ? null : query.is_active === 'true';
+      return { items: db.users.filter((u) => (!q || `${u.username} ${u.display_name} ${u.email}`.toLowerCase().includes(q)) && (active === null || u.is_active === active)).map(publicUser), next_cursor: null };
     },
   },
   // ---- projects
@@ -193,10 +202,12 @@ function findProject(db, key) {
   return p;
 }
 
-function openapi(base) {
+function openapi(base, fallback = false) {
   const paths = { ...(base?.paths ?? {}) };
   const schemaFor = (name) => (name.endsWith('[]') ? { type: 'array', items: ref(name.slice(0, -2)) } : ref(name));
   for (const r of routes) {
+    // In fallback mode the real server answers what it implements; document only the rest.
+    if (fallback && base?.paths?.[BASE + r.path]?.[r.method.toLowerCase()]) continue;
     const p = (paths[BASE + r.path] ??= {});
     const params = [...r.path.matchAll(/\{(\w+)\}/g)].map(([, name]) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
     for (const q of r.query ?? []) params.push({ name: q, in: 'query', required: false, schema: { type: q === 'limit' ? 'integer' : 'string' } });
@@ -227,12 +238,44 @@ const json = (status, body) =>
     headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json' },
   });
 
-export function installMock() {
+/** Matchers for every operation the real server documents. */
+async function realOperations(realFetch) {
+  try {
+    const res = await realFetch(`${BASE}/openapi.json`);
+    if (!res.ok) return { doc: null, ops: [] };
+    const doc = await res.json();
+    const ops = Object.entries(doc.paths ?? {}).flatMap(([p, item]) =>
+      Object.keys(item).map((method) => ({ method: method.toUpperCase(), ...compile(p.slice(BASE.length).replace(/\{(\w+)\}/g, ":$1")) })),
+    );
+    return { doc, ops };
+  } catch {
+    return { doc: null, ops: [] };
+  }
+}
+
+/**
+ * @param {{ fallback?: boolean }} [opts] `fallback`: pass through every
+ *   operation the real server implements and simulate only the rest, acting
+ *   as the really signed-in user.
+ */
+export async function installMock({ fallback = false } = {}) {
   const mode = scenario();
   const db = load(mode);
   const realFetch = window.fetch.bind(window);
   const matchers = routes.map((r) => ({ r, ...compile(r.path.replace(/\{(\w+)\}/g, ':$1')) }));
   let baseDoc = null;
+  const real = fallback ? await realOperations(realFetch) : { doc: null, ops: [] };
+  if (fallback) baseDoc = real.doc;
+  const isReal = (method, path) => real.ops.some((o) => o.method === method && o.regex.test(path));
+
+  // Fallback mode: the signed-in user comes from the real /me (cached briefly).
+  let me = { at: 0, user: null };
+  async function realUser() {
+    if (Date.now() - me.at < 5000) return me.user;
+    const res = await realFetch(`${BASE}/me`, { credentials: 'same-origin', headers: { Accept: 'application/json' } }).catch(() => null);
+    me = { at: Date.now(), user: res?.ok ? await res.json() : null };
+    return me.user;
+  }
 
   // Simulated SSO round trip: /?mock_sso=<provider> signs in as ada.
   const sso = new URLSearchParams(location.search).get('mock_sso');
@@ -247,6 +290,7 @@ export function installMock() {
     if (url.origin !== location.origin || !url.pathname.startsWith(BASE + '/')) return realFetch(input, init);
     const method = (init.method ?? 'GET').toUpperCase();
     const path = url.pathname.slice(BASE.length);
+    if (fallback && path !== '/openapi.json' && isReal(method, path)) return realFetch(input, init);
     await new Promise((r) => setTimeout(r, mode === 'slow' ? 1500 : 120 + Math.random() * 180));
     if (mode === 'down') throw new TypeError('Failed to fetch');
 
@@ -255,7 +299,7 @@ export function installMock() {
       baseDoc ??= await realFetch(input, init)
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null);
-      return json(200, openapi(baseDoc));
+      return json(200, openapi(baseDoc, fallback));
     }
     const hit = matchers.find((m) => m.r.method === method && m.regex.test(path));
     if (!hit) {
@@ -267,7 +311,7 @@ export function installMock() {
       return json(403, { title: 'Forbidden', status: 403, detail: 'Missing X-Requested-With header (CSRF protection).' });
     }
 
-    const user = db.users.find((u) => u.id === db.currentUser);
+    const user = fallback ? (hit.r.public ? null : await realUser()) : db.users.find((u) => u.id === db.currentUser);
     if (!hit.r.public && !user) return json(401, { title: 'Unauthorized', status: 401, detail: 'Sign in to continue.' });
     const m = hit.regex.exec(path);
     const params = Object.fromEntries(hit.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
@@ -278,7 +322,7 @@ export function installMock() {
       return json(400, { title: 'Bad Request', status: 400, detail: 'The request body is not valid JSON.' });
     }
     try {
-      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), mode });
+      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), mode, fallback });
       save(mode, db);
       return json(hit.r.status ?? 200, result);
     } catch (e) {
@@ -287,5 +331,9 @@ export function installMock() {
       throw e;
     }
   };
-  console.info(`[mock] OxiDocket mock API active (scenario: ${mode}). Sign in as ada / oxidocket.`);
+  console.info(
+    fallback
+      ? `[mock] Fallback mode: the real server handles ${real.ops.length} operations; missing ones are simulated (scenario: ${mode}).`
+      : `[mock] OxiDocket mock API active (scenario: ${mode}). Sign in as ada / oxidocket.`,
+  );
 }

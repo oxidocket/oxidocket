@@ -310,6 +310,9 @@
     gap: var(--space-8);
     align-items: start;
   }
+  .split > .col {
+    min-width: 0;
+  }
   .split .two {
     grid-template-columns: 1fr;
   }

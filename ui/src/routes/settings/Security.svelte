@@ -42,8 +42,9 @@
       // auth: false so a rejected current password (401/403) isn't mistaken
       // for an expired session and doesn't sign the user out.
       await api.post('/me/password', { current_password: current, new_password: next, revoke_tokens: revokeTokens }, { auth: false });
+      toast.success(revokeTokens ? 'Password changed. Your other sessions were signed out and your API tokens revoked.' : 'Password changed. Your other sessions were signed out.');
       current = next = confirm = '';
-      toast.success('Password changed. Your other sessions were signed out.');
+      revokeTokens = false;
       loadSessions();
     } catch (err) {
       if (err instanceof ApiError && [401, 403, 422].includes(err.status)) {

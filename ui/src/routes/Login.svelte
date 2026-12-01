@@ -13,6 +13,7 @@
   let password = $state('');
   let method = $state('local');
   let busy = $state(false);
+  let slowSignIn = $state(false);
   let error = $state('');
   let showPassword = $state(false);
 
@@ -43,6 +44,9 @@
       return;
     }
     busy = true;
+    // The server deliberately slows sign-in for accounts under attack (up to
+    // ~4s); say so rather than leaving a silent spinner.
+    const slow = setTimeout(() => (slowSignIn = true), 1500);
     error = '';
     try {
       await login(username.trim(), password, method === 'local' ? null : method);
@@ -56,6 +60,8 @@
       password = '';
     } finally {
       busy = false;
+      clearTimeout(slow);
+      slowSignIn = false;
     }
   }
 
@@ -109,7 +115,8 @@
           <p class="error" role="alert"><Icon name="alert" size={16} />{error}</p>
         {/if}
 
-        <Button type="submit" variant="primary" size="lg" block loading={busy}>Sign in</Button>
+        <Button type="submit" variant="primary" size="lg" block loading={busy}>{busy ? 'Signing in…' : 'Sign in'}</Button>
+        {#if slowSignIn}<p class="slow" role="status">Still checking. This can take a few seconds.</p>{/if}
       </form>
     {/if}
 
@@ -260,6 +267,12 @@
     background: var(--danger-soft);
     color: var(--danger);
     font-weight: var(--weight-medium);
+  }
+  .slow {
+    margin-top: calc(var(--space-2) * -1);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    text-align: center;
   }
   .mock {
     font-size: var(--text-sm);
