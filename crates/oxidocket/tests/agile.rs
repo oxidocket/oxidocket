@@ -153,14 +153,28 @@ async fn limit(app: &TestApp, t: &Team, board: &Value, name: &str, max: i64) -> 
 }
 
 /// Events on `topic` published until things go quiet.
-async fn drain(rx: &mut broadcast::Receiver<Event>, topic: &str) -> Vec<Event> {
+async fn drain(app: &TestApp, rx: &mut broadcast::Receiver<Event>, topic: &str) -> Vec<Event> {
+    // Notifications arrive in commit order: once a marker published now comes
+    // back, every earlier event on the topic has been seen.
+    let marker = Event::new(topic, "test.marker", json!({ "n": Uuid::now_v7() }));
+    app.state
+        .events
+        .publish(app.db(), &marker)
+        .await
+        .expect("marker");
     let mut out = Vec::new();
-    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(600), rx.recv()).await {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out waiting for events")
+            .expect("event channel");
+        if ev.kind == marker.kind && ev.data == marker.data {
+            return out;
+        }
         if ev.topic == topic {
             out.push(ev);
         }
     }
-    out
 }
 
 fn kinds(events: &[Event]) -> Vec<&str> {
@@ -687,7 +701,7 @@ async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     let board = kanban(&app, &t).await;
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
-    drain(&mut rx, &topic).await; // earlier changes still in flight
+    drain(&app, &mut rx, &topic).await;
 
     let res = mv(
         &app,
@@ -707,7 +721,7 @@ async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     let moved = get_issue(&app, &t.member, "MOV-1").await;
     assert_eq!(moved["status"]["name"], "In Progress");
 
-    let events = drain(&mut rx, &topic).await;
+    let events = drain(&app, &mut rx, &topic).await;
     assert_eq!(
         kinds(&events),
         ["board.card_moved"],
@@ -752,7 +766,7 @@ async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     let after = get_issue(&app, &t.member, "MOV-3").await;
     assert_eq!(before["status"], after["status"]);
     assert_eq!(before["rank"], after["rank"]);
-    assert!(drain(&mut rx, &topic).await.is_empty());
+    assert!(drain(&app, &mut rx, &topic).await.is_empty());
 
     for (body, field) in [
         (
@@ -987,7 +1001,7 @@ async fn boards_can_keep_their_own_card_order(pool: PgPool) {
     let shared = kanban(&app, &t).await;
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
-    drain(&mut rx, &topic).await; // earlier changes still in flight
+    drain(&app, &mut rx, &topic).await;
     let res = app
         .post(&format!("/api/v1/boards/{}/rank", id(&own)))
         .token(&t.member)
@@ -1005,13 +1019,13 @@ async fn boards_can_keep_their_own_card_order(pool: PgPool) {
         keys_in(&view(&app, &t.member, &shared).await, "To Do"),
         ["ORD-1", "ORD-2", "ORD-3"]
     );
-    let events = drain(&mut rx, &topic).await;
+    let events = drain(&app, &mut rx, &topic).await;
     assert_eq!(kinds(&events), ["board.reranked"]);
     assert_eq!(events[0].data["board_id"], id(&own));
 
     // A new issue has no board rank yet: it sorts last, and can be an anchor.
     issue(&app, &t.member, "ORD", "d").await;
-    drain(&mut rx, &topic).await;
+    drain(&app, &mut rx, &topic).await;
     let v = view(&app, &t.member, &own).await;
     assert_eq!(keys_in(&v, "To Do"), ["ORD-3", "ORD-2", "ORD-1", "ORD-4"]);
     let res = mv(
@@ -1027,7 +1041,7 @@ async fn boards_can_keep_their_own_card_order(pool: PgPool) {
         keys_in(&view(&app, &t.member, &own).await, "To Do"),
         ["ORD-2", "ORD-1", "ORD-4", "ORD-3"]
     );
-    let events = drain(&mut rx, &topic).await;
+    let events = drain(&app, &mut rx, &topic).await;
     assert_eq!(kinds(&events), ["board.card_moved"]);
     assert_eq!(events[0].data["rank_scope"], "board");
     assert_eq!(events[0].data["fields"], json!(["rank"]));
@@ -1044,7 +1058,10 @@ async fn boards_can_keep_their_own_card_order(pool: PgPool) {
         keys_in(&view(&app, &t.member, &shared).await, "To Do"),
         ["ORD-1", "ORD-4", "ORD-2", "ORD-3"]
     );
-    assert_eq!(kinds(&drain(&mut rx, &topic).await), ["issues.reranked"]);
+    assert_eq!(
+        kinds(&drain(&app, &mut rx, &topic).await),
+        ["issues.reranked"]
+    );
     let bad = app
         .post(&format!("/api/v1/boards/{}/rank", id(&shared)))
         .token(&t.member)
@@ -1320,7 +1337,7 @@ async fn completing_a_sprint_carries_unfinished_work_over(pool: PgPool) {
     }
     let topic = format!("project:{}", t.id());
     let mut rx = app.state.events.subscribe();
-    drain(&mut rx, &topic).await; // earlier changes still in flight
+    drain(&app, &mut rx, &topic).await;
     let res = sprint_action(
         &app,
         &t.admin,
@@ -1337,7 +1354,7 @@ async fn completing_a_sprint_carries_unfinished_work_over(pool: PgPool) {
     assert_eq!(snap["incomplete_count"], 2);
     assert_eq!(snap["incomplete_points"], 13.0);
     let next = snap["issues"]["moved_to"].as_str().unwrap().to_owned();
-    let events = drain(&mut rx, &topic).await;
+    let events = drain(&app, &mut rx, &topic).await;
     assert_eq!(kinds(&events), ["sprint.created", "sprint.completed"]);
     assert_eq!(events[1].data["moved_to"], next);
 
