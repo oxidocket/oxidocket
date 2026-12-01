@@ -58,7 +58,7 @@
     <div class="section">
       <div class="section-head">
         <span class="section-title">Your projects</span>
-        <IconButton icon="plus" label="Create project" shortcut="C P" size="sm" onclick={createProject} />
+        <IconButton icon="plus" label="Create project" shortcut="N P" size="sm" onclick={createProject} />
       </div>
       {#if projects.status === 'loading' || projects.status === 'idle'}
         <div class="skeletons" aria-hidden="true">

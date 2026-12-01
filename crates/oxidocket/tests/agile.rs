@@ -750,6 +750,90 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
 // -------------------------------------------------------------------- moves
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn events_sharing_an_id_are_one_event_re_addressed(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "MVA").await;
+    let created = issue(&app, &t.member, "MVA", "a").await;
+    let board = kanban(&app, &t).await;
+    let project = format!("project:{}", t.id());
+    let issue_topic = format!("issue:{}", created["id"].as_str().unwrap());
+    let mut rx = app.state.events.subscribe();
+    drain(&app, &mut rx, &project).await;
+
+    // A mix of changes that publish on both the issue and project topics.
+    app.patch("/api/v1/issues/MVA-1")
+        .token(&t.member)
+        .json(json!({ "priority": "high" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post("/api/v1/issues/MVA-1/comments")
+        .token(&t.member)
+        .json(json!({ "body": "hi" }))
+        .send()
+        .await
+        .assert_status(201);
+    mv(
+        &app,
+        &t.member,
+        &board,
+        json!({ "issue": "MVA-1", "to_column": col(&board, "In Progress") }),
+    )
+    .await
+    .assert_status(200);
+
+    // Everything up to a marker on the project topic, on any topic.
+    let marker = Event::new(&project, "test.marker", json!({ "n": Uuid::now_v7() }));
+    app.state
+        .events
+        .publish(app.db(), &marker)
+        .await
+        .expect("marker");
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out")
+            .expect("channel");
+        if ev.kind == marker.kind {
+            break;
+        }
+        seen.push(ev);
+    }
+    // The invariant: the same id means the same event (kind and data), only
+    // addressed to another topic.
+    for a in &seen {
+        for b in &seen {
+            if a.id.is_some() && a.id == b.id {
+                assert_eq!(a.kind, b.kind, "{a:?} vs {b:?}");
+                assert_eq!(a.data, b.data, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    // A board move reaches both topics as board.card_moved, saying who moved it.
+    let on_project = seen
+        .iter()
+        .find(|e| e.topic == project && e.kind == "board.card_moved")
+        .expect("board.card_moved on the project topic");
+    let on_issue = seen
+        .iter()
+        .find(|e| e.topic == issue_topic && e.kind == "board.card_moved")
+        .expect("board.card_moved on the issue topic");
+    assert!(on_project.id.is_some());
+    assert_eq!(on_issue.id, on_project.id);
+    assert_eq!(on_issue.data["actor_id"], t.member.id.to_string());
+    assert_eq!(on_issue.data["fields"], json!(["status"]));
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e.kind == "issue.updated" && e.id == on_project.id),
+        "no separate issue.updated for the move"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn move_changes_status_and_rank_atomically_with_one_event(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;

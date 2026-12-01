@@ -30,4 +30,5 @@ export function place(a, f, placement, vp) {
   return { top: side === 'top' ? above : below, left: Math.round(left), placement: align ? `${side}-${align}` : side };
 }
 
-export const viewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+// The visible area, without scrollbars (innerWidth includes them).
+export const viewport = () => ({ width: document.documentElement.clientWidth || window.innerWidth, height: document.documentElement.clientHeight || window.innerHeight });

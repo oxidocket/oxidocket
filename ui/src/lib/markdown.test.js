@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { renderMarkdown } from './markdown.js';
+import { capNesting, defuseEmphasis, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
 const dom = (md) => {
   const t = document.createElement('template');
   t.innerHTML = html(md);
+  return t.content;
+};
+const remote = (md) => {
+  const t = document.createElement('template');
+  t.innerHTML = renderMarkdown(md, { remoteImages: true });
   return t.content;
 };
 const attrsEverywhere = (frag) => [...frag.querySelectorAll('*')].flatMap((el) => [...el.attributes].map((a) => a.name));
@@ -99,19 +104,88 @@ describe('renderMarkdown XSS', () => {
     expect(html(md)).not.toMatch(/(href|src)="\s*(javascript|vbscript|data):/i);
   });
 
+  it('links remote images instead of loading them unless allowed (they reveal your IP)', () => {
+    const blocked = dom('![cat](https://img.example/cat.png)');
+    expect(blocked.querySelector('img')).toBeNull();
+    const a = blocked.querySelector('a');
+    expect(a.getAttribute('href')).toBe('https://img.example/cat.png');
+    expect(a.textContent).toBe('Image: cat (img.example)');
+    // Same-origin images are not remote.
+    expect(dom('![logo](/assets/logo.png)').querySelector('img').getAttribute('src')).toBe('/assets/logo.png');
+  });
+
   it('only loads images over https, without a referrer', () => {
-    const ok = dom('![cat](https://img.example/cat.png "Cat")').querySelector('img');
+    const ok = remote('![cat](https://img.example/cat.png "Cat")').querySelector('img');
     expect(ok.getAttribute('src')).toBe('https://img.example/cat.png');
     expect(ok.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(ok.getAttribute('loading')).toBe('lazy');
     for (const md of ['![x](javascript:alert(1))', '![x](http://tracker/p.gif)', '![x](data:image/svg+xml,<svg onload=alert(1)>)']) {
-      const img = dom(md).querySelector('img');
+      const img = remote(md).querySelector('img');
       expect(img?.getAttribute('src') ?? null).toBeNull();
     }
   });
 
   it('escapes attribute breakouts in titles and alt text', () => {
-    const f = dom('[x](https://a.b "\\" onmouseover=\\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
+    const f = remote('[x](https://a.b "\" onmouseover=\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
     expect(attrsEverywhere(f).some((a) => a.startsWith('on'))).toBe(false);
+  });
+});
+
+describe('hostile structure', () => {
+  it('renders absurdly deep nesting without blowing the stack', () => {
+    for (const md of ['> '.repeat(3000) + 'deep quote', '- '.repeat(5000) + 'deep list', '  '.repeat(4000) + '- indented']) {
+      const started = Date.now();
+      const out = renderMarkdown(md);
+      expect(out).toContain('deep'.slice(0, 2));
+      expect(Date.now() - started).toBeLessThan(2000);
+    }
+  });
+
+  it.each([
+    ['_a runs', '_a'.repeat(50000)],
+    ['*a runs', '*a'.repeat(50000)],
+    ['**a runs', '**a'.repeat(33000)],
+    ['~~a runs', '~~a'.repeat(33000)],
+    ['brackets', '['.repeat(100000)],
+    ['backticks', '`a'.repeat(50000)],
+    ['angle brackets', '<a'.repeat(50000)],
+    ['link openers', '[a]('.repeat(25000)],
+  ])('renders %s within the frame budget', (_, md) => {
+    renderMarkdown('warm up *the* parser');
+    const started = performance.now();
+    const out = renderMarkdown(md);
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(out.length).toBeGreaterThan(0);
+  });
+
+  it('escapes delimiters only in paragraphs that have absurdly many, never in code', () => {
+    const heavy = '_a'.repeat(400);
+    const escaped = '\\_a'.repeat(400);
+    expect(defuseEmphasis(heavy)).toBe(escaped);
+    expect(defuseEmphasis(`normal _one_\n\n${heavy}`)).toBe(`normal _one_\n\n${escaped}`);
+    const fenced = ['```', heavy, '```'].join('\n');
+    expect(defuseEmphasis(fenced)).toBe(fenced);
+  });
+
+  it('still renders ordinary emphasis', () => {
+    expect(renderMarkdown('some _emphasis_ and **strong** text')).toContain('<em>emphasis</em>');
+  });
+
+  it('caps nesting markers and indentation but keeps the text', () => {
+    expect(capNesting('> '.repeat(100) + 'x')).toBe('> '.repeat(16) + 'x');
+    expect(capNesting('- '.repeat(100) + 'x')).toBe('- '.repeat(16) + 'x');
+    expect(capNesting(' '.repeat(500) + 'x')).toBe(' '.repeat(64) + 'x');
+    expect(capNesting('> - nested\n    code')).toBe('> - nested\n    code');
+  });
+
+  it('falls back to escaped text when the parser fails', () => {
+    const out = renderSafely('<b>hi</b> & bye', () => {
+      throw new RangeError('Maximum call stack size exceeded');
+    });
+    expect(out).toBe('<pre class="markdown-fallback">&lt;b&gt;hi&lt;/b&gt; &amp; bye</pre>');
+  });
+
+  it('drops bidi override controls that can disguise text', () => {
+    expect(renderMarkdown('safe \u202Eevil\u202C text \u2066x\u2069')).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
   });
 });

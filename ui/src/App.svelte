@@ -1,4 +1,5 @@
 <script>
+  import { untrack } from 'svelte';
   import AppShell from './shell/AppShell.svelte';
   import RouteView from './shell/RouteView.svelte';
   import Toaster from './components/Toaster.svelte';
@@ -9,19 +10,25 @@
   import { instance } from './state/instance.svelte.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
-  import { baseCommands } from './state/commands.js';
+  import { boundCommands } from './state/commands.js';
   import { createKeymap, isMacPlatform } from './lib/keymap.js';
   import { safeRedirect } from './lib/router.js';
   import { crumbsFor, documentTitle } from './shell/crumbs.js';
 
   const isPublic = $derived(!!nav.route?.public);
 
-  $effect(() => {
-    const stopTheme = initTheme();
-    startRouter();
-    loadSession();
-    return stopTheme;
-  });
+  // Once, at start. (These read reactive state; tracked, every navigation
+  // re-ran them, refetching /me and treating a 401 as a fresh sign-out.)
+  $effect(() =>
+    untrack(() => {
+      const stopTheme = initTheme();
+      startRouter();
+      loadSession();
+      // Fetch the current screen's code while the session loads, not after.
+      nav.route?.load?.().catch(() => {});
+      return stopTheme;
+    }),
+  );
 
   // Auth gating: anonymous users go to sign-in (remembering where they were);
   // signed-in users never see the sign-in screen.
@@ -46,7 +53,8 @@
 
   // Global shortcuts, only for signed-in users. While a modal is open only
   // global chords (⌘K) work, so `g p` can't navigate behind a dialog.
-  const keymap = createKeymap(baseCommands().filter((c) => c.keys), { isMac: isMacPlatform() });
+  // Rebuilt when screens register or remove context commands.
+  const keymap = $derived(createKeymap(boundCommands(), { isMac: isMacPlatform() }));
   function onKeydown(e) {
     if (session.status !== 'authed' || isPublic || e.defaultPrevented) return;
     keymap.handle(e, { onlyGlobal: !!document.querySelector('dialog[open]') });

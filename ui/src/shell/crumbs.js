@@ -15,6 +15,12 @@ export function crumbsFor(nav, page = {}) {
   switch (name) {
     case 'project':
       return [{ label: 'Projects', href: '/projects' }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+    case 'issue': {
+      const project = (key ?? '').split('-')[0].toUpperCase();
+      return [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href: `/projects/${encodeURIComponent(project)}`, mono: !page.project }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+    }
+    case 'projectSettings':
+      return [{ label: 'Projects', href: '/projects' }, { label: page.title || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.title }, { label: 'Settings' }];
     case 'settings':
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Profile' }];
     case 'explorer':

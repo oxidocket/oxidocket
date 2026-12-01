@@ -92,6 +92,7 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     assert_eq!(kind, "issue.updated");
     assert_eq!(ev["data"]["fields"], json!(["summary", "priority"]));
     assert_eq!(ev["data"]["actor_id"], member);
+    assert!(ev["id"].is_string(), "events carry an id: {ev}");
 
     // Rolled-back changes publish nothing: the next event is the comment.
     app.patch("/api/v1/issues/LIVE-1")
@@ -109,6 +110,44 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     let (kind, ev) = sse.next().await;
     assert_eq!(kind, "comment.created");
     assert_eq!(ev["data"]["actor_id"], member);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn one_change_has_one_id_on_every_topic_and_each_change_its_own(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "IDS").await;
+    let created = issue(&app, &t.member, "IDS", "x").await;
+    let topics = format!(
+        "project:{},issue:{}",
+        t.id(),
+        created["id"].as_str().unwrap()
+    );
+    let (status, mut sse, _) = open(&app, Some(&t.viewer), &topics).await;
+    assert_eq!(status, 200);
+    assert_eq!(sse.next().await.0, "ready");
+
+    // Two identical edits in a row are two changes.
+    for priority in ["high", "low"] {
+        app.patch("/api/v1/issues/IDS-1")
+            .token(&t.member)
+            .json(json!({ "priority": priority }))
+            .send()
+            .await
+            .assert_status(200);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let (kind, ev) = sse.next().await;
+        assert_eq!(kind, "issue.updated");
+        seen.push((ev["id"].as_str().unwrap().to_owned(), ev["topic"].clone()));
+    }
+    // Each change arrives on both topics with the same id...
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[2].0, seen[3].0);
+    assert_ne!(seen[0].1, seen[1].1);
+    // ...and the two changes have different ids.
+    assert_ne!(seen[0].0, seen[2].0);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

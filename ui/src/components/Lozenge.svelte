@@ -4,12 +4,14 @@
   const CATEGORY_TONE = { todo: 'neutral', in_progress: 'info', done: 'accent' };
 
   /** @type {{ tone?: 'neutral'|'accent'|'info'|'warn'|'danger', category?: 'todo'|'in_progress'|'done',
-   *           dot?: boolean, children: import('svelte').Snippet }} */
-  let { tone, category, dot = true, children } = $props();
+   *           dot?: boolean, dotColor?: string|null, children: import('svelte').Snippet }} */
+  let { tone, category, dot = true, dotColor = null, children } = $props();
+  // A status colour from the API: only plain hex values are used.
+  const dc = $derived(/^#[0-9a-f]{6}$/i.test(dotColor ?? '') ? dotColor : null);
   const t = $derived(tone ?? CATEGORY_TONE[category] ?? 'neutral');
 </script>
 
-<span class="lozenge {t}" class:with-dot={dot}>{@render children()}</span>
+<span class="lozenge {t}" class:with-dot={dot} style:--dot={dc}>{@render children()}</span>
 
 <style>
   .lozenge {
@@ -30,7 +32,7 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: currentColor;
+    background: var(--dot, currentColor);
   }
   .neutral {
     background: var(--neutral-soft);

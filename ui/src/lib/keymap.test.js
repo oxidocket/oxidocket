@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createKeymap, formatKeys, isEditable, isMacPlatform, parseBinding } from './keymap.js';
+import { createKeymap, findPrefixConflicts, formatKeys, isEditable, isMacPlatform, parseBinding } from './keymap.js';
 
 const key = (k, mods = {}) => ({ key: k, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, target: null, ...mods });
 
@@ -159,5 +159,13 @@ describe('formatKeys', () => {
     expect(formatKeys('g p', true)).toEqual([['G'], ['P']]);
     expect(formatKeys('?', true)).toEqual([['?']]);
     expect(formatKeys('escape', true)).toEqual([['Esc']]);
+  });
+});
+
+describe("findPrefixConflicts", () => {
+  it("reports single keys that swallow sequences, and duplicates", () => {
+    expect(findPrefixConflicts([{ keys: "c" }, { keys: "c p" }, { keys: "g p" }])).toEqual([["c", "c p"]]);
+    expect(findPrefixConflicts([{ keys: "s" }, { keys: "s" }])).toEqual([["s", "s"]]);
+    expect(findPrefixConflicts([{ keys: "g p" }, { keys: "g h" }, { keys: "shift+c" }, { keys: "c" }])).toEqual([]);
   });
 });

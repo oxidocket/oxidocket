@@ -74,11 +74,58 @@ describe('issue store', () => {
     expect('description' in store.get('i1')).toBe(false);
   });
 
+  it('refetches for a change that arrived after the request in flight started', async () => {
+    let now = 1000;
+    const pending = [];
+    const api = {
+      get: vi.fn(() => new Promise((res) => pending.push(res))),
+      patch: vi.fn(),
+    };
+    const store = createIssueStore({ api, now: () => now });
+    const first = store.refresh('OXI-1', { since: 1000 }); // change #1 seen at t=1000
+    now = 1005;
+    const again = store.refresh('OXI-1', { since: 1000 }); // same change seen by another screen
+    expect(api.get).toHaveBeenCalledTimes(1);
+    const second = store.refresh('OXI-1', { since: 1005 }); // change #2 arrived after #1's request started
+    expect(api.get).toHaveBeenCalledTimes(2);
+    pending[1]({ ...base, priority: 'high', updated_at: '2026-01-03T00:00:00Z' });
+    pending[0]({ ...base, priority: 'low', updated_at: '2026-01-02T00:00:00Z' });
+    await Promise.all([first, again, second]);
+    expect(store.get('OXI-1').priority).toBe('high');
+    // A later request for the same change reuses the finished fetch.
+    now = 2000;
+    await store.refresh('OXI-1', { since: 1005 });
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('strips bidi controls from summaries so they display as written', () => {
+    const { store } = setup();
+    store.put({ ...base, summary: 'Pay \u202Etxt.exe', parent: { id: 'p', key: 'OXI-9', summary: '\u2066x\u2069' } });
+    expect(store.get('i1').summary).toBe('Pay txt.exe');
+    expect(store.get('i1').parent.summary).toBe('x');
+  });
+
   it('coalesces concurrent refreshes', async () => {
     const { store, api } = setup();
     await Promise.all([store.refresh('OXI-1'), store.refresh('OXI-1')]);
     expect(api.get).toHaveBeenCalledTimes(1);
     expect(store.get('OXI-1').description).toBe('full');
+  });
+
+  it('merges server fields from events, under pending edits', () => {
+    const { store } = setup();
+    store.put(base);
+    store.update('i1', { priority: 'high' }, { priority: 'high' }).catch(() => {});
+    store.merge('i1', { rank: 'zz', priority: 'low' });
+    expect(store.get('i1')).toMatchObject({ rank: 'zz', priority: 'high' });
+    store.merge('nope', { rank: 'a' });
+  });
+
+  it('lists known labels, most used first', () => {
+    const { store } = setup();
+    store.put({ ...base, labels: ['ui', 'api'] });
+    store.put({ ...base, id: 'i2', key: 'OXI-2', labels: ['api'] });
+    expect(store.knownLabels()).toEqual(['api', 'ui']);
   });
 
   it('forgets removed issues and tells subscribers', () => {
