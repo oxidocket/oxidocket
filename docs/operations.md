@@ -305,7 +305,17 @@ when set, and fall back to them when `null`:
 
 The domain allow-list matches the email address a user types at signup.
 Addresses are not verified, so treat it as a convenience filter, not proof
-of membership. `GET /instance` is public and gives the login page the
+of membership.
+
+**Signup reveals which names are taken.** Without email verification, the
+signup form has to say "is already taken" (username) or "is already in use"
+(email), so anyone who can reach it can test whether an account exists.
+Each address (IPv6: each /64) gets `OXIDOCKET_LOGIN_MAX_PER_USER` (10)
+signup attempts per window, successful or not. Sign-in itself does not leak:
+every failure gets the same answer, and so does a lockout. If account names
+or email addresses are sensitive for you, keep signup `off` and create
+accounts as an administrator (invite-only), or use `domains` mode so only
+your own addresses can register. `GET /instance` is public and gives the login page the
 name, logo, banner, signup availability and maintenance state. Every
 change is in the audit log with a before/after diff.
 

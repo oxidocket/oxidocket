@@ -447,3 +447,56 @@ async fn admins_see_a_users_projects(pool: PgPool) {
     .await
     .assert_status(404);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sso_sessions_skip_the_forced_password_change(pool: PgPool) {
+    use axum_extra::extract::CookieJar;
+    use oxidocket::api::auth::{ClientInfo, finish_login};
+
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "newbie" }))
+        .send()
+        .await;
+    let id: uuid::Uuid = res.json["id"].as_str().unwrap().parse().unwrap();
+    let generated = res.json["generated_password"].as_str().unwrap().to_owned();
+
+    // An SSO flow (LDAP, OIDC, SAML) ends in finish_login with its provider:
+    // that sign-in never used the local password, so nothing is blocked.
+    let (jar, body) = finish_login(
+        &app.state,
+        CookieJar::new(),
+        &ClientInfo::default(),
+        id,
+        "oidc",
+        Some(uuid::Uuid::now_v7()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(body.user.must_change_password, Some(false));
+    let sso = jar
+        .get(oxidocket::auth::SESSION_COOKIE)
+        .unwrap()
+        .value()
+        .to_owned();
+    app.get("/api/v1/users")
+        .session(&sso)
+        .send()
+        .await
+        .assert_status(200);
+    let me = app.get("/api/v1/me").session(&sso).send().await;
+    assert_eq!(me.json["must_change_password"], false);
+
+    // The temporary password itself still has to be replaced when used.
+    let local = session_cookie(&login(&app, "newbie", &generated).await);
+    app.get("/api/v1/users")
+        .session(&local)
+        .send()
+        .await
+        .assert_status(403);
+    let me = app.get("/api/v1/me").session(&local).send().await;
+    assert_eq!(me.json["must_change_password"], true);
+}

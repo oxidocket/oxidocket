@@ -92,10 +92,20 @@ async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
     with_instance_defaults(state, stored).await
 }
 
-async fn load_me(state: &AppState, user_id: Uuid) -> ApiResult<Me> {
+/// The caller as `Me`. A pending "must change password" does not apply to a
+/// session started by an SSO sign-in (it never used the local password).
+async fn load_me(state: &AppState, caller: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
+    let mut user = users::get(&state.db, caller.id).await?;
+    if user.must_change_password == Some(true)
+        && caller.credential == Credential::Session
+        && let Some(cookie) = jar.get(SESSION_COOKIE)
+        && session::is_sso(&state.db, cookie.value()).await?
+    {
+        user.must_change_password = Some(false);
+    }
     Ok(Me {
-        user: users::get(&state.db, user_id).await?,
-        preferences: load_preferences(state, user_id).await?,
+        user,
+        preferences: load_preferences(state, caller.id).await?,
     })
 }
 
@@ -115,8 +125,12 @@ fn audit_self<'a>(user: &AuthUser, action: &'a str, data: Value) -> audit::Entry
     get, path = "/me", tag = "me", operation_id = "getMe",
     responses((status = 200, body = Me), (status = 401, body = Problem))
 )]
-async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Me>> {
-    Ok(Json(load_me(&state, user.id).await?))
+async fn get_me(
+    State(state): State<AppState>,
+    user: AuthUser,
+    jar: CookieJar,
+) -> ApiResult<Json<Me>> {
+    Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -145,6 +159,7 @@ pub struct UpdateMe {
 async fn update_me(
     State(state): State<AppState>,
     user: AuthUser,
+    jar: CookieJar,
     Json(req): Json<UpdateMe>,
 ) -> ApiResult<Json<Me>> {
     let changes = UserChanges {
@@ -162,7 +177,7 @@ async fn update_me(
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(load_me(&state, user.id).await?))
+    Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
 /// Your UI preferences. `theme` defaults to `"dark"`.

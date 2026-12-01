@@ -152,7 +152,13 @@ pub async fn finish_login(
         },
     )
     .await?;
-    let user = users::get(&state.db, user_id).await?;
+    let mut user = users::get(&state.db, user_id).await?;
+    // SSO sign-ins (they name a provider) did not use the local password, so
+    // a pending "must change password" does not apply to this session.
+    if provider_id.is_some() {
+        session::mark_sso(&state.db, cookie.value()).await?;
+        user.must_change_password = Some(false);
+    }
     Ok((jar.add(cookie), LoginResponse { user }))
 }
 

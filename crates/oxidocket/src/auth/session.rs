@@ -63,11 +63,32 @@ pub async fn lookup(db: &PgPool, raw: &str) -> sqlx::Result<Option<SessionUser>>
         "UPDATE sessions s SET last_seen_at = now()
            FROM users u
           WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.is_active
-      RETURNING u.id, u.username, u.display_name, u.is_admin, u.must_change_password",
+      RETURNING u.id, u.username, u.display_name, u.is_admin,
+                u.must_change_password AND NOT s.via_sso AS must_change_password",
     )
     .bind(token::hash(raw))
     .fetch_optional(db)
     .await
+}
+
+/// Mark a session as started by an SSO sign-in (see `api::auth::finish_login`).
+pub async fn mark_sso(db: &PgPool, raw: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE sessions SET via_sso = true WHERE token_hash = $1")
+        .bind(token::hash(raw))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether this session came from an SSO sign-in.
+pub async fn is_sso(db: &PgPool, raw: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT via_sso FROM sessions WHERE token_hash = $1")
+            .bind(token::hash(raw))
+            .fetch_optional(db)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 pub async fn destroy(db: &PgPool, raw: &str) -> sqlx::Result<()> {
