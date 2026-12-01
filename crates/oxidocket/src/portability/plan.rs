@@ -281,6 +281,7 @@ pub async fn build(
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
+    plan_outside_refs(conn, analysis, &mut warnings).await?;
 
     let created: Vec<&UserPlan> = users
         .iter()
@@ -523,6 +524,57 @@ fn user_finding(code: &str, u: &UserRecord, field: Option<&str>, message: &str) 
     f.record = Some(super::format::clip(&u.username));
     f.field = field.map(str::to_owned);
     f
+}
+
+/// Saved filters and boards whose OQL names a project the archive does not
+/// carry but this instance has: here the query will search that project,
+/// which may be another one than the author meant.
+async fn plan_outside_refs(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<()> {
+    for r in &analysis.outside_refs {
+        let mut found = Vec::new();
+        for name in &r.projects {
+            let local: Option<(String, String)> = sqlx::query_as(
+                "SELECT key, name FROM projects
+                  WHERE lower(key) = lower($1) OR lower(name) = lower($1)
+                  ORDER BY lower(key) = lower($1) DESC, key LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((key, project)) = local {
+                found.push(format!("{name} (here: {key}, {project:?})"));
+            }
+        }
+        if !found.is_empty() {
+            let mut f = Finding::new(
+                "oql_names_local_project",
+                format!(
+                    "{} ({} {:?}): its query names {}, which the archive does not carry; here it will search this instance's project of that name: check the query after importing",
+                    r.file,
+                    r.what,
+                    r.name,
+                    found.join(", ")
+                ),
+            );
+            f.file = Some(r.file.clone());
+            f.line = Some(r.line);
+            f.record = Some(r.name.clone());
+            f.field = Some(
+                if r.what == "board" {
+                    "filter_oql"
+                } else {
+                    "oql"
+                }
+                .to_owned(),
+            );
+            warnings.push(f);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)] // one decision per user, with its reasons

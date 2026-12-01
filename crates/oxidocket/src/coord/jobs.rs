@@ -48,7 +48,7 @@ pub struct Job {
     pub finished_at: Option<DateTime<Utc>>,
     /// Queued jobs of a limited lane: what they are waiting for, e.g.
     /// `portability.import 0192… (42% done)` for administrators and
-    /// `1 other export/import job(s)` for others. Filled by [`explain_wait`].
+    /// `1 other export/import job` for others. Filled by [`explain_wait`].
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
@@ -166,7 +166,7 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
 
 /// For a queued job of a limited lane, say what it waits for. With `detail`
 /// (administrators) the running jobs are named with their progress; others
-/// only learn how many there are, e.g. `2 other export/import job(s)`.
+/// only learn how many there are, e.g. `2 other export/import jobs`.
 pub async fn explain_wait(
     db: &PgPool,
     registry: &JobRegistry,
@@ -202,9 +202,14 @@ pub async fn explain_wait(
             .iter()
             .map(|k| k.rsplit('.').next().unwrap_or(k))
             .collect();
-        format!("{} other {} job(s)", running.len(), lane.join("/"))
+        others_waiting(running.len(), &lane.join("/"))
     });
     Ok(())
+}
+
+/// `1 other export/import job`, `2 other export/import jobs`.
+fn others_waiting(n: usize, lane: &str) -> String {
+    format!("{n} other {lane} job{}", if n == 1 { "" } else { "s" })
 }
 
 /// Cancel a job that has not started yet. Returns whether it was cancelled.
@@ -383,6 +388,18 @@ pub async fn drain(workers: Vec<JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_counts_are_plural_only_when_more_than_one() {
+        assert_eq!(
+            others_waiting(1, "export/import"),
+            "1 other export/import job"
+        );
+        assert_eq!(
+            others_waiting(2, "export/import"),
+            "2 other export/import jobs"
+        );
+    }
 
     #[test]
     fn a_full_lane_excludes_its_kinds_until_a_permit_is_returned() {

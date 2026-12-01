@@ -186,15 +186,13 @@ pub async fn apply(
     let reader =
         tokio::task::spawn_blocking(move || codec::read(source, &limits, &mut forward).map(|_| ()));
     let total = analysis.counts.values().sum::<u64>().max(1);
-    let mentions = if stored.source.starts_with("jira") {
-        plan.users
-            .iter()
-            .filter(|u| u.username != u.local_username)
-            .map(|u| (u.username.clone(), u.local_username.clone()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // People who arrive under another username: their @mentions follow.
+    let mentions = plan
+        .users
+        .iter()
+        .filter(|u| u.username != u.local_username)
+        .map(|u| (u.username.clone(), u.local_username.clone()))
+        .collect();
     let mut writer = Writer::new(
         &mut tx,
         &state.events,

@@ -26,8 +26,10 @@ pub mod codec;
 pub mod export;
 pub mod format;
 pub mod jira;
+pub mod oql;
 pub mod plan;
 pub mod store;
+pub mod text;
 pub mod write;
 
 use std::{
