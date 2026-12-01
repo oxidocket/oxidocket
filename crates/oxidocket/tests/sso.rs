@@ -201,7 +201,10 @@ async fn validation_errors_are_field_level(pool: PgPool) {
     )
     .await;
     res.assert_status(422);
-    assert!(res.json["errors"]["config"].is_array());
+    assert_eq!(
+        res.json["errors"]["config.bogus"],
+        json!(["is not a setting for this kind of provider"])
+    );
 
     let res = create(
         &app,
@@ -1917,4 +1920,123 @@ async fn admins_see_how_users_can_sign_in(pool: PgPool) {
     let list = app.get("/api/v1/users").token(&bob).send().await;
     let items = list.json["items"].as_array().unwrap();
     assert!(items.iter().all(|u| u.get("sign_in_method").is_none()));
+}
+
+// ---------------------------------------------------------- UX review ----
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn redirect_urls_are_known_before_the_provider_is_saved(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let id = Uuid::now_v7();
+    let res = app
+        .get(&format!(
+            "{PROVIDERS}/urls?kind=saml&id={id}&sp_entity_id=oxi-sp"
+        ))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(
+        res.json,
+        json!({
+            "callback_url": format!("{PUBLIC}/api/v1/auth/saml/{id}/acs"),
+            "sp_entity_id": "oxi-sp",
+            "sp_metadata_url": format!("{PUBLIC}/api/v1/auth/saml/{id}/metadata"),
+        })
+    );
+    let res = app
+        .get(&format!("{PROVIDERS}/urls?kind=oidc&id={id}"))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        res.json["callback_url"],
+        format!("{PUBLIC}/api/v1/auth/oidc/{id}/callback")
+    );
+    let alice = app.user("alice").await;
+    app.get(&format!("{PROVIDERS}/urls?kind=oidc&id={id}"))
+        .token(&alice)
+        .send()
+        .await
+        .assert_status(403);
+
+    // Creating with that id yields exactly those URLs.
+    let res = create(
+        &app,
+        &root,
+        json!({ "id": id, "kind": "oidc", "name": "Pre-registered",
+                "config": { "issuer_url": "https://idp.example/realms/x", "client_id": "oxi" } }),
+    )
+    .await;
+    res.assert_status(201);
+    assert_eq!(res.json["id"], id.to_string());
+    assert_eq!(
+        res.json["callback_url"],
+        format!("{PUBLIC}/api/v1/auth/oidc/{id}/callback")
+    );
+    // The same id again conflicts.
+    let res = create(
+        &app,
+        &root,
+        json!({ "id": id, "kind": "oidc", "name": "Again",
+                "config": { "issuer_url": "https://idp.example/realms/x", "client_id": "oxi" } }),
+    )
+    .await;
+    res.assert_status(409);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn create_errors_are_plain_and_on_the_right_fields(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = create(
+        &app,
+        &root,
+        json!({ "kind": "oidc", "name": "  ", "config": {} }),
+    )
+    .await;
+    res.assert_status(422);
+    let e = &res.json["errors"];
+    assert_eq!(e["name"], json!(["is required"]));
+    assert_eq!(e["config.issuer_url"], json!(["is required"]));
+    assert_eq!(e["config.client_id"], json!(["is required"]));
+    assert!(e.get("config").is_none(), "no raw serde message: {e}");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn test_results_explain_failures_plainly(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let oidc = create_ok(
+        &app,
+        &root,
+        json!({ "kind": "oidc", "name": "Down", "enabled": false,
+                "config": { "issuer_url": "http://127.0.0.1:1/realms/x", "client_id": "oxi" } }),
+    )
+    .await;
+    let res = app
+        .post(&format!("{PROVIDERS}/{oidc}/test"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["ok"], false);
+    assert_eq!(
+        res.json["message"],
+        "Couldn't reach http://127.0.0.1:1/realms/x (connection refused)."
+    );
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(detail.contains("discovery"), "{detail}");
+
+    let ldap = create_ok(&app, &root, ldap_body("Corp")).await;
+    let res = app
+        .post(&format!("{PROVIDERS}/{ldap}/test"))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        res.json["message"],
+        "Couldn't reach ldap://127.0.0.1:1 (connection refused)."
+    );
 }
