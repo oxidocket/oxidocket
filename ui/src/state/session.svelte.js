@@ -1,7 +1,7 @@
 // The signed-in user and their preferences.
-import { api, ApiError, onBeforeWrite, onUnauthorized } from '../lib/api.js';
+import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
 import { setDraftOwner } from '../lib/drafts.js';
-import { createSessionSync } from '../lib/sessionSync.js';
+import { createSessionSync, noteSignedInUser } from '../lib/sessionSync.js';
 import { adoptTheme, onThemePersist } from './theme.svelte.js';
 import { toast } from './toasts.svelte.js';
 
@@ -23,6 +23,11 @@ function adopt(me) {
   const { preferences, ...user } = me;
   // Drafts belong to one person: a different user in this tab clears them.
   setDraftOwner(user.id);
+  // The server refuses writes naming someone else (another tab switched accounts).
+  setDisplayedUser(user.id);
+  // A different person than this browser last showed (including sign-ins
+  // that arrive as a page load, like SSO): other tabs must re-check.
+  if (typeof window !== 'undefined' && noteSignedInUser(user.id)) sync?.announce('signin', user.id);
   session.user = user;
   session.prefs = preferences ?? {};
   session.status = 'authed';
@@ -67,6 +72,7 @@ export async function logout() {
     session.user = null;
     session.prefs = {};
     setDraftOwner(null);
+    setDisplayedUser(null);
     sync?.announce('signout');
   }
 }
@@ -128,6 +134,7 @@ export function endSession() {
   session.expired = true;
   // Someone else may sign in next in this tab: drafts go.
   setDraftOwner(null);
+  setDisplayedUser(null);
 }
 
 /**
@@ -154,6 +161,9 @@ const switchedMessage = () =>
     : null;
 // Never write as someone other than the person this tab shows.
 onBeforeWrite(() => (verifying ? verifying.then(switchedMessage) : switchedMessage()));
+// The server caught a write from this tab naming the previous account: find
+// out who we are now (shows "You're now signed in as ...").
+onIdentityChanged(() => verifyIdentity());
 
 if (typeof window !== 'undefined') {
   sync?.listen(() => verifyIdentity());

@@ -750,7 +750,7 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
 // -------------------------------------------------------------------- moves
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_move_tells_the_issue_topic_who_moved_it_as_the_same_change(pool: PgPool) {
+async fn events_sharing_an_id_are_one_event_re_addressed(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "MVA").await;
@@ -761,6 +761,19 @@ async fn a_move_tells_the_issue_topic_who_moved_it_as_the_same_change(pool: PgPo
     let mut rx = app.state.events.subscribe();
     drain(&app, &mut rx, &project).await;
 
+    // A mix of changes that publish on both the issue and project topics.
+    app.patch("/api/v1/issues/MVA-1")
+        .token(&t.member)
+        .json(json!({ "priority": "high" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post("/api/v1/issues/MVA-1/comments")
+        .token(&t.member)
+        .json(json!({ "body": "hi" }))
+        .send()
+        .await
+        .assert_status(201);
     mv(
         &app,
         &t.member,
@@ -788,21 +801,36 @@ async fn a_move_tells_the_issue_topic_who_moved_it_as_the_same_change(pool: PgPo
         }
         seen.push(ev);
     }
-    let moved = seen
+    // The invariant: the same id means the same event (kind and data), only
+    // addressed to another topic.
+    for a in &seen {
+        for b in &seen {
+            if a.id.is_some() && a.id == b.id {
+                assert_eq!(a.kind, b.kind, "{a:?} vs {b:?}");
+                assert_eq!(a.data, b.data, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    // A board move reaches both topics as board.card_moved, saying who moved it.
+    let on_project = seen
         .iter()
         .find(|e| e.topic == project && e.kind == "board.card_moved")
         .expect("board.card_moved on the project topic");
-    let updated = seen
+    let on_issue = seen
         .iter()
-        .find(|e| e.topic == issue_topic && e.kind == "issue.updated")
-        .expect("issue.updated on the issue topic");
-    let member = t.member.id.to_string();
-    assert_eq!(updated.data["actor_id"], member);
-    assert_eq!(moved.data["actor_id"], member);
-    assert_eq!(updated.data["fields"], json!(["status"]));
-    // One change: clients following both topics see it once.
-    assert!(updated.id.is_some());
-    assert_eq!(updated.id, moved.id);
+        .find(|e| e.topic == issue_topic && e.kind == "board.card_moved")
+        .expect("board.card_moved on the issue topic");
+    assert!(on_project.id.is_some());
+    assert_eq!(on_issue.id, on_project.id);
+    assert_eq!(on_issue.data["actor_id"], t.member.id.to_string());
+    assert_eq!(on_issue.data["fields"], json!(["status"]));
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e.kind == "issue.updated" && e.id == on_project.id),
+        "no separate issue.updated for the move"
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

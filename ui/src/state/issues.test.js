@@ -17,6 +17,12 @@ describe('failToast', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
+  it('stays silent when the account changed underneath (the switched-account dialog explains)', () => {
+    const spy = vi.spyOn(toast, 'error').mockImplementation(() => 0);
+    failToast("OXI-1 wasn't updated", { identityChanged: true, message: 'signed in as someone else' });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it('capitalises server fragments', () => {
     expect(errorText({ message: 'a project must keep at least one admin' })).toBe('A project must keep at least one admin');
   });

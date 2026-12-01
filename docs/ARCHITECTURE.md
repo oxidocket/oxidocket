@@ -92,6 +92,12 @@ docs/                    this file, API and admin guides
 - Project access: `auth::authz::require_project_role(&db, &user, project_id, ProjectRole::Member)`.
   Use `Viewer` for reads, `Member` for issue edits, and `Admin` for project
   settings.
+- Switched accounts: tabs of one browser share the session cookie, so a tab
+  can be showing a user the cookie no longer belongs to. The UI sends
+  `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
+  credential, a different value is refused with 409 `identity_changed`
+  (nothing is done) and the UI offers to reload as the new user. Requests
+  without the header and API tokens are unaffected.
 
 **Database**
 - Use runtime-checked queries (`sqlx::query_as::<_, T>("...")` with
@@ -118,7 +124,9 @@ docs/                    this file, API and admin guides
 `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
 `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
 UI refetches what it needs. Issue and comment events carry `actor_id` (who
-made the change). The SSE endpoint must check that the subscriber
+made the change). To announce one change on several topics, publish
+`event.on_topic(other)` copies: events sharing an `id` must be identical
+apart from `topic` (clients dedupe on `id`). The SSE endpoint must check that the subscriber
 can see each topic. In the UI, follow topics through the shared hub in
 `ui/src/state/live.svelte.js` (one stream per tab, reconnects with backoff,
 `resync` after gaps); keep issues in the shared store

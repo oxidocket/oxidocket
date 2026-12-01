@@ -43,12 +43,13 @@ export function errorText(e) {
 }
 
 /**
- * Report a failed write. Silent when maintenance mode refused it: that has its
- * own notice (one message, not one per failed action).
+ * Report a failed write. Silent when maintenance mode refused it, or the
+ * account changed underneath: those have their own notice (one message, not
+ * one per failed action).
  * @param {string} prefix e.g. "OXI-1 wasn't updated" ("" for just the reason)
  */
 export function failToast(prefix, e) {
-  if (e?.maintenance) return;
+  if (e?.maintenance || e?.identityChanged) return;
   toast.error(prefix ? `${prefix}: ${errorText(e)}` : errorText(e));
 }
 

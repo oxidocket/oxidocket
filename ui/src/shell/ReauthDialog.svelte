@@ -27,7 +27,12 @@
       password = '';
       live.resume();
     } catch (err) {
-      error = err instanceof ApiError && err.status === 401 ? 'That password is not right.' : err.message;
+      // The server answers a wrong password and a deactivated account alike
+      // (no account enumeration), so the message covers both.
+      error =
+        err instanceof ApiError && err.status === 401
+          ? "That password didn't work. If you're sure it's right, this account may not be able to sign in right now. Contact an administrator."
+          : err.message;
     } finally {
       busy = false;
     }

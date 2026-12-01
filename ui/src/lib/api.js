@@ -83,6 +83,20 @@ export function onUnauthorized(handler) {
   unauthorized = handler;
 }
 
+// The user this page shows. Sent on writes so the server refuses them (409
+// `identity_changed`) if this browser's session now belongs to someone
+// else (another tab or an SSO login switched accounts).
+let displayedUser = null;
+let identityChanged = null;
+/** @param {string|null} id the signed-in user this page shows */
+export function setDisplayedUser(id) {
+  displayedUser = id;
+}
+/** Register a handler for writes refused because the account changed (409 `identity_changed`). */
+export function onIdentityChanged(handler) {
+  identityChanged = handler;
+}
+
 let maintenanceHandler = null;
 /** Register a handler for writes refused by maintenance mode (503 `maintenance`). */
 export function onMaintenance(handler) {
@@ -135,12 +149,18 @@ async function doFetch(path, init) {
 async function request(method, path, body, opts = {}) {
   const refusal = method !== 'GET' && opts.auth !== false ? await beforeWrite?.() : null;
   if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
-  const res = await doFetch(path, buildInit(method, body, undefined, opts));
+  const write = method !== 'GET' && opts.auth !== false;
+  const headers = write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
+  const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
   const data = await readBody(res);
   if (!res.ok) {
     if (res.status === 401 && opts.auth !== false) unauthorized?.();
     const err = new ApiError(res.status, typeof data === 'object' && data ? data : { detail: data }, res.headers);
     if (err.maintenance) maintenanceHandler?.(err);
+    if (res.status === 409 && err.problem?.type === 'identity_changed') {
+      err.identityChanged = true;
+      identityChanged?.(err);
+    }
     throw err;
   }
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;

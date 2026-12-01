@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearAllDrafts, clearDraft, loadDraft, saveDraft, setDraftOwner } from './drafts.js';
+import { clearAllDrafts, clearBasedDraft, clearDraft, loadBasedDraft, loadDraft, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -87,5 +87,28 @@ describe('drafts', () => {
     expect(() => saveDraft('OXI-1', 'comment', 'x')).not.toThrow();
     expect(loadDraft('OXI-1', 'comment')).toBeNull();
     expect(() => clearAllDrafts()).not.toThrow();
+  });
+});
+
+describe('drafts with a base version', () => {
+  beforeEach(() => {
+    globalThis.sessionStorage = memoryStorage();
+    setDraftOwner('ada');
+  });
+
+  it('keeps the text with the version it started from', () => {
+    const base = { updatedAt: '2026-11-30T10:00:00Z', text: 'old' };
+    saveBasedDraft('OXI-1', 'description', 'new', base);
+    expect(loadBasedDraft('OXI-1', 'description')).toEqual({ text: 'new', base });
+    clearBasedDraft('OXI-1', 'description');
+    expect(loadBasedDraft('OXI-1', 'description')).toBeNull();
+    expect(loadDraft('OXI-1', 'description-base')).toBeNull();
+  });
+
+  it('ignores a draft without a usable base', () => {
+    saveDraft('OXI-1', 'description', 'new');
+    expect(loadBasedDraft('OXI-1', 'description')).toBeNull();
+    saveDraft('OXI-1', 'description-base', '{not json');
+    expect(loadBasedDraft('OXI-1', 'description')).toBeNull();
   });
 });

@@ -1,5 +1,29 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createSessionSync } from './sessionSync.js';
+import { createSessionSync, noteSignedInUser } from './sessionSync.js';
+
+describe('noteSignedInUser', () => {
+  const memory = () => {
+    const m = new Map();
+    return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)) };
+  };
+
+  it('says when this browser now shows someone other than last time (an SSO login, a fresh page load)', () => {
+    const storage = memory();
+    expect(noteSignedInUser('alice', storage)).toBe(true);
+    expect(noteSignedInUser('alice', storage)).toBe(false);
+    expect(noteSignedInUser('bob', storage)).toBe(true);
+    expect(noteSignedInUser('bob', storage)).toBe(false);
+  });
+
+  it('copes with storage being unavailable', () => {
+    const broken = {
+      getItem: () => { throw new Error('blocked'); },
+      setItem: () => { throw new Error('blocked'); },
+    };
+    expect(noteSignedInUser('alice', broken)).toBe(true);
+    expect(noteSignedInUser('alice', null)).toBe(true);
+  });
+});
 
 /** BroadcastChannels in one "browser": a message reaches every other instance. */
 function fakeChannels() {

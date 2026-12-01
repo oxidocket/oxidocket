@@ -6,6 +6,26 @@
 const CHANNEL = 'oxidocket.session';
 const TYPES = new Set(['signin', 'signout']);
 
+const LAST_USER = 'oxidocket.lastUser';
+
+/**
+ * Record who this browser shows now; true if that differs from the last user
+ * seen here. Sign-ins that arrive as a fresh page load (SSO callbacks) never
+ * go through `login()`, so this is how they get announced to other tabs.
+ * Unknown (storage blocked) counts as changed: announcing is harmless.
+ * @param {string} userId
+ * @param {Storage|null} [storage]
+ */
+export function noteSignedInUser(userId, storage = globalThis.localStorage) {
+  try {
+    if (storage?.getItem(LAST_USER) === userId) return false;
+    storage?.setItem(LAST_USER, userId);
+  } catch {
+    /* storage blocked */
+  }
+  return true;
+}
+
 /**
  * @param {{ BroadcastChannel?: any, win?: any }} [env]
  * @returns {{ announce: (type: 'signin'|'signout', userId?: string|null) => void,

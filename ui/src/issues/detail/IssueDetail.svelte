@@ -23,7 +23,7 @@
   import { untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
-  import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
+  import { clearBasedDraft, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS } from '../../lib/issueKeys.js';
@@ -256,20 +256,9 @@
     editingSummary = true;
   }
 
-/** The draft and the version it started from, so a restored draft still knows what it is based on. */
-function loadDescDraft(key) {
-  const text = loadDraft(key, 'description');
-  try {
-    const base = JSON.parse(loadDraft(key, 'description-base') ?? 'null');
-    return text !== null && base ? { text, base } : null;
-  } catch {
-    return null;
-  }
-}
-
 function startDesc() {
   if (!canEdit) return;
-  const draft = loadDescDraft(issue.key);
+  const draft = loadBasedDraft(issue.key, 'description');
   descRestored = !!draft;
   descBase = draft?.base.updatedAt ?? issue.updated_at;
   descBaseText = draft?.base.text ?? issue.description ?? '';
@@ -284,17 +273,20 @@ function startDesc() {
 $effect(() => {
   if (!editingDesc || !liveKey) return;
   if (descDraft === descBaseText) {
-    clearDraft(liveKey, 'description');
-    clearDraft(liveKey, 'description-base');
+    clearBasedDraft(liveKey, 'description');
   } else {
-    saveDraft(liveKey, 'description', descDraft);
-    saveDraft(liveKey, 'description-base', JSON.stringify({ updatedAt: descBase, text: descBaseText }));
+    saveBasedDraft(liveKey, 'description', descDraft, { updatedAt: descBase, text: descBaseText });
   }
 });
 
+// During maintenance nothing can be edited, but a kept draft stays visible
+// (read-only) so nobody thinks their work was lost.
+const pausedDraft = $derived(
+  writesPaused() && !editingDesc && issue?.key ? loadBasedDraft(issue.key, 'description') : null,
+);
+
 function stopDesc() {
-  clearDraft(issue.key, 'description');
-  clearDraft(issue.key, 'description-base');
+  clearBasedDraft(issue.key, 'description');
   editingDesc = false;
   conflict = null;
 }
@@ -465,6 +457,12 @@ function keepMine() {
                 {/if}
               {/if}
             </div>
+            {#if pausedDraft}
+              <div class="kept-draft" aria-label="Your unsaved draft">
+                <p class="restored"><Icon name="lock" size={14} />Your unsaved draft is kept. You can finish it when maintenance ends.</p>
+                <Markdown source={pausedDraft.text} />
+              </div>
+            {/if}
           {/if}
         </section>
 
@@ -698,6 +696,12 @@ function keepMine() {
     margin-bottom: var(--space-3);
     padding: var(--space-3);
     border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+  }
+  .kept-draft {
+    margin-top: var(--space-3);
+    padding: var(--space-3);
+    border: 1px dashed var(--border);
     border-radius: var(--radius-md);
   }
   .restored {

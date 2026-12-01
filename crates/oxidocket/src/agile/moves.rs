@@ -515,8 +515,8 @@ pub async fn move_card(
         fields.push("rank");
     }
     if !fields.is_empty() {
-        // One change, one event id: the project hears it as a board move and
-        // the issue topic as an issue update, so a client following both
+        // One event, re-addressed: the project and the issue both hear the
+        // board move (same id, kind and data), so a client following both
         // topics handles it once.
         let moved = Event::new(
             crate::work::project_topic(project_id),
@@ -542,15 +542,9 @@ pub async fn move_card(
             }),
         );
         events.publish(&mut *conn, &moved).await?;
-        if !issue_fields.is_empty() {
-            let data = issues::updated_data(&issue, &issue_fields, actor);
-            let updated = Event {
-                kind: "issue.updated".into(),
-                data,
-                ..moved.on_topic(issue_topic(issue_id))
-            };
-            events.publish(&mut *conn, &updated).await?;
-        }
+        events
+            .publish(&mut *conn, &moved.on_topic(issue_topic(issue_id)))
+            .await?;
     }
     Ok(Moved {
         card: after,

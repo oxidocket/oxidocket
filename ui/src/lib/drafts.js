@@ -81,3 +81,28 @@ export function clearDraft(issueKey, field) {
     /* nothing to clear */
   }
 }
+
+// A draft that remembers the version it was based on (`{ updatedAt, text }`),
+// so a restored draft can still detect changes made since it started.
+const baseField = (field) => `${field}-base`;
+
+export function saveBasedDraft(issueKey, field, text, base) {
+  saveDraft(issueKey, field, text);
+  saveDraft(issueKey, baseField(field), JSON.stringify(base));
+}
+
+/** @returns {{ text: string, base: { updatedAt: string, text: string } } | null} */
+export function loadBasedDraft(issueKey, field) {
+  const text = loadDraft(issueKey, field);
+  try {
+    const base = JSON.parse(loadDraft(issueKey, baseField(field)) ?? 'null');
+    return text !== null && base ? { text, base } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearBasedDraft(issueKey, field) {
+  clearDraft(issueKey, field);
+  clearDraft(issueKey, baseField(field));
+}
