@@ -1,0 +1,38 @@
+# Rust build output
+/target/
+**/target/
+
+# rustfmt backup files
+**/*.rs.bk
+
+# MSVC debug info
+*.pdb
+
+# Code coverage / profiling
+*.profraw
+*.profdata
+/coverage/
+tarpaulin-report.html
+lcov.info
+
+# Note: Cargo.lock is intentionally committed (application crate, reproducible builds)
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors
+*.swp
+*.swo
+*~
+Session.vim
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
