@@ -1181,11 +1181,85 @@ async fn hard_wip_limits_hold_on_every_path_unless_an_admin_overrides(pool: PgPo
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn guards_are_registered_and_work_does_not_know_agile(pool: PgPool) {
-    let _app = TestApp::new(pool);
-    let hooks = oxidocket::work::hooks::installed().expect("hooks installed by app::build");
-    assert_eq!(hooks.guards.len(), 1, "the hard WIP guard");
-    assert_eq!(hooks.status_deleted.len(), 1, "the board listener");
+    use oxidocket::work::hooks;
+    let app = TestApp::new(pool);
+    let installed = hooks::installed().expect("hooks installed by AppState::new");
+    assert_eq!(installed.guards.len(), 1, "the hard WIP guard");
+    assert_eq!(installed.status_deleted.len(), 1, "the board listener");
     assert!(!oxidocket::agile::install_hooks(), "installed exactly once");
+    // The guard (and the project lock) only engage where a hard limit exists.
+    let t = team(&app, "ACT").await;
+    let project = Uuid::parse_str(t.id()).unwrap();
+    let mut conn = app.db().acquire().await.unwrap();
+    assert!(!hooks::active(&mut conn, project).await.unwrap());
+    let board = kanban(&app, &t).await;
+    limit(&app, &t, &board, "In Progress", 1).await;
+    assert!(
+        !hooks::active(&mut conn, project).await.unwrap(),
+        "soft only"
+    );
+    limit_with(&app, &t, &board, "In Progress", 1, "hard").await;
+    assert!(hooks::active(&mut conn, project).await.unwrap());
+}
+
+/// The validator's p17/p18: right after a board-ordered board materialises
+/// thousands of ranks, statistics must not leave the view slow.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn fresh_board_ranks_do_not_mislead_the_planner(pool: PgPool) {
+    const N: usize = 3000;
+    let app = TestApp::new(pool);
+    let t = team(&app, "STAT").await;
+    let project = Uuid::parse_str(t.id()).unwrap();
+    let ty = Uuid::parse_str(&type_id(&app, &t.admin, "STAT", "Task").await).unwrap();
+    let todo = Uuid::parse_str(&status_id(&app, &t.admin, "STAT", "To Do").await).unwrap();
+    let ids: Vec<Uuid> = (0..N).map(|_| Uuid::now_v7()).collect();
+    let numbers: Vec<i64> = (1..=i64::try_from(N).unwrap()).collect();
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, rank)
+         SELECT x.id, $1, x.n, $2, $3, 'stat', x.r
+           FROM unnest($4::uuid[], $5::bigint[], $6::text[]) AS x(id, n, r)",
+    )
+    .bind(project)
+    .bind(ty)
+    .bind(todo)
+    .bind(&ids)
+    .bind(&numbers)
+    .bind(rank::spread(N))
+    .execute(app.db())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE projects SET issue_seq = $2 WHERE id = $1")
+        .bind(project)
+        .bind(i64::try_from(N).unwrap())
+        .execute(app.db())
+        .await
+        .unwrap();
+    for q in [
+        "ALTER TABLE board_ranks SET (autovacuum_enabled = false)",
+        "ANALYZE board_ranks",
+    ] {
+        sqlx::query(q).execute(app.db()).await.unwrap();
+    }
+    let board = create_board(
+        &app,
+        &t.admin,
+        "STAT",
+        json!({ "name": "Own", "kind": "kanban", "ordering": "board" }),
+    )
+    .await;
+    // The materialise refreshed the statistics itself.
+    let tuples: f32 =
+        sqlx::query_scalar("SELECT reltuples FROM pg_class WHERE relname = 'board_ranks'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert!(tuples >= 1000.0, "reltuples {tuples}");
+    let start = Instant::now();
+    let v = view(&app, &t.member, &board).await;
+    let first = start.elapsed();
+    assert_eq!(column_view(&v, "To Do")["count"], N);
+    println!("first view of a fresh {N}-card board-ordered board: {first:?}");
+    assert!(first < Duration::from_secs(3), "{first:?}");
 }
 
 /// The validator's p11: changes that bring an issue into a filtered board's
@@ -1311,11 +1385,12 @@ async fn hard_wip_applies_when_issues_join_an_active_sprint(pool: PgPool) {
     // The active sprint's In Progress column is full.
     let res = add_to_sprint(&app, &t.member, &s, &["SWP-2"]).await;
     res.assert_status(409);
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(detail.contains("hard WIP limit"));
+    assert!(detail.contains("before adding to or starting the sprint"));
     assert!(
-        res.json["detail"]
-            .as_str()
-            .unwrap()
-            .contains("hard WIP limit")
+        !detail.contains("override"),
+        "no override for sprints: {detail}"
     );
     let view_count =
         column_view(&view(&app, &t.viewer, &board).await, "In Progress")["count"].clone();
