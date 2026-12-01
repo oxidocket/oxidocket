@@ -40,7 +40,6 @@ pub fn page(display_name: &str, username: &str, provider: &str, ticket: &str, ta
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
 <title>Continue as {display_name}? · OxiDocket</title>
 <style>
   :root {{ --bg: #0d1615; --surface: #131e1c; --border: #253532; --text: #e3ede9;
@@ -99,5 +98,8 @@ mod tests {
         assert!(html.contains("IdP &amp; co"));
         assert!(html.contains(r#"value="t&quot;&gt;&lt;x""#));
         assert!(html.contains(r#"method="post" action="/api/v1/auth/sso/complete""#));
+        // A no-referrer policy makes browsers send `Origin: null` on the form
+        // POST, which the completion endpoint (rightly) refuses.
+        assert!(!html.contains("no-referrer"));
     }
 }
