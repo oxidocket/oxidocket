@@ -1063,3 +1063,89 @@ async fn bulk_updates_and_status_deletion_do_not_deadlock(pool: PgPool) {
         .await;
     assert_eq!(keys(&list.json).len(), 20);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn stale_edits_are_refused_with_the_current_issue(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "PRE").await;
+    let created = issue(&app, &t.member, "PRE", "first").await;
+    let loaded_at = created["updated_at"].as_str().unwrap().to_owned();
+
+    // Someone else edits the description first.
+    patch_json(
+        &app,
+        &t.admin,
+        "/api/v1/issues/PRE-1".into(),
+        json!({ "description": "theirs" }),
+    )
+    .await
+    .assert_status(200);
+
+    // My save, based on what I loaded, is refused; the reply carries their version.
+    let stale = patch_json(
+        &app,
+        &t.member,
+        "/api/v1/issues/PRE-1".into(),
+        json!({ "description": "mine", "expected_updated_at": loaded_at }),
+    )
+    .await;
+    stale.assert_status(409);
+    assert_eq!(stale.json["type"], "conflict");
+    assert_eq!(stale.json["current"]["description"], "theirs");
+    let current_at = stale.json["current"]["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // "Keep mine": save again against the version I have now seen.
+    let ok = patch_json(
+        &app,
+        &t.member,
+        "/api/v1/issues/PRE-1".into(),
+        json!({ "description": "mine", "expected_updated_at": current_at }),
+    )
+    .await;
+    ok.assert_status(200);
+    assert_eq!(ok.json["description"], "mine");
+
+    // Bulk updates have no single version to check against.
+    let bulk = post_json(
+        &app,
+        &t.member,
+        "/api/v1/projects/PRE/issues/bulk-update".into(),
+        json!({ "issues": ["PRE-1"], "changes": { "priority": "high", "expected_updated_at": current_at } }),
+    )
+    .await;
+    assert_invalid(&bulk, "changes.expected_updated_at");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn due_dates_must_be_plausible(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "DUE").await;
+    let res = post_json(
+        &app,
+        &t.member,
+        "/api/v1/projects/DUE/issues".into(),
+        json!({ "summary": "x", "due_date": "0002-12-04" }),
+    )
+    .await;
+    assert_invalid(&res, "due_date");
+    issue(&app, &t.member, "DUE", "ok").await;
+    let res = patch_json(
+        &app,
+        &t.member,
+        "/api/v1/issues/DUE-1".into(),
+        json!({ "due_date": "1969-12-31" }),
+    )
+    .await;
+    assert_invalid(&res, "due_date");
+    patch_json(
+        &app,
+        &t.member,
+        "/api/v1/issues/DUE-1".into(),
+        json!({ "due_date": "2026-12-04" }),
+    )
+    .await
+    .assert_status(200);
+}

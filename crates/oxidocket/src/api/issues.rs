@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -311,6 +313,8 @@ async fn get_issue(
 }
 
 /// Update an issue (members). Every change is recorded in its history.
+/// With `expected_updated_at`, a stale edit is refused with 409 whose body
+/// also carries `current`: the issue as it is now.
 #[utoipa::path(
     patch, path = "/issues/{issue_key}", tag = "issues", operation_id = "updateIssue",
     params(("issue_key" = String, Path, description = "Issue key or id")),
@@ -322,10 +326,10 @@ async fn update_issue(
     user: AuthUser,
     Path(issue_key): Path<String>,
     JsonBody(body): JsonBody<IssueChanges>,
-) -> ApiResult<Json<Issue>> {
+) -> ApiResult<Response> {
     let i = access::active_issue(&state.db, &user, &issue_key, ProjectRole::Member).await?;
     let mut tx = state.db.begin().await?;
-    let issue = issues::update(
+    let result = issues::update(
         &mut tx,
         &state.events,
         user.id,
@@ -333,9 +337,31 @@ async fn update_issue(
         body,
         Enforce::default(),
     )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(issue))
+    .await;
+    match result {
+        Ok(issue) => {
+            tx.commit().await?;
+            Ok(Json(issue).into_response())
+        }
+        Err(ApiError::Conflict(detail)) if detail == issues::STALE_ISSUE => {
+            drop(tx);
+            let current = issues::get(&state.db, i.id).await?;
+            let body = json!({
+                "type": "conflict",
+                "title": "Conflict",
+                "status": 409,
+                "detail": detail,
+                "current": current,
+            });
+            let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+            Ok(res)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Delete an issue: its reporter (members) or a project admin.

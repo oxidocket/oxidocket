@@ -148,7 +148,8 @@ pub async fn publish_project(
     Ok(())
 }
 
-/// Publish an issue event on both the issue's and its project's topics.
+/// Publish an issue event on both the issue's and its project's topics, as
+/// one change with one `id` (clients following both see it once).
 pub async fn publish_issue(
     conn: &mut PgConnection,
     events: &Events,
@@ -157,13 +158,12 @@ pub async fn publish_issue(
     kind: &str,
     data: Value,
 ) -> ApiResult<()> {
+    let event = Event::new(issue_topic(issue_id), kind, data);
+    events.publish(&mut *conn, &event).await?;
     events
-        .publish(
-            &mut *conn,
-            &Event::new(issue_topic(issue_id), kind, data.clone()),
-        )
+        .publish(&mut *conn, &event.on_topic(project_topic(project_id)))
         .await?;
-    publish_project(conn, events, project_id, kind, data).await
+    Ok(())
 }
 
 /// Take the per-project write lock. Serialises key allocation, ranking,

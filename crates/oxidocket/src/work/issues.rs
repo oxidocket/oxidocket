@@ -1,7 +1,7 @@
 //! Issues: the single write path for creating, changing, ranking and deleting
 //! issues. Every change records history and publishes realtime events.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor};
@@ -277,6 +277,13 @@ pub(super) fn normalize_labels(
 pub(super) fn check_estimate(errors: &mut FieldErrors, estimate: Option<f64>) {
     if estimate.is_some_and(|e| !e.is_finite() || !(0.0..=100_000.0).contains(&e)) {
         errors.add("estimate", "must be between 0 and 100000");
+    }
+}
+
+/// Due dates are calendar days people plan with: 1970-9999.
+fn check_due_date(errors: &mut FieldErrors, due: Option<NaiveDate>) {
+    if due.is_some_and(|d| !(1970..=9999).contains(&d.year())) {
+        errors.add("due_date", "must be a date between 1970 and 9999");
     }
 }
 
@@ -572,6 +579,7 @@ pub async fn create(
     check_description(&mut errors, &new.description);
     let labels = normalize_labels(&mut errors, "labels", &new.labels);
     check_estimate(&mut errors, new.estimate);
+    check_due_date(&mut errors, new.due_date);
     errors.finish()?;
 
     // Lock the project and allocate the number first: everything below is
@@ -693,7 +701,15 @@ pub struct IssueChanges {
     /// atomic change and one `issue.updated` event listing `rank`.
     #[serde(default, deserialize_with = "crate::api::body::non_null")]
     pub rank: Option<RankPlacement>,
+    /// Optimistic concurrency: the `updated_at` the client last saw. If the
+    /// issue changed since, the update is refused with 409 and the current
+    /// issue (so the client can show both versions).
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub expected_updated_at: Option<DateTime<Utc>>,
 }
+
+/// The 409 detail of a refused stale update (see `IssueChanges::expected_updated_at`).
+pub const STALE_ISSUE: &str = "the issue changed since you loaded it";
 
 /// Which rules an update enforces.
 #[derive(Debug, Clone, Copy)]
@@ -752,6 +768,9 @@ fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges)
     }
     let estimate = changes.estimate.unwrap_or(before.estimate);
     check_estimate(errors, estimate);
+    if let Some(due) = changes.due_date {
+        check_due_date(errors, due);
+    }
     Values {
         summary,
         description,
@@ -860,6 +879,12 @@ pub async fn update(
         lock_project(conn, project_id).await?;
     }
     let before = get_for_update(conn, issue_id).await?;
+    if changes
+        .expected_updated_at
+        .is_some_and(|seen| seen != before.updated_at)
+    {
+        return Err(ApiError::conflict(STALE_ISSUE));
+    }
     let mut errors = FieldErrors::default();
     let mut v = apply_plain(&mut errors, &before, &changes);
     check_references(conn, &mut errors, &before, &changes, &mut v, enforce).await?;
@@ -941,6 +966,12 @@ pub async fn bulk_update(
         return Err(ApiError::invalid(
             "changes.rank",
             "cannot rank issues in bulk",
+        ));
+    }
+    if changes.expected_updated_at.is_some() {
+        return Err(ApiError::invalid(
+            "changes.expected_updated_at",
+            "is only for single-issue updates",
         ));
     }
     // Project before issue rows, as everywhere else (see `update`).
