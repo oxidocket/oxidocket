@@ -1197,6 +1197,7 @@ dependencies = [
  "axum-extra",
  "base64 0.23.1",
  "chrono",
+ "futures-util",
  "hex",
  "http-body-util",
  "rand",

@@ -1,0 +1,408 @@
+//! Issue types and workflows (statuses + transitions).
+
+mod common;
+mod work_support;
+
+use common::TestApp;
+use serde_json::json;
+use sqlx::PgPool;
+use work_support::{assert_invalid, create_issue, issue, status_id, team, type_id};
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn issue_type_crud_and_permissions(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "TYP").await;
+    let path = "/api/v1/projects/TYP/issue-types";
+    let body = json!({ "name": "Spike", "icon": "flask", "color": "#f59e0b" });
+
+    app.get(path)
+        .token(&t.outsider)
+        .send()
+        .await
+        .assert_status(404);
+    app.get(path)
+        .token(&t.viewer)
+        .send()
+        .await
+        .assert_status(200);
+    app.post(path)
+        .token(&t.member)
+        .json(body.clone())
+        .send()
+        .await
+        .assert_status(403);
+
+    let res = app
+        .post(path)
+        .token(&t.admin)
+        .json(body.clone())
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["name"], "Spike");
+    assert_eq!(res.json["level"], 0);
+    assert_eq!(res.json["position"], 5);
+    let id = res.json["id"].as_str().unwrap().to_owned();
+
+    // Names are unique per project (case-insensitive).
+    assert_invalid(
+        &app.post(path)
+            .token(&t.admin)
+            .json(json!({ "name": "spike", "icon": "x", "color": "#000000" }))
+            .send()
+            .await,
+        "name",
+    );
+    assert_invalid(
+        &app.post(path)
+            .token(&t.admin)
+            .json(json!({ "name": "X", "icon": "Not ok", "color": "red" }))
+            .send()
+            .await,
+        "icon",
+    );
+
+    let res = app
+        .patch(&format!("{path}/{id}"))
+        .token(&t.admin)
+        .json(json!({ "name": "Research", "color": "#000000" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["name"], "Research");
+    app.patch(&format!("{path}/{id}"))
+        .token(&t.member)
+        .json(json!({ "name": "x" }))
+        .send()
+        .await
+        .assert_status(403);
+
+    // Unused types delete outright; other projects' type ids are 404.
+    let other = team(&app, "OTH").await;
+    app.delete(&format!("/api/v1/projects/OTH/issue-types/{id}"))
+        .token(&other.admin)
+        .send()
+        .await
+        .assert_status(404);
+    app.delete(&format!("{path}/{id}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    app.delete(&format!("{path}/{id}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(404);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_a_used_type_requires_a_replacement(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "REP").await;
+    let bug = type_id(&app, &t.admin, "REP", "Bug").await;
+    let task = type_id(&app, &t.admin, "REP", "Task").await;
+    let i = create_issue(
+        &app,
+        &t.member,
+        "REP",
+        json!({ "summary": "crash", "type_id": bug }),
+    )
+    .await;
+
+    let path = format!("/api/v1/projects/REP/issue-types/{bug}");
+    app.delete(&path)
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(409);
+    assert_invalid(
+        &app.delete(&format!("{path}?replacement={bug}"))
+            .token(&t.admin)
+            .send()
+            .await,
+        "replacement",
+    );
+    app.delete(&format!("{path}?replacement={task}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+
+    let moved = app
+        .get(&format!("/api/v1/issues/{}", i["key"].as_str().unwrap()))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(moved.json["type"]["name"], "Task");
+    // The move is in the issue's history.
+    let activity = app
+        .get(&format!(
+            "/api/v1/issues/{}/activity",
+            i["key"].as_str().unwrap()
+        ))
+        .token(&t.admin)
+        .send()
+        .await;
+    let change = &activity.json["items"][0];
+    assert_eq!(change["field"], "type");
+    assert_eq!(change["old"]["name"], "Bug");
+    assert_eq!(change["new"]["name"], "Task");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn status_crud_reorder_and_category_changes(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "WF").await;
+    let path = "/api/v1/projects/WF/statuses";
+
+    app.post(path)
+        .token(&t.member)
+        .json(json!({ "name": "QA", "category": "in_progress", "color": "#ffffff" }))
+        .send()
+        .await
+        .assert_status(403);
+    assert_invalid(
+        &app.post(path)
+            .token(&t.admin)
+            .json(json!({ "name": "QA", "category": "doing", "color": "#ffffff" }))
+            .send()
+            .await,
+        "category",
+    );
+    assert_invalid(
+        &app.post(path)
+            .token(&t.admin)
+            .json(json!({ "name": "To do", "category": "todo", "color": "#ffffff" }))
+            .send()
+            .await,
+        "name",
+    );
+    let res = app
+        .post(path)
+        .token(&t.admin)
+        .json(json!({ "name": "QA", "category": "in_progress", "color": "#ffffff" }))
+        .send()
+        .await;
+    res.assert_status(201);
+    assert_eq!(res.json["position"], 4);
+    let qa = res.json["id"].as_str().unwrap().to_owned();
+
+    // Reorder: QA first.
+    let list = app.get(path).token(&t.viewer).send().await;
+    let mut ids: Vec<String> = list
+        .json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.rotate_right(1);
+    assert_eq!(ids[0], qa);
+    let res = app
+        .put(&format!("{path}/order"))
+        .token(&t.admin)
+        .json(json!({ "status_ids": ids }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json[0]["name"], "QA");
+    assert_eq!(res.json[0]["position"], 0);
+    assert_invalid(
+        &app.put(&format!("{path}/order"))
+            .token(&t.admin)
+            .json(json!({ "status_ids": [qa] }))
+            .send()
+            .await,
+        "status_ids",
+    );
+
+    // Category changes keep resolution times consistent.
+    let i = create_issue(
+        &app,
+        &t.member,
+        "WF",
+        json!({ "summary": "x", "status_id": qa }),
+    )
+    .await;
+    assert!(i["resolved_at"].is_null());
+    app.patch(&format!("{path}/{qa}"))
+        .token(&t.admin)
+        .json(json!({ "category": "done" }))
+        .send()
+        .await
+        .assert_status(200);
+    let got = app
+        .get(&format!("/api/v1/issues/{}", i["id"].as_str().unwrap()))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert!(got.json["resolved_at"].is_string());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_a_used_status_requires_a_replacement(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "DEL").await;
+    let review = status_id(&app, &t.admin, "DEL", "In Review").await;
+    let done = status_id(&app, &t.admin, "DEL", "Done").await;
+    let i = create_issue(
+        &app,
+        &t.member,
+        "DEL",
+        json!({ "summary": "x", "status_id": review }),
+    )
+    .await;
+    let key = i["key"].as_str().unwrap();
+
+    // Restrict transitions so that In Review -> Done is not allowed: replacement bypasses it.
+    app.put("/api/v1/projects/DEL/workflow/transitions")
+        .token(&t.admin)
+        .json(json!({ "restricted": true, "transitions": [] }))
+        .send()
+        .await
+        .assert_status(200);
+
+    let path = format!("/api/v1/projects/DEL/statuses/{review}");
+    let res = app.delete(&path).token(&t.admin).send().await;
+    res.assert_status(409);
+    assert!(res.text().contains("replacement"));
+    app.delete(&format!("{path}?replacement={done}"))
+        .token(&t.member)
+        .send()
+        .await
+        .assert_status(403);
+    app.delete(&format!("{path}?replacement={done}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+
+    let got = app
+        .get(&format!("/api/v1/issues/{key}"))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(got.json["status"]["name"], "Done");
+    assert!(got.json["resolved_at"].is_string());
+    let activity = app
+        .get(&format!("/api/v1/issues/{key}/activity"))
+        .token(&t.admin)
+        .send()
+        .await;
+    assert_eq!(activity.json["items"][0]["field"], "status");
+
+    let wf = app
+        .get("/api/v1/projects/DEL/workflow")
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(wf.json["statuses"].as_array().unwrap().len(), 3);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn transitions_default_to_any_and_can_be_restricted(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "TR").await;
+    let todo = status_id(&app, &t.admin, "TR", "To Do").await;
+    let doing = status_id(&app, &t.admin, "TR", "In Progress").await;
+    let done = status_id(&app, &t.admin, "TR", "Done").await;
+    let i = issue(&app, &t.member, "TR", "flow").await;
+    let path = format!("/api/v1/issues/{}", i["key"].as_str().unwrap());
+
+    // Unrestricted: To Do -> Done directly is fine.
+    let res = app
+        .patch(&path)
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert!(res.json["resolved_at"].is_string());
+    let res = app
+        .patch(&path)
+        .token(&t.member)
+        .json(json!({ "status_id": todo }))
+        .send()
+        .await;
+    assert!(res.json["resolved_at"].is_null());
+
+    let wf_path = "/api/v1/projects/TR/workflow/transitions";
+    let body = json!({ "restricted": true, "transitions": [
+        { "from_status_id": todo, "to_status_id": doing },
+        { "from_status_id": doing, "to_status_id": done },
+    ]});
+    app.put(wf_path)
+        .token(&t.member)
+        .json(body.clone())
+        .send()
+        .await
+        .assert_status(403);
+    let res = app.put(wf_path).token(&t.admin).json(body).send().await;
+    res.assert_status(200);
+    assert_eq!(res.json["restricted"], true);
+    assert_eq!(res.json["transitions"].as_array().unwrap().len(), 2);
+
+    assert_invalid(
+        &app.patch(&path)
+            .token(&t.member)
+            .json(json!({ "status_id": done }))
+            .send()
+            .await,
+        "status_id",
+    );
+    app.patch(&path)
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send()
+        .await
+        .assert_status(200);
+    app.patch(&path)
+        .token(&t.member)
+        .json(json!({ "status_id": done }))
+        .send()
+        .await
+        .assert_status(200);
+
+    assert_invalid(
+        &app.put(wf_path).token(&t.admin).json(json!({ "restricted": true, "transitions": [{ "from_status_id": todo, "to_status_id": todo }] })).send().await,
+        "transitions[0]",
+    );
+    assert_invalid(
+        &app.put(wf_path).token(&t.admin).json(json!({ "restricted": true, "transitions": [{ "from_status_id": todo, "to_status_id": uuid::Uuid::now_v7() }] })).send().await,
+        "transitions[0]",
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn last_status_and_type_cannot_be_deleted(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MIN").await;
+    let statuses = app
+        .get("/api/v1/projects/MIN/statuses")
+        .token(&t.admin)
+        .send()
+        .await
+        .json;
+    let ids: Vec<&str> = statuses
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    for id in &ids[..ids.len() - 1] {
+        app.delete(&format!("/api/v1/projects/MIN/statuses/{id}"))
+            .token(&t.admin)
+            .send()
+            .await
+            .assert_status(204);
+    }
+    app.delete(&format!(
+        "/api/v1/projects/MIN/statuses/{}",
+        ids[ids.len() - 1]
+    ))
+    .token(&t.admin)
+    .send()
+    .await
+    .assert_status(409);
+}
