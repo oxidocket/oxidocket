@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    api::body::{JsonBody, QueryParams},
     audit::{self, Entry},
     auth::AdminUser,
     config::Config,
@@ -287,7 +288,11 @@ fn require_resupplied_secrets(
             .or_default()
             .push(format!(
                 "must be re-entered because {} changed",
-                fields.join(", ")
+                fields
+                    .iter()
+                    .map(|f| sso::setting_label(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
     }
     if let Err(e) = current.secrets(&state.config) {
@@ -347,7 +352,7 @@ async fn list_providers(
 async fn create_provider(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<CreateAuthProvider>,
+    JsonBody(body): JsonBody<CreateAuthProvider>,
 ) -> ApiResult<(StatusCode, Json<AuthProvider>)> {
     let ((name, config), ()) = both(
         both(
@@ -357,7 +362,10 @@ async fn create_provider(
         check_secret_names(body.kind, &body.secrets),
     )?;
     let secrets = merge_secrets(&config, Secrets::new(), body.secrets)?;
-    let id = body.id.unwrap_or_else(Uuid::now_v7);
+    let id = match body.id {
+        Some(id) => checked_new_id(&state, id).await?,
+        None => Uuid::now_v7(),
+    };
     let sealed = Provider::seal_secrets(&state.config, id, &secrets)?;
     let names: Vec<&String> = secrets.keys().collect();
 
@@ -396,6 +404,28 @@ async fn create_provider(
     ))
 }
 
+/// A client-chosen id for a new provider. Refused: the nil and max UUIDs,
+/// and the id of a deleted provider whose users are still linked to it
+/// (`<id>:<subject>` external ids), which would silently re-attach them.
+async fn checked_new_id(state: &AppState, id: Uuid) -> ApiResult<Uuid> {
+    if id.is_nil() || id.is_max() {
+        return Err(ApiError::invalid("id", "must not be the nil or max UUID"));
+    }
+    let mut conn = state.db.acquire().await?;
+    let linked = guards::linked_users(&mut conn, id).await?;
+    if linked > 0 {
+        return Err(ApiError::conflict(format!(
+            "{} still linked to a deleted provider with this id. Unlink them first (Users → sign-in), or let the server pick a new id.",
+            if linked == 1 {
+                "1 user is".to_owned()
+            } else {
+                format!("{linked} users are")
+            }
+        )));
+    }
+    Ok(id)
+}
+
 /// Get an identity provider.
 #[utoipa::path(
     get, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "getAuthProvider",
@@ -427,7 +457,7 @@ async fn update_provider(
     State(state): State<AppState>,
     admin: AdminUser,
     Path(id): Path<Uuid>,
-    Json(body): Json<UpdateAuthProvider>,
+    JsonBody(body): JsonBody<UpdateAuthProvider>,
 ) -> ApiResult<Json<AuthProvider>> {
     let current = load(&state, id).await?;
     let ((name, config), ()) = both(
@@ -533,7 +563,8 @@ async fn provider_impact(
 ) -> ApiResult<Json<guards::Impact>> {
     load(&state, id).await?;
     let mut tx = state.db.begin().await?;
-    let impact = guards::provider_impact(&mut tx, id).await?;
+    let mut impact = guards::provider_impact(&mut tx, id).await?;
+    impact.linked_users = Some(guards::linked_users(&mut tx, id).await?);
     tx.rollback().await?;
     Ok(Json(impact))
 }
@@ -693,7 +724,7 @@ async fn get_settings(
 async fn update_settings(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<UpdateAuthSettings>,
+    JsonBody(body): JsonBody<UpdateAuthSettings>,
 ) -> ApiResult<Json<AuthSettings>> {
     if let Some(enabled) = body.local_login_enabled {
         let mut tx = state.db.begin().await?;
@@ -765,7 +796,7 @@ pub struct UrlsParams {
 async fn preview_urls(
     State(state): State<AppState>,
     _admin: AdminUser,
-    Query(q): Query<UrlsParams>,
+    QueryParams(q): QueryParams<UrlsParams>,
 ) -> Json<sso::EndpointUrls> {
     Json(sso::endpoint_urls(
         &state.config,
@@ -810,7 +841,7 @@ pub struct SettingsImpactParams {
 async fn settings_impact(
     State(state): State<AppState>,
     _admin: AdminUser,
-    Query(q): Query<SettingsImpactParams>,
+    QueryParams(q): QueryParams<SettingsImpactParams>,
 ) -> ApiResult<Json<guards::Impact>> {
     let mut tx = state.db.begin().await?;
     let impact = local_login_impact(&mut tx, q.local_login_enabled).await?;

@@ -188,42 +188,62 @@ impl ProviderConfig {
     /// Validation errors are keyed `config.<field>`.
     pub fn parse(kind: ProviderKind, value: serde_json::Value) -> Result<Self, ApiError> {
         /// Serde errors become field errors on the offending input
-        /// (`config.issuer_url`, `config.mapping.groups`, …).
-        fn de<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, ApiError> {
-            serde_path_to_error::deserialize(v).map_err(|e| {
+        /// (`config.issuer_url`, `config.mapping.groups`, …). Serde stops at
+        /// the first one, so the offending key is dropped and parsing retried
+        /// to report every bad setting at once.
+        fn de<T: serde::de::DeserializeOwned>(mut v: serde_json::Value) -> Result<T, ApiError> {
+            let mut errors = Errors::default();
+            for _ in 0..32 {
+                let e = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
+                    Ok(parsed) if errors.0.is_empty() => return Ok(parsed),
+                    Ok(_) => break,
+                    Err(e) => e,
+                };
                 let path = e.path().to_string();
                 let raw = e.inner().to_string();
-                let base = if path == "." || path.is_empty() {
-                    "config".to_owned()
+                let mut segments: Vec<String> = if path == "." || path.is_empty() {
+                    Vec::new()
                 } else {
-                    format!("config.{path}")
+                    path.split('.').map(str::to_owned).collect()
                 };
                 let quoted = |prefix: &str| {
                     raw.strip_prefix(prefix)
                         .and_then(|r| r.split_once('`'))
                         .map(|(name, _)| name.to_owned())
                 };
-                if let Some(name) = quoted("missing field `") {
-                    return ApiError::invalid(format!("{base}.{name}"), "is required");
-                }
-                if let Some(name) = quoted("unknown field `") {
-                    let field = if base.ends_with(&format!(".{name}")) {
-                        base
-                    } else {
-                        format!("{base}.{name}")
-                    };
-                    return ApiError::invalid(field, "is not a setting for this kind of provider");
-                }
-                // e.g. "invalid type: string \"abc\", expected u64": keep the
-                // gist without Rust type names.
-                let message = if raw.starts_with("invalid type") || raw.starts_with("invalid value")
-                {
-                    "has the wrong type (check the value)".to_owned()
+                let message = if let Some(name) = quoted("missing field `") {
+                    segments.push(name);
+                    "is required".to_owned()
+                } else if let Some(name) = quoted("unknown field `") {
+                    if segments.last() != Some(&name) {
+                        segments.push(name);
+                    }
+                    "is not a setting for this kind of provider".to_owned()
+                } else if segments.last().is_some_and(|k| k == "timeout_seconds") {
+                    "must be between 1 and 120".to_owned()
                 } else {
-                    raw
+                    crate::api::body::plain_message(&raw)
                 };
-                ApiError::invalid(base, message)
-            })
+                errors.add(&segments.join("."), message);
+                // Drop the offending key and try again; stop if it can't be.
+                let Some((last, parents)) = segments.split_last() else {
+                    break;
+                };
+                let parent = parents
+                    .iter()
+                    .try_fold(&mut v, |node, key| node.get_mut(key.as_str()));
+                if parent
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|o| o.remove(last.as_str()))
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            Err(errors
+                .into_result()
+                .err()
+                .unwrap_or_else(|| ApiError::invalid("config", "is not valid")))
         }
         // Report every missing required setting at once, before serde stops
         // at the first one.
@@ -373,10 +393,12 @@ pub struct Errors(BTreeMap<String, Vec<String>>);
 
 impl Errors {
     pub fn add(&mut self, field: &str, message: impl Into<String>) {
-        self.0
-            .entry(format!("config.{field}"))
-            .or_default()
-            .push(message.into());
+        let key = if field.is_empty() {
+            "config".to_owned()
+        } else {
+            format!("config.{field}")
+        };
+        self.0.entry(key).or_default().push(message.into());
     }
 
     /// Require a non-blank value.
@@ -692,6 +714,34 @@ pub fn http_client() -> &'static openidconnect::reqwest::Client {
     &CLIENT
 }
 
+/// The admin UI's label for a configuration setting, for messages.
+pub fn setting_label(key: &str) -> &str {
+    match key {
+        "url" => "Server URL",
+        "starttls" => "StartTLS",
+        "bind_dn" => "Service account DN",
+        "user_base_dn" => "User search base",
+        "issuer_url" => "Issuer URL",
+        "client_id" => "Client ID",
+        "idp_entity_id" => "Identity provider entity ID",
+        "idp_sso_url" => "Single sign-on URL",
+        "idp_certificate" => "Identity provider signing certificate",
+        other => other,
+    }
+}
+
+/// An error with its sources ("a: b: c"), for logs and test details.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
 /// A short, plain-language cause for a failed connectivity test against
 /// `target` (the URL the administrator typed), from the technical error
 /// chain. The chain itself is still returned as the details.
@@ -827,10 +877,7 @@ mod tests {
             ProviderKind::Ldap,
             json!({ "url": "ldap://x", "user_base_dn": "dc=x", "timeout_seconds": "abc" }),
         );
-        assert_eq!(
-            e["config.timeout_seconds"],
-            ["has the wrong type (check the value)"]
-        );
+        assert_eq!(e["config.timeout_seconds"], ["must be between 1 and 120"]);
         let e = field_errors(
             ProviderKind::Oidc,
             json!({ "issuer_url": "https://x", "client_id": "c", "mapping": { "usrname": "u" } }),

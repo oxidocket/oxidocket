@@ -1240,12 +1240,12 @@ async fn moving_a_secret_to_another_endpoint_requires_reentering_it(pool: PgPool
         (
             "ldap://attacker.example:389",
             "cn=admin,dc=example,dc=org",
-            "url",
+            "Server URL",
         ),
         (
             "ldap://127.0.0.1:1",
             "cn=other,dc=example,dc=org",
-            "bind_dn",
+            "Service account DN",
         ),
     ] {
         let res = app
@@ -1750,7 +1750,7 @@ async fn provider_impact_and_lockout_guard(pool: PgPool) {
     res.assert_status(200);
     assert_eq!(
         res.json,
-        json!({ "affected_users": 1, "affected_admins": 0, "locks_out_all_admins": false })
+        json!({ "affected_users": 1, "affected_admins": 0, "locks_out_all_admins": false, "linked_users": 1 })
     );
     app.get(&format!("{url}/impact"))
         .token(&alice)
@@ -2043,6 +2043,23 @@ async fn test_results_explain_failures_plainly(pool: PgPool) {
         res.json["message"],
         "Couldn't reach ldap://127.0.0.1:1 (connection refused)."
     );
+
+    // SAML: the reqwest source chain reaches the classifier too.
+    let saml = saml_provider(&app, &root, json!({})).await;
+    let res = app
+        .post(&format!("{PROVIDERS}/{}/test", saml.id))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(res.json["ok"], false, "{}", res.json);
+    assert!(
+        res.json["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Couldn't "),
+        "{}",
+        res.json
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -2064,4 +2081,132 @@ async fn providers_are_created_off_by_default(pool: PgPool) {
         "an untested provider must not be offered: {}",
         listed.json
     );
+}
+
+// ----------------------------------------------------- UX review, round 2
+
+fn oidc_body(name: &str) -> Value {
+    json!({ "kind": "oidc", "name": name,
+            "config": { "issuer_url": "https://idp.example/realms/x", "client_id": "oxi" } })
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_deleted_providers_id_cannot_reattach_its_users(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    let id = Uuid::now_v7();
+    let mut body = oidc_body("Old");
+    body["id"] = json!(id);
+    create(&app, &root, body.clone()).await.assert_status(201);
+    link(&app, &root, alice.id, id, "alice-sub")
+        .await
+        .assert_status(201);
+    // Linked users show in the impact dry run, also for critical edits.
+    let res = app
+        .get(&format!("{PROVIDERS}/{id}/impact"))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(res.json["linked_users"], 1);
+
+    app.delete(&format!("{PROVIDERS}/{id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(204);
+    body["name"] = json!("New");
+    let res = create(&app, &root, body).await;
+    res.assert_status(409);
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("1 user") && detail.contains("Unlink"),
+        "{detail}"
+    );
+
+    for bad in [Uuid::nil(), Uuid::max()] {
+        let mut body = oidc_body("Odd");
+        body["id"] = json!(bad);
+        let res = create(&app, &root, body).await;
+        res.assert_status(422);
+        assert!(res.json["errors"]["id"].is_array(), "{}", res.json);
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn body_errors_are_field_level_and_plain(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = create(&app, &root, json!({ "kind": "oidc", "name": "x" })).await;
+    res.assert_status(422);
+    assert_eq!(res.json["errors"]["config"], json!(["is required"]));
+
+    let mut body = oidc_body("x");
+    body["kind"] = json!("kerberos");
+    let res = create(&app, &root, body).await;
+    res.assert_status(422);
+    assert_eq!(
+        res.json["errors"]["kind"],
+        json!(["must be one of ldap, oidc, saml"])
+    );
+
+    let mut body = oidc_body("x");
+    body["id"] = json!("not-a-uuid");
+    let res = create(&app, &root, body).await;
+    res.assert_status(422);
+    assert_eq!(res.json["errors"]["id"], json!(["must be a UUID"]));
+
+    let res = app
+        .get(&format!("{PROVIDERS}/urls?kind=oidc&id=nope"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(422);
+    assert_eq!(res.json["errors"]["id"], json!(["must be a UUID"]));
+
+    // Every wrong-typed setting at once; ranges say the range.
+    let mut body = ldap_body("Types");
+    body["config"]["timeout_seconds"] = json!(-5);
+    body["config"]["starttls"] = json!("yes");
+    let res = create(&app, &root, body).await;
+    res.assert_status(422);
+    let e = &res.json["errors"];
+    assert_eq!(
+        e["config.timeout_seconds"],
+        json!(["must be between 1 and 120"])
+    );
+    assert_eq!(e["config.starttls"], json!(["must be true or false"]));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn secret_reentry_names_the_setting(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let mut body = oidc_body("Secretive");
+    body["secrets"] = json!({ "client_secret": "s" });
+    let id = create_ok(&app, &root, body.clone()).await;
+    body["config"]["client_id"] = json!("other");
+    let res = app
+        .patch(&format!("{PROVIDERS}/{id}"))
+        .token(&root)
+        .json(json!({ "config": body["config"] }))
+        .send()
+        .await;
+    res.assert_status(422);
+    assert_eq!(
+        res.json["errors"]["secrets.client_secret"],
+        json!(["must be re-entered because Client ID changed"])
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_database_defaults_providers_to_off(pool: PgPool) {
+    let enabled: bool = sqlx::query_scalar(
+        "INSERT INTO auth_providers (id, kind, name, config)
+         VALUES (gen_random_uuid(), 'oidc', 'raw', '{}') RETURNING enabled",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!enabled);
 }

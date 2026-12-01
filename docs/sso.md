@@ -46,11 +46,11 @@ needs the `admin` scope; a browser session needs the CSRF header.
 | Method and path | |
 |---|---|
 | `GET /admin/auth-providers` | list |
-| `POST /admin/auth-providers` | create `{id?, kind, name, enabled?, position?, config, secrets?}`. `id` (any UUID) lets you register the URLs at the IdP before saving; 409 if taken. `enabled` defaults to **false**: a new provider is off (not on the sign-in page) until you turn it on; the admin UI offers that after a passing test. Config errors are per field (`config.issuer_url: is required`). |
+| `POST /admin/auth-providers` | create `{id?, kind, name, enabled?, position?, config, secrets?}`. `id` (any UUID) lets you register the URLs at the IdP before saving; 409 if taken, or if users are still linked to a deleted provider with that id (unlink them first); the nil and max UUIDs are refused. `enabled` defaults to **false**: a new provider is off (not on the sign-in page) until you turn it on; the admin UI offers that after a passing test. Config errors are per field (`config.issuer_url: is required`). |
 | `GET /admin/auth-providers/urls?kind=&id=&sp_entity_id=` | the redirect URI / ACS URL / SP metadata URL a provider created with `id` will have (nothing is stored) |
 | `GET/PATCH/DELETE /admin/auth-providers/{id}` | `config` replaces the whole configuration. In `secrets`, a string sets a value, `null` clears it, and names you leave out keep their current value. |
 | `POST /admin/auth-providers/{id}/test` | connectivity check → `{ok, message, detail?}`: on failure `message` is a short plain cause ("Couldn't reach … (connection refused).") and `detail` the technical error chain |
-| `GET /admin/auth-providers/{id}/impact` | dry run for disabling/deleting: `{affected_users, affected_admins, locks_out_all_admins}`. A `PATCH` that disables the provider returns `affected_users` too. |
+| `GET /admin/auth-providers/{id}/impact` | dry run for disabling/deleting: `{affected_users, affected_admins, locks_out_all_admins, linked_users}` (`linked_users`: everyone linked to the provider, whose identities stop matching if its issuer/entity ID/directory changes). A `PATCH` that disables the provider returns `affected_users` too. |
 | `GET/PATCH /admin/auth-settings` | `{local_login_enabled}` (+ read-only `local_login_forced`) |
 | `GET /admin/auth-settings/impact?local_login_enabled=false` | dry run: `{affected_users, affected_admins, locks_out_all_admins}` |
 | `GET /admin/users/{id}/identities` | the external identity linked to a user (`[{provider_id, provider_name, kind, subject}]`) |
