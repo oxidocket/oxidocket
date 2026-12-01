@@ -197,41 +197,78 @@ async fn startup_migrations_tolerate_a_newer_schema(pool: PgPool) {
         .expect("serve/migrate ignore versions from a newer release");
 }
 
-/// Wait for a job to reach `status`, polling for up to 5 seconds.
-async fn wait_for_status(pool: &PgPool, id: uuid::Uuid, status: &str) {
-    for _ in 0..100 {
-        let job = jobs::get(pool, id).await.expect("query").expect("job");
-        if job.status == status {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("job {id} never reached {status}");
-}
+/// Generous bound for steps that are fast normally but slow under load;
+/// these tests synchronize on events, never on sleeps.
+///
+/// Flake history: this test failed intermittently for two reasons.
+/// 1. A real race, now fixed in `jobs::run_once`. A worker that had already
+///    passed its shutdown check could still claim a job enqueued after
+///    shutdown began. See `a_claim_racing_shutdown_releases_the_job`.
+/// 2. An environmental cause. sqlx names each per-test database after the
+///    test path, so two checkouts running this suite at once against the same
+///    Postgres collide on `CREATE DATABASE _sqlx_test_…`; this one panics
+///    inside sqlx's harness before the test runs. Use a private server:
+///    `ruby scripts/test_db.rb up`.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn workers_finish_in_flight_jobs_and_claim_nothing_after_shutdown(pool: PgPool) {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    // The handler reports that it started, then holds the job until released,
+    // so "in flight during shutdown" is guaranteed rather than timed.
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let mut state = AppState::new(pool.clone(), Config::for_tests("postgres://unused"));
     let mut registry = jobs::JobRegistry::default();
-    registry.register("slow", |_state, _job| async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        Ok(json!({"done": true}))
+    let (s, r) = (started.clone(), release.clone());
+    registry.register("held", move |_state, _job| {
+        let (s, r) = (s.clone(), r.clone());
+        async move {
+            s.notify_one();
+            r.notified().await;
+            Ok(json!({"done": true}))
+        }
     });
-    state.jobs = std::sync::Arc::new(registry);
+    state.jobs = Arc::new(registry);
 
-    let in_flight = jobs::enqueue(&pool, "slow", json!({}), None).await.unwrap();
+    let in_flight = jobs::enqueue(&pool, "held", json!({}), None).await.unwrap();
     let workers = jobs::spawn_workers(&state, 2);
-    wait_for_status(&pool, in_flight, "running").await;
+    tokio::time::timeout(DEADLINE, started.notified())
+        .await
+        .expect("a worker picks up the job");
 
     state.shutdown.begin();
-    let later = jobs::enqueue(&pool, "slow", json!({}), None).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), jobs::drain(workers))
+    let later = jobs::enqueue(&pool, "held", json!({}), None).await.unwrap();
+    release.notify_one();
+    tokio::time::timeout(DEADLINE, jobs::drain(workers))
         .await
-        .expect("workers stop promptly after shutdown");
+        .expect("workers stop after shutdown");
 
-    wait_for_status(&pool, in_flight, "succeeded").await;
+    // drain() returns only after each worker recorded its job's outcome.
+    let in_flight = jobs::get(&pool, in_flight).await.unwrap().unwrap();
+    assert_eq!(in_flight.status, "succeeded", "in-flight job finishes");
     let later = jobs::get(&pool, later).await.unwrap().unwrap();
-    assert_eq!(later.status, "queued", "no new claims after shutdown");
+    assert_eq!(later.status, "queued", "no job starts after shutdown");
+    assert_eq!(later.attempts, 0, "an unstarted job keeps its attempts");
+}
+
+/// Regression: a worker that passed its shutdown check just before SIGTERM
+/// could still claim (and run) a job afterwards. A claim that lands after
+/// shutdown began must hand the job back untouched.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_claim_racing_shutdown_releases_the_job(pool: PgPool) {
+    let state = AppState::new(pool.clone(), Config::for_tests("postgres://unused"));
+    state.shutdown.begin();
+    let id = jobs::enqueue(&pool, "anything", json!({}), None)
+        .await
+        .unwrap();
+
+    assert!(!jobs::run_once(&state, "w#0").await.unwrap(), "nothing ran");
+    let job = jobs::get(&pool, id).await.unwrap().unwrap();
+    assert_eq!(job.status, "queued");
+    assert_eq!(job.attempts, 0);
 }
 
 #[test]
