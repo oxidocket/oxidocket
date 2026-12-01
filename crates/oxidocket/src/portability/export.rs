@@ -23,9 +23,10 @@ use super::{
     export_limit,
     format::{
         AccountRecord, CommentRecord, Entity, FilterStarRecord, HistoryRecord, Includes,
-        IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord, ProjectRecord,
-        ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord, StatusRecord,
-        TransitionRecord, UserRecord, WatcherRecord, Weight,
+        IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord,
+        NotificationSettingsRecord, ProjectRecord, ProviderRecord, SavedFilterRecord, Scope,
+        ScopeKind, SettingsRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord,
+        Weight,
     },
     io_err,
     store::{self, NewArchive},
@@ -280,7 +281,20 @@ async fn entity(
                          FROM auth_providers ORDER BY id";
             rows(read, sql.to_owned(), None, out, |r: ProviderRecord| r).await
         }
-        Entity::Settings | Entity::Providers => Ok(()),
+        Entity::NotificationSettings if instance => {
+            let sql =
+                "SELECT user_id, mentioned, assigned, commented, updated, resolved, updated_at
+                         FROM notification_settings WHERE user_id = ANY($1) ORDER BY user_id";
+            rows(
+                read,
+                sql.to_owned(),
+                Some(&p.users),
+                out,
+                |r: NotificationSettingsRecord| r,
+            )
+            .await
+        }
+        Entity::Settings | Entity::Providers | Entity::NotificationSettings => Ok(()),
         Entity::Projects => {
             let sql =
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,

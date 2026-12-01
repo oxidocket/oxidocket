@@ -478,6 +478,25 @@ impl<'a> Writer<'a> {
                 )
                 .await?;
             }
+            Record::NotificationSettings(n) => {
+                // The archive wins over settings a matched local account already has.
+                sqlx::query(
+                    "INSERT INTO notification_settings (user_id, mentioned, assigned, commented, updated, resolved, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (user_id) DO UPDATE SET mentioned = EXCLUDED.mentioned, assigned = EXCLUDED.assigned,
+                        commented = EXCLUDED.commented, updated = EXCLUDED.updated, resolved = EXCLUDED.resolved,
+                        updated_at = EXCLUDED.updated_at",
+                )
+                .bind(user(self.res, n.user_id))
+                .bind(n.mentioned)
+                .bind(n.assigned)
+                .bind(n.commented)
+                .bind(n.updated)
+                .bind(n.resolved)
+                .bind(n.updated_at)
+                .execute(&mut *conn)
+                .await?;
+            }
             Record::Providers(p) => {
                 // Always disabled: an administrator reviews and enables it.
                 if self.res.providers.contains(&p.id) {
@@ -1223,6 +1242,7 @@ fn reference(record: &Record, keys: &HashMap<Uuid, String>) -> String {
         Record::SprintIssues(s) => format!("{} in sprint {}", s.issue_id, s.sprint_id),
         Record::SavedFilters(f) => f.name.clone(),
         Record::FilterStars(s) => format!("star on {}", s.filter_id),
+        Record::NotificationSettings(n) => format!("notification settings of {}", n.user_id),
     }
 }
 

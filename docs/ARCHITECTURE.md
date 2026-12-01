@@ -144,6 +144,12 @@ to an anchor and, when the gap is full, respaces only a small window around it.
 Publish the returned changes (other than the moved item) as a `*.reranked`
 event listing `{id, rank}` so clients patch them in place.
 
+**Notifications**: issue and comment writes call `notifications::issue_changed`
+(and friends) in their transaction, which only enqueues a `notifications.fanout`
+job; the job decides who is told (mentions, the new assignee, watchers), never
+the actor, only people who can see the project, and pushes
+`notification.created` on `user:<id>`. `@mentions` stay plain Markdown text.
+
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
 poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be

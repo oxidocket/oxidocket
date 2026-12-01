@@ -286,6 +286,21 @@ pub struct FilterStarRecord {
     pub starred_at: DateTime<Utc>,
 }
 
+/// A user's choice of notifications (instance archives only). Notifications
+/// themselves are ephemeral and never exported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // one switch per notification reason
+pub struct NotificationSettingsRecord {
+    pub user_id: Uuid,
+    pub mentioned: bool,
+    pub assigned: bool,
+    pub commented: bool,
+    pub updated: bool,
+    pub resolved: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
 macro_rules! define_entities {
     ($($variant:ident, $field:ident, $ty:ident, $file:literal;)*) => {
         /// The entity files of format v1, in archive order.
@@ -376,6 +391,7 @@ define_entities! {
     SprintIssues, sprint_issues, SprintIssueRecord, "sprint_issues.ndjson";
     SavedFilters, saved_filters, SavedFilterRecord, "saved_filters.ndjson";
     FilterStars, filter_stars, FilterStarRecord, "saved_filter_stars.ndjson";
+    NotificationSettings, notification_settings, NotificationSettingsRecord, "notification_settings.ndjson";
 }
 
 /// Roughly how much memory a record holds: its text and JSON values (the
@@ -452,7 +468,8 @@ small_records!(
     SprintRecord,
     SprintIssueRecord,
     SavedFilterRecord,
-    FilterStarRecord
+    FilterStarRecord,
+    NotificationSettingsRecord
 );
 
 /// One NDJSON line (with its newline).
@@ -511,6 +528,7 @@ impl Dataset {
         self.history.sort_by_key(|h| (h.issue_id, h.at));
         self.saved_filters.sort_by_key(|f| f.id);
         self.filter_stars.sort_by_key(|s| (s.filter_id, s.user_id));
+        self.notification_settings.sort_by_key(|s| s.user_id);
         // Agile files keep the order of `agile::import::export_project`.
     }
 
@@ -534,12 +552,14 @@ impl Dataset {
 
 /// What a record carries that only a full-instance archive may contain:
 /// instance settings, SSO providers, account state and sign-in identities,
-/// and saved filters that are not shared with a project. A project archive
+/// saved filters that are not shared with a project, and notification
+/// settings. A project archive
 /// with any of these is refused, on upload and again at apply.
 pub fn instance_only(record: &Record) -> Option<&'static str> {
     match record {
         Record::Settings(_) => Some("instance settings"),
         Record::Providers(_) => Some("single sign-on providers"),
+        Record::NotificationSettings(_) => Some("notification settings"),
         Record::Users(u)
             if u.account.is_some() || u.auth_source.is_some() || u.external_id.is_some() =>
         {

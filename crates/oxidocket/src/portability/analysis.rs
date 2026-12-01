@@ -790,6 +790,10 @@ impl Analyzer {
                 self.unique_name(at, Entity::SavedFilters, f.owner_id, &f.name);
                 self.filters.insert(f.id);
             }
+            Record::NotificationSettings(n) => {
+                let rec = format!("notification settings of {}", n.user_id);
+                self.user_ref(at, &rec, "user_id", Some(n.user_id));
+            }
             Record::FilterStars(st) => {
                 let rec = format!("star of {} on {}", st.user_id, st.filter_id);
                 self.user_ref(at, &rec, "user_id", Some(st.user_id));
