@@ -1402,3 +1402,36 @@ async fn admin_unlock_clears_ldap_lockouts(pool: PgPool) {
         .assert_status(204);
     attempt().await.assert_status(401);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn migration_0202_strips_removed_linking_settings(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let id = create_ok(&app, &root, ldap_body("Corp")).await;
+    // A provider saved before e-mail linking was removed.
+    sqlx::query(
+        "UPDATE auth_providers SET config = jsonb_set(config, '{mapping}',
+             config->'mapping' || '{\"link_by_email\": true, \"trust_email\": true}')",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    app.get(&format!("{PROVIDERS}/{id}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(500);
+    sqlx::raw_sql(include_str!(
+        "../migrations/0202_sso_remove_email_linking.sql"
+    ))
+    .execute(app.db())
+    .await
+    .unwrap();
+    let res = app
+        .get(&format!("{PROVIDERS}/{id}"))
+        .token(&root)
+        .send()
+        .await;
+    res.assert_status(200);
+    assert!(res.json["config"]["mapping"].get("link_by_email").is_none());
+}
