@@ -16,32 +16,11 @@ mod sessions;
 mod settings;
 mod system;
 
-use serde::Serialize;
 use serde_json::Value;
-use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 
-use super::pagination::Page;
+pub use super::pagination::CountedPage;
 use crate::{auth::AdminUser, state::AppState};
-
-/// A page of results plus the number of rows matching the filters.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct CountedPage<T> {
-    pub items: Vec<T>,
-    pub next_cursor: Option<String>,
-    /// Rows matching the filters across all pages.
-    pub total: i64,
-}
-
-impl<T> CountedPage<T> {
-    fn new(page: Page<T>, total: i64) -> Self {
-        Self {
-            items: page.items,
-            next_cursor: page.next_cursor,
-            total,
-        }
-    }
-}
 
 /// An audit entry for an administrator's action.
 fn admin_entry<'a>(
@@ -67,6 +46,7 @@ pub struct MaintenanceResponses;
 
 impl utoipa::Modify for MaintenanceResponses {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use axum::http::Method;
         use utoipa::openapi::{
             ContentBuilder, Ref, ResponseBuilder, header::HeaderBuilder, schema::Type,
         };
@@ -89,18 +69,16 @@ impl utoipa::Modify for MaintenanceResponses {
             )
             .build();
         for (path, item) in &mut openapi.paths.paths {
-            if crate::admin::maintenance::is_exempt(path) {
-                continue;
-            }
-            for op in [
-                &mut item.post,
-                &mut item.put,
-                &mut item.patch,
-                &mut item.delete,
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for (method, op) in [
+                (Method::POST, &mut item.post),
+                (Method::PUT, &mut item.put),
+                (Method::PATCH, &mut item.patch),
+                (Method::DELETE, &mut item.delete),
+            ] {
+                let Some(op) = op else { continue };
+                if crate::admin::maintenance::is_exempt(&method, path) {
+                    continue;
+                }
                 op.responses
                     .responses
                     .entry("503".to_owned())

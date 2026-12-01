@@ -64,6 +64,26 @@ impl<T> Page<T> {
     }
 }
 
+/// A page plus the number of rows matching the filters, for lists where
+/// counting is cheap (admin consoles show "N results").
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CountedPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+    /// Rows matching the filters across all pages.
+    pub total: i64,
+}
+
+impl<T> CountedPage<T> {
+    pub fn new(page: Page<T>, total: i64) -> Self {
+        Self {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            total,
+        }
+    }
+}
+
 pub fn encode_cursor<K: Serialize>(key: &K) -> String {
     URL_SAFE_NO_PAD.encode(serde_json::to_vec(key).unwrap_or_default())
 }

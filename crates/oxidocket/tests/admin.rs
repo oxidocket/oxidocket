@@ -641,7 +641,10 @@ async fn maintenance_mode_blocks_non_admin_writes_only(pool: PgPool) {
     assert_eq!(res.header("content-type"), Some("application/problem+json"));
     assert_eq!(res.header("retry-after"), Some("300"));
     assert_eq!(res.json["type"], "maintenance");
-    assert_eq!(res.json["detail"], "Upgrading the database");
+    assert_eq!(
+        res.json["detail"],
+        "Upgrading the database. Try again in about 5 minutes."
+    );
     // Session writes and anonymous writes too; signup as well.
     let cookie = app.session(&alice).await;
     app.post("/api/v1/me/tokens")
@@ -1231,8 +1234,29 @@ async fn doctor_flags_configuration_problems_with_hints(pool: PgPool) {
         assert_ne!(c["hint"].as_str(), Some(""));
         assert_ne!(c["title"].as_str(), Some(""));
     }
-    assert_eq!(check(r, "bootstrap_password")["status"], "fail");
-    assert_eq!(check(r, "admins")["status"], "warn");
+    let b = check(r, "bootstrap_password");
+    assert_eq!(b["status"], "fail");
+    assert_eq!(b["title"], "Admin still uses the bootstrap password");
+    assert_eq!(
+        b["action"],
+        json!({ "label": "Change password", "href": "/settings/security" })
+    );
+    let a = check(r, "admins");
+    assert_eq!(a["status"], "warn");
+    assert_eq!(a["title"], "Only one administrator");
+    assert_eq!(
+        a["action"],
+        json!({ "label": "Promote someone", "href": "/admin/users" })
+    );
+    let u = check(r, "public_url_https");
+    assert_eq!(u["title"], "Public URL is plain HTTP (local only)");
+    assert!(
+        u["snippet"]
+            .as_str()
+            .unwrap()
+            .starts_with("OXIDOCKET_PUBLIC_URL=")
+    );
+    assert_eq!(u["docs"], "operations.md#configuration-reference");
     assert_eq!(check(r, "public_url_https")["status"], "warn");
     assert_eq!(check(r, "trusted_proxy_hops")["status"], "ok");
     assert_eq!(check(r, "migrations")["status"], "ok");
@@ -1294,8 +1318,21 @@ async fn doctor_flags_configuration_problems_with_hints(pool: PgPool) {
     let j = check(r, "jobs_unhandled");
     assert_eq!(j["status"], "fail");
     assert!(j["hint"].as_str().unwrap().contains("orphan.kind"));
-    assert_eq!(check(r, "maintenance_mode")["status"], "warn");
-    assert_eq!(check(r, "signup_policy")["status"], "warn");
+    assert_eq!(j["title"], "Some queued jobs can't run on this version");
+    assert_eq!(
+        j["action"]["href"],
+        "/admin/jobs?status=queued&kind=orphan.kind"
+    );
+    let m = check(r, "maintenance_mode");
+    assert_eq!(m["status"], "warn");
+    assert_eq!(m["title"], "Maintenance mode is on");
+    assert_eq!(m["action"]["href"], "/admin/settings");
+    let s = check(r, "signup_policy");
+    assert_eq!(s["status"], "warn");
+    assert_eq!(s["title"], "Anyone can sign up");
+    assert_eq!(s["action"]["href"], "/admin/settings#signup");
+    assert_eq!(check(r, "admins")["title"], "2 administrators");
+    assert!(check(r, "admins")["action"].is_null());
 
     // The system overview marks the unknown migration.
     let sys = app.get("/api/v1/admin/system").token(&admin).send().await;
@@ -1823,4 +1860,132 @@ async fn writes_document_maintenance_in_openapi(pool: PgPool) {
     assert!(doc["paths"]["/api/v1/projects"]["post"]["responses"]["503"].is_object());
     assert!(doc["paths"]["/api/v1/admin/settings"]["get"]["responses"]["503"].is_null());
     assert!(doc["paths"]["/api/v1/auth/login"]["post"]["responses"]["503"].is_null());
+}
+
+// ---------------------------------------------------------------------------
+// Console follow-ups: docs URL, user filters, preference exemption
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn meta_exposes_the_configured_docs_url(pool: PgPool) {
+    let plain = TestApp::new(pool.clone());
+    let res = plain.get("/api/v1/meta").send().await;
+    res.assert_status(200);
+    assert!(
+        res.json["docs_url"].is_null(),
+        "no doc links unless configured"
+    );
+
+    let app = app_with(pool, |c| {
+        c.docs_url =
+            Config::docs_url_from(Some(" https://docs.example.com/oxidocket/0.1 ")).expect("valid");
+    });
+    let res = app.get("/api/v1/meta").send().await;
+    assert_eq!(
+        res.json["docs_url"],
+        "https://docs.example.com/oxidocket/0.1/"
+    );
+    assert_eq!(Config::docs_url_from(None).unwrap(), None);
+    assert_eq!(Config::docs_url_from(Some("  ")).unwrap(), None);
+    for bad in [
+        "docs.example.com",
+        "javascript:alert(1)",
+        "https://",
+        "https://a b",
+    ] {
+        assert!(Config::docs_url_from(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn user_list_filters_by_role_and_source_and_counts(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    app.admin("second").await;
+    let alice = app.user("alice").await;
+    app.user("bob").await;
+    sqlx::query(
+        "UPDATE users SET auth_source = 'ldap', password_hash = NULL WHERE username = 'bob'",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let list = |q: &str, u: &TestUser| app.get(&format!("/api/v1/users{q}")).token(u).send();
+    let names = |res: &TestResponse| -> Vec<String> {
+        page_items(res)
+            .iter()
+            .map(|u| u["username"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let all = list("", &root).await;
+    all.assert_status(200);
+    assert_eq!(all.json["total"], 4);
+    let admins = list("?is_admin=true", &root).await;
+    assert_eq!(names(&admins), ["root", "second"]);
+    assert_eq!(admins.json["total"], 2);
+    let others = list("?is_admin=false", &root).await;
+    assert_eq!(names(&others), ["alice", "bob"]);
+    let ldap = list("?auth_source=ldap", &root).await;
+    assert_eq!(names(&ldap), ["bob"]);
+    assert_eq!(ldap.json["total"], 1);
+    let both = list("?is_admin=true&auth_source=ldap", &root).await;
+    assert_eq!(both.json["total"], 0);
+
+    // Keyset pagination is kept; `total` covers every page.
+    let first = list("?limit=3", &root).await;
+    assert_eq!(page_items(&first).len(), 3);
+    assert_eq!(first.json["total"], 4);
+    let next = first.json["next_cursor"].as_str().unwrap();
+    let rest = list(&format!("?limit=3&cursor={next}"), &root).await;
+    assert_eq!(names(&rest), ["second"]);
+    assert_eq!(rest.json["total"], 4);
+
+    // Everyone may list (pickers) and gets a total; role filters are admin-only.
+    let mine = list("?q=ali", &alice).await;
+    mine.assert_status(200);
+    assert_eq!(mine.json["total"], 1);
+    list("?is_admin=true", &alice).await.assert_status(403);
+    list("?auth_source=local", &alice).await.assert_status(403);
+    let bad = list("?auth_source=kerberos", &root).await;
+    bad.assert_status(422);
+    assert_eq!(error_fields(&bad), ["auth_source"]);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn preferences_stay_writable_during_maintenance(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let alice = app.user("alice").await;
+    patch_settings(&app, &root, json!({ "maintenance": { "enabled": true } }))
+        .await
+        .assert_status(200);
+    let cookie = app.session(&alice).await;
+    let res = app
+        .put("/api/v1/me/preferences")
+        .session(&cookie)
+        .json(json!({ "theme": "light" }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["theme"], "light");
+    // Other personal writes stay blocked, with a sentence-joined detail.
+    let res = app
+        .patch("/api/v1/me")
+        .session(&cookie)
+        .json(json!({ "display_name": "Al" }))
+        .send()
+        .await;
+    res.assert_status(503);
+    let detail = res.json["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("OxiDocket is undergoing maintenance.")
+            && detail.ends_with("Try again in about 5 minutes."),
+        "{detail}"
+    );
+    assert!(!detail.contains(".."));
+    // OpenAPI agrees: no 503 on the exempt operation.
+    let doc = app.get("/api/v1/openapi.json").send().await.json;
+    assert!(doc["paths"]["/api/v1/me/preferences"]["put"]["responses"]["503"].is_null());
+    assert!(doc["paths"]["/api/v1/me"]["patch"]["responses"]["503"].is_object());
 }
