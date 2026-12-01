@@ -274,13 +274,16 @@
     gap: var(--space-6);
     min-width: 0;
   }
-  .content :global(.card) {
+  .content :global(.card),
+  .readonly :global(.card) {
     padding: var(--space-6);
   }
-  .content :global(.card > h2) {
+  .content :global(.card > h2),
+  .readonly :global(.card > h2) {
     font-size: var(--text-lg);
   }
-  .content :global(.card > .lede) {
+  .content :global(.card > .lede),
+  .readonly :global(.card > .lede) {
     color: var(--text-muted);
     margin: var(--space-1) 0 var(--space-5);
     max-width: 62ch;

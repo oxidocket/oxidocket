@@ -30,7 +30,8 @@
   const notes = $derived(workflowIssues(meta.statuses, view));
   const locked = $derived(readonly || !!meta.project?.is_archived);
   let busy = $state(false);
-  // Another admin saved while this draft was open (seen live, or on save).
+  // The workflow or its statuses changed while this draft was open (seen
+  // live, or on save).
   let refused = $state(false);
   const conflict = $derived(refused || (dirty && !!draft?.base && !!meta.workflowVersion && draft.base !== meta.workflowVersion));
 
@@ -168,8 +169,8 @@
   {#if conflict}
     <div class="conflict" role="alert">
       <Icon name="alert" size={16} />
-      <p>Another admin saved the workflow while you were editing, so yours can’t be saved over it. Load theirs to see it (your changes are dropped), then make yours again.</p>
-      <Button size="sm" onclick={takeTheirs}>Load their version</Button>
+      <p>The workflow or its statuses changed while you were editing, so your changes can’t be saved over it. Load the current version (your changes are dropped), then make yours again.</p>
+      <Button size="sm" onclick={takeTheirs}>Load the current version</Button>
     </div>
   {/if}
 

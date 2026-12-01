@@ -58,8 +58,8 @@ pub struct Workflow {
     pub version: String,
 }
 
-/// A short hash of what a transitions edit is based on: the flag, the
-/// statuses (ids) and the allowed moves.
+/// A short hash of what a transitions edit is based on: the flag, the set
+/// of statuses (ids, unordered: reordering is no change) and the moves.
 fn workflow_version(restricted: bool, statuses: &[Status], transitions: &[Transition]) -> String {
     use sha2::{Digest, Sha256};
     let mut moves: Vec<_> = transitions
@@ -67,7 +67,8 @@ fn workflow_version(restricted: bool, statuses: &[Status], transitions: &[Transi
         .map(|t| (t.from_status_id, t.to_status_id))
         .collect();
     moves.sort_unstable();
-    let ids: Vec<Uuid> = statuses.iter().map(|s| s.id).collect();
+    let mut ids: Vec<Uuid> = statuses.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
     let seed = serde_json::json!([restricted, ids, moves]).to_string();
     hex::encode(&Sha256::digest(seed)[..8])
 }
@@ -385,16 +386,14 @@ pub async fn set_transitions(
     update: TransitionsUpdate,
     if_match: Option<&str>,
 ) -> ApiResult<Workflow> {
-    // One edit at a time per project, so the version check holds.
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .execute(&mut *conn)
-        .await?;
+    // One edit at a time per project, so the version check holds (the
+    // project write lock: issue writes, which only key-share it, go on).
+    lock_project(&mut *conn, project_id).await?;
     if let Some(v) = if_match {
         let current = workflow(&mut *conn, project_id).await?.version;
         if current != v {
             return Err(ApiError::conflict(
-                "the workflow changed since you loaded it (another admin saved it); reload it and try again",
+                "the workflow or its statuses changed while you were editing; reload it and try again",
             ));
         }
     }
