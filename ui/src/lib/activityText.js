@@ -1,6 +1,7 @@
 // Plain-language descriptions of issue history entries (`/issues/{key}/activity`).
 // History stores references as the objects they were at the time
 // (`{ name }`, `{ display_name }`, `{ key }`), so names stay as they were.
+import { stripBidi } from './text.js';
 
 const LINK_WORDS = { blocks: 'blocks', is_blocked_by: 'is blocked by', relates_to: 'relates to', duplicates: 'duplicates', is_duplicated_by: 'is duplicated by' };
 const PRIORITY = { highest: 'Highest', high: 'High', medium: 'Medium', low: 'Low', lowest: 'Lowest' };
@@ -29,7 +30,7 @@ export function describeChange(a) {
       if (!n) return { text: `unassigned ${person(o)}` };
       return { text: o ? `reassigned from ${person(o)} to ${person(n)}` : `assigned ${person(n)}` };
     case 'summary':
-      return { text: 'renamed the issue', from: o ?? '', to: n ?? '' };
+      return { text: 'renamed the issue', from: stripBidi(o ?? ''), to: stripBidi(n ?? '') };
     case 'description':
       return { text: n ? (o ? 'edited the description' : 'added a description') : 'removed the description' };
     case 'labels': {

@@ -20,13 +20,18 @@ function adopt(me) {
   adoptTheme(session.prefs.theme ?? 'dark');
 }
 
-export async function loadSession() {
-  try {
-    adopt(await api.get('/me', { auth: false }));
-  } catch (e) {
-    // 404: the server answered but has no /me (identity API not deployed); offer sign-in.
-    session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
-  }
+let sessionLoad = null;
+/** Load the signed-in user; concurrent calls share one request. */
+export function loadSession() {
+  sessionLoad ??= (async () => {
+    try {
+      adopt(await api.get('/me', { auth: false }));
+    } catch (e) {
+      // 404: the server answered but has no /me (identity API not deployed); offer sign-in.
+      session.status = e instanceof ApiError && [401, 403, 404].includes(e.status) ? 'anon' : 'unreachable';
+    }
+  })().finally(() => (sessionLoad = null));
+  return sessionLoad;
 }
 
 /**
@@ -90,9 +95,19 @@ onThemePersist((pref) => savePrefs({ theme: pref, picked_theme: true }));
 
 // A 401 on an authenticated call means the session ended (expired, revoked or
 // signed out elsewhere). Drop to the sign-in screen, remembering where we were.
+//
+// The screen stays as it is: shell/ReauthDialog.svelte asks for the password
+// in a modal, so unsaved work survives. Signing in as someone else goes
+// through the sign-in page instead (endSession).
 onUnauthorized(() => {
   if (session.status !== 'authed') return;
-  session.status = 'anon';
-  session.user = null;
   session.expired = true;
 });
+
+/** Leave the expired session for the sign-in page (another account or SSO). */
+export function endSession() {
+  session.status = 'anon';
+  session.user = null;
+  session.prefs = {};
+  session.expired = true;
+}

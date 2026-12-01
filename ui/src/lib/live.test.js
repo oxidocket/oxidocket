@@ -257,6 +257,21 @@ describe('createLive', () => {
     expect(srv.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('resumes after signing in again, and resyncs', async () => {
+    const h = vi.fn();
+    srv.fetch.nextStatus = 401;
+    live.subscribe(['project:p1'], h);
+    await flush();
+    expect(live.status).toBe('revoked');
+    live.resume();
+    await flush();
+    expect(srv.fetch).toHaveBeenCalledTimes(2);
+    srv.last().send('ready', {});
+    await flush();
+    expect(live.status).toBe('live');
+    expect(h).toHaveBeenCalledWith({ kind: 'resync' });
+  });
+
   it('closes the stream when nobody listens', async () => {
     const stop = live.subscribe(['project:p1'], () => {});
     await flush();

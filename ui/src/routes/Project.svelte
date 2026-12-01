@@ -11,6 +11,7 @@
   import ProjectSwatch from '../components/ProjectSwatch.svelte';
   import IconButton from '../components/IconButton.svelte';
   import Kbd from '../components/Kbd.svelte';
+  import Icon from '../components/Icon.svelte';
   import FilterBar from '../issues/list/FilterBar.svelte';
   import IssueTable from '../issues/list/IssueTable.svelte';
   import BulkBar from '../issues/list/BulkBar.svelte';
@@ -48,6 +49,11 @@
 
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
   let list = $state.raw(null);
+  /** Seen this project before on this visit: losing it means access was lost. */
+  let hadAccess = $state(false);
+  $effect(() => {
+    if (meta.status === 'ready') hadAccess = true;
+  });
   const announcer = createAnnouncer({ set: (t) => (announce = t) });
   $effect(() => () => announcer.dispose());
   let selected = $state.raw(new Set());
@@ -204,10 +210,17 @@
     <Skeleton lines={8} />
   {:else if meta.status === 'missing'}
     <div class="panel">
+      {#if hadAccess}
+        <EmptyState level={1} icon="lock" title="You no longer have access to this project">
+          You were removed from {params.key}, or it became private. Ask a project admin if you still need it.
+          {#snippet actions()}<Button href="/projects">See your projects</Button>{/snippet}
+        </EmptyState>
+      {:else}
       <EmptyState level={1} icon="search" title="No project called {params.key}">
         It may have been renamed or archived, or you might not have access.
         {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
       </EmptyState>
+      {/if}
     </div>
   {:else if meta.status === 'error'}
     <div class="panel">
@@ -227,6 +240,9 @@
           <span class="live {liveState.status}" role="img" aria-label={liveLabel} {@attach tooltip(liveLabel)}></span>
         </div>
         {#if project.description}<p class="desc">{project.description}</p>{/if}
+        {#if !meta.canEdit}
+          <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: issues here are read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
+        {/if}
       </div>
       <div class="actions">
         {#if meta.isAdmin}
@@ -351,6 +367,14 @@
     color: var(--text-muted);
     margin-top: var(--space-1);
     max-width: 70ch;
+  }
+  .readonly-note {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    margin-top: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
   }
   .actions {
     display: flex;

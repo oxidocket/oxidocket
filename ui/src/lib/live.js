@@ -252,6 +252,13 @@ export function createLive(opts = {}) {
     get status() {
       return status;
     },
+    /** Start again after a stop (e.g. once the user has signed in again). */
+    resume() {
+      if (!stopped) return;
+      stopped = false;
+      setStatus('reconnecting');
+      open();
+    },
     /** For tests and sign-out. */
     close() {
       subs.clear();

@@ -2,6 +2,8 @@
 // which any signed-in user may list). Loaded once per session, on demand.
 import { api } from '../lib/api.js';
 import { toast } from './toasts.svelte.js';
+import { confirmAction } from './confirm.svelte.js';
+import { errorText } from './issues.svelte.js';
 
 export const people = $state({ /** @type {any[]} */ users: [], loaded: false });
 
@@ -59,15 +61,23 @@ export async function ensureAssignable(meta, userId) {
   if (!userId || meta.assignable.some((u) => u.id === userId)) return true;
   const base = `/projects/${encodeURIComponent(meta.key)}/members`;
   const viewer = meta.members.find((m) => m.user.id === userId);
+  const who = viewer?.user ?? people.users.find((x) => x.id === userId);
+  const name = who?.display_name || who?.username || 'This person';
+  const project = meta.project?.name ?? meta.key;
+  const ok = await confirmAction(
+    viewer
+      ? { title: `Make ${name} a member?`, body: `${name} can only view ${project}. To be assigned, they need to be a member, who can create and edit issues.`, confirmLabel: 'Make member and assign' }
+      : { title: `Add ${name} to ${project}?`, body: `${name} isn't in ${project} yet. Assigning adds them as a member, who can see and edit its issues.`, confirmLabel: 'Add and assign' },
+  );
+  if (!ok) return false;
   try {
     if (viewer) await api.patch(`${base}/${userId}`, { role: 'member' });
     else await api.post(base, { user_id: userId, role: 'member' });
-    const u = viewer?.user ?? people.users.find((x) => x.id === userId);
-    toast.info(`${u?.display_name || u?.username || 'They'} ${viewer ? 'can now edit' : 'joined'} ${meta.project?.name ?? meta.key} as a member`);
+    toast.info(`${name} ${viewer ? 'can now edit' : 'joined'} ${project} as a member`);
     await meta.reloadMembers();
     return true;
   } catch (e) {
-    toast.error(`Couldn't add them to the project: ${e.message}`);
+    toast.error(`${name} wasn't added to ${project}: ${errorText(e)}`);
     return false;
   }
 }

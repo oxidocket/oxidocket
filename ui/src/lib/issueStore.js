@@ -8,6 +8,14 @@
 // for the server's answer.
 //
 // Framework-free: Svelte screens subscribe and copy views into their state.
+import { stripBidi } from './text.js';
+
+/** Summaries display as written: no invisible bidi controls (lib/text.js). */
+function clean(issue) {
+  const summary = stripBidi(issue.summary);
+  const parent = issue.parent && { ...issue.parent, summary: stripBidi(issue.parent.summary) };
+  return summary === issue.summary && parent?.summary === issue.parent?.summary ? issue : { ...issue, summary, parent };
+}
 
 /**
  * @param {{ api: { get: Function, patch: Function }, now?: () => number }} deps
@@ -36,8 +44,9 @@ export function createIssueStore({ api, now = () => Date.now() }) {
   }
 
   /** Store a server copy. Slim list copies keep a known description if the issue hasn't changed since. */
-  function put(issue) {
-    if (!issue?.id) return issue;
+  function put(raw) {
+    if (!raw?.id) return raw;
+    const issue = clean(raw);
     const prev = entries.get(issue.id);
     let server = issue;
     if (prev && !('description' in issue) && 'description' in prev.server && prev.server.updated_at === issue.updated_at) {

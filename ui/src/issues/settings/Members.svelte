@@ -11,6 +11,7 @@
   import { loadPeople, people } from '../../state/people.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
+  import { confirmAction } from '../../state/confirm.svelte.js';
 
   /** @type {{ meta: any }} */
   let { meta } = $props();
@@ -58,8 +59,33 @@
     if (await run(() => api.post(base, { user_id: newUser, role: newRole }), `Added ${name} as ${ROLE_LABEL[newRole].toLowerCase()}`)) newUser = null;
   }
 
-  const setRole = (m, role) => role !== m.role && run(() => api.patch(`${base}/${m.user.id}`, { role }), `${m.user.display_name || m.user.username} is now ${ROLE_LABEL[role].toLowerCase()}`);
-  const remove = (m) => run(() => api.delete(`${base}/${m.user.id}`), `Removed ${m.user.display_name || m.user.username}`);
+const RANK = { viewer: 1, member: 2, admin: 3 };
+const nameOf = (m) => m.user.display_name || m.user.username;
+const isMe = (m) => m.user.id === session.user?.id;
+
+async function setRole(m, role) {
+  if (role === m.role) return;
+  // Lowering access takes something away: ask first, louder for yourself.
+  if (RANK[role] < RANK[m.role]) {
+    const ok = await confirmAction(
+      isMe(m)
+        ? { title: `Make yourself ${ROLE_LABEL[role].toLowerCase()}?`, body: `You will lose ${m.role === 'admin' ? 'these settings' : 'edit access'} in ${meta.project.name}. Another admin would have to give it back.`, confirmLabel: `Make me ${ROLE_LABEL[role].toLowerCase()}`, danger: true }
+        : { title: `Make ${nameOf(m)} ${ROLE_LABEL[role].toLowerCase()}?`, body: role === 'viewer' ? `${nameOf(m)} will only be able to read issues in ${meta.project.name}.` : `${nameOf(m)} will no longer manage settings or members.`, confirmLabel: `Make ${ROLE_LABEL[role].toLowerCase()}` },
+    );
+    if (!ok) return;
+  }
+  await run(() => api.patch(`${base}/${m.user.id}`, { role }), `${isMe(m) ? 'You are' : `${nameOf(m)} is`} now ${ROLE_LABEL[role].toLowerCase()}`);
+  if (isMe(m)) meta.reloadProject().catch(() => {});
+}
+
+async function remove(m) {
+  const ok = await confirmAction(
+    isMe(m)
+      ? { title: `Leave ${meta.project.name}?`, body: 'You will lose access to its issues unless it is visible to everyone signed in. Another admin would have to add you back.', confirmLabel: 'Leave project', danger: true }
+      : { title: `Remove ${nameOf(m)}?`, body: `${nameOf(m)} will lose access to ${meta.project.name} unless it is visible to everyone signed in. Issues assigned to them stay assigned.`, confirmLabel: 'Remove', danger: true },
+  );
+  if (ok) await run(() => api.delete(`${base}/${m.user.id}`), isMe(m) ? `You left ${meta.project.name}` : `Removed ${nameOf(m)}`);
+}
   const roleItems = ROLES.map((r) => ({ id: r.id, label: ROLE_LABEL[r.id], hint: '', keywords: r.hint }));
 </script>
 

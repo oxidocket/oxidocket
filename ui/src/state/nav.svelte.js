@@ -11,11 +11,11 @@ export const nav = $state({
 });
 
 /** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
-export const page = $state({ title: '' });
+export const page = $state({ title: '', /** the project a screen belongs to, by name */ project: '' });
 
 const router = createRouter(routes, {
   onChange: (loc) => {
-    if (loc.path !== nav.path) page.title = '';
+    if (loc.path !== nav.path) page.title = page.project = '';
     Object.assign(nav, loc);
   },
 });

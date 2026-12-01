@@ -27,8 +27,9 @@ export function errorText(e) {
   // Field errors are fragments ("must be between 0 and 100000"): name the field.
   const [field, msgs] = Object.entries(e?.fieldErrors ?? {})[0] ?? [];
   const msg = Array.isArray(msgs) ? msgs[0] : msgs;
-  if (msg) return /^[a-z]/.test(msg) ? `${String(field).replace(/_id$/, '').replace(/_/g, ' ')} ${msg}` : msg;
-  return e?.message ?? 'Something went wrong';
+  const text = msg ? (/^[a-z]/.test(msg) ? `${String(field).replace(/_id$/, '').replace(/_/g, ' ')} ${msg}` : msg) : (e?.message ?? 'Something went wrong');
+  // Server messages are fragments ("a project must keep…"): make them sentences.
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /**

@@ -4,6 +4,8 @@
   import CommandPalette from './CommandPalette.svelte';
   import ShortcutsHelp from './ShortcutsHelp.svelte';
   import CreateIssueDialog from '../issues/CreateIssueDialog.svelte';
+  import ReauthDialog from './ReauthDialog.svelte';
+  import ConfirmHost from './ConfirmHost.svelte';
   import { ui } from '../state/ui.svelte.js';
 
   /** @type {{ children: import('svelte').Snippet }} */
@@ -64,6 +66,8 @@
 <CommandPalette />
 <ShortcutsHelp />
 <CreateIssueDialog />
+<ConfirmHost />
+<ReauthDialog />
 
 <style>
   .shell {

@@ -2,10 +2,12 @@
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
   import { renderMarkdown } from '../lib/markdown.js';
+  import { session } from '../state/session.svelte.js';
 
   /** @type {{ source: string|null|undefined, empty?: string, compact?: boolean }} */
   let { source, empty = '', compact = false } = $props();
-  const html = $derived(renderMarkdown(source));
+  // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
+  const html = $derived(renderMarkdown(source, { remoteImages: session.prefs.remote_images === true }));
 </script>
 
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->

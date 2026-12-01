@@ -34,6 +34,12 @@ const marked = new Marked({
     },
     image({ href, title, text }) {
       if (!isSafeSrc(href)) return escape(text);
+      // Loading a remote image tells its server your IP address and when you
+      // read the issue, so remote images are links unless you allow them.
+      if (!allowRemoteImages && /^https:/i.test(href.trim())) {
+        const host = new URL(href.trim()).host;
+        return `<a href="${escape(href.trim())}">${escape(`Image: ${text || 'untitled'} (${host})`)}</a>`;
+      }
       const t = title ? ` title="${escape(title)}"` : '';
       return `<img src="${escape(href.trim())}" alt="${escape(text)}"${t}>`;
     },
@@ -107,13 +113,22 @@ export function renderSafely(source, render) {
   }
 }
 
+// Set for the duration of one (synchronous) render.
+let allowRemoteImages = false;
+
 /**
  * Markdown to sanitised HTML. Never throws.
  * @param {string|null|undefined} source
+ * @param {{ remoteImages?: boolean }} [opts] load https images from other sites
  */
-export function renderMarkdown(source) {
+export function renderMarkdown(source, { remoteImages = false } = {}) {
   if (!source) return '';
-  return renderSafely(stripBidi(capNesting(String(source))), sanitizeMarkdown);
+  allowRemoteImages = remoteImages;
+  try {
+    return renderSafely(stripBidi(capNesting(String(source))), sanitizeMarkdown);
+  } finally {
+    allowRemoteImages = false;
+  }
 }
 
 function sanitizeMarkdown(source) {

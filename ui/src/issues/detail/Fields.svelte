@@ -173,6 +173,7 @@
         aria-describedby={estimateError ? 'estimate-err' : undefined}
         placeholder="None"
         value={issue.estimate ?? ''}
+        style:--chars={Math.max(2, String(issue.estimate ?? 'None').length)}
         disabled={!canEdit}
         onblur={(e) => setEstimate(e.currentTarget)}
         onkeydown={onEstimateKey}
@@ -261,7 +262,8 @@
     gap: var(--space-1);
   }
   .estimate .inline {
-    width: 7ch;
+    width: calc(var(--chars, 4) * 1ch + 2 * var(--space-2));
+    max-width: 12ch;
   }
   .unit {
     color: var(--text-muted);

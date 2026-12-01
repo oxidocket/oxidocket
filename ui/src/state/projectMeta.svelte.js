@@ -21,18 +21,27 @@ class ProjectMeta {
   status = $state('idle');
   error = $state('');
 
-  role = $derived(this.project?.my_role ?? null);
-  /** Members and admins edit issues; nobody edits an archived project. */
-  canEdit = $derived(!!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member);
-  isAdmin = $derived(this.role === 'admin');
-  /** Assignees must be active members or admins of the project. */
-  assignable = $derived.by(() => {
-    const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
-    // Instance admins edit every project without being members.
-    const me = session.user;
-    if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
-    return users;
-  });
+// Getters, not $derived: instances are cached across screens, and a
+// $derived would belong to whichever component first created the instance
+// (going inert, and retaining that screen, once it unmounts).
+get role() {
+  return this.project?.my_role ?? null;
+}
+/** Members and admins edit issues; nobody edits an archived project. */
+get canEdit() {
+  return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member;
+}
+get isAdmin() {
+  return this.role === 'admin';
+}
+/** Assignees must be active members or admins of the project. */
+get assignable() {
+  const users = this.members.filter((m) => m.role !== 'viewer').map((m) => m.user);
+  // Instance admins edit every project without being members.
+  const me = session.user;
+  if (me && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member && !users.some((u) => u.id === me.id)) users.push(me);
+  return users;
+}
 
   #loading = null;
   #followers = 0;
@@ -63,6 +72,9 @@ class ProjectMeta {
         this.ensureSubscribed();
       })
       .catch((e) => {
+        // Signed out underneath us: keep showing what we have while the user
+        // signs in again (shell/ReauthDialog); a resync reloads afterwards.
+        if (e?.status === 401 && this.status === 'ready') return;
         this.status = e?.status === 404 ? 'missing' : 'error';
         // Gone or no longer visible: the sidebar should forget it too.
         if (e?.status === 404) loadProjects({ force: true });

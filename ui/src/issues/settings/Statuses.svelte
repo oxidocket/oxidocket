@@ -25,6 +25,20 @@
   let adding = $state({ name: '', category: 'todo', color: '#3b82f6' });
   let addErrors = $state({});
   let deleting = $state(null);
+  let deleteCount = $state(null);
+
+  // How many issues would move (shown before you confirm).
+  $effect(() => {
+    const s = deleting;
+    deleteCount = null;
+    if (!s) return;
+    api
+      .get(`/projects/${encodeURIComponent(meta.key)}/issues?status=${s.id}&limit=200`)
+      .then((page) => (deleteCount = `${page.items.length}${page.next_cursor ? '+' : ''}`))
+      .catch(() => (deleteCount = 'some'));
+  });
+  const sameCategory = $derived(meta.statuses.find((s) => s.id !== deleting?.id && s.category === deleting?.category));
+  const lastOfCategory = $derived(!!deleting && !sameCategory);
   let deleteError = $state('');
 
   function edit(s) {
@@ -132,6 +146,9 @@
   options={meta.statuses.filter((s) => s.id !== deleting?.id).map((s) => ({ value: s.id, label: s.name }))}
   {busy}
   error={deleteError}
+  count={deleteCount}
+  defaultValue={sameCategory?.id}
+  warning={lastOfCategory ? `This is the only ${CATEGORIES.find((c) => c.id === deleting?.category)?.label.toLowerCase()} status. Without it, no issue can be in that stage, and reports and boards lose that column.` : ''}
   onconfirm={confirmDelete}
   onclose={() => (deleting = null)}
 />

@@ -16,6 +16,7 @@
   import { api, ApiError } from '../lib/api.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
+  import { confirmAction, confirmState } from '../state/confirm.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
   import { session } from '../state/session.svelte.js';
@@ -85,6 +86,15 @@
 
   const knownLabels = $derived(open ? issueStore.knownLabels() : []);
 
+  /** Typed something? Then closing asks first. */
+  const dirty = $derived(!!(summary.trim() || description.trim()));
+
+  async function requestClose() {
+    if (dirty && !(await confirmAction({ title: 'Discard this issue?', body: 'What you typed will be lost.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
+    summary = description = '';
+    open = false;
+  }
+
   async function submit(e) {
     e?.preventDefault();
     if (busy || !meta) return;
@@ -132,11 +142,15 @@
     if (open && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       form?.requestSubmit();
+    } else if (open && dirty && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request) {
+      // Pickers and editors handle their own Escape first.
+      e.preventDefault();
+      requestClose();
     }
   }}
 />
 
-<Dialog bind:open title="Create issue" size="lg" class="create-issue">
+<Dialog bind:open dismissible={!dirty} title="Create issue" size="lg" class="create-issue">
   <form bind:this={form} id="create-issue" class="form" onsubmit={submit} novalidate>
     <div class="where">
       {#if creatable.length > 1}
@@ -212,7 +226,7 @@
       Create another
       {#if count && another}<span class="muted">({count} created)</span>{/if}
     </label>
-    <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
+    <Button variant="ghost" onclick={requestClose}>Cancel</Button>
     <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta}>Create issue</Button>
   {/snippet}
 </Dialog>

@@ -8,6 +8,7 @@
   import PickButton from '../PickButton.svelte';
   import { api } from '../../lib/api.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
+  import { stripBidi } from '../../lib/text.js';
   import { LINK_KINDS, errorText } from '../../state/issues.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
   import { openIssue } from '../jump.js';
@@ -119,7 +120,7 @@
           <li>
             <a href="/issues/{encodeURIComponent(l.issue.key)}" onclick={(e) => (e.preventDefault(), openIssue(l.issue.key))} class:done={l.issue.status.category === 'done'}>
               <span class="key mono">{l.issue.key}</span>
-              <span class="summary">{l.issue.summary}</span>
+              <span class="summary">{stripBidi(l.issue.summary)}</span>
               <Lozenge category={l.issue.status.category} dotColor={l.issue.status.color}>{l.issue.status.name}</Lozenge>
             </a>
             {#if meta.canEdit}<IconButton icon="x" size="sm" label="Remove link to {l.issue.key}" onclick={() => remove(l)} />{/if}

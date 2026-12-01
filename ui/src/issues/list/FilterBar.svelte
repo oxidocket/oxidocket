@@ -133,10 +133,11 @@
 </div>
 
 <style>
+  /* Search | filters (wrapping among themselves) | sort, so Sort never drops onto a line of its own. */
   .bar {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
+    flex-wrap: nowrap;
+    align-items: flex-start;
     gap: var(--space-2) var(--space-3);
     margin-bottom: var(--space-3);
   }
@@ -145,7 +146,8 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    flex: 1 1 260px;
+    flex: 0 1 300px;
+    min-width: 200px;
     max-width: 380px;
     height: 34px;
     padding: 0 var(--space-2-5);
@@ -173,6 +175,8 @@
     display: inline-flex;
   }
   .chips {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -221,9 +225,13 @@
     text-decoration: underline;
   }
   .sort {
+    flex: none;
     margin-left: auto;
   }
   @media (max-width: 720px) {
+    .bar {
+      flex-wrap: wrap;
+    }
     .search {
       max-width: none;
       flex-basis: 100%;

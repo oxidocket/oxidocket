@@ -16,6 +16,8 @@ describe('crumbsFor / documentTitle', () => {
     expect(crumbsFor(issue).map((c) => c.label)).toEqual(['Projects', 'OXI', 'oxi-42']);
     expect(crumbsFor(issue)[1].href).toBe('/projects/OXI');
     expect(documentTitle(crumbsFor(issue, { title: 'OXI-42 Fix login' }))).toBe('OXI-42 Fix login – OXI – Projects – OxiDocket');
+    // Like the project and settings crumbs, the project shows by name once known.
+    expect(crumbsFor(issue, { title: 'OXI-42 Fix login', project: 'OxiDocket' })[1]).toEqual({ label: 'OxiDocket', href: '/projects/OXI', mono: false });
   });
   it('names project settings', () => {
     const c = crumbsFor({ route: { name: 'projectSettings' }, params: { key: 'OXI' } }, { title: 'OxiDocket' });

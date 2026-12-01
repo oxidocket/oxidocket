@@ -98,6 +98,13 @@ describe('issue store', () => {
     expect(api.get).toHaveBeenCalledTimes(2);
   });
 
+  it('strips bidi controls from summaries so they display as written', () => {
+    const { store } = setup();
+    store.put({ ...base, summary: 'Pay \u202Etxt.exe', parent: { id: 'p', key: 'OXI-9', summary: '\u2066x\u2069' } });
+    expect(store.get('i1').summary).toBe('Pay txt.exe');
+    expect(store.get('i1').parent.summary).toBe('x');
+  });
+
   it('coalesces concurrent refreshes', async () => {
     const { store, api } = setup();
     await Promise.all([store.refresh('OXI-1'), store.refresh('OXI-1')]);

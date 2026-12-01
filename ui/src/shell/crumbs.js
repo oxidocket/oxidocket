@@ -16,7 +16,7 @@ export function crumbsFor(nav, page = {}) {
       return [{ label: 'Projects', href: '/projects' }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
     case 'issue': {
       const project = (key ?? '').split('-')[0].toUpperCase();
-      return [{ label: 'Projects', href: '/projects' }, { label: project, href: `/projects/${encodeURIComponent(project)}`, mono: true }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
+      return [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href: `/projects/${encodeURIComponent(project)}`, mono: !page.project }, page.title ? { label: page.title } : { label: key ?? '', mono: true }];
     }
     case 'projectSettings':
       return [{ label: 'Projects', href: '/projects' }, { label: page.title || key, href: `/projects/${encodeURIComponent(key ?? '')}`, mono: !page.title }, { label: 'Settings' }];

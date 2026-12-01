@@ -43,7 +43,11 @@
   let error = $state('');
   /** Who deleted it, when we know. */
   let deletedBy = $state('');
-  let revs = $state({ activity: 0, links: 0, watchers: 0, subs: 0 });
+  // One counter per section, so a change refetches only the sections it affects.
+  let activityRev = $state(0);
+  let linksRev = $state(0);
+  let watchersRev = $state(0);
+  let subsRev = $state(0);
   let flashed = $state(new Set());
   let announce = $state('');
   let editingSummary = $state(false);
@@ -111,13 +115,15 @@
   });
   $effect(() => {
     if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
+    if (mode === 'page' && meta.project) page.project = meta.project.name;
   });
 
-  const bump = (...names) => {
-    const next = { ...revs };
-    for (const n of names) next[n] += 1;
-    revs = next;
-  };
+  function bump(...names) {
+    if (names.includes('activity')) activityRev++;
+    if (names.includes('links')) linksRev++;
+    if (names.includes('watchers')) watchersRev++;
+    if (names.includes('subs')) subsRev++;
+  }
 
   function flash(fieldNames) {
     flashed = new Set([...flashed, ...fieldNames]);
@@ -274,7 +280,7 @@
     } catch (e) {
       if (e?.status === 409 && e.problem?.current) {
         issueStore.put(e.problem.current);
-        conflict = { by: conflict?.by ?? 'Someone' };
+        conflict = { by: conflict?.by ?? null };
         showTheirs = true;
       } else {
         toast.error(`${issue.key} wasn't updated: ${errorText(e)}`);
@@ -397,7 +403,7 @@
             {#if conflict}
               <div class="conflict" role="alert">
                 <Icon name="alert" size={16} />
-                <span><strong>{conflict.by}</strong> changed this while you were editing.</span>
+                <span>{#if conflict.by}<strong>{conflict.by}</strong> changed this while you were editing.{:else}This changed elsewhere while you were editing.{/if}</span>
                 <Button size="sm" variant="ghost" onclick={() => (showTheirs = !showTheirs)}>{showTheirs ? 'Hide theirs' : 'View theirs'}</Button>
                 <Button size="sm" onclick={keepMine}>Keep mine</Button>
               </div>
@@ -427,14 +433,14 @@
           {/if}
         </section>
 
-        <SubIssues {issue} {meta} rev={revs.subs} />
-        <Links {issue} {meta} rev={revs.links} />
-        <Timeline bind:this={timeline} {issue} {meta} rev={revs.activity} />
+        <SubIssues {issue} {meta} rev={subsRev} />
+        <Links {issue} {meta} rev={linksRev} />
+        <Timeline bind:this={timeline} {issue} {meta} rev={activityRev} />
       </div>
 
       <aside class="side" aria-label="Fields">
         {#if meta.status === 'ready'}
-          <Fields bind:this={fields} {issue} {meta} {flashed} watchersRev={revs.watchers} />
+          <Fields bind:this={fields} {issue} {meta} {flashed} {watchersRev} />
           {#if !canEdit && meta.project}
             <p class="readonly">
               <Icon name="eye" size={14} />{meta.project.is_archived ? 'This project is archived, so its issues are read-only.' : 'You can view this issue but not change it.'}

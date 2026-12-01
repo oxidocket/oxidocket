@@ -9,6 +9,11 @@ const dom = (md) => {
   t.innerHTML = html(md);
   return t.content;
 };
+const remote = (md) => {
+  const t = document.createElement('template');
+  t.innerHTML = renderMarkdown(md, { remoteImages: true });
+  return t.content;
+};
 const attrsEverywhere = (frag) => [...frag.querySelectorAll('*')].flatMap((el) => [...el.attributes].map((a) => a.name));
 
 describe('renderMarkdown', () => {
@@ -99,19 +104,29 @@ describe('renderMarkdown XSS', () => {
     expect(html(md)).not.toMatch(/(href|src)="\s*(javascript|vbscript|data):/i);
   });
 
+  it('links remote images instead of loading them unless allowed (they reveal your IP)', () => {
+    const blocked = dom('![cat](https://img.example/cat.png)');
+    expect(blocked.querySelector('img')).toBeNull();
+    const a = blocked.querySelector('a');
+    expect(a.getAttribute('href')).toBe('https://img.example/cat.png');
+    expect(a.textContent).toBe('Image: cat (img.example)');
+    // Same-origin images are not remote.
+    expect(dom('![logo](/assets/logo.png)').querySelector('img').getAttribute('src')).toBe('/assets/logo.png');
+  });
+
   it('only loads images over https, without a referrer', () => {
-    const ok = dom('![cat](https://img.example/cat.png "Cat")').querySelector('img');
+    const ok = remote('![cat](https://img.example/cat.png "Cat")').querySelector('img');
     expect(ok.getAttribute('src')).toBe('https://img.example/cat.png');
     expect(ok.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(ok.getAttribute('loading')).toBe('lazy');
     for (const md of ['![x](javascript:alert(1))', '![x](http://tracker/p.gif)', '![x](data:image/svg+xml,<svg onload=alert(1)>)']) {
-      const img = dom(md).querySelector('img');
+      const img = remote(md).querySelector('img');
       expect(img?.getAttribute('src') ?? null).toBeNull();
     }
   });
 
   it('escapes attribute breakouts in titles and alt text', () => {
-    const f = dom('[x](https://a.b "\\" onmouseover=\\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
+    const f = remote('[x](https://a.b "\" onmouseover=\"alert(1)") ![a" onerror="alert(1)](https://a.b/c.png)');
     expect(attrsEverywhere(f).some((a) => a.startsWith('on'))).toBe(false);
   });
 });
