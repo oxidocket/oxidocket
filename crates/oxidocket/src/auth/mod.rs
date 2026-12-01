@@ -83,6 +83,7 @@ struct Row {
     display_name: String,
     is_admin: bool,
     scopes: Vec<String>,
+    must_change_password: bool,
 }
 
 /// The raw `Authorization: Bearer` token of a request, if any.
@@ -100,6 +101,35 @@ pub fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// What an account that must change its password may still do: read who it
+/// is and its preferences (the UI needs both to render the change step) and
+/// change the password. Signing out needs no authentication.
+const PASSWORD_CHANGE_ALLOWED: [(Method, &str); 4] = [
+    (Method::GET, "/api/v1/me"),
+    (Method::GET, "/api/v1/me/preferences"),
+    (Method::PUT, "/api/v1/me/preferences"),
+    (Method::POST, "/api/v1/me/password"),
+];
+
+fn require_password_changed(parts: &Parts, must_change: bool) -> Result<(), ApiError> {
+    if !must_change {
+        return Ok(());
+    }
+    // Nested routers see a stripped URI; the original one has the full path.
+    let path = parts
+        .extensions
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| parts.uri.path(), |u| u.0.path());
+    if PASSWORD_CHANGE_ALLOWED
+        .iter()
+        .any(|(m, p)| *m == parts.method && *p == path)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::PasswordChangeRequired)
+    }
+}
+
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
     if let Some(raw) = bearer(&parts.headers) {
         let hash = token::hash(raw);
@@ -108,7 +138,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
                FROM users u
               WHERE t.token_hash = $1 AND u.id = t.user_id AND u.is_active
                 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())
-          RETURNING u.id, u.username, u.display_name, u.is_admin, t.scopes",
+          RETURNING u.id, u.username, u.display_name, u.is_admin, t.scopes, u.must_change_password",
         )
         .bind(hash)
         .fetch_optional(&state.db)
@@ -117,6 +147,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
             // A presented-but-invalid token is an error, never a silent anonymous fallback.
             return Err(ApiError::Unauthenticated);
         };
+        require_password_changed(parts, row.must_change_password)?;
         let user = AuthUser {
             id: row.id,
             username: row.username,
@@ -151,6 +182,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
     {
         return Err(ApiError::IdentityChanged);
     }
+    require_password_changed(parts, row.must_change_password)?;
     Ok(Some(AuthUser {
         id: row.id,
         username: row.username,

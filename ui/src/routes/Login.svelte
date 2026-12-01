@@ -8,6 +8,7 @@
   import { login, session } from '../state/session.svelte.js';
   import InstanceBanner from '../components/InstanceBanner.svelte';
   import SsoError from '../components/SsoError.svelte';
+  import LoginExtras from './login/LoginExtras.svelte';
   import { instance, loadInstance, DEFAULT_NAME } from '../state/instance.svelte.js';
 
   $effect(() => {
@@ -134,6 +135,8 @@
         {#if slowSignIn}<p class="slow" role="status">Still checking. This can take a few seconds.</p>{/if}
       </form>
     {/if}
+
+    <LoginExtras />
 
     {#if mock}
       <p class="mock">Development mock: sign in as <code>ada</code> / <code>oxidocket</code>.</p>

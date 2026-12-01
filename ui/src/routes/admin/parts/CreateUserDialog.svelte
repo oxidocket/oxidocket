@@ -9,6 +9,7 @@
   import { api, ApiError } from '../../../lib/api.js';
   import { focusFirstInvalid, submitOnModEnter } from '../../../lib/forms.js';
   import { toast } from '../../../state/toasts.svelte.js';
+  import { DEFAULT_MIN_LENGTH, passwordPolicy } from '../../../lib/password.js';
 
   /** @type {{ open?: boolean, oncreated: (u: any) => void, onopen: (u: any) => void }} */
   let { open = $bindable(false), oncreated, onopen } = $props();
@@ -19,6 +20,16 @@
   let isAdmin = $state(false);
   let mode = $state('generate');
   let password = $state('');
+  // Ask them to pick their own at the first sign-in: the default for a
+  // generated password (you have seen it), optional for a chosen one.
+  let requireChange = $state(true);
+  $effect(() => {
+    requireChange = mode === 'generate';
+  });
+  let minPassword = $state(DEFAULT_MIN_LENGTH);
+  $effect(() => {
+    passwordPolicy().then((p) => (minPassword = p.minLength));
+  });
   let errors = $state({});
   let busy = $state(false);
   /** @type {any} */ let created = $state(null);
@@ -45,7 +56,7 @@
     busy = true;
     errors = {};
     try {
-      const body = { username: username.trim(), display_name: displayName.trim() || null, email: email.trim() || null, is_admin: isAdmin };
+      const body = { username: username.trim(), display_name: displayName.trim() || null, email: email.trim() || null, is_admin: isAdmin, must_change_password: requireChange };
       if (mode === 'set') body.password = password;
       const { generated_password, ...user } = await api.post('/users', body);
       oncreated(user);
@@ -76,7 +87,7 @@
 
 <Dialog bind:open title={created ? `Password for ${created.user.display_name || created.user.username}` : 'Create user'} description={created ? undefined : 'They can change their name, email and password after signing in.'} dismissible={!created}>
   {#if created}
-    <SecretReveal secret={created.password} bind:copied note="This is the only time the password is shown. Send it to them over a channel you trust; they can change it after signing in." />
+    <SecretReveal secret={created.password} bind:copied note="This is the only time the password is shown. Send it to them over a channel you trust. {created.user.must_change_password ? 'They’ll choose their own when they first sign in.' : 'They can change it after signing in.'}" />
     <p class="muted signin">They sign in as <strong class="mono">{created.user.username}</strong>.</p>
   {:else}
     <form id="create-user" class="form" onsubmit={submit} {@attach submitOnModEnter} novalidate>
@@ -92,10 +103,11 @@
           <label class:on={mode === 'set'}><input type="radio" name="pw-mode" value="set" bind:group={mode} /> Choose one</label>
         </div>
         {#if mode === 'set'}
-          <Input label="Password" hideLabel type="password" bind:value={password} error={errors.password} autocomplete="new-password" hint="At least 12 characters." />
+          <Input label="Password" hideLabel type="password" bind:value={password} error={errors.password} autocomplete="new-password" hint="At least {minPassword} characters." />
         {:else}
           <p class="muted hint">A strong password is generated and shown to you once.</p>
         {/if}
+        <label class="check"><input type="checkbox" bind:checked={requireChange} /> <span>Ask them to choose a new password when they first sign in</span></label>
       </fieldset>
       <label class="check"><input type="checkbox" bind:checked={isAdmin} /> <span><strong>Administrator</strong> <span class="muted">Can manage users and server settings.</span></span></label>
     </form>

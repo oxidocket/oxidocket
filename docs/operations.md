@@ -28,7 +28,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
 | `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
 | `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
-| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed in. **Secret.** |
+| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed in. Alternatively use `oxidocket create-admin`; see [The first administrator](#the-first-administrator). **Secret.** |
 | `OXIDOCKET_ALLOW_SIGNUP` | `false` | Lets users register themselves. Accepts `1/true/yes/on` or `0/false/no/off`; when off, administrators create the accounts. Chart: `config.allowSignup`. |
 | `OXIDOCKET_TRUSTED_PROXY_HOPS` | `0` (chart: `1` when `ingress.enabled`) | The number of reverse proxies (ingress controller, load balancer) in front of the pods that append to `X-Forwarded-For`. The client IP is read that many entries from the right; `0` ignores the header. **Set it correctly behind a proxy.** If it is too low, every client appears to share the proxy's IP and the per-IP login limit locks everyone out. If it is too high, clients can spoof their IP. Count one per hop: a cloud load balancer in front of ingress-nginx makes 2. Chart: `config.trustedProxyHops`, where `null` means automatic. |
 | `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed logins allowed per account from one client address within the window (IPv6 clients count per /64). Past this many failures from all addresses together, each further attempt is delayed, from 250 ms doubling up to 4 s. Also the per-address signup limit and the limit on wrong current passwords at `/me/password`. The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
@@ -48,7 +48,34 @@ The startup log line prints the effective configuration with secrets redacted.
 
 **CLI**: `oxidocket serve` (the default) · `oxidocket migrate` applies
 migrations and exits · `oxidocket openapi` prints the OpenAPI document ·
-`oxidocket healthcheck` exits 0 when the local server answers `/healthz`.
+`oxidocket healthcheck` exits 0 when the local server answers `/healthz` ·
+`oxidocket create-admin <username>` creates an administrator (see below).
+
+### The first administrator
+
+A new instance has no accounts. Until the first one exists, the server logs a
+warning at startup and the sign-in page says the instance is not set up yet.
+Create the first administrator in one of two ways:
+
+- Set `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` before the first start. This
+  creates `admin` with that password, and is ignored once any account exists.
+- Run `oxidocket create-admin <username>` against the database. The command
+  reads the password from `OXIDOCKET_ADMIN_PASSWORD` or from standard input,
+  never from the command line (which would leave it in shell history and
+  process listings; extra arguments are refused). At a terminal it asks
+  twice without echoing what you type. It applies pending migrations first, unless
+  `OXIDOCKET_SKIP_MIGRATIONS=1`:
+
+  ```sh
+  printf '%s' "$ADMIN_PASSWORD" | oxidocket create-admin admin
+  # Kubernetes:
+  printf '%s' "$ADMIN_PASSWORD" | kubectl exec -i deploy/oxidocket -- oxidocket create-admin admin
+  ```
+
+`create-admin` works at any time, so it also recovers an instance whose
+administrators have all lost access. The name must be new, and the password
+must meet the usual policy (at least 10 characters). The account is audited
+as `user.create` with `"via": "cli"`.
 
 ## Health, probes and graceful shutdown
 
@@ -279,7 +306,18 @@ when set, and fall back to them when `null`:
 
 The domain allow-list matches the email address a user types at signup.
 Addresses are not verified, so treat it as a convenience filter, not proof
-of membership. `GET /instance` is public and gives the login page the
+of membership.
+
+**Signup reveals which names are taken.** Without email verification, the
+signup form has to say "is already taken" (username) or "is already in use"
+(email), so anyone who can reach it can test whether an account exists.
+Each address (IPv6: each /64) gets `OXIDOCKET_LOGIN_MAX_PER_USER` (10)
+signup attempts per window, successful or not. Sign-in itself does not leak:
+every failure gets the same answer, and so does a lockout. If account names
+or email addresses are sensitive for you, keep signup `off` and create
+accounts as an administrator (invite-only). `domains` mode does **not** help
+here: addresses are not verified, so anyone can type an allowed address and
+probe usernames the same way. `GET /instance` is public and gives the login page the
 name, logo, banner, signup availability and maintenance state. Every
 change is in the audit log with a before/after diff.
 

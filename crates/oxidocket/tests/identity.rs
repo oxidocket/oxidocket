@@ -2,78 +2,17 @@
 //! preferences, password, tokens, sessions) and user administration.
 
 mod common;
+mod identity_support;
 
 use std::time::Duration;
 
-use common::{TestApp, TestResponse, TestUser};
-use oxidocket::{
-    auth,
-    config::{Config, LoginLimits},
-    state::AppState,
+use common::{TestApp, TestResponse};
+use identity_support::{
+    PASSWORD, app_with, as_token, audit_count, login, login_from, session_cookie,
 };
+use oxidocket::{auth, config::LoginLimits};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-
-const PASSWORD: &str = "password123!";
-
-/// A `TestApp` with a customised configuration.
-fn app_with(pool: PgPool, tweak: impl FnOnce(&mut Config)) -> TestApp {
-    let mut config = Config::for_tests("postgres://unused");
-    tweak(&mut config);
-    let state = AppState::new(pool, config);
-    let router = oxidocket::app::build(&state);
-    TestApp { state, router }
-}
-
-async fn login(app: &TestApp, username: &str, password: &str) -> TestResponse {
-    app.post("/api/v1/auth/login")
-        .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
-        .json(json!({ "username": username, "password": password }))
-        .send()
-        .await
-}
-
-async fn login_from(app: &TestApp, ip: &str, username: &str, password: &str) -> TestResponse {
-    app.post("/api/v1/auth/login")
-        .header(auth::CSRF_HEADER, auth::CSRF_VALUE)
-        .header("x-forwarded-for", ip)
-        .json(json!({ "username": username, "password": password }))
-        .send()
-        .await
-}
-
-/// The session cookie value from a `Set-Cookie` response header.
-fn session_cookie(res: &TestResponse) -> String {
-    let header = res
-        .headers
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with(&format!("{}=", auth::SESSION_COOKIE)))
-        .expect("session cookie set");
-    header
-        .split(';')
-        .next()
-        .and_then(|kv| kv.split_once('='))
-        .map(|(_, v)| v.to_owned())
-        .expect("cookie value")
-}
-
-async fn audit_count(app: &TestApp, action: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1")
-        .bind(action)
-        .fetch_one(app.db())
-        .await
-        .expect("audit count")
-}
-
-fn as_token(token: &str) -> TestUser {
-    TestUser {
-        id: uuid::Uuid::nil(),
-        username: String::new(),
-        token: token.to_owned(),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Login / logout

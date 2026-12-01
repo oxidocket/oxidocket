@@ -25,6 +25,16 @@ describe('createPager', () => {
     expect(pager.state.items).toEqual(['new']);
   });
 
+  it('prepends a created item and counts it, then removes it again', async () => {
+    const pager = createPager(async () => ({ items: ['a', 'b'], next_cursor: null, total: 2 }));
+    await pager.reset();
+    pager.prepend('c');
+    expect(pager.state.items).toEqual(['c', 'a', 'b']);
+    expect(pager.state.total).toBe(3);
+    pager.remove((x) => x === 'c');
+    expect(pager.state.total).toBe(2);
+  });
+
   it('refreshes the first page in place, without a loading state', async () => {
     let n = 0;
     const pager = createPager(async () => ({ items: [`v${++n}`], next_cursor: 'c', total: n }));

@@ -135,6 +135,10 @@ npm --prefix ui ci && npm --prefix ui run dev   # UI with hot reload on :5173
 ruby scripts/check.rb              # the quality gate: fmt, clippy, tests, UI build, dependency age gate
 ```
 
+Without `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`, create the first account with
+`printf '%s' "$PW" | cargo run -- create-admin admin`. The password is read
+from standard input or `OXIDOCKET_ADMIN_PASSWORD`, never from the command line.
+
 The project follows TDD and accepts only dependencies that are at least 7
 days old. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before sending
 changes.

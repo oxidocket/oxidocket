@@ -64,6 +64,21 @@ export async function login(username, password, ldapProvider = null) {
   sync?.announce('signin', session.user.id);
 }
 
+/**
+ * Create an account (self-registration) and sign in as it.
+ * @param {{ username: string, password: string, email?: string|null, display_name?: string|null }} body
+ */
+export async function signup(body) {
+  await api.post('/auth/signup', body, { auth: false });
+  adopt(await api.get('/me', { auth: false }));
+  sync?.announce('signin', session.user.id);
+}
+
+/** After the forced change at sign-in: the account may use everything again. */
+export function passwordChanged() {
+  if (session.user) session.user = { ...session.user, must_change_password: false };
+}
+
 export async function logout() {
   try {
     await api.post('/auth/logout', undefined, { auth: false });

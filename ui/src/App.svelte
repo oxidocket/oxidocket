@@ -1,6 +1,7 @@
 <script>
   import { untrack } from 'svelte';
   import AppShell from './shell/AppShell.svelte';
+  import ForcedPasswordChange from './shell/ForcedPasswordChange.svelte';
   import RouteView from './shell/RouteView.svelte';
   import Toaster from './components/Toaster.svelte';
   import Logo from './components/Logo.svelte';
@@ -37,13 +38,14 @@
       const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;
       // Forced: an ended session must reach sign-in even past an unsaved-edits guard.
       navigate(`/login${next}`, { replace: true, force: true });
-    } else if (session.status === 'authed' && nav.route?.name === 'login') {
+    } else if (session.status === 'authed' && (nav.route?.name === 'login' || nav.route?.name === 'signup')) {
       navigate(safeRedirect(nav.query.next), { replace: true });
     }
   });
 
   $effect(() => {
-    if (session.status === 'authed') loadProjects();
+    // Not while a forced password change is pending: the server refuses it.
+    if (session.status === 'authed' && !session.user?.must_change_password) loadProjects();
     else if (session.status === 'anon') resetProjects();
   });
 
@@ -76,6 +78,9 @@
       <Button variant="primary" icon="refresh" onclick={() => ((session.status = 'loading'), loadSession())}>Try again</Button>
     </div>
   </div>
+{:else if session.status === 'authed' && session.user?.must_change_password}
+  <!-- An administrator-issued password must be replaced before anything else. -->
+  <ForcedPasswordChange />
 {:else if isPublic}
   <RouteView />
 {:else if session.status === 'authed'}

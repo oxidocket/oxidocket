@@ -1,7 +1,9 @@
 <script>
   // Modal dialog on the native <dialog> element: the browser provides the focus
   // trap, inert background, Escape handling and top layer. Focus returns to the
-  // element that opened it.
+  // element that opened it, or to `returnFocus()` when that names one (e.g.
+  // the control that changed state; Safari doesn't focus clicked buttons, so
+  // the opener can be something unrelated).
   import IconButton from './IconButton.svelte';
 
   let uid = $props.id();
@@ -12,7 +14,8 @@
    * @type {{ open?: boolean, title: string, description?: string, size?: 'sm'|'md'|'lg',
    *          dismissible?: boolean, onclose?: () => void, class?: string,
    *          children?: import('svelte').Snippet, footer?: import('svelte').Snippet, header?: import('svelte').Snippet,
-   *          bare?: boolean, labelledby?: string, side?: boolean, width?: number }}
+   *          bare?: boolean, labelledby?: string, side?: boolean, width?: number,
+   *          returnFocus?: () => HTMLElement | null | undefined }}
    */
   let {
     open = $bindable(false),
@@ -28,6 +31,7 @@
     bare = false,
     side = false,
     width,
+    returnFocus,
   } = $props();
 
   /** @type {HTMLDialogElement} */
@@ -47,7 +51,8 @@
   function handleClose() {
     open = false;
     onclose?.();
-    if (opener?.isConnected) opener.focus({ preventScroll: true });
+    const target = returnFocus?.() ?? opener;
+    if (target?.isConnected) target.focus({ preventScroll: true });
     opener = null;
   }
 

@@ -22,7 +22,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthUser, password, token},
+    auth::{AuthUser, password},
     error::{ApiError, ApiResult},
 };
 
@@ -30,7 +30,7 @@ use crate::{
 #[macro_export]
 macro_rules! user_columns {
     () => {
-        "id, username, email, display_name, avatar_url, is_admin, is_active, auth_source, created_at, last_login_at"
+        "id, username, email, display_name, avatar_url, is_admin, is_active, auth_source, created_at, last_login_at, must_change_password"
     };
 }
 
@@ -59,6 +59,16 @@ pub struct User {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in_methods: Option<Vec<crate::sso::guards::SignInMethod>>,
+    /// The user themself and administrators: the password must be changed
+    /// before anything else (set when an administrator hands one out).
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub must_change_password: Option<bool>,
+    /// Administrators only, and only while sign-in is blocked by too many
+    /// failed attempts (see `api::auth::limiter`).
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockout: Option<crate::api::auth::limiter::Lockout>,
 }
 
 impl User {
@@ -90,6 +100,7 @@ impl User {
     pub fn visible_to(mut self, viewer: &AuthUser) -> Self {
         if !viewer.is_admin && viewer.id != self.id {
             self.email = None;
+            self.must_change_password = None;
         }
         self
     }
@@ -317,7 +328,24 @@ pub fn password_errors(password: &str) -> Vec<String> {
 
 /// Normalise an optional email: trimmed, empty means "none".
 pub fn normalize_email(email: Option<String>) -> Option<String> {
-    email.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty())
+    email
+        .map(|e| canonical_email(e.trim()))
+        .filter(|e| !e.is_empty())
+}
+
+/// An email address with its domain in IDNA ASCII form (lower-cased, UTS-46
+/// mapped: `x@ＡＣＭＥ.com` and `x@acme.com` are the same address, as are
+/// `bücher.example` and `xn--bcher-kva.example`), so the unique index on
+/// `lower(email)` sees one spelling. The local part is kept as typed. A
+/// domain that IDNA rejects is left as is for validation to report.
+pub fn canonical_email(email: &str) -> String {
+    match email.rsplit_once('@') {
+        Some((local, domain)) => match idna::domain_to_ascii(domain) {
+            Ok(ascii) if !ascii.is_empty() => format!("{local}@{ascii}"),
+            _ => email.to_owned(),
+        },
+        None => email.to_owned(),
+    }
 }
 
 /// Map unique-index violations on `users` to field-level 422 errors.
@@ -348,12 +376,42 @@ pub struct PasswordChoice {
 /// Hash the supplied password, or generate a strong one when `None`.
 /// Validation of a supplied password is the caller's job (`password_errors`).
 pub async fn choose_password(supplied: Option<String>) -> ApiResult<PasswordChoice> {
-    let generated = supplied.is_none().then(|| token::generate(""));
+    let generated = supplied.is_none().then(generate_password);
     let plain = supplied.or_else(|| generated.clone()).unwrap_or_default();
     Ok(PasswordChoice {
         hash: password::hash(plain).await?,
         generated,
     })
+}
+
+/// Letters for generated passwords: lower-case, without look-alikes
+/// (`0 o 1 l i`) or `u` (avoids most accidental words). 30 symbols.
+const PASSWORD_ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstvwxyz";
+const PASSWORD_GROUPS: usize = 6;
+const PASSWORD_GROUP_LEN: usize = 5;
+
+/// A password that is easy to read out and type: six groups of five
+/// unambiguous characters, e.g. `k7m2q-9xqta-3fzw8-...`. 30 random symbols
+/// from an alphabet of 30 is about 147 bits of entropy, far beyond online or
+/// offline guessing against Argon2id.
+pub fn generate_password() -> String {
+    let n = PASSWORD_ALPHABET.len();
+    // Rejection sampling keeps every symbol uniformly likely.
+    let limit = u8::try_from(256 - 256 % n).unwrap_or(u8::MAX);
+    let mut out = String::with_capacity(PASSWORD_GROUPS * (PASSWORD_GROUP_LEN + 1));
+    let mut count = 0;
+    while count < PASSWORD_GROUPS * PASSWORD_GROUP_LEN {
+        let b: u8 = rand::random();
+        if b >= limit {
+            continue;
+        }
+        if count > 0 && count % PASSWORD_GROUP_LEN == 0 {
+            out.push('-');
+        }
+        out.push(char::from(PASSWORD_ALPHABET[usize::from(b) % n]));
+        count += 1;
+    }
+    out
 }
 
 /// A new local account. Validate first with [`NewUser::validate`].
@@ -363,6 +421,8 @@ pub struct NewUser {
     pub display_name: Option<String>,
     pub password_hash: String,
     pub is_admin: bool,
+    /// Require a password change at the first sign-in.
+    pub must_change_password: bool,
 }
 
 impl NewUser {
@@ -392,8 +452,8 @@ impl NewUser {
             .display_name
             .map_or_else(|| self.username.clone(), |d| d.trim().to_owned());
         sqlx::query_as(concat!(
-            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING ",
+            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin, must_change_password)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
             user_columns!()
         ))
         .bind(Uuid::now_v7())
@@ -402,6 +462,7 @@ impl NewUser {
         .bind(display_name)
         .bind(&self.password_hash)
         .bind(self.is_admin)
+        .bind(self.must_change_password)
         .fetch_one(db)
         .await
         .map_err(map_unique_violation)
@@ -422,6 +483,8 @@ pub struct UserChanges {
     pub is_admin: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub must_change_password: Option<bool>,
 }
 
 impl UserChanges {
@@ -454,6 +517,7 @@ impl UserChanges {
                 avatar_url   = CASE WHEN $5 THEN $6 ELSE avatar_url END,
                 is_admin     = COALESCE($7, is_admin),
                 is_active    = COALESCE($8, is_active),
+                must_change_password = COALESCE($9, must_change_password),
                 updated_at   = now()
               WHERE id = $1 RETURNING ",
             user_columns!()
@@ -466,6 +530,7 @@ impl UserChanges {
         .bind(self.avatar_url.clone().flatten())
         .bind(self.is_admin)
         .bind(self.is_active)
+        .bind(self.must_change_password)
         .fetch_optional(db)
         .await
         .map_err(map_unique_violation)?
@@ -522,6 +587,17 @@ mod tests {
         assert!(!ok(username_errors("al ice")));
         assert!(!ok(username_errors("ad\0min")));
         assert!(!ok(username_errors(&"x".repeat(65))));
+    }
+
+    #[test]
+    fn email_domains_become_ascii() {
+        assert_eq!(canonical_email("x@ＡＣＭＥ.com"), "x@acme.com");
+        assert_eq!(
+            canonical_email("Anna@Bücher.Example"),
+            "Anna@xn--bcher-kva.example"
+        );
+        assert_eq!(canonical_email("no-at-sign"), "no-at-sign");
+        assert_eq!(normalize_email(Some("  ".into())), None);
     }
 
     #[test]
