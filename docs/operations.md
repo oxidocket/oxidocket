@@ -60,10 +60,12 @@ Shutdown sequence on Kubernetes:
    kube-proxy and the load balancers catch up.
 3. On SIGTERM, the server stops accepting connections and drains in-flight
    requests.
-4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (45 s).
+4. Kubernetes sends SIGKILL after `terminationGracePeriodSeconds` (75 s, which
+   covers the 10 s sleep plus the 60 s request timeout).
 
-Long-lived live-update streams (SSE) are cut at that point. Clients reconnect
-automatically to another pod. Background jobs that are interrupted are
+Long-lived live-update streams (SSE) are cut at that point at the latest.
+Browsers reconnect an `EventSource` stream automatically, and the reconnect
+lands on another pod. Background jobs that are interrupted are
 retried after their lease expires, so job handlers are idempotent.
 
 ## Metrics
@@ -124,11 +126,11 @@ Guidance:
 - **2–3 replicas** cover most teams. They give you redundancy across zones,
   and the PDB plus topology spread keep at least one pod up during node
   drains.
-- **CPU** is mostly spent on JSON serialization and password hashing during
-  logins. The default request is `100m`; for HPA headroom, raise the
-  requests to match the real load you observe.
-- **Memory** is small: expect around 50–150 MiB per pod. The 512 MiB limit
-  leaves headroom for large imports and exports.
+- **CPU**: password hashing (Argon2id) makes logins the most CPU-intensive
+  requests. The default request is `100m`; size requests from the real load
+  you observe, because the HPA computes utilization from them.
+- **Memory**: MEMNOTE The 512 MiB limit leaves headroom for large imports and
+  exports. Adjust it from observed usage (`container_memory_working_set_bytes`).
 - **Background jobs** run on every pod (`OXIDOCKET_WORKERS` each) and are
   claimed with `SKIP LOCKED`, so more pods means more job throughput. Watch
   `oxidocket_jobs_oldest_queued_age_seconds`.
@@ -190,10 +192,11 @@ procedure regularly against a scratch database.
 
 ### 2. Application export (portability)
 
-OxiDocket also provides a versioned, documented **export archive** of single
-projects or of the whole instance, through the API and the admin UI. The
-import/export feature owns it; see its documentation. It round-trips
-losslessly (export → import → export gives identical output). Use it to move
+OxiDocket is designed to provide a versioned, documented **export archive**
+of single projects or of the whole instance, through the API. The
+import/export feature owns it; see its documentation once it ships. Its
+contract is a lossless round trip (export → import → export gives identical
+output). Use it to move
 data between instances or versions, to hand a project to another team, or to
 keep a human-readable copy outside PostgreSQL. It complements `pg_dump`
 rather than replacing it, because it is not a point-in-time snapshot of

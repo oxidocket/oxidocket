@@ -28,11 +28,12 @@
   documented archive and import back losslessly.
 - **Easy to run.** It is one small, stateless container (UI, API and workers)
   plus PostgreSQL. It scales horizontally on Kubernetes, with a Helm chart,
-  probes, Prometheus metrics and zero-downtime upgrades included.
+  probes, Prometheus metrics and rolling upgrades with pre-upgrade migrations
+  included.
 - **Secure by default.** It runs as non-root with a read-only filesystem.
   Passwords are hashed with Argon2id, only token hashes are stored, a strict
-  CSP applies, and privileged changes are audit-logged. Local, LDAP, OIDC and
-  SAML sign-in are supported.
+  CSP applies, and privileged changes are audit-logged. Sign-in is designed
+  for local accounts, LDAP, OIDC and SAML.
 
 ## Quick start
 
@@ -55,6 +56,10 @@ helm install oxidocket deploy/helm/oxidocket -n oxidocket --create-namespace \
   --set postgresql.enabled=true --set secrets.bootstrapAdminPassword='change-me-please'
 kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 ```
+
+The chart pulls `ghcr.io/oxidocket/oxidocket`, which CI publishes from `main`
+and release tags. To use your own build, see
+[docs/deploy.md](docs/deploy.md#the-image).
 
 For production, point the chart at your own PostgreSQL 17 through a Secret,
 and enable the Ingress and autoscaling:

@@ -97,6 +97,9 @@ spec:
   volumeClaimTemplates:
     - metadata:
         name: data
+        labels:
+          {{- include "oxidocket.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: postgresql
       spec:
         accessModes: [ReadWriteOnce]
         {{- with .Values.postgresql.persistence.storageClass }}

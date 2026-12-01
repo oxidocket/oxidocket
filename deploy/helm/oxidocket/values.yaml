@@ -137,8 +137,8 @@ topologySpread:
   whenUnsatisfiable: ScheduleAnyway
 
 # -- Seconds Kubernetes waits after SIGTERM. Must exceed preStopSleepSeconds
-# plus the time in-flight requests need to finish.
-terminationGracePeriodSeconds: 45
+# plus the time in-flight requests need to finish (the request timeout is 60s).
+terminationGracePeriodSeconds: 75
 # -- Keep serving while load balancers notice the pod is going away.
 preStopSleepSeconds: 10
 

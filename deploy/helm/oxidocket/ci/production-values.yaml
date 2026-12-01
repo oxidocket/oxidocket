@@ -24,7 +24,7 @@ ingress:
 autoscaling:
   enabled: true
   minReplicas: 3
-  maxReplicas: 10
+  maxReplicas: 6
   targetMemoryUtilizationPercentage: 80
 metrics:
   serviceMonitor:

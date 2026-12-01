@@ -105,6 +105,19 @@ report drift. Review the result and let CI rebuild it.
 The chart lives at `deploy/helm/oxidocket`. It needs Kubernetes 1.27 or
 newer. With 1.30 or newer, the `preStop` hook uses the native sleep action.
 
+### The image
+
+The chart defaults to `ghcr.io/oxidocket/oxidocket:<appVersion>`, which CI
+publishes from `main` and from `v*` tags (linux/amd64). Until a release is
+published, or for other architectures, build and push the image to a registry
+your cluster can pull from:
+
+```sh
+podman build --format docker -f deploy/Containerfile -t registry.example.com/oxidocket:0.1.0 .
+podman push registry.example.com/oxidocket:0.1.0
+# then add: --set image.repository=registry.example.com/oxidocket --set image.tag=0.1.0
+```
+
 ### Quick evaluation (everything bundled)
 
 ```sh
@@ -117,6 +130,11 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 > **The bundled PostgreSQL is for evaluation only.** It is a single pod with
 > no backups, no replication and no tuning. The same goes for
 > `redis.enabled`.
+>
+> `helm uninstall` keeps the database volume but deletes the generated
+> password, so a later reinstall cannot log in to the old data. To start
+> fresh, also run `kubectl -n oxidocket delete pvc -l app.kubernetes.io/instance=oxidocket`.
+> To keep the data, set `postgresql.password` explicitly from the start.
 
 ### Production
 
@@ -170,7 +188,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    autoscaling:
      enabled: true
      minReplicas: 3
-     maxReplicas: 10
+     maxReplicas: 6          # x (dbMaxConnections + 1) must fit max_connections; see operations.md
    metrics:
      serviceMonitor:
        enabled: true          # needs prometheus-operator
@@ -212,6 +230,13 @@ exist before the migration hook runs, so it is itself a hook resource.
 `helm uninstall` therefore leaves it behind, along with the generated
 `secret-key`. Delete it by hand if you really want it gone:
 `kubectl delete secret <release>-oxidocket`.
+
+**GitOps and `helm template`.** Generated values (`secret-key`, the bundled
+database password) are kept across upgrades with Helm `lookup`, which only
+works with `helm install/upgrade` against a live cluster. Argo CD, Flux
+post-renderers and `helm template` render without it and would regenerate
+them on every sync. Use `secrets.existingSecret` (or set the values
+explicitly) with those tools.
 
 **Values are validated** by `values.schema.json`. A typo such as `replicas:`
 instead of `replicaCount:`, an invalid enum, or `runAsNonRoot: false` fails

@@ -19,6 +19,7 @@ FILES = %w[
   deploy/Containerfile
   deploy/compose.yaml
   deploy/helm/oxidocket/values.yaml
+  .github/workflows/ci.yml
 ].freeze
 PINNED = %r{docker\.io/library/(?<name>[a-z0-9._-]+):(?<tag>[A-Za-z0-9._-]+)@(?<digest>sha256:[0-9a-f]{64})}
 INDEX_TYPES = %w[
