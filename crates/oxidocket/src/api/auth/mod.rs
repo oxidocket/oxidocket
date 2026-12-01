@@ -154,7 +154,7 @@ pub async fn finish_login(
 }
 
 /// The one response for every failed credential check.
-fn invalid_credentials() -> Response {
+pub fn invalid_credentials() -> Response {
     let body = Problem {
         kind: "invalid_credentials".into(),
         title: "Unauthorized".into(),
@@ -202,7 +202,7 @@ struct Credentials {
     responses(
         (status = 200, body = LoginResponse, description = "Signed in; `oxidocket_session` cookie set"),
         (status = 401, body = Problem, description = "Invalid username or password"),
-        (status = 403, body = Problem, description = "Missing CSRF header"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or local login is disabled"),
         (status = 429, body = Problem, description = "Too many failed attempts"),
     )
 )]
@@ -214,6 +214,13 @@ async fn login(
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
+    // An administrator may turn local accounts off in favour of SSO
+    // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
+    if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
+        return Err(ApiError::forbidden(
+            "username and password login is disabled; use single sign-on",
+        ));
+    }
     let identifier = req.username.trim().to_lowercase();
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL

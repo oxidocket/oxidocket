@@ -9,21 +9,23 @@
 
 use axum::{
     Form, Json,
-    extract::{ConnectInfo, Path, Query, State},
-    http::{Extensions, HeaderMap, header},
+    extract::{Path, Query, State},
+    http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
 };
-use axum_extra::extract::{CookieJar, cookie::Cookie};
+use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::{LoginResponse, User, throttle};
 use crate::{
+    api::auth::{
+        ClientInfo, LoginResponse, finish_login, invalid_credentials, limiter, require_csrf,
+    },
     audit::{self, Entry},
-    auth::{session, token},
+    auth::token,
     error::{ApiError, ApiResult, Problem},
     sso::{
         self, ExternalIdentity, Provider, ProviderConfig, ProviderKind,
@@ -94,19 +96,6 @@ fn fail(code: &str) -> Response {
     Redirect::to(&format!("{LOGIN_PAGE}?sso_error={code}")).into_response()
 }
 
-/// The peer address. `X-Forwarded-For` is not trusted here; behind a
-/// proxy this is the proxy (the identity team's `ClientInfo` will replace it).
-fn client_ip(ext: &Extensions) -> Option<String> {
-    ext.get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
-}
-
-fn user_agent(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-}
-
 /// Map an identity to a user inside a transaction (JIT provisioning).
 async fn resolve(
     state: &AppState,
@@ -131,31 +120,6 @@ async fn resolve(
     }
     tx.commit().await?;
     Ok(resolved)
-}
-
-/// Create the session (the end of every login flow) and audit it.
-async fn start_session(
-    state: &AppState,
-    headers: &HeaderMap,
-    ip: Option<&str>,
-    user_id: Uuid,
-    provider: Uuid,
-) -> ApiResult<Cookie<'static>> {
-    let ua = user_agent(headers).map(|u| u.chars().take(512).collect::<String>());
-    let cookie = session::create(&state.db, &state.config, user_id, ua.as_deref(), ip).await?;
-    audit::record(
-        &state.db,
-        Entry {
-            actor_id: Some(user_id),
-            action: "auth.login",
-            target_type: "user",
-            target_id: user_id.to_string(),
-            project_id: None,
-            data: json!({ "provider_id": provider, "ip": ip }),
-        },
-    )
-    .await?;
-    Ok(cookie)
 }
 
 /// List the sign-in options. Public.
@@ -200,29 +164,46 @@ async fn list_login_providers(
     responses(
         (status = 200, body = LoginResponse, description = "Signed in; sets the session cookie"),
         (status = 401, body = Problem, description = "Wrong username or password"),
-        (status = 403, body = Problem, description = "Account deactivated or not provisioned"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or account deactivated / not provisioned"),
         (status = 404, body = Problem), (status = 429, body = Problem)
     )
 )]
 async fn ldap_login(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    client: ClientInfo,
     headers: HeaderMap,
-    ext: Extensions,
     jar: CookieJar,
     Json(body): Json<LdapLogin>,
-) -> ApiResult<(CookieJar, Json<LoginResponse>)> {
+) -> ApiResult<Response> {
+    require_csrf(&headers)?;
     let provider = sso::enabled_provider(&state.db, id, ProviderKind::Ldap).await?;
     let ProviderConfig::Ldap(config) = &provider.config else {
         return Err(ApiError::not_found("identity provider"));
     };
     let login = body.username.trim().to_lowercase();
     // Reject junk before it reaches the directory or the audit log.
-    if login.is_empty() || login.len() > ldap::MAX_USERNAME {
-        return Err(ApiError::Unauthenticated);
+    if login.is_empty()
+        || login.len() > ldap::MAX_USERNAME
+        || crate::users::has_nul(&login)
+        || crate::users::has_nul(&body.password)
+    {
+        return Ok(invalid_credentials());
     }
-    let ip = client_ip(&ext);
-    throttle::admit(&state, &login, ip.as_deref()).await?;
+    // Same limiter as local login; the directory name shares the bucket of
+    // the same name typed into the local form.
+    let Some(attempt) = limiter::admit(
+        &state.db,
+        &state.config.login_limits,
+        limiter::Kind::Login,
+        &limiter::name_key(&login),
+        client.ip.as_deref(),
+    )
+    .await?
+    else {
+        tracing::warn!(ip = ?client.ip, "LDAP login rate limit hit");
+        return Err(ApiError::RateLimited);
+    };
     let bind_password = provider.secret(&state.config, BIND_PASSWORD)?;
     let ident = match ldap::authenticate(
         config,
@@ -234,8 +215,19 @@ async fn ldap_login(
     {
         Ok(ident) => ident,
         Err(LdapError::InvalidCredentials) => {
-            throttle::failed(&state, id, &login, ip.as_deref()).await?;
-            return Err(ApiError::Unauthenticated);
+            audit::record(
+                &state.db,
+                Entry {
+                    actor_id: None,
+                    action: "auth.login_failed",
+                    target_type: "login",
+                    target_id: login,
+                    project_id: None,
+                    data: json!({ "provider_id": id, "method": "ldap", "ip": client.ip }),
+                },
+            )
+            .await?;
+            return Ok(invalid_credentials());
         }
         Err(LdapError::Directory(e)) => {
             return Err(ApiError::Internal(anyhow::anyhow!(
@@ -243,10 +235,10 @@ async fn ldap_login(
             )));
         }
     };
+    attempt.succeeded(&state.db).await?;
     let user_id = resolve(&state, &provider, &ident).await??;
-    let cookie = start_session(&state, &headers, ip.as_deref(), user_id, id).await?;
-    let user = User::load(&state.db, user_id).await?;
-    Ok((jar.add(cookie), Json(LoginResponse { user })))
+    let (jar, body) = finish_login(&state, jar, &client, user_id, "ldap").await?;
+    Ok((jar, Json(body)).into_response())
 }
 
 async fn oidc_client(state: &AppState, provider: &Provider) -> ApiResult<Option<Oidc>> {
@@ -320,7 +312,7 @@ async fn oidc_callback(
     Path(id): Path<Uuid>,
     Query(q): Query<CallbackParams>,
     headers: HeaderMap,
-    ext: Extensions,
+    client: ClientInfo,
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let Some(state_param) = q.state.as_deref() else {
@@ -340,10 +332,10 @@ async fn oidc_callback(
     let Ok(provider) = sso::enabled_provider(&state.db, id, ProviderKind::Oidc).await else {
         return Ok(fail("idp_unavailable"));
     };
-    let Some(client) = oidc_client(&state, &provider).await? else {
+    let Some(rp) = oidc_client(&state, &provider).await? else {
         return Ok(fail("idp_unavailable"));
     };
-    let claims = match client.exchange(code, verifier, nonce).await {
+    let claims = match rp.exchange(code, verifier, nonce).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(provider = %id, error = %e, "OIDC login rejected");
@@ -356,10 +348,8 @@ async fn oidc_callback(
         Ok(u) => u,
         Err(e) => return Ok(fail(e.code())),
     };
-    let cookie = start_session(&state, &headers, client_ip(&ext).as_deref(), user_id, id).await?;
-    let jar = jar
-        .add(flow::clear_cookie(&state.config, &flow::tag(state_param)))
-        .add(cookie);
+    let (jar, _) = finish_login(&state, jar, &client, user_id, "oidc").await?;
+    let jar = jar.add(flow::clear_cookie(&state.config, &flow::tag(state_param)));
     Ok((jar, Redirect::to(&flow.return_to)).into_response())
 }
 
@@ -490,7 +480,7 @@ async fn complete(
     State(state): State<AppState>,
     Query(q): Query<TicketParams>,
     headers: HeaderMap,
-    ext: Extensions,
+    client: ClientInfo,
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let flow = match flow::redeem_ticket(&state.db, &q.ticket, &q.b, &headers).await {
@@ -500,15 +490,8 @@ async fn complete(
     let Some(user_id) = flow.user_id else {
         return Ok(fail(flow::FlowError::Expired.code()));
     };
-    let cookie = start_session(
-        &state,
-        &headers,
-        client_ip(&ext).as_deref(),
-        user_id,
-        flow.provider_id,
-    )
-    .await?;
-    let jar = jar.add(flow::clear_cookie(&state.config, &q.b)).add(cookie);
+    let (jar, _) = finish_login(&state, jar, &client, user_id, "saml").await?;
+    let jar = jar.add(flow::clear_cookie(&state.config, &q.b));
     Ok((jar, Redirect::to(&flow.return_to)).into_response())
 }
 

@@ -65,7 +65,8 @@ is off. Both attempts return 409.
 Public endpoints used by the login screen:
 
 * `GET /auth/providers` returns `[{id, kind, name, login_url}]`. `local` comes first while local login is enabled.
-* `POST /auth/ldap/{id}/login` takes `{username, password}` and returns the same response as `/auth/login`.
+* `POST /auth/ldap/{id}/login` takes `{username, password}` and behaves like `/auth/login`: it needs `X-Requested-With: oxidocket` and returns the same response and the same generic 401.
+* `/auth/login` refuses with 403 while local login is disabled (unless `OXIDOCKET_FORCE_LOCAL_LOGIN=1`).
 * `GET /auth/oidc/{id}/login?return_to=/path` and `GET /auth/saml/{id}/login?return_to=/path` start a browser login. Navigate to these URLs with a link; do not submit a form.
 * `GET /auth/saml/{id}/metadata` returns the SP metadata XML for the IdP administrator.
 
@@ -160,12 +161,12 @@ verifies the server certificate; there is deliberately no "skip verification"
 option. Plain `ldap://` without StartTLS works but sends passwords in clear
 text — only use it on a trusted network. Empty passwords are rejected before
 any bind (an empty simple bind is an anonymous bind on most servers).
-Failed logins are audited (`auth.login_failed`, with the client address).
-Within 15 minutes an attempt answers 429 after 10 failures for that username
-from the same address, 50 failures from the address across all usernames
-(password spraying), or 100 failures for the username from anywhere. This
-interim limiter will be replaced by the identity team's shared login limiter.
-The address is the TCP peer: `X-Forwarded-For` is not trusted yet.
+Failed logins are audited (`auth.login_failed`, with the client address) and
+go through the same brute-force limiter as local login (`api::auth::limiter`,
+keyed by the login name): per name and client address (IPv6 per /64), per
+address across names, and a hard per-account ceiling
+(`OXIDOCKET_LOGIN_MAX_*`, see the operations guide). The 401 body is the same
+generic one as `/auth/login`.
 
 ### OpenID Connect (Keycloak, Entra ID, Google, Okta, …)
 
@@ -349,7 +350,7 @@ in a fresh browser profile and sign in at Keycloak:
 | SAML after an OIDC login as carol (same Keycloak session) | — | `/login?sso_error=email_conflict` (carol already belongs to the OIDC provider) |
 
 LDAP is checked with curl:
-`curl -i -H 'content-type: application/json' -d '{"username":"alice","password":"alice-pw"}' http://localhost:8104/api/v1/auth/ldap/<id>/login`
+`curl -i -H 'content-type: application/json' -H 'x-requested-with: oxidocket' -d '{"username":"alice","password":"alice-pw"}' http://localhost:8104/api/v1/auth/ldap/<id>/login`
 returns 200, `Set-Cookie: oxidocket_session=…`, and `is_admin: true`.
 
 Keycloak runs on `127.0.0.1` and OxiDocket on `localhost`. These are

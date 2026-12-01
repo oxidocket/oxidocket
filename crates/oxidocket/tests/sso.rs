@@ -292,12 +292,14 @@ async fn crud_round_trip_and_public_listing(pool: PgPool) {
     let res = app.get("/api/v1/auth/providers").send().await;
     assert_eq!(res.json.as_array().unwrap().len(), 2);
     app.post(&format!("/api/v1/auth/ldap/{ldap}/login"))
+        .header("x-requested-with", "oxidocket")
         .json(json!({ "username": "a", "password": "b" }))
         .send()
         .await
         .assert_status(404);
     // Wrong kind for the id: also 404.
     app.post(&format!("/api/v1/auth/ldap/{oidc}/login"))
+        .header("x-requested-with", "oxidocket")
         .json(json!({ "username": "a", "password": "b" }))
         .send()
         .await
@@ -382,12 +384,18 @@ async fn local_login_can_be_disabled_but_never_locks_everyone_out(pool: PgPool) 
         .await
         .assert_status(409);
 
+    // /auth/login honours the switch, even with correct credentials.
+    let res = root_login(&app).await;
+    res.assert_status(403);
+    assert!(res.header("set-cookie").is_none());
+
     // Emergency override re-enables local login.
     let mut config = oxidocket::config::Config::for_tests("postgres://unused");
     config.force_local_login = true;
     let forced = TestApp::with_config(pool, config);
     let res = forced.get("/api/v1/auth/providers").send().await;
     assert_eq!(res.json[0]["kind"], "local");
+    root_login(&forced).await.assert_status(200);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -412,17 +420,34 @@ async fn ldap_login_rejects_empty_passwords_and_rate_limits(pool: PgPool) {
     let root = app.admin("root").await;
     let id = create_ok(&app, &root, ldap_body("Corp")).await;
     let url = format!("/api/v1/auth/ldap/{id}/login");
+    let post = |body: Value| {
+        app.post(&url)
+            .header("x-requested-with", "oxidocket")
+            .json(body)
+    };
+    // Like /auth/login, the endpoint needs the CSRF header.
+    app.post(&url)
+        .json(json!({ "username": "alice", "password": "x" }))
+        .send()
+        .await
+        .assert_status(403);
+    // The 401 body is byte-for-byte the local login's generic one.
+    let local = app
+        .post("/api/v1/auth/login")
+        .header("x-requested-with", "oxidocket")
+        .json(json!({ "username": "nobody", "password": "x" }))
+        .send()
+        .await;
+    local.assert_status(401);
     for _ in 0..10 {
-        let res = app
-            .post(&url)
-            .json(json!({ "username": "Alice", "password": "" }))
+        let res = post(json!({ "username": "Alice", "password": "" }))
             .send()
             .await;
         res.assert_status(401);
+        assert_eq!(res.bytes, local.bytes);
         assert!(res.header("set-cookie").is_none());
     }
-    app.post(&url)
-        .json(json!({ "username": "alice", "password": "" }))
+    post(json!({ "username": "alice", "password": "" }))
         .send()
         .await
         .assert_status(429);
@@ -431,22 +456,28 @@ async fn ldap_login_rejects_empty_passwords_and_rate_limits(pool: PgPool) {
         .fetch_one(app.db())
         .await
         .unwrap();
-    app.post(&url)
-        .json(json!({ "username": "x".repeat(5000), "password": "pw" }))
+    let res = post(json!({ "username": "x".repeat(5000), "password": "pw" }))
         .send()
-        .await
-        .assert_status(401);
+        .await;
+    res.assert_status(401);
+    assert_eq!(res.bytes, local.bytes);
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
         .fetch_one(app.db())
         .await
         .unwrap();
     assert_eq!(before, after);
-    // Other usernames are unaffected (the directory is unreachable: 500).
-    app.post(&url)
-        .json(json!({ "username": "bob", "password": "" }))
+    // Other usernames are unaffected.
+    post(json!({ "username": "bob", "password": "" }))
         .send()
         .await
         .assert_status(401);
+    let ip: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'auth.login_failed' AND data->>'method' = 'ldap' LIMIT 1",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert!(ip.get("ip").is_some(), "client address recorded: {ip}");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1261,4 +1292,12 @@ async fn admins_link_and_unlink_external_identities(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(actions, ["user.sso_linked", "user.sso_unlinked"]);
+}
+
+async fn root_login(app: &TestApp) -> TestResponse {
+    app.post("/api/v1/auth/login")
+        .header("x-requested-with", "oxidocket")
+        .json(json!({ "username": "root", "password": "password123!" }))
+        .send()
+        .await
 }
