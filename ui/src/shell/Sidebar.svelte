@@ -25,7 +25,8 @@
   ];
 
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
-  const visible = $derived(projects.items.filter((p) => !p.is_archived).slice(0, MAX_PROJECTS));
+  const active = $derived(projects.items.filter((p) => !p.is_archived));
+  const visible = $derived(active.slice(0, MAX_PROJECTS));
   // The project in view lists its boards beneath it.
   const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings']);
   const activeKey = $derived(PROJECT_ROUTES.has(nav.route?.name) && nav.params?.key ? String(nav.params.key).toUpperCase() : null);
@@ -101,8 +102,8 @@
             </li>
           {/each}
         </ul>
-        {#if projects.items.length > MAX_PROJECTS && !collapsed}
-          <a class="more" href="/projects">All {projects.items.length} projects</a>
+        {#if active.length > MAX_PROJECTS && !collapsed}
+          <a class="more" href="/projects">All {active.length} projects</a>
         {/if}
       {:else if !collapsed}
         <p class="none">No projects yet.</p>

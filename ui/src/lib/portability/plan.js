@@ -230,17 +230,24 @@ export const idsText = (preserved) => (preserved ? 'Issue keys kept' : 'Copied w
 
 /**
  * A review's choices: new project keys, people mapped (archive id → local
- * id or "create"), and the accounts picked for them (to show who, also
- * after a reload, without looking them up; never sent).
+ * id or "create"), the accounts picked for them (to show who, also after a
+ * reload, without looking them up; never sent), and the name and colour of
+ * projects imported under a new key (archive key → {name, color}; sent as
+ * `project_details`, so the import sets them).
  */
-export const freshChoices = () => ({ keys: {}, mapping: {}, accounts: {} });
+export const freshChoices = () => ({ keys: {}, mapping: {}, accounts: {}, copies: {} });
+
+/** What a dry run depends on: choices with the same key need no new one. */
+export const checkedKey = ({ keys = {}, mapping = {}, copies = {} }) => JSON.stringify({ keys, mapping, copies });
+
+export const copyName = (name) => `${name} (copy)`;
 
 /**
  * Options for a dry run or apply. `keys`: archive key → new key (blank:
  * keep); `mapping`: archive user id → local user id or "create" (blank:
  * let the importer decide).
  */
-export function optionsFor({ keys = {}, mapping = {} }, projectCount, { retry = false } = {}) {
+export function optionsFor({ keys = {}, mapping = {}, copies = {} }, projectCount, { retry = false } = {}) {
   const out = {};
   const renamed = Object.entries(keys)
     .map(([k, v]) => [k, String(v ?? '').trim().toUpperCase()])
@@ -249,6 +256,15 @@ export function optionsFor({ keys = {}, mapping = {} }, projectCount, { retry = 
     if (projectCount === 1) out.project_key = renamed[0][1];
     else out.project_keys = Object.fromEntries(renamed);
   }
+  // The name and colour of a project imported under a new key.
+  const details = renamed
+    .map(([k]) => {
+      const d = copies[k] ?? {};
+      const name = String(d.name ?? '').trim();
+      return [k, { ...(name ? { name } : {}), ...(d.color ? { color: d.color } : {}) }];
+    })
+    .filter(([, d]) => Object.keys(d).length);
+  if (details.length) out.project_details = Object.fromEntries(details);
   const mapped = Object.entries(mapping).filter(([, v]) => v);
   if (mapped.length) out.user_mapping = Object.fromEntries(mapped);
   if (retry) out.retry = true;

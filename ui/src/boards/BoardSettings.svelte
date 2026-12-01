@@ -11,7 +11,8 @@
   import { boardHref } from './links.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { errorText, PRIORITIES } from '../state/issues.svelte.js';
-  import { navigate, setLeaveGuard } from '../state/nav.svelte.js';
+  import { navigate } from '../state/nav.svelte.js';
+  import { guardUnsaved } from '../state/leaveGuard.js';
   import { toast } from '../state/toasts.svelte.js';
   import { ORDERINGS, ROLES, SWIMLANES } from './options.js';
 
@@ -115,14 +116,7 @@
 
   // Leaving with unsaved edits asks first.
   $effect(() => {
-    if (!generalDirty && !columnsDirty) return;
-    const warn = (ev) => ev.preventDefault();
-    addEventListener('beforeunload', warn);
-    const stop = setLeaveGuard((href) => {
-      confirmAction({ title: 'Leave without saving?', body: 'Your changes to this board are not saved yet.', confirmLabel: 'Leave', cancelLabel: 'Keep editing', danger: true }).then((yes) => yes && (stop(), navigate(href, { force: true })));
-      return false;
-    });
-    return () => (removeEventListener('beforeunload', warn), stop());
+    if (generalDirty || columnsDirty) return guardUnsaved('Your changes to this board are not saved yet.');
   });
 
   const err = (k) => errors[k];
