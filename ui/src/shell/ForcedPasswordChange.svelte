@@ -18,6 +18,10 @@
     passwordPolicy().then((p) => (min = p.minLength));
   });
 
+  // The sign-in a moment ago proved the temporary password, so it isn't
+  // asked again. The server only accepts that from a fresh password
+  // session; if this one is older it says so and the field appears.
+  let needCurrent = $state(false);
   let current = $state('');
   let next = $state('');
   let confirm = $state('');
@@ -30,17 +34,21 @@
     const formEl = e.currentTarget;
     formError = '';
     errors = newPasswordErrors(next, confirm, min);
-    if (!current) errors.current_password = ['Enter the password you signed in with.'];
+    if (needCurrent && !current) errors.current_password = ['Enter the password you signed in with.'];
     if (Object.keys(errors).length) return focusFirstInvalid(formEl);
     busy = true;
     try {
       // auth: false: a wrong current password must not look like an ended session.
-      await api.post('/me/password', { current_password: current, new_password: next }, { auth: false });
+      await api.post('/me/password', { ...(needCurrent ? { current_password: current } : {}), new_password: next }, { auth: false });
       passwordChanged();
       toast.success('Password changed. Welcome aboard!');
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;
+        if (errors.current_password && !needCurrent) {
+          needCurrent = true;
+          errors = { ...errors, current_password: ['You signed in a while ago. Enter the temporary password again to confirm it’s you.'] };
+        }
         focusFirstInvalid(formEl);
       } else if (err instanceof ApiError && err.status === 429) {
         formError = 'Too many wrong passwords. Wait a few minutes, or ask your administrator for a new one.';
@@ -56,8 +64,10 @@
 <AuthCard title="Choose your password" lede="Your administrator set a temporary password for you. Pick your own to continue.">
   <form class="auth-form" onsubmit={submit} novalidate>
     <input type="text" name="username" autocomplete="username" value={session.user?.username ?? ''} hidden readonly />
-    <Input label="Temporary password" type="password" bind:value={current} error={errors.current_password} autocomplete="current-password" autofocus hint="The one you just signed in with." />
-    <NewPassword bind:value={next} bind:confirm {min} {errors} />
+    {#if needCurrent}
+      <Input label="Temporary password" type="password" bind:value={current} error={errors.current_password} autocomplete="current-password" />
+    {/if}
+    <NewPassword bind:value={next} bind:confirm {min} {errors} autofocus />
     {#if formError}
       <p class="auth-error" role="alert"><Icon name="alert" size={16} />{formError}</p>
     {/if}

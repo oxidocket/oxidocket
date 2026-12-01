@@ -77,10 +77,11 @@
       if (user?.id === id) user = updated;
       onchanged(updated);
       if (isSelf) session.user = { ...session.user, ...updated };
-      // The drawer is modal, so the toast can't be clicked while it's open:
-      // offer Undo inline too.
+      // One Undo, where it can be clicked: the drawer is a modal dialog, so the
+      // page behind it (toasts included) is inert while it is open. The toast
+      // only confirms. (Move Undo to the toast once toasts render above modals.)
       lastChange = undo ? { text: done, run: () => revert(id, undo) } : null;
-      toast.success(done, undo ? { action: { label: 'Undo', run: () => revert(id, undo) } } : undefined);
+      toast.success(done);
       return true;
     } catch (e) {
       // Shown inline at the top of the drawer, where the action was taken.

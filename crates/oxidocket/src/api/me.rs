@@ -272,11 +272,49 @@ async fn put_preferences(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ChangePassword {
-    pub current_password: String,
+    /// Required, except right after signing in with an administrator-issued
+    /// temporary password (see [`fresh_temporary_session`]).
+    #[serde(default)]
+    pub current_password: Option<String>,
     pub new_password: String,
     /// Also revoke all your API tokens (default false).
     #[serde(default)]
     pub revoke_tokens: bool,
+}
+
+/// How recently a password sign-in must have happened to stand in for the
+/// current password during a forced change.
+const FRESH_SIGN_IN_MINUTES: i32 = 15;
+
+/// Does this request's session prove the current password by itself?
+///
+/// Only during a forced change (`must_change_password`), and only for a
+/// password (not SSO) session created in the last few minutes. Every
+/// password session alive while the flag is set was opened with the
+/// current password: setting a password (admin reset) or changing it
+/// signs out every other session. So asking again for the temporary
+/// password the person just typed adds nothing. An older cookie (possibly
+/// stolen) or an SSO session does not qualify and must give the password.
+async fn fresh_temporary_session(
+    state: &AppState,
+    user: &AuthUser,
+    jar: &CookieJar,
+) -> ApiResult<bool> {
+    let Some(hash) = current_session_hash(user, jar) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT u.must_change_password AND NOT s.via_sso
+                AND s.created_at > now() - make_interval(mins => $3)
+           FROM sessions s JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash = $1 AND u.id = $2",
+    )
+    .bind(hash)
+    .bind(user.id)
+    .bind(FRESH_SIGN_IN_MINUTES)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(false))
 }
 
 /// The raw session token hash of this request, if it is cookie-authenticated.
@@ -290,7 +328,9 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
 /// `revoke_tokens` also revokes all API tokens. Browser sessions only.
 ///
 /// Wrong current passwords are audited and limited per account, separately
-/// from anonymous login failures.
+/// from anonymous login failures. `current_password` may be omitted only
+/// during a forced change, within 15 minutes of signing in with the
+/// temporary password (that sign-in proved it).
 #[utoipa::path(
     post, path = "/me/password", tag = "me", operation_id = "changePassword",
     request_body = ChangePassword,
@@ -321,9 +361,19 @@ async fn change_password(
             "this account signs in through an identity provider and has no local password",
         ));
     };
+    let proven =
+        req.current_password.is_none() && fresh_temporary_session(&state, &user, &jar).await?;
+    if req.current_password.is_none() && !proven {
+        return Err(ApiError::invalid("current_password", "is required"));
+    }
     let mut errs = FieldErrors::default();
     errs.add("new_password", users::password_errors(&req.new_password));
-    if req.new_password == req.current_password {
+    let same = match &req.current_password {
+        Some(current) => *current == req.new_password,
+        // Proven by the session: compare with the stored one instead.
+        None => password::verify(req.new_password.clone(), stored.clone()).await,
+    };
+    if same {
         errs.add(
             "new_password",
             ["must differ from the current password".to_owned()],
@@ -341,9 +391,15 @@ async fn change_password(
     else {
         return Err(ApiError::RateLimited);
     };
-    let plausible =
-        req.current_password.len() <= users::MAX_PASSWORD && !users::has_nul(&req.current_password);
-    if !(plausible && password::verify(req.current_password, stored).await) {
+    let verified = match req.current_password {
+        None => proven,
+        Some(current) => {
+            current.len() <= users::MAX_PASSWORD
+                && !users::has_nul(&current)
+                && password::verify(current, stored).await
+        }
+    };
+    if !verified {
         audit::record(
             &state.db,
             audit_self(

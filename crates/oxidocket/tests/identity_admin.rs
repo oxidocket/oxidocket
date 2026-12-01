@@ -596,3 +596,85 @@ async fn email_domains_are_stored_in_ascii_form(pool: PgPool) {
         .await
         .assert_status(200);
 }
+
+/// Right after signing in with the temporary password, the forced change does
+/// not ask for it again: that fresh password session proves it. Everywhere
+/// else the current password is still required.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_fresh_temporary_password_session_needs_no_current_password(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "newbie" }))
+        .send()
+        .await;
+    let generated = res.json["generated_password"].as_str().unwrap().to_owned();
+    let change = |cookie: String, body: serde_json::Value| {
+        let app = &app;
+        async move {
+            app.post("/api/v1/me/password")
+                .session(&cookie)
+                .json(body)
+                .send()
+                .await
+        }
+    };
+    let new_pw = json!({ "new_password": "my own new password" });
+
+    // A session that is too old does not prove the password any more.
+    let stale = session_cookie(&login(&app, "newbie", &generated).await);
+    sqlx::query("UPDATE sessions SET created_at = now() - interval '1 hour'")
+        .execute(app.db())
+        .await
+        .unwrap();
+    let res = change(stale, new_pw.clone()).await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["current_password"].is_array());
+
+    // The temporary password can't be kept as the "new" one.
+    let fresh = session_cookie(&login(&app, "newbie", &generated).await);
+    let res = change(fresh.clone(), json!({ "new_password": generated })).await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["new_password"].is_array());
+
+    change(fresh.clone(), new_pw.clone())
+        .await
+        .assert_status(204);
+    login(&app, "newbie", "my own new password")
+        .await
+        .assert_status(200);
+
+    // Without a pending change, the current password is required as usual.
+    let res = change(fresh, json!({ "new_password": "yet another password" })).await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["current_password"].is_array());
+
+    // An SSO session never proved the local password either.
+    let res = app
+        .post("/api/v1/users")
+        .token(&root)
+        .json(json!({ "username": "ssouser" }))
+        .send()
+        .await;
+    let sso_id: uuid::Uuid = res.json["id"].as_str().unwrap().parse().unwrap();
+    let (jar, _) = oxidocket::api::auth::finish_login(
+        &app.state,
+        axum_extra::extract::CookieJar::new(),
+        &oxidocket::api::auth::ClientInfo::default(),
+        sso_id,
+        "oidc",
+        Some(uuid::Uuid::now_v7()),
+    )
+    .await
+    .unwrap();
+    let sso = jar
+        .get(oxidocket::auth::SESSION_COOKIE)
+        .unwrap()
+        .value()
+        .to_owned();
+    let res = change(sso, new_pw).await;
+    res.assert_status(422);
+    assert!(res.json["errors"]["current_password"].is_array());
+}
