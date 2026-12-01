@@ -6,6 +6,7 @@
   import Button from './components/Button.svelte';
   import { nav, navigate, page, startRouter } from './state/nav.svelte.js';
   import { session, loadSession } from './state/session.svelte.js';
+  import { instance } from './state/instance.svelte.js';
   import { initTheme } from './state/theme.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { baseCommands } from './state/commands.js';
@@ -39,7 +40,7 @@
   });
 
   $effect(() => {
-    document.title = documentTitle(crumbsFor(nav, page));
+    document.title = documentTitle(crumbsFor(nav, page), instance.name);
   });
 
   // Global shortcuts, only for signed-in users. While a modal is open only

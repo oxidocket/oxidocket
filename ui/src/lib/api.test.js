@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, onUnauthorized, itemsOf } from './api.js';
+import { api, ApiError, onUnauthorized, onMaintenance, retryPhrase, itemsOf } from './api.js';
 
 function respond(status, body, type = 'application/json') {
   const text = body === undefined ? '' : typeof body === 'string' ? body : JSON.stringify(body);
@@ -117,5 +117,88 @@ describe('api.send (explorer)', () => {
     const init = fetchMock.mock.calls[0][1];
     expect(init.body).toBe('{"a":1}');
     expect(init.headers['Content-Type']).toBe('application/json');
+  });
+});
+
+describe('maintenance mode (503)', () => {
+  const maintenance = (retryAfter, detail = 'Upgrading the database.') =>
+    new Response(JSON.stringify({ type: 'maintenance', title: 'Service Unavailable', status: 503, detail }), {
+      status: 503,
+      headers: { 'content-type': 'application/problem+json', ...(retryAfter == null ? {} : { 'retry-after': String(retryAfter) }) },
+    });
+  afterEach(() => onMaintenance(null));
+
+  it('throws a friendly ApiError carrying Retry-After and notifies the handler', async () => {
+    const handler = vi.fn();
+    onMaintenance(handler);
+    fetchMock.mockResolvedValue(maintenance(600));
+    const err = await api.post('/projects', {}).catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(503);
+    expect(err.maintenance).toBe(true);
+    expect(err.retryAfter).toBe(600);
+    expect(err.message).toBe('Upgrading the database. Try again in about 10 minutes.');
+    expect(handler).toHaveBeenCalledWith(err);
+  });
+
+  it('ignores 503s that are not maintenance', async () => {
+    const handler = vi.fn();
+    onMaintenance(handler);
+    fetchMock.mockResolvedValue(respond(503, { type: 'unavailable', title: 'Down', detail: 'Database unreachable' }, 'application/problem+json'));
+    const err = await api.post('/projects', {}).catch((e) => e);
+    expect(err.maintenance).toBe(false);
+    expect(err.message).toBe('Database unreachable');
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('copes with a missing or HTTP-date Retry-After', async () => {
+    fetchMock.mockResolvedValue(maintenance(null));
+    const a = await api.patch('/me', {}).catch((e) => e);
+    expect(a.retryAfter).toBeNull();
+    expect(a.message).toBe('Upgrading the database. Try again in a few minutes.');
+    fetchMock.mockResolvedValue(maintenance(new Date(Date.now() + 90_000).toUTCString()));
+    const b = await api.patch('/me', {}).catch((e) => e);
+    expect(b.retryAfter).toBeGreaterThan(60);
+    expect(b.retryAfter).toBeLessThanOrEqual(90);
+  });
+
+  it('falls back to a default sentence without a detail', async () => {
+    fetchMock.mockResolvedValue(maintenance(30, ''));
+    const err = await api.delete('/x').catch((e) => e);
+    expect(err.message).toBe('OxiDocket is in maintenance mode, so changes are paused. Try again in about a minute.');
+  });
+});
+
+describe('retryPhrase', () => {
+  it('rounds to friendly units', () => {
+    expect(retryPhrase(null)).toBe('in a few minutes');
+    expect(retryPhrase(20)).toBe('in about a minute');
+    expect(retryPhrase(89)).toBe('in about a minute');
+    expect(retryPhrase(300)).toBe('in about 5 minutes');
+    expect(retryPhrase(3600)).toBe('in about an hour');
+    expect(retryPhrase(3 * 3600 + 600)).toBe('in about 3 hours');
+  });
+});
+
+describe('response headers and ETags', () => {
+  it('returns data plus the ETag with { full: true }', async () => {
+    fetchMock.mockResolvedValue(new Response('{"version":3}', { status: 200, headers: { 'content-type': 'application/json', etag: '"3"' } }));
+    const r = await api.get('/admin/settings', { full: true });
+    expect(r.data).toEqual({ version: 3 });
+    expect(r.etag).toBe('"3"');
+  });
+
+  it('exposes the ETag of an error response (409 conflicts)', async () => {
+    fetchMock.mockResolvedValue(
+      new Response('{"type":"version_conflict","title":"Conflict","status":409,"current":{"version":4}}', {
+        status: 409,
+        headers: { 'content-type': 'application/problem+json', etag: '"4"' },
+      }),
+    );
+    const err = await api.patch('/admin/settings', {}, { headers: { 'If-Match': '"3"' } }).catch((e) => e);
+    expect(fetchMock.mock.calls[0][1].headers['If-Match']).toBe('"3"');
+    expect(err.status).toBe(409);
+    expect(err.etag).toBe('"4"');
+    expect(err.problem.current.version).toBe(4);
   });
 });

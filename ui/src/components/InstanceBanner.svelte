@@ -1,0 +1,96 @@
+<script>
+  // The instance announcement strip. Used above every page (shell) and as the
+  // live preview in the admin settings. The message is Markdown from an
+  // administrator; lib/markdown.js sanitises it before it becomes HTML.
+  import Icon from './Icon.svelte';
+  import IconButton from './IconButton.svelte';
+  import { renderMarkdown } from '../lib/markdown.js';
+
+  const ICONS = { info: 'info', warning: 'alert', critical: 'alert' };
+  const LABELS = { info: 'Announcement', warning: 'Warning', critical: 'Important' };
+
+  /** @type {{ banner: { message: string, severity: 'info'|'warning'|'critical' }, ondismiss?: () => void, preview?: boolean }} */
+  let { banner, ondismiss, preview = false } = $props();
+  const severity = $derived(ICONS[banner.severity] ? banner.severity : 'info');
+  const html = $derived(renderMarkdown(banner.message));
+</script>
+
+<div class="banner {severity}" class:preview role={preview ? undefined : severity === 'info' ? 'status' : 'alert'} aria-label={LABELS[severity]}>
+  <Icon name={ICONS[severity]} size={16} class="lead" />
+  <div class="msg">{@html html}</div>
+  {#if ondismiss}
+    <IconButton icon="x" label="Dismiss announcement" size="sm" class="dismiss" onclick={ondismiss} />
+  {/if}
+</div>
+
+<style>
+  .banner {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2-5);
+    padding: var(--space-2) var(--space-4) var(--space-2) var(--space-6);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    line-height: 1.45;
+    border-bottom: 1px solid var(--border);
+  }
+  .preview {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding-left: var(--space-4);
+  }
+  .banner :global(.lead) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .msg {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: 1px 0;
+  }
+  .msg :global(p),
+  .msg :global(ul),
+  .msg :global(ol) {
+    margin: 0;
+  }
+  .msg :global(p + p) {
+    margin-top: var(--space-1);
+  }
+  .msg :global(a) {
+    color: inherit;
+    text-decoration: underline;
+    font-weight: var(--weight-semibold);
+  }
+  .msg :global(code) {
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+  .msg :global(img) {
+    display: none;
+  }
+  .info {
+    background: var(--info-soft);
+    color: var(--info);
+  }
+  .warning {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  .critical {
+    background: var(--danger-solid);
+    color: var(--on-danger);
+    border-bottom-color: transparent;
+  }
+  .banner :global(.dismiss) {
+    flex: none;
+    margin: -3px -6px -3px 0;
+    color: inherit;
+  }
+  @media (max-width: 900px) {
+    .banner:not(.preview) {
+      padding-left: var(--space-4);
+    }
+  }
+</style>
