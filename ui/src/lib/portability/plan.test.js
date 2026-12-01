@@ -152,12 +152,12 @@ describe('plan review', () => {
 
   it('summarizes an import job result', () => {
     expect(
-      resultRows({ projects: [{ archive_key: 'OXI', key: 'OXC', id: 'p1' }], users_created: 2, ids_regenerated: 70, counts: { issues: 70, comments: 5 } }),
+      resultRows({ projects: [{ archive_key: 'OXI', key: 'OXC', id: 'p1' }], users_created: [{ id: 'u1', archive_id: 'a1', archive_username: 'kim', username: 'kim' }], ids_regenerated: 70, counts: { issues: 70, comments: 5 } }),
     ).toEqual([
       { label: 'Projects', value: 'OXI → OXC' },
       { label: 'Issues', value: '70' },
       { label: 'Comments', value: '5' },
-      { label: 'Accounts created', value: '2' },
+      { label: 'Accounts created', value: '1', detail: ['kim'] },
       { label: 'Ids regenerated', value: '70', hint: 'records whose ids already existed here got new ones' },
     ]);
   });
@@ -179,9 +179,9 @@ describe('upload errors', () => {
 
 describe('result accounts', () => {
   it('names accounts created, and says when one got a different username', () => {
-    const rows = resultRows({ users_created: [{ archive_username: 'ada', username: 'ada-2' }, { archive_username: 'bob', username: 'bob' }] });
+    const rows = resultRows({ users_created: [{ id: 'u1', archive_id: 'a1', archive_username: 'ada', username: 'ada-2' }, { id: 'u2', archive_id: 'a2', archive_username: 'bob', username: 'bob' }] });
     expect(rows).toContainEqual({ label: 'Accounts created', value: '2', detail: ['ada → ada-2 (renamed: ada is taken here)', 'bob'] });
-    expect(resultRows({ users_created: 3 })).toContainEqual({ label: 'Accounts created', value: '3' });
+    expect(resultRows({ users_created: [] })).toContainEqual({ label: 'Accounts created', value: '0' });
   });
 });
 
@@ -198,26 +198,29 @@ describe('matched people', () => {
     projects: [],
     errors: [],
     users: [
-      { archive_id: 'a1', username: 'ada', display_name: 'Ada', email: 'ada@old.example', action: 'match', matched_by: 'username', local_id: 'l1', local_username: 'ada' },
+      { archive_id: 'a1', username: 'ada', display_name: 'Ada', email: 'ada@old.example', action: 'match', matched_by: 'id', local_id: 'l1', local_username: 'ada', local_email: 'ada@new.example' },
       { archive_id: 'a2', username: 'bob', display_name: 'Bob', email: 'Bob@x.example', action: 'match', matched_by: 'email', local_id: 'l2', local_username: 'robert', local_email: 'bob@x.example' },
       { archive_id: 'a3', username: 'cy', display_name: 'Cy', email: 'cy@x.example', action: 'create_placeholder', local_id: 'l3', local_username: 'cy' },
     ],
   };
   it('lists every matched person with both emails and how they were matched', () => {
-    const { matched } = decisions(plan, {}, { locals: { l1: { email: 'ada@new.example' } } });
+    const { matched } = decisions(plan);
     expect(matched.map((p) => [p.username, p.email, p.localUsername, p.localEmail, p.matchedBy, p.emailDiffers])).toEqual([
-      ['ada', 'ada@old.example', 'ada', 'ada@new.example', 'username', true],
+      ['ada', 'ada@old.example', 'ada', 'ada@new.example', 'id', true],
       ['bob', 'Bob@x.example', 'robert', 'bob@x.example', 'email', false],
     ]);
   });
   it('puts a different email under "Review before applying", unless the server already asks about it', () => {
-    const { matched } = decisions(plan, {}, { locals: { l1: { email: 'ada@new.example' } } });
+    const { matched } = decisions(plan);
     const w = emailWarnings(matched);
-    expect(w).toEqual([{ code: 'email_differs', record: 'ada', message: 'Ada (ada@old.example) is matched by username to the account ada here, whose email is ada@new.example. Choose under People whether this is the same person.' }]);
+    expect(w).toEqual([{ code: 'email_differs', record: 'ada', message: 'Ada (ada@old.example) is matched by account id to the account ada here, whose email is ada@new.example. Choose under People whether this is the same person.' }]);
     expect(groupWarnings(w)[0].title).toBe('Review before applying');
     // Flagged by the server (needs_review): asked under People instead, not twice.
-    const flagged = { ...plan, errors: [finding('needs_review', { record: 'ada' })] };
-    expect(emailWarnings(decisions(flagged, {}, { locals: { l1: { email: 'ada@new.example' } } }).matched)).toEqual([]);
+    // Flagged by the server (needs_review, field email): decided under People, noted once.
+    const flagged = { ...plan, users: [{ ...plan.users[0], action: 'needs_review', matched_by: 'username' }, ...plan.users.slice(1)], errors: [finding('needs_review', { record: 'ada', field: 'email' })] };
+    const d = decisions(flagged);
+    expect(emailWarnings(d.matched)).toEqual([]);
+    expect(d.people.map((p) => [p.username, p.reason, p.emailDiffers])).toEqual([['ada', 'needs_review', true]]);
   });
 });
 
@@ -227,6 +230,12 @@ describe('plain language', () => {
     expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
     expect(plainMessage('project OXI: the key OXI is already in use here; choose a new key (option project_key or project_keys)')).toBe('Project OXI: the key OXI is already in use here; choose a new key.');
   });
+  it('words the username-only and email checks without option names', () => {
+    expect(plainMessage('users.ndjson (kim): matched to the account kim by username only: there is no email to confirm it is the same person; check it, or map this user with user_mapping')).toBe('Matched to the account kim by username only: there is no email to confirm it is the same person. Check it under People.');
+    expect(plainMessage("matches the account ada by username, but its email here differs from the archive's; map this user explicitly with user_mapping (to that account or \"create\")")).toBe("Matches the account ada by username, but its email here differs from the archive's: choose whether this is the same person.");
+    expect(groupWarnings([finding('matched_by_username')])[0].title).toBe('Worth checking');
+  });
+
   it('names the right archive kind in both directions, without API paths', () => {
     const e = (msg) => ({ status: 422, fieldErrors: { archive: [msg] } });
     expect(uploadErrorText(e('this is a full-instance archive: import it with POST /admin/import'), 'project')).toBe('This is a whole-instance archive. Choose “Whole instance” above and upload it again.');

@@ -11,7 +11,7 @@ describe('job progress', () => {
       done: false,
     });
     // Other forms are display text, shown as they come.
-    expect(jobView({ status: 'queued', waiting_for: 'waiting for 2 other export/import job(s)' }).text).toBe('Queued: waiting for 2 other export/import job(s)');
+    expect(jobView({ status: 'queued', waiting_for: '2 other export/import job(s)' }).text).toBe('Waiting for 2 other export/import job(s)');
     expect(jobView({ status: 'running', progress: 0.42 })).toMatchObject({ state: 'running', percent: 42, text: 'Working… 42%' });
     expect(jobView({ status: 'running', progress: 0 })).toMatchObject({ percent: 0, text: 'Working…' });
     expect(jobView({ status: 'succeeded', progress: 1 })).toMatchObject({ state: 'succeeded', percent: 100, done: true });

@@ -8,9 +8,7 @@
   import Icon from '../components/Icon.svelte';
   import PersonChoice from './PersonChoice.svelte';
   import { formatCount, formatDateTime } from '../lib/format.js';
-  import { api } from '../lib/api.js';
   import { countRows, decisions, emailWarnings, groupErrors, groupWarnings, idsText, matchedByText, plainMessage, settingsRows, userSummary } from '../lib/portability/plan.js';
-  import { untrack } from 'svelte';
 
   /**
    * @type {{ plan: any, base?: any, choices: { keys: Record<string,string>, mapping: Record<string,string> },
@@ -21,25 +19,7 @@
 
   const SOURCES = { oxidocket: 'OxiDocket archive', jira_json: 'Jira (JSON)', jira_csv: 'Jira (CSV)' };
   const source = $derived(SOURCES[plan.source] ?? plan.source);
-  // Local accounts' emails, to compare with the archive's (when the plan
-  // does not carry them). Fetched once per account, a few at a time.
-  const LOOKUP_LIMIT = 500;
-  let locals = $state.raw({});
-  $effect(() => {
-    const ids = [...new Set((base.users ?? []).filter((u) => u.action === 'match' && u.local_email === undefined).map((u) => u.local_id))].slice(0, LOOKUP_LIMIT);
-    const missing = untrack(() => ids.filter((id) => !(id in locals)));
-    if (!missing.length) return;
-    let cancelled = false;
-    (async () => {
-      for (let i = 0; i < missing.length && !cancelled; i += 8) {
-        const got = await Promise.all(missing.slice(i, i + 8).map((id) => api.get(`/users/${encodeURIComponent(id)}`).then((u) => [id, { email: u.email ?? null }], () => [id, { email: null }])));
-        if (!cancelled) locals = { ...locals, ...Object.fromEntries(got) };
-      }
-    })();
-    return () => (cancelled = true);
-  });
-
-  const todo = $derived(decisions(plan, choices.mapping, { base, locals }));
+  const todo = $derived(decisions(plan, choices.mapping, { base }));
   // Project keys are fixed (and explained) in the Projects table, people
   // under People: the problem list has the rest.
   const errs = $derived(groupErrors(plan.errors, { except: ['key', 'mapping'] }));
@@ -152,7 +132,7 @@
               <div class="match-row">
                 <span class="who-from"><strong>{p.name}</strong> <span class="muted">{p.email ?? 'no email'}</span></span>
                 <Icon name="arrow-right" size={13} />
-                <span class="who-to"><strong class="mono">{p.localUsername}</strong> <span class="muted">{p.localEmail ?? (p.localId in locals ? 'no email shown' : '…')}</span></span>
+                <span class="who-to"><strong class="mono">{p.localUsername}</strong> <span class="muted">{p.localEmail ?? 'no email'}</span></span>
                 <span class="by">by {matchedByText(p.matchedBy)}{#if p.emailDiffers}<span class="tag-warn">different email</span>{/if}{#if choices.mapping[p.archiveId]}<Badge tone="accent">changed</Badge>{/if}</span>
                 <button type="button" class="toggle" aria-expanded={isOpen(p)} aria-controls="match-{p.archiveId}" onclick={() => (open = { ...open, [p.archiveId]: !isOpen(p) })}>
                   {isOpen(p) ? 'Close' : 'Change…'}<span class="visually-hidden"> the match for {p.name}</span>

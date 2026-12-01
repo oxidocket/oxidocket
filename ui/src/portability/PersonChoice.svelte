@@ -65,7 +65,7 @@
   {#if !compact}
     <p class="why">{why}</p>
     {#if person.email || person.localEmail}
-      <p class="emails">In the archive: {person.email ?? 'no email'} · {person.localUsername} here: {person.localEmail ?? 'no email shown'}</p>
+      <p class="emails">In the archive: {person.email ?? 'no email'} · {person.localUsername} here: {person.localEmail ?? 'no email'}</p>
     {/if}
   {/if}
   <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>

@@ -84,7 +84,7 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 
 // What each warning risks if applied without a look.
 const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin']);
-const MEDIUM = new Set(['replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'banner', 'provider_skipped']);
+const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'banner', 'provider_skipped']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
   { level: 'medium', title: 'Worth checking' },
@@ -143,10 +143,9 @@ export function userSummary(users = []) {
  * explained), the people to decide on, and every person matched to an
  * account here (each can be overridden). Which section a person is in comes
  * from `base` (the plan as uploaded), so it does not move while choices are
- * dry-run; their details come from `plan` (the latest dry run). `locals`:
- * local accounts by id (for their email, when the plan has no `local_email`).
+ * dry-run; their details come from `plan` (the latest dry run).
  */
-export function decisions(plan, mapping = {}, { base = plan, locals = {} } = {}) {
+export function decisions(plan, mapping = {}, { base = plan } = {}) {
   const errors = plan.errors ?? [];
   const keyError = (p) => errors.find((e) => FIX[e.code] === 'key' && (e.record === p.archive_key || e.record === p.key));
   const keyText = (p, e) => (e.code === 'key_taken' ? `${p.key} is taken here: choose a new key for the copy.` : `“${p.key}” is not a valid key: 2 to 10 characters, an uppercase letter first, then uppercase letters or digits.`);
@@ -162,7 +161,7 @@ export function decisions(plan, mapping = {}, { base = plan, locals = {} } = {})
     const flag = nowFlags.get(u.username);
     if (!isMatched && !baseFlags.has(b.username) && !flag && !mapping[u.archive_id]) continue;
     const email = u.email ?? null;
-    const localEmail = b.local_email ?? locals[b.local_id]?.email ?? null;
+    const localEmail = b.local_email ?? null;
     const person = {
       archiveId: u.archive_id,
       username: u.username,
@@ -220,6 +219,7 @@ export function plainMessage(text = '') {
     text
       .replace(/^users\.ndjson \([^)]*\): /, '')
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
+      .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
       .replace(/ \(or pass "retry": true\)/, ''),
   );
@@ -263,15 +263,13 @@ export function resultRows(result = {}) {
   const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
   if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
   for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
+  // Each {id, archive_id, archive_username, username}: a different username
+  // means the archived one was taken here.
   const created = result.users_created;
-  if (Array.isArray(created)) {
-    // Each: the archived username and the one it got here (a free one when it was taken).
-    const detail = created.map((u) => {
-      const from = u.archive_username ?? u.requested ?? u.username;
-      return u.username && from !== u.username ? `${from} → ${u.username} (renamed: ${from} is taken here)` : (u.username ?? from);
-    });
+  if (created) {
+    const detail = created.map((u) => (u.username !== u.archive_username ? `${u.archive_username} → ${u.username} (renamed: ${u.archive_username} is taken here)` : u.username));
     rows.push({ label: 'Accounts created', value: formatCount(created.length), ...(detail.length ? { detail } : {}) });
-  } else if (created != null) rows.push({ label: 'Accounts created', value: formatCount(created) });
+  }
   if (result.ids_regenerated != null) {
     rows.push({ label: 'Ids regenerated', value: formatCount(result.ids_regenerated), ...(result.ids_regenerated ? { hint: 'records whose ids already existed here got new ones' } : {}) });
   }
