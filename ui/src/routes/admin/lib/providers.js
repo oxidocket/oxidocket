@@ -153,6 +153,22 @@ export function rememberTest(tests, p, result, storage = local()) {
   return next;
 }
 
+/**
+ * After a change that doesn't touch what a test checks (turning it on or
+ * off): keep `before`'s current result for `after`, the new version.
+ */
+export function carryTest(tests, before, after, storage = local()) {
+  const t = lastTest(tests, before);
+  if (!t || before.id !== after.id) return tests;
+  const next = { ...tests, [after.id]: { ...t, version: after.updated_at } };
+  try {
+    storage?.setItem(TESTS, JSON.stringify(next));
+  } catch {
+    /* storage blocked: kept for this visit */
+  }
+  return next;
+}
+
 /** The last result for `p`, or null if none or it was for an older version. */
 export function lastTest(tests, p) {
   const t = tests?.[p.id];

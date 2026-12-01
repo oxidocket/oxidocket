@@ -22,7 +22,7 @@
   import ImpactNote from './parts/ImpactNote.svelte';
   import TestNote from './parts/TestNote.svelte';
   import EndpointUrls from './parts/EndpointUrls.svelte';
-  import { enableWarning, lastTest as lastTestOf, readTests, rememberTest, runTest } from './lib/providers.js';
+  import { carryTest, enableWarning, lastTest as lastTestOf, readTests, rememberTest, runTest } from './lib/providers.js';
 
   /** @type {{ features: { authProviders: boolean, authSettings?: boolean, providerImpact?: boolean } }} */
   let { features } = $props();
@@ -103,6 +103,8 @@
     try {
       const updated = await api.patch(`/admin/auth-providers/${encodeURIComponent(p.id)}`, { enabled });
       providers = byPosition(providers.map((x) => (x.id === p.id ? updated : x)));
+      // Turning it on or off doesn't change what the test checked.
+      tests = carryTest(tests, p, updated);
       const n = updated.affected_users;
       toast.success(enabled ? `${p.name} is on` : `${p.name} is off${n ? `. ${plural(n, 'person', 'people')} can't sign in until it's back on` : ''}.`);
       return true;
@@ -234,7 +236,7 @@
               <IconButton icon="trash" label="Delete {p.name}" size="sm" onclick={() => ask(p, 'delete')} />
             </div>
           </div>
-          {#if t}<TestNote test={t} />{/if}
+          {#if t}<TestNote test={t} last onretest={busy === `${p.id}:test` ? null : () => test(p)} />{/if}
           <EndpointUrls kind={p.kind} urls={p} />
         </li>
       {/each}

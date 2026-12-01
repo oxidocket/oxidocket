@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR, secretReentry } from './providers.js';
+import { carryTest, enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR, secretReentry } from './providers.js';
 
 const oidc = {
   id: 'p1',
@@ -99,7 +99,19 @@ describe('test results', () => {
     expect(lastTest(tests, { ...p, updated_at: '2026-02-01T00:00:00Z' })).toBeNull();
   });
 
-  it('survives blocked storage', () => {
+it('keeps a failed result visible after the provider is turned on anyway', () => {
+  const storage = memory();
+  const tests = rememberTest({}, p, { ok: false, message: 'Couldn’t reach it.' }, storage);
+  const on = { ...p, enabled: true, updated_at: '2026-01-02T00:00:00Z' };
+  const carried = carryTest(tests, p, on, storage);
+  expect(lastTest(carried, on)).toMatchObject({ ok: false, message: 'Couldn’t reach it.', at: tests.p1.at });
+  expect(JSON.parse(storage.getItem('oxidocket.admin.providerTests')).p1.version).toBe(on.updated_at);
+  // Nothing current to carry: unchanged.
+  const stale = { ...p, updated_at: 'older' };
+  expect(carryTest(tests, stale, on, storage)).toBe(tests);
+});
+
+it('survives blocked storage', () => {
     const blocked = { getItem: () => { throw new Error('no'); }, setItem: () => { throw new Error('no'); } };
     expect(lastTest(rememberTest({}, p, { ok: true, message: 'ok' }, blocked), p).ok).toBe(true);
   });
