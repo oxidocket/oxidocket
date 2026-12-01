@@ -147,6 +147,7 @@ async fn list_users(
         .into_iter()
         .map(|u| u.visible_to(&user))
         .collect();
+    page.items = User::with_sign_in_methods(page.items, &state.db, &user).await?;
     Ok(Json(CountedPage::new(page, total)))
 }
 
@@ -161,9 +162,9 @@ async fn get_user(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<User>> {
-    Ok(Json(
-        users::get_by_key(&state.db, &key).await?.visible_to(&user),
-    ))
+    let found = users::get_by_key(&state.db, &key).await?.visible_to(&user);
+    let mut one = User::with_sign_in_methods(vec![found], &state.db, &user).await?;
+    Ok(Json(one.remove(0)))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
