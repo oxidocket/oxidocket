@@ -15,7 +15,7 @@
   import { api, ApiError } from '../../../lib/api.js';
   import { focusFirstInvalid, submitOnModEnter } from '../../../lib/forms.js';
   import { toast } from '../../../state/toasts.svelte.js';
-  import { enableWarning, fieldsFor, MAPPING_FIELDS, providerBody, providerForm, runTest, SECRET_FOR, SECRET_LABELS } from '../lib/providers.js';
+  import { enableWarning, fieldsFor, MAPPING_FIELDS, providerBody, providerForm, runTest, SECRET_FOR, SECRET_LABELS, secretReentry } from '../lib/providers.js';
   import { sentence, SOURCE_LABELS } from '../lib/users.js';
   import { criticalChanges, impactVerdict, linkedNote } from '../lib/signin.js';
   import ImpactNote from './ImpactNote.svelte';
@@ -95,6 +95,9 @@
     e?.preventDefault();
     const body = bodyOf();
     if (!create && !review) {
+      // Ask for a secret the server will demand before any review step.
+      const reentry = secretReentry(current, body);
+      if (reentry) return showFieldErrors(reentry);
       const disabling = current.enabled && !body.enabled;
       const changed = criticalChanges(current, body);
       // Only matters while people sign in through it; a provider that is off
@@ -119,7 +122,17 @@
     await commitSave(body);
   }
 
-  async function commitSave(body) {
+function showFieldErrors(fieldErrors) {
+  errors = fieldErrors;
+  if (Object.keys(errors).some((k) => k.startsWith('config.') && fieldsFor(form.kind).find((s) => `config.${s.key}` === k)?.advanced)) advanced = true;
+  // e.g. "must be re-entered because Client ID changed": show the secret's input.
+  for (const name of Object.keys(form.secrets)) if (errors[`secrets.${name}`] && form.secrets[name].mode !== 'replace') form.secrets[name].mode = 'replace';
+  review = null;
+  // After the secret's input renders.
+  queueMicrotask(() => focusFirstInvalid(formEl));
+}
+
+async function commitSave(body) {
     busy = true;
     errors = {};
     refusal = '';
@@ -142,12 +155,7 @@
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 422 && Object.keys(err.fieldErrors).length) {
-        errors = err.fieldErrors;
-        if (Object.keys(errors).some((k) => k.startsWith('config.') && fieldsFor(form.kind).find((s) => `config.${s.key}` === k)?.advanced)) advanced = true;
-        // e.g. "must be re-entered because Client ID changed": show the secret's input.
-        for (const name of Object.keys(form.secrets)) if (errors[`secrets.${name}`] && form.secrets[name].mode !== 'replace') form.secrets[name].mode = 'replace';
-        review = null;
-        focusFirstInvalid(formEl);
+        showFieldErrors(err.fieldErrors);
       } else {
         refusal = sentence(err.message);
         review = null;

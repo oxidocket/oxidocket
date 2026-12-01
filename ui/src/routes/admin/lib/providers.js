@@ -171,3 +171,22 @@ export function enableWarning(test) {
   if (!test.ok) return 'Its last test failed, so people may not be able to sign in with it.';
   return null;
 }
+
+// Settings that decide where a stored secret is sent (mirrors the server's
+// rule): changing one requires typing the secret again.
+const SECRET_DESTINATION = { ldap: ['url', 'starttls', 'ca_certificate', 'bind_dn'], oidc: ['issuer_url', 'client_id'], saml: ['idp_entity_id', 'idp_sso_url'] };
+const SHORT_LABELS = { starttls: 'StartTLS' };
+const same = (a, b) => String(a ?? '').trim() === String(b ?? '').trim();
+
+/**
+ * The server's "must be re-entered" field error for an edit body, checked
+ * before saving so a review step isn't followed by a 422. Null if fine.
+ */
+export function secretReentry(provider, body) {
+  const name = SECRET_FOR[provider?.kind];
+  if (!name || !provider.secrets_set?.includes(name) || (body.secrets && name in body.secrets)) return null;
+  const changed = SECRET_DESTINATION[provider.kind].filter((k) => !same(provider.config?.[k] ?? (k === 'starttls' ? false : ''), body.config?.[k] ?? (k === 'starttls' ? false : '')));
+  if (!changed.length) return null;
+  const labels = changed.map((k) => SHORT_LABELS[k] ?? fieldsFor(provider.kind).find((s) => s.key === k)?.label ?? k);
+  return { [`secrets.${name}`]: [`must be re-entered because ${labels.join(', ')} changed`] };
+}

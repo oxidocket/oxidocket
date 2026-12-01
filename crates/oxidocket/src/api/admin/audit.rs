@@ -4,7 +4,7 @@
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Query, State},
+    extract::State,
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use super::admin_entry;
 use crate::{
-    api::pagination::{Page, PageParams},
+    api::{
+        body::QueryParams,
+        pagination::{Page, PageParams},
+    },
     audit,
     auth::AdminUser,
     error::{ApiError, ApiResult, Problem},
@@ -312,8 +315,8 @@ fn summarize(s: &Summary<'_>) -> String {
 async fn list_audit(
     State(state): State<AppState>,
     _admin: AdminUser,
-    Query(filter): Query<AuditFilter>,
-    Query(page): Query<PageParams>,
+    QueryParams(filter): QueryParams<AuditFilter>,
+    QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<AuditEntry>>> {
     let filter = filter.resolve(&state.db).await?;
     let rows = fetch(
@@ -420,8 +423,8 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
 async fn export_audit(
     State(state): State<AppState>,
     admin: AdminUser,
-    Query(filter): Query<AuditFilter>,
-    Query(params): Query<ExportParams>,
+    QueryParams(filter): QueryParams<AuditFilter>,
+    QueryParams(params): QueryParams<ExportParams>,
 ) -> ApiResult<Response> {
     let format = params.format.unwrap_or_default();
     let filter = filter.resolve(&state.db).await?;

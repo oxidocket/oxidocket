@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR } from './providers.js';
+import { enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR, secretReentry } from './providers.js';
 
 const oidc = {
   id: 'p1',
@@ -108,5 +108,19 @@ describe('test results', () => {
     expect(enableWarning(null)).toMatch(/hasn’t been tested/);
     expect(enableWarning({ ok: false, message: 'Couldn’t reach it.' })).toBe('Its last test failed, so people may not be able to sign in with it.');
     expect(enableWarning({ ok: true, message: 'fine' })).toBeNull();
+  });
+});
+
+describe('secretReentry', () => {
+  it('asks for the secret again when its destination changes', () => {
+    const f = providerForm(oidc);
+    expect(secretReentry(oidc, providerBody(f, { create: false, base: oidc.config }))).toBeNull();
+    f.config.issuer_url = 'https://evil.example/realms/acme';
+    const body = providerBody(f, { create: false, base: oidc.config });
+    expect(secretReentry(oidc, body)).toEqual({ 'secrets.client_secret': ['must be re-entered because Issuer URL changed'] });
+    // Typed again, or nothing stored: fine.
+    f.secrets.client_secret = { mode: 'replace', value: 's' };
+    expect(secretReentry(oidc, providerBody(f, { create: false, base: oidc.config }))).toBeNull();
+    expect(secretReentry({ ...oidc, secrets_set: [] }, body)).toBeNull();
   });
 });

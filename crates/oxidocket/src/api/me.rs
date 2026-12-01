@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::{
     auth::{ClientInfo, limiter},
+    body::JsonBody,
     pagination::{Page, PageParams},
 };
 use crate::{
@@ -453,7 +454,7 @@ async fn list_tokens(
 async fn create_token(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(req): Json<CreateToken>,
+    JsonBody(req): JsonBody<CreateToken>,
 ) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
     require_session(&user)?;
     let name = req.name.trim().to_owned();
