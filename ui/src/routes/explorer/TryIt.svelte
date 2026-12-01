@@ -48,7 +48,7 @@
   const headers = $derived(Object.fromEntries(headerParams.map((p) => [p.name, (values[p.name] ?? '').trim()]).filter(([, v]) => v)));
   const missing = $derived(pathParams.filter((p) => !values[p.name]?.trim()).map((p) => p.name));
   const destructive = $derived(op.method === 'DELETE');
-  const curl = $derived(curlFor({ method: op.method, url: `${location.origin}${BASE}${url}`, body: bodySchema ? body : '' }));
+  const curl = $derived(curlFor({ method: op.method, url: `${location.origin}${BASE}${url}`, body: bodySchema ? body : '', headers }));
 
   async function send() {
     bodyError = '';

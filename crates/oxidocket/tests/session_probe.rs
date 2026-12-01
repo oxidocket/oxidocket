@@ -69,6 +69,42 @@ async fn api_tokens_work_and_bad_tokens_are_still_rejected(pool: PgPool) {
     bad.assert_status(401);
 }
 
+/// Generated example bodies (the API explorer's Try it) must be valid as sent:
+/// token scopes are an enum, saved filters get real OQL.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn request_schemas_document_valid_values(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let doc = app.get("/api/v1/openapi.json").send().await.json;
+    let schemas = &doc["components"]["schemas"];
+    let scopes = &schemas["CreateToken"]["properties"]["scopes"];
+    let items = &scopes["items"];
+    let scope_enum = if items.get("$ref").is_some() {
+        &schemas["TokenScope"]["enum"]
+    } else {
+        &items["enum"]
+    };
+    assert_eq!(*scope_enum, serde_json::json!(["read", "write", "admin"]));
+
+    // The documented examples work when sent.
+    let ada = app.user("ada").await;
+    let cookie = app.session(&ada).await;
+    let token = app
+        .post("/api/v1/me/tokens")
+        .session(&cookie)
+        .json(serde_json::json!({ "name": "CI pipeline", "scopes": scopes["example"] }))
+        .send()
+        .await;
+    token.assert_status(201);
+    let oql = &schemas["NewFilter"]["properties"]["oql"]["example"];
+    let filter = app
+        .post("/api/v1/filters")
+        .session(&cookie)
+        .json(serde_json::json!({ "name": "Mine", "oql": oql }))
+        .send()
+        .await;
+    filter.assert_status(201);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_probe_is_documented_as_public(pool: PgPool) {
     let app = TestApp::new(pool);

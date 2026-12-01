@@ -800,7 +800,8 @@ pub struct UrlsParams {
     responses(
         (status = 200, body = sso::EndpointUrls), (status = 401, body = Problem),
         (status = 403, body = Problem)
-    )
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn preview_urls(
     State(state): State<AppState>,

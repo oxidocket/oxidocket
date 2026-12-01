@@ -406,10 +406,21 @@ pub struct CreatedToken {
     pub info: TokenInfo,
 }
 
+/// A token scope, for the API description (requests carry plain strings).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenScope {
+    Read,
+    Write,
+    Admin,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateToken {
+    #[schema(example = "CI pipeline")]
     pub name: String,
     /// Any of `read`, `write`, `admin`. `admin` requires an administrator.
+    #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }

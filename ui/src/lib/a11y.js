@@ -29,7 +29,7 @@ export function dialogFocusTarget(panel) {
   // A destructive dialog: focus something to type into, or the safe button.
   // Never a radio or checkbox, whose Enter submits the form (and its danger
   // action) as surely as a button would.
-  if (panel.querySelector('button.danger:not([disabled])')) {
+  if (panel.querySelector('button.danger')) {
     const text = visible(TEXT_FIELD)[0];
     if (text) return text;
     const safe = visible('footer button:not([disabled])').find((b) => !b.classList.contains('danger'));

@@ -119,7 +119,7 @@
 <style>
   .dialog {
     --w: 520px;
-    width: min(var(--w), calc(100vw - 32px));
+    width: min(var(--w), calc(100% - 32px));
     max-height: min(86vh, 820px);
     padding: 0;
     border: 0;
@@ -191,9 +191,11 @@
     min-width: 0;
   }
   /* Side sheet: full height on the right, sliding in. */
+  /* 100% of the viewport *without* its scrollbar (a modal's containing block);
+     100vw includes classic scrollbars and clipped the sheet's edge. */
   .side {
-    width: min(var(--w), 100vw);
-    max-width: 100vw;
+    width: min(var(--w), 100%);
+    max-width: 100%;
     height: 100dvh;
     max-height: 100dvh;
     margin: 0 0 0 auto;

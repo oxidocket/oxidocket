@@ -192,6 +192,18 @@ describe('objectProps', () => {
     expect(props.find((p) => p.name === 'visibility').required).toBe(false);
     expect(props.at(-1)).toMatchObject({ name: 'extra', required: true });
   });
+  it('merges allOf parts by name: one entry per property, the later part wins, required combined', () => {
+    // Like ColumnView = allOf[ColumnStats, {...}] with `id` in both parts.
+    const props = objectProps(doc, {
+      allOf: [
+        { type: 'object', required: ['id'], properties: { id: { type: 'string' }, count: { type: 'integer' } } },
+        { type: 'object', required: ['name'], properties: { id: { type: 'string', format: 'uuid' }, name: { type: 'string' } } },
+      ],
+    });
+    expect(props.map((p) => p.name)).toEqual(['id', 'count', 'name']);
+    expect(props[0]).toEqual({ name: 'id', schema: { type: 'string', format: 'uuid' }, required: true });
+    expect(props.find((p) => p.name === 'name').required).toBe(true);
+  });
   it('returns null for non-objects', () => {
     expect(objectProps(doc, { type: 'string' })).toBeNull();
   });
@@ -244,6 +256,11 @@ describe('curlFor', () => {
     expect(cmd).toContain("curl -X POST 'https://odk.test/api/v1/projects'");
     expect(cmd).toContain('-H "Authorization: Bearer $OXIDOCKET_TOKEN"');
     expect(cmd).toContain("--data '{\"key\":\"O'\\''X\"}'");
+  });
+  it('includes header parameters, safely quoted', () => {
+    const cmd = curlFor({ method: 'PATCH', url: 'https://x/a', body: '{}', headers: { 'If-Match': '"7"', 'X-Note': "it's" } });
+    expect(cmd).toContain(`-H 'If-Match: "7"'`);
+    expect(cmd).toContain(`-H 'X-Note: it'\\''s'`);
   });
   it('omits the method flag and body for GET', () => {
     expect(curlFor({ method: 'GET', url: 'https://x/a' })).not.toMatch(/-X|--data/);

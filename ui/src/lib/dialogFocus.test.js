@@ -45,6 +45,10 @@ describe('dialogFocusTarget', () => {
     expect(label(dialogFocusTarget(signOut))).toBe('Cancel');
   });
 
+  it('a disabled danger button still makes it a destructive dialog (Delete status, Delete type)', () => {
+    const p = panel('<label><input type="radio" name="to" value="a"> Move issues to Backlog</label>', '<button class="btn ghost">Cancel</button><button class="btn danger" disabled>Delete status</button>');
+    expect(label(dialogFocusTarget(p))).toBe('Cancel');
+  });
   it('a destructive dialog with text to type focuses the text field', () => {
     const p = panel('<input type="checkbox" name="x"><input type="text" name="confirm">', '<button class="btn ghost">Cancel</button><button class="btn danger">Delete project</button>');
     expect(label(dialogFocusTarget(p))).toBe('confirm');

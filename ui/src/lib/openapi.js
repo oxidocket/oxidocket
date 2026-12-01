@@ -206,8 +206,15 @@ export function objectProps(doc, schema, seen = new Set()) {
     return objectProps(doc, resolve(doc, schema), new Set(seen).add(schema.$ref));
   }
   if (schema.allOf) {
-    const parts = schema.allOf.map((s) => objectProps(doc, s, seen) ?? []);
-    return parts.flat();
+    // Parts can repeat a property (ColumnView = allOf[ColumnStats, {...}], both
+    // with `id`): one entry per name, the later part's schema, required if any
+    // part requires it. Order of first appearance is kept.
+    const byName = new Map();
+    for (const p of schema.allOf.flatMap((s) => objectProps(doc, s, seen) ?? [])) {
+      const prev = byName.get(p.name);
+      byName.set(p.name, { ...p, required: p.required || !!prev?.required });
+    }
+    return [...byName.values()];
   }
   if (!schema.properties) return null;
   const required = new Set(schema.required ?? []);
@@ -223,8 +230,9 @@ export function fillPath(path, pathParams = {}, query = {}) {
 
 const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
-export function curlFor({ method, url, body }) {
+export function curlFor({ method, url, body, headers = {} }) {
   const lines = [`curl${method === 'GET' ? '' : ` -X ${method}`} ${shellQuote(url)}`, '-H "Authorization: Bearer $OXIDOCKET_TOKEN"'];
+  for (const [name, value] of Object.entries(headers)) lines.push(`-H ${shellQuote(`${name}: ${value}`)}`);
   if (body && method !== 'GET') lines.push("-H 'Content-Type: application/json'", `--data ${shellQuote(body)}`);
   return lines.join(' \\\n  ');
 }
