@@ -256,8 +256,16 @@ and a Group list mapper `groups` with full path off.
   the public state, so logins in parallel tabs do not interfere, and the
   cookie is cleared after use. Over https the cookie is named
   `__Host-oxidocket_sso_<tag>` (Secure, `Path=/`, no `Domain`), which
-  neither a sibling subdomain nor a network attacker can set. Over plain
-  http (development only) it is scoped to `Path=/api/v1/auth`.
+  neither a sibling subdomain nor a network attacker can set. `__Host-`
+  requires `Path=/`, so these cookies travel with every request to the
+  origin; to keep that bounded, starting a login removes the oldest flow
+  cookies beyond four per browser (a fifth parallel login in another tab
+  invalidates the oldest one). Over plain http (development only) the
+  cookie is scoped to `Path=/api/v1/auth`.
+* **OIDC state is single-use.** After a successful token exchange the
+  state's hash is recorded (`oidc_used_states`, kept for 10 minutes), so a
+  replayed callback fails (`login_expired`) even with an IdP that redeems
+  an authorization code twice.
   *Residual risk:* an attacker who can write cookies into the victim's
   browser for our origin (a cookie-injection bug on the same host, or plain
   http on a hostile network) could plant their own flow cookie and make the
@@ -266,14 +274,20 @@ and a Group list mapper `groups` with full path off.
   auto-submitted, *cross-site* POST. Browsers do not send `SameSite=Lax`
   cookies on it, so the ACS cannot see the binding cookie. The ACS
   therefore derives the AuthnRequest ID it must see in `InResponseTo` from
-  the RelayState itself (`HMAC(instance key, RelayState)`; the RelayState
-  carries its own expiry and stays under SAML's 80-byte limit), verifies the
+  the RelayState itself (`HMAC(instance key, provider id + RelayState)`;
+  the RelayState carries its own expiry and stays under SAML's 80-byte
+  limit; RelayStates from before this binding, without the `2.` prefix,
+  are accepted until their embedded 10-minute expiry), verifies the
   assertion, records the user under a one-time ticket (valid for 2
   minutes), and answers
   `303 See Other` to `/api/v1/auth/sso/complete?ticket=…&b=<tag>`. That top-level
-  GET *does* carry the Lax cookie, which must hold the same RelayState. The
-  binding is checked there before the
-  session cookie is set, followed by a 303 into the UI. No cookie is ever
+  GET *does* carry the Lax cookie, which must hold the same RelayState.
+  It shows a small **"Continue as <name>?"** page naming the account the
+  IdP signed in (looking does not use the ticket up). Only its same-origin
+  form POST (the Origin is checked and the Lax cookie must be present)
+  redeems the ticket and sets the session cookie, followed by a 303 into
+  the UI. So nobody is signed in silently as an account they did not
+  expect, for example by a leaked AuthnRequest or a planted flow cookie. No cookie is ever
   set on the cross-site POST response, and the session cookie stays
   `SameSite=Lax`. This works on plain http, too (no `SameSite=None` needed).
 * **CSP `form-action 'self'`.** Logins start with a GET navigation (a link),
@@ -318,6 +332,11 @@ and run:
   Verified: the crate builds in `rust:1-slim-trixie` (arm64, libxmlsec1 1.2.41) and
   the SAML unit tests (valid, unsigned, tampered, foreign key, SHA-1, wrapping,
   audience, destination, time) pass there as well as on macOS (libxmlsec1 1.3.13).
+  The release image (`deploy/Containerfile`) installs these packages; it is
+  about 127 MB. Verified by building it with podman and running it read-only
+  as an arbitrary UID: SAML metadata is served, and an unsigned response
+  posted to the ACS is rejected by libxmlsec1 ("must be signed"). The SSO
+  unit tests also pass inside the build stage.
 * **macOS:** `brew install libxmlsec1`. `.cargo/config.toml` puts
   Homebrew's libxml2 first on the macOS link path. Without that, the binary
   links the SDK's older `/usr/lib/libxml2` next to the Homebrew one that

@@ -610,7 +610,8 @@ async fn start_saml(app: &TestApp, s: &Saml, return_to: &str) -> Browser {
         .map(|c| c.split(';').next().unwrap().to_owned())
         .unwrap();
     // No server-side state: the request ID is derived from the RelayState.
-    let request_id = oxidocket::sso::flow::saml_request_id(&app.state.config, &relay).unwrap();
+    let request_id =
+        oxidocket::sso::flow::saml_request_id(&app.state.config, s.id, &relay).unwrap();
     Browser {
         cookie,
         relay,
@@ -667,10 +668,96 @@ async fn saml_login(
         res.header("set-cookie").is_none(),
         "no session from the cross-site POST"
     );
-    let res = app.get(&location).header("cookie", &b.cookie).send().await;
+    let res = complete_login(app, &location, &b.cookie).await;
     res.assert_status(303);
     assert_eq!(res.header("location"), Some("/projects"));
     Ok(cookie_value(&res, "oxidocket_session").expect("session cookie"))
+}
+
+/// The form body the confirmation page posts for a `…/complete?ticket=&b=` URL.
+fn complete_form(location: &str) -> String {
+    let url = url::Url::parse(&format!("http://x{location}")).unwrap();
+    let get = |k: &str| {
+        url.query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap()
+    };
+    form_pairs(&[("ticket", &get("ticket")), ("b", &get("b"))])
+}
+
+fn form_pairs(pairs: &[(&str, &str)]) -> String {
+    let mut f = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        f.append_pair(k, v);
+    }
+    f.finish()
+}
+
+/// The browser's last two SAML steps: the "Continue as …?" page (GET), then
+/// its same-origin form (POST). Returns the GET response if it did not show
+/// the page (an error redirect), else the POST response.
+async fn complete_login(app: &TestApp, location: &str, cookie: &str) -> TestResponse {
+    let page = app.get(location).header("cookie", cookie).send().await;
+    if page.status != 200 {
+        return page;
+    }
+    assert!(page.text().contains("Continue as"));
+    assert_eq!(
+        page.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    app.post("/api/v1/auth/sso/complete")
+        .header("cookie", cookie)
+        .header("origin", PUBLIC)
+        .body("application/x-www-form-urlencoded", complete_form(location))
+        .send()
+        .await
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saml_login_asks_before_signing_in(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let b = start_saml(&app, &s, "/p").await;
+    let attrs = &[
+        ("email", "x@example.org"),
+        ("displayName", "Mallory O'Brien"),
+    ];
+    let res = post_acs(&app, &s, &b, &signed(&s, &b, "mallory", attrs)).await;
+    let location = res.header("location").unwrap().to_owned();
+    assert!(
+        location.starts_with("/api/v1/auth/sso/complete"),
+        "{location}"
+    );
+    // The page names the account (escaped) and signs nobody in; it can be
+    // reloaded because looking does not use the ticket up.
+    for _ in 0..2 {
+        let page = app.get(&location).header("cookie", &b.cookie).send().await;
+        page.assert_status(200);
+        assert!(page.text().contains("Continue as Mallory O&#39;Brien?"));
+        assert!(page.text().contains("Test IdP"));
+        assert!(cookie_value(&page, "oxidocket_session").is_none());
+        assert_eq!(page.header("cache-control"), Some("no-store"));
+    }
+    // A cross-origin POST (an attacker page auto-submitting the form) is refused.
+    let res = app
+        .post("/api/v1/auth/sso/complete")
+        .header("cookie", &b.cookie)
+        .header("origin", "https://evil.example")
+        .body(
+            "application/x-www-form-urlencoded",
+            complete_form(&location),
+        )
+        .send()
+        .await;
+    res.assert_status(403);
+    // The deliberate click signs in.
+    let res = complete_login(&app, &location, &b.cookie).await;
+    res.assert_status(303);
+    assert_eq!(res.header("location"), Some("/p"));
+    assert!(cookie_value(&res, "oxidocket_session").is_some());
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -746,8 +833,20 @@ async fn saml_ticket_only_works_in_the_starting_browser(pool: PgPool) {
         Some("/login?sso_error=login_wrong_browser")
     );
     assert!(cookie_value(&res, "oxidocket_session").is_none());
-    // And the ticket is gone afterwards.
-    let res = app.get(&location).header("cookie", &b.cookie).send().await;
+    // Looking is free, but a POST from the wrong browser burns the ticket.
+    let res = app
+        .post("/api/v1/auth/sso/complete")
+        .body(
+            "application/x-www-form-urlencoded",
+            complete_form(&location),
+        )
+        .send()
+        .await;
+    assert_eq!(
+        res.header("location"),
+        Some("/login?sso_error=login_wrong_browser")
+    );
+    let res = complete_login(&app, &location, &b.cookie).await;
     assert_eq!(
         res.header("location"),
         Some("/login?sso_error=login_expired")
@@ -978,11 +1077,7 @@ async fn saml_metadata_and_open_redirect_protection(pool: PgPool) {
     for evil in ["https://evil.example/", "//evil.example", r"/\evil.example"] {
         let b = start_saml(&app, &s, &urlencode(evil)).await;
         let res = post_acs(&app, &s, &b, &signed(&s, &b, "alice", ALICE)).await;
-        let res = app
-            .get(res.header("location").unwrap())
-            .header("cookie", &b.cookie)
-            .send()
-            .await;
+        let res = complete_login(&app, res.header("location").unwrap(), &b.cookie).await;
         assert_eq!(res.header("location"), Some("/"), "{evil}");
     }
 }
@@ -1230,11 +1325,8 @@ async fn planted_binding_cookies_are_never_adopted(pool: PgPool) {
     assert_ne!(a.cookie.split('=').next(), b.cookie.split('=').next());
     for (browser, dest) in [(&a, "/a"), (&b, "/b")] {
         let res = post_acs(&app, &s, browser, &signed(&s, browser, "alice", ALICE)).await;
-        let res = app
-            .get(res.header("location").unwrap())
-            .header("cookie", &format!("{}; {}", a.cookie, b.cookie))
-            .send()
-            .await;
+        let both = format!("{}; {}", a.cookie, b.cookie);
+        let res = complete_login(&app, res.header("location").unwrap(), &both).await;
         assert_eq!(res.header("location"), Some(dest));
         assert!(cookie_value(&res, "oxidocket_session").is_some());
     }
