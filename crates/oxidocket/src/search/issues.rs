@@ -127,6 +127,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     let text = scope.sql(&statement(
         &plan,
         &visible,
+        scope.restricted,
         after.as_deref(),
         &mut sql,
         limit,
@@ -163,10 +164,11 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
 }
 
 /// The SQL text of a search page (`limit + 1` rows, to detect more), given
-/// the authorization predicate. Public so tests can `EXPLAIN` exactly what runs.
+/// the authorization predicate (see [`guard::visible_first`]). Public so tests can `EXPLAIN` exactly what runs.
 pub fn statement(
     plan: &Plan,
     visible: &str,
+    restricted: bool,
     after: Option<&str>,
     sql: &mut Sql,
     limit: u32,
@@ -177,12 +179,12 @@ pub fn statement(
     let after = after.unwrap_or("true");
     let order = keyset::order_by(&plan.order);
     let limit = sql.bind(Param::Int(i64::from(limit) + 1));
+    let filter = sql.resolve(filter);
     let from = from_clause(&format!("{select} {filter} {after}"));
+    let filter = guard::visible_first(visible, &format!("({filter}) AND {after}"), restricted);
     format!(
         "SELECT i.id{comma}{select} {from}
-          WHERE {visible}
-            AND ({filter})
-            AND {after}
+          WHERE {filter}
           ORDER BY {order}
           LIMIT {limit}"
     )

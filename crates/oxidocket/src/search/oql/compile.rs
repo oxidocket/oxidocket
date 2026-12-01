@@ -64,7 +64,13 @@ impl Param {
 #[derive(Debug, Clone)]
 pub struct Sql {
     pub params: Vec<Param>,
+    /// The placeholder of the visible project ids, once bound ([`Sql::visible`]).
+    pub visible_projects: Option<String>,
 }
+
+/// Stands for the visible project ids in compiled SQL until they are bound
+/// ([`Sql::resolve`]); it never comes from user input.
+pub const VISIBLE_PROJECTS: &str = "{{visible_projects}}";
 
 /// The placeholder of the caller's id.
 pub const USER: &str = "$1::uuid";
@@ -73,6 +79,7 @@ impl Sql {
     pub fn new(user_id: Uuid) -> Self {
         Self {
             params: vec![Param::Uuid(user_id)],
+            visible_projects: None,
         }
     }
 
@@ -94,9 +101,17 @@ impl Sql {
 
     /// Authorization: the issue `i` is in one of these (visible) projects.
     pub fn visible(&mut self, projects: Vec<Uuid>) -> String {
-        format!(
-            "i.project_id = ANY({})",
-            self.bind(Param::UuidArray(projects))
+        let ids = self.bind(Param::UuidArray(projects));
+        self.visible_projects = Some(ids.clone());
+        format!("i.project_id = ANY({ids})")
+    }
+
+    /// Replace [`VISIBLE_PROJECTS`] in compiled SQL by the bound ids (an
+    /// empty list if none were bound).
+    pub fn resolve(&self, text: &str) -> String {
+        text.replace(
+            VISIBLE_PROJECTS,
+            self.visible_projects.as_deref().unwrap_or("'{}'::uuid[]"),
         )
     }
 }
@@ -409,8 +424,13 @@ impl Compiler<'_> {
                     value_error(v, "give some words to search for")
                         .hint("e.g. comment ~ \"needs review\"")
                 })?;
+                // Comments are only ever compared for issues of visible
+                // projects, also when Postgres runs this as one hashed
+                // subquery over all comments (see `guard::visible_first`).
                 Ok(format!(
-                    "EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND {words})"
+                    "EXISTS (SELECT 1 FROM comments c JOIN issues ci ON ci.id = c.issue_id
+                       WHERE c.issue_id = i.id AND ci.project_id = ANY({VISIBLE_PROJECTS})
+                         AND CASE WHEN ci.project_id = ANY({VISIBLE_PROJECTS}) THEN {words} ELSE false END)"
                 ))
             }
             Kind::Project => self.named(
@@ -1203,7 +1223,13 @@ mod tests {
         assert!(e.message.contains("offset like -1w"), "{e:?}");
         assert_eq!(e.hint.as_deref(), Some("e.g. startOfWeek(-1w)"));
         let (sql, _) = sql_of("comment ~ \"needs review\"");
-        assert!(sql.starts_with("EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND"));
+        assert!(
+            sql.starts_with("EXISTS (SELECT 1 FROM comments c JOIN issues ci"),
+            "{sql}"
+        );
+        // Comment text is only compared once the issue is known to be visible.
+        let case = sql.find("CASE WHEN ci.project_id = ANY(").expect("guard");
+        assert!(case < sql.find("ILIKE").expect("match"), "{sql}");
     }
 
     #[test]

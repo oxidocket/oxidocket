@@ -98,7 +98,8 @@ struct Labelled {
 }
 
 /// Values of a field containing `prefix` from the `visible` projects, those
-/// starting with it first. Parameters: `$1` caller, `$2` anywhere pattern,
+/// starting with it first; values are only ever compared for rows of visible
+/// projects (see [`guard::visible_first`]). Parameters: `$1` caller, `$2` anywhere pattern,
 /// `$3` prefix pattern, `$4` limit, `$5` visible project ids.
 async fn values(
     conn: &mut PgConnection,
@@ -110,20 +111,23 @@ async fn values(
     let sql: &'static str = match source {
         ValueSource::Projects => {
             "SELECT p.key AS label, p.name AS detail FROM projects p
-              WHERE p.id = ANY($5) AND (p.key ILIKE $2 OR p.name ILIKE $2)
+              WHERE p.id = ANY($5)
+                AND CASE WHEN p.id = ANY($5) THEN p.key ILIKE $2 OR p.name ILIKE $2 ELSE false END
               ORDER BY (p.key ILIKE $3 OR p.name ILIKE $3) DESC, p.is_archived, p.key LIMIT $4"
         }
         ValueSource::Statuses => {
             "SELECT min(s.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
                FROM statuses s JOIN projects p ON p.id = s.project_id
-              WHERE p.id = ANY($5) AND s.name ILIKE $2
+              WHERE s.project_id = ANY($5)
+                AND CASE WHEN s.project_id = ANY($5) THEN s.name ILIKE $2 ELSE false END
               GROUP BY lower(s.name)
               ORDER BY bool_or(s.name ILIKE $3) DESC, min(s.position), 1 LIMIT $4"
         }
         ValueSource::Types => {
             "SELECT min(t.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
                FROM issue_types t JOIN projects p ON p.id = t.project_id
-              WHERE p.id = ANY($5) AND t.name ILIKE $2
+              WHERE t.project_id = ANY($5)
+                AND CASE WHEN t.project_id = ANY($5) THEN t.name ILIKE $2 ELSE false END
               GROUP BY lower(t.name)
               ORDER BY bool_or(t.name ILIKE $3) DESC, min(t.position), 1 LIMIT $4"
         }
@@ -137,14 +141,17 @@ async fn values(
             "SELECT l.v AS label,
                     CASE count(*) WHEN 1 THEN '1 issue' ELSE count(*) || ' issues' END AS detail
                FROM issues i CROSS JOIN LATERAL unnest(i.labels) AS l(v)
-              WHERE i.project_id = ANY($5) AND l.v ILIKE $2
+              WHERE i.project_id = ANY($5)
+                AND CASE WHEN i.project_id = ANY($5) THEN l.v ILIKE $2 ELSE false END
               GROUP BY l.v
               ORDER BY bool_or(l.v ILIKE $3) DESC, count(*) DESC, l.v LIMIT $4"
         }
         ValueSource::Issues => {
             "SELECT p.key || '-' || i.number AS label, i.summary AS detail
                FROM issues i JOIN projects p ON p.id = i.project_id
-              WHERE i.project_id = ANY($5) AND (p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2)
+              WHERE i.project_id = ANY($5)
+                AND CASE WHEN i.project_id = ANY($5)
+                         THEN p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2 ELSE false END
               ORDER BY (p.key || '-' || i.number ILIKE $3) DESC, i.updated_at DESC LIMIT $4"
         }
         ValueSource::Ext(sql) => sql,

@@ -224,18 +224,23 @@ multiply by N):
 A search only ever returns issues from projects you can see, and errors
 never depend on what exists. Timing is designed not to reveal what hidden
 projects contain either: for anyone who cannot see every project, searches
-run without the trigram indexes (whose cost depends on all issues' text)
-and with plans that do not depend on the searched values, and only visible
-issues' text is ever compared. Their statements are prepared separately from
+run without the trigram and label indexes (whose cost depends on all
+issues' content) and with plans that do not depend on the searched values,
+and every content condition (text, labels, comments, names) is evaluated
+only for issues of projects you can see: hidden issues are skipped by
+project before any of their content is looked at. Their statements are prepared separately from
 those of people who see everything, so a plan cached for an administrator
-is never reused for them. Measured on 50,000 issues, searching for a
-word that occurs 0 to 5000 times in a hidden project takes the same time to
-within noise, for `text ~`, `comment ~`, `label =`, `label ~`, quick search
-and autocomplete, also right after an administrator ran the same searches.
+is never reused for them. Measured on 50,000 issues (200 interleaved runs each, right after an
+administrator ran the same searches), searching for a word, comment word or
+label that occurs 5000 times in a hidden project and one that occurs nowhere
+give overlapping timing distributions (the middle halves overlap, and the
+medians differ by less than 0.3 ms) for `text ~`, `summary ~`, `comment ~`,
+`label =` and quick search; `label ~` and autocomplete (40 runs each) show
+the same within 0.3 ms.
 
-What remains observable is coarse: the total number of issues (hidden
-ones included) affects how long some searches take, as with any shared
-database. People who can see every project (administrators, members of
+What remains observable is coarse: the number of issues in hidden projects
+affects how long some searches take (their rows are visited and skipped),
+as with any shared database; their content does not. People who can see every project (administrators, members of
 every project) get index-accelerated text search; for everyone else,
 text searches over many issues are somewhat slower (tens of milliseconds
 at 50,000 issues).

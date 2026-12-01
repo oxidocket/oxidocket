@@ -16,14 +16,21 @@
 //! * The compiler's cost budget (`oql::compile::MAX_COST`) keeps the most
 //!   expensive accepted query well inside the timeout.
 //!
-//! **Confidentiality** ([`scope`]): the caller's visible projects are resolved
-//! first and every statement is restricted to them. For a caller who cannot
-//! see every project, the transaction also disables bitmap scans (so the
-//! table-wide trigram indexes, whose posting lists include hidden projects,
-//! are not used) and plans generically (so table-wide statistics about the
-//! searched values cannot change the plan). Matching then only ever
-//! evaluates text of visible issues; what remains observable is the number
-//! of issues in hidden projects, not their content (see `docs/oql.md`).
+//! **Confidentiality** ([`scope`], [`visible_first`]): the caller's visible
+//! projects are resolved first and every statement is restricted to them.
+//! For a caller who cannot see every project:
+//! * every content condition (text, labels, comments, names) is wrapped so
+//!   it is evaluated only for rows of visible projects (a CASE, which
+//!   Postgres does not reorder), so hidden text is never compared, not even
+//!   on the way to being filtered out;
+//! * bitmap scans are off, so the table-wide trigram and label indexes,
+//!   whose posting lists include hidden projects, are not used;
+//! * plans are generic, so table-wide statistics about the searched values
+//!   cannot change the plan, and the statements are prepared apart from
+//!   unrestricted callers' ([`SCOPED_MARKER`]), so no cached plan is shared.
+//!
+//! What remains observable is the number of issues in hidden projects
+//! (rows are still visited and discarded by project), not their content.
 
 use std::{
     collections::HashMap,
@@ -164,6 +171,21 @@ pub async fn timed(db: &PgPool) -> ApiResult<Transaction<'static, Postgres>> {
         .execute(&mut *tx)
         .await?;
     Ok(tx)
+}
+
+/// `visible AND predicate`, where for a restricted caller the predicate is
+/// only ever evaluated on rows of visible projects. Postgres orders the
+/// conditions of a WHERE clause as it likes (it evaluated `ILIKE` before
+/// `project_id = ANY(...)`, so matching ran on hidden rows and a common
+/// hidden word changed the timing through OR short-circuiting); it does not
+/// reorder the branches of a CASE. Unrestricted callers keep the plain form,
+/// which the trigram indexes can serve.
+pub fn visible_first(visible: &str, predicate: &str, restricted: bool) -> String {
+    if restricted {
+        format!("{visible} AND CASE WHEN {visible} THEN ({predicate}) ELSE false END")
+    } else {
+        format!("{visible} AND ({predicate})")
+    }
 }
 
 /// Marks statements run for a restricted caller. sqlx prepares and caches

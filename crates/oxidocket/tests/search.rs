@@ -1611,7 +1611,8 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
 
     // Quick search.
     let mut sql = Sql::new(member);
-    let text = issue_statement(&mut sql, visible.clone(), "invoice stale", 10).expect("statement");
+    let text =
+        issue_statement(&mut sql, visible.clone(), false, "invoice stale", 10).expect("statement");
     let p = plan(&app, &text, &sql.params).await;
     assert!(p.contains("issues_summary_trgm_idx"), "{p}");
 
@@ -1622,31 +1623,72 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
     };
     let (compiled, mut sql) =
         check("text ~ \"invoice stale\" ORDER BY updated DESC", &ctx).expect("oql");
-    let visible = sql.visible(visible);
-    let text = oxidocket::search::issues::statement(&compiled, &visible, None, &mut sql, 50);
+    let visible_sql = sql.visible(visible.clone());
+    let text =
+        oxidocket::search::issues::statement(&compiled, &visible_sql, false, None, &mut sql, 50);
     let p = plan(&app, &text, &sql.params).await;
     assert!(p.contains("issues_summary_trgm_idx"), "{p}");
 
     // That is how it runs for someone who sees every project. The member
     // cannot see EEE: their transaction keeps the table-wide trigram
-    // indexes (whose cost depends on hidden issues' text) out of the plan.
-    let mut tx = app.db().begin().await.expect("tx");
-    let scoped = oxidocket::search::guard::scope(&mut tx, member)
+    // indexes (whose cost depends on hidden issues' text) out of the plan,
+    // and every content condition is only evaluated on rows of visible
+    // projects (the CASE guard), so hidden text is never even compared.
+    for oql in [
+        "text ~ \"invoice stale\"",
+        "label = ui",
+        "summary ~ log ORDER BY summary DESC",
+        "comment ~ \"security review\"",
+        "label ~ sec OR text ~ invoice",
+    ] {
+        let (compiled, mut sql) = check(oql, &ctx).expect("oql");
+        let visible_sql = sql.visible(visible.clone());
+        let text =
+            oxidocket::search::issues::statement(&compiled, &visible_sql, true, None, &mut sql, 50);
+        let mut tx = app.db().begin().await.expect("tx");
+        let scoped = oxidocket::search::guard::scope(&mut tx, member)
+            .await
+            .expect("scope");
+        assert_eq!(scoped.projects.len(), 4);
+        assert!(scoped.restricted);
+        let rows: Vec<(String,)> = bind_all(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN {}",
+                scoped.sql(&text)
+            ))),
+            &sql.params,
+        )
+        .try_map(|r| sqlx::FromRow::from_row(&r))
+        .fetch_all(&mut *tx)
         .await
-        .expect("scope");
-    assert_eq!(scoped.projects.len(), 4);
-    assert!(scoped.restricted);
-    let rows: Vec<(String,)> = bind_all(
-        sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {text}"))),
-        &sql.params,
-    )
-    .try_map(|r| sqlx::FromRow::from_row(&r))
-    .fetch_all(&mut *tx)
-    .await
-    .expect("explain");
-    let p = rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n");
-    assert!(!p.contains("trgm"), "{p}");
-    tx.rollback().await.expect("rollback");
+        .expect("explain");
+        tx.rollback().await.expect("rollback");
+        let p = rows.into_iter().map(|r| r.0).collect::<Vec<_>>().join("\n");
+        assert!(!p.contains("trgm") && !p.contains("Bitmap"), "{oql}: {p}");
+        // Every content test (ILIKE, @>) sits inside the CASE that checks
+        // the project first.
+        // (`label ~` unnests the row's own labels in a correlated subplan
+        // that the CASE invokes, so its `v ~~*` filter has no project.)
+        for line in p
+            .lines()
+            .filter(|l| l.contains("~~*") || l.contains("@>"))
+            .filter(|l| !l.contains("(v ~~*"))
+        {
+            // The planner prints `project_id` with or without the `i.` alias.
+            let case = line
+                .find("CASE WHEN (project_id = ANY")
+                .or_else(|| line.find("CASE WHEN (i.project_id = ANY"))
+                .or_else(|| line.find("CASE WHEN (ci.project_id = ANY"))
+                .unwrap_or(usize::MAX);
+            let content = [line.find("~~*"), line.find("@>")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(0);
+            assert!(case < content, "{oql}: content before visibility: {line}");
+        }
+        assert!(p.contains("CASE WHEN"), "{oql}: {p}");
+    }
 
     // And the results are right: only the member's projects, every word matching.
     let res = search(&app, &t.member, "text ~ \"invoice stale\"").await;

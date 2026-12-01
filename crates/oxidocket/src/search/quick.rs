@@ -122,7 +122,13 @@ pub const DESCRIPTION_WINDOW: i64 = 5_000;
 ///
 /// The candidates are then scored (key, then phrase/prefix/all words in the
 /// summary, then description) and the best `limit` returned.
-pub fn issue_statement(sql: &mut Sql, visible: Vec<Uuid>, q: &str, limit: u32) -> Option<String> {
+pub fn issue_statement(
+    sql: &mut Sql,
+    visible: Vec<Uuid>,
+    restricted: bool,
+    q: &str,
+    limit: u32,
+) -> Option<String> {
     let visible = sql.visible(visible);
     let mut branches = Vec::new();
     let mut key_match = None;
@@ -152,6 +158,8 @@ pub fn issue_statement(sql: &mut Sql, visible: Vec<Uuid>, q: &str, limit: u32) -
         let not_key = key_match
             .as_ref()
             .map_or(String::new(), |m| format!("AND NOT ({m})"));
+        let summary_where =
+            guard::visible_first(&visible, &format!("{summary_match} {not_key}"), restricted);
         let (summary_cap, window, any_cap) = (
             sql.bind(Param::Int(SUMMARY_CANDIDATES)),
             sql.bind(Param::Int(DESCRIPTION_WINDOW)),
@@ -166,7 +174,7 @@ pub fn issue_statement(sql: &mut Sql, visible: Vec<Uuid>, q: &str, limit: u32) -
                     CASE WHEN {summary_match} THEN 'summary' ELSE 'description' END AS matched,
                     i.updated_at
                FROM ((SELECT i.id FROM issues i
-                       WHERE {visible} AND {summary_match} {not_key}
+                       WHERE {summary_where}
                        ORDER BY (i.summary ILIKE {prefix}) DESC, (i.summary ILIKE {phrase}) DESC,
                                 i.updated_at DESC
                        LIMIT {summary_cap})
@@ -200,7 +208,8 @@ async fn issues(
     limit: u32,
 ) -> ApiResult<Vec<IssueHit>> {
     let mut sql = Sql::new(user_id);
-    let Some(text) = issue_statement(&mut sql, scope.projects.clone(), q, limit) else {
+    let Some(text) = issue_statement(&mut sql, scope.projects.clone(), scope.restricted, q, limit)
+    else {
         return Ok(Vec::new());
     };
     let scored: Vec<Scored> = bind_all(
@@ -252,7 +261,7 @@ async fn projects(
                         - CASE WHEN p.is_archived THEN 0.5 ELSE 0 END)::float8 AS score
                FROM projects p
               WHERE p.id = ANY($1)
-                AND (p.key ILIKE $3 OR p.name ILIKE $3)
+                AND CASE WHEN p.id = ANY($1) THEN p.key ILIKE $3 OR p.name ILIKE $3 ELSE false END
          ) x
          ORDER BY score DESC, key LIMIT $5",
     )))
