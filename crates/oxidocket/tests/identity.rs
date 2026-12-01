@@ -334,6 +334,15 @@ async fn an_anonymous_attacker_cannot_lock_a_user_out(pool: PgPool) {
         .await
         .assert_status(200);
     assert!(start.elapsed() >= Duration::from_millis(250));
+    // ...and that success does not reset the attacker's lockout.
+    login_from(&app, "198.51.100.66", "root", "guess again!")
+        .await
+        .assert_status(429);
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM login_attempts")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(counted, 10);
     // A signed-in user's password change has its own bucket.
     app.post("/api/v1/me/password")
         .session(&root_cookie)
@@ -341,6 +350,35 @@ async fn an_anonymous_attacker_cannot_lock_a_user_out(pool: PgPool) {
         .send()
         .await
         .assert_status(204);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn ipv6_clients_are_limited_per_64(pool: PgPool) {
+    let app = app_with(pool, |c| {
+        c.trusted_proxy_hops = 1;
+        c.login_limits.per_user = 3;
+    });
+    app.user("alice").await;
+    // Rotating addresses inside one /64 does not escape the limit...
+    for host in ["2001:db8::1", "2001:db8::2", "2001:db8::ffff:3"] {
+        login_from(&app, host, "alice", "guess guess!")
+            .await
+            .assert_status(401);
+    }
+    login_from(&app, "2001:db8::9:9", "alice", PASSWORD)
+        .await
+        .assert_status(429);
+    // ...while a different /64 is a different client.
+    login_from(&app, "2001:db8:0:1::1", "alice", PASSWORD)
+        .await
+        .assert_status(200);
+    // Sessions still record the client's real address.
+    let ip: Option<String> =
+        sqlx::query_scalar("SELECT ip FROM sessions ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(ip.as_deref(), Some("2001:db8:0:1::1"));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1024,6 +1062,63 @@ async fn token_creation_is_validated_and_cannot_escalate(pool: PgPool) {
         .send()
         .await
         .assert_status(403);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_token_can_revoke_only_itself(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let cookie = app.session(&alice).await;
+    let mint = |name: &'static str| {
+        let app = &app;
+        let cookie = cookie.clone();
+        async move {
+            let res = app
+                .post("/api/v1/me/tokens")
+                .session(&cookie)
+                .json(json!({ "name": name, "scopes": ["write"] }))
+                .send()
+                .await;
+            res.assert_status(201);
+            (
+                res.json["id"].as_str().unwrap().to_owned(),
+                as_token(res.json["token"].as_str().unwrap()),
+            )
+        }
+    };
+    let (a_id, a) = mint("a").await;
+    let (b_id, b) = mint("b").await;
+
+    // A token cannot revoke a sibling...
+    let res = app
+        .delete(&format!("/api/v1/me/tokens/{b_id}"))
+        .token(&a)
+        .send()
+        .await;
+    res.assert_status(403);
+    assert!(res.text().contains("can only revoke itself"));
+    app.get("/api/v1/me")
+        .token(&b)
+        .send()
+        .await
+        .assert_status(200);
+    // ...but can revoke itself.
+    app.delete(&format!("/api/v1/me/tokens/{a_id}"))
+        .token(&a)
+        .send()
+        .await
+        .assert_status(204);
+    app.get("/api/v1/me")
+        .token(&a)
+        .send()
+        .await
+        .assert_status(401);
+    // A session can revoke any of the user's tokens.
+    app.delete(&format!("/api/v1/me/tokens/{b_id}"))
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(204);
 }
 
 /// Tokens never manage credentials: no minting (so a short-lived or revoked

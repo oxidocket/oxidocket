@@ -67,10 +67,12 @@ impl fmt::Debug for Config {
 /// Failed-attempt limits within a sliding window, enforced in Postgres so
 /// they hold across every pod.
 ///
-/// The tight per-account limit is scoped to one client IP, so an anonymous
-/// attacker cannot lock a user out from everywhere. The global per-account
-/// ceiling is much higher, and past `per_user` failures every further attempt
-/// on that account is progressively delayed.
+/// The tight per-account limit is scoped to one client address (IPv6: one
+/// /64), so a single anonymous attacker cannot lock a user out from
+/// everywhere. Past `per_user` failures from all addresses, every further
+/// attempt on the account is progressively delayed. At the much higher
+/// `per_account` ceiling the account is locked until the window passes or an
+/// admin unlocks it (see `api::auth::limiter`).
 #[derive(Debug, Clone, Copy)]
 pub struct LoginLimits {
     /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per account from

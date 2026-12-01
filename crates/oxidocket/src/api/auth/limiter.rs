@@ -5,28 +5,57 @@
 //! Unknown identifiers get `name:<identifier>` and the same treatment, so the
 //! limiter's behaviour does not reveal whether an account exists.
 //!
-//! **Logins** are limited three ways within the window:
-//! * per (account, client IP): `per_user` failures, then 429. An anonymous
-//!   attacker can only lock an account out *for their own address*.
-//! * per client IP: `per_ip` failures across all accounts, then 429.
-//! * per account from all IPs: past `per_user` failures every attempt is
-//!   delayed (exponentially, capped at [`MAX_DELAY`]), and at `per_account`
-//!   failures the account is locked until the window passes or an admin
-//!   unlocks it. Locking out a user from everywhere therefore needs a
-//!   distributed attacker (at least `per_account / per_user` addresses), and
-//!   is undone with `POST /users/{id}/unlock`.
+//! **Address buckets.** IPv4 clients are counted per address (/32). IPv6
+//! clients are counted per /64, the smallest block a single subscriber is
+//! normally given; counting per address would let one host rotate through
+//! 2^64 addresses. See [`ip_bucket`].
 //!
-//! **Signups** count every attempt per IP against `per_user`. **Password
-//! changes** (authenticated) have their own `per_user` bucket per account, so
-//! anonymous login failures never block a signed-in user.
+//! **Logins** are limited three ways within the window:
+//! * Per (account, address bucket): `per_user` failures, then 429. An
+//!   anonymous attacker can only lock an account out *for their own address*.
+//! * Per address bucket: `per_ip` failures across all accounts, then 429.
+//! * Per account from all addresses:
+//!   * Past `per_user` failures, every attempt is first delayed. The delay
+//!     doubles from [`BASE_DELAY`] up to [`MAX_DELAY`].
+//!   * At `per_account` failures the account is **locked**: every login,
+//!     even with the right password from a fresh address, gets 429 until the
+//!     oldest failures leave the window. Each counted failure is audited as
+//!     `auth.login_failed`.
+//!   * Recovery: an admin calls `POST /users/{id}/unlock`, or resets the
+//!     password with `POST /users/{id}/reset-password`. Reactivating a
+//!     deactivated account also clears its failures.
+//!
+//!   The lock is a deliberate trade-off. A delay alone does not bound a
+//!   parallel attacker's throughput, so without the ceiling online guessing
+//!   would be unlimited. Reaching the lock needs failures from at least
+//!   `per_account / per_user` distinct address buckets (10 with the
+//!   defaults). Up to the ceiling, the account gets at most `per_account`
+//!   guesses per window, about 9,600 a day with the defaults, against
+//!   Argon2id and a 10-character minimum.
+//!
+//! **Signups** count every attempt per address bucket against `per_user`.
+//! **Password changes** (authenticated) have their own per-account `per_user`
+//! bucket, so anonymous login failures never block a signed-in user.
+//!
+//! **Known, low-severity oracle.** Because a username and its email share a
+//! bucket, an anonymous caller can test whether an email belongs to a given
+//! username:
+//! 1. Fail `per_user` times with the username.
+//! 2. Try the email from the same address. A 429 means it is the same
+//!    account; a 401 means it is not.
+//!
+//! We accept this. It costs `per_user` failed attempts per probe and locks
+//! the prober's own address. It confirms only a pairing the prober already
+//! guessed, and exposes no password. The alternative, separate buckets,
+//! doubles the guesses an attacker gets.
 //!
 //! **Concurrency.** Admission runs in a transaction holding advisory locks on
-//! the key and the IP, so concurrent attempts on any pod are serialised per
-//! key and a parallel burst cannot slip past a limit. Admitted attempts count
-//! as failures until [`Attempt::succeeded`]; rejected ones leave no row, so a
-//! flood cannot grow the table without bound.
+//! the key and the address bucket, so concurrent attempts on any pod are
+//! serialised per key and a parallel burst cannot slip past a limit. Admitted
+//! attempts count as failures until [`Attempt::succeeded`]. Rejected ones
+//! leave no row, so a flood cannot grow the table without bound.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
@@ -70,6 +99,20 @@ pub fn name_key(identifier: &str) -> String {
     format!("name:{}", identifier.to_lowercase())
 }
 
+/// The address bucket an attempt is counted under: the IPv4 address itself,
+/// or the /64 network of an IPv6 address (IPv4-mapped IPv6 counts as IPv4).
+/// Unparseable values are used as given.
+pub fn ip_bucket(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(|a| a.to_canonical()) {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => {
+            let net = std::net::Ipv6Addr::from(v6.to_bits() & (u128::MAX << 64));
+            format!("{net}/64")
+        }
+        Err(_) => ip.to_owned(),
+    }
+}
+
 /// An attempt that was admitted; resolve it with [`Attempt::succeeded`] or
 /// leave it in place as a counted failure.
 #[derive(Debug)]
@@ -77,6 +120,8 @@ pub struct Attempt {
     pub id: i64,
     kind: Kind,
     key: String,
+    /// The address bucket the attempt was counted under.
+    ip: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -107,6 +152,8 @@ pub async fn admit(
     ip: Option<&str>,
 ) -> ApiResult<Option<Attempt>> {
     let window = i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX);
+    let bucket = ip.map(ip_bucket);
+    let ip = bucket.as_deref();
     let mut tx = db.begin().await?;
     // Always key first, then IP: a fixed order cannot deadlock.
     for (class, value) in [(LOCK_CLASS_KEY, Some(key)), (LOCK_CLASS_IP, ip)] {
@@ -170,19 +217,27 @@ pub async fn admit(
         id,
         kind,
         key: key.to_owned(),
+        ip: bucket,
     }))
 }
 
 impl Attempt {
-    /// Success clears the key's failure history for this kind (all IPs).
-    /// Signups stay counted: the per-IP signup limit counts successes too.
+    /// Success clears this key's failures *from this address bucket* only.
+    /// Failures from other addresses stay counted, so a real user signing in
+    /// never resets an attacker's lockout or the account-wide count; those
+    /// age out with the window. Signups stay counted: the per-address signup
+    /// limit counts successes too.
     pub async fn succeeded(self, db: &PgPool) -> ApiResult<()> {
         if self.kind != Kind::Signup {
-            sqlx::query("DELETE FROM login_attempts WHERE kind = $1 AND key = $2")
-                .bind(self.kind.as_str())
-                .bind(&self.key)
-                .execute(db)
-                .await?;
+            sqlx::query(
+                "DELETE FROM login_attempts
+                  WHERE kind = $1 AND key = $2 AND ip IS NOT DISTINCT FROM $3",
+            )
+            .bind(self.kind.as_str())
+            .bind(&self.key)
+            .bind(&self.ip)
+            .execute(db)
+            .await?;
         }
         Ok(())
     }
@@ -217,5 +272,18 @@ mod tests {
     fn keys() {
         assert_eq!(name_key("Alice"), "name:alice");
         assert_eq!(account_key(Uuid::nil()), format!("user:{}", Uuid::nil()));
+    }
+
+    #[test]
+    fn ipv6_is_bucketed_by_64_and_ipv4_by_address() {
+        assert_eq!(ip_bucket("203.0.113.9"), "203.0.113.9");
+        assert_eq!(ip_bucket("::ffff:203.0.113.9"), "203.0.113.9");
+        assert_eq!(ip_bucket("2001:db8::1"), "2001:db8::/64");
+        assert_eq!(
+            ip_bucket("2001:db8:0:0:ffff:ffff:ffff:ffff"),
+            ip_bucket("2001:db8::2")
+        );
+        assert_ne!(ip_bucket("2001:db8:0:1::1"), ip_bucket("2001:db8::1"));
+        assert_eq!(ip_bucket("not-an-ip"), "not-an-ip");
     }
 }

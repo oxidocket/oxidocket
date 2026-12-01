@@ -5,13 +5,13 @@
 //! password and listing or revoking sessions require a browser session: an
 //! API token can never create another credential (so a short-lived or
 //! revoked token cannot leave a long-lived child behind) or sign the owner
-//! out. A token may still revoke tokens, so a leaked one can be killed from
-//! a script.
+//! out. A token may still revoke *itself*, so a leaked one can be killed
+//! from a script; revoking any other token needs a session.
 
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     audit,
-    auth::{AuthUser, Credential, SESSION_COOKIE, password, session, token},
+    auth::{AuthUser, Credential, SESSION_COOKIE, bearer, password, session, token},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
@@ -510,31 +510,42 @@ async fn create_token(
     Ok((StatusCode::CREATED, Json(CreatedToken { token: raw, info })))
 }
 
-/// Revoke one of your tokens.
+/// Revoke one of your tokens. With a browser session any of your tokens;
+/// with an API token only that same token (self-revocation).
 #[utoipa::path(
     delete, path = "/me/tokens/{id}", tag = "me", operation_id = "revokeToken",
     params(("id" = Uuid, Path, description = "Token id")),
     responses(
         (status = 204), (status = 401, body = Problem),
-        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 403, body = Problem, description = "A token revoking a different token, read-only token, or missing CSRF header"),
         (status = 404, body = Problem),
     )
 )]
 async fn revoke_token(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let name: Option<String> = sqlx::query_scalar(
-        "UPDATE api_tokens SET revoked_at = now()
-          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING name",
+    let target: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT name, token_hash FROM api_tokens
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(user.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let name = name.ok_or_else(|| ApiError::not_found("token"))?;
+    let (name, hash) = target.ok_or_else(|| ApiError::not_found("token"))?;
+    if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
+        return Err(ApiError::forbidden(
+            "an API token can only revoke itself; use a browser session to revoke other tokens",
+        ));
+    }
+    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -543,7 +554,7 @@ async fn revoke_token(
             target_type: "api_token",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({ "name": name }),
+            data: json!({ "name": name, "by": if user.credential == Credential::Session { "session" } else { "self" } }),
         },
     )
     .await?;
