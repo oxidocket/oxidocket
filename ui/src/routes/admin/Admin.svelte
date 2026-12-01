@@ -13,6 +13,7 @@
   import Jobs from './Jobs.svelte';
   import Sessions from './Sessions.svelte';
   import AuthProviders from './AuthProviders.svelte';
+  import Data from './Data.svelte';
   import { session } from '../../state/session.svelte.js';
   import { instance } from '../../state/instance.svelte.js';
   import { ADMIN_SECTIONS, adminSection } from './sections.js';
@@ -21,7 +22,7 @@
   /** @type {{ params: { section?: string, id?: string }, query: Record<string,string> }} */
   let { params, query } = $props();
 
-  const SCREENS = { overview: Overview, settings: Settings, users: Users, audit: Audit, jobs: Jobs, sessions: Sessions, auth: AuthProviders };
+  const SCREENS = { overview: Overview, settings: Settings, users: Users, audit: Audit, jobs: Jobs, sessions: Sessions, auth: AuthProviders, data: Data };
 
   let features = $state({ authProviders: false, identities: false });
   const isAdmin = $derived(!!session.user?.is_admin);

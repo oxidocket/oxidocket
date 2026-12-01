@@ -179,7 +179,9 @@
   });
   $effect(() => {
     if (!meta.isAdmin) return;
-    return registerCommands([{ id: 'project-settings', title: 'Open project settings', group: 'Navigation', icon: 'settings', keywords: 'members statuses workflow types archive', run: () => navigate(`/projects/${encodeURIComponent(meta.key)}/settings`) }]);
+    return registerCommands([
+      { id: 'project-export', title: `Export project ${meta.key}`, group: 'Actions', icon: 'download', keywords: 'download archive backup data', run: () => navigate(`/projects/${encodeURIComponent(meta.key)}/settings#export`) },
+      { id: 'project-settings', title: 'Open project settings', group: 'Navigation', icon: 'settings', keywords: 'members statuses workflow types archive', run: () => navigate(`/projects/${encodeURIComponent(meta.key)}/settings`) }]);
   });
 
   function onEscape() {

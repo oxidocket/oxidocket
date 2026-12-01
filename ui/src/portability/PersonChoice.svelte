@@ -1,0 +1,182 @@
+<script>
+  // Decide who a person in the archive becomes here: the account the
+  // importer found, a new inactive placeholder, or another account. For a
+  // person the importer matched (reason "matched"), no choice means that match.
+  import Avatar from '../components/Avatar.svelte';
+  import Icon from '../components/Icon.svelte';
+  import { api, itemsOf } from '../lib/api.js';
+  import { matchedByText, plainMessage } from '../lib/portability/plan.js';
+
+  /**
+   * @type {{ person: { archiveId: string, username: string, name: string, email: string|null, reason: string, message: string,
+   *                    localId: string, localUsername: string, localEmail: string|null, matchedBy: string|null, emailDiffers: boolean },
+   *          value: string, onchange: (v: string) => void, compact?: boolean }}
+   */
+  let { person, value, onchange, compact = false } = $props();
+
+  const name = $derived(`map-${person.archiveId}`);
+  const matched = $derived(person.reason === 'matched');
+  const current = $derived(value || (matched ? person.localId : ''));
+  const mode = $derived(current === '' ? '' : current === 'create' ? 'create' : current === person.localId ? 'match' : 'other');
+  // Choosing the importer's own match needs no option.
+  const useMatch = () => onchange(matched ? '' : person.localId);
+  let query = $state('');
+  let results = $state.raw([]);
+  let picked = $state.raw(null);
+  /** @type {HTMLInputElement} */ let searchInput = $state();
+  // Mapped to another account (chosen earlier, or restored after a reload): show who.
+  $effect(() => {
+    const v = current;
+    if (mode === 'other' && picked?.id !== v) api.get(`/users/${encodeURIComponent(v)}`).then((u) => (picked = u), () => {});
+  });
+  let timer = 0;
+
+  function search() {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const q = query.trim();
+      results = q ? itemsOf(await api.get(`/users?q=${encodeURIComponent(q)}&limit=8`).catch(() => [])) : [];
+    }, 200);
+  }
+  $effect(() => () => clearTimeout(timer));
+
+  const why = $derived(
+    person.reason === 'matches_admin'
+      ? `Matched by ${matchedByText(person.matchedBy)} to the administrator account ${person.localUsername}. Their issues and comments would be attributed to that administrator: choose whether this is the same person.`
+      : person.reason === 'needs_review'
+        ? person.emailDiffers
+          ? `Matched to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
+          : `An account named ${person.localUsername} exists here but signs in differently, so they are not linked automatically: choose whether this is the same person.`
+        : person.reason === 'chosen'
+          ? 'Your choice for this person:'
+          : matched
+            ? person.emailDiffers
+              ? `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
+              : `Matched by ${matchedByText(person.matchedBy)} to ${person.localUsername}.`
+            : plainMessage(person.message),
+  );
+</script>
+
+<fieldset class="person" class:compact>
+  <legend class:visually-hidden={compact}>
+    <Icon name={person.reason === 'matches_admin' ? 'shield' : 'user'} size={15} />
+    <strong>{person.name}</strong> <span class="mono muted">{person.username}</span>
+  </legend>
+  {#if !compact}
+    <p class="why">{why}</p>
+    {#if person.email || person.localEmail}
+      <p class="emails">In the archive: {person.email ?? 'no email'} · {person.localUsername} here: {person.localEmail ?? 'no email'}</p>
+    {/if}
+  {/if}
+  <label class="opt"><input type="radio" {name} checked={mode === 'match'} onchange={useMatch} />{matched ? 'Keep the match:' : 'Use the existing account'} <strong>{person.localUsername}</strong></label>
+  <label class="opt"><input type="radio" {name} checked={mode === 'create'} onchange={() => onchange('create')} />Create an inactive placeholder for them</label>
+  <label class="opt"><input type="radio" {name} checked={mode === 'other'} onchange={(e) => (picked ? onchange(picked.id) : ((e.currentTarget.checked = false), searchInput?.focus()))} />Another account{#if picked && mode === 'other'}: <strong>{picked.display_name || picked.username}</strong>{/if}</label>
+  <div class="search">
+    <input bind:this={searchInput} type="search" placeholder="Find an account…" aria-label="Find another account for {person.name}" bind:value={query} oninput={search} />
+    {#if results.length}
+      <ul aria-label="Matching accounts">
+        {#each results as u (u.id)}
+          <li>
+            <button type="button" onclick={() => ((picked = u), (results = []), (query = ''), onchange(u.id))}>
+              <Avatar user={u} size={20} decorative />{u.display_name || u.username} <span class="mono muted">{u.username}</span>{#if u.is_admin}<span class="tag">admin</span>{/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+</fieldset>
+
+<style>
+  .person {
+    display: grid;
+    gap: var(--space-1-5);
+    margin: 0;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    min-width: 0;
+  }
+  legend {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    padding: 0 var(--space-1);
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+  }
+  .emails {
+    margin: 0 0 var(--space-1);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+  .compact {
+    padding: var(--space-2) 0 0;
+    border: 0;
+  }
+  .why {
+    margin: 0 0 var(--space-1);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .opt {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+  }
+  .search {
+    position: relative;
+    margin-left: calc(13px + var(--space-2));
+  }
+  .search input {
+    width: min(100%, 320px);
+    height: var(--control-sm);
+    padding: 0 var(--space-2);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--text-sm);
+  }
+  ul {
+    margin: var(--space-1) 0 0;
+    padding: var(--space-1);
+    max-width: 360px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    list-style: none;
+  }
+  li button {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--text-sm);
+    text-align: left;
+    cursor: pointer;
+  }
+  li button:hover,
+  li button:focus-visible {
+    background: var(--surface-2);
+  }
+  .tag {
+    margin-left: auto;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: 11px;
+  }
+</style>

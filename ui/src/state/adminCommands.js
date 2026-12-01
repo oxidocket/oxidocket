@@ -29,6 +29,8 @@ export function adminCommands() {
       run: go('/admin/settings?maintenance=toggle'),
     },
     { id: 'admin-banner', title: 'Edit announcement banner', group: 'Administration', icon: 'megaphone', keywords: 'admin banner announce message notice', run: go('/admin/settings#banner') },
+    { id: 'admin-import', title: 'Import data…', group: 'Administration', icon: 'download', keywords: 'import archive jira migrate restore upload project instance', run: go('/admin/data#import') },
+    { id: 'admin-export-instance', title: 'Export the whole instance', group: 'Administration', icon: 'server', keywords: 'export backup archive download data', run: go('/admin/data#export') },
     { id: 'admin-export-audit', title: 'Export audit log', group: 'Administration', icon: 'download', keywords: 'admin csv ndjson compliance download', run: go('/admin/audit?export=1') },
   ];
 }

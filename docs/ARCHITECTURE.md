@@ -181,6 +181,12 @@ must pass before every commit.
   (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
   which are validated for colour-vision deficiency in both themes; every
   chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
+- Import and export screens live in `ui/src/portability/` (logic in
+  `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
+  its download (project settings, admin console); the admin console's
+  Import & export section hosts the import wizard (upload with progress,
+  dry-run review, apply). Uploads use `api.upload`, which reports progress
+  and shares the write guard, headers and errors of every other request.
 - Development: run `oxidocket serve`, then `npm run dev` in `ui/` (Vite
   proxies `/api`). Production: the server serves `ui/dist` from
   `OXIDOCKET_UI_DIR`.

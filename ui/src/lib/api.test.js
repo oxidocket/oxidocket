@@ -304,3 +304,106 @@ describe('response headers and ETags', () => {
     expect(err.problem.current.version).toBe(4);
   });
 });
+
+/** A scriptable XMLHttpRequest: the test drives progress and the response. */
+function fakeXhr() {
+  const sent = [];
+  class FakeXhr {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 0;
+      this.responseText = '';
+      this.responseHeaders = {};
+      sent.push(this);
+    }
+    open(method, url) {
+      Object.assign(this, { method, url });
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(k) {
+      return this.responseHeaders[k.toLowerCase()] ?? null;
+    }
+    send(body) {
+      this.body = body;
+    }
+    abort() {
+      this.onabort?.();
+    }
+    respond(status, body, type = 'application/json') {
+      this.status = status;
+      this.responseText = typeof body === 'string' ? body : JSON.stringify(body);
+      this.responseHeaders['content-type'] = type;
+      this.onload?.();
+    }
+  }
+  return { FakeXhr, sent };
+}
+
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+describe('upload', () => {
+  it('sends the form like any write, reports progress and returns the body', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    setDisplayedUser('user-1');
+    const progress = [];
+    const form = new FormData();
+    const done = api.upload('/projects/import', form, { onProgress: (p) => progress.push(p) });
+    await settle();
+    const x = sent[0];
+    expect([x.method, x.url, x.body]).toEqual(['POST', '/api/v1/projects/import', form]);
+    expect(x.headers).toMatchObject({ 'X-Requested-With': 'oxidocket', Accept: 'application/json', 'X-Oxidocket-User': 'user-1' });
+    x.upload.onprogress({ lengthComputable: true, loaded: 50, total: 200 });
+    x.respond(201, { id: 'imp-1', ready: true });
+    expect(await done).toEqual({ id: 'imp-1', ready: true });
+    expect(progress).toEqual([0.25]);
+  });
+
+  it('maps refusals to ApiError like other requests (field errors, 401)', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const lost = vi.fn();
+    onUnauthorized(lost);
+    let done = api.upload('/admin/import', new FormData());
+    await settle();
+    sent[0].respond(422, { type: 'validation_failed', title: 'x', status: 422, detail: 'this is a project archive', errors: { file: ['not an instance archive'] } }, 'application/problem+json');
+    let err = await done.catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(422);
+    expect(err.fieldErrors.file).toEqual(['not an instance archive']);
+    done = api.upload('/admin/import', new FormData());
+    await settle();
+    sent[1].respond(401, { type: 'unauthenticated', title: 'x', status: 401 }, 'application/problem+json');
+    err = await done.catch((e) => e);
+    expect(err.status).toBe(401);
+    expect(lost).toHaveBeenCalled();
+  });
+
+  it('is refused before sending while the write guard objects', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    onBeforeWrite(() => 'This tab is no longer signed in as Ada.');
+    const err = await api.upload('/admin/import', new FormData()).catch((e) => e);
+    expect(err.blocked).toBe(true);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('aborts with the signal, and reports network failures', async () => {
+    const { FakeXhr, sent } = fakeXhr();
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const ctrl = new AbortController();
+    const done = api.upload('/admin/import', new FormData(), { signal: ctrl.signal });
+    await settle();
+    ctrl.abort();
+    expect((await done.catch((e) => e)).name).toBe('AbortError');
+    const net = api.upload('/admin/import', new FormData());
+    await settle();
+    sent[1].onerror();
+    expect((await net.catch((e) => e)).status).toBe(0);
+  });
+});

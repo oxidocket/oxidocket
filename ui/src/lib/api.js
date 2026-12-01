@@ -147,26 +147,69 @@ async function doFetch(path, init) {
  *   `full: true` resolves to `{ data, etag, headers }` instead of the body
  *   (`{ data: null, notModified: true, etag }` for a 304).
  */
-async function request(method, path, body, opts = {}) {
-  const refusal = method !== 'GET' && opts.auth !== false ? await beforeWrite?.() : null;
-  if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
+/**
+ * Before any write: the write guard, then the headers that name the user
+ * this page shows. Returns the request's headers.
+ */
+async function prepare(method, opts) {
   const write = method !== 'GET' && opts.auth !== false;
-  const headers = write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
+  const refusal = write ? await beforeWrite?.() : null;
+  if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
+  return write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
+}
+
+/** The error for a failed response, after telling the app-wide handlers (session, maintenance, account switch). */
+function failure(status, data, headers, opts) {
+  if (status === 401 && opts.auth !== false) unauthorized?.();
+  const err = new ApiError(status, typeof data === 'object' && data ? data : { detail: data }, headers);
+  if (err.maintenance) maintenanceHandler?.(err);
+  if (status === 409 && err.problem?.type === 'identity_changed') {
+    err.identityChanged = true;
+    identityChanged?.(err);
+  }
+  return err;
+}
+
+async function request(method, path, body, opts = {}) {
+  const headers = await prepare(method, opts);
   const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
   // A conditional read (`If-None-Match`) whose answer hasn't changed.
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
   const data = await readBody(res);
-  if (!res.ok) {
-    if (res.status === 401 && opts.auth !== false) unauthorized?.();
-    const err = new ApiError(res.status, typeof data === 'object' && data ? data : { detail: data }, res.headers);
-    if (err.maintenance) maintenanceHandler?.(err);
-    if (res.status === 409 && err.problem?.type === 'identity_changed') {
-      err.identityChanged = true;
-      identityChanged?.(err);
-    }
-    throw err;
-  }
+  if (!res.ok) throw failure(res.status, data, res.headers, opts);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;
+}
+
+/**
+ * POST a form with upload progress (fetch cannot report it, so this uses
+ * XMLHttpRequest), with the same guard, headers and errors as `request`.
+ * @param {string} path
+ * @param {FormData} form
+ * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal }} [opts]
+ */
+async function upload(path, form, { onProgress, signal } = {}) {
+  const headers = await prepare('POST', {});
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', BASE + path);
+    for (const [k, v] of Object.entries({ 'X-Requested-With': 'oxidocket', Accept: 'application/json', ...headers })) xhr.setRequestHeader(k, v);
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
+    xhr.onload = () => {
+      const type = xhr.getResponseHeader('content-type') ?? '';
+      let data = xhr.responseText;
+      try {
+        if (type.includes('json') && data) data = JSON.parse(data);
+      } catch {
+        /* keep the text */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data || null);
+      else reject(failure(xhr.status, data, { get: (k) => xhr.getResponseHeader(k) }, {}));
+    };
+    xhr.onerror = () => reject(new ApiError(0, { title: 'Network error', detail: 'The upload did not reach the server. Check your connection and try again.' }));
+    xhr.onabort = () => reject(new DOMException('The upload was cancelled', 'AbortError'));
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.send(form);
+  });
 }
 
 /** Normalise a list response: bare array or `Page<T>` (`{items, next_cursor}`). */
@@ -218,6 +261,7 @@ export const api = {
   put: (path, body, opts) => request('PUT', path, body, opts),
   patch: (path, body, opts) => request('PATCH', path, body, opts),
   delete: (path, opts) => request('DELETE', path, undefined, opts),
+  upload,
   list,
   send,
 };

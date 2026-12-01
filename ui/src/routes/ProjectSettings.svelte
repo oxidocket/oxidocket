@@ -21,6 +21,8 @@
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import ExportPanel from '../portability/ExportPanel.svelte';
+  import { session } from '../state/session.svelte.js';
 
   /** @type {{ params: { key: string, tab?: string } }} */
   let { params } = $props();
@@ -47,6 +49,10 @@
   $effect(() => meta.follow());
   $effect(() => {
     if (meta.project) page.title = meta.project.name;
+  });
+  // From the palette (#export): bring that part into view once it renders.
+  $effect(() => {
+    if (meta.project && location.hash) queueMicrotask(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }));
   });
   // Fill the form whenever the project (re)loads.
   $effect(() => {
@@ -143,6 +149,16 @@
             </form>
           </section>
 
+          <section class="panel card" aria-labelledby="export-h" id="export">
+            <h2 id="export-h">Export</h2>
+            <p class="lede">Download everything in {meta.project.key} as an archive: issues, comments, history, boards and sprints, and the people they mention. It is an open format you can read with standard tools or import into another OxiDocket.</p>
+            <ExportPanel
+              storageKey="project-{meta.project.id}"
+              options={session.user?.is_admin ? [{ id: 'include_emails', label: 'Include email addresses', hint: 'Helps match people to existing accounts when importing elsewhere.', sensitive: true }] : []}
+              start={(o) => api.post(`/projects/${encodeURIComponent(meta.key)}/export${o.include_emails ? '?include_emails=true' : ''}`)}
+            />
+          </section>
+
           <section class="panel card danger-zone" aria-labelledby="arch-h">
             <h2 id="arch-h">{meta.project.is_archived ? 'Restore project' : 'Archive project'}</h2>
             {#if meta.project.is_archived}
@@ -217,6 +233,7 @@
     border: 0;
     min-inline-size: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-6);
     min-width: 0;
   }
@@ -244,11 +261,13 @@
   }
   @media (max-width: 900px) {
     .layout {
-      grid-template-columns: 1fr;
+      /* minmax(0, …): the tab row scrolls within itself, not the page. */
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-4);
     }
     nav {
       position: static;
+      min-width: 0;
     }
     ul {
       grid-auto-flow: column;
