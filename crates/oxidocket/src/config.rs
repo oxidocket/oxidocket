@@ -29,6 +29,14 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_ALLOW_SIGNUP` (default false): allow self-registration.
+    pub allow_signup: bool,
+    /// `OXIDOCKET_TRUSTED_PROXY_HOPS` (default 0): how many reverse proxies
+    /// (ingress, load balancer) append to `X-Forwarded-For`. The client IP is
+    /// taken that many entries from the right; 0 ignores the header.
+    pub trusted_proxy_hops: usize,
+    /// Brute-force limits for login and signup.
+    pub login_limits: LoginLimits,
     /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
     /// separate listener for Prometheus `/metrics`, never on the public port.
     pub metrics_listen: Option<SocketAddr>,
@@ -48,8 +56,47 @@ impl fmt::Debug for Config {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
+            .field("allow_signup", &self.allow_signup)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("login_limits", &self.login_limits)
             .field("metrics_listen", &self.metrics_listen)
             .finish_non_exhaustive()
+    }
+}
+
+/// Failed-attempt limits within a sliding window, enforced in Postgres so
+/// they hold across every pod.
+///
+/// The tight per-account limit is scoped to one client address (IPv6: one
+/// /64), so a single anonymous attacker cannot lock a user out from
+/// everywhere. Past `per_user` failures from all addresses, every further
+/// attempt on the account is progressively delayed. At the much higher
+/// `per_account` ceiling the account is locked until the window passes or an
+/// admin unlocks it (see `api::auth::limiter`).
+#[derive(Debug, Clone, Copy)]
+pub struct LoginLimits {
+    /// `OXIDOCKET_LOGIN_MAX_PER_USER` (default 10): failures per account from
+    /// one client IP. Also the per-IP signup limit, the authenticated
+    /// password-change limit, and the point where slow-down starts.
+    pub per_user: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_IP` (default 50): failures per client IP.
+    pub per_ip: u32,
+    /// `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` (default 100): failures per account
+    /// from all IPs together before it is locked for the rest of the window
+    /// (admins can unlock with `POST /users/{id}/unlock`).
+    pub per_account: u32,
+    /// `OXIDOCKET_LOGIN_WINDOW_MINUTES` (default 15).
+    pub window: Duration,
+}
+
+impl Default for LoginLimits {
+    fn default() -> Self {
+        Self {
+            per_user: 10,
+            per_ip: 50,
+            per_account: 100,
+            window: Duration::from_mins(15),
+        }
     }
 }
 
@@ -67,6 +114,18 @@ fn parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T, ConfigError>
             .parse()
             .map_err(|_| ConfigError(format!("{name}={v:?} could not be parsed"))),
         None => Ok(default),
+    }
+}
+
+/// Boolean flags accept `true/false`, `1/0`, `yes/no` and `on/off`.
+fn flag(name: &str, default: bool) -> Result<bool, ConfigError> {
+    match var(name).map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(default),
+        Some(v) => match v.as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError(format!("{name}={v:?} is not a boolean"))),
+        },
     }
 }
 
@@ -109,6 +168,14 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
+            trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
+            login_limits: LoginLimits {
+                per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
+                per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
+                per_account: parse("OXIDOCKET_LOGIN_MAX_PER_ACCOUNT", 100)?,
+                window: Duration::from_mins(parse("OXIDOCKET_LOGIN_WINDOW_MINUTES", 15u64)?),
+            },
             metrics_listen: Self::metrics_listen_from(var("OXIDOCKET_METRICS_LISTEN").as_deref())?,
             metrics_token: var("OXIDOCKET_METRICS_TOKEN"),
         })
@@ -127,6 +194,9 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
+            allow_signup: false,
+            trusted_proxy_hops: 0,
+            login_limits: LoginLimits::default(),
             metrics_listen: None,
             metrics_token: None,
         }

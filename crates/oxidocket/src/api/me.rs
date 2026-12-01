@@ -1,0 +1,761 @@
+//! The signed-in user: profile, UI preferences, password, personal access
+//! tokens and browser sessions.
+//!
+//! **Credential management is session-only.** Minting tokens, changing the
+//! password and listing or revoking sessions require a browser session: an
+//! API token can never create another credential (so a short-lived or
+//! revoked token cannot leave a long-lived child behind) or sign the owner
+//! out. A token may still revoke *itself*, so a leaked one can be killed
+//! from a script; revoking any other token needs a session.
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::{
+    auth::{ClientInfo, limiter},
+    pagination::{Page, PageParams},
+};
+use crate::{
+    audit,
+    auth::{AuthUser, Credential, SESSION_COOKIE, bearer, password, session, token},
+    error::{ApiError, ApiResult, Problem},
+    state::AppState,
+    users::{self, FieldErrors, User, UserChanges},
+};
+
+pub const THEMES: [&str; 3] = ["dark", "light", "system"];
+pub const DEFAULT_THEME: &str = "dark";
+/// Serialized preferences are capped so the column cannot be abused as storage.
+pub const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
+pub const MAX_TOKEN_NAME: usize = 100;
+pub const MAX_ACTIVE_TOKENS: i64 = 100;
+/// Token scopes, weakest first. Each scope implies the ones before it.
+pub const SCOPES: [&str; 3] = ["read", "write", "admin"];
+
+/// Refuse API tokens on credential-management endpoints.
+fn require_session(user: &AuthUser) -> ApiResult<()> {
+    if user.credential == Credential::Session {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "API tokens cannot manage credentials; sign in with a browser session",
+        ))
+    }
+}
+
+/// The current user's account plus their UI preferences.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Me {
+    #[serde(flatten)]
+    pub user: User,
+    #[schema(value_type = Object)]
+    pub preferences: Value,
+}
+
+/// Stored preferences with defaults applied (`theme` is always present).
+fn with_defaults(stored: Value) -> Value {
+    let mut map = match stored {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let theme_ok = map
+        .get("theme")
+        .and_then(Value::as_str)
+        .is_some_and(|t| THEMES.contains(&t));
+    if !theme_ok {
+        map.insert("theme".into(), json!(DEFAULT_THEME));
+    }
+    Value::Object(map)
+}
+
+async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
+    let stored: Value = sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(with_defaults(stored))
+}
+
+async fn load_me(state: &AppState, user_id: Uuid) -> ApiResult<Me> {
+    Ok(Me {
+        user: users::get(&state.db, user_id).await?,
+        preferences: load_preferences(state, user_id).await?,
+    })
+}
+
+fn audit_self<'a>(user: &AuthUser, action: &'a str, data: Value) -> audit::Entry<'a> {
+    audit::Entry {
+        actor_id: Some(user.id),
+        action,
+        target_type: "user",
+        target_id: user.id.to_string(),
+        project_id: None,
+        data,
+    }
+}
+
+/// The signed-in user, with preferences.
+#[utoipa::path(
+    get, path = "/me", tag = "me", operation_id = "getMe",
+    responses((status = 200, body = Me), (status = 401, body = Problem))
+)]
+async fn get_me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Me>> {
+    Ok(Json(load_me(&state, user.id).await?))
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateMe {
+    pub display_name: Option<String>,
+    /// `null` or `""` removes the email address.
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub email: Option<Option<String>>,
+    /// `null` removes the avatar. Must be `https://` or a same-origin path.
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    #[schema(value_type = Option<String>)]
+    pub avatar_url: Option<Option<String>>,
+}
+
+/// Update your own profile. Admin flags cannot be changed here.
+#[utoipa::path(
+    patch, path = "/me", tag = "me", operation_id = "updateMe",
+    request_body = UpdateMe,
+    responses(
+        (status = 200, body = Me), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
+)]
+async fn update_me(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<UpdateMe>,
+) -> ApiResult<Json<Me>> {
+    let changes = UserChanges {
+        display_name: req.display_name,
+        email: req.email,
+        avatar_url: req.avatar_url,
+        ..UserChanges::default()
+    }
+    .normalized()?;
+    let mut tx = state.db.begin().await?;
+    changes.apply(&mut *tx, user.id).await?;
+    audit::record(
+        &mut *tx,
+        audit_self(&user, "user.update", json!({ "changes": changes })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(load_me(&state, user.id).await?))
+}
+
+/// Your UI preferences. `theme` defaults to `"dark"`.
+#[utoipa::path(
+    get, path = "/me/preferences", tag = "me", operation_id = "getPreferences",
+    responses((status = 200, body = Object), (status = 401, body = Problem))
+)]
+async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
+    Ok(Json(load_preferences(&state, user.id).await?))
+}
+
+/// Replace your UI preferences: `{ "theme": "dark" | "light" | "system", ... }`.
+/// Other keys are free-form UI settings (16 KiB max in total).
+#[utoipa::path(
+    put, path = "/me/preferences", tag = "me", operation_id = "putPreferences",
+    request_body = Object,
+    responses(
+        (status = 200, body = Object), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Read-only token or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
+)]
+async fn put_preferences(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(prefs): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let Value::Object(map) = &prefs else {
+        return Err(ApiError::invalid("preferences", "must be a JSON object"));
+    };
+    let mut errs = FieldErrors::default();
+    if let Some(theme) = map.get("theme")
+        && !theme.as_str().is_some_and(|t| THEMES.contains(&t))
+    {
+        errs.add("theme", [format!("must be one of {}", THEMES.join(", "))]);
+    }
+    let serialized = prefs.to_string();
+    if serialized.len() > MAX_PREFERENCES_BYTES {
+        errs.add(
+            "preferences",
+            [format!("must be at most {MAX_PREFERENCES_BYTES} bytes")],
+        );
+    }
+    // serde_json escapes NUL as \u0000, which jsonb cannot store.
+    if serialized.contains("\\u0000") {
+        errs.add(
+            "preferences",
+            ["must not contain NUL characters".to_owned()],
+        );
+    }
+    errs.into_result()?;
+    sqlx::query("UPDATE users SET preferences = $2, updated_at = now() WHERE id = $1")
+        .bind(user.id)
+        .bind(&prefs)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(with_defaults(prefs)))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChangePassword {
+    pub current_password: String,
+    pub new_password: String,
+    /// Also revoke all your API tokens (default false).
+    #[serde(default)]
+    pub revoke_tokens: bool,
+}
+
+/// The raw session token hash of this request, if it is cookie-authenticated.
+fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<Vec<u8>> {
+    (user.credential == Credential::Session)
+        .then(|| jar.get(SESSION_COOKIE).map(|c| token::hash(c.value())))
+        .flatten()
+}
+
+/// Change your password. Signs out every other session; with
+/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
+///
+/// Wrong current passwords are audited and limited per account, separately
+/// from anonymous login failures.
+#[utoipa::path(
+    post, path = "/me/password", tag = "me", operation_id = "changePassword",
+    request_body = ChangePassword,
+    responses(
+        (status = 204, description = "Password changed; other sessions revoked"),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 409, body = Problem, description = "Account has no local password (SSO)"),
+        (status = 422, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    client: ClientInfo,
+    jar: CookieJar,
+    Json(req): Json<ChangePassword>,
+) -> ApiResult<StatusCode> {
+    require_session(&user)?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await?;
+    let Some(stored) = stored else {
+        return Err(ApiError::conflict(
+            "this account signs in through an identity provider and has no local password",
+        ));
+    };
+    let mut errs = FieldErrors::default();
+    errs.add("new_password", users::password_errors(&req.new_password));
+    if req.new_password == req.current_password {
+        errs.add(
+            "new_password",
+            ["must differ from the current password".to_owned()],
+        );
+    }
+    errs.into_result()?;
+    let Some(attempt) = limiter::admit(
+        &state.db,
+        &state.config.login_limits,
+        limiter::Kind::Password,
+        &limiter::account_key(user.id),
+        client.ip.as_deref(),
+    )
+    .await?
+    else {
+        return Err(ApiError::RateLimited);
+    };
+    let plausible =
+        req.current_password.len() <= users::MAX_PASSWORD && !users::has_nul(&req.current_password);
+    if !(plausible && password::verify(req.current_password, stored).await) {
+        audit::record(
+            &state.db,
+            audit_self(
+                &user,
+                "user.password_change_failed",
+                json!({ "ip": client.ip, "reason": "wrong_current_password" }),
+            ),
+        )
+        .await?;
+        return Err(ApiError::invalid("current_password", "is incorrect"));
+    }
+    attempt.succeeded(&state.db).await?;
+
+    let new_hash = password::hash(req.new_password).await?;
+    let keep = current_session_hash(&user, &jar);
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
+        .bind(user.id)
+        .bind(new_hash)
+        .execute(&mut *tx)
+        .await?;
+    let sessions_revoked = sqlx::query(
+        "DELETE FROM sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2)",
+    )
+    .bind(user.id)
+    .bind(keep)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let tokens_revoked = if req.revoke_tokens {
+        users::revoke_all_tokens(&mut *tx, user.id).await?
+    } else {
+        0
+    };
+    audit::record(
+        &mut *tx,
+        audit_self(
+            &user,
+            "user.password_change",
+            json!({
+                "sessions_revoked": sessions_revoked,
+                "tokens_revoked": tokens_revoked,
+                "ip": client.ip,
+            }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Personal access tokens
+// ---------------------------------------------------------------------------
+
+/// Token metadata. The secret itself is only returned once, at creation.
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct TokenInfo {
+    pub id: Uuid,
+    pub name: String,
+    /// First characters of the token, to recognise it.
+    pub token_prefix: String,
+    /// Effective scopes, with implied ones expanded (`admin` ⇒ `write` ⇒ `read`).
+    pub scopes: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreatedToken {
+    /// The secret (`odk_...`). Shown once; store it now.
+    pub token: String,
+    #[serde(flatten)]
+    pub info: TokenInfo,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateToken {
+    pub name: String,
+    /// Any of `read`, `write`, `admin`. `admin` requires an administrator.
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+const TOKEN_COLUMNS: &str = "id, name, token_prefix, scopes, created_at, last_used_at, expires_at";
+
+/// Validate requested scopes and expand implied ones. A caller can never mint
+/// a token stronger than its own credential.
+fn effective_scopes(user: &AuthUser, requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+    if requested.is_empty() {
+        return Err(vec!["choose at least one scope".into()]);
+    }
+    let mut strongest = 0;
+    let mut errs = Vec::new();
+    for s in requested {
+        match SCOPES.iter().position(|k| k == s) {
+            Some(i) => strongest = strongest.max(i),
+            None => errs.push(format!("unknown scope {s:?}; use read, write or admin")),
+        }
+    }
+    let wanted = &SCOPES[..=strongest];
+    if wanted.contains(&"admin") && !user.is_admin {
+        errs.push("only administrators can create admin-scoped tokens".into());
+    }
+    if let Some(s) = wanted.iter().find(|s| !user.has_scope(s)) {
+        errs.push(format!(
+            "the current credential lacks the {s:?} scope, so it cannot grant it"
+        ));
+    }
+    if errs.is_empty() {
+        Ok(wanted.iter().map(|s| (*s).to_owned()).collect())
+    } else {
+        Err(errs)
+    }
+}
+
+/// Your active personal access tokens, newest first.
+#[utoipa::path(
+    get, path = "/me/tokens", tag = "me", operation_id = "listTokens",
+    params(PageParams),
+    responses((status = 200, body = Page<TokenInfo>), (status = 401, body = Problem))
+)]
+async fn list_tokens(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<Page<TokenInfo>>> {
+    let after: Option<Uuid> = page.after()?;
+    let rows: Vec<TokenInfo> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TOKEN_COLUMNS} FROM api_tokens
+          WHERE user_id = $1 AND revoked_at IS NULL AND ($2::uuid IS NULL OR id < $2)
+          ORDER BY id DESC LIMIT $3"
+    )))
+    .bind(user.id)
+    .bind(after)
+    .bind(i64::from(page.limit()) + 1)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, page.limit(), |t| t.id)))
+}
+
+/// Create a personal access token. The plaintext is in the response only.
+/// Browser sessions only: tokens cannot mint tokens.
+#[utoipa::path(
+    post, path = "/me/tokens", tag = "me", operation_id = "createToken",
+    request_body = CreateToken,
+    responses(
+        (status = 201, body = CreatedToken), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 422, body = Problem),
+    )
+)]
+async fn create_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateToken>,
+) -> ApiResult<(StatusCode, Json<CreatedToken>)> {
+    require_session(&user)?;
+    let name = req.name.trim().to_owned();
+    let mut errs = FieldErrors::default();
+    errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
+    let scopes = effective_scopes(&user, &req.scopes).unwrap_or_else(|e| {
+        errs.add("scopes", e);
+        Vec::new()
+    });
+    if req.expires_at.is_some_and(|t| t <= Utc::now()) {
+        errs.add("expires_at", ["must be in the future".to_owned()]);
+    }
+    errs.into_result()?;
+
+    let raw = token::generate(token::API_TOKEN_PREFIX);
+    let mut tx = state.db.begin().await?;
+    // Serialise token creation per user so the cap holds under concurrency.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= MAX_ACTIVE_TOKENS {
+        return Err(ApiError::invalid(
+            "name",
+            format!("you already have {MAX_ACTIVE_TOKENS} active tokens; revoke one first"),
+        ));
+    }
+    let info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TOKEN_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(user.id)
+    .bind(&name)
+    .bind(token::hash(&raw))
+    .bind(&raw[..12])
+    .bind(&scopes)
+    .bind(req.expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(user.id),
+            action: "token.create",
+            target_type: "api_token",
+            target_id: info.id.to_string(),
+            project_id: None,
+            data: json!({ "name": name, "scopes": scopes, "expires_at": req.expires_at }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(CreatedToken { token: raw, info })))
+}
+
+/// Revoke one of your tokens. With a browser session any of your tokens;
+/// with an API token only that same token (self-revocation).
+#[utoipa::path(
+    delete, path = "/me/tokens/{id}", tag = "me", operation_id = "revokeToken",
+    params(("id" = Uuid, Path, description = "Token id")),
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "A token revoking a different token, read-only token, or missing CSRF header"),
+        (status = 404, body = Problem),
+    )
+)]
+async fn revoke_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    let target: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT name, token_hash FROM api_tokens
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (name, hash) = target.ok_or_else(|| ApiError::not_found("token"))?;
+    if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
+        return Err(ApiError::forbidden(
+            "an API token can only revoke itself; use a browser session to revoke other tokens",
+        ));
+    }
+    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(user.id),
+            action: "token.revoke",
+            target_type: "api_token",
+            target_id: id.to_string(),
+            project_id: None,
+            data: json!({ "name": name, "by": if user.credential == Credential::Session { "session" } else { "self" } }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Revoke all of your tokens. Browser sessions only.
+#[utoipa::path(
+    delete, path = "/me/tokens", tag = "me", operation_id = "revokeAllTokens",
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+    )
+)]
+async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
+    require_session(&user)?;
+    let mut tx = state.db.begin().await?;
+    let revoked = users::revoke_all_tokens(&mut *tx, user.id).await?;
+    audit::record(
+        &mut *tx,
+        audit_self(
+            &user,
+            "token.revoke_all",
+            json!({ "tokens_revoked": revoked }),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub user_agent: Option<String>,
+    pub ip: Option<String>,
+    /// True for the session making this request.
+    pub current: bool,
+}
+
+/// Your active browser sessions, newest first. Browser sessions only.
+#[utoipa::path(
+    get, path = "/me/sessions", tag = "me", operation_id = "listSessions",
+    params(PageParams),
+    responses(
+        (status = 200, body = Page<SessionInfo>), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session"),
+    )
+)]
+async fn list_sessions(
+    State(state): State<AppState>,
+    user: AuthUser,
+    jar: CookieJar,
+    Query(page): Query<PageParams>,
+) -> ApiResult<Json<Page<SessionInfo>>> {
+    require_session(&user)?;
+    // Keyed on (created_at, id), which never change, so pages stay stable
+    // while sessions are in use.
+    let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
+    let rows: Vec<SessionInfo> = sqlx::query_as(
+        "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip,
+                COALESCE(token_hash = $2, false) AS current
+           FROM sessions
+          WHERE user_id = $1 AND expires_at > now()
+            AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
+          ORDER BY created_at DESC, id DESC LIMIT $5",
+    )
+    .bind(user.id)
+    .bind(current_session_hash(&user, &jar))
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(i64::from(page.limit()) + 1)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Page::from_rows(rows, page.limit(), |s| {
+        (s.created_at, s.id)
+    })))
+}
+
+/// Revoke one of your sessions. Revoking the current one signs you out.
+/// Browser sessions only.
+#[utoipa::path(
+    delete, path = "/me/sessions/{id}", tag = "me", operation_id = "revokeSession",
+    params(("id" = Uuid, Path, description = "Session id")),
+    responses(
+        (status = 204), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 404, body = Problem),
+    )
+)]
+async fn revoke_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    jar: CookieJar,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(CookieJar, StatusCode)> {
+    require_session(&user)?;
+    let mut tx = state.db.begin().await?;
+    let was_current: Option<bool> = sqlx::query_scalar(
+        "DELETE FROM sessions WHERE id = $1 AND user_id = $2
+         RETURNING COALESCE(token_hash = $3, false)",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(current_session_hash(&user, &jar))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let was_current = was_current.ok_or_else(|| ApiError::not_found("session"))?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor_id: Some(user.id),
+            action: "auth.session_revoke",
+            target_type: "session",
+            target_id: id.to_string(),
+            project_id: None,
+            data: json!({ "current": was_current }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let jar = if was_current {
+        jar.add(session::cookie(&state.config, String::new(), None))
+    } else {
+        jar
+    };
+    Ok((jar, StatusCode::NO_CONTENT))
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(get_me, update_me))
+        .routes(routes!(get_preferences, put_preferences))
+        .routes(routes!(change_password))
+        .routes(routes!(list_tokens, create_token, revoke_all_tokens))
+        .routes(routes!(revoke_token))
+        .routes(routes!(list_sessions))
+        .routes(routes!(revoke_session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller(is_admin: bool, credential: Credential, scopes: &[&str]) -> AuthUser {
+        AuthUser {
+            id: Uuid::nil(),
+            username: "u".into(),
+            display_name: "U".into(),
+            is_admin,
+            credential,
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn req(scopes: &[&str]) -> Vec<String> {
+        scopes.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn scopes_expand_and_cannot_escalate() {
+        let user = caller(false, Credential::Session, &[]);
+        assert_eq!(effective_scopes(&user, &req(&["read"])).unwrap(), ["read"]);
+        assert_eq!(
+            effective_scopes(&user, &req(&["write"])).unwrap(),
+            ["read", "write"]
+        );
+        assert!(effective_scopes(&user, &req(&["admin"])).is_err());
+        assert!(effective_scopes(&user, &req(&[])).is_err());
+        assert!(effective_scopes(&user, &req(&["root"])).is_err());
+
+        let admin = caller(true, Credential::Session, &[]);
+        assert_eq!(
+            effective_scopes(&admin, &req(&["admin"])).unwrap(),
+            ["read", "write", "admin"]
+        );
+        // Defence in depth (tokens are refused before this): a weaker
+        // credential can never grant a stronger scope.
+        let admin_write = caller(true, Credential::ApiToken, &["read", "write"]);
+        assert!(effective_scopes(&admin_write, &req(&["admin"])).is_err());
+    }
+
+    #[test]
+    fn only_sessions_manage_credentials() {
+        assert!(require_session(&caller(false, Credential::Session, &[])).is_ok());
+        assert!(require_session(&caller(true, Credential::ApiToken, &["admin"])).is_err());
+    }
+
+    #[test]
+    fn preference_defaults() {
+        assert_eq!(with_defaults(json!({}))["theme"], "dark");
+        assert_eq!(with_defaults(json!({"theme": "light"}))["theme"], "light");
+        assert_eq!(with_defaults(json!({"theme": 3, "x": 1}))["theme"], "dark");
+        assert_eq!(with_defaults(json!({"x": 1}))["x"], 1);
+    }
+}
