@@ -9,6 +9,8 @@
 //! * **Global cap**: at most `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` searches
 //!   (default half the connection pool, at least 2) run at once on the
 //!   pod, so logins and every other endpoint always find a connection.
+//!   Board scopes have a separate share of half that, so busy boards never
+//!   make searches queue (together: three quarters of the pool).
 //! * **Slots last as long as the query**: the work runs in its own task that
 //!   holds the slots, so a client that disconnects early does not free its
 //!   slot while its statement is still running.
@@ -98,6 +100,9 @@ pub fn global_cap(pool: u32, configured: Option<usize>) -> usize {
 }
 
 static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+/// Board scopes have their own share (half the global cap, on top of it),
+/// so busy boards never make other people's searches queue.
+static BOARDS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 type Slots = HashMap<(Uuid, Class), Arc<Semaphore>>;
 static USERS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
 
@@ -131,14 +136,12 @@ async fn wait(sem: Arc<Semaphore>, patience: Duration) -> ApiResult<OwnedSemapho
 /// Take a user slot of `class` and a global slot, waiting briefly.
 pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit> {
     let s = settings();
-    let global = GLOBAL
-        .get_or_init(|| {
-            Arc::new(Semaphore::new(global_cap(
-                db.options().get_max_connections(),
-                s.global,
-            )))
-        })
-        .clone();
+    let cap = global_cap(db.options().get_max_connections(), s.global);
+    let global = match class {
+        Class::Board => BOARDS.get_or_init(|| Arc::new(Semaphore::new((cap / 2).max(1)))),
+        Class::Search | Class::Interactive => GLOBAL.get_or_init(|| Arc::new(Semaphore::new(cap))),
+    }
+    .clone();
     let user = wait(user_semaphore(user, class, s.per_user), USER_WAIT).await?;
     let global = wait(global, GLOBAL_WAIT).await?;
     Ok(Permit {

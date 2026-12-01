@@ -10,8 +10,9 @@
 //!   can say the scope was truncated.
 //! * **Hard WIP limits** ([`matching_for_wip`]): evaluated for no viewer, on
 //!   the board's project only, through the caller's connection (which holds
-//!   the project lock), under the cost budget and the search timeout (set in
-//!   a savepoint, so the caller's transaction keeps its own settings). With
+//!   the project lock), under a stricter budget and timeout
+//!   ([`HARD_WIP_MAX_COST`], [`HARD_WIP_TIMEOUT_MS`]; set in a savepoint, so
+//!   the caller's transaction keeps its own settings). With
 //!   proposed values, the changing issue is judged *as it will be*.
 //! * **Saving a board** ([`inspect`]): the OQL must compile within the budget;
 //!   whether it depends on the viewer (`me()`) decides if hard limits allow it.
@@ -37,6 +38,13 @@ use crate::{
     error::{ApiError, ApiResult},
     work::hooks::ProposedValues,
 };
+
+/// OQL of boards with hard WIP limits runs under the project lock on every
+/// issue change, so it gets a quarter of the search budget...
+pub const HARD_WIP_MAX_COST: u32 = compile::MAX_COST / 4;
+/// ...and this long to run (a too slow filter makes changes fail with
+/// `wip_check_unavailable` instead of holding the lock).
+pub const HARD_WIP_TIMEOUT_MS: u64 = 300;
 
 /// The search feature's board-scope evaluator.
 pub struct BoardOql;
@@ -93,6 +101,8 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
     let (plan, _) = compile_unattended(oql)?;
     Ok(OqlInfo {
         viewer_dependent: plan.predicate.as_deref().is_some_and(|p| p.contains(USER)),
+        cost: plan.cost,
+        hard_wip_budget: HARD_WIP_MAX_COST,
     })
 }
 
@@ -147,6 +157,15 @@ pub async fn matching_for_wip(
     let (plan, mut sql) = compile_unattended(oql)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
+    if plan.cost > HARD_WIP_MAX_COST {
+        return Err(ApiError::invalid(
+            "filter_oql",
+            format!(
+                "costs {} (hard WIP limits allow {HARD_WIP_MAX_COST})",
+                plan.cost
+            ),
+        ));
+    }
     let visible = sql.visible(vec![project_id]);
     let overlay = proposed.map(|p| overlay(&mut sql, project_id, p));
     let text = statement(&plan, &mut sql, &visible, false, overlay.as_deref());
@@ -154,7 +173,11 @@ pub async fn matching_for_wip(
     // (and its project lock) carries on untouched.
     let mut sp = conn.begin().await?;
     sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(guard::settings().timeout_ms.to_string())
+        .bind(
+            HARD_WIP_TIMEOUT_MS
+                .min(guard::settings().timeout_ms)
+                .to_string(),
+        )
         .execute(&mut *sp)
         .await?;
     let ids = fetch_ids(&mut sp, text, &sql).await;

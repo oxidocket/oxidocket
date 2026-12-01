@@ -321,19 +321,27 @@ Running a filter whose OQL is no longer valid is a 422 with `oql_error`.
 An agile board may be scoped by OQL (`filter_oql`). The board then shows the
 issues of its project that match, evaluated for whoever looks at it: their
 access, `me()` is them, and the same cost budget, timeout and limits as a
-search (in its own allowance, so a board never waits for the viewer's own
-searches). OQL never reaches beyond the board's project. A board scope
+search (in its own allowance per user and its own share of the server's
+search capacity, so boards never make searches wait, nor the reverse). OQL never reaches beyond the board's project. A board scope
 holds at most 10,000 issues, the first in project rank order; the view then
 says `truncated: true`. OQL is checked when a board is saved: invalid or too
 expensive OQL is a 422 on `filter_oql` with `oql_error`.
 
 Hard WIP limits count the board's cards for everyone alike: the board's OQL
-is evaluated for no particular viewer, on the board's project, and an issue
-change is judged on the values it will have. OQL that depends on who looks
-(`me()`, `currentUser()`) is therefore refused on a board with hard limits
-(422 when setting the OQL, 409 when making a column hard). For an issue
-being created, conditions on fields other than status, type, priority,
-assignee, labels and parent see it as blank.
+is evaluated for no particular viewer, on the board's project. Every change to
+an issue of a project with such a board (any field, on create, update, bulk
+update, board moves, status replacement and sprint changes) is judged on the
+issue exactly as written, inside the change's transaction: if it would
+overfill a column the change is refused (409) and nothing is saved.
+
+Because that check runs on every change while the project is locked, a board
+with hard limits only accepts OQL that does not depend on who looks (no
+`me()`, `currentUser()`) and costs at most a quarter of the search budget
+(62); each check may take at most 300 ms. Otherwise saving is refused (422
+when setting the OQL, 409 when making a column hard). If a filter cannot be
+checked in time, changes are refused with a 409 of type
+`wip_check_unavailable` naming the board; a project admin should simplify
+its filter.
 
 ## Examples
 

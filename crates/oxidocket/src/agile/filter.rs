@@ -151,11 +151,40 @@ pub fn priority_name(p: Priority) -> &'static str {
 pub const MAX_OQL_ISSUES: usize = 10_000;
 
 /// What a board's OQL depends on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OqlInfo {
     /// It depends on who looks (e.g. `me()`), so it cannot define a shared
     /// set such as the cards a hard WIP limit counts.
     pub viewer_dependent: bool,
+    /// What the OQL costs, and the most a board with hard WIP limits allows
+    /// (its OQL runs under the project lock on every change).
+    pub cost: u32,
+    pub hard_wip_budget: u32,
+}
+
+impl OqlInfo {
+    /// Nothing known (no evaluator): nothing to refuse.
+    pub fn unchecked() -> Self {
+        Self {
+            viewer_dependent: false,
+            cost: 0,
+            hard_wip_budget: u32::MAX,
+        }
+    }
+
+    /// Whether a board with hard WIP limits may use this OQL; the reason if not.
+    pub fn hard_wip_problem(&self) -> Option<String> {
+        if self.viewer_dependent {
+            Some("this OQL depends on who looks at the board (such as me()), but a hard WIP limit needs the same cards for everyone: remove the hard limits or the viewer-dependent condition".to_owned())
+        } else if self.cost > self.hard_wip_budget {
+            Some(format!(
+                "boards with hard WIP limits allow OQL costing at most {} (this costs {}), because it is checked on every issue change: simplify it or remove the hard limits",
+                self.hard_wip_budget, self.cost
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// Evaluates an OQL board scope. The search feature implements this and
@@ -164,7 +193,7 @@ pub trait OqlEvaluator: Send + Sync {
     /// Check `oql` when a board is saved: a 422 on `filter_oql` if it is
     /// invalid or too expensive.
     fn inspect(&self, _oql: &str) -> ApiResult<OqlInfo> {
-        Ok(OqlInfo::default())
+        Ok(OqlInfo::unchecked())
     }
 
     /// The board's issues for WIP limits, independent of any viewer: ids of
@@ -206,7 +235,7 @@ pub fn oql_evaluator() -> Option<&'static Arc<dyn OqlEvaluator>> {
 
 /// Check a board's OQL on save (nothing to check without an evaluator).
 pub fn inspect_oql(oql: &str) -> ApiResult<OqlInfo> {
-    oql_evaluator().map_or(Ok(OqlInfo::default()), |e| e.inspect(oql))
+    oql_evaluator().map_or(Ok(OqlInfo::unchecked()), |e| e.inspect(oql))
 }
 
 /// A board's OQL scope for WIP counting (`None`: no OQL, or no evaluator).

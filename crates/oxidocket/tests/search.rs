@@ -1780,6 +1780,201 @@ async fn hard_wip_on_an_oql_board_counts_only_its_cards(pool: PgPool) {
     assert_eq!(col["count"], 1, "{col}");
 }
 
+/// A kanban board scoped by `oql` with a hard limit of 1 on "In Progress".
+async fn hard_board(app: &TestApp, t: &work_support::Team, name: &str, oql: &str) -> String {
+    let b = board(
+        app,
+        &t.admin,
+        "OXI",
+        json!({ "name": name, "kind": "kanban", "filter_oql": oql }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(app, &t.admin, &b).await, "In Progress", 1);
+    app.put(&format!("/api/v1/boards/{b}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols }))
+        .send()
+        .await
+        .assert_status(200);
+    b
+}
+
+fn column_count(view: &Value, name: &str) -> Value {
+    view["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .find(|c| c["name"] == name)
+        .expect("column")["count"]
+        .clone()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_judges_the_written_issue_whatever_the_fields(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let doing = status_id(&app, &t.admin, "OXI", "In Progress").await;
+    let todo = status_id(&app, &t.admin, "OXI", "To Do").await;
+    let patch = |key: &str, body: Value| {
+        let url = format!("/api/v1/issues/{key}");
+        let app = &app;
+        let m = t.member.clone();
+        async move { app.patch(&url).token(&m).json(body).send().await }
+    };
+    // The validator's repro: fields the proposed values do not carry.
+    let b = hard_board(
+        &app,
+        &t,
+        "wip est",
+        "project = OXI AND estimate >= 50 AND summary ~ zzwip",
+    )
+    .await;
+    patch(
+        "OXI-1",
+        json!({ "estimate": 99, "summary": "zzwip one", "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    // Estimate, summary and status together.
+    let res = patch(
+        "OXI-3",
+        json!({ "status_id": doing, "estimate": 99, "summary": "zzwip two" }),
+    )
+    .await;
+    res.assert_status(409);
+    assert!(res.text().contains("wip est"), "{}", res.text());
+    // Created straight into the full column.
+    let res = app
+        .post("/api/v1/projects/OXI/issues")
+        .token(&t.member)
+        .json(json!({ "summary": "zzwip three", "estimate": 99, "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
+    // Summary only: an issue already in progress joins the board by its text.
+    patch("OXI-4", json!({ "status_id": doing, "estimate": 99 }))
+        .await
+        .assert_status(200);
+    patch("OXI-4", json!({ "summary": "zzwip four" }))
+        .await
+        .assert_status(409);
+    // Bulk: all or nothing.
+    patch("OXI-1", json!({ "status_id": todo }))
+        .await
+        .assert_status(200);
+    patch("OXI-5", json!({ "estimate": 99, "summary": "zzwip five" }))
+        .await
+        .assert_status(200);
+    let res = app
+        .post("/api/v1/projects/OXI/issues/bulk-update")
+        .token(&t.member)
+        .json(json!({ "issues": ["OXI-1", "OXI-5"], "changes": { "status_id": doing } }))
+        .send()
+        .await;
+    res.assert_status(409);
+    let v = app
+        .get(&format!("/api/v1/boards/{b}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(
+        column_count(&v.json, "In Progress"),
+        0,
+        "nothing was half-applied"
+    );
+    // Rejected changes left no trace; allowed ones still work.
+    let oxi3 = app
+        .get("/api/v1/issues/OXI-3")
+        .token(&t.member)
+        .send()
+        .await;
+    assert_ne!(oxi3.json["summary"], "zzwip two");
+    patch("OXI-5", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    // Due date only, on a second board.
+    let due = hard_board(&app, &t, "wip due", "due IS NOT EMPTY AND label = duewip").await;
+    patch(
+        "OXI-2",
+        json!({ "labels": ["duewip"], "due_date": "2027-01-01" }),
+    )
+    .await
+    .assert_status(200);
+    patch("OXI-3", json!({ "labels": ["duewip"], "status_id": doing }))
+        .await
+        .assert_status(200);
+    patch("OXI-3", json!({ "due_date": "2027-02-01" }))
+        .await
+        .assert_status(409);
+    let v = app
+        .get(&format!("/api/v1/boards/{due}/view"))
+        .token(&t.viewer)
+        .send()
+        .await;
+    assert_eq!(column_count(&v.json, "In Progress"), 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_oql_has_a_stricter_budget_and_fails_cleanly(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    let doing = status_id(&app, &t.admin, "OXI", "In Progress").await;
+    // Fine for a search (and a soft board), too costly for a hard limit.
+    let costly = "text ~ alpha OR text ~ beta";
+    let soft = board(
+        &app,
+        &t.admin,
+        "OXI",
+        json!({ "name": "Costly", "kind": "kanban", "filter_oql": costly }),
+    )
+    .await;
+    let cols = hard_columns(&board_json(&app, &t.admin, &soft).await, "In Progress", 1);
+    let res = app
+        .put(&format!("/api/v1/boards/{soft}/columns"))
+        .token(&t.admin)
+        .json(json!({ "columns": cols.clone() }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert!(
+        res.text()
+            .contains("hard WIP limits allow OQL costing at most"),
+        "{}",
+        res.text()
+    );
+    let res = app
+        .post("/api/v1/projects/OXI/boards")
+        .token(&t.admin)
+        .json(json!({ "name": "Costly hard", "kind": "kanban", "filter_oql": costly, "columns": cols }))
+        .send()
+        .await;
+    assert_invalid(&res, "filter_oql");
+    // A filter that cannot be checked (here: stored over the budget, as an
+    // older version could) refuses changes with a clear 409, not a 422 about
+    // the issue.
+    let b = hard_board(&app, &t, "Slow board", "label = slow").await;
+    sqlx::query("UPDATE boards SET filter_oql = $2 WHERE id = $1::uuid")
+        .bind(&b)
+        .bind(costly)
+        .execute(app.db())
+        .await
+        .expect("stale");
+    let res = app
+        .patch("/api/v1/issues/OXI-1")
+        .token(&t.member)
+        .json(json!({ "status_id": doing }))
+        .send()
+        .await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "wip_check_unavailable", "{}", res.text());
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Slow board")
+    );
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn board_oql_is_validated_on_save(pool: PgPool) {
     let app = TestApp::new(pool);

@@ -461,9 +461,11 @@ pub async fn set_columns(
     }
     if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
         && let Some(q) = board.filter_oql.as_deref()
-        && super::filter::inspect_oql(q).is_ok_and(|i| i.viewer_dependent)
+        && let Some(why) = super::filter::inspect_oql(q)
+            .ok()
+            .and_then(|i| i.hard_wip_problem())
     {
-        return Err(ApiError::conflict(VIEWER_DEPENDENT_HARD));
+        return Err(ApiError::conflict(why));
     }
     let mut errors = FieldErrors::default();
     validate_columns(
@@ -587,7 +589,7 @@ async fn validate_scope(
     if let Some(f) = filter {
         f.validate(conn, errors, project_id).await?;
     }
-    let mut info = super::filter::OqlInfo::default();
+    let mut info = super::filter::OqlInfo::unchecked();
     if let Some(q) = oql {
         errors.text("filter_oql", q, 1, super::filter::MAX_OQL);
         // Compiles, within the cost budget (when search is available).
@@ -612,20 +614,17 @@ async fn validate_scope(
     Ok(info)
 }
 
-/// Hard WIP limits count one set of cards for everyone, so a board with a
-/// hard limit cannot be scoped by OQL that depends on who looks (`me()`).
-const VIEWER_DEPENDENT_HARD: &str = "this OQL depends on who looks at the board (such as me()), \
-     but a hard WIP limit needs the same cards for everyone: remove the hard limits or the \
-     viewer-dependent condition";
-
-/// Refuse viewer-dependent OQL on a board with hard limits in `columns`.
+/// Refuse OQL a board with hard limits in `columns` cannot use
+/// (viewer-dependent, or over the stricter budget).
 fn refuse_viewer_dependent(
     errors: &mut FieldErrors,
     info: super::filter::OqlInfo,
     columns: &[Column],
 ) {
-    if info.viewer_dependent && has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip))) {
-        errors.add("filter_oql", VIEWER_DEPENDENT_HARD);
+    if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
+        && let Some(why) = info.hard_wip_problem()
+    {
+        errors.add("filter_oql", why);
     }
 }
 
@@ -689,8 +688,10 @@ pub async fn create(
         None => default_columns(conn, project_id).await?,
     };
     validate_columns(conn, &mut errors, None, project_id, &mut columns).await?;
-    if oql_info.viewer_dependent && has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip))) {
-        errors.add("filter_oql", VIEWER_DEPENDENT_HARD);
+    if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
+        && let Some(why) = oql_info.hard_wip_problem()
+    {
+        errors.add("filter_oql", why);
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM boards WHERE project_id = $1")
         .bind(project_id)
