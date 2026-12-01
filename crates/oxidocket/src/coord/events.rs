@@ -18,6 +18,11 @@ const MAX_PAYLOAD: usize = 7900;
 /// `issue:<uuid>`, `user:<uuid>`; `kind` says what happened, e.g. `issue.updated`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Event {
+    /// Unique per change (`UUIDv7`, time-ordered). Publish the same change on
+    /// several topics with [`Event::on_topic`] so every copy shares the id;
+    /// clients dedupe on it instead of on payload contents.
+    #[serde(default)]
+    pub id: Option<uuid::Uuid>,
     pub topic: String,
     pub kind: String,
     #[serde(default)]
@@ -27,9 +32,19 @@ pub struct Event {
 impl Event {
     pub fn new(topic: impl Into<String>, kind: impl Into<String>, data: Value) -> Self {
         Self {
+            id: Some(uuid::Uuid::now_v7()),
             topic: topic.into(),
             kind: kind.into(),
             data,
+        }
+    }
+
+    /// The same change (same `id`) addressed to another topic.
+    #[must_use]
+    pub fn on_topic(&self, topic: impl Into<String>) -> Self {
+        Self {
+            topic: topic.into(),
+            ..self.clone()
         }
     }
 }
@@ -57,7 +72,10 @@ impl Events {
         let mut payload =
             serde_json::to_string(event).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         if payload.len() > MAX_PAYLOAD {
-            let slim = Event::new(&event.topic, &event.kind, Value::Null);
+            let slim = Event {
+                data: Value::Null,
+                ..event.clone()
+            };
             payload = serde_json::to_string(&slim).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         }
         sqlx::query("SELECT pg_notify($1, $2)")
@@ -102,5 +120,23 @@ impl Events {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_have_unique_ids_shared_across_topics() {
+        let a = Event::new("project:1", "issue.updated", Value::Null);
+        let b = Event::new("project:1", "issue.updated", Value::Null);
+        assert!(a.id.is_some());
+        assert_ne!(a.id, b.id, "two changes must be distinguishable");
+        let copy = a.on_topic("issue:9");
+        assert_eq!(copy.id, a.id);
+        assert_eq!(copy.topic, "issue:9");
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json["id"].is_string());
     }
 }

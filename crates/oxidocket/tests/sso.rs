@@ -833,7 +833,8 @@ async fn saml_ticket_only_works_in_the_starting_browser(pool: PgPool) {
         Some("/login?sso_error=login_wrong_browser")
     );
     assert!(cookie_value(&res, "oxidocket_session").is_none());
-    // Looking is free, but a POST from the wrong browser burns the ticket.
+    // A POST (or cancel) from another browser neither signs in nor burns the
+    // ticket: the binding is checked before the ticket is used up.
     let res = app
         .post("/api/v1/auth/sso/complete")
         .body(
@@ -846,6 +847,71 @@ async fn saml_ticket_only_works_in_the_starting_browser(pool: PgPool) {
         res.header("location"),
         Some("/login?sso_error=login_wrong_browser")
     );
+    let res = app
+        .post("/api/v1/auth/sso/cancel")
+        .body(
+            "application/x-www-form-urlencoded",
+            complete_form(&location),
+        )
+        .send()
+        .await;
+    assert_eq!(res.header("location"), Some("/login"));
+    // The real browser can still finish, exactly once.
+    let res = complete_login(&app, &location, &b.cookie).await;
+    assert_eq!(res.header("location"), Some("/"));
+    assert!(cookie_value(&res, "oxidocket_session").is_some());
+    let res = complete_login(&app, &location, &b.cookie).await;
+    assert_eq!(
+        res.header("location"),
+        Some("/login?sso_error=login_expired")
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn cancelling_on_the_confirmation_page_drops_the_login(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, default_mapping()).await;
+    let b = start_saml(&app, &s, "/").await;
+    let res = post_acs(&app, &s, &b, &signed(&s, &b, "alice", ALICE)).await;
+    let location = res.header("location").unwrap().to_owned();
+    let page = app.get(&location).header("cookie", &b.cookie).send().await;
+    assert!(
+        page.text()
+            .contains(r#"formaction="/api/v1/auth/sso/cancel""#)
+    );
+    // A cross-origin cancel is refused outright.
+    app.post("/api/v1/auth/sso/cancel")
+        .header("cookie", &b.cookie)
+        .header("origin", "https://evil.example")
+        .body(
+            "application/x-www-form-urlencoded",
+            complete_form(&location),
+        )
+        .send()
+        .await
+        .assert_status(403);
+    let res = app
+        .post("/api/v1/auth/sso/cancel")
+        .header("cookie", &b.cookie)
+        .header("origin", PUBLIC)
+        .body(
+            "application/x-www-form-urlencoded",
+            complete_form(&location),
+        )
+        .send()
+        .await;
+    res.assert_status(303);
+    assert_eq!(res.header("location"), Some("/login"));
+    let cleared = res
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|c| c.starts_with("oxidocket_sso_") && c.contains("Max-Age=0"));
+    assert!(cleared, "flow cookie cleared");
+    assert!(cookie_value(&res, "oxidocket_session").is_none());
+    // The ticket is gone.
     let res = complete_login(&app, &location, &b.cookie).await;
     assert_eq!(
         res.header("location"),
