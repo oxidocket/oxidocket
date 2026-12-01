@@ -162,7 +162,7 @@ pub enum WipScope<'a> {
 }
 
 /// What a board's OQL depends on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OqlInfo {
     /// It depends on who looks (e.g. `me()`), so it cannot define a shared
     /// set such as the cards a hard WIP limit counts.
@@ -171,6 +171,10 @@ pub struct OqlInfo {
     /// (its OQL runs under the project lock on every change).
     pub cost: u32,
     pub hard_wip_budget: u32,
+    /// Fields it uses whose values live in other rows (comments, watchers,
+    /// sprints...): they change without the issue changing, so no WIP check
+    /// would see them change.
+    pub related_fields: Vec<String>,
 }
 
 impl OqlInfo {
@@ -180,6 +184,7 @@ impl OqlInfo {
             viewer_dependent: false,
             cost: 0,
             hard_wip_budget: u32::MAX,
+            related_fields: Vec::new(),
         }
     }
 
@@ -187,6 +192,10 @@ impl OqlInfo {
     pub fn hard_wip_problem(&self) -> Option<String> {
         if self.viewer_dependent {
             Some("this OQL depends on who looks at the board (such as me()), but a hard WIP limit needs the same cards for everyone: remove the hard limits or the viewer-dependent condition".to_owned())
+        } else if let Some(field) = self.related_fields.first() {
+            Some(format!(
+                "this OQL uses `{field}`, whose values live outside the issue (adding a comment, a watcher or a sprint does not change the issue), so a hard WIP limit could not be checked when they change: remove the hard limits or the `{field}` condition"
+            ))
         } else if self.cost > self.hard_wip_budget {
             Some(format!(
                 "boards with hard WIP limits allow OQL costing at most {} (this costs {}), because it is checked on every issue change: simplify it or remove the hard limits",

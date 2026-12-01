@@ -18,8 +18,21 @@
 //!   board only and is audited with the columns it exceeded.
 //!
 //! Counting uses each board's structured filter and sprint scope. An OQL
-//! filter cannot be evaluated under the lock, so for hard limits an OQL board
-//! treats every issue as in scope (never less strict).
+//! board's filter is evaluated by the registered `OqlEvaluator` for no
+//! particular viewer, on the written issue, after the write and still under
+//! the lock (`check_written`), so any field the OQL uses is covered. For
+//! that, a hard-limited board refuses OQL that depends on the viewer, on
+//! related rows (`comment`, `watcher`, `sprint`: adding one does not change
+//! the issue, so no check would run) or that exceeds the stricter budget
+//! (see [`filter::OqlInfo::hard_wip_problem`]).
+//!
+//! Not covered: configuration changes (renaming a status, type or user,
+//! moving a status to another category) may change what an OQL filter
+//! matches; the column then shows `over`. And because every field may affect
+//! an OQL match, every change in a project with a hard OQL board takes the
+//! project lock (`watches_any_field`): the validator measured about 470
+//! writes/s at p95 26 ms with ten writers, against 2,550/s without, which is
+//! ample for human edits.
 
 use futures_util::future::BoxFuture;
 use serde::Serialize;

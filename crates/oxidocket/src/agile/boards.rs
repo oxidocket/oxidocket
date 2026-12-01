@@ -615,10 +615,10 @@ async fn validate_scope(
 }
 
 /// Refuse OQL a board with hard limits in `columns` cannot use
-/// (viewer-dependent, or over the stricter budget).
-fn refuse_viewer_dependent(
+/// (viewer-dependent, on related rows, or over the stricter budget).
+fn refuse_for_hard_wip(
     errors: &mut FieldErrors,
-    info: super::filter::OqlInfo,
+    info: &super::filter::OqlInfo,
     columns: &[Column],
 ) {
     if has_hard_limit(columns.iter().map(|c| (c.enforce, c.max_wip)))
@@ -780,7 +780,7 @@ pub async fn update(
         hide_done,
     )
     .await?;
-    refuse_viewer_dependent(&mut errors, oql_info, &before.columns);
+    refuse_for_hard_wip(&mut errors, &oql_info, &before.columns);
     let swimlanes = c.swimlanes.unwrap_or(before.swimlanes);
     let ordering = c.ordering.unwrap_or(before.ordering);
     let parallel = c

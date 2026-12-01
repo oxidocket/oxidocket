@@ -140,6 +140,9 @@ pub struct Plan {
     pub warnings: Vec<OqlError>,
     /// The query's cost (at most [`MAX_COST`]).
     pub cost: u32,
+    /// Fields used whose values live in related rows (see
+    /// `Field::depends_on_related_rows`), in order of first use.
+    pub related_fields: Vec<&'static str>,
 }
 
 /// Default when a query has no `ORDER BY`: newest first.
@@ -151,6 +154,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         sql,
         cost: 0,
         warnings: Vec::new(),
+        related_fields: Vec::new(),
     };
     let predicate = q.filter.as_ref().map(|e| c.expr(e)).transpose()?;
     let (order, order_id) = if q.order.is_empty() {
@@ -165,6 +169,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         order_id,
         warnings: c.warnings,
         cost: c.cost,
+        related_fields: c.related_fields,
     })
 }
 
@@ -241,6 +246,7 @@ struct Compiler<'a> {
     sql: &'a mut Sql,
     cost: u32,
     warnings: Vec<OqlError>,
+    related_fields: Vec<&'static str>,
 }
 
 /// What a predicate costs, roughly in milliseconds of database time on
@@ -345,6 +351,9 @@ impl Compiler<'_> {
             }
         }
         let field = fields::find(&c.field.value).ok_or_else(|| unknown_field(&c.field))?;
+        if field.depends_on_related_rows() && !self.related_fields.contains(&field.name) {
+            self.related_fields.push(field.name);
+        }
         if !field.filterable() {
             return Err(field_error(
                 &c.field,
@@ -1324,6 +1333,7 @@ mod tests {
                     condition: "sp.state = 'active' AND sp.owner = {user}",
                 }],
                 suggest: None,
+                related_rows: true,
             }),
             nullable: true,
             sort: &[],
@@ -1345,6 +1355,7 @@ mod tests {
             sql: &mut sql,
             cost: 0,
             warnings: Vec::new(),
+            related_fields: Vec::new(),
         };
         let by_fn = c
             .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))

@@ -105,6 +105,11 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
         viewer_dependent: plan.predicate.as_deref().is_some_and(|p| p.contains(USER)),
         cost: plan.cost,
         hard_wip_budget: HARD_WIP_MAX_COST,
+        related_fields: plan
+            .related_fields
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect(),
     })
 }
 

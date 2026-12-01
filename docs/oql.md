@@ -335,13 +335,35 @@ issue exactly as written, inside the change's transaction: if it would
 overfill a column the change is refused (409) and nothing is saved.
 
 Because that check runs on every change while the project is locked, a board
-with hard limits only accepts OQL that does not depend on who looks (no
-`me()`, `currentUser()`) and costs at most a quarter of the search budget
-(62); each check may take at most 300 ms. Otherwise saving is refused (422
-when setting the OQL, 409 when making a column hard). If a filter cannot be
+with hard limits only accepts OQL that:
+
+* does not depend on who looks (no `me()`, `currentUser()`);
+* does not use fields whose values live outside the issue: `comment`,
+  `watcher`, `sprint`, and any contributed field backed by another table.
+  Adding a comment, a watcher or a sprint does not change the issue, so no
+  check would see the issue enter the board;
+* costs at most a quarter of the search budget (62); each check may take at
+  most 300 ms.
+
+Otherwise saving is refused (422 when setting the OQL, 409 when making a
+column hard). Soft limits accept any valid OQL. If a filter cannot be
 checked in time, changes are refused with a 409 of type
 `wip_check_unavailable` naming the board; a project admin should simplify
 its filter.
+
+Two limits of hard WIP on OQL boards:
+
+* Configuration changes are not checked. Renaming a status, a type or a
+  user, or moving a status to another category, can change which issues an
+  OQL filter matches (`status = Review`, `category = done`) and so overfill a
+  column without any refusal; the column then shows `over`. These are admin
+  actions, like the board configuration itself.
+* Every change to an issue in a project with a hard-limited OQL board is
+  checked, whatever field it touches (any field may affect the match), so
+  those changes take the project lock one at a time. Measured with ten
+  concurrent writers: about 470 changes/s at p95 26 ms, against about
+  2,550/s without such a board. That is far above human editing rates, but
+  bulk imports into such a project are slower.
 
 ## Examples
 

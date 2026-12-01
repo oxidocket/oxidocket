@@ -2060,6 +2060,89 @@ async fn board_oql_is_validated_on_save(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_refuses_oql_on_related_data(pool: PgPool) {
+    // The validator's repros: adding a comment, a watcher or a sprint puts an
+    // issue on the board without changing the issue, so no WIP check sees it.
+    // Such filters are refused on hard-limited boards when configured.
+    let app = TestApp::new(pool);
+    let t = fixture(&app).await;
+    for oql in [
+        "comment ~ zzhot",
+        "watcher = oxi_viewer",
+        "sprint = currentSprint()",
+        "label = x AND (comments ~ hot OR sprint IN openSprints())",
+    ] {
+        // Soft limits are fine.
+        let b = board(
+            &app,
+            &t.admin,
+            "OXI",
+            json!({ "name": "Related", "kind": "kanban", "filter_oql": oql }),
+        )
+        .await;
+        let json = board_json(&app, &t.admin, &b).await;
+        let mut soft = hard_columns(&json, "In Progress", 1);
+        for c in soft.as_array_mut().expect("columns") {
+            c["enforce"] = json!("soft");
+        }
+        app.put(&format!("/api/v1/boards/{b}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": soft }))
+            .send()
+            .await
+            .assert_status(200);
+        // Switching a column to hard is a conflict naming the field.
+        let hard = hard_columns(&json, "In Progress", 1);
+        let res = app
+            .put(&format!("/api/v1/boards/{b}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": hard.clone() }))
+            .send()
+            .await;
+        res.assert_status(409);
+        assert!(
+            res.text().contains("outside the issue"),
+            "{oql}: {}",
+            res.text()
+        );
+        // Setting the filter on a hard-limited board, or creating one, is invalid.
+        let plain = board(
+            &app,
+            &t.admin,
+            "OXI",
+            json!({ "name": "Plain", "kind": "kanban" }),
+        )
+        .await;
+        let hard = hard_columns(&board_json(&app, &t.admin, &plain).await, "In Progress", 1);
+        app.put(&format!("/api/v1/boards/{plain}/columns"))
+            .token(&t.admin)
+            .json(json!({ "columns": hard.clone() }))
+            .send()
+            .await
+            .assert_status(200);
+        let res = app
+            .patch(&format!("/api/v1/boards/{plain}"))
+            .token(&t.admin)
+            .json(json!({ "filter_oql": oql }))
+            .send()
+            .await;
+        assert_invalid(&res, "filter_oql");
+        assert!(
+            res.text().contains("outside the issue"),
+            "{oql}: {}",
+            res.text()
+        );
+        let res = app
+            .post("/api/v1/projects/OXI/boards")
+            .token(&t.admin)
+            .json(json!({ "name": "Hard related", "kind": "kanban", "filter_oql": oql, "columns": hard }))
+            .send()
+            .await;
+        assert_invalid(&res, "filter_oql");
+    }
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn oql_board_views_do_not_stall_the_pool(pool: PgPool) {
     // A small pool that gives up quickly: a view holding a connection while
     // waiting for the evaluator's would exhaust it and time out others.

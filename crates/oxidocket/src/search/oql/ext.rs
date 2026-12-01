@@ -56,6 +56,10 @@ pub struct ExtField {
     pub functions: &'static [ExtFunction],
     /// Autocomplete values.
     pub suggest: Option<ExtSuggest>,
+    /// The values live in rows other than the issue's own (another table),
+    /// which can change without the issue changing: such a field cannot
+    /// scope a board with hard WIP limits (see `Field::depends_on_related_rows`).
+    pub related_rows: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,6 +132,7 @@ static SPRINT: ExtField = ExtField {
         detail: "sprint_project.key || ', ' || sp.state",
         order: "sp.state = 'active' DESC, sp.state = 'future' DESC, sp.started_at DESC NULLS FIRST, sp.number DESC",
     }),
+    related_rows: true,
 };
 
 /// Contributed fields (see the module docs).
