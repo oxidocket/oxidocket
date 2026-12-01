@@ -29,6 +29,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    admin::settings::{EffectiveSignup, signup_policy},
     audit,
     auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
     error::{ApiError, ApiResult, Problem},
@@ -125,13 +126,15 @@ pub async fn finish_login(
     client: &ClientInfo,
     user_id: Uuid,
     method: &str,
+    provider_id: Option<Uuid>,
 ) -> ApiResult<(CookieJar, LoginResponse)> {
     if let Some(old) = jar.get(SESSION_COOKIE) {
         session::destroy(&state.db, old.value()).await?;
     }
-    let cookie = session::create(
+    let cookie = session::create_with_ttl(
         &state.db,
         &state.config,
+        crate::admin::settings::session_ttl(state).await?,
         user_id,
         client.user_agent.as_deref(),
         client.ip.as_deref(),
@@ -145,7 +148,7 @@ pub async fn finish_login(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "method": method, "ip": client.ip }),
+            data: json!({ "method": method, "provider_id": provider_id, "ip": client.ip }),
         },
     )
     .await?;
@@ -154,7 +157,7 @@ pub async fn finish_login(
 }
 
 /// The one response for every failed credential check.
-fn invalid_credentials() -> Response {
+pub fn invalid_credentials() -> Response {
     let body = Problem {
         kind: "invalid_credentials".into(),
         title: "Unauthorized".into(),
@@ -202,7 +205,7 @@ struct Credentials {
     responses(
         (status = 200, body = LoginResponse, description = "Signed in; `oxidocket_session` cookie set"),
         (status = 401, body = Problem, description = "Invalid username or password"),
-        (status = 403, body = Problem, description = "Missing CSRF header"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or local login is disabled"),
         (status = 429, body = Problem, description = "Too many failed attempts"),
     )
 )]
@@ -214,6 +217,13 @@ async fn login(
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     require_csrf(&headers)?;
+    // An administrator may turn local accounts off in favour of SSO
+    // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
+    if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
+        return Err(ApiError::forbidden(
+            "username and password login is disabled; use single sign-on",
+        ));
+    }
     let identifier = req.username.trim().to_lowercase();
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL
@@ -282,7 +292,7 @@ async fn login(
     };
     let user_id = user.id;
     attempt.succeeded(&state.db).await?;
-    let (jar, body) = finish_login(&state, jar, &client, user_id, "local").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user_id, "local", None).await?;
     Ok((jar, Json(body)).into_response())
 }
 
@@ -323,22 +333,15 @@ async fn logout(
     Ok((jar.add(removal), StatusCode::NO_CONTENT))
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct SignupSettings {
-    /// Whether `POST /auth/signup` is open (`OXIDOCKET_ALLOW_SIGNUP`).
-    pub enabled: bool,
-}
-
-/// Whether self-registration is enabled. Public.
+/// Whether self-registration is enabled. Public. The policy comes from the
+/// instance settings, else `OXIDOCKET_ALLOW_SIGNUP`.
 #[utoipa::path(
     get, path = "/auth/signup", tag = "auth", operation_id = "getSignupSettings",
     security(()),
-    responses((status = 200, body = SignupSettings))
+    responses((status = 200, body = EffectiveSignup))
 )]
-async fn signup_settings(State(state): State<AppState>) -> Json<SignupSettings> {
-    Json(SignupSettings {
-        enabled: state.config.allow_signup,
-    })
+async fn signup_settings(State(state): State<AppState>) -> ApiResult<Json<EffectiveSignup>> {
+    Ok(Json(signup_policy(&state).await?))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -370,12 +373,14 @@ async fn signup(
     jar: CookieJar,
     Json(req): Json<SignupRequest>,
 ) -> ApiResult<(StatusCode, CookieJar, Json<LoginResponse>)> {
-    if !state.config.allow_signup {
+    let policy = signup_policy(&state).await?;
+    if !policy.enabled {
         return Err(ApiError::forbidden("self-registration is disabled"));
     }
     require_csrf(&headers)?;
     let username = req.username.trim().to_owned();
     let email = users::normalize_email(req.email);
+    policy.check(email.as_deref())?;
     NewUser::validate(
         &username,
         email.as_deref(),
@@ -418,7 +423,7 @@ async fn signup(
     )
     .await?;
     tx.commit().await?;
-    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup").await?;
+    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }
 

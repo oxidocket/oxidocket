@@ -66,8 +66,11 @@ async fn list_projects(
 async fn create_project(
     State(state): State<AppState>,
     user: AuthUser,
-    JsonBody(body): JsonBody<NewProject>,
+    JsonBody(mut body): JsonBody<NewProject>,
 ) -> ApiResult<(StatusCode, Json<Project>)> {
+    if body.visibility.is_none() {
+        body.visibility = Some(crate::admin::settings::default_project_visibility(&state).await?);
+    }
     let mut tx = state.db.begin().await?;
     let project = projects::create(&mut tx, &state.events, Viewer::from(&user), body).await?;
     tx.commit().await?;
