@@ -38,6 +38,7 @@ use prometheus_client::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use subtle::ConstantTimeEq;
 
 use crate::state::AppState;
 
@@ -198,8 +199,8 @@ impl Metrics {
             .set((size - idle).max(0));
         self.pool_max.set(i64::from(max_connections));
 
-        match queue_depth(db).await {
-            Ok((queued, running, oldest)) => {
+        match tokio::time::timeout(crate::db::PROBE_TIMEOUT, queue_depth(db)).await {
+            Ok(Ok((queued, running, oldest))) => {
                 self.db_up.set(1);
                 self.jobs
                     .get_or_create(&StatusLabel { status: "queued" })
@@ -209,8 +210,12 @@ impl Metrics {
                     .set(running);
                 self.oldest_queued.set(oldest);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "metrics: job queue query failed");
+                self.db_up.set(0);
+            }
+            Err(_) => {
+                tracing::warn!("metrics: job queue query timed out");
                 self.db_up.set(0);
             }
         }
@@ -276,14 +281,18 @@ async fn scrape(State(state): State<AppState>, headers: HeaderMap) -> Response {
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response()
 }
 
-/// Compare digests rather than raw strings so timing reveals nothing useful.
+/// `Authorization: Bearer <token>` (scheme case-insensitive), compared in
+/// constant time over fixed-length digests.
 fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|given| {
-            Sha256::digest(given.trim().as_bytes()) == Sha256::digest(expected.as_bytes())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .is_some_and(|(_, given)| {
+            let given = Sha256::digest(given.trim().as_bytes());
+            let expected = Sha256::digest(expected.as_bytes());
+            bool::from(given.as_slice().ct_eq(expected.as_slice()))
         })
 }
 

@@ -15,6 +15,7 @@ pub struct AppState {
     pub events: Events,
     pub jobs: Arc<JobRegistry>,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub shutdown: crate::coord::shutdown::Shutdown,
 }
 
 impl AppState {
@@ -25,6 +26,7 @@ impl AppState {
             events: Events::default(),
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),
+            shutdown: crate::coord::shutdown::Shutdown::default(),
         }
     }
 }

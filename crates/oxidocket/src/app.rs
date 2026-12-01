@@ -112,10 +112,15 @@ async fn api_not_found() -> ApiError {
 
 /// Readiness: can we reach the database? Kubernetes stops routing to us if not.
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    match sqlx::query("SELECT 1").execute(&state.db).await {
-        Ok(_) => (StatusCode::OK, "ready"),
-        Err(e) => {
+    let ping = sqlx::query("SELECT 1").execute(&state.db);
+    match tokio::time::timeout(crate::db::PROBE_TIMEOUT, ping).await {
+        Ok(Ok(_)) => (StatusCode::OK, "ready"),
+        Ok(Err(e)) => {
             tracing::warn!(error = %e, "readiness check failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+        }
+        Err(_) => {
+            tracing::warn!("readiness check timed out");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
         }
     }

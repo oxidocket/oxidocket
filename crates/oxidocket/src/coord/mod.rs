@@ -7,3 +7,4 @@
 pub mod events;
 pub mod jobs;
 pub mod lock;
+pub mod shutdown;

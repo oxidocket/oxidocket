@@ -60,10 +60,10 @@ async fn serve() -> anyhow::Result<()> {
     }
 
     let listen = config.listen;
-    let workers = config.workers;
+    let worker_count = config.workers;
     let state = AppState::new(pool.clone(), config);
     state.events.spawn_listener(pool.clone());
-    jobs::spawn_workers(&state, workers);
+    let workers = jobs::spawn_workers(&state, worker_count);
     bootstrap::spawn_housekeeping(pool);
     metrics::spawn_server(&state)
         .await
@@ -75,14 +75,26 @@ async fn serve() -> anyhow::Result<()> {
         listener,
         app::build(&state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(state.shutdown.clone()))
     .await?;
+    // Workers stopped claiming at the signal; give in-flight jobs time to finish.
+    if tokio::time::timeout(WORKER_DRAIN, jobs::drain(workers))
+        .await
+        .is_err()
+    {
+        tracing::warn!("in-flight jobs still running; they are retried after their lease expires");
+    }
     tracing::info!("shut down cleanly");
     Ok(())
 }
 
+/// Jobs drain in parallel with HTTP (workers stop claiming at the signal);
+/// this caps any extra wait once HTTP is done. A job cut off by SIGKILL is
+/// re-queued when its lease expires.
+const WORKER_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Kubernetes sends SIGTERM; developers press Ctrl-C.
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown: oxidocket::coord::shutdown::Shutdown) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -96,5 +108,6 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { () = ctrl_c => {}, () = term => {} }
-    tracing::info!("shutdown signal received, draining connections");
+    tracing::info!("shutdown signal received, draining connections and jobs");
+    shutdown.begin();
 }
