@@ -202,7 +202,10 @@ struct Writer<'a> {
     ids: IdMap,
     renamed: Vec<(String, String)>,
     issue_seq: HashMap<Uuid, i64>,
-    parents: Vec<(Uuid, Uuid, String)>,
+    /// (issue, parent, key, line) to attach once every issue exists.
+    parents: Vec<(Uuid, Uuid, String, u64)>,
+    /// The line of the record being written.
+    line: u64,
     issues_done: bool,
     members: HashMap<(Uuid, Uuid), ProjectRole>,
     keys: HashMap<Uuid, String>,
@@ -230,7 +233,7 @@ impl Writer<'_> {
             return Ok(());
         }
         self.issues_done = true;
-        for (issue, parent, key) in std::mem::take(&mut self.parents) {
+        for (issue, parent, key, line) in std::mem::take(&mut self.parents) {
             let parent = self.ids.get(parent);
             import::set_parent(self.conn, issue, Some(parent))
                 .await
@@ -239,7 +242,7 @@ impl Writer<'_> {
                     at: Some((
                         At {
                             entity: Entity::Issues,
-                            line: 0,
+                            line,
                         },
                         format!("parent of {key}"),
                     )),
@@ -380,8 +383,12 @@ impl Writer<'_> {
                 let id = self.ids.own(remap, i.id);
                 let project = self.ids.get(i.project_id);
                 if let Some(parent) = i.parent_id {
-                    self.parents
-                        .push((id, parent, issue_key(&self.keys, i.project_id, i.number)));
+                    self.parents.push((
+                        id,
+                        parent,
+                        issue_key(&self.keys, i.project_id, i.number),
+                        self.line,
+                    ));
                 }
                 let mut imported = issue_import(&i);
                 imported.id = id;
@@ -604,6 +611,7 @@ pub async fn apply(
         renamed: Vec::new(),
         issue_seq: HashMap::new(),
         parents: Vec::new(),
+        line: 0,
         issues_done: false,
         members: HashMap::new(),
         keys: HashMap::new(),
@@ -614,6 +622,7 @@ pub async fn apply(
             writer.finish_issues().await?;
         }
         let what = reference(&record, &writer.keys);
+        writer.line = at.line;
         writer.record(record).await.map_err(|error| ApplyError {
             error,
             at: Some((at, what)),

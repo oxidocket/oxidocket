@@ -191,8 +191,10 @@ impl Out<'_> {
     }
 }
 
-/// Rows per encoded batch: bounded memory even with 100 KB descriptions.
-const BATCH: usize = 256;
+/// Rows per encoded batch. Small batches keep memory flat: with 256 rows of
+/// 100 KB descriptions the allocator retained ~700 MB across batches
+/// (measured); with 16 an export of a 378 MB project peaks near 115 MB.
+const BATCH: usize = 16;
 
 /// Stream rows of `sql` (bound to `$1` when `bind` is given) into `out`.
 async fn rows<T, R>(

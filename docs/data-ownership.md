@@ -2,8 +2,9 @@
 
 OxiDocket can export everything you put into it, in a documented open format,
 and import it back without loss. This page covers getting your data out,
-backing up, moving between instances, and leaving Jira. The archive format is
-specified in [export-format.md](export-format.md).
+backing up, moving between instances, leaving Jira, and sizing a server for
+large archives. The archive format is specified in
+[export-format.md](export-format.md).
 
 The examples use `curl` with a personal access token (create one under
 **Settings → Tokens**, or `POST /api/v1/me/tokens`):
@@ -15,10 +16,10 @@ export AUTH="Authorization: Bearer odk_..."
 
 ## Getting your data out
 
-### One project
+### One project, or several together
 
 Project administrators can export their projects. The export runs in the
-background, so you poll the job and then download the file:
+background: poll the job, then download the file.
 
 ```sh
 curl -s -X POST -H "$AUTH" $OXI/projects/OXI/export
@@ -29,15 +30,32 @@ curl -s -H "$AUTH" -OJ $OXI/exports/0192…/download
 # saves oxidocket-oxi-20261130T201503Z.tar.zst
 ```
 
-The archive holds the project, its members, issue types, workflow (statuses
-and transitions), issues, comments, links, watchers and full change history,
-plus the people they refer to. Emails are included only when an instance
-administrator exports, because emails are private to administrators. Links to
-issues in other projects are left out.
+The archive holds:
+
+- the project and its members;
+- its issue types and workflow (statuses and transitions);
+- its issues, comments, links, watchers and full change history;
+- the people all of these refer to, by name.
+
+**Links to issues in other projects** cannot travel alone. The job's
+`result.warnings` says how many were left out, for example
+`{"code": "links_dropped", "count": 3}`. To keep them, export the projects
+together. You must administer each one:
+
+```sh
+curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  $OXI/projects/export -d '{"projects": ["OXI", "OPS"]}'
+```
+
+**Emails** are private to administrators. An instance administrator can add
+them as matching hints with `?include_emails=true` (or
+`"include_emails": true`). The importer uses them only to find existing
+accounts, never to create one.
 
 ### The whole instance
 
-Instance administrators can export everything: all users, projects and issues.
+Instance administrators can export everything: all users and projects, the
+instance settings, and the single sign-on providers (without their secrets).
 
 ```sh
 curl -s -X POST -H "$AUTH" "$OXI/admin/export"
@@ -47,7 +65,8 @@ curl -s -X POST -H "$AUTH" "$OXI/admin/export?include_password_hashes=true"
 
 Password hashes are Argon2id. They are not reversible, but anyone holding the
 file can try to guess weak passwords offline. Store hash-bearing archives like
-a database backup.
+a database backup. Downloading an instance archive with a token needs the
+token's `admin` scope, the same as starting the export.
 
 ### What you get
 
@@ -56,8 +75,9 @@ The file is a normal `.tar.zst`:
 ```sh
 tar --zstd -xf oxidocket-oxi-20261130T201503Z.tar.zst   # GNU tar; on macOS: tar -xf
 ls
-# manifest.json users.ndjson projects.ndjson members.ndjson issue_types.ndjson
-# statuses.ndjson transitions.ndjson issues.ndjson comments.ndjson links.ndjson
+# manifest.json users.ndjson instance_settings.ndjson auth_providers.ndjson
+# projects.ndjson members.ndjson issue_types.ndjson statuses.ndjson
+# transitions.ndjson issues.ndjson comments.ndjson links.ndjson
 # watchers.ndjson history.ndjson
 jq -c 'select(.priority == "highest") | {number, summary}' issues.ndjson
 ```
@@ -66,38 +86,53 @@ Every file is newline-delimited JSON (one record per line), so `jq`, `grep`,
 spreadsheets and your own scripts can read it. `manifest.json` lists the
 SHA-256 of every file. Descriptions and comments are Markdown.
 
+To repack an archive by hand on macOS, set `COPYFILE_DISABLE=1`. Without it,
+macOS tar adds `._*` metadata files, and imports refuse those. Keep the
+member order: the manifest first, then the files as listed in the format
+document.
+
 ### Rules that keep exports safe
 
 - Only the person who requested an export can download it. They must still
-  administer the project (or the instance) when they download.
+  have the access the export needed when they download.
 - Exports expire after `OXIDOCKET_EXPORT_RETENTION_HOURS` (default 24 hours)
   and are then deleted by a cleanup job. They are stored in the database, so
   any server replica can serve them.
-- Every export request, every download and every import is written to the
-  audit log.
+- Every export request, download, import, upload and discarded upload is
+  written to the audit log, including the accounts an import created.
 
 ## Backups
 
-An instance export is a **logical backup**: portable across OxiDocket
-versions and database versions, and readable without OxiDocket. To make
-one nightly:
+An instance export is a **logical backup**. It is portable across OxiDocket
+versions and database versions, and readable without OxiDocket. To make one
+nightly:
 
 ```sh
-JOB=$(curl -s -X POST -H "$AUTH" "$OXI/admin/export?include_password_hashes=true" | jq -r .job_id)
-until [ "$(curl -s -H "$AUTH" $OXI/jobs/$JOB | jq -r .status)" = succeeded ]; do sleep 5; done
-curl -s -H "$AUTH" -o "oxidocket-$(date +%F).tar.zst" $OXI/exports/$JOB/download
+set -eu
+JOB=$(curl -fsS -X POST -H "$AUTH" "$OXI/admin/export?include_password_hashes=true" | jq -r .job_id)
+while :; do
+  STATUS=$(curl -fsS -H "$AUTH" "$OXI/jobs/$JOB" | jq -r .status)
+  case "$STATUS" in
+    succeeded) break ;;
+    failed|cancelled) echo "export $STATUS:" >&2; curl -fsS -H "$AUTH" "$OXI/jobs/$JOB" | jq -r .last_error >&2; exit 1 ;;
+  esac
+  sleep 5
+done
+curl -fsS -H "$AUTH" -o "oxidocket-$(date +%F).tar.zst" "$OXI/exports/$JOB/download"
 ```
 
 Use a token with the `admin` scope. Keep `pg_dump` (or your managed
-database's snapshots) as well: they also capture sessions, tokens, the audit
-log and other operational data, which archives leave out on purpose.
+database's snapshots) as well. Those also capture sessions, tokens, the
+audit log and other operational data, which archives leave out on purpose.
 
 ## Importing: dry run first, then apply
 
-Imports are for **instance administrators**: they create accounts and keep
-the original authors and timestamps.
+Imports are for **instance administrators**, because they create accounts and
+keep the original authors and timestamps.
 
-1. **Upload.** Nothing is imported yet. You get back a *plan*:
+1. **Upload.** Nothing is imported yet. The upload streams into the database
+   while OxiDocket reads it once and checks everything it can without
+   writing. You get back a *plan*:
 
    ```sh
    curl -s -H "$AUTH" -F file=@oxidocket-oxi-20261130T201503Z.tar.zst $OXI/projects/import
@@ -105,17 +140,35 @@ the original authors and timestamps.
    curl -s -H "$AUTH" -F file=@oxidocket-instance-….tar.zst $OXI/admin/import
    ```
 
-   The plan shows the record counts, each project's target key, and for
-   every person in the archive what will happen:
+   If the archive is the wrong kind for the endpoint, or is damaged or
+   tampered with, it is refused at once (422) with the reason, and nothing is
+   kept.
+
+   The plan shows the record counts, each project's target key, and what
+   will happen to every person in the archive:
 
    | `action`              | Meaning |
    |-----------------------|---------|
-   | `match`               | An existing account is used. `matched_by` is `id`, `external_id` (same SSO identity), `username` or `email` (in that order), or `override`. |
-   | `create_placeholder`  | A new **inactive** account with no password is created, keeping the person's name on their issues and comments. An administrator can activate it (`PATCH /users/{id}` with `is_active: true`) and set a password (`POST /users/{id}/reset-password`). |
-   | `create_account`      | Full-instance archives: the account is restored as it was (admin flag, active state, preferences, and the password if the archive has hashes). |
+   | `match`               | An existing account is used. `matched_by` is `id`, `external_id` (the same SSO identity), `email`, `username` (only within the same sign-in method), or `override`. |
+   | `create_placeholder`  | A new **inactive** account that carries only the person's name, so their issues and comments keep their author. It has no email, password or sign-in identity, so an archive can never pre-claim someone's login. An administrator can activate it (`PATCH /users/{id}` with `is_active: true`) and set a password (`POST /users/{id}/reset-password`). |
+   | `create_account`      | Full-instance archives only: the account is restored as it was (admin flag, active state, sign-in method, preferences, and the password if the archive has hashes). Each user shows `is_admin`, `is_active`, `has_password` and `auth_source`. |
+   | `needs_review`        | An account with that username exists here but signs in differently (for example through LDAP). Usernames alone never link accounts across sign-in methods: map the person explicitly (see step 2). |
 
-   `errors` lists what blocks the import (for example a project key that is
-   already taken). `warnings` lists what will be skipped.
+   The plan also lists:
+   - `privileges`: how many administrators, password logins and SSO logins
+     the import creates, and whether it replaces the instance settings or
+     adds SSO providers. Each is repeated as a prominent warning.
+   - `errors`: what blocks the import, each with a `code`, a sentence for
+     people, and where it is: `file`, `line`, `record` (an issue key, project
+     key or username) and `field`. For example,
+     `issues.ndjson line 17 (OXI-17): summary must be at most 255 characters`
+     or `the key OXI is already in use here`. Every record goes through the
+     same rules as an interactive edit, so problems show up here rather than
+     during the apply.
+   - `warnings`: what will be skipped or needs attention afterwards (SSO
+     secrets to re-enter, unknown files, data a Jira export could not
+     provide).
+   - `last_failure`: why the last apply failed, if one did.
 
 2. **Adjust (optional).** Try options without writing anything:
 
@@ -126,8 +179,8 @@ the original authors and timestamps.
    }'
    ```
 
-   `project_keys` (`{"OXI": "OXI2"}`) renames projects in multi-project
-   archives.
+   `project_keys` (`{"OXI": "OXI2"}`) renames projects in archives that hold
+   several.
 
 3. **Apply.** This runs as a job in **one database transaction**: the whole
    archive is imported, or nothing is. If a server dies mid-import, nothing is
@@ -138,94 +191,150 @@ the original authors and timestamps.
    curl -s -H "$AUTH" $OXI/jobs/<job_id>     # result: new project ids and the user map
    ```
 
-Ids, issue numbers (`OXI-42` stays `OXI-42`), ranks, timestamps, authors and
-history are preserved. If the archive's ids already exist here (for example
-when you copy a project within the same instance under a new key), the copy
-gets new ids. Uploads you will not apply can be discarded with
-`DELETE /imports/{id}`. They expire like exports.
+   Failures that a retry cannot fix are not retried: invalid data, or a
+   conflict such as a record that already exists. The job fails at once with
+   a message naming the file, line and record. `GET /imports/{id}` shows the
+   same message as `last_failure` (and `ready: false`) until you apply again.
+   Fix the cause, then apply again.
 
-**Limits** (environment variables, per server):
+Ids, issue numbers (`OXI-42` stays `OXI-42`), ranks, timestamps, authors and
+history are preserved. If the archive's ids already exist here, the copy gets
+new ids. That happens, for example, when you copy a project within the same
+instance under a new key. Ids and issue keys inside its history follow, so
+reports on the copy stay right. Uploads you will not apply can be discarded
+with `DELETE /imports/{id}`; they also expire like exports.
+
+## Sizing and limits
+
+Exports, uploads, dry runs and imports all **stream**. A server's memory
+does not grow with the archive: it holds a few megabytes of records and the
+zstd window at a time. Compression, hashing and JSON run on background
+threads. Exports and imports share a per-server lane
+(`OXIDOCKET_PORTABILITY_JOBS`, default 1), so a queue of large exports never
+occupies every worker or slows down other requests. Jira files are the
+exception: they are converted in memory, which is why their limit is lower.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest upload (larger ones get 413). |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 1 GiB | The most an archive may expand to. |
+| `OXIDOCKET_IMPORT_MAX_BYTES` | 256 MiB | Largest archive upload (larger ones get 413). |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 2 GiB | The most an archive may expand to. |
 | `OXIDOCKET_IMPORT_MAX_RATIO` | 200 | The most an archive (over 16 MiB) may expand relative to its compressed size. |
+| `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export (converted in memory, using several times its size). |
+| `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed). Larger exports fail with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | 24 | Lifetime of exports and pending uploads. |
+| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | 900 | Time allowed for an upload request. Other requests keep 60 seconds. |
+| `OXIDOCKET_PORTABILITY_JOBS` | 1 | Exports and imports run at once per server. |
 
-An import is checked before anything is stored. Archives whose files do not
-match their checksums, contain unexpected files, links, path tricks
-(`../`), malformed lines or dangling references, or expand suspiciously
-(decompression bombs) are rejected with a message that says why. Uploads
-must finish within the server's 60-second request timeout: very large
-archives on slow links may need a faster connection or a larger timeout at
-the ingress.
+Guidance:
+
+- **Memory.** The default 512 MiB container limit is enough. Measured with a
+  project of 3,000 issues that is 378 MB uncompressed (205 MB compressed):
+  six queued exports and the import of one archive stayed well below it (see
+  the project's report for the figures). Allow about 8 × `OXIDOCKET_JIRA_MAX_BYTES`
+  extra if you raise the Jira limit.
+- **Database.** Archives are kept in the database until they expire: plan for
+  the compressed size of the exports and uploads kept at once. A project
+  archive is typically a third to a half of its text's size.
+- **Time.** Exports and imports run at roughly tens of megabytes per second
+  on modest hardware, and import time grows with the number of records.
+  Large imports hold one transaction for the whole run.
+- **Ingress.** Reverse proxies have their own limits, and ingress-nginx
+  allows only 1 MB bodies by default. For uploads, set for example
+  `nginx.ingress.kubernetes.io/proxy-body-size: "256m"`,
+  `nginx.ingress.kubernetes.io/proxy-request-buffering: "off"` and
+  `nginx.ingress.kubernetes.io/proxy-read-timeout: "900"`.
 
 ## Moving to another instance
 
-1. On the old instance: `POST /admin/export?include_password_hashes=true`,
+1. On the old instance, run `POST /admin/export?include_password_hashes=true`,
    then download the archive.
-2. On the new instance (empty apart from its first administrator):
-   `POST /admin/import` with the archive. Your administrator account matches
-   the archive's by username or email. Everyone else is restored with their
-   original ids.
+2. On the new instance (empty apart from its first administrator), upload the
+   archive with `POST /admin/import`.
+   - Your administrator account matches the archive's by email (or by
+     username, if both sign in the same way).
+   - Everyone else is restored with their original ids.
+   - The plan warns that the instance settings will be replaced, and that
+     each SSO provider needs its secret entered again (Admin →
+     Authentication). Until then, sign-ins through that provider fail.
 3. Apply. Issue keys, links between issues and history all carry over, so
    bookmarks to `…/issues/OXI-42` keep working once DNS points to the new
    instance.
 
-Exporting the new instance gives the same data back: OxiDocket's tests check
-that export, import and export again produce identical files.
+Exporting the new instance gives the same data files back. OxiDocket's tests
+check that export, import into an empty instance and export again produce
+identical files.
 
 ## Leaving Jira
 
-OxiDocket imports a Jira project from either of Jira's export formats:
+OxiDocket imports a Jira project from either of Jira's export formats.
 
-- **JSON (recommended):** the REST API search response, which carries emails,
-  structured comments, links and status history:
+**JSON (recommended):** the REST API search response. It carries emails,
+structured comments, links and status history.
 
-  ```sh
-  # Jira Cloud (enhanced search; repeat with &nextPageToken=<token from the
-  # previous page> until a page has no nextPageToken):
-  curl -s -u you@example.com:$JIRA_API_TOKEN \
-    "https://your-site.atlassian.net/rest/api/2/search/jql?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100" \
-    > abc-0.json
-  # Jira Server / Data Center (repeat with startAt=100, 200, ...):
-  curl -s -u you:$PASSWORD \
-    "https://jira.example.com/rest/api/2/search?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100&startAt=0" \
-    > abc-0.json
-  ```
+```sh
+# Jira Cloud (enhanced search; repeat with &nextPageToken=<token from the
+# previous page> until a page has no nextPageToken):
+curl -s -u you@example.com:$JIRA_API_TOKEN \
+  "https://your-site.atlassian.net/rest/api/3/search/jql?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100" \
+  > abc-0.json
+# Jira Server / Data Center (repeat with startAt=100, 200, ...):
+curl -s -u you:$PASSWORD \
+  "https://jira.example.com/rest/api/2/search?jql=project=ABC%20ORDER%20BY%20key&fields=*all&expand=names,changelog&maxResults=100&startAt=0" \
+  > abc-0.json
+```
 
-  Use API version **2**, which returns wiki markup (version 3 returns Atlassian
-  Document Format, which is not supported). For more than one page, save each
-  page and combine them into a JSON array: `jq -s . abc-*.json > abc.json`.
-  Emails are only present when Jira's privacy settings expose them to you.
-  People without one are matched by name or created as placeholders.
-- **CSV:** *Filters → Export → Export Excel CSV (all fields)*. CSV exports
-  have no email addresses, so people are matched by name (or mapped by hand
-  in the plan), and there is no change history. Column names and date formats
-  vary with Jira's version and language settings. The importer expects the
-  English headers (`Issue key`, `Summary`, `Issue Type`, `Status`, `Created`,
-  `Labels`, `Comment`, …) and dates like `23/May/24 2:47 PM` (read as UTC).
-  The importer was tested with a hand-written sample, not with a real Jira
-  export, so prefer JSON where you can.
+- **Versions.** API version 2 bodies (wiki markup) and version 3 bodies
+  (Atlassian Document Format) are both converted to Markdown. Rich-text
+  elements without a Markdown equivalent keep their text, and the plan names
+  them.
+- **Several pages.** Save each page and combine them into a JSON array:
+  `jq -s . abc-*.json > abc.json`.
+- **Emails.** They are only present when Jira's privacy settings expose them
+  to you. People without one are matched by name or created as placeholders.
+
+**CSV:** *Filters → Export → Export Excel CSV (all fields)*.
+
+- CSV exports have no email addresses. People are matched by name, or mapped
+  by hand in the plan.
+- There is no change history.
+- Column names vary with Jira's version and language. The importer expects
+  the English headers: `Issue key`, `Summary`, `Issue Type`, `Status`,
+  `Created`, `Labels`, `Comment`, and so on.
+- It was tested with a hand-written sample, not with a real Jira export, so
+  prefer JSON where you can.
 
 Then upload it like any import:
 
 ```sh
 curl -s -H "$AUTH" -F file=@abc.json $OXI/projects/import/jira
+# Dates in another format or language:
+curl -s -H "$AUTH" -F file=@abc.csv "$OXI/projects/import/jira?date_format=%25d.%25m.%25Y%20%25H:%25M&locale=de"
 ```
+
+**Dates** are recognised automatically in Jira's REST format, RFC 3339, ISO
+(`2024-05-23 14:47`) and the CSV default (`23/May/24 2:47 PM`). For anything
+else, pass `date_format`, a strftime pattern such as `%d.%m.%Y %H:%M`. Pass
+`locale` (`de`, `fr`, `es`, `it`, `nl` or `pt`) for localized month names.
+Times without a zone are read as UTC.
+
+**Nothing is dropped silently.** If an issue's creation date is unreadable,
+the upload is refused with a message pointing at `date_format`. Every other
+item that cannot be kept appears as a `jira_dropped` warning in the plan,
+naming the issue: a comment or due date with an unreadable date, an invalid
+label, an empty comment, a link to an issue outside the export, or a parent
+the hierarchy does not allow.
 
 | Jira | OxiDocket |
 |---|---|
 | Issue types | Issue types. Sub-tasks get level -1, epics level 1, the rest level 0. |
 | Statuses | Statuses, in the status category's column: To Do → `todo`, In Progress → `in_progress`, Done → `done`. |
 | Priorities | Highest/Blocker → highest, High/Critical → high, Medium/Major → medium, Low/Minor → low, Lowest/Trivial → lowest. |
-| Wiki markup | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes, lists, tables, links, mentions, images. |
+| Wiki markup / ADF | Markdown: headings, bold, italic, strikethrough, monospace, code and noformat blocks, quotes and panels, lists, tables (links in cells too), links (http, https, mailto and relative only), mentions (as `@username` of the imported person), images, rules and escapes. Raw HTML is escaped. |
 | Comments, labels, due dates, story points | Kept, with their authors and timestamps. |
 | Parent / Epic Link | The issue's parent, when the hierarchy allows it. Otherwise the plan warns. |
-| Links | Blocks → blocks, Duplicate → duplicates, anything else → relates. Links to issues outside the export are skipped with a warning. |
+| Links | Blocks → blocks, Duplicate → duplicates, anything else → relates. |
 | Rank | Board order. |
-| People | Matched to existing accounts by email, otherwise created as inactive placeholders. |
+| People | Matched to existing accounts by email first. Otherwise created as inactive placeholders. |
 | Changelog (JSON) | History of status, priority and summary changes. |
 
 Issue keys keep their numbers (`ABC-123` stays `ABC-123`). A Jira key that
