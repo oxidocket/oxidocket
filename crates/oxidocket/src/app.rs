@@ -44,7 +44,10 @@ pub fn build(state: &AppState) -> Router {
     let (api_router, openapi) = api::router().split_for_parts();
     let openapi_json = serde_json::to_value(&openapi).unwrap_or_default();
 
+    // The tools of `/mcp` call the finished router (set below).
+    let dispatch = crate::mcp::Dispatch::default();
     let mut app = Router::new()
+        .merge(crate::mcp::router(dispatch.clone()))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route(
@@ -90,28 +93,31 @@ pub fn build(state: &AppState) -> Router {
             HeaderValue::from_static("DENY"),
         ));
 
-    app.layer(
-        ServiceBuilder::new()
-            .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
-            .layer(TraceLayer::new_for_http().make_span_with(request_span))
-            .layer(PropagateRequestIdLayer::new(REQUEST_ID))
-            .layer(security_headers)
-            .layer(axum::middleware::from_fn(api_cache_control))
-            .layer(CompressionLayer::new())
-            // Inside compression, so it reads (and replaces) uncompressed bodies.
-            .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
-            .layer(axum::middleware::from_fn(request_timeout))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::admin::maintenance::guard,
-            )),
-    )
-    // Outermost, so timeouts and other middleware responses are counted too.
-    .layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        crate::metrics::track,
-    ))
+    let app = app
+        .layer(
+            ServiceBuilder::new()
+                .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
+                .layer(TraceLayer::new_for_http().make_span_with(request_span))
+                .layer(PropagateRequestIdLayer::new(REQUEST_ID))
+                .layer(security_headers)
+                .layer(axum::middleware::from_fn(api_cache_control))
+                .layer(CompressionLayer::new())
+                // Inside compression, so it reads (and replaces) uncompressed bodies.
+                .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
+                .layer(axum::middleware::from_fn(request_timeout))
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::admin::maintenance::guard,
+                )),
+        )
+        // Outermost, so timeouts and other middleware responses are counted too.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::metrics::track,
+        ));
+    dispatch.set(app.clone());
+    app
 }
 
 /// Requests get 60 seconds; archive uploads, which stream large bodies,

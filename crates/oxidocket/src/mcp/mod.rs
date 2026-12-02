@@ -1,0 +1,354 @@
+//! A built-in Model Context Protocol server at `/mcp`, so an AI agent holding
+//! an API key can search, read, create, edit and delete issues and find
+//! users. See `docs/mcp.md`.
+//!
+//! * **Transport**: MCP "Streamable HTTP", stateless. Every JSON-RPC message
+//!   is a `POST`; the answer is plain JSON (never a stream), and there are no
+//!   sessions, so any pod can serve any request. `GET` is `405`. The
+//!   handshake versions 2025-03-26, 2025-06-18 and 2025-11-25 are supported;
+//!   a client that asks for another version gets `400` with the supported
+//!   ones. (The 2026-07-28 revision drops `initialize`; supporting it is a
+//!   follow-up.) It is hand-written rather than built on the `rmcp` SDK, see
+//!   `docs/mcp.md`.
+//! * **Authentication**: a bearer API key only, validated by the very code
+//!   REST uses (`auth::validate_token`: revoked, expired, deactivated owner,
+//!   forced password change, `last_used_at`). Cookies are ignored. A browser
+//!   `Origin` other than the instance's own is refused (DNS rebinding).
+//! * **Authorization**: a key must hold a *grant* per tool
+//!   (`api_tokens.mcp_grants`), and the call then goes through the REST
+//!   handlers in-process (`api::Api`), as the key's owner, so the owner's
+//!   current rights (project roles, private projects, workflow rules) decide.
+//!   A grant is never more than a ceiling.
+
+mod api;
+mod rpc;
+pub mod tools;
+
+use std::sync::{Arc, OnceLock};
+
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Value, json};
+
+use self::{
+    api::Api,
+    rpc::Message,
+    tools::{Ctx, Tool},
+};
+use crate::{
+    auth::{self, TokenIdentity},
+    error::ApiError,
+    state::AppState,
+    users::resolve::Directory,
+};
+
+/// Protocol versions this server speaks, newest first.
+pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+/// A tool call is small: names, ids and some Markdown.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// The server's own description, for `initialize`.
+const INSTRUCTIONS: &str = "OxiDocket is a project and issue tracker. These tools act as the \
+person who owns this API key, with their permissions: anything they cannot see answers \"not \
+found\". Issues are identified by a key such as OXI-12. Use search_issues to find issues, \
+get_issue to read one with its comments, create_issue, update_issue (fields, status, assignee, \
+comments) and delete_issue to change them, and find_users to look people up. Users can be named \
+by username, display name or email address; if a name is ambiguous the error lists the \
+candidates, so repeat it with the exact username. Only the tools this key was granted are listed.";
+
+/// A handle to the finished application router, so a tool can call the REST
+/// API through every layer (maintenance mode, limits, tracing, metrics) like
+/// any client. It is set once the router is assembled (`app::build`).
+#[derive(Clone, Default)]
+pub struct Dispatch(Arc<OnceLock<Router>>);
+
+impl Dispatch {
+    pub fn set(&self, router: Router) {
+        // Only the first assembly counts; a second one would be a bug.
+        let _ = self.0.set(router);
+    }
+
+    fn router(&self) -> Option<&Router> {
+        self.0.get()
+    }
+}
+
+/// The `/mcp` route. Merge it before the state is applied.
+pub fn router(dispatch: Dispatch) -> Router<AppState> {
+    Router::new()
+        .route("/mcp", post(handle).fallback(not_allowed))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(Extension(dispatch))
+}
+
+/// This server has no stream to offer (`GET`) and no session to end (`DELETE`).
+async fn not_allowed() -> Response {
+    let mut res = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+    res
+}
+
+/// A response with `Cache-Control: no-store` (these answers depend on the key).
+fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// A JSON-RPC error with an HTTP status, for failures before a message is
+/// understood.
+fn rpc_failure(status: StatusCode, code: i64, message: &str) -> Response {
+    no_store((status, Json(rpc::error(&Value::Null, code, message))).into_response())
+}
+
+/// Whether `Origin` (if sent) is this instance's own origin. Browsers always
+/// send it on cross-origin requests; native agents send none. Compared with
+/// the configured public URL, never with `Host`, which a DNS-rebinding
+/// attacker controls.
+fn origin_allowed(headers: &HeaderMap, public_url: &str) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let tuple = |s: &str| {
+        url::Url::parse(s)
+            .ok()
+            .map(|u| u.origin())
+            .filter(url::Origin::is_tuple)
+    };
+    let own = tuple(public_url);
+    own.is_some() && origin.to_str().ok().and_then(tuple) == own
+}
+
+fn unauthorized() -> Response {
+    let mut res = ApiError::Unauthenticated.into_response();
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"oxidocket\""),
+    );
+    no_store(res)
+}
+
+async fn handle(
+    State(state): State<AppState>,
+    Extension(dispatch): Extension<Dispatch>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match serve(&state, &dispatch, &headers, &body).await {
+        Ok(res) | Err(res) => no_store(res),
+    }
+}
+
+// Both sides are responses, so the early-return `?` style is clearer than boxing.
+#[allow(clippy::result_large_err)]
+async fn serve(
+    state: &AppState,
+    dispatch: &Dispatch,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, Response> {
+    if !origin_allowed(headers, &state.config.public_url) {
+        return Err(rpc_failure(
+            StatusCode::FORBIDDEN,
+            rpc::INVALID_REQUEST,
+            "this Origin is not allowed",
+        ));
+    }
+    // A bearer API key, nothing else: cookies are not looked at.
+    let Some(raw) = auth::bearer(headers).filter(|t| !t.is_empty()) else {
+        return Err(unauthorized());
+    };
+    let ident = match auth::validate_token(&state.db, raw).await {
+        Ok(ident) => ident,
+        Err(ApiError::Unauthenticated) => return Err(unauthorized()),
+        Err(e) => return Err(e.into_response()),
+    };
+    if ident.must_change_password {
+        return Err(ApiError::PasswordChangeRequired.into_response());
+    }
+    if let Some(v) = headers.get("mcp-protocol-version") {
+        let v = v.to_str().unwrap_or_default();
+        if !PROTOCOL_VERSIONS.contains(&v) {
+            return Err(rpc_failure(
+                StatusCode::BAD_REQUEST,
+                rpc::INVALID_PARAMS,
+                &format!(
+                    "unsupported MCP-Protocol-Version {v:?}; supported: {}",
+                    PROTOCOL_VERSIONS.join(", ")
+                ),
+            ));
+        }
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| {
+        rpc_failure(
+            StatusCode::BAD_REQUEST,
+            rpc::PARSE_ERROR,
+            "the body is not valid JSON",
+        )
+    })?;
+    let message = rpc::parse(&value).map_err(|(id, code, why)| {
+        no_store((StatusCode::BAD_REQUEST, Json(rpc::error(&id, code, why))).into_response())
+    })?;
+    match message {
+        // Nothing to answer; the only notifications are about the (absent) session.
+        Message::Notification { .. } => Ok(StatusCode::ACCEPTED.into_response()),
+        Message::Response => Err(rpc_failure(
+            StatusCode::BAD_REQUEST,
+            rpc::INVALID_REQUEST,
+            "this server sends no requests, so it expects no responses",
+        )),
+        Message::Request { id, method, params } => {
+            let Some(router) = dispatch.router() else {
+                return Err(ApiError::Overloaded.into_response());
+            };
+            let ctx = Ctx {
+                api: Api {
+                    router,
+                    token_id: ident.token_id,
+                    bearer: raw,
+                },
+                users: Directory {
+                    db: &state.db,
+                    emails: &state.emails,
+                    key: &state.config.secret_key,
+                },
+                ident: &ident,
+            };
+            let answer = respond(&ctx, &method, params).await;
+            Ok(Json(match answer {
+                Ok(result) => rpc::result(&id, &result),
+                Err((code, message)) => rpc::error(&id, code, message),
+            })
+            .into_response())
+        }
+    }
+}
+
+type RpcResult = Result<Value, (i64, String)>;
+
+async fn respond(ctx: &Ctx<'_>, method: &str, params: Value) -> RpcResult {
+    match method {
+        "initialize" => Ok(initialize(ctx.ident, &params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({
+            "tools": tools::granted(&ctx.ident.grants).map(Tool::describe).collect::<Vec<_>>(),
+        })),
+        "tools/call" => call_tool(ctx, params).await,
+        _ => Err((rpc::METHOD_NOT_FOUND, format!("unknown method {method:?}"))),
+    }
+}
+
+fn initialize(ident: &TokenIdentity, params: &Value) -> Value {
+    // The client's version if we speak it, else our newest (it may then leave).
+    let version = params["protocolVersion"]
+        .as_str()
+        .filter(|v| PROTOCOL_VERSIONS.contains(v))
+        .unwrap_or(PROTOCOL_VERSIONS[0]);
+    let instructions = if ident.grants.is_empty() {
+        format!("{INSTRUCTIONS} This key has not been granted any tool, so none is listed.")
+    } else {
+        INSTRUCTIONS.to_owned()
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": {
+            "name": "oxidocket",
+            "title": "OxiDocket",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "instructions": instructions,
+    })
+}
+
+/// A tool result the agent can read: JSON as text, plus `structuredContent`.
+fn tool_result(outcome: Result<Value, api::ToolError>) -> Value {
+    match outcome {
+        Ok(data) => json!({
+            "content": [{ "type": "text", "text": data.to_string() }],
+            "structuredContent": data,
+            "isError": false,
+        }),
+        Err(e) => {
+            let mut res = json!({
+                "content": [{ "type": "text", "text": e.message }],
+                "isError": true,
+            });
+            if let Some(data) = e.data {
+                res["structuredContent"] = data;
+            }
+            res
+        }
+    }
+}
+
+async fn call_tool(ctx: &Ctx<'_>, params: Value) -> RpcResult {
+    let Some(name) = params["name"].as_str() else {
+        return Err((rpc::INVALID_PARAMS, "tools/call needs a tool name".into()));
+    };
+    let Some(tool) = tools::find(name) else {
+        return Err((rpc::INVALID_PARAMS, format!("unknown tool {name:?}")));
+    };
+    // The key must hold the grant. (REST re-checks it for every call it makes.)
+    if !ctx.ident.grants.contains(&tool.grant) {
+        return Ok(tool_result(Err(api::ToolError::new(format!(
+            "this API key was not granted `{}`, which the tool {name} needs. The key's owner can create a key with that grant in Settings > API tokens.",
+            tool.grant.as_str()
+        )))));
+    }
+    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    Ok(tool_result(tool.run(ctx, args).await))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert(header::ORIGIN, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_the_instance_origin_may_call_from_a_browser() {
+        let own = "https://oxi.example.com";
+        assert!(
+            origin_allowed(&origin(None), own),
+            "native clients send none"
+        );
+        assert!(origin_allowed(
+            &origin(Some("https://oxi.example.com")),
+            own
+        ));
+        assert!(origin_allowed(
+            &origin(Some("https://OXI.example.com:443")),
+            own
+        ));
+        for bad in [
+            "https://evil.example",
+            "http://oxi.example.com",
+            "https://oxi.example.com:8443",
+            "https://oxi.example.com.evil.example",
+            "null",
+            "",
+            "file://",
+        ] {
+            assert!(!origin_allowed(&origin(Some(bad)), own), "{bad}");
+        }
+        // No usable configured origin: nothing from a browser.
+        assert!(!origin_allowed(
+            &origin(Some("https://x.example")),
+            "not a url"
+        ));
+    }
+}

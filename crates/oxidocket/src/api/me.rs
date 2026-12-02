@@ -28,7 +28,11 @@ use super::{
 };
 use crate::{
     audit,
-    auth::{AuthUser, Credential, SESSION_COOKIE, bearer, password, session, token},
+    auth::{
+        AuthUser, Credential, SESSION_COOKIE, bearer,
+        grants::{Grant, MCP_ONLY_SCOPE},
+        password, session, token,
+    },
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
@@ -531,8 +535,14 @@ pub struct TokenInfo {
     pub name: String,
     /// First characters of the token, to recognise it.
     pub token_prefix: String,
-    /// Effective scopes, with implied ones expanded (`admin` ⇒ `write` ⇒ `read`).
+    /// Effective REST scopes, with implied ones expanded (`admin` ⇒ `write` ⇒
+    /// `read`). `["mcp"]` marks a key made only for the `/mcp` endpoint: it has
+    /// no REST access at all.
     pub scopes: Vec<String>,
+    /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
+    /// nothing. Independent of `scopes`.
+    #[schema(value_type = Vec<Grant>)]
+    pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -560,18 +570,63 @@ pub struct CreateToken {
     #[schema(example = "CI pipeline")]
     pub name: String,
     /// Any of `read`, `write`, `admin`. `admin` requires an administrator.
+    /// May be empty when `mcp_grants` is given: the key then works on `/mcp`
+    /// only and has no REST access.
+    #[serde(default)]
     #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
+    /// What the key may do on the `/mcp` endpoint: any of `issues.search`,
+    /// `issues.read`, `issues.create`, `issues.update`, `issues.delete`,
+    /// `users.find`. Grants never imply REST access, and never go beyond what
+    /// the key's owner may do at the time of the call.
+    #[serde(default)]
+    #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
+    pub mcp_grants: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-const TOKEN_COLUMNS: &str = "id, name, token_prefix, scopes, created_at, last_used_at, expires_at";
+const TOKEN_COLUMNS: &str =
+    "id, name, token_prefix, scopes, mcp_grants, created_at, last_used_at, expires_at";
+
+/// Validate requested MCP grants: known values only, deduplicated, in the
+/// canonical order. Creating keys is session-only, so the creator holds every
+/// right; the owner's rights are checked again at each call.
+fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+    let unknown: Vec<String> = requested
+        .iter()
+        .filter(|g| Grant::parse(g).is_none())
+        .map(|g| {
+            format!(
+                "unknown grant {g:?}; use any of {}",
+                Grant::ALL.map(Grant::as_str).join(", ")
+            )
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Err(unknown);
+    }
+    Ok(Grant::ALL
+        .into_iter()
+        .filter(|g| requested.iter().any(|r| r == g.as_str()))
+        .map(|g| g.as_str().to_owned())
+        .collect())
+}
 
 /// Validate requested scopes and expand implied ones. A caller can never mint
-/// a token stronger than its own credential.
-fn effective_scopes(user: &AuthUser, requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+/// a token stronger than its own credential. No scopes is fine only for a key
+/// with MCP grants: it is stored as [`MCP_ONLY_SCOPE`], which gives no REST
+/// access (empty scopes would mean full access).
+fn effective_scopes(
+    user: &AuthUser,
+    requested: &[String],
+    has_grants: bool,
+) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
-        return Err(vec!["choose at least one scope".into()]);
+        return if has_grants {
+            Ok(vec![MCP_ONLY_SCOPE.to_owned()])
+        } else {
+            Err(vec!["choose at least one scope or MCP grant".into()])
+        };
     }
     let mut strongest = 0;
     let mut errs = Vec::new();
@@ -711,10 +766,15 @@ async fn create_token(
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
     errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
-    let scopes = effective_scopes(&user, &req.scopes).unwrap_or_else(|e| {
-        errs.add("scopes", e);
+    let mcp_grants = effective_grants(&req.mcp_grants).unwrap_or_else(|e| {
+        errs.add("mcp_grants", e);
         Vec::new()
     });
+    let scopes =
+        effective_scopes(&user, &req.scopes, !req.mcp_grants.is_empty()).unwrap_or_else(|e| {
+            errs.add("scopes", e);
+            Vec::new()
+        });
     if req.expires_at.is_some_and(|t| t <= Utc::now()) {
         errs.add("expires_at", ["must be in the future".to_owned()]);
     }
@@ -741,8 +801,8 @@ async fn create_token(
         ));
     }
     let info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TOKEN_COLUMNS}"
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {TOKEN_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(user.id)
@@ -750,6 +810,7 @@ async fn create_token(
     .bind(token::hash(&raw))
     .bind(&raw[..12])
     .bind(&scopes)
+    .bind(&mcp_grants)
     .bind(req.expires_at)
     .fetch_one(&mut *tx)
     .await?;
@@ -761,7 +822,10 @@ async fn create_token(
             target_type: "api_token",
             target_id: info.id.to_string(),
             project_id: None,
-            data: json!({ "name": name, "scopes": scopes, "expires_at": req.expires_at }),
+            data: json!({
+                "name": name, "scopes": scopes, "mcp_grants": mcp_grants,
+                "expires_at": req.expires_at
+            }),
         },
     )
     .await?;
@@ -969,24 +1033,54 @@ mod tests {
     #[test]
     fn scopes_expand_and_cannot_escalate() {
         let user = caller(false, Credential::Session, &[]);
-        assert_eq!(effective_scopes(&user, &req(&["read"])).unwrap(), ["read"]);
         assert_eq!(
-            effective_scopes(&user, &req(&["write"])).unwrap(),
+            effective_scopes(&user, &req(&["read"]), false).unwrap(),
+            ["read"]
+        );
+        assert_eq!(
+            effective_scopes(&user, &req(&["write"]), false).unwrap(),
             ["read", "write"]
         );
-        assert!(effective_scopes(&user, &req(&["admin"])).is_err());
-        assert!(effective_scopes(&user, &req(&[])).is_err());
-        assert!(effective_scopes(&user, &req(&["root"])).is_err());
+        assert!(effective_scopes(&user, &req(&["admin"]), false).is_err());
+        assert!(effective_scopes(&user, &req(&[]), false).is_err());
+        assert!(effective_scopes(&user, &req(&["root"]), false).is_err());
 
         let admin = caller(true, Credential::Session, &[]);
         assert_eq!(
-            effective_scopes(&admin, &req(&["admin"])).unwrap(),
+            effective_scopes(&admin, &req(&["admin"]), false).unwrap(),
             ["read", "write", "admin"]
         );
         // Defence in depth (tokens are refused before this): a weaker
         // credential can never grant a stronger scope.
         let admin_write = caller(true, Credential::ApiToken, &["read", "write"]);
-        assert!(effective_scopes(&admin_write, &req(&["admin"])).is_err());
+        assert!(effective_scopes(&admin_write, &req(&["admin"]), false).is_err());
+    }
+
+    #[test]
+    fn a_key_with_grants_and_no_scopes_gets_the_mcp_only_marker() {
+        let user = caller(false, Credential::Session, &[]);
+        // Never empty scopes, which would mean full REST access.
+        assert_eq!(
+            effective_scopes(&user, &req(&[]), true).unwrap(),
+            [MCP_ONLY_SCOPE]
+        );
+        // Both: the REST scopes stay what was asked.
+        assert_eq!(
+            effective_scopes(&user, &req(&["read"]), true).unwrap(),
+            ["read"]
+        );
+    }
+
+    #[test]
+    fn grants_are_validated_deduplicated_and_ordered() {
+        assert_eq!(
+            effective_grants(&req(&["users.find", "issues.read", "issues.read"])).unwrap(),
+            ["issues.read", "users.find"]
+        );
+        assert_eq!(effective_grants(&req(&[])).unwrap(), Vec::<String>::new());
+        let errs = effective_grants(&req(&["issues.read", "issues.*", "admin"])).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("issues.*"));
     }
 
     #[test]
