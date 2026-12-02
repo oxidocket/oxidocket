@@ -8,6 +8,12 @@
 --   external_id_bidx     keyed blind index of that exact value.
 --   external_provider_id the provider part (not personal data), so "users
 --                        linked to this provider" stays a plain query.
+-- Each migration runs in a transaction, so this applies to its statements
+-- only: ALTER TABLE users waits at most a few seconds for its lock (and fails
+-- the migrate Job, which retries) instead of queueing behind a long reader and,
+-- behind it, every other query on users.
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE users
     ADD COLUMN external_id_ct       bytea,
     ADD COLUMN external_id_bidx     bytea,

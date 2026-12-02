@@ -65,3 +65,107 @@ async fn commands_refuse_a_different_key_even_when_migrations_are_skipped(pool: 
         String::from_utf8_lossy(&ok.stderr)
     );
 }
+
+/// What an old pod writes during a rolling deploy: plaintext limiter keys,
+/// unsealed archives, raw subjects and addresses in recent audit entries.
+async fn seed_leftovers(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO login_attempts (kind, key) VALUES ('login', 'name:old.pod@example.com')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (action, target_type, target_id, data) VALUES
+           ('user.sso_linked', 'user', 'a', '{\"subject\": \"leftover.link@corp.example\"}'),
+           ('user.sso_unlinked', 'user', 'b', '{\"subject\": \"cn=Left Over,dc=x\"}'),
+           ('auth.sso_refused', 'auth_provider', 'c', '{\"subject\": \"leftover.refused@corp.example\"}'),
+           ('user.update', 'user', 'd', '{\"changes\": {\"email\": \"leftover.edit@corp.example\"}}'),
+           ('user.update', 'user', 'e', '{\"changes\": {\"email\": \"changed\"}}'),
+           ('auth.sso_refused', 'auth_provider', 'f', '{\"subject\": \"opaque-subject-1\"}')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let owner = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $1::text, 'o')")
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    let archive = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO portability_archives (id, kind, scope, created_by, filename, expires_at)
+         VALUES ($1, 'export', 'instance', $2, 'x', now() + interval '1 hour')",
+    )
+    .bind(archive)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, 0, 'plain zstd-ish bytes')")
+        .bind(archive)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn leftovers(pool: &PgPool) -> (i64, i64, i64) {
+    let archives = sqlx::query_scalar("SELECT count(*) FROM portability_archives")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let limiter = sqlx::query_scalar("SELECT count(*) FROM login_attempts WHERE key LIKE '%@%'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let audit = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE data::text ILIKE '%leftover.%' OR data::text ILIKE '%left over%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (archives, limiter, audit)
+}
+
+/// Helm app pods skip migrations: they still clean what old pods leave.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_start_that_skips_migrations_still_cleans_rollout_leftovers(pool: PgPool) {
+    let key = STANDARD.encode([3u8; 32]);
+    db::verify_key(&pool, &SecretKey::from_bytes([3; 32]))
+        .await
+        .unwrap();
+    seed_leftovers(&pool).await;
+    assert_eq!(leftovers(&pool).await, (1, 1, 4));
+    let out = run(&["create-admin", "root"], &url_of(&pool), &key, true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(leftovers(&pool).await, (0, 0, 0));
+    // Entries that never held a person are untouched.
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE data::text LIKE '%opaque-subject-1%' OR data::text LIKE '%\"changed\"%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // The opaque subject, the already redacted edit and the redacted address edit.
+    assert_eq!(kept, 3);
+}
+
+/// The same cleaning runs through the startup data step itself (`prepare`) and
+/// the hourly housekeeping.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn prepare_and_housekeeping_clean_rollout_leftovers(pool: PgPool) {
+    let key = SecretKey::from_bytes([3; 32]);
+    seed_leftovers(&pool).await;
+    db::prepare(&pool, &key).await.unwrap();
+    assert_eq!(leftovers(&pool).await, (0, 0, 0));
+    seed_leftovers(&pool).await;
+    oxidocket::bootstrap::housekeeping_once(&pool)
+        .await
+        .unwrap();
+    assert_eq!(leftovers(&pool).await, (0, 0, 0));
+}

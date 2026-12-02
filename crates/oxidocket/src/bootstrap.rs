@@ -91,6 +91,13 @@ pub async fn create_admin(
     Ok(user.id)
 }
 
+/// What an older pod leaves behind during a rolling deploy (see
+/// [`crate::users::backfill::purge_rollout_leftovers`]).
+pub async fn housekeeping_once(db: &PgPool) -> sqlx::Result<()> {
+    let mut conn = db.acquire().await?;
+    crate::users::backfill::purge_rollout_leftovers(&mut conn).await
+}
+
 /// Hourly cluster-wide cleanup (one pod wins the lock).
 pub fn spawn_housekeeping(db: PgPool) {
     tokio::spawn(async move {
@@ -106,6 +113,9 @@ pub fn spawn_housekeeping(db: PgPool) {
                         tracing::warn!(error = %e, "session cleanup failed");
                     }
                     let _ = tx.commit().await;
+                    if let Err(e) = housekeeping_once(&db).await {
+                        tracing::warn!(error = %e, "rollout cleanup failed");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),

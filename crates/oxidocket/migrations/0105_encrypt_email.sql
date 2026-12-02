@@ -12,6 +12,12 @@
 -- the backfill has run (rolling deploys: old pods still read and write them);
 -- the backfill then adds `CHECK (email IS NULL)` and drops the old index. The
 -- column itself is dropped in a later release (contract).
+-- Each migration runs in a transaction, so this applies to its statements
+-- only: ALTER TABLE users waits at most a few seconds for its lock (and fails
+-- the migrate Job, which retries) instead of queueing behind a long reader and,
+-- behind it, every other query on users.
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE users
     ADD COLUMN email_ct   bytea,
     ADD COLUMN email_bidx bytea,

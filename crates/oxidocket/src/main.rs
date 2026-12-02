@@ -103,6 +103,8 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
         db::verify_key(&pool, &config.secret_key).await?;
+        // Old pods may still be writing: clean up even without migrations.
+        bootstrap::housekeeping_once(&pool).await?;
     } else {
         db::prepare(&pool, &config.secret_key).await?;
     }
@@ -134,6 +136,8 @@ async fn serve() -> anyhow::Result<()> {
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
         db::verify_key(&pool, &config.secret_key).await?;
+        // Old pods may still be writing: clean up even without migrations.
+        bootstrap::housekeeping_once(&pool).await?;
     } else {
         db::prepare(&pool, &config.secret_key).await?;
     }

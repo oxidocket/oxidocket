@@ -357,21 +357,30 @@ address edits during it. Rolling back to the previous release leaves the data
 intact (it stays encrypted) but that release cannot see addresses; roll
 forward again to fix it.
 
-Two more things old pods do during that window, and what happens to them:
+Old pods also write things the new code would not. Every start of a new pod
+(including Helm app pods, which skip migrations) and the hourly housekeeping
+clean them up, so they never linger for long:
 
-- Their failed logins by email still write the address into the login limiter
-  (`login_attempts`). Every start of a new pod deletes those rows (they are
-  15-minute counters), so they linger only until the next start.
-- A profile edit on an old pod that **clears** an address (`email: null`) only
-  touches the plaintext column, so the encrypted address is still there and
-  comes back on the new pods (login by it works again). Clears made during the
-  rollout are lost: redo them afterwards. Edits that set a new address fail, as
-  above.
+- failed logins by email written into the login limiter as typed
+  (`login_attempts`, 15-minute counters) are deleted;
+- archives staged unsealed (up to 24 hours) are deleted;
+- addresses and email- or DN-shaped SSO subjects in the audit entries of the last
+  seven days are redacted.
+
+One thing cannot be cleaned up afterwards: a profile edit on an old pod that
+**clears** an address (`email: null`) only touches the plaintext column, so the
+encrypted address is still there and comes back on the new pods (login by it
+works again). Clears made during the rollout are lost: redo them afterwards.
+Edits that set a new address fail, as above.
 
 The data step itself needs a brief exclusive lock on `users` once, to add the
-guard. It waits at most 5 seconds for it, retries with a growing pause, and
-fails with a clear message if a long transaction still holds the table; later
-starts do no schema changes at all (the guard is already validated). It runs on
+guard. Every other query on the table queues behind a waiting lock request, so
+it waits at most 300 ms per attempt and retries (after a random 0.1 to 0.5 s
+pause) up to 60 times, failing with a clear message if a long transaction still
+holds the table. The two migrations that alter `users` (0105, 0106) set a 3
+second `lock_timeout` for the same reason: a migrate Job that cannot get the
+lock fails and is retried, instead of freezing sign-in behind a long reader.
+Later starts do no schema changes at all (the guards are already validated). It runs on
 one database connection, so `OXIDOCKET_DB_MAX_CONNECTIONS=1` works.
 
 **Two accounts with one address.** Spellings that differ only in case or in the

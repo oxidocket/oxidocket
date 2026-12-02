@@ -40,10 +40,13 @@ const CHECK: &str = "users_email_plaintext_cleared";
 const EXTERNAL_CHECK: &str = "users_external_id_plaintext_cleared";
 const LOCK_NAME: &str = "oxidocket:users.email.backfill";
 
-/// How long adding a guard waits for its table lock, how often it retries and
-/// the pause before the first retry (doubling).
-const GUARD_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const GUARD_ATTEMPTS: u32 = 6;
+/// Adding the guard needs a brief exclusive lock on `users`, and while it waits
+/// every other query on the table queues behind it. So it waits only this long
+/// per attempt and tries again (after a random pause) many times: the total
+/// budget is about half a minute, but nobody is held up for more than a
+/// fraction of a second at a time.
+const GUARD_LOCK_TIMEOUT: Duration = Duration::from_millis(300);
+const GUARD_ATTEMPTS: u32 = 60;
 
 /// The two columns this module moves.
 #[derive(Clone, Copy)]
@@ -105,8 +108,7 @@ pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
 }
 
 async fn run_locked(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
-    purge_unsealed_archives(&mut *conn).await?;
-    purge_plaintext_limiter_keys(&mut *conn).await?;
+    purge_rollout_leftovers(&mut *conn).await?;
     let emails = contract(conn, key, Column::Email).await?;
     let externals = contract(conn, key, Column::ExternalId).await?;
     if emails + externals > 0 {
@@ -172,7 +174,6 @@ pub async fn add_guard(
     lock_timeout: Duration,
     attempts: u32,
 ) -> anyhow::Result<()> {
-    let mut pause = Duration::from_millis(250);
     for attempt in 1..=attempts {
         let mut tx = conn.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -197,8 +198,8 @@ pub async fn add_guard(
                     attempt,
                     "waiting for a lock on users to add the {column} guard"
                 );
-                tokio::time::sleep(pause).await;
-                pause *= 2;
+                // 100 to 500 ms: pods starting together do not retry in step.
+                tokio::time::sleep(Duration::from_millis(100 + rand::random::<u64>() % 400)).await;
             }
             Err(e) => {
                 let _ = tx.rollback().await;
@@ -369,6 +370,46 @@ pub async fn pending<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT count(*) FROM users WHERE email IS NOT NULL")
         .fetch_one(db)
         .await
+}
+
+/// Everything an older pod can write during a rolling deploy that the current
+/// code would not: unsealed archives, plaintext limiter keys, and raw
+/// subjects or addresses in recent audit entries. Idempotent and cheap, so it
+/// runs at every start (also the ones that skip migrations, like the Helm app
+/// pods) and from the hourly housekeeping.
+pub async fn purge_rollout_leftovers(conn: &mut PgConnection) -> sqlx::Result<()> {
+    purge_unsealed_archives(&mut *conn).await?;
+    purge_plaintext_limiter_keys(&mut *conn).await?;
+    redact_recent_audit_entries(&mut *conn).await?;
+    Ok(())
+}
+
+/// The audit log is permanent, so what old pods put in it in the last week
+/// (an address as typed, an email- or DN-shaped SSO subject) is redacted the
+/// way migrations 0105 and 0106 redacted older entries.
+pub async fn redact_recent_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> {
+    let subjects = sqlx::query(
+        r#"UPDATE audit_log SET data = jsonb_set(data, '{subject}', '"identifying"')
+            WHERE at > now() - interval '7 days'
+              AND action IN ('auth.sso_refused', 'user.sso_linked', 'user.sso_unlinked')
+              AND jsonb_typeof(data -> 'subject') = 'string'
+              AND (data ->> 'subject' LIKE '%@%' OR data ->> 'subject' LIKE '%=%')"#,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let edits = sqlx::query(
+        r#"UPDATE audit_log SET data = jsonb_set(data, '{changes,email}', '"changed"')
+            WHERE at > now() - interval '7 days'
+              AND action = 'user.update'
+              AND jsonb_typeof(data -> 'changes') = 'object'
+              AND data -> 'changes' ? 'email'
+              AND data #>> '{changes,email}' NOT IN ('changed', 'cleared')"#,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(subjects + edits)
 }
 
 /// Failed-login counters keyed by an address as typed (`name:<address>`). The
