@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod healthcheck;
+pub mod mcp;
 pub mod metrics;
 pub mod notifications;
 pub mod portability;

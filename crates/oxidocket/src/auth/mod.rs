@@ -13,6 +13,7 @@
 //! submodules; they all end by calling [`session::create`].
 
 pub mod authz;
+pub mod grants;
 pub mod password;
 pub mod session;
 pub mod token;
@@ -78,12 +79,121 @@ impl AuthUser {
 
 #[derive(sqlx::FromRow)]
 struct Row {
+    token_id: Uuid,
     id: Uuid,
     username: String,
     display_name: String,
     is_admin: bool,
     scopes: Vec<String>,
+    mcp_grants: Vec<String>,
     must_change_password: bool,
+}
+
+/// A bearer token that passed every check: it exists, is neither revoked nor
+/// expired, and its owner is active. The one place that validates API keys,
+/// shared by the REST extractors and the `/mcp` endpoint.
+#[derive(Debug, Clone)]
+pub struct TokenIdentity {
+    pub token_id: Uuid,
+    /// The owner, as the key's REST scopes see them.
+    pub user: AuthUser,
+    /// What the key may do on `/mcp` (unknown stored values are dropped).
+    pub grants: Vec<grants::Grant>,
+    /// The owner must change their password before anything else.
+    pub must_change_password: bool,
+}
+
+/// What makes a token usable: found by one of its digests, an active owner,
+/// not revoked, not expired. One text for both ways of reading it.
+macro_rules! usable_token {
+    () => {
+        "t.token_hash = ANY($1) AND u.id = t.user_id AND u.is_active
+            AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())"
+    };
+}
+
+/// The columns of [`Row`].
+macro_rules! token_columns {
+    () => {
+        "t.id AS token_id, u.id, u.username, u.display_name, u.is_admin, t.scopes,
+                t.mcp_grants, u.must_change_password"
+    };
+}
+
+/// Validate a raw bearer token. With `touch` the use is recorded
+/// (`last_used_at`); the in-process calls of one `/mcp` request do not, since
+/// the request itself already did. A presented but invalid token is an
+/// error, never a silent anonymous fallback.
+pub async fn validate_token(
+    db: &sqlx::PgPool,
+    raw: &str,
+    touch: bool,
+) -> Result<TokenIdentity, ApiError> {
+    let sql = if touch {
+        concat!(
+            "UPDATE api_tokens t SET last_used_at = now() FROM users u WHERE ",
+            usable_token!(),
+            " RETURNING ",
+            token_columns!()
+        )
+    } else {
+        concat!(
+            "SELECT ",
+            token_columns!(),
+            " FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE ",
+            usable_token!()
+        )
+    };
+    let row: Option<Row> = sqlx::query_as(sql)
+        .bind(token::lookup_hashes(raw))
+        .fetch_optional(db)
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiError::Unauthenticated);
+    };
+    Ok(TokenIdentity {
+        token_id: row.token_id,
+        user: AuthUser {
+            id: row.id,
+            username: row.username,
+            display_name: row.display_name,
+            is_admin: row.is_admin,
+            credential: Credential::ApiToken,
+            scopes: row.scopes,
+        },
+        grants: row
+            .mcp_grants
+            .iter()
+            .filter_map(|g| grants::Grant::parse(g))
+            .collect(),
+        must_change_password: row.must_change_password,
+    })
+}
+
+impl TokenIdentity {
+    /// The caller of an in-process `/mcp` request: only if the request's
+    /// [`grants::McpGrant`] names this very token, the token still holds the
+    /// grant, and the request is a route that grant covers. The owner then
+    /// acts with the REST rights their role gives them; the key's REST scopes
+    /// play no part, so the user carries none.
+    fn into_mcp_caller(self, mcp: &grants::McpGrant, parts: &Parts) -> Result<AuthUser, ApiError> {
+        let matched = parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .map(axum::extract::MatchedPath::as_str);
+        let ok = mcp.token_id() == self.token_id
+            && self.grants.contains(&mcp.grant())
+            && matched.is_some_and(|m| mcp.grant().permits(&parts.method, m));
+        if !ok {
+            return Err(ApiError::forbidden(
+                "this key was not granted this operation on /mcp",
+            ));
+        }
+        Ok(AuthUser {
+            scopes: vec![grants::MCP_ONLY_SCOPE.to_owned()],
+            ..self.user
+        })
+    }
 }
 
 /// The raw `Authorization: Bearer` token of a request, if any.
@@ -134,30 +244,19 @@ fn require_password_changed(parts: &Parts, must_change: bool) -> Result<(), ApiE
 
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
     if let Some(raw) = bearer(&parts.headers) {
-        let hash = token::hash(raw);
-        let row: Option<Row> = sqlx::query_as(
-            "UPDATE api_tokens t SET last_used_at = now()
-               FROM users u
-              WHERE t.token_hash = $1 AND u.id = t.user_id AND u.is_active
-                AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())
-          RETURNING u.id, u.username, u.display_name, u.is_admin, t.scopes, u.must_change_password",
-        )
-        .bind(hash)
-        .fetch_optional(&state.db)
-        .await?;
-        let Some(row) = row else {
-            // A presented-but-invalid token is an error, never a silent anonymous fallback.
-            return Err(ApiError::Unauthenticated);
-        };
-        require_password_changed(parts, row.must_change_password)?;
-        let user = AuthUser {
-            id: row.id,
-            username: row.username,
-            display_name: row.display_name,
-            is_admin: row.is_admin,
-            credential: Credential::ApiToken,
-            scopes: row.scopes,
-        };
+        let internal = parts.extensions.get::<grants::McpGrant>().is_some();
+        let ident = validate_token(&state.db, raw, !internal).await?;
+        require_password_changed(parts, ident.must_change_password)?;
+        if let Some(mcp) = parts.extensions.get::<grants::McpGrant>() {
+            return ident.into_mcp_caller(mcp, parts).map(Some);
+        }
+        // A key made for `/mcp` has no REST access at all, not even to read.
+        if grants::is_mcp_only(&ident.user.scopes) {
+            return Err(ApiError::forbidden(
+                "this API key can only be used on the /mcp endpoint",
+            ));
+        }
+        let user = ident.user;
         if !is_safe(&parts.method) && !user.has_scope("write") {
             return Err(ApiError::forbidden("this token is read-only"));
         }

@@ -177,6 +177,36 @@ impl TestApp {
         }
     }
 
+    /// A new key for an existing user, made for the `/mcp` endpoint only: the
+    /// given grants and (like the API creates it) the `mcp` scope marker, so
+    /// it has no REST access.
+    pub async fn mcp_key(&self, user: &TestUser, grants: &[&str]) -> TestUser {
+        self.key_with(user, &["mcp"], grants).await
+    }
+
+    /// A new key for an existing user with explicit scopes and MCP grants.
+    pub async fn key_with(&self, user: &TestUser, scopes: &[&str], grants: &[&str]) -> TestUser {
+        let raw = token::generate(token::API_TOKEN_PREFIX);
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants)
+             VALUES ($1, $2, 'test-key', $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(user.id)
+        .bind(token::storage_hash(&raw, scopes == ["mcp"]))
+        .bind(&raw[..8])
+        .bind(scopes.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        .bind(grants.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        .execute(self.db())
+        .await
+        .expect("insert key");
+        TestUser {
+            id: user.id,
+            username: user.username.clone(),
+            token: raw,
+        }
+    }
+
     /// Create a browser session; returns the raw cookie value.
     pub async fn session(&self, user: &TestUser) -> String {
         let cookie =

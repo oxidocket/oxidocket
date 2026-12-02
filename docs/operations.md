@@ -364,6 +364,16 @@ until the rollout finishes; avoid address edits during it. Rolling back to the p
 intact (it stays encrypted) but that release cannot see addresses or SSO
 identities; roll forward again to fix it.
 
+**MCP keys and old pods (migration 0108).** API keys can carry MCP grants
+(`docs/mcp.md`). A key made only for `/mcp` (grants, no REST scopes) is stored
+under a *different* digest than other keys, so a pod that predates the feature
+(during a rolling upgrade, or after a rollback) does not find it and answers
+`401`, rather than reading its scope marker as read access to the REST API.
+Keys with REST scopes (with or without grants) are stored as before and work
+on old pods exactly as they did, minus the MCP grants, which old pods ignore.
+After a rollback, MCP-only keys therefore stop working until you roll forward
+again; nothing is lost.
+
 Exports and uploads staged while pods of both kinds run: a new pod asked for an
 archive that an old pod stored (unsealed) answers `409` with "export it again";
 it is deleted at the next start. An old pod asked for an archive a new pod

@@ -72,10 +72,25 @@ these items as issues and delete this file.
 
 ## API and integrations
 
-- [ ] **Built-in MCP server at `/mcp`**
-  - Expose OxiDocket to AI agents over the Model Context Protocol.
-  - Authenticate with the same API tokens as the REST API, honouring their permissions.
-  - Reuse the existing API handlers rather than duplicating logic.
+- [x] **Built-in MCP server at `/mcp`** (done December 2026, `feat/mcp`; see `docs/mcp.md`)
+  - Six tools: `search_issues`, `get_issue`, `create_issue`, `update_issue` (comments included), `delete_issue` and `find_users`. Each needs its own per-key grant (`api_tokens.mcp_grants`). A key never exceeds its owner's current rights.
+  - Tool calls run in-process through the REST router, so permissions, audit, events, notifications and maintenance mode are the same as REST.
+  - Legacy scopes give nothing on MCP. A grants-only key gets nothing on REST, and is stored under a separate digest so older releases refuse it.
+  - The protocol is hand-written and stateless. `rmcp` was rejected: it added 11 crates, several younger than the 7-day age gate.
+  - Follow-ups:
+    - Rate-limit tool calls (the MCP spec requires it; REST has no general limiter either).
+    - Audit entries and issue history record the key's owner but do not say a change came through MCP.
+    - `update_issue` is two REST calls (PATCH, then comment), not one transaction. A partial failure is reported to the agent.
+    - Protocol 2026-07-28 and `server/discover` are not supported, and neither are JSON-RPC batches.
+    - After a rollback to a release before 0108, MCP-only keys stop working until the upgrade is redone (by design).
+    - The `Authorization` scheme must be written `Bearer`; lowercase `bearer` gets 401 (this predates MCP).
+    - The API explorer's `openapi.json` fixture was not regenerated.
+  - Problems found in review (kept so regressions can be checked):
+    - The router held a reference to itself through the in-process dispatcher, which leaked every app and its database pool. Tests failed with `PoolTimedOut`; the builder blamed machine load.
+    - Grants-only keys were stored with scopes `["mcp"]`, which an older release treats as read access to all of REST. This held during a rolling upgrade, and indefinitely after a rollback.
+    - No test pinned which routes each grant reaches: widening `issues.read` to DELETE went unnoticed.
+    - The server advertised protocol 2025-03-26 but rejected its batches. Large integer ids were echoed back as floats. A timeout could hide "the changes were saved" from the agent after a partial update.
+    - Minor: a plain-text 413; `last_used_at` written up to 6 times per call; a UUID-shaped username tie fell through to display names; clippy failed on the reviewer's own suggested fix.
 
 - [ ] **Per-project, API-only service accounts**
   - Service accounts are not people: they cannot sign in to the UI (no password or SSO), only use tokens.
@@ -83,7 +98,7 @@ these items as issues and delete this file.
   - Project admins can create, disable and audit them.
 
 - [ ] **Fine-grained, editable API token permissions**
-  - Today a token has coarse scopes (`read` ⇒ `write` ⇒ `admin`), fixed when the token is created.
+  - Today a token has coarse scopes (`read` ⇒ `write` ⇒ `admin`), fixed when the token is created. MCP grants (`api_tokens.mcp_grants`) are a first per-action step, but they are also fixed at creation and apply only to `/mcp`.
   - Allow per-resource or per-action permissions, and optionally restrict a token to certain projects.
   - Let the owner update a token's permissions in place, without recreating it. Audit every change.
   - A token can never be given more than its owner can do.

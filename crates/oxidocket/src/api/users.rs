@@ -28,9 +28,10 @@ use crate::{
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
+    work::issues::like_pattern,
 };
 
-pub const MAX_QUERY: usize = 200;
+pub use crate::users::resolve::MAX_QUERY;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -118,20 +119,6 @@ async fn with_admin_extras(
         }
     }
     Ok(users)
-}
-
-/// Escape `%`, `_` and `\` so user input is matched literally by `ILIKE`.
-fn like_pattern(q: &str) -> String {
-    let mut out = String::with_capacity(q.len() + 2);
-    out.push('%');
-    for c in q.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
 }
 
 /// List users, ordered by username. Only administrators can search by email,
