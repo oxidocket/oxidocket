@@ -100,8 +100,16 @@ async fn plaintext_limiter_keys_written_by_old_pods_are_purged_at_every_start(po
         .await
         .unwrap();
     left.sort();
-    // Anything typed that is not a keyed digest goes, whatever its shape.
-    assert_eq!(left, ["user:x"]);
+    // A typed name is converted in place to its keyed digest (so the limit it
+    // counts towards survives); the legacy `name:email:` digest, which this
+    // code cannot compute, goes.
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(left.contains(&"user:x".to_owned()), "{left:?}");
+    assert_eq!(
+        left.iter().filter(|k| k.starts_with("name:h1:")).count(),
+        2,
+        "{left:?}"
+    );
 }
 
 /// Once the guards are validated a start does no DDL: it must not wait for

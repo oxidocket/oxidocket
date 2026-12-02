@@ -20,7 +20,7 @@ use crate::{
 
 /// Marks an address in a stored analysis as sealed. It starts with a control
 /// character, so no real address can be mistaken for it.
-const SEALED: &str = "\u{1}sealed:";
+pub const SEALED: &str = "\u{1}sealed:";
 
 /// What an archive user record holds that identifies a person, and so is
 /// sealed in the stored analysis.
@@ -68,6 +68,9 @@ fn each_personal(analysis: &mut Value, mut change: impl FnMut(&str, &str, &str) 
 /// the users of an analysis about to be stored.
 pub fn seal_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) {
     each_personal(analysis, |field, user_id, text| {
+        if text.starts_with(SEALED) {
+            return None; // sealed already (an address sealed by the previous release)
+        }
         let sealed = key.seal(&aad(archive_id, field, user_id), text.as_bytes());
         Some(format!("{SEALED}{}", STANDARD.encode(sealed)))
     });

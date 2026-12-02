@@ -3395,3 +3395,64 @@ async fn sprint_goal_may_be_null(pool: PgPool) {
     res.assert_status(200);
     assert_eq!(res.json["goal"], "");
 }
+
+/// A hard-limited board whose OQL names a person (by username, or by display
+/// name) keeps accepting writes, and still enforces its limit. A board like
+/// this saved before names were encrypted is just the same text.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hard_wip_with_a_person_named_in_the_boards_oql_still_works(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "HN").await;
+    let doing = status_id(&app, &t.admin, "HN", "In Progress").await;
+    for n in 0..4 {
+        issue(&app, &t.member, "HN", &format!("n{n}")).await;
+    }
+    // A display name that is not the username: only the directory knows it.
+    app.set_names(t.member.id, &t.member.username, "Wanda Wipson")
+        .await;
+    let mut last = String::new();
+    for (name, oql) in [("By display name", "assignee = \"Wanda Wipson\"".to_owned())] {
+        let board = create_board(
+            &app,
+            &t.admin,
+            "HN",
+            json!({ "name": name, "kind": "kanban", "filter_oql": oql }),
+        )
+        .await;
+        last = board["id"].as_str().unwrap().to_owned();
+        limit_with(&app, &t, &board, "In Progress", 1, "hard").await;
+    }
+    let patch = |key: &str, body: Value| {
+        app.patch(&format!("/api/v1/issues/{key}"))
+            .token(&t.admin)
+            .json(body)
+            .send()
+    };
+    // Creating and editing issues is not blocked.
+    issue(&app, &t.member, "HN", "created after").await;
+    patch(
+        "HN-1",
+        json!({ "assignee_id": t.member.id, "status_id": doing }),
+    )
+    .await
+    .assert_status(200);
+    // The limit of one still holds for the person named in the filter (only
+    // the directory of names can tell who that is).
+    let res = patch(
+        "HN-2",
+        json!({ "assignee_id": t.member.id, "status_id": doing }),
+    )
+    .await;
+    res.assert_status(409);
+    // Someone else is outside both filters.
+    patch("HN-3", json!({ "status_id": doing }))
+        .await
+        .assert_status(200);
+    // The board can still be edited.
+    app.patch(&format!("/api/v1/boards/{last}"))
+        .token(&t.admin)
+        .json(json!({ "name": "Renamed board" }))
+        .send()
+        .await
+        .assert_status(200);
+}

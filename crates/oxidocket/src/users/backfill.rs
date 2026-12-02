@@ -128,6 +128,18 @@ async fn locked<T>(
 /// Returns how many email addresses were encrypted. Safe to run concurrently
 /// from several pods.
 pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
+    run_with(db, key, true).await
+}
+
+/// [`run`] without the work that waits for nobody: what a pod needs before it
+/// can serve (names and sessions sealed, the guards) is done, the redaction of
+/// the audit log, history, jobs and staged data is left to the housekeeping
+/// (its first pass is at start), so a long history never delays readiness.
+pub async fn run_essential(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
+    run_with(db, key, false).await
+}
+
+async fn run_with(db: &PgPool, key: &SecretKey, everything: bool) -> anyhow::Result<u64> {
     // Before the main lock (see `ensure_rollout_indexes`). Not fatal: without
     // the indexes the passes below only read more.
     {
@@ -142,13 +154,23 @@ pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
         let _ = conn.close().await;
     }
     locked(db, LOCK_NAME, key, |conn, key| {
-        Box::pin(run_locked(conn, key))
+        Box::pin(run_locked(conn, key, everything))
     })
     .await
 }
 
-async fn run_locked(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
-    purge_leftovers(conn, key, Collisions::Fail).await?;
+async fn run_locked(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    everything: bool,
+) -> anyhow::Result<u64> {
+    // A username two accounts claim never stops a start for good: it is
+    // logged (ids only) and skipped, and the doctor reports it.
+    purge_leftovers(conn, key, Collisions::Skip).await?;
+    if everything {
+        purge_deferred(conn, key).await?;
+    }
+    ensure_username_guard(conn).await?;
     let emails = contract(conn, key, Guarded::Email).await?;
     let externals = contract(conn, key, Guarded::ExternalId).await?;
     if emails + externals > 0 {
@@ -206,6 +228,34 @@ async fn contract(
     Ok(total)
 }
 
+/// Older pods insert a user with a plaintext username and no sealed one. Two
+/// accounts could then claim one name (the old unique index only sees the
+/// placeholders), so from the moment the names are sealed an insert without
+/// `username_ct` is refused (`NOT VALID`: rows already there are left alone).
+/// Older pods then fail to create accounts, loudly; their logins and sessions
+/// keep working.
+const USERNAME_GUARD: &str = "users_username_sealed";
+
+async fn ensure_username_guard(conn: &mut PgConnection) -> anyhow::Result<()> {
+    let present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = $1 AND conrelid = 'users'::regclass)",
+    )
+    .bind(USERNAME_GUARD)
+    .fetch_one(&mut *conn)
+    .await?;
+    if present {
+        return Ok(());
+    }
+    add_check(
+        conn,
+        USERNAME_GUARD,
+        "username_ct IS NOT NULL",
+        GUARD_LOCK_TIMEOUT,
+        GUARD_ATTEMPTS,
+    )
+    .await
+}
+
 /// `ALTER TABLE users ADD CONSTRAINT <constraint> CHECK (<column> IS NULL)
 /// NOT VALID`, which needs a brief exclusive lock on `users`. It waits at most
 /// `lock_timeout` for it (so it cannot queue behind a long transaction and,
@@ -218,6 +268,25 @@ pub async fn add_guard(
     lock_timeout: Duration,
     attempts: u32,
 ) -> anyhow::Result<()> {
+    add_check(
+        conn,
+        constraint,
+        &format!("{column} IS NULL"),
+        lock_timeout,
+        attempts,
+    )
+    .await
+}
+
+/// [`add_guard`] for any condition (`CHECK (<condition>) NOT VALID`).
+pub async fn add_check(
+    conn: &mut PgConnection,
+    constraint: &str,
+    condition: &str,
+    lock_timeout: Duration,
+    attempts: u32,
+) -> anyhow::Result<()> {
+    let column = condition;
     for attempt in 1..=attempts {
         let mut tx = conn.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -227,7 +296,7 @@ pub async fn add_guard(
         .execute(&mut *tx)
         .await?;
         let added = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE users ADD CONSTRAINT {constraint} CHECK ({column} IS NULL) NOT VALID"
+            "ALTER TABLE users ADD CONSTRAINT {constraint} CHECK ({condition}) NOT VALID"
         )))
         .execute(&mut *tx)
         .await;
@@ -403,16 +472,21 @@ async fn explain_unique(
 /// The error for two users that cannot both be indexed. `column` is the
 /// plaintext column an operator can clear (or change) to resolve it.
 fn collision(what: &str, a: Uuid, b: Uuid, column: &str) -> String {
-    let fix = if column == "email" {
-        format!("`UPDATE users SET email = NULL WHERE id = '{b}'`")
+    let (same, fix) = if column == "email" {
+        (
+            "once letter case and internationalised domain spelling are ignored",
+            format!("`UPDATE users SET email = NULL WHERE id = '{b}'`"),
+        )
     } else {
-        format!("`UPDATE users SET {column} = '<another value>' WHERE id = '{b}'`")
+        (
+            "once letter case is ignored",
+            format!("`UPDATE users SET {column} = '<another value>' WHERE id = '{b}'`"),
+        )
     };
     format!(
-        "cannot encrypt {what}: users {a} and {b} have the same value once letter case and \
-         internationalised domain spelling are ignored, and it must be unique. Change or clear \
-         one of them (for example {fix}), then start OxiDocket again; the encryption resumes \
-         where it stopped"
+        "cannot encrypt {what}: users {a} and {b} have the same value {same}, and it must be \
+         unique. Change or clear one of them (for example {fix}), then start OxiDocket again; \
+         the encryption resumes where it stopped"
     )
 }
 
@@ -491,7 +565,8 @@ pub async fn purge_rollout_leftovers(
     conn: &mut PgConnection,
     key: &SecretKey,
 ) -> anyhow::Result<()> {
-    purge_leftovers(conn, key, Collisions::Skip).await
+    purge_leftovers(conn, key, Collisions::Skip).await?;
+    purge_deferred(conn, key).await
 }
 
 async fn purge_leftovers(
@@ -500,12 +575,24 @@ async fn purge_leftovers(
     collisions: Collisions,
 ) -> anyhow::Result<()> {
     purge_unsealed_archives(&mut *conn).await?;
-    purge_plaintext_limiter_keys(&mut *conn).await?;
-    seal_names(conn, key, collisions).await?;
+    convert_plaintext_limiter_rows(conn, key).await?;
+    let sealed = seal_names(conn, key, collisions).await?;
+    if sealed > 0 {
+        // Search and sorting must see them at once.
+        super::directory::announce_change(&mut *conn).await?;
+    }
     seal_sessions(conn, key).await?;
+    Ok(())
+}
+
+/// The rest of the leftover passes: audit entries, history, jobs, staged data.
+async fn purge_deferred(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<()> {
     redact_audit_entries(&mut *conn).await?;
     seal_audit_entries(conn, key).await?;
     redact_history_entries(&mut *conn).await?;
+    convert_job_mentions(conn, key).await?;
+    seal_import_results(conn, key).await?;
+    seal_staged_analyses(conn, key).await?;
     Ok(())
 }
 
@@ -734,6 +821,10 @@ const EDIT_PII: &str = "action = 'user.update'
     AND data #>> '{changes,email}' NOT IN ('changed', 'cleared')";
 /// An entry that names the person it is about (the target is their id).
 const USERNAME_PII: &str = "jsonb_typeof(data -> 'username') = 'string'";
+/// An import's audit entry that lists the accounts it created by username.
+const IMPORT_AUDIT_PII: &str =
+    "action = 'import.apply' AND jsonb_typeof(data -> 'users_created') = 'array'
+    AND jsonb_typeof(data -> 'users_created' -> 0 -> 'username') = 'string'";
 /// A failed directory login that recorded what was typed as its target.
 const LOGIN_TARGET_PII: &str = "target_type = 'login' AND target_id <> 'unknown'";
 /// A profile edit that recorded the avatar URL itself.
@@ -775,6 +866,11 @@ pub async fn redact_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> 
             r#"data = jsonb_set(data, '{changes,email}', '"changed"')"#,
         ),
         (USERNAME_PII, "data = data - 'username'"),
+        (
+            IMPORT_AUDIT_PII,
+            "data = jsonb_set(data, '{users_created}',
+                (SELECT jsonb_agg(e - 'username') FROM jsonb_array_elements(data -> 'users_created') e))",
+        ),
         (LOGIN_TARGET_PII, "target_id = 'unknown'"),
         (
             AVATAR_PII,
@@ -895,7 +991,15 @@ pub async fn seal_audit_entries(conn: &mut PgConnection, key: &SecretKey) -> any
 /// `(name, table, predicate)`: each covers exactly the rows its pass looks for,
 /// so once the rollout is over they are empty. The predicate in the query must
 /// repeat the one of the index for the planner to use it.
-const ROLLOUT_INDEXES: [(&str, &str, &str); 9] = [
+const ROLLOUT_INDEXES: [(&str, &str, &str); 14] = [
+    ("audit_log_import_users_idx", "audit_log", IMPORT_AUDIT_PII),
+    ("jobs_mentions_idx", "jobs", JOB_MENTIONS_PII),
+    ("jobs_import_result_idx", "jobs", JOB_RESULT_PII),
+    (
+        "portability_archives_unsealed_idx",
+        "portability_archives",
+        STAGED_PII,
+    ),
     ("audit_log_unredacted_subject_idx", "audit_log", SUBJECT_PII),
     ("audit_log_unredacted_edit_idx", "audit_log", EDIT_PII),
     (
@@ -908,6 +1012,11 @@ const ROLLOUT_INDEXES: [(&str, &str, &str); 9] = [
     ("audit_log_login_target_idx", "audit_log", LOGIN_TARGET_PII),
     ("issue_history_unredacted_idx", "issue_history", HISTORY_PII),
     ("sessions_unsealed_idx", "sessions", SESSIONS_PENDING),
+    (
+        "login_attempts_plaintext_idx",
+        "login_attempts",
+        limiter::PLAINTEXT_ROWS,
+    ),
     ("users_unsealed_names_idx", "users", NAMES_PENDING),
 ];
 
@@ -984,19 +1093,202 @@ async fn build_indexes(conn: &mut PgConnection) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Queued notification jobs of an older pod name the mentioned people.
+const JOB_MENTIONS_PII: &str = "kind = 'notifications.fanout'
+    AND jsonb_typeof(payload -> 'mentions') = 'array' AND jsonb_array_length(payload -> 'mentions') > 0";
+
+/// Rewrite those names as ids (`mentioned`), the form this release queues.
+/// A mention of a name nobody has (yet) is dropped.
+pub async fn convert_job_mentions(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
+    let (mut total, mut after) = (0, Uuid::nil());
+    loop {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, payload FROM jobs WHERE id > $1 AND {JOB_MENTIONS_PII}
+              ORDER BY id LIMIT {BATCH}"
+        )))
+        .bind(after)
+        .fetch_all(&mut *conn)
+        .await?;
+        let Some(last) = rows.last().map(|r| r.0) else {
+            return Ok(total);
+        };
+        for (id, mut payload) in rows {
+            let names: Vec<Vec<u8>> = payload["mentions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|n| name::username_index(key, n).to_vec())
+                .collect();
+            let mut mentioned: Vec<Uuid> =
+                sqlx::query_scalar("SELECT id FROM users WHERE username_bidx = ANY($1)")
+                    .bind(&names)
+                    .fetch_all(&mut *conn)
+                    .await?;
+            let known: Vec<Uuid> =
+                serde_json::from_value(payload["mentioned"].clone()).unwrap_or_default();
+            mentioned.extend(known);
+            mentioned.sort_unstable();
+            mentioned.dedup();
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("mentions");
+                object.insert("mentioned".to_owned(), serde_json::json!(mentioned));
+            }
+            sqlx::query("UPDATE jobs SET payload = $2 WHERE id = $1")
+                .bind(id)
+                .bind(payload)
+                .execute(&mut *conn)
+                .await?;
+            total += 1;
+        }
+        after = last;
+    }
+}
+
+/// An import's stored result that lists created accounts by username.
+const JOB_RESULT_PII: &str =
+    "kind = 'portability.import' AND jsonb_typeof(result -> 'users_created') = 'array'
+    AND jsonb_typeof(result -> 'users_created' -> 0 -> 'username') = 'string'";
+
+/// Seal the usernames in a result of the previous release (`import_id` binds them).
+fn seal_result(key: &SecretKey, import_id: Uuid, result: &mut Value) {
+    for (n, created) in result["users_created"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for field in ["archive_username", "username"] {
+            if let Some(plain) = created[field].as_str().map(str::to_owned) {
+                created[field] = crate::sealed_json::seal(
+                    key,
+                    crate::portability::apply::RESULT_DOMAIN,
+                    import_id,
+                    &format!("users_created.{n}.{field}"),
+                    &plain,
+                );
+            }
+        }
+    }
+}
+
+/// Seal the usernames in the stored results of imports (`jobs.result` and
+/// `portability_archives.result`) the previous release wrote in the clear.
+pub async fn seal_import_results(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
+    let mut total = 0;
+    let from_jobs =
+        format!("SELECT id, payload ->> 'import_id', result FROM jobs WHERE {JOB_RESULT_PII}");
+    let rows: Vec<(Uuid, Option<String>, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(from_jobs))
+        .fetch_all(&mut *conn)
+        .await?;
+    for (id, import_id, mut result) in rows {
+        let Some(import_id) = import_id.and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        seal_result(key, import_id, &mut result);
+        sqlx::query("UPDATE jobs SET result = $2 WHERE id = $1")
+            .bind(id)
+            .bind(result)
+            .execute(&mut *conn)
+            .await?;
+        total += 1;
+    }
+    let archives: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT id, result FROM portability_archives
+          WHERE jsonb_typeof(result -> 'users_created') = 'array'
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(result -> 'users_created') e
+                         WHERE jsonb_typeof(e -> 'username') = 'string')",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, mut result) in archives {
+        seal_result(key, id, &mut result);
+        sqlx::query("UPDATE portability_archives SET result = $2 WHERE id = $1")
+            .bind(id)
+            .bind(result)
+            .execute(&mut *conn)
+            .await?;
+        total += 1;
+    }
+    Ok(total)
+}
+
+/// A staged analysis whose first user's name is not sealed (written before
+/// names were sealed there). Sealed values start with a control character.
+const STAGED_PII: &str = "analysis IS NOT NULL
+    AND analysis -> 'users' -> 0 -> 'record' ->> 'username' NOT LIKE E'\x01sealed:%'";
+
+/// Seal the personal members of staged analyses written without them.
+pub async fn seal_staged_analyses(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, analysis FROM portability_archives WHERE {STAGED_PII}"
+    )))
+    .fetch_all(&mut *conn)
+    .await?;
+    let total = rows.len() as u64;
+    for (id, mut analysis) in rows {
+        crate::portability::staged::seal_personal(&mut analysis, key, id);
+        sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
+            .bind(id)
+            .bind(analysis)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(total)
+}
+
 /// Failed-login counters an older pod keyed by what was typed (`name:<text>`)
 /// or by the client address as is. The current code stores keyed digests only
-/// ([`limiter::HASHED`]); they are 15-minute throttling counters, so the old
-/// rows are deleted rather than converted. An older pod still running during a
-/// rolling deploy writes the old form, so this runs at every start.
-pub async fn purge_plaintext_limiter_keys<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<u64> {
-    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM login_attempts WHERE {}",
-        limiter::PLAINTEXT_ROWS
-    )))
-    .execute(db)
-    .await?
-    .rows_affected())
+/// ([`limiter::HASHED`]). The rows are converted **in place** (the same
+/// digests the current code would have written), so an attacker an older pod
+/// was rate-limiting stays limited while the rollout lasts; only rows of the
+/// legacy `name:email:` form, a digest this code cannot compute, are deleted.
+/// An older pod still running writes the old form, so this runs at every
+/// start and every minute. Returns how many rows were converted or deleted.
+pub async fn convert_plaintext_limiter_rows(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+) -> sqlx::Result<u64> {
+    let mut total = sqlx::query("DELETE FROM login_attempts WHERE key LIKE 'name:email:%'")
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    let mut after = 0_i64;
+    loop {
+        let rows: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT id, key, ip FROM login_attempts WHERE id > $1 AND ({})
+                  ORDER BY id LIMIT {BATCH}",
+                limiter::PLAINTEXT_ROWS
+            )))
+            .bind(after)
+            .fetch_all(&mut *conn)
+            .await?;
+        let Some(last) = rows.last().map(|r| r.0) else {
+            return Ok(total);
+        };
+        for (id, row_key, ip) in rows {
+            let new_key = match row_key.strip_prefix("name:") {
+                Some(typed) if !row_key.starts_with("name:h1:") => limiter::name_key(key, typed),
+                _ => row_key,
+            };
+            let new_ip = ip.map(|ip| {
+                if ip.starts_with(limiter::HASHED) {
+                    ip
+                } else {
+                    limiter::ip_digest(key, &ip)
+                }
+            });
+            sqlx::query("UPDATE login_attempts SET key = $2, ip = $3 WHERE id = $1")
+                .bind(id)
+                .bind(new_key)
+                .bind(new_ip)
+                .execute(&mut *conn)
+                .await?;
+            total += 1;
+        }
+        after = last;
+    }
 }
 
 /// Archives staged before chunks were sealed (or by an older pod still

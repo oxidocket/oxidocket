@@ -132,8 +132,6 @@ pub fn describe(e: &ApiError) -> String {
     }
 }
 
-/// Run an import. `beat` reports progress for a job.
-#[allow(clippy::too_many_lines)] // check, stream, record: one transaction
 /// What the sealed names in an import's stored result are bound to.
 pub const RESULT_DOMAIN: &str = "portability.import.result";
 
@@ -143,7 +141,8 @@ pub fn reveal_result(key: &crate::crypto::SecretKey, import_id: Uuid, result: &m
     sealed_json::open_all(key, RESULT_DOMAIN, Some(import_id), result);
 }
 
-#[allow(clippy::too_many_lines)]
+/// Run an import. `beat` reports progress for a job.
+#[allow(clippy::too_many_lines)] // check, stream, record: one transaction
 pub async fn apply(
     state: &AppState,
     import_id: Uuid,
@@ -248,12 +247,17 @@ pub async fn apply(
         .users
         .iter()
         .filter(|u| res.creates.contains_key(&u.archive_id))
-        .map(|u| json!({
-            "id": u.local_id,
-            "archive_id": u.archive_id,
-            "archive_username": sealed_json::seal(&state.config.secret_key, RESULT_DOMAIN, import_id, "archive_username", &u.username),
-            "username": sealed_json::seal(&state.config.secret_key, RESULT_DOMAIN, import_id, "username", &u.local_username),
-        }))
+        .enumerate()
+        .map(|(n, u)| {
+            let key = &state.config.secret_key;
+            let at = |field: &str| sealed_json::path(&sealed_json::path("users_created", n), field);
+            json!({
+                "id": u.local_id,
+                "archive_id": u.archive_id,
+                "archive_username": sealed_json::seal(key, RESULT_DOMAIN, import_id, &at("archive_username"), &u.username),
+                "username": sealed_json::seal(key, RESULT_DOMAIN, import_id, &at("username"), &u.local_username),
+            })
+        })
         .collect();
     let result = json!({
         "import_id": import_id,
@@ -271,7 +275,8 @@ pub async fn apply(
         .users
         .iter()
         .filter(|u| res.creates.contains_key(&u.archive_id))
-        .map(|u| json!({ "id": u.local_id, "username": audit::sealed(&state.config.secret_key, entry, "username", &u.local_username), "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
+        .enumerate()
+        .map(|(n, u)| json!({ "id": u.local_id, "username": audit::sealed(&state.config.secret_key, entry, &format!("users_created.{n}.username"), &u.local_username), "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
         .collect();
     for p in &analysis.projects {
         let id = ids.get(p.record.id);

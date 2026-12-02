@@ -143,7 +143,7 @@ async fn serve() -> anyhow::Result<()> {
         // cleans up what they left (its first tick is at start), so a long
         // history does not delay readiness.
     } else {
-        db::prepare(&pool, &config.secret_key).await?;
+        db::prepare_to_serve(&pool, &config.secret_key).await?;
     }
     if let Some(pw) = &config.bootstrap_admin_password {
         bootstrap::ensure_admin(&pool, &config.secret_key, pw)

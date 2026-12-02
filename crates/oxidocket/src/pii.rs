@@ -21,6 +21,13 @@ pub enum Class {
     BlindIndex,
     /// Only a keyed or unkeyed one-way hash is stored.
     Hashed,
+    /// A column of the previous release that holds a placeholder or NULL until
+    /// the contract release drops it: whatever an older pod writes there is
+    /// sealed (or purged) by the housekeeping within a minute.
+    LegacyPlaintext,
+    /// A document whose structure is not personal but whose members can be:
+    /// each such member is sealed inside it (`sealed_json`) or kept as an id.
+    Mixed,
     /// Free text people write (issue descriptions, comments, summaries, filter
     /// queries). It can mention people; tokenising those mentions into an
     /// encrypted table is the "PI tokenisation" item of `TODO.md`.
@@ -37,7 +44,7 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("audit_log", "action", Class::NotPii),
     ("audit_log", "target_type", Class::NotPii),
     ("audit_log", "target_id", Class::NotPii),
-    ("audit_log", "data", Class::Sealed),
+    ("audit_log", "data", Class::Mixed),
     ("auth_providers", "kind", Class::NotPii),
     ("auth_providers", "name", Class::NotPii),
     ("auth_providers", "config", Class::NotPii),
@@ -70,11 +77,11 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("issues", "labels", Class::FreeTextPending),
     ("issues", "rank", Class::NotPii),
     ("jobs", "kind", Class::NotPii),
-    ("jobs", "payload", Class::NotPii),
+    ("jobs", "payload", Class::Mixed),
     ("jobs", "status", Class::NotPii),
     ("jobs", "locked_by", Class::NotPii),
     ("jobs", "last_error", Class::FreeTextPending),
-    ("jobs", "result", Class::Sealed),
+    ("jobs", "result", Class::Mixed),
     ("login_attempts", "kind", Class::NotPii),
     ("login_attempts", "ip", Class::Hashed),
     ("login_attempts", "key", Class::Hashed),
@@ -87,9 +94,9 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("portability_archives", "project_ids", Class::NotPii),
     ("portability_archives", "filename", Class::FreeTextPending),
     ("portability_archives", "sha256", Class::NotPii),
-    ("portability_archives", "analysis", Class::Sealed),
+    ("portability_archives", "analysis", Class::Mixed),
     ("portability_archives", "failure", Class::FreeTextPending),
-    ("portability_archives", "result", Class::Sealed),
+    ("portability_archives", "result", Class::Mixed),
     ("portability_chunks", "data", Class::Sealed),
     ("project_members", "role", Class::NotPii),
     ("projects", "key", Class::NotPii),
@@ -104,8 +111,8 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("saved_filters", "oql", Class::FreeTextPending),
     ("saved_filters", "visibility", Class::NotPii),
     ("sessions", "token_hash", Class::Hashed),
-    ("sessions", "user_agent", Class::Sealed),
-    ("sessions", "ip", Class::Sealed),
+    ("sessions", "user_agent", Class::LegacyPlaintext),
+    ("sessions", "ip", Class::LegacyPlaintext),
     ("sessions", "ip_ct", Class::Sealed),
     ("sessions", "user_agent_ct", Class::Sealed),
     ("sessions", "proves_password", Class::Hashed),
@@ -118,13 +125,13 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("statuses", "name", Class::NotPii),
     ("statuses", "category", Class::NotPii),
     ("statuses", "color", Class::NotPii),
-    ("users", "username", Class::Sealed),
-    ("users", "email", Class::Sealed),
-    ("users", "display_name", Class::Sealed),
+    ("users", "username", Class::LegacyPlaintext),
+    ("users", "email", Class::LegacyPlaintext),
+    ("users", "display_name", Class::LegacyPlaintext),
     ("users", "password_hash", Class::Hashed),
     ("users", "auth_source", Class::NotPii),
-    ("users", "external_id", Class::Sealed),
-    ("users", "avatar_url", Class::Sealed),
+    ("users", "external_id", Class::LegacyPlaintext),
+    ("users", "avatar_url", Class::LegacyPlaintext),
     ("users", "preferences", Class::NotPii),
     ("users", "email_ct", Class::Sealed),
     ("users", "email_bidx", Class::BlindIndex),

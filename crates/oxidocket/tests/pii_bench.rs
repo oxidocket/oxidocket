@@ -16,6 +16,19 @@ const USERS: usize = 50_000;
 const ISSUES: i32 = 100_000;
 const MEMBERS: usize = 2_000;
 
+/// Resident memory of this process in MB (macOS and Linux `ps`).
+fn rss_mb() -> f64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        / 1024.0
+}
+
 async fn timed(label: &str, mut run: impl AsyncFnMut()) {
     let t = Instant::now();
     run().await;
@@ -94,8 +107,49 @@ async fn bench_names_at_scale(pool: PgPool) {
     }
     println!("BENCH seeded {USERS} users, {ISSUES} issues");
 
+    let before = rss_mb();
+    app.get("/api/v1/users?q=zz&limit=5")
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+    println!(
+        "BENCH RSS: {before:.0} MB before the directory, {:.0} MB with it loaded (50,000 users)",
+        rss_mb()
+    );
+    for round in 1..=80 {
+        if round % 20 == 0 {
+            println!("BENCH RSS after {round} rescans: {:.0} MB", rss_mb());
+        }
+        app.state.directory.invalidate();
+        app.get("/api/v1/users?q=zz&limit=5")
+            .token(&root)
+            .send()
+            .await
+            .assert_status(200);
+    }
+    println!("BENCH RSS after 80 rescans: {:.0} MB", rss_mb());
     timed("GET /users?q=surname5 (admin)", async || {
         app.get("/api/v1/users?q=surname5&limit=50")
+            .token(&root)
+            .send()
+            .await
+            .assert_status(200);
+    })
+    .await;
+    timed(
+        "GET /users?q=al (short fragment, ~half the users)",
+        async || {
+            app.get("/api/v1/users?q=al&limit=50")
+                .token(&root)
+                .send()
+                .await
+                .assert_status(200);
+        },
+    )
+    .await;
+    timed("GET /users?is_active=true&limit=50", async || {
+        app.get("/api/v1/users?is_active=true&limit=50")
             .token(&root)
             .send()
             .await

@@ -355,7 +355,8 @@ without a class.
   dropped when a name or address changes anywhere in the cluster. Email
   addresses are matched only for administrators. Above 250,000 users an
   announcement drops the directory at most every 30 seconds (searches there can
-  be that much staler). A search or keystroke never reads or decrypts the
+  be that much staler); below that every announcement drops it. Staleness never
+  exceeds 60 seconds. A search or keystroke never reads or decrypts the
   table: it scans the in-memory directory (about a millisecond at 50,000 users);
   the scan that rebuilds it costs about 0.2 s and is shared by concurrent callers.
 - **Ordering.** Lists that sorted by `lower(username)` or `display_name` in SQL
@@ -379,40 +380,79 @@ without a class.
   assignee by id and looks the name up when read. **Jobs** carry ids, and an
   import's stored result seals the usernames it lists.
 - **Cost** (release build, 50,000 users and 100,000 issues, local PostgreSQL,
-  `tests/pii_bench.rs`; best of five, before and after). `GET /users?q=` 27 ms to
-  41 ms (first call after a change 41 ms to 138 ms: the directory scan);
-  `GET /users?limit=50` 5 ms to 5 ms for the unfiltered page and about 30 ms with
-  a filter such as `is_active` (the ids go to the database); the `@` autocomplete
-  138 ms to 6 ms; OQL `ORDER BY assignee` 22 ms to 53 ms (first call 102 ms);
-  login 17 ms to 18 ms (Argon2 dominates).
+  `tests/pii_bench.rs`; best of five, release before the change then after, in
+  milliseconds). `GET /users?q=surname5` 29 to 6 (the first call after a change
+  45 to 98: the directory scan); `GET /users?q=al` (half the users) 46 to 3;
+  `GET /users?is_active=true&limit=50` 7 to 2; `GET /users?limit=50` 5 to 2;
+  the `@` autocomplete 148 to 7; login 17 to 18 (Argon2 dominates). **OQL
+  `ORDER BY assignee`** is the one that costs more: 25 to 63 (first call 33 to
+  118), because the ranks of all users go to the database with the query.
+- **Memory.** The directory holds about 12 MB for 50,000 users (measured RSS
+  95 MB to 107 MB in the benchmark process). Each rescan allocates a second copy
+  while the first is in use, and the allocator keeps what it freed: 80 back-to-back
+  forced rescans (a loop no real instance produces) grew the benchmark process from 107 MB to 343 MB and then it
+  stopped growing. Budget about 100 MB above the base for 50,000 users against
+  the chart's 512Mi limit; an instance past 250,000 users should raise it.
 - **Logs** never contain names, addresses or user agents at info level or above
   (request logs show `/users/:username` instead of the name).
 
 #### Upgrading to this release (names and sessions)
 
-Migrations `0109` (users) and `0002` (sessions) only add columns; the Rust step
-after them seals what exists. Rolling deploys keep working because the
-plaintext `username`, `display_name` (both `NOT NULL`) and `avatar_url` columns
-stay for one release: sealed rows hold a placeholder (the user's id, and
-`(encrypted)`), which older pods show instead of a name. There is **no CHECK
-guard** for these columns, because it would make older pods' sign-ups and
-logins fail. Instead the step runs again at every start and **every minute**
-from the housekeeping: it seals whatever an older pod wrote (a new user, a
-rename, a session's address) and replaces it with the placeholder, redacts audit
-entries and history rows, and deletes limiter rows in the clear. During the
-rollout:
+> **This release is not safe to roll back by redeploying the previous one.**
+> Take a database backup before you upgrade (Backup and restore, above); going
+> back means restoring it. The previous release shows names that are now
+> sealed as placeholders, cannot sign anyone in by username (the bootstrap
+> `admin` has no email, so it would be locked out), finds no assignee by name
+> and returns no one from `@` autocomplete. There is deliberately no command
+> that writes the names back as plaintext.
 
-- users created by an older pod cannot sign in on new pods until the next
-  housekeeping run (at most a minute);
-- on older pods, names show as placeholders and **login by username fails**
-  once the new release has sealed the names (sessions keep working); finish
-  the rollout promptly;
-- a username that an older pod let two accounts claim (differing only by case
-  from a sealed one) cannot be indexed: `oxidocket migrate` stops with the user
-  ids, and the housekeeping logs it and skips them; rename one account.
+Migrations `0109` (users) and `0002` (sessions) only add columns; the Rust step
+after them seals what exists. The plaintext `username`, `display_name` (both
+`NOT NULL`) and `avatar_url` columns stay for one release: sealed rows hold a
+placeholder (the user's id, and `(encrypted)`), which older pods show instead of
+a name.
+
+**What the rollout costs.** Older pods keep serving, but **username login is down
+on them** as soon as the names are sealed (the first new pod does it at start);
+login by email still works there, sessions keep working, and so do pages that do
+not show names. Plan a short rollout, or use `strategy: Recreate` (Helm
+`strategy.type`) for this upgrade so no old pod is left.
+
+**Older pods cannot create accounts any more.** Once the names are sealed the
+database refuses a row without `username_ct` (`CHECK users_username_sealed ...
+NOT VALID`, added from Rust with a short lock timeout and retries). That covers
+sign-up, an administrator creating a user, an SSO account provisioned on first
+login, and an import that creates users: on an old pod each fails loudly (a 500)
+instead of creating a name the new pods cannot see, and instead of letting
+someone take an existing name. Old pods that reach an SSO user for the first time
+send them to an error until the rollout is over. Existing accounts are
+unaffected, and so are logins and sessions.
+
+Anything else an older pod writes (a profile edit of a display name or avatar, a
+session's address and user agent, a failed-login counter, an audit entry) is
+sealed, converted or redacted by the housekeeping within a minute, and again at
+every start. Failed-login counters are converted in place, so a limit that was
+counting keeps counting.
+
+- A username that two existing accounts claim (differing only by case) cannot be
+  indexed. It never stops a start: `oxidocket serve` (also with
+  `OXIDOCKET_SKIP_MIGRATIONS=1`) and `oxidocket migrate` log it with both user
+  ids and go on, the doctor counts the unsealed rows, and the second account
+  stays unsealed (it cannot sign in) until one is renamed with SQL
+  (`UPDATE users SET username = '<another>' WHERE id = '<id>'`; the next pass
+  seals it).
+- Notification jobs an older pod queues name the mentioned people; a new pod's
+  worker honours that, but a job queued by a **new** pod and run by an **old**
+  pod's worker finds no names and notifies nobody. This only matters during the
+  rollout.
+- The first start no longer waits for the long passes (audit log, history,
+  jobs, staged archives): `serve` seals names and sessions and goes on, the
+  housekeeping does the rest in its first minute. `oxidocket migrate` does
+  everything before it returns.
 
 The **next release** drops `users.username`, `display_name`, `avatar_url`,
-`email`, `external_id` and the old unique indexes (`users_username_key`).
+`email`, `external_id`, `sessions.ip`, `sessions.user_agent` and the old unique
+indexes (`users_username_key`).
 
 ### Upgrading to the encrypted release
 
@@ -442,7 +482,8 @@ is refused), while username and password login keeps working. Accounts that
 only have SSO are therefore locked out of old pods for the window. It lasts
 until the rollout finishes; avoid address edits during it. Rolling back to the previous release leaves the data
 intact (it stays encrypted) but that release cannot see addresses or SSO
-identities; roll forward again to fix it.
+identities. (**The names release cannot be rolled back this way at all**: see
+*Upgrading to this release (names and sessions)*; restore the backup.)
 
 **MCP keys and old pods (migration 0108).** API keys can carry MCP grants
 (`docs/mcp.md`). A key made only for `/mcp` (grants, no REST scopes) is stored
@@ -538,7 +579,9 @@ refusing to start), so the older pods start normally.
 
 - `helm rollback oxidocket <revision>` to the **immediately previous**
   release is supported, provided the newer release's notes do not flag a
-  contract (destructive) migration.
+  contract (destructive) migration. **The release that encrypts names and
+  sessions (migrations 0109 and 0002) is flagged: do not roll it back by
+  redeploying; restore the pre-upgrade backup.**
 - Going back **more than one release**, or across a flagged migration, is
   not supported: the old code may not understand the schema. Restore the
   backup from step 1 instead.

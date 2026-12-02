@@ -280,6 +280,7 @@ fn proposed(before: &ProposedValues, changes: &IssueChanges) -> ProposedValues {
 /// Another board's limit is reported first, so the client can name it.
 async fn check_hard(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     board: &Board,
     (before, after): (&ProposedValues, &ProposedValues),
     role: ProjectRole,
@@ -287,6 +288,7 @@ async fn check_hard(
 ) -> Result<Vec<WipViolation>, MoveError> {
     let hard = wip::over_limits(
         conn,
+        secret,
         board.project_id,
         Some(before),
         after,
@@ -422,6 +424,7 @@ pub async fn move_card(
     let values_after = proposed(&values_before, &changes);
     let overridden = check_hard(
         conn,
+        secret,
         &board,
         (&values_before, &values_after),
         role,
@@ -430,6 +433,7 @@ pub async fn move_card(
     .await?;
     let wip_warning = wip::over_limits(
         conn,
+        secret,
         project_id,
         Some(&values_before),
         &values_after,

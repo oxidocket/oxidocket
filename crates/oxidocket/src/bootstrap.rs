@@ -109,9 +109,30 @@ pub async fn create_admin(
 /// What an older pod leaves behind during a rolling deploy: plaintext it wrote
 /// is sealed or purged (see [`crate::users::backfill::purge_rollout_leftovers`]).
 pub async fn housekeeping_once(db: &PgPool, key: &SecretKey) -> anyhow::Result<()> {
-    let mut conn = db.acquire().await?;
-    crate::users::backfill::purge_rollout_leftovers(&mut conn, key).await
+    // One pod at a time for the whole pass: a session-level advisory lock on a
+    // connection of its own, which closing releases whatever happens. Another
+    // pod already running it means there is nothing to do.
+    let mut conn = db.acquire().await?.detach();
+    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(HOUSEKEEPING_LOCK)
+        .fetch_one(&mut conn)
+        .await?;
+    if !mine {
+        let _ = sqlx::Connection::close(conn).await;
+        return Ok(());
+    }
+    // The indexes that keep the passes cheap: retried here (with their own
+    // short lock timeout) when a start could not build them.
+    if let Err(e) = crate::users::backfill::ensure_rollout_indexes(&mut conn).await {
+        tracing::warn!(error = %e, "could not build the rollout cleanup indexes");
+    }
+    let result = crate::users::backfill::purge_rollout_leftovers(&mut conn, key).await;
+    let _ = sqlx::Connection::close(conn).await;
+    result
 }
+
+/// The advisory lock the cleanup pass holds.
+const HOUSEKEEPING_LOCK: &str = "oxidocket:housekeeping.pass";
 
 /// How often the cluster-wide cleanup runs (one pod wins the lock). Every
 /// minute: a user an older pod created during a rolling deploy cannot sign in

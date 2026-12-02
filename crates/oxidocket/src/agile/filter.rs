@@ -176,10 +176,6 @@ pub struct OqlInfo {
     /// sprints...): they change without the issue changing, so no WIP check
     /// would see them change.
     pub related_fields: Vec<String>,
-    /// It names people (`assignee = alice`) or sorts by them. Names are
-    /// encrypted and read from a per-pod directory, which a check under the
-    /// project lock does not have.
-    pub names_people: bool,
 }
 
 impl OqlInfo {
@@ -190,7 +186,6 @@ impl OqlInfo {
             cost: 0,
             hard_wip_budget: u32::MAX,
             related_fields: Vec::new(),
-            names_people: false,
         }
     }
 
@@ -202,8 +197,6 @@ impl OqlInfo {
             Some(format!(
                 "this OQL uses `{field}`, whose values live outside the issue (adding a comment, a watcher or a sprint does not change the issue), so a hard WIP limit could not be checked when they change: remove the hard limits or the `{field}` condition"
             ))
-        } else if self.names_people {
-            Some("this OQL matches people by name (such as `assignee = alice` or `assignee ~ ali`), which a hard WIP limit cannot check when an issue changes: use ids, remove the hard limits or the name condition".to_owned())
         } else if self.cost > self.hard_wip_budget {
             Some(format!(
                 "boards with hard WIP limits allow OQL costing at most {} (this costs {}), because it is checked on every issue change: simplify it or remove the hard limits",
@@ -230,6 +223,7 @@ pub trait OqlEvaluator: Send + Sync {
     fn matching_for_wip<'a>(
         &'a self,
         _conn: &'a mut PgConnection,
+        _secret: &'a crate::crypto::SecretKey,
         _project_id: Uuid,
         _oql: &'a str,
         _scope: WipScope<'a>,
@@ -269,11 +263,15 @@ pub fn inspect_oql(oql: &str) -> ApiResult<OqlInfo> {
 /// A board's OQL scope for WIP counting (`None`: no OQL, or no evaluator).
 pub async fn wip_oql_ids(
     conn: &mut PgConnection,
+    secret: &crate::crypto::SecretKey,
     board: &super::boards::Board,
     scope: WipScope<'_>,
 ) -> ApiResult<Option<Vec<Uuid>>> {
     match (board.filter_oql.as_deref(), oql_evaluator()) {
-        (Some(oql), Some(e)) => e.matching_for_wip(conn, board.project_id, oql, scope).await,
+        (Some(oql), Some(e)) => {
+            e.matching_for_wip(conn, secret, board.project_id, oql, scope)
+                .await
+        }
         _ => Ok(None),
     }
 }

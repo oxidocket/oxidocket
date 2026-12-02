@@ -39,6 +39,7 @@ use crate::{
     },
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    users::directory::Snapshot,
     work::hooks::ProposedValues,
 };
 
@@ -71,12 +72,13 @@ impl OqlEvaluator for BoardOql {
     fn matching_for_wip<'a>(
         &'a self,
         conn: &'a mut PgConnection,
+        secret: &'a SecretKey,
         project_id: Uuid,
         oql: &'a str,
         scope: WipScope<'a>,
     ) -> BoxFuture<'a, ApiResult<Option<Vec<Uuid>>>> {
         Box::pin(async move {
-            matching_for_wip(conn, project_id, oql, scope)
+            matching_for_wip(conn, secret, project_id, oql, scope)
                 .await
                 .map(Some)
         })
@@ -102,7 +104,6 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
         viewer_dependent: plan.predicate.as_deref().is_some_and(|p| p.contains(USER)),
         cost: plan.cost,
         hard_wip_budget: HARD_WIP_MAX_COST,
-        names_people: plan.needs_people,
         related_fields: plan
             .related_fields
             .iter()
@@ -158,25 +159,64 @@ pub async fn matching(
     .map_err(on_field)
 }
 
+/// How long a hard-WIP check keeps the directory it read (see
+/// [`wip_people`]).
+const WIP_PEOPLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+type WipPeople = Option<(String, std::time::Instant, std::sync::Arc<Snapshot>)>;
+static WIP_PEOPLE: std::sync::Mutex<WipPeople> = std::sync::Mutex::new(None);
+
+/// The directory of names for a hard-WIP check, read through the checking
+/// connection and shared for [`WIP_PEOPLE_TTL`], so a busy project does not
+/// decrypt every user on every change. Scoped to this database and key.
+async fn wip_people(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+) -> ApiResult<std::sync::Arc<Snapshot>> {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let scope = format!(
+        "{database}:{}",
+        hex::encode(secret.mac("wip-people.v1", b""))
+    );
+    if let Ok(held) = WIP_PEOPLE.lock()
+        && let Some((held_scope, at, snapshot)) = held.as_ref()
+        && *held_scope == scope
+        && at.elapsed() < WIP_PEOPLE_TTL
+    {
+        return Ok(snapshot.clone());
+    }
+    let snapshot = std::sync::Arc::new(crate::users::directory::load_snapshot(conn, secret).await?);
+    if let Ok(mut held) = WIP_PEOPLE.lock() {
+        *held = Some((scope, std::time::Instant::now(), snapshot.clone()));
+    }
+    Ok(snapshot)
+}
+
 /// The board's issues for WIP limits: `project_id`'s issues in `scope`
 /// matching `oql` for no viewer, read through `conn`.
 pub async fn matching_for_wip(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     project_id: Uuid,
     oql: &str,
     scope: WipScope<'_>,
 ) -> ApiResult<Vec<Uuid>> {
-    let (plan, mut sql) = compile_unattended(oql)
+    let mut ctx = Ctx::new(Uuid::nil(), secret);
+    let mut compiled = compile::check(oql, &ctx)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
-    if plan.needs_people {
-        // The directory of names is not at hand under the project lock; the
-        // board refuses such a filter when it gets hard limits (`inspect`).
-        return Err(ApiError::invalid(
-            "filter_oql",
-            "matches people by name, which a hard WIP limit cannot check",
-        ));
+    if compiled.0.needs_people {
+        // A person named in the filter: the directory of names is read (and
+        // kept for a few seconds) because a check under the project lock has
+        // no pod directory at hand.
+        ctx = ctx.with_people(wip_people(conn, secret).await?);
+        compiled = compile::check(oql, &ctx)
+            .map_err(SearchError::oql)
+            .map_err(on_field)?;
     }
+    let (plan, mut sql) = compiled;
     if plan.cost > HARD_WIP_MAX_COST {
         return Err(ApiError::invalid(
             "filter_oql",

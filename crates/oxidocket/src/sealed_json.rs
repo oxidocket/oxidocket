@@ -34,27 +34,42 @@ pub fn is_sealed(v: &Value) -> bool {
         .is_some_and(|o| o.len() == 1 && o.get(SEALED_FIELD).is_some_and(Value::is_string))
 }
 
+/// The path of a member (`users_created.0.username`): what a sealed value is
+/// bound to, so a value cannot be moved to another member or array item.
+pub fn path(parent: &str, member: impl std::fmt::Display) -> String {
+    if parent.is_empty() {
+        member.to_string()
+    } else {
+        format!("{parent}.{member}")
+    }
+}
+
 /// Replace every sealed member anywhere inside `value` by its text, or by
 /// [`UNREADABLE`] when it does not open (`entry` is `None`: it cannot).
 pub fn open_all(key: &SecretKey, domain: &str, entry: Option<Uuid>, value: &mut Value) {
+    open_at(key, domain, entry, "", value);
+}
+
+fn open_at(key: &SecretKey, domain: &str, entry: Option<Uuid>, at: &str, value: &mut Value) {
     match value {
         Value::Object(object) => {
             for (field, member) in object.iter_mut() {
+                let here = path(at, field);
                 if is_sealed(member) {
                     let plain = entry.and_then(|entry| {
                         let ct = STANDARD.decode(member[SEALED_FIELD].as_str()?).ok()?;
-                        let plain = key.open(&aad(domain, field, entry), &ct).ok()?;
+                        let plain = key.open(&aad(domain, &here, entry), &ct).ok()?;
                         String::from_utf8(plain).ok()
                     });
                     *member = Value::String(plain.unwrap_or_else(|| UNREADABLE.to_owned()));
                 } else {
-                    open_all(key, domain, entry, member);
+                    open_at(key, domain, entry, &here, member);
                 }
             }
         }
         Value::Array(items) => {
-            for item in items {
-                open_all(key, domain, entry, item);
+            for (n, item) in items.iter_mut().enumerate() {
+                open_at(key, domain, entry, &path(at, n), item);
             }
         }
         _ => {}
@@ -69,7 +84,7 @@ mod tests {
     fn values_open_only_in_their_domain_entry_and_member() {
         let key = SecretKey::from_bytes([1; 32]);
         let entry = Uuid::now_v7();
-        let doc = json!({ "rows": [{ "name": seal(&key, "d", entry, "name", "Ada") }] });
+        let doc = json!({ "rows": [{ "name": seal(&key, "d", entry, "rows.0.name", "Ada") }] });
         assert!(!doc.to_string().contains("Ada"));
         let mut opened = doc.clone();
         open_all(&key, "d", Some(entry), &mut opened);
@@ -83,6 +98,10 @@ mod tests {
             open_all(&key, domain, entry, &mut wrong);
             assert_eq!(wrong["rows"][0]["name"], UNREADABLE);
         }
+        // Another item of the same array.
+        let mut shifted = json!({ "rows": [{}, doc["rows"][0].clone()] });
+        open_all(&key, "d", Some(entry), &mut shifted);
+        assert_eq!(shifted["rows"][1]["name"], UNREADABLE, "another array item");
         let mut renamed = doc;
         renamed["rows"][0]["other"] = renamed["rows"][0]["name"].take();
         open_all(&key, "d", Some(entry), &mut renamed);

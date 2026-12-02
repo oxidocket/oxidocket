@@ -463,6 +463,11 @@ mod tests {
         let ip = ip_digest(&k, "203.0.113.9");
         assert!(ip.starts_with("h1:") && !ip.contains("203"), "{ip}");
         assert_ne!(ip, ip_digest(&k, "203.0.113.10"));
+        // An address and a typed name that read the same never share a digest.
+        assert_ne!(
+            ip_digest(&k, "alice"),
+            name_key(&k, "alice").trim_start_matches("name:")
+        );
         assert_ne!(
             ip,
             ip_digest(&SecretKey::from_bytes([6; 32]), "203.0.113.9")

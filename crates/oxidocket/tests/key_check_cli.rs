@@ -99,6 +99,12 @@ async fn seed_leftovers(pool: &PgPool) {
         .await
         .unwrap();
     let owner = uuid::Uuid::now_v7();
+    // The user an older pod would have written (the database refuses it once
+    // names are sealed).
+    sqlx::query("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_sealed")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $1::text, 'o')")
         .bind(owner)
         .execute(pool)

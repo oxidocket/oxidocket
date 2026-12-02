@@ -176,7 +176,16 @@ async fn start_sprint(
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
     let actor = (user.id, b.project.role);
-    let sprint = sprints::start(&mut tx, &state.events, actor, b.board.id, s.id, body).await?;
+    let sprint = sprints::start(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        actor,
+        b.board.id,
+        s.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -246,6 +255,7 @@ async fn add_sprint_issues(
     let sprint = sprints::add_issues_at(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         target,
         &body.issues,

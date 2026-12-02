@@ -113,6 +113,8 @@ pub struct GuardContext<'a> {
     /// The values it will have.
     pub after: &'a ProposedValues,
     pub guards: Guards,
+    /// The instance key, for guards that evaluate names (a board's OQL).
+    pub secret: &'a crate::crypto::SecretKey,
 }
 
 /// Vetoes issue changes (e.g. hard WIP limits). Return an error to refuse.

@@ -41,6 +41,19 @@ pub async fn prepare(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Res
     Ok(())
 }
 
+/// [`prepare`] for a pod that is about to serve: the same, but the passes over
+/// long histories (audit log, issue history, jobs) are left to the
+/// housekeeping, whose first pass runs at start, so readiness does not wait
+/// for them.
+pub async fn prepare_to_serve(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Result<()> {
+    migrate(db).await.context("running migrations")?;
+    verify_key(db, key).await?;
+    crate::users::backfill::run_essential(db, key)
+        .await
+        .context("encrypting stored personal data")?;
+    Ok(())
+}
+
 /// Refuse to go on with a key that is not the one this database was first
 /// used with. The first start records a check value (a MAC of nothing under a
 /// key derived for the purpose, table `instance_key_check`); later starts

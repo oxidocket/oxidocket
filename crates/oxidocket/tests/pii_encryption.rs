@@ -6,6 +6,7 @@
 
 mod common;
 mod identity_support;
+mod portability_support;
 mod work_support;
 
 use std::collections::BTreeSet;
@@ -47,16 +48,20 @@ fn signup_app(pool: PgPool) -> TestApp {
 async fn plaintext_hits(pool: &PgPool, needle: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for (table, column, kind) in schema_columns(pool).await {
-        if pii::class_of(&table, &column) == Some(Class::FreeTextPending) {
-            continue;
-        }
+        // Free text waits for tokenisation, but what is structured in it (the
+        // people in issue history) must not hold a name.
+        let structured = match (pii::class_of(&table, &column), table.as_str()) {
+            (Some(Class::FreeTextPending), "issue_history") => " AND field = 'assignee'",
+            (Some(Class::FreeTextPending), _) => continue,
+            _ => "",
+        };
         let sql = if kind == "bytea" {
             format!(
                 "SELECT count(*) FROM \"{table}\" WHERE position(convert_to($1, 'UTF8') in \"{column}\") > 0"
             )
         } else {
             format!(
-                "SELECT count(*) FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%' || $1 || '%'"
+                "SELECT count(*) FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%' || $1 || '%'{structured}"
             )
         };
         let mut n = 0;
@@ -471,6 +476,30 @@ async fn names_are_searched_and_ordered_through_the_directory(pool: PgPool) {
         .send()
         .await;
     assert_eq!(found(&by_email), ["Dave"]);
+    // The state filters count what they list.
+    app.patch(&format!("/api/v1/users/{}", ids[0]))
+        .token(&root)
+        .json(json!({ "is_active": false }))
+        .send()
+        .await
+        .assert_status(200);
+    let active = app
+        .get("/api/v1/users?is_active=true&limit=100")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        active.json["total"],
+        names.len(),
+        "all but one of the {} users",
+        names.len() + 1
+    );
+    let gone = app
+        .get("/api/v1/users?is_active=false")
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(gone.json["total"], 1);
     let member = app.user("plain").await;
     let nosy = app
         .get("/api/v1/users?q=dave@exa")
@@ -543,6 +572,12 @@ async fn the_limiter_still_counts_by_address_and_account_and_stores_only_digests
 
 /// A row as the previous release wrote it: plaintext names, no sealed columns.
 async fn old_pod_user(pool: &PgPool, username: &str, display: &str, avatar: Option<&str>) -> Uuid {
+    // Once the names are sealed the database refuses what an old pod would
+    // insert; these tests stand in for the rows it wrote before that.
+    sqlx::query("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_sealed")
+        .execute(pool)
+        .await
+        .unwrap();
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO users (id, username, display_name, avatar_url, password_hash)
@@ -638,14 +673,33 @@ async fn the_backfill_seals_names_is_idempotent_and_resumes(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_username_collision_is_reported_by_id_and_skipped_by_the_housekeeping(pool: PgPool) {
+async fn a_username_collision_never_stops_a_start_and_leaves_the_others_sealed(pool: PgPool) {
     let app = TestApp::new(pool.clone());
     let key = &app.state.config.secret_key;
     // One is sealed already; an old pod then lets another claim it in another case.
     let a = old_pod_user(&pool, "twin", "One", None).await;
     backfill::run(&pool, key).await.unwrap();
     let b = old_pod_user(&pool, "Twin", "Two", None).await;
-    let err = backfill::run(&pool, key).await.unwrap_err().to_string();
+    let c = old_pod_user(&pool, "fine", "Fine", None).await;
+    // The start-up step, the migrate command's step and the housekeeping all
+    // go on; the colliding row is skipped and counted as plaintext.
+    backfill::run(&pool, key).await.unwrap();
+    oxidocket::db::prepare(&pool, key).await.unwrap();
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+    assert_eq!(users::get(&pool, key, c).await.unwrap().username, "fine");
+    assert_eq!(users::get(&pool, key, a).await.unwrap().username, "twin");
+    assert_eq!(backfill::plaintext_personal(&pool).await.unwrap(), 1);
+    // Called directly, the pass says which users clash (ids, never the name).
+    let err = backfill::seal_names(
+        &mut pool.acquire().await.unwrap(),
+        key,
+        backfill::Collisions::Fail,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains(&a.to_string()) && err.contains(&b.to_string()),
         "{err}"
@@ -654,12 +708,27 @@ async fn a_username_collision_is_reported_by_id_and_skipped_by_the_housekeeping(
         !err.to_lowercase().contains("twin"),
         "never the name: {err}"
     );
-    // The housekeeping seals the others and leaves the colliding one.
-    let c = old_pod_user(&pool, "fine", "Fine", None).await;
-    oxidocket::bootstrap::housekeeping_once(&pool, key)
-        .await
-        .unwrap();
-    assert_eq!(users::get(&pool, key, c).await.unwrap().username, "fine");
+}
+
+/// An older pod can no longer create an account (it would claim a name the
+/// sealed accounts do not show it); its other work goes on.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_old_pod_cannot_create_an_account_after_the_upgrade(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let key = &app.state.config.secret_key;
+    let admin = app.admin("admin").await;
+    backfill::run(&pool, key).await.unwrap();
+    let impostor = sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash) VALUES ($1, 'admin', 'Admin', 'x')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await;
+    let err = impostor.unwrap_err().to_string();
+    assert!(err.contains("users_username_sealed"), "{err}");
+    // Logging in and sessions are untouched.
+    login(&app, "admin", PASSWORD).await.assert_status(200);
+    let _ = admin;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -841,4 +910,327 @@ async fn history_records_an_assignee_by_id_and_shows_the_current_name(pool: PgPo
         .unwrap();
     assert_eq!(change["new"]["username"], "carol_hist", "{change}");
     assert_eq!(change["new"]["display_name"], "CAROL_HIST", "{change}");
+}
+
+/// Failed logins an older pod recorded keep counting after the upgrade: the
+/// rows are converted to digests, not deleted, so an attacker stays limited.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn limiter_rows_written_by_old_pods_are_converted_not_dropped(pool: PgPool) {
+    let app = app_with(pool.clone(), |c| {
+        c.login_limits.per_user = 3;
+        c.login_limits.per_ip = 100;
+        c.login_limits.per_account = 100;
+        c.trusted_proxy_hops = 1;
+    });
+    let key = &app.state.config.secret_key;
+    for _ in 0..3 {
+        sqlx::query(
+            "INSERT INTO login_attempts (kind, key, ip) VALUES ('login', 'name:ghost.user', '198.51.100.20')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT key, ip FROM login_attempts")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|(k, ip)| k.starts_with("name:h1:")
+        && ip.as_deref().is_some_and(|ip| ip.starts_with("h1:"))));
+    // Still limited: the fourth attempt is refused, not a plain 401.
+    login_from(&app, "198.51.100.20", "Ghost.User", "x")
+        .await
+        .assert_status(429);
+}
+
+// ---------------------------------------------------------------------------
+// Order by a person: case-insensitive, and stable across pages
+// ---------------------------------------------------------------------------
+
+async fn assigned_issues(
+    app: &TestApp,
+    root: &common::TestUser,
+) -> Vec<(common::TestUser, String)> {
+    app.post("/api/v1/projects")
+        .token(root)
+        .json(json!({ "key": "ORD", "name": "Order", "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(201);
+    let mut made = Vec::new();
+    // Display names in mixed case: byte order would put "Bob" and "Dave" first.
+    for (username, display) in [
+        ("u_alice", "alice smith"),
+        ("u_bob", "Bob Jones"),
+        ("u_carol", "carol"),
+        ("u_dave", "Dave"),
+        ("u_erin", "erin"),
+        ("u_fay", "Fay"),
+    ] {
+        let user = app.user(username).await;
+        app.set_names(user.id, username, display).await;
+        work_support::add_member(app, "ORD", root, &user, "member").await;
+        let issue = app
+            .post("/api/v1/projects/ORD/issues")
+            .token(root)
+            .json(json!({ "summary": display, "assignee_id": user.id }))
+            .send()
+            .await;
+        issue.assert_status(201);
+        made.push((user, issue.json["key"].as_str().unwrap().to_owned()));
+    }
+    made
+}
+
+async fn page(
+    app: &TestApp,
+    root: &common::TestUser,
+    cursor: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let res = app
+        .post("/api/v1/search/issues")
+        .token(root)
+        .json(json!({ "oql": "ORDER BY assignee", "limit": 2, "cursor": cursor }))
+        .send()
+        .await;
+    res.assert_status(200);
+    let keys = res.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["summary"].as_str().unwrap().to_owned())
+        .collect();
+    (keys, res.json["next_cursor"].as_str().map(str::to_owned))
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn ordering_by_a_person_ignores_case_whatever_the_database_collation(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    assigned_issues(&app, &root).await;
+    let (mut all, mut cursor) = (Vec::new(), None);
+    loop {
+        let (keys, next) = page(&app, &root, cursor.as_deref()).await;
+        all.extend(keys);
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    assert_eq!(
+        all,
+        ["alice smith", "Bob Jones", "carol", "Dave", "erin", "Fay"],
+        "case-insensitive, as an ICU or glibc database would order them"
+    );
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_assignee_ordered_search_neither_repeats_nor_skips_when_people_come_and_go(
+    pool: PgPool,
+) {
+    let app = signup_app(pool);
+    let root = app.admin("root").await;
+    let made = assigned_issues(&app, &root).await;
+    let (first, cursor) = page(&app, &root, None).await;
+    assert_eq!(first, ["alice smith", "Bob Jones"]);
+    // Between the pages: somebody before the cursor signs up, and somebody
+    // after it is renamed (every rank shifts).
+    signup(&app, "aaa_newcomer").await.assert_status(201);
+    let dave = &made[3].0;
+    app.set_names(dave.id, "u_dave", "Zed Dave").await;
+    let (second, cursor) = page(&app, &root, cursor.as_deref()).await;
+    let (third, _) = page(&app, &root, cursor.as_deref()).await;
+    let mut rest: Vec<String> = second.into_iter().chain(third).collect();
+    assert_eq!(rest, ["carol", "erin", "Fay", "Dave"], "{rest:?}");
+    rest.sort();
+    rest.dedup();
+    assert_eq!(rest.len(), 4, "no repeats");
+}
+
+/// The only columns that may be skipped by the raw scan. Reclassifying a
+/// column as free text (to hide plaintext from the scan) fails here.
+#[test]
+fn only_the_known_free_text_columns_are_exempt_from_the_scan() {
+    let free: BTreeSet<String> = pii::COLUMNS
+        .iter()
+        .filter(|(_, _, class)| *class == Class::FreeTextPending)
+        .map(|(t, c, _)| format!("{t}.{c}"))
+        .collect();
+    let expected: BTreeSet<String> = [
+        "api_tokens.name",
+        "boards.filter_oql",
+        "comments.body",
+        "issue_history.new_value",
+        "issue_history.old_value",
+        "issues.description",
+        "issues.labels",
+        "issues.summary",
+        "jobs.last_error",
+        "portability_archives.failure",
+        "portability_archives.filename",
+        "projects.description",
+        "saved_filters.description",
+        "saved_filters.name",
+        "saved_filters.oql",
+        "sprints.goal",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(free, expected);
+    // Columns that hold personal data are never "not personal".
+    for (t, c) in [
+        ("audit_log", "data"),
+        ("jobs", "payload"),
+        ("jobs", "result"),
+        ("portability_archives", "analysis"),
+        ("portability_archives", "result"),
+    ] {
+        assert_eq!(pii::class_of(t, c), Some(Class::Mixed), "{t}.{c}");
+    }
+    for (t, c) in [("users", "username"), ("sessions", "ip")] {
+        assert_eq!(pii::class_of(t, c), Some(Class::LegacyPlaintext), "{t}.{c}");
+    }
+}
+
+/// What the previous release left in the database is sealed or converted
+/// by the housekeeping, and still works afterwards.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn plaintext_the_previous_release_left_in_jobs_audit_and_staged_data_is_cleaned(
+    pool: PgPool,
+) {
+    let app = TestApp::new(pool.clone());
+    let key = &app.state.config.secret_key;
+    let alice = app.user("alice").await;
+    let created = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log (action, target_type, target_id, data) VALUES
+           ('import.apply', 'import', 'x', $1)",
+    )
+    .bind(json!({ "users_created": [{ "id": created, "username": "devimportee", "is_admin": false }] }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job = Uuid::now_v7();
+    sqlx::query("INSERT INTO jobs (id, kind, payload) VALUES ($1, 'notifications.fanout', $2)")
+        .bind(job)
+        .bind(json!({ "issue_id": Uuid::now_v7(), "actor_id": created, "mentions": ["alice", "nobodyhere"], "at": "2026-01-01T00:00:00Z" }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let import = Uuid::now_v7();
+    sqlx::query("INSERT INTO jobs (id, kind, payload, status, result) VALUES ($1, 'portability.import', $2, 'succeeded', $3)")
+        .bind(Uuid::now_v7())
+        .bind(json!({ "import_id": import }))
+        .bind(json!({ "users_created": [{ "id": created, "archive_id": created, "archive_username": "devarchname", "username": "devimportee2" }] }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO portability_archives (id, kind, scope, created_by, filename, expires_at, analysis)
+         VALUES ($1, 'export', 'instance', $2, 'x', now() + interval '1 hour', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(alice.id)
+    .bind(json!({ "users": [{ "record": { "id": "u1", "username": "devstaged", "display_name": "Dev Staged Person",
+                                          "avatar_url": "https://x.test/devstaged.png", "email": null } }] }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for needle in [
+        "devimportee",
+        "devarchname",
+        "devstaged",
+        "Dev Staged Person",
+    ] {
+        assert!(
+            !plaintext_hits(&pool, needle).await.is_empty(),
+            "the seed holds {needle}"
+        );
+    }
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+    for needle in [
+        "devimportee",
+        "devarchname",
+        "devstaged",
+        "Dev Staged Person",
+        "nobodyhere",
+    ] {
+        let hits = plaintext_hits(&pool, needle).await;
+        assert!(hits.is_empty(), "{needle}: {hits:?}");
+    }
+    // The queued mention still reaches alice, now by id.
+    let payload: Value = sqlx::query_scalar("SELECT payload FROM jobs WHERE id = $1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(payload["mentioned"], json!([alice.id]));
+    assert!(payload.get("mentions").is_none(), "{payload}");
+    // An import's result is readable again by those who may read it.
+    let mut shown: Value =
+        sqlx::query_scalar("SELECT result FROM jobs WHERE kind = 'portability.import'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    oxidocket::portability::apply::reveal_result(key, import, &mut shown);
+    assert_eq!(shown["users_created"][0]["username"], "devimportee2");
+    // Idempotent.
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+}
+
+/// Two pods never run the cleanup pass at once: the second finds the lock
+/// held and does nothing, and the pass runs once the first is done.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_one_pod_runs_the_cleanup_pass_at_a_time(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let key = &app.state.config.secret_key;
+    let user = app.user("alice").await;
+    sqlx::query(
+        "INSERT INTO sessions (id, token_hash, user_id, expires_at, ip)
+         VALUES ($1, '\\x02', $2, now() + interval '1 day', '192.0.2.77')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut other_pod = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended('oxidocket:housekeeping.pass', 0))")
+        .execute(&mut *other_pod)
+        .await
+        .unwrap();
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+    assert!(
+        !plaintext_hits(&pool, "192.0.2.77").await.is_empty(),
+        "skipped while held"
+    );
+    sqlx::query("SELECT pg_advisory_unlock(hashtextextended('oxidocket:housekeeping.pass', 0))")
+        .execute(&mut *other_pod)
+        .await
+        .unwrap();
+    oxidocket::bootstrap::housekeeping_once(&pool, key)
+        .await
+        .unwrap();
+    assert!(plaintext_hits(&pool, "192.0.2.77").await.is_empty());
+}
+
+/// A user an older pod created (names not sealed yet) does not fail an export.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_export_includes_a_user_whose_names_are_not_sealed_yet(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    old_pod_user(&pool, "latecomer", "Late Comer", None).await;
+    let archive = portability_support::export(&app, &root, "/api/v1/admin/export").await;
+    assert!(!archive.is_empty());
 }

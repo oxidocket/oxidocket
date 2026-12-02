@@ -72,6 +72,11 @@ pub const MAX_AGE: Duration = Duration::from_secs(60);
 pub const LARGE: usize = 250_000;
 pub const LARGE_MIN_AGE: Duration = Duration::from_secs(30);
 
+/// Changes announced by other pods always drop a small directory: keeping one
+/// that predates the change could hide it for the whole [`MAX_AGE`]. (Large
+/// directories are throttled by [`LARGE_MIN_AGE`].)
+pub const EVENT_FLOOR: Duration = Duration::ZERO;
+
 /// Tell every pod that a name or an address changed (or a user was created).
 /// Call it in the transaction of the change: it is delivered on commit.
 pub async fn announce_change<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<()> {
@@ -82,46 +87,127 @@ pub async fn announce_change<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<()> {
 /// searchable.
 pub use announce_change as announce_email_change;
 
-/// One user as the directory sees them, decrypted.
+/// Sign-in sources, as a small number in [`Person`].
+const SOURCES: [&str; 4] = ["local", "ldap", "saml", "oidc"];
+
+/// One user as the directory sees them, decrypted. Kept small (it is held for
+/// every user): lower-cased text only, and the raw display name only where it
+/// differs from its lower-cased form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     pub id: Uuid,
-    pub username: String,
-    pub display_name: String,
     /// The address, lower-cased. Only ever used for administrators.
-    email: Option<String>,
-    username_lower: String,
-    display_lower: String,
+    email: Option<Box<str>>,
+    username_lower: Box<str>,
+    display_lower: Box<str>,
+    /// The display name as written, when it is not all lower case.
+    display_raw: Option<Box<str>>,
+    pub is_active: bool,
+    pub is_admin: bool,
+    source: u8,
 }
 
 impl Person {
     pub fn new(id: Uuid, username: &str, display_name: &str, email: Option<&str>) -> Self {
+        let display_lower = display_name.to_lowercase();
         Self {
             id,
-            username: username.to_owned(),
-            display_name: display_name.to_owned(),
-            email: email.map(str::to_lowercase),
-            username_lower: username.to_lowercase(),
-            display_lower: display_name.to_lowercase(),
+            email: email.map(|e| e.to_lowercase().into()),
+            username_lower: username.to_lowercase().into(),
+            display_raw: (display_lower != display_name).then(|| display_name.into()),
+            display_lower: display_lower.into(),
+            is_active: true,
+            is_admin: false,
+            source: 0,
         }
     }
+
+    /// With the account's state (what the users list filters on).
+    #[must_use]
+    pub fn with_account(mut self, is_active: bool, is_admin: bool, auth_source: &str) -> Self {
+        self.is_active = is_active;
+        self.is_admin = is_admin;
+        self.source = SOURCES
+            .iter()
+            .position(|s| *s == auth_source)
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(0);
+        self
+    }
+
+    pub fn auth_source(&self) -> &'static str {
+        SOURCES
+            .get(usize::from(self.source))
+            .copied()
+            .unwrap_or("local")
+    }
+
+    /// The display name as written.
+    pub fn display_name(&self) -> &str {
+        self.display_raw.as_deref().unwrap_or(&self.display_lower)
+    }
+
+    /// The sort key of a display name: simple lower case, then as written
+    /// (the same on every database collation, unlike `ORDER BY display_name`).
+    pub fn display_key(&self) -> String {
+        display_key(&self.display_lower, self.display_name())
+    }
+}
+
+/// `lower` then `raw`, in one string that compares the way the pair does.
+fn display_key(lower: &str, raw: &str) -> String {
+    format!("{lower}\u{1}{raw}")
 }
 
 /// Everyone, decrypted, in `(lower(username), id)` order.
 #[derive(Debug)]
 pub struct Snapshot {
     people: Vec<Person>,
+    /// The ids of `people`, in the same order.
+    ids: Vec<Uuid>,
     index: HashMap<Uuid, usize>,
-    ranks: OnceLock<(Vec<Uuid>, Vec<i32>)>,
+    ranks: OnceLock<Ranks>,
     by_display: OnceLock<Vec<Uuid>>,
+}
+
+/// People ordered by display name: `(ids, ranks)` for a join, and the sorted
+/// distinct sort keys the ranks stand for.
+#[derive(Debug)]
+pub struct Ranks {
+    pub ids: Vec<Uuid>,
+    pub ranks: Vec<i32>,
+    keys: Vec<String>,
+}
+
+impl Ranks {
+    /// The sort key of rank `rank` (what a cursor holds instead of the rank,
+    /// which changes when people come and go).
+    pub fn key_of(&self, rank: i64) -> Option<&str> {
+        let at = usize::try_from(rank / 2 - 1).ok()?;
+        self.keys.get(at).map(String::as_str)
+    }
+
+    /// The rank a cursor holding `key` stands at now: that of the key if it
+    /// is still there, else the odd rank between its neighbours.
+    pub fn rank_for(&self, key: &str) -> i64 {
+        let before = self.keys.partition_point(|k| k.as_str() < key);
+        let rank = i64::try_from(before).unwrap_or(i64::MAX) * 2;
+        if self.keys.get(before).is_some_and(|k| k == key) {
+            rank + 2
+        } else {
+            rank + 1
+        }
+    }
 }
 
 impl Snapshot {
     pub fn new(mut people: Vec<Person>) -> Self {
         people.sort_by(|a, b| (&a.username_lower, a.id).cmp(&(&b.username_lower, b.id)));
         let index = people.iter().enumerate().map(|(n, p)| (p.id, n)).collect();
+        let ids = people.iter().map(|p| p.id).collect();
         Self {
             people,
+            ids,
             index,
             ranks: OnceLock::new(),
             by_display: OnceLock::new(),
@@ -151,8 +237,8 @@ impl Snapshot {
     }
 
     /// Everyone's id, in `(lower(username), id)` order.
-    pub fn ids_by_username(&self) -> Vec<Uuid> {
-        self.people.iter().map(|p| p.id).collect()
+    pub fn ids_by_username(&self) -> &[Uuid] {
+        &self.ids
     }
 
     /// How many people sort at or before `(lowered username, id)`: the
@@ -160,7 +246,7 @@ impl Snapshot {
     /// not that user still exists.
     pub fn position_after_username(&self, lowered_username: &str, id: Uuid) -> usize {
         self.people
-            .partition_point(|p| (p.username_lower.as_str(), p.id) <= (lowered_username, id))
+            .partition_point(|p| (&*p.username_lower, p.id) <= (lowered_username, id))
     }
 
     /// Users whose username or display name contains `fragment`, ignoring
@@ -182,7 +268,7 @@ impl Snapshot {
         let wanted = name.to_lowercase();
         self.people
             .iter()
-            .filter(|p| p.display_lower == wanted)
+            .filter(|p| *p.display_lower == *wanted)
             .map(|p| p.id)
             .collect()
     }
@@ -192,7 +278,7 @@ impl Snapshot {
         let wanted = name.to_lowercase();
         self.people
             .iter()
-            .filter(|p| p.display_lower == wanted || p.username_lower == wanted)
+            .filter(|p| *p.display_lower == *wanted || *p.username_lower == *wanted)
             .map(|p| p.id)
             .collect()
     }
@@ -265,26 +351,31 @@ impl Snapshot {
         starting
     }
 
-    /// `(ids, ranks)`: every user and their rank by raw display name (equal
-    /// names share a rank, ranks start at 1). Joined as
-    /// `unnest($ids, $ranks)`, the rank is the sort key of `ORDER BY assignee`:
-    /// the order of `ORDER BY display_name` as the database used to compute it.
-    pub fn display_ranks(&self) -> &(Vec<Uuid>, Vec<i32>) {
+    /// Everyone's rank by display name, for `ORDER BY assignee`: ranks are even
+    /// numbers (2, 4, ...), equal names share one, and the order is the
+    /// simple lower-cased name, then the name as written (see
+    /// [`Person::display_key`]). Joined as `unnest(ids, ranks)`.
+    pub fn display_ranks(&self) -> &Ranks {
         self.ranks.get_or_init(|| {
-            let mut order: Vec<&Person> = self.people.iter().collect();
-            order.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-            let mut rank = 0;
-            let mut previous: Option<&str> = None;
-            let (mut ids, mut ranks) = (Vec::new(), Vec::new());
-            for p in order {
-                if previous != Some(p.display_name.as_str()) {
-                    rank += 1;
-                    previous = Some(p.display_name.as_str());
+            let mut order: Vec<(String, Uuid)> = self
+                .people
+                .iter()
+                .map(|p| (p.display_key(), p.id))
+                .collect();
+            order.sort();
+            let mut keys: Vec<String> = Vec::new();
+            let (mut ids, mut ranks) = (
+                Vec::with_capacity(order.len()),
+                Vec::with_capacity(order.len()),
+            );
+            for (key, id) in order {
+                if keys.last() != Some(&key) {
+                    keys.push(key);
                 }
-                ids.push(p.id);
-                ranks.push(rank);
+                ids.push(id);
+                ranks.push(i32::try_from(keys.len() * 2).unwrap_or(i32::MAX));
             }
-            (ids, ranks)
+            Ranks { ids, ranks, keys }
         })
     }
 }
@@ -293,13 +384,17 @@ impl Snapshot {
 /// once, by count and a few ids; users whose names are not sealed yet (an older
 /// pod created them, housekeeping has not caught up) are not listed.
 async fn load<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapshot> {
-    let mut rows = sqlx::query_as::<_, (Uuid, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>(
-        "SELECT id, username_ct, display_name_ct, email_ct FROM users WHERE username_ct IS NOT NULL",
-    )
-    .fetch(db);
+    let mut rows =
+        sqlx::query_as::<_, (Uuid, Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool, bool, String)>(
+            "SELECT id, username_ct, display_name_ct, email_ct, is_active, is_admin, auth_source
+           FROM users WHERE username_ct IS NOT NULL",
+        )
+        .fetch(db);
     let mut people = Vec::new();
     let mut unreadable = Vec::new();
-    while let Some((id, username, display_name, email_ct)) = rows.try_next().await? {
+    while let Some((id, username, display_name, email_ct, is_active, is_admin, source)) =
+        rows.try_next().await?
+    {
         // A damaged address only costs the address: the person stays listed.
         let names = (
             name::USERNAME.open(key, id, &username),
@@ -308,12 +403,10 @@ async fn load<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapsho
         match names {
             (Ok(username), Ok(display_name)) => {
                 let address = email_ct.and_then(|ct| email::open(key, id, &ct).ok());
-                people.push(Person::new(
-                    id,
-                    &username,
-                    &display_name,
-                    address.as_deref(),
-                ));
+                people.push(
+                    Person::new(id, &username, &display_name, address.as_deref())
+                        .with_account(is_active, is_admin, &source),
+                );
             }
             _ => unreadable.push(id),
         }
@@ -326,6 +419,11 @@ async fn load<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapsho
         );
     }
     Ok(Snapshot::new(people))
+}
+
+/// Read everyone, decrypted, through `db` (no cache: see [`UserDirectory`]).
+pub async fn load_snapshot<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapshot> {
+    load(db, key).await
 }
 
 /// Ids of users whose email address contains `fragment`, ignoring case (and
@@ -443,7 +541,7 @@ impl UserDirectory {
     /// the cached directory now, so the next search or list sees it (other
     /// pods hear the announcement; see [`announce_change`]).
     pub fn changed(&self) {
-        self.invalidate_for_event();
+        self.invalidate_for_event(Duration::ZERO);
     }
 
     /// Whether a directory is currently held (for tests).
@@ -454,10 +552,16 @@ impl UserDirectory {
     /// An event said something changed. A large directory held for less than
     /// [`LARGE_MIN_AGE`] is kept (and its scan epoch not bumped, so the scan
     /// that built it stays valid).
-    fn invalidate_for_event(&self) {
+    fn invalidate_for_event(&self, floor: Duration) {
         let keep = self.cached.read().is_ok_and(|c| {
-            c.as_ref()
-                .is_some_and(|l| l.snapshot.len() > LARGE && l.at.elapsed() < LARGE_MIN_AGE)
+            c.as_ref().is_some_and(|l| {
+                let floor = if l.snapshot.len() > LARGE {
+                    LARGE_MIN_AGE
+                } else {
+                    floor
+                };
+                l.at.elapsed() < floor
+            })
         });
         if !keep {
             self.invalidate();
@@ -481,7 +585,8 @@ impl UserDirectory {
         }
         drop(rx);
         if stale {
-            self.invalidate_for_event();
+            // Another pod's change.
+            self.invalidate_for_event(EVENT_FLOOR);
         }
     }
 
@@ -619,13 +724,39 @@ mod tests {
     }
 
     #[test]
-    fn display_ranks_follow_raw_display_name_order_with_shared_ranks_for_ties() {
+    fn display_ranks_ignore_case_first_and_share_a_rank_for_equal_names() {
         let s = mixed();
-        let (ids, ranks) = s.display_ranks();
-        let rank = |id: u128| ranks[ids.iter().position(|i| *i == Uuid::from_u128(id)).unwrap()];
-        // Byte order: "Ada Lovelace" < "Bob Büchner" < "carol smith".
-        assert_eq!((rank(1), rank(4)), (1, 1), "equal names, equal rank");
-        assert_eq!((rank(2), rank(3)), (2, 3));
+        let r = s.display_ranks();
+        let rank = |id: u128| {
+            r.ranks[r
+                .ids
+                .iter()
+                .position(|i| *i == Uuid::from_u128(id))
+                .unwrap()]
+        };
+        // "Ada Lovelace" < "Bob Büchner" < "carol smith", whatever the case.
+        assert_eq!((rank(1), rank(4)), (2, 2), "equal names, equal rank");
+        assert_eq!((rank(2), rank(3)), (4, 6));
+        // A key finds its place again after people come and go.
+        assert_eq!(r.key_of(4).unwrap(), "bob büchner\u{1}Bob Büchner");
+        assert_eq!(r.rank_for("bob büchner\u{1}Bob Büchner"), 4);
+        assert_eq!(r.rank_for("bz"), 5, "between two names: an odd rank");
+        assert_eq!(r.rank_for("a"), 1);
+        assert_eq!(r.rank_for("zzz"), 7);
+        // Capitals do not sort first.
+        let caps = Snapshot::new(vec![
+            Person::new(Uuid::from_u128(1), "x", "bob", None),
+            Person::new(Uuid::from_u128(2), "y", "Alice", None),
+            Person::new(Uuid::from_u128(3), "z", "Zed", None),
+            Person::new(Uuid::from_u128(4), "w", "carol", None),
+        ]);
+        let c = caps.display_ranks();
+        let order: Vec<u128> = {
+            let mut pairs: Vec<_> = c.ids.iter().zip(&c.ranks).collect();
+            pairs.sort_by_key(|(_, r)| **r);
+            pairs.iter().map(|(i, _)| i.as_u128()).collect()
+        };
+        assert_eq!(order, [2, 1, 4, 3]);
     }
 
     #[test]
@@ -648,10 +779,16 @@ mod tests {
         assert!(dir.fresh().is_some());
         events.deliver_local(Event::new("other", CHANGED, serde_json::json!({})));
         assert!(dir.fresh().is_some(), "other topics do not matter");
+        dir.cached.write().unwrap().as_mut().unwrap().at = Instant::now()
+            .checked_sub(EVENT_FLOOR + Duration::from_millis(1))
+            .unwrap();
         events.deliver_local(Event::new(TOPIC, CHANGED, serde_json::json!({})));
         assert!(dir.fresh().is_none());
         dir.keep(dir.epoch.load(Ordering::SeqCst), &snapshot(2));
         // The kind the previous release published.
+        dir.cached.write().unwrap().as_mut().unwrap().at = Instant::now()
+            .checked_sub(EVENT_FLOOR + Duration::from_millis(1))
+            .unwrap();
         events.deliver_local(Event::new(TOPIC, EMAIL_CHANGED, serde_json::json!({})));
         assert!(dir.fresh().is_none());
         dir.keep(dir.epoch.load(Ordering::SeqCst), &snapshot(2));

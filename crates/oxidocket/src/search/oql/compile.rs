@@ -157,7 +157,10 @@ impl Sql {
         if self.people_ranks.is_some() {
             return;
         }
-        let (ids, ranks) = people.map_or((Vec::new(), Vec::new()), |p| p.display_ranks().clone());
+        let (ids, ranks) = people.map_or((Vec::new(), Vec::new()), |p| {
+            let r = p.display_ranks();
+            (r.ids.clone(), r.ranks.clone())
+        });
         let ids = self.bind(Param::UuidArray(ids));
         let ranks = self.bind(Param::IntArray(ranks));
         self.people_ranks = Some((ids, ranks));

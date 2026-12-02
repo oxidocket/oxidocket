@@ -649,6 +649,7 @@ pub async fn create(
         before: None,
         after: &proposed,
         guards: hooks::Guards::On,
+        secret: key,
     };
     let pending = if hooks::active(conn, project_id).await? {
         Some(hooks::check(conn, ctx).await?)
@@ -1029,6 +1030,7 @@ pub async fn apply(
         before: Some(&before),
         after: &proposed,
         guards: enforce.guards,
+        secret: key,
     };
     let pending = if guarded {
         Some(hooks::check(conn, ctx).await?)

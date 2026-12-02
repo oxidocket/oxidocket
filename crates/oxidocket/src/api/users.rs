@@ -187,23 +187,51 @@ async fn list_users(
         per_account: i64::from(limits.per_account),
     };
     let filter = user_filter();
-    let everyone = snapshot.ids_by_username();
     let position = after
         .as_ref()
         .map_or(0, |(name, id)| snapshot.position_after_username(name, *id));
-    let rest = &everyone[position.min(everyone.len())..];
-    // Nothing to filter in SQL: only this page's ids go to the database.
-    let unfiltered = f.matches.is_none()
-        && f.is_active.is_none()
-        && f.is_admin.is_none()
-        && f.auth_source.is_none()
-        && f.locked.is_none();
-    let wanted = usize::try_from(page.limit()).unwrap_or(usize::MAX) + 1;
-    let candidates = if unfiltered {
-        &rest[..wanted.min(rest.len())]
+    // Who is locked out is a question for the database; everything else the
+    // directory knows (and orders), so the database is only asked about the
+    // one page, never about every id.
+    let locked: Option<std::collections::HashSet<Uuid>> = if f.locked.is_some() {
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT users.id FROM users WHERE {}",
+            limiter::locked_condition("users.id", "$1", "$2", "$3")
+        )))
+        .bind(f.window)
+        .bind(f.per_user)
+        .bind(f.per_account)
+        .fetch_all(&state.db)
+        .await?;
+        Some(ids.into_iter().collect())
     } else {
-        rest
+        None
     };
+    let wanted_ids: Option<std::collections::HashSet<&Uuid>> =
+        f.matches.as_ref().map(|m| m.iter().collect());
+    let wanted = usize::try_from(page.limit()).unwrap_or(usize::MAX) + 1;
+    let (mut total, mut candidates) = (0_i64, Vec::with_capacity(wanted));
+    for (n, p) in snapshot.people().iter().enumerate() {
+        let passes = wanted_ids.as_ref().is_none_or(|m| m.contains(&p.id))
+            && f.is_active.is_none_or(|v| v == p.is_active)
+            && f.is_admin.is_none_or(|v| v == p.is_admin)
+            && f.auth_source
+                .as_deref()
+                .is_none_or(|v| v == p.auth_source())
+            && match (f.locked, &locked) {
+                (Some(want), Some(set)) => want == set.contains(&p.id),
+                _ => true,
+            };
+        if passes {
+            total += 1;
+            if n >= position && candidates.len() < wanted {
+                candidates.push(p.id);
+            }
+        }
+    }
+    // The database re-checks the filters on the page (the directory may be a
+    // minute behind a change) and returns the rows in the directory's order.
+    let rechecked = FilterArgs { matches: None, ..f };
     let rows: Vec<users::UserRow> = bind_filter!(
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM users JOIN unnest($9::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = users.id
@@ -212,28 +240,12 @@ async fn list_users(
               LIMIT $10",
             user_columns!().replace("id,", "users.id,")
         ))),
-        f
+        rechecked
     )
-    .bind(candidates)
+    .bind(&candidates)
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
-    let total: i64 = if unfiltered {
-        sqlx::query_scalar("SELECT count(*) FROM users")
-            .fetch_one(&state.db)
-            .await?
-    } else {
-        bind_filter!(
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT count(*) FROM users JOIN unnest($9::uuid[]) AS o(oid) ON o.oid = users.id
-                  WHERE {filter}"
-            ))),
-            f
-        )
-        .bind(&everyone)
-        .fetch_one(&state.db)
-        .await?
-    };
     let key = &state.config.secret_key;
     let mut page = Page::from_rows(
         rows.into_iter().map(|r| r.visible_to(&user, key)).collect(),
@@ -411,9 +423,8 @@ async fn update_user(
     let after = changes
         .apply(&mut *tx, &state.config.secret_key, id)
         .await?;
-    if changes.display_name.is_some() || changes.email.is_some() {
-        users::directory::announce_change(&mut *tx).await?;
-    }
+    // Names, address and the account's state all feed the directory.
+    users::directory::announce_change(&mut *tx).await?;
     let mut data = changes.audit_data(&state.config.secret_key, &before);
     if before.is_active && !after.is_active {
         // Kill every credential: sessions are deleted, tokens revoked (not

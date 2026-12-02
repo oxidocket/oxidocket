@@ -134,7 +134,13 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     let cursor: Option<Cursor> = req.page.after()?;
     let after = match &cursor {
         Some(c) => Some(
-            keyset::after(&plan.order, &plan.order_id, c, &mut sql).ok_or_else(|| {
+            keyset::after(
+                &plan.order,
+                &plan.order_id,
+                &ranks_from_keys(&plan.order, c, ctx),
+                &mut sql,
+            )
+            .ok_or_else(|| {
                 ApiError::invalid(
                     "cursor",
                     "malformed cursor, or from a query with another ORDER BY",
@@ -198,7 +204,10 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     let next_cursor = (keys.len() > limit as usize)
         .then(|| keys.get(limit as usize - 1))
         .flatten()
-        .map(|(id, values)| encode_cursor(&keyset::cursor_of(&plan.order_id, values, *id)));
+        .map(|(id, values)| {
+            let values = keys_from_ranks(&plan.order, values, ctx);
+            encode_cursor(&keyset::cursor_of(&plan.order_id, &values, *id))
+        });
     Ok(SearchPage {
         items: issues,
         next_cursor,
@@ -336,6 +345,50 @@ pub fn statement(
           ORDER BY {order}
           LIMIT {limit}"
     )
+}
+
+/// Whether an order part sorts by a person (see `Sql::rank_people`).
+fn sorts_by_person(part: &compile::OrderPart) -> bool {
+    part.part.sql.starts_with("an.") || part.part.sql.starts_with("rn.")
+}
+
+/// A cursor's person components hold the sort key of the name (text), not a
+/// rank: ranks shift whenever anybody signs up or is renamed, and differ
+/// between pods whose directories are of different ages. Turn the keys into
+/// the ranks of the directory this search runs with, so paging resumes at the
+/// same place in the order.
+fn ranks_from_keys(order: &[compile::OrderPart], cursor: &Cursor, ctx: &Ctx) -> Cursor {
+    let mut cursor = cursor.clone();
+    let Some(people) = ctx.people.as_deref() else {
+        return cursor;
+    };
+    for (n, part) in order.iter().enumerate() {
+        if sorts_by_person(part)
+            && let Some(key) = cursor.k.get(n).and_then(|v| v.as_str())
+        {
+            cursor.k[n] = serde_json::Value::from(people.display_ranks().rank_for(key));
+        }
+    }
+    cursor
+}
+
+/// The inverse of [`ranks_from_keys`], for the cursor of the next page.
+fn keys_from_ranks(
+    order: &[compile::OrderPart],
+    values: &[SortValue],
+    ctx: &Ctx,
+) -> Vec<SortValue> {
+    values
+        .iter()
+        .zip(order)
+        .map(|(value, part)| match (value, ctx.people.as_deref()) {
+            (SortValue::Int(rank), Some(people)) if sorts_by_person(part) => people
+                .display_ranks()
+                .key_of(*rank)
+                .map_or(SortValue::Null, |key| SortValue::Text(key.to_owned())),
+            _ => value.clone(),
+        })
+        .collect()
 }
 
 /// Read the order components back from a result row.

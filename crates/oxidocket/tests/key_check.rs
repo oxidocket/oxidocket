@@ -70,6 +70,10 @@ async fn prepare_refuses_a_wrong_key_before_it_touches_any_data(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_sealed")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO users (id, username, display_name, email) VALUES ($1, 'b', 'b', 'b@example.com')")
         .bind(Uuid::now_v7())
         .execute(&pool)

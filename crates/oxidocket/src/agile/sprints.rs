@@ -569,6 +569,7 @@ async fn add_issues(
 pub async fn add_issues_at(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &crate::crypto::SecretKey,
     actor: Uuid,
     target: AddTarget,
     idents: &[String],
@@ -596,7 +597,7 @@ pub async fn add_issues_at(
     for id in &ids {
         values.push(ProposedValues::load(&mut *conn, *id).await?);
     }
-    super::wip::sprint_add(conn, board, active, &values).await?;
+    super::wip::sprint_add(conn, secret, board, active, &values).await?;
     let sprint = add_issues(conn, events, actor, target.sprint_id, &ids).await?;
     if let Some(p) = placement {
         super::moves::place_ranks(conn, events, board, &ids, p).await?;
@@ -764,6 +765,7 @@ fn count_of(ids: &[Uuid]) -> i32 {
 pub async fn start(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &crate::crypto::SecretKey,
     actor: (Uuid, ProjectRole),
     board_id: Uuid,
     sprint_id: Uuid,
@@ -815,7 +817,7 @@ pub async fn start(
     for id in &ids {
         values.push(ProposedValues::load(&mut *conn, *id).await?);
     }
-    super::wip::sprint_add(conn, board, true, &values).await?;
+    super::wip::sprint_add(conn, secret, board, true, &values).await?;
     sqlx::query(
         "UPDATE sprints SET state = 'active', start_date = $2, end_date = $3, started_at = clock_timestamp(),
                 committed_count = $4, committed_points = $5, updated_at = now()
