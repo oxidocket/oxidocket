@@ -66,11 +66,7 @@ async fn target(pool: &PgPool) -> (TestApp, String, TestUser) {
     let (b, db_b) = fresh_instance(pool).await;
     let root = b.admin("root").await;
     let other = b.user("oxi_member").await;
-    sqlx::query("UPDATE users SET email = 'someone.else@b.example' WHERE id = $1")
-        .bind(other.id)
-        .execute(b.db())
-        .await
-        .unwrap();
+    b.set_email(other.id, Some("someone.else@b.example")).await;
     (b, db_b, root)
 }
 
@@ -190,11 +186,7 @@ async fn chained_renames_keep_mentions_on_the_right_person(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let root_b = b.admin("root").await;
     let local = b.user("ada").await;
-    sqlx::query("UPDATE users SET email = 'someone.else@b.example' WHERE id = $1")
-        .bind(local.id)
-        .execute(b.db())
-        .await
-        .unwrap();
+    b.set_email(local.id, Some("someone.else@b.example")).await;
     let planned = plan_and_apply(
         &b,
         &root_b,

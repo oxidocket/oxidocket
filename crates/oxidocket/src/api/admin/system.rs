@@ -16,7 +16,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::jobs::{JobStats, stats};
 use crate::{
     admin::{
-        doctor::{self, Bootstrap, Check, Facts, SecretKey, Status},
+        doctor::{self, Bootstrap, Check, Facts, Status},
         settings::{self, EffectiveSignup, SignupMode},
     },
     auth::{AdminUser, password},
@@ -185,16 +185,6 @@ async fn counts(db: &PgPool) -> ApiResult<Counts> {
     })
 }
 
-/// Whether `OXIDOCKET_SECRET_KEY` is configured. The configuration is the
-/// one source of truth: a malformed key already stops the server at startup.
-fn secret_key_state(config: &crate::config::Config) -> SecretKey {
-    if config.secret_key.is_some() {
-        SecretKey::Present
-    } else {
-        SecretKey::Missing
-    }
-}
-
 /// Server facts, inventory and queue health for the admin dashboard.
 #[utoipa::path(
     get, path = "/admin/system", tag = "admin", operation_id = "getSystemOverview",
@@ -243,7 +233,8 @@ async fn overview(
             redis_configured: config.redis_url.is_some(),
             metrics_enabled: config.metrics_listen.is_some(),
             metrics_token_configured: config.metrics_token.is_some(),
-            secret_key_configured: secret_key_state(config) == SecretKey::Present,
+            // The key is mandatory (the server does not start without it).
+            secret_key_configured: true,
             sso_providers,
             signup: current.settings.effective_signup(config.allow_signup),
             maintenance_mode: current.settings.maintenance.enabled,
@@ -331,7 +322,18 @@ async fn health_checks(
         .is_some_and(|t| Utc::now() - t < Duration::hours(24));
     let facts = Facts {
         public_url: state.config.public_url.clone(),
-        secret_key: secret_key_state(&state.config),
+        plaintext_emails: sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM users WHERE email IS NOT NULL)
+                  + (SELECT count(*) FROM users WHERE external_id IS NOT NULL)",
+        )
+        .fetch_one(db)
+        .await?,
+        unreadable_emails: i64::try_from(
+            crate::users::directory::unreadable_email_ids(db, &state.config.secret_key)
+                .await?
+                .len(),
+        )
+        .unwrap_or(i64::MAX),
         trusted_proxy_hops: state.config.trusted_proxy_hops,
         forwarded_for_seen: headers.contains_key("x-forwarded-for") || recent,
         active_admins,

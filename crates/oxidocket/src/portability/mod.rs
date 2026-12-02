@@ -28,6 +28,7 @@ pub mod format;
 pub mod jira;
 pub mod oql;
 pub mod plan;
+pub mod staged;
 pub mod store;
 pub mod text;
 pub mod write;

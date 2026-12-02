@@ -13,7 +13,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{CLEANUP_JOB, codec::CHUNK, format::ScopeKind};
-use crate::{coord::jobs::Job, error::ApiResult, state::AppState};
+use crate::{coord::jobs::Job, crypto::SecretKey, error::ApiResult, state::AppState};
 
 /// Metadata of a stored archive.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -85,11 +85,47 @@ pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<(
     Ok(())
 }
 
-pub async fn put_chunk(conn: &mut PgConnection, id: Uuid, seq: i32, data: &[u8]) -> ApiResult<()> {
+/// Archives hold personal data (an instance export carries every email
+/// address), so each chunk is sealed before it is stored. The associated data
+/// names the table, column, archive and position: chunks cannot be swapped,
+/// reordered or moved to another archive. Downloads return the original bytes.
+fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
+    let mut aad = b"portability_chunks.data:".to_vec();
+    aad.extend_from_slice(archive_id.as_bytes());
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad
+}
+
+/// The ids of archives that are **not** sealed: some chunk does not start with
+/// the version byte 1 (a plain archive from before the encryption is zstd,
+/// whose first byte is never 1, but its later chunks start with any byte, one
+/// in 256 with 1). An archive is sealed only if every chunk is. The one
+/// definition, used by the purge and by the key probe.
+pub const UNSEALED_ARCHIVE_IDS: &str = "SELECT archive_id FROM portability_chunks
+      WHERE substring(data FROM 1 FOR 1) <> '\x01'::bytea";
+
+/// Open a stored chunk of `archive_id` at position `seq`.
+pub fn open_chunk(
+    key: &SecretKey,
+    archive_id: Uuid,
+    seq: i32,
+    sealed: &[u8],
+) -> Result<Vec<u8>, crate::crypto::SecretError> {
+    key.open(&chunk_aad(archive_id, seq), sealed)
+}
+
+pub async fn put_chunk(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    id: Uuid,
+    seq: i32,
+    data: &[u8],
+) -> ApiResult<()> {
+    let sealed = key.seal(&chunk_aad(id, seq), data);
     sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(seq)
-        .bind(data)
+        .bind(sealed)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -117,13 +153,14 @@ pub async fn complete(
 /// Store a small in-memory archive in one go.
 pub async fn save(
     conn: &mut PgConnection,
+    key: &SecretKey,
     new: NewArchive<'_>,
     bytes: &[u8],
 ) -> ApiResult<StoredArchive> {
     let id = new.id;
     create(conn, new).await?;
     for (seq, chunk) in (0i32..).zip(bytes.chunks(CHUNK)) {
-        put_chunk(conn, id, seq, chunk).await?;
+        put_chunk(conn, key, id, seq, chunk).await?;
     }
     complete(
         conn,
@@ -153,20 +190,45 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<StoredA
     .await?)
 }
 
-async fn chunk(db: &PgPool, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
-    sqlx::query_scalar("SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2")
-        .bind(id)
-        .bind(seq)
-        .fetch_optional(db)
-        .await
+async fn chunk(db: &PgPool, key: &SecretKey, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2",
+    )
+    .bind(id)
+    .bind(seq)
+    .fetch_optional(db)
+    .await?;
+    sealed
+        .map(|s| open_chunk(key, id, seq, &s))
+        .transpose()
+        .map_err(|e| sqlx::Error::Decode(Box::new(e)))
+}
+
+/// Whether the first chunk of an archive opens. Checked before a download
+/// starts: once the headers are out, a failure can only be a broken body. An
+/// archive an older pod staged unsealed (or sealed under another key) is a
+/// 409 with what to do, not a 200 with nothing in it.
+pub async fn ensure_readable(db: &PgPool, key: &SecretKey, id: Uuid) -> ApiResult<()> {
+    match chunk(db, key, id, 0).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Decode(_)) => Err(crate::error::ApiError::conflict(
+            "this archive cannot be read any more (it was stored before archives were \
+             encrypted, or under another key): export it again",
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Stream an archive chunk by chunk (downloads hold one chunk at a time).
-pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Error>> {
+pub fn stream(
+    db: PgPool,
+    key: SecretKey,
+    id: Uuid,
+) -> impl Stream<Item = Result<Bytes, sqlx::Error>> {
     futures_util::stream::try_unfold(0i32, move |seq| {
-        let db = db.clone();
+        let (db, key) = (db.clone(), key.clone());
         async move {
-            Ok(chunk(&db, id, seq)
+            Ok(chunk(&db, &key, id, seq)
                 .await?
                 .map(|d| (Bytes::from(d), seq + 1)))
         }
@@ -178,6 +240,7 @@ pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Er
 pub struct ChunkReader {
     runtime: tokio::runtime::Handle,
     db: PgPool,
+    key: SecretKey,
     /// The database error that stopped reading, if one did (the codec only
     /// passes a message on).
     cause: ReadCause,
@@ -191,10 +254,11 @@ pub struct ChunkReader {
 pub type ReadCause = std::sync::Arc<std::sync::Mutex<Option<sqlx::Error>>>;
 
 impl ChunkReader {
-    pub fn new(db: PgPool, id: Uuid) -> Self {
+    pub fn new(db: PgPool, key: SecretKey, id: Uuid) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             db,
+            key,
             cause: ReadCause::default(),
             id,
             seq: 0,
@@ -214,7 +278,7 @@ impl Read for ChunkReader {
         if self.pos == self.buf.len() {
             let next = self
                 .runtime
-                .block_on(chunk(&self.db, self.id, self.seq))
+                .block_on(chunk(&self.db, &self.key, self.id, self.seq))
                 .map_err(|e| {
                     let error = io::Error::other(e.to_string());
                     if let Ok(mut cause) = self.cause.lock() {

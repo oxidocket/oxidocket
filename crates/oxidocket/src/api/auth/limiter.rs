@@ -2,7 +2,7 @@
 //!
 //! **Keys.** Attempts are keyed by account (`user:<uuid>`) whenever the
 //! identifier resolves to one, so a username and an email share one bucket.
-//! Unknown identifiers get `name:<identifier>` and the same treatment, so the
+//! Unknown identifiers get `name:<identifier>` (for an email address `name:email:<blind index>`, never the address) and the same treatment, so the
 //! limiter's behaviour does not reveal whether an account exists.
 //!
 //! **Address buckets.** IPv4 clients are counted per address (/32). IPv6
@@ -70,7 +70,9 @@ use uuid::Uuid;
 
 use crate::{
     config::LoginLimits,
+    crypto::SecretKey,
     error::{ApiResult, Problem},
+    users::email,
 };
 
 /// Delay added to the first attempt past the slow-down threshold; doubles
@@ -105,9 +107,20 @@ pub fn account_key(user_id: Uuid) -> String {
     format!("user:{user_id}")
 }
 
-/// Limiter key for an identifier that matches no account.
-pub fn name_key(identifier: &str) -> String {
-    format!("name:{}", identifier.to_lowercase())
+/// Limiter key for an identifier that matches no account. An email address
+/// is personal data and must not land in `login_attempts` as typed, so
+/// email-shaped identifiers are keyed by their blind index instead (the
+/// same spelling-insensitive digest that finds the account).
+pub fn name_key(key: &SecretKey, identifier: &str) -> String {
+    let identifier = identifier.to_lowercase();
+    if identifier.contains('@') {
+        format!(
+            "name:email:{}",
+            hex::encode(email::blind_index(key, &identifier))
+        )
+    } else {
+        format!("name:{identifier}")
+    }
 }
 
 /// The address bucket an attempt is counted under: the IPv4 address itself,
@@ -400,7 +413,17 @@ mod tests {
 
     #[test]
     fn keys() {
-        assert_eq!(name_key("Alice"), "name:alice");
+        let k = SecretKey::from_bytes([5; 32]);
+        assert_eq!(name_key(&k, "Alice"), "name:alice");
+        // An email address never appears in the key, whatever its spelling.
+        let by_email = name_key(&k, "Ada@Example.COM");
+        assert!(by_email.starts_with("name:email:"), "{by_email}");
+        assert!(!by_email.to_lowercase().contains("ada"));
+        assert_eq!(by_email, name_key(&k, "ada@example.com"));
+        assert_ne!(
+            by_email,
+            name_key(&SecretKey::from_bytes([6; 32]), "ada@example.com")
+        );
         assert_eq!(account_key(Uuid::nil()), format!("user:{}", Uuid::nil()));
     }
 

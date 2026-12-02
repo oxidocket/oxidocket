@@ -102,10 +102,13 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     seed_project(&a, "OPS").await;
     // Instance-wide data: an SSO user, a provider (with a secret that must not
     // travel) and customised settings.
-    sqlx::query("UPDATE users SET auth_source = 'ldap', external_id = 'cn=ops_member,dc=example' WHERE username = 'ops_member'")
-        .execute(a.db())
-        .await
-        .unwrap();
+    let ops_member: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE username = 'ops_member'")
+            .fetch_one(a.db())
+            .await
+            .unwrap();
+    a.set_external_id(ops_member, "ldap", "cn=ops_member,dc=example")
+        .await;
     sqlx::query(
         r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config, secrets, secret_names)
          VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer_url": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,
@@ -1073,11 +1076,7 @@ async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
     let bob = app.user("bobby").await;
-    sqlx::query("UPDATE users SET email = 'bob@corp.example' WHERE id = $1")
-        .bind(bob.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_email(bob.id, Some("bob@corp.example")).await;
 
     // Multipart upload, as a browser form would send it.
     let mut body = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"search.json\"\r\nContent-Type: application/json\r\n\r\n".to_vec();

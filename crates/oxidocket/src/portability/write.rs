@@ -35,6 +35,7 @@ use crate::{
     agile::import::{self as agile_import, AgileData},
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     work::{
         import::{
@@ -179,6 +180,8 @@ impl Pending {
 pub struct Writer<'a> {
     conn: &'a mut PgConnection,
     events: &'a Events,
+    /// Seals imported email addresses for their new rows.
+    key: &'a SecretKey,
     res: &'a Resolution,
     scope: ScopeKind,
     actor: Uuid,
@@ -208,6 +211,7 @@ impl<'a> Writer<'a> {
     pub fn new(
         conn: &'a mut PgConnection,
         events: &'a Events,
+        key: &'a SecretKey,
         res: &'a Resolution,
         scope: ScopeKind,
         actor: Uuid,
@@ -216,6 +220,7 @@ impl<'a> Writer<'a> {
         Self {
             conn,
             events,
+            key,
             res,
             scope,
             actor,
@@ -371,7 +376,7 @@ impl<'a> Writer<'a> {
             Record::Users(u) => {
                 if let Some(id) = self.res.creates.get(&u.id) {
                     let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
-                    insert_user(conn, &u, *id, name, self.scope).await?;
+                    insert_user(conn, self.key, &u, *id, name, self.scope).await?;
                 }
             }
             Record::Settings(s) => {
@@ -1056,6 +1061,7 @@ async fn restore_settings(
 /// can never pre-claim someone's login.
 async fn insert_user(
     conn: &mut PgConnection,
+    key: &SecretKey,
     u: &UserRecord,
     id: Uuid,
     username: &str,
@@ -1063,19 +1069,34 @@ async fn insert_user(
 ) -> ApiResult<()> {
     let full = scope == ScopeKind::Instance;
     let account = u.account.as_ref().filter(|_| full);
+    // Sealed for the row it is written to (the id is already chosen).
+    let email = u
+        .email
+        .as_deref()
+        .filter(|_| full)
+        .map(|e| crate::users::email::seal(key, id, e));
+    let external = u
+        .external_id
+        .as_deref()
+        .filter(|_| full)
+        .map(|e| crate::users::external::seal(key, id, e));
     sqlx::query(
-        "INSERT INTO users (id, username, email, display_name, password_hash, auth_source, external_id,
+        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, auth_source,
+                            external_id_ct, external_id_bidx, external_provider_id,
                             is_admin, is_active, avatar_url, preferences, created_at, updated_at, last_login_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                 COALESCE($12, now()), COALESCE($13, now()), $14)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                 COALESCE($15, now()), COALESCE($16, now()), $17)",
     )
     .bind(id)
     .bind(username)
-    .bind(u.email.as_ref().filter(|_| full))
+    .bind(email.as_ref().map(|s| &s.ct))
+    .bind(email.as_ref().map(|s| &s.bidx))
     .bind(&u.display_name)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
     .bind(if full { u.auth_source.as_deref().unwrap_or("local") } else { "local" })
-    .bind(u.external_id.as_ref().filter(|_| full))
+    .bind(external.as_ref().map(|e| &e.stored.ct))
+    .bind(external.as_ref().map(|e| &e.stored.bidx))
+    .bind(external.as_ref().and_then(|e| e.provider))
     .bind(account.is_some_and(|a| a.is_admin))
     .bind(account.is_some_and(|a| a.is_active))
     .bind(&u.avatar_url)
@@ -1086,6 +1107,9 @@ async fn insert_user(
     .execute(&mut *conn)
     .await
     .map_err(crate::users::map_unique_violation)?;
+    if email.is_some() {
+        crate::users::directory::announce_email_change(&mut *conn).await?;
+    }
     Ok(())
 }
 

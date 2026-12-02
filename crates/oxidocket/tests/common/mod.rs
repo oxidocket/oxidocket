@@ -22,6 +22,7 @@ use oxidocket::{
     auth::{self, token},
     config::Config,
     state::AppState,
+    users::{self, email, external},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -53,8 +54,68 @@ impl TestApp {
         Self { state, router }
     }
 
+    /// Deliver events to this pod through Postgres, as `serve` does (needed
+    /// by tests that rely on caches being invalidated by events). Holds one
+    /// connection, so only the tests that need it ask for it.
+    pub async fn listen_for_events(&self) {
+        self.state.events.spawn_listener(self.db().clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
     pub fn db(&self) -> &PgPool {
         &self.state.db
+    }
+
+    /// Set (or clear) a user's email address as the application stores it:
+    /// sealed, with its blind index. Tests must not write the `email` column.
+    pub async fn set_email(&self, id: Uuid, email: Option<&str>) {
+        let stored = email.map(|e| email::seal(&self.state.config.secret_key, id, e));
+        sqlx::query("UPDATE users SET email_ct = $2, email_bidx = $3 WHERE id = $1")
+            .bind(id)
+            .bind(stored.as_ref().map(|s| &s.ct))
+            .bind(stored.as_ref().map(|s| &s.bidx))
+            .execute(self.db())
+            .await
+            .expect("set email");
+        self.state.emails.invalidate();
+    }
+
+    /// Link a user to an identity-provider identity as the application stores
+    /// it (sealed, with its blind index and provider). Tests must not write
+    /// the `external_id` column.
+    pub async fn set_external_id(&self, id: Uuid, auth_source: &str, external_id: &str) {
+        let c = external::seal(&self.state.config.secret_key, id, external_id);
+        sqlx::query(
+            "UPDATE users SET auth_source = $2, external_id_ct = $3, external_id_bidx = $4,
+                external_provider_id = $5 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(auth_source)
+        .bind(&c.stored.ct)
+        .bind(&c.stored.bidx)
+        .bind(c.provider)
+        .execute(self.db())
+        .await
+        .expect("set external id");
+    }
+
+    /// A user's decrypted identity-provider identity (`<provider id>:<subject>`).
+    pub async fn external_id_of(&self, id: Uuid) -> Option<String> {
+        let ct: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT external_id_ct FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(self.db())
+                .await
+                .expect("user");
+        ct.map(|ct| external::open(&self.state.config.secret_key, id, &ct).expect("opens"))
+    }
+
+    /// A user's decrypted email address.
+    pub async fn email_of(&self, id: Uuid) -> Option<String> {
+        users::get(self.db(), &self.state.config.secret_key, id)
+            .await
+            .expect("user")
+            .email
     }
 
     /// Insert an active local user (password `password123!`) with an API token.
@@ -76,13 +137,19 @@ impl TestApp {
         let hash = auth::password::hash("password123!".into())
             .await
             .expect("hash");
+        let stored = email::seal(
+            &self.state.config.secret_key,
+            id,
+            &format!("{username}@example.com"),
+        );
         sqlx::query(
-            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, is_admin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(username)
-        .bind(format!("{username}@example.com"))
+        .bind(&stored.ct)
+        .bind(&stored.bidx)
         .bind(username.to_uppercase())
         .bind(hash)
         .bind(is_admin)

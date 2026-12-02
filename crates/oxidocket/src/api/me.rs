@@ -96,7 +96,7 @@ async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
 /// The caller as `Me`. A pending "must change password" does not apply to a
 /// session started by an SSO sign-in (it never used the local password).
 async fn load_me(state: &AppState, caller: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
-    let mut user = users::get(&state.db, caller.id).await?;
+    let mut user = users::get(&state.db, &state.config.secret_key, caller.id).await?;
     if user.must_change_password == Some(true)
         && caller.credential == Credential::Session
         && let Some(cookie) = jar.get(SESSION_COOKIE)
@@ -203,7 +203,12 @@ async fn update_me(
     }
     .normalized()?;
     let mut tx = state.db.begin().await?;
-    changes.apply(&mut *tx, user.id).await?;
+    changes
+        .apply(&mut *tx, &state.config.secret_key, user.id)
+        .await?;
+    if changes.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     audit::record(
         &mut *tx,
         audit_self(&user, "user.update", json!({ "changes": changes })),

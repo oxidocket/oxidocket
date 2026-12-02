@@ -1,0 +1,133 @@
+# TODO
+
+A stopgap until OxiDocket tracks its own issues. When that happens, import
+these items as issues and delete this file.
+
+## Highest priority
+
+- [ ] **Encrypt personally identifying information and user-provided API keys in the database**
+  - Rule: PII and user-supplied secrets are **always** encrypted at rest by the application, never stored as plaintext. Disk or database encryption alone does not count.
+  - **Done (December 2026, `feat/encrypt-email`):**
+    - email addresses (`users.email_ct` plus the `email_bidx` blind index);
+    - SSO identities (`users.external_id_ct` plus `external_id_bidx`);
+    - staged export and import archives (`portability_chunks`) and stored import analyses;
+    - email-shaped login-limiter keys;
+    - emails and SSO subjects in audit entries;
+    - a mandatory `OXIDOCKET_SECRET_KEY`, checked against every sealed store at start.
+
+    The shared code is in `crate::crypto` and `users::sealed`.
+  - PII still stored in plaintext (audit this list and keep it complete):
+    - `users`: `display_name`, `username`, `avatar_url`;
+    - `sessions`: `ip`, `user_agent`;
+    - `login_attempts`: `ip`, and the usernames typed at login;
+    - `audit_log`: payloads that copy names or IPs;
+    - notification and @mention text, and any other place that copies a user's name.
+  - User-provided API keys (third-party credentials users store for integrations): always encrypted, write-only through the API, never returned, logged or exported in plaintext.
+  - Approach:
+    - Reuse `sso::secrets`: XChaCha20-Poly1305, with associated data that ties each ciphertext to its table, column and row id so ciphertexts cannot be swapped. Generalise it into a shared module (DRY).
+    - For columns that need equality lookup or uniqueness (email, username, `external_id`, `login_attempts` keys), add a keyed blind index: an HMAC-SHA-256 of the normalised (lowercased) value, under a key separate from the encryption key. Move the unique indexes onto it.
+    - Encrypt and decrypt in the repository layer, so handlers never see ciphertext. Add a type, e.g. `Encrypted<T>`, that cannot be bound to SQL as plaintext by mistake.
+    - Key management:
+      - a versioned keyring (key id in the ciphertext header);
+      - an online re-encryption job for key rotation;
+      - KMS/Vault or a Kubernetes Secret as key sources;
+      - fail closed at startup if keys are missing;
+      - a per-tenant data key once multi-tenancy lands.
+  - Migration: a resumable background job encrypts existing rows, then drops the plaintext columns. Prove with tests that no plaintext PII remains, for example by scanning `pg_dump` output for known fixture values.
+  - Knock-on effects to resolve:
+    - admin user search and the @mention autocomplete (no more `ILIKE` on names; use exact matching via the blind index, or a decrypted in-memory index);
+    - sorting by name;
+    - search;
+    - exports, which need a policy for whether archives carry decrypted PII and whether archives are encrypted themselves;
+    - logs, which must never print decrypted PII.
+  - Tests:
+    - a test that fails if a new migration adds a PII-looking column without marking it encrypted;
+    - tampered ciphertexts and wrong-row associated data are rejected.
+  - Document the threat model in `docs/ARCHITECTURE.md` and the keys in `docs/operations.md`.
+
+- [ ] **Revisit: problems found while encrypting email addresses** (`feat/encrypt-email`, December 2026 review)
+  - Still open: accepted for now and documented, to revisit.
+    - **Clears made during a rolling upgrade are lost.** An address cleared on a pod still running the previous release reappears on new pods, and login by it still works. No cheap guard was found; the clear must be redone after the rollout.
+    - **SSO sign-in fails on old pods during the rollout.** After 0106, old pods cannot find SSO-only users (`external_id` is cleared), and those users have no password.
+    - **Exports cross versions badly during the rollout.** An old pod downloading a new pod's export gets ciphertext. A new pod refuses an old pod's unsealed export with 409 ("export again"), and the purge deletes it.
+    - **Email matching uses simple lowercasing, not a full Unicode case fold.** For example, Greek `ας@` and `ασ@` count as different addresses (Postgres `lower()` treated them as the same). Fix when an age-gated case-folding crate is acceptable.
+    - **Imported `external_id` values without the `<provider-uuid>:` prefix** have no provider part, so unlink and the provider guards cannot see them. Only a hand-edited archive can produce one. Reject or normalise on import.
+    - **The doctor's `email_encryption` check decrypts every address on each call** (about 65–77 ms at 50,000 users). It is admin-only, not a probe endpoint.
+    - **Admin email-fragment search is a per-pod decrypt-and-filter cache**, held for at most 60 s and invalidated by events. A change made outside the app (raw SQL) stays matchable until that 60 s bound. Above 250,000 users the cache is bypassed and every search is a full scan. Revisit for large instances, and for display names once they are encrypted.
+    - **The rest of the `GET /users?q=` query** (`ILIKE` on username and display name, plus the count) dominates warm search time. Not optimised yet.
+    - **Contract step pending.** Drop the plaintext `users.email` and `users.external_id` columns, now guarded by `CHECK (... IS NULL)`, in the next release.
+    - **Not yet supported:** key rotation, a versioned keyring, and per-tenant keys. The sealed format keeps a version byte so they can be added.
+  - Found and fixed during review (kept so regressions can be checked):
+    - Export archives (`portability_chunks`) were stored in the database unencrypted. The raw-data scan missed it because zstd compression hid the addresses.
+    - Email-shaped SAML NameIDs were stored in plaintext in `users.external_id` and in SSO audit entries (link, unlink, refused login).
+    - A wrong but valid key started normally. It allowed duplicate addresses (the blind index differed) and left data sealed under two keys. Then the key check accepted a wrong key on the upgrade path, because it only sampled emails while SSO secrets were already sealed. The key is now checked against every sealed store.
+    - With `OXIDOCKET_DB_MAX_CONNECTIONS=1`, every start failed: the backfill held a pooled connection while asking for more.
+    - Old pods kept writing plaintext login-limiter keys, unsealed archives and raw SSO subjects during a rollout, and nothing purged them under Helm (`SKIP_MIGRATIONS`).
+    - Migrations 0105 and 0106, and the guard DDL, took `ALTER TABLE users` with no or long lock timeouts. They stalled every `users` query cluster-wide for up to about 60 s behind a long reader.
+    - An unsealed export was served as HTTP 200 with 0 bytes.
+    - Admin email-fragment search was about 100–119 ms end to end at 50,000 users, against the builder's reported 45–49 ms. Now cached.
+    - Mutation testing exposed checks no test covered: AAD and blind-index contexts for `external_id`, startup purge wiring, the key check on the `SKIP_MIGRATIONS` path, and DN subject redaction.
+    - Round 3: the key probe treated any staged archive chunk starting with `0x01` as sealed. Plain zstd chunks from the previous release start with it about 1 in 256 times, which refused the instance's own key on upgrade. Also: the 7-day redaction window missed rollbacks longer than a week; a failed cleanup aborted pod start; a flaky advisory-lock test; untested hourly cleanup wiring.
+    - Rounds 4–5: the high-water mark that replaced the 7-day window could still skip a row for good (`at` is the transaction start and ids are assigned at insert, not at commit). It was replaced by redaction by predicate, backed by partial indexes. Also: the first full-history redaction delayed readiness; `CREATE INDEX CONCURRENTLY` waited without bound behind open writers; the wrong-key refusal claimed "nothing was changed" after purging archives.
+
+## API and integrations
+
+- [ ] **Built-in MCP server at `/mcp`**
+  - Expose OxiDocket to AI agents over the Model Context Protocol.
+  - Authenticate with the same API tokens as the REST API, honouring their permissions.
+  - Reuse the existing API handlers rather than duplicating logic.
+
+- [ ] **Per-project, API-only service accounts**
+  - Service accounts are not people: they cannot sign in to the UI (no password or SSO), only use tokens.
+  - Each one is scoped to a single project.
+  - Project admins can create, disable and audit them.
+
+- [ ] **Fine-grained, editable API token permissions**
+  - Today a token has coarse scopes (`read` ⇒ `write` ⇒ `admin`), fixed when the token is created.
+  - Allow per-resource or per-action permissions, and optionally restrict a token to certain projects.
+  - Let the owner update a token's permissions in place, without recreating it. Audit every change.
+  - A token can never be given more than its owner can do.
+
+- [ ] **Token expiration with a site-wide maximum**
+  - Users can set an expiry on a key (`expires_at` exists today but is optional and unbounded).
+  - Site owners set the maximum lifetime: 30 days, 90 days, 1 year, or not required.
+  - Enforce the maximum on both creation and update. Decide what happens to existing tokens when the policy tightens.
+  - Show the expiry in the UI and warn before keys expire.
+
+## Platform
+
+- [ ] **Multi-tenant support on a wildcard domain**
+  - The platform operator (owner of the top domain) configures a base wildcard domain, e.g. `*.oxidocket.example`.
+  - Each tenant gets its own site at `<site-name>.<base-domain>`, fully isolated from other tenants (data, users, settings, exports).
+  - Site owners choose a site name that is:
+    - at least 3 characters long;
+    - unique across all tenants, including names still reserved by an active redirect;
+    - a valid DNS label (lowercase letters, digits, hyphens; no leading or trailing hyphen). Reserved names such as `www`, `api` and `admin` are not allowed.
+  - Renaming a site:
+    - A site owner may rename the site at most once every 30 days, and only to a unique name.
+    - The old name redirects (HTTP 301/308, keeping the path and query) to the new name for a grace period. The operator sets that period in tenant management: 30, 90, 180 or 365 days.
+    - The old name cannot be claimed by another tenant while its redirect is active. Decide whether it is released afterwards.
+    - Audit every rename, and show the site owner when they can next rename and when the redirect ends.
+  - Tenant management (operator-only): list, create, suspend and delete tenants; set the base domain and the redirect period.
+  - Open questions:
+    - Schema-per-tenant or a `tenant_id` column with row-level security.
+    - How SSO (SAML/OIDC callback URLs) and session cookies are scoped per subdomain.
+    - Wildcard TLS certificates.
+    - Whether portability exports work per tenant.
+
+- [ ] **Multi-region tenant router**
+  - An edge router sends each request for `<site-name>.<base-domain>` to the cluster that hosts that tenant, so tenants can live in different regions (e.g. for data residency or latency).
+  - Keep a tenant → cluster/region registry, owned by tenant management. The router caches it and invalidates the cache on change. The router stays stateless and can be scaled horizontally.
+  - Handles:
+    - HTTP and the long-lived connections the UI uses for live updates (server-sent events);
+    - the old-name redirects from site renames;
+    - suspended tenants and unknown site names.
+  - Operators choose a tenant's region at creation and can move it to another region later. A move:
+    - exports the tenant, imports it in the target region (reusing portability), switches the route, then cleans up the source;
+    - keeps writes consistent during the cutover, with a brief read-only window.
+  - Security:
+    - TLS ends at the router, or is passed through.
+    - The router-to-cluster hop is authenticated (mTLS or signed headers), so a cluster only trusts tenant routing from the router.
+    - A cluster refuses requests for tenants it does not host.
+  - Health checks, per-region metrics, and a clear error page when a region is down. No silent failover for single-homed data.
+  - Open questions: build it in Rust (axum/hyper, part of this workspace) or use Envoy/a gateway driven by the registry; and whether to use DNS-level routing (per-tenant CNAMEs) instead of, or alongside, the router.

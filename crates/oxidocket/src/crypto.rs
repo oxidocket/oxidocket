@@ -1,12 +1,16 @@
-//! Encryption at rest for write-only secrets (LDAP bind passwords, OIDC
-//! client secrets, SAML SP private keys).
+//! Application-level encryption at rest: the one place that seals, opens and
+//! MACs. Used for write-only secrets (LDAP bind passwords, OIDC client
+//! secrets, SAML SP private keys) and for personal data (email addresses,
+//! see `users::email`).
 //!
 //! XChaCha20-Poly1305 (`RustCrypto`) with a random 192-bit nonce per message
 //! and caller-supplied associated data, so a ciphertext only opens in the
 //! context (row) it was sealed for. The key comes from `OXIDOCKET_SECRET_KEY`
 //! (32 bytes, base64) and is never logged.
 //!
-//! Sealed format: `0x01 || nonce (24 bytes) || ciphertext+tag`.
+//! Sealed format: `0x01 || nonce (24 bytes) || ciphertext+tag`. The leading
+//! version byte is kept so a keyring (key rotation) can be added later
+//! without rewriting stored values; it is not implemented yet.
 
 use std::{fmt, str::FromStr};
 
@@ -126,6 +130,31 @@ mod tests {
         assert_ne!(m, key(2).mac("ctx", b"msg"));
         assert_ne!(m, key(1).mac("other", b"msg"));
         assert_ne!(m, key(1).mac("ctx", b"msg2"));
+    }
+
+    /// Values sealed by the code as it was before it moved out of
+    /// `sso::secrets` (key `[0x42; 32]`) must keep opening: the stored format
+    /// is a compatibility contract.
+    #[test]
+    fn values_sealed_before_the_move_still_open() {
+        let sealed = hex(
+            "01a89b96fb8455a6b9a8dac9d01964a75f3046a3a6ec2add648b54a69c10be55b7d73a96f9b6df7f2f8c6a1163bf36ce5735f6dca8e4cfa6398d91",
+        );
+        assert_eq!(
+            key(0x42).open(b"auth_providers:legacy", &sealed).unwrap(),
+            b"ldap-bind-password"
+        );
+        assert_eq!(
+            key(0x42).mac("ctx", b"msg").to_vec(),
+            hex("5c804b4ce6253f353a875813809f115ad2c617d17f8385391768c06b580b57ef")
+        );
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]

@@ -216,6 +216,7 @@ must pass before every commit.
 
 ```sh
 export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
+export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"        # required; keep it with the data
 export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please'   # first run only
 export OXIDOCKET_LOG_FORMAT=pretty OXIDOCKET_UI_DIR=ui/dist
 cargo run -- serve

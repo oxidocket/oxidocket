@@ -132,6 +132,7 @@ check. Release images install the runtime libraries themselves (see
 
 ```sh
 export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
+export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"   # required; keep it with the data
 export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please' OXIDOCKET_LOG_FORMAT=pretty
 cargo run -- serve                 # API on :8080
 npm --prefix ui ci && npm --prefix ui run dev   # UI with hot reload on :5173

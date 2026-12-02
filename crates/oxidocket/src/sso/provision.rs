@@ -15,7 +15,9 @@ use uuid::Uuid;
 use super::{ExternalIdentity, Provider};
 use crate::{
     audit::{self, Entry},
+    crypto::SecretKey,
     error::ApiError,
+    users::{directory, email as user_email, external},
 };
 
 const MAX_USERNAME: usize = 64;
@@ -62,12 +64,13 @@ struct Existing {
     id: Uuid,
     is_active: bool,
     is_admin: bool,
-    email: Option<String>,
+    /// Blind index of the stored address (compared, never decrypted here).
+    email_bidx: Option<Vec<u8>>,
     display_name: String,
 }
 
 pub fn external_id(provider_id: Uuid, subject: &str) -> String {
-    format!("{provider_id}:{subject}")
+    external::compose(provider_id, subject)
 }
 
 /// Find, link or create the user for `ident`, updating synced attributes
@@ -78,11 +81,12 @@ pub fn external_id(provider_id: Uuid, subject: &str) -> String {
 /// next round finds the winner's row instead of failing with a 409.
 pub async fn resolve_user(
     tx: &mut Transaction<'_, Postgres>,
+    key: &SecretKey,
     provider: &Provider,
     ident: &ExternalIdentity,
 ) -> Result<Resolved, sqlx::Error> {
     for _ in 0..3 {
-        if let Some(resolved) = resolve_once(tx, provider, ident).await? {
+        if let Some(resolved) = resolve_once(tx, key, provider, ident).await? {
             if let Ok(id) = resolved {
                 // The provider just authenticated this identity: it is proven.
                 sqlx::query("UPDATE users SET sso_proven_at = now() WHERE id = $1")
@@ -101,6 +105,7 @@ pub async fn resolve_user(
 /// One attempt of [`resolve_user`]; `None` means a concurrent insert won.
 async fn resolve_once(
     tx: &mut Transaction<'_, Postgres>,
+    key: &SecretKey,
     provider: &Provider,
     ident: &ExternalIdentity,
 ) -> Result<Option<Resolved>, sqlx::Error> {
@@ -119,23 +124,21 @@ async fn resolve_once(
         .filter(|e| e.contains('@'));
 
     let linked: Option<Existing> = sqlx::query_as(
-        "SELECT id, is_active, is_admin, email, display_name FROM users
-          WHERE auth_source = $1 AND external_id = $2 FOR UPDATE",
+        "SELECT id, is_active, is_admin, email_bidx, display_name FROM users
+          WHERE auth_source = $1 AND external_id_bidx = $2 FOR UPDATE",
     )
     .bind(source)
-    .bind(&ext_id)
+    .bind(external::blind_index(key, &ext_id).as_slice())
     .fetch_optional(&mut **tx)
     .await?;
 
     let Some(user) = linked else {
         let email_taken: bool = match email {
             Some(e) => {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower($1))",
-                )
-                .bind(e)
-                .fetch_one(&mut **tx)
-                .await?
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE email_bidx = $1)")
+                    .bind(user_email::blind_index(key, e).as_slice())
+                    .fetch_one(&mut **tx)
+                    .await?
             }
             None => false,
         };
@@ -150,7 +153,7 @@ async fn resolve_once(
             return Ok(Some(Err(LoginError::NotProvisioned)));
         }
         return Ok(
-            create_user(tx, provider, ident, &ext_id, email, wants_admin)
+            create_user(tx, key, provider, ident, &ext_id, email, wants_admin)
                 .await?
                 .map(Ok),
         );
@@ -159,12 +162,13 @@ async fn resolve_once(
     if !user.is_active {
         return Ok(Some(Err(LoginError::Inactive)));
     }
-    sync_attributes(tx, &user, provider, ident, email, wants_admin).await?;
+    sync_attributes(tx, key, &user, provider, ident, email, wants_admin).await?;
     Ok(Some(Ok(user.id)))
 }
 
 async fn create_user(
     tx: &mut Transaction<'_, Postgres>,
+    key: &SecretKey,
     provider: &Provider,
     ident: &ExternalIdentity,
     ext_id: &str,
@@ -182,22 +186,32 @@ async fn create_user(
         .to_owned();
     let id = Uuid::now_v7();
     let is_admin = wants_admin.unwrap_or(false);
+    // The id is part of what the address is sealed for, so it is chosen first.
+    let stored = email.map(|e| user_email::seal(key, id, e));
+    let ext = external::seal(key, id, ext_id);
     let inserted = sqlx::query(
-        "INSERT INTO users (id, username, email, display_name, auth_source, external_id, is_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, auth_source,
+                            external_id_ct, external_id_bidx, external_provider_id, is_admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(&username)
-    .bind(email)
+    .bind(stored.as_ref().map(|s| &s.ct))
+    .bind(stored.as_ref().map(|s| &s.bidx))
     .bind(&display_name)
     .bind(provider.kind.as_str())
-    .bind(ext_id)
+    .bind(&ext.stored.ct)
+    .bind(&ext.stored.bidx)
+    .bind(provider.id)
     .bind(is_admin)
     .execute(&mut **tx)
     .await?
     .rows_affected();
     if inserted == 0 {
         return Ok(None);
+    }
+    if stored.is_some() {
+        directory::announce_email_change(&mut **tx).await?;
     }
     audit::record(
         &mut **tx,
@@ -221,6 +235,7 @@ async fn create_user(
 
 async fn sync_attributes(
     tx: &mut Transaction<'_, Postgres>,
+    key: &SecretKey,
     user: &Existing,
     provider: &Provider,
     ident: &ExternalIdentity,
@@ -234,38 +249,44 @@ async fn sync_attributes(
         .filter(|d| !d.is_empty() && *d != user.display_name);
     // Only adopt a changed e-mail if no other account uses it.
     let email = match email {
-        Some(e)
-            if user
-                .email
-                .as_deref()
-                .is_none_or(|cur| !cur.eq_ignore_ascii_case(e)) =>
-        {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2)",
-            )
-            .bind(e)
-            .bind(user.id)
-            .fetch_one(&mut **tx)
-            .await?;
-            (!taken).then_some(e)
+        Some(e) => {
+            let bidx = user_email::blind_index(key, e);
+            if user.email_bidx.as_deref() == Some(bidx.as_slice()) {
+                None
+            } else {
+                let taken: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE email_bidx = $1 AND id <> $2)",
+                )
+                .bind(bidx.as_slice())
+                .bind(user.id)
+                .fetch_one(&mut **tx)
+                .await?;
+                (!taken).then(|| user_email::seal(key, user.id, e))
+            }
         }
-        _ => None,
+        None => None,
     };
     let admin_change = wants_admin.filter(|w| *w != user.is_admin);
     if display_name.is_none() && email.is_none() && admin_change.is_none() {
         return Ok(());
     }
     sqlx::query(
-        "UPDATE users SET display_name = COALESCE($2, display_name), email = COALESCE($3, email),
-                is_admin = COALESCE($4, is_admin), updated_at = now()
+        "UPDATE users SET display_name = COALESCE($2, display_name),
+                email_ct = COALESCE($3, email_ct), email_bidx = COALESCE($4, email_bidx),
+                email = CASE WHEN $3::bytea IS NOT NULL THEN NULL ELSE email END,
+                is_admin = COALESCE($5, is_admin), updated_at = now()
           WHERE id = $1",
     )
     .bind(user.id)
     .bind(display_name)
-    .bind(email)
+    .bind(email.as_ref().map(|s| &s.ct))
+    .bind(email.as_ref().map(|s| &s.bidx))
     .bind(admin_change)
     .execute(&mut **tx)
     .await?;
+    if email.is_some() {
+        directory::announce_email_change(&mut **tx).await?;
+    }
     if let Some(is_admin) = admin_change {
         audit::record(
             &mut **tx,

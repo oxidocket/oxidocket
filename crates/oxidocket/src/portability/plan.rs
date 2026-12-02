@@ -17,8 +17,9 @@ use super::{
     format::{ScopeKind, UserRecord},
 };
 use crate::{
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users,
+    users::{self, email, external},
     work::projects::valid_key,
 };
 
@@ -251,8 +252,14 @@ struct Local {
     is_admin: bool,
     username: String,
     display_name: String,
+    /// The sealed address as stored; opened into `email` by [`candidates`].
+    email_ct: Option<Vec<u8>>,
+    #[sqlx(skip)]
     email: Option<String>,
     auth_source: String,
+    /// The sealed `<provider>:<subject>`; opened into `external_id` by [`candidates`].
+    external_id_ct: Option<Vec<u8>>,
+    #[sqlx(skip)]
     external_id: Option<String>,
 }
 
@@ -285,6 +292,7 @@ impl Upload {
 /// Build the plan for an upload.
 pub async fn build(
     conn: &mut PgConnection,
+    key: &SecretKey,
     upload: Upload,
     analysis: &Analysis,
     options: &ImportOptions,
@@ -295,6 +303,7 @@ pub async fn build(
     let mut res = Resolution::default();
     let users = plan_users(
         conn,
+        key,
         analysis,
         options,
         &mut res,
@@ -364,6 +373,7 @@ pub async fn build(
 /// Local accounts an archive user could match (or collide with).
 async fn candidates(
     conn: &mut PgConnection,
+    key: &SecretKey,
     analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<Vec<Local>> {
@@ -377,21 +387,40 @@ async fn candidates(
         }))
         .collect();
     let names: Vec<String> = records().map(|u| lower(&u.username)).collect();
-    let emails: Vec<String> = records()
-        .filter_map(|u| u.email.as_deref().map(lower))
+    // Emails are found through their blind index (see `users::email`).
+    let emails: Vec<Vec<u8>> = records()
+        .filter_map(|u| u.email.as_deref())
+        .map(|e| email::blind_index(key, e).to_vec())
         .collect();
-    let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
-    Ok(sqlx::query_as(
-        "SELECT id, is_admin, username, display_name, email, auth_source, external_id FROM users
-          WHERE id = ANY($1) OR lower(username) = ANY($2) OR lower(email) = ANY($3)
-             OR external_id = ANY($4)",
+    let externals: Vec<Vec<u8>> = records()
+        .filter_map(|u| u.external_id.as_deref())
+        .map(|e| external::blind_index(key, e).to_vec())
+        .collect();
+    let locals: Vec<Local> = sqlx::query_as(
+        "SELECT id, is_admin, username, display_name, email_ct, auth_source, external_id_ct FROM users
+          WHERE id = ANY($1) OR lower(username) = ANY($2) OR email_bidx = ANY($3)
+             OR external_id_bidx = ANY($4)",
     )
     .bind(&ids)
     .bind(&names)
     .bind(&emails)
     .bind(&externals)
     .fetch_all(&mut *conn)
-    .await?)
+    .await?;
+    locals
+        .into_iter()
+        .map(|mut l| {
+            if let Some(ct) = l.email_ct.take() {
+                l.email = Some(users::reveal_email(key, l.id, &ct)?);
+            }
+            if let Some(ct) = l.external_id_ct.take() {
+                l.external_id = Some(external::open(key, l.id, &ct).map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!("user {}: stored external id: {e}", l.id))
+                })?);
+            }
+            Ok(l)
+        })
+        .collect()
 }
 
 /// How an archive user signs in ("local" when the archive does not say).
@@ -468,10 +497,10 @@ fn auto_match<'a>(u: &UserRecord, locals: &'a [Local]) -> Found<'a> {
     {
         return Found::Match(l, "external_id");
     }
-    if let Some(email) = u.email.as_deref().map(lower)
+    if let Some(email) = u.email.as_deref().map(email::normalize)
         && let Some(l) = locals
             .iter()
-            .find(|l| l.email.as_deref().map(lower) == Some(email.clone()))
+            .find(|l| l.email.as_deref().map(email::normalize) == Some(email.clone()))
     {
         return Found::Match(l, "email");
     }
@@ -519,7 +548,7 @@ fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKi
     let differs = lower(&u.username) != lower(&l.username)
         || u.email
             .as_deref()
-            .is_some_and(|e| Some(lower(e)) != l.email.as_deref().map(lower));
+            .is_some_and(|e| Some(email::normalize(e)) != l.email.as_deref().map(email::normalize));
     l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
 }
 
@@ -624,6 +653,7 @@ async fn plan_outside_refs(
 #[allow(clippy::too_many_lines)] // one decision per user, with its reasons
 async fn plan_users(
     conn: &mut PgConnection,
+    key: &SecretKey,
     analysis: &Analysis,
     options: &ImportOptions,
     res: &mut Resolution,
@@ -631,7 +661,7 @@ async fn plan_users(
     warnings: &mut Vec<Finding>,
 ) -> ApiResult<Vec<UserPlan>> {
     let lower = |s: &str| s.to_lowercase();
-    let locals = candidates(conn, analysis, options).await?;
+    let locals = candidates(conn, key, analysis, options).await?;
     let by_id: HashMap<Uuid, &Local> = locals.iter().map(|l| (l.id, l)).collect();
     let scope = analysis.manifest.scope.kind;
     if let Some(unknown) = options
@@ -694,7 +724,10 @@ async fn plan_users(
                     )));
                 }
                 if how == "username" {
-                    let emails = (u.email.as_deref().map(lower), l.email.as_deref().map(lower));
+                    let emails = (
+                        u.email.as_deref().map(email::normalize),
+                        l.email.as_deref().map(email::normalize),
+                    );
                     if let (Some(theirs), Some(ours)) = &emails
                         && theirs != ours
                     {
@@ -744,8 +777,8 @@ async fn plan_users(
             && let Some(e) = &u.email
             && (locals
                 .iter()
-                .any(|l| l.email.as_deref().map(lower) == Some(lower(e)))
-                || !created_emails.insert(lower(e)))
+                .any(|l| l.email.as_deref().map(email::normalize) == Some(email::normalize(e)))
+                || !created_emails.insert(email::normalize(e)))
         {
             problems
                 .push("email is already in use here: map this user to an existing account".into());

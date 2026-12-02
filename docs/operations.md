@@ -8,6 +8,7 @@ This guide covers running OxiDocket after it is installed. See
 - [Metrics](#metrics)
 - [Scaling](#scaling)
 - [Backup and restore](#backup-and-restore)
+- [Personal data at rest](#personal-data-at-rest)
 - [Upgrading](#upgrading)
 - [Administration](#administration)
 - [Troubleshooting](#troubleshooting)
@@ -40,7 +41,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, e.g. your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalised to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
 | `OXIDOCKET_SKIP_MIGRATIONS` | unset | `1` skips migrations at startup. Set it when a separate `oxidocket migrate` step runs them, as the Helm migration Job does. |
-| `OXIDOCKET_SECRET_KEY` | unset | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`; any other format stops the server at startup. It encrypts stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and SSO providers cannot be saved until it is set. The chart generates one if you leave it empty. **Never change it once in use**: the stored credentials become unreadable and must be re-entered. Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it, which is safe because nothing could have been encrypted with it. **Secret.** (Read by the SSO feature.) |
+| `OXIDOCKET_SECRET_KEY` | **required** | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`. `serve`, `migrate` and `create-admin` refuse to start without a valid key. It encrypts personal data (email addresses, see [Personal data at rest](#personal-data-at-rest)) and stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and keys the blind index that finds an account by email. The chart generates one if you leave it empty. **Never change it once in use**: encrypted data becomes unreadable (key rotation is not supported yet). Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it. **Secret.** |
 | `OXIDOCKET_FORCE_LOCAL_LOGIN` | unset | Set to `1` or `true` as an emergency override: it turns username/password login back on even if an administrator disabled it, for example when the identity provider is down. Remove it afterwards. Chart: add it through `extraEnv`. (Read by the SSO feature.) |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
@@ -198,8 +199,9 @@ Guidance:
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
-`OXIDOCKET_SECRET_KEY`: stored SSO credentials are encrypted with it and
-cannot be read without it. Use two complementary kinds of
+`OXIDOCKET_SECRET_KEY`: email addresses and stored SSO credentials are
+encrypted with it and cannot be read without it. A database restored without
+the key works, but nobody can sign in by email and no address can be shown. Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -258,6 +260,159 @@ data between instances or versions, to hand a project to another team, or to
 keep a human-readable copy outside PostgreSQL. It complements `pg_dump`
 rather than replacing it, because it is not a point-in-time snapshot of
 sessions, jobs and audit internals.
+
+## Personal data at rest
+
+Personally identifying information is encrypted **by the application** before
+it reaches the database, so a database dump, a replica, a backup or an
+administrator with SQL access sees no readable addresses. Disk or volume
+encryption is a good complement, not a substitute.
+
+**What is encrypted today:** email addresses (`users.email_ct`), the
+identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
+`NameID` is often an email address and an LDAP subject a distinguished name)
+and the staged export and import archives. Display names, usernames, IP
+addresses and user agents are planned.
+
+- **Cipher.** XChaCha20-Poly1305 with a random 192-bit nonce per value. The
+  associated data names the table, the column and the user id, so a value
+  copied to another row or column does not open. The stored format starts with
+  a version byte so a keyring can be added later.
+- **Finding an account.** Login by email, sign-up and SSO account matching need
+  exact lookups, and uniqueness needs to compare addresses. For that the row
+  also stores `email_bidx`, a keyed HMAC-SHA-256 of the normalised address
+  (lower-cased, domain in IDNA form; this is Unicode lower-casing, not full case
+  folding, so for example the Greek `ας` and `ασ` stay different addresses). Without `OXIDOCKET_SECRET_KEY` it reveals
+  nothing, but equal addresses have equal indexes, so someone holding the
+  database can tell that two rows share an address.
+- **Searching.** The administrator search for a fragment of an address
+  (`GET /users?q=`) cannot be done by the database. The application decrypts
+  every stored address and filters in memory; the matching ids go back into the
+  query, so paging and counts are unchanged. Non-administrators never match on
+  addresses, so addresses cannot be enumerated. Scanning 50,000 users takes about 46 ms (release build, local
+  PostgreSQL), 90 to 120 ms for the whole `GET /users?q=` request cold; so each
+  pod keeps the decrypted, lower-cased addresses in memory, for at most 60
+  seconds and dropped at once when any address changes anywhere (every write
+  path announces it through the same Postgres NOTIFY channel as other events;
+  a missed notification is bounded by the 60 seconds). Searches that arrive
+  during a reload share one scan. A warm request is dominated by the rest of the
+  query (about 35 to 70 ms at 50,000 users) and 20 concurrent cold searches take
+  about 0.25 s. The cache holds up to 250,000 users and is bypassed above that.
+- **Elsewhere.** The audit log records that an address *changed*, not the new
+  value (entries written before the upgrade are redacted by the migration); the
+  login limiter keys failed logins by email with a keyed digest; the stored
+  analysis of an uploaded archive seals the addresses it holds; SSO subjects
+  that look like an email are logged as a digest; logs never contain
+  addresses. The identity subject gets the same blind-index treatment as the
+  address (unique per sign-in source), and the provider part stays readable so
+  provider-level checks keep working. An identity imported from an archive that
+  does not have the `<provider id>:<subject>` shape (a hand-edited archive) is
+  stored and matched like any other, but has no readable provider part, so
+  unlinking it and the provider-level checks do not see it; it can never match a
+  real sign-in anyway.
+- **Archives are not the database.** An export archive carries the addresses
+  in plaintext when it includes emails (users own their data, and export to
+  import must round-trip byte for byte), and an instance export always does.
+  The copy that waits in the database for 24 hours (`portability_chunks`) is
+  sealed chunk by chunk (the archive id and position are part of the
+  associated data) and opened again on download and import, so the downloaded
+  file is unchanged. Archives staged by the previous release are not sealed:
+  at upgrade they are treated as expired and deleted (export or upload again).
+- **Keys.** There is one instance key. Rotation and a versioned keyring are not
+  implemented yet (the format reserves a version byte for them). The first
+  start records a check value of the key in the database
+  (`instance_key_check`), after the key has opened a sample from every store of
+  sealed data that already exists (SSO provider secrets, addresses, SSO
+  identities, staged archives); every later start (`serve`, `migrate`,
+  `create-admin`, also with `OXIDOCKET_SKIP_MIGRATIONS=1`) compares it and
+  **refuses to start with a different key**, so a wrong key can never store
+  new data under a second key. If the key is lost, the encrypted data cannot
+  be recovered: restore it from your backup. As a last resort an
+  administrator with SQL access can `DELETE FROM instance_key_check`, start
+  with a new key and enter every address again; previously sealed values stay
+  unreadable (the health check *Stored email addresses cannot be read* counts
+  them, and users show no email until an administrator sets a new address with
+  `PATCH /users/{id}`).
+
+### Upgrading to the encrypted release
+
+Email encryption follows expand/contract:
+
+1. **Expand** (migrations `0105`, `0106`): add `email_ct`/`email_bidx` and
+   `external_id_ct`/`external_id_bidx`/`external_provider_id`, with unique
+   indexes on the blind indexes. Nothing is removed.
+2. **Data step** (in Rust, right after the SQL migrations: in `oxidocket
+   migrate`, and in `serve` and `create-admin` unless
+   `OXIDOCKET_SKIP_MIGRATIONS=1`): under a PostgreSQL advisory lock (pods wait
+   for each other) every plaintext address is encrypted in batches of 500 and
+   the plaintext cleared. It is idempotent and resumable: if it is
+   interrupted, the next start continues. Finally it adds
+   `CHECK (email IS NULL)` (and the same for `external_id`) and drops the old
+   unique indexes.
+3. **Contract** (a later release): the plaintext `email` column is dropped.
+
+**Rolling upgrade caveat.** The Helm migration Job runs the data step while the
+old pods are still serving. From then on **old pods cannot read or write
+addresses**: they show no email, login by email fails on them, and a sign-up or
+profile edit that sets an address fails with a server error (the `CHECK`
+refuses plaintext, loudly, instead of silently storing it). The same goes for
+SSO identities (`external_id`): **on an old pod nobody can sign in through
+single sign-on** (the identity cannot be found, and creating the account again
+is refused), while username and password login keeps working. Accounts that
+only have SSO are therefore locked out of old pods for the window. It lasts
+until the rollout finishes; avoid address edits during it. Rolling back to the previous release leaves the data
+intact (it stays encrypted) but that release cannot see addresses or SSO
+identities; roll forward again to fix it.
+
+Exports and uploads staged while pods of both kinds run: a new pod asked for an
+archive that an old pod stored (unsealed) answers `409` with "export it again";
+it is deleted at the next start. An old pod asked for an archive a new pod
+stored gets the sealed bytes, not an archive: download it again once the rollout
+is finished.
+
+Old pods also write things the new code would not. Every start of a new pod
+(including Helm app pods, which skip migrations) and the hourly housekeeping
+clean them up, so they never linger for long:
+
+- failed logins by email written into the login limiter as typed
+  (`login_attempts`, 15-minute counters) are deleted;
+- archives staged unsealed (up to 24 hours) are deleted;
+- addresses and email- or DN-shaped SSO subjects in audit entries are redacted.
+  The redaction updates every entry that still matches, whatever its age or id,
+  in batches of 5,000, and two partial indexes (built `CONCURRENTLY`, so audit
+  writes are not blocked) keep later runs cheap. On pods that skip migrations
+  it runs in the background after the server is listening.
+
+One thing cannot be cleaned up afterwards: a profile edit on an old pod that
+**clears** an address (`email: null`) only touches the plaintext column, so the
+encrypted address is still there and comes back on the new pods (login by it
+works again). Clears made during the rollout are lost: redo them afterwards.
+Edits that set a new address fail, as above.
+
+The data step itself needs a brief exclusive lock on `users` once, to add the
+guard. Every other query on the table queues behind a waiting lock request, so
+it waits at most 300 ms per attempt and retries (after a random 0.1 to 0.5 s
+pause) up to 60 times, failing with a clear message if a long transaction still
+holds the table. The two migrations that alter `users` (0105, 0106) set a 3
+second `lock_timeout` for the same reason: a migrate Job that cannot get the
+lock fails and is retried, instead of freezing sign-in behind a long reader.
+Later starts do no schema changes at all (the guards are already validated). It runs on
+one database connection, so `OXIDOCKET_DB_MAX_CONNECTIONS=1` works.
+
+**Two accounts with one address.** Spellings that differ only in case or in the
+domain's Unicode versus `xn--` form are one address now. If the existing data
+holds two such accounts, the data step stops with an error naming the two user
+ids (never the address), for example:
+
+```text
+cannot encrypt email addresses: users 0190… and 0190… have the same address
+once letter case and internationalised domain spelling are ignored …
+```
+
+Clear or change the address of one
+(`UPDATE users SET email = NULL WHERE id = '…'`) and start again; it resumes
+where it stopped. Until it has finished, the health check *Email addresses
+encrypted* in the admin console fails.
 
 ## Upgrading
 

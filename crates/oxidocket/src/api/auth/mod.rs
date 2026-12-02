@@ -34,7 +34,7 @@ use crate::{
     auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
-    users::{self, MAX_EMAIL, MAX_PASSWORD, NewUser, User},
+    users::{self, MAX_EMAIL, MAX_PASSWORD, NewUser, User, email},
 };
 
 const MAX_USER_AGENT: usize = 512;
@@ -218,7 +218,7 @@ async fn start_session(
     )
     .await?;
     tx.commit().await?;
-    let mut user = users::get(&state.db, user_id).await?;
+    let mut user = users::get(&state.db, &state.config.secret_key, user_id).await?;
     if provider_id.is_some() {
         user.must_change_password = Some(false);
     }
@@ -293,8 +293,9 @@ async fn login(
             "username and password login is disabled; use single sign-on",
         ));
     }
-    // An email signs in under any spelling of its domain (stored in ASCII form).
-    let identifier = users::canonical_email(req.username.trim()).to_lowercase();
+    // An email signs in under any spelling (case, domain in Unicode or ASCII
+    // form): `email::normalize` is the one folding used everywhere.
+    let identifier = email::normalize(&req.username);
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL
         || req.password.len() > MAX_PASSWORD
@@ -304,19 +305,22 @@ async fn login(
         return Ok(invalid_credentials());
     }
 
-    // Usernames cannot contain '@', so the identifier's shape picks the column.
-    let sql = if identifier.contains('@') {
-        "SELECT id, password_hash, is_active FROM users WHERE lower(email) = $1"
+    // Usernames cannot contain '@', so the identifier's shape picks the
+    // column. Emails are found through their blind index.
+    let found: Option<Credentials> = if identifier.contains('@') {
+        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE email_bidx = $1")
+            .bind(email::blind_index(&state.config.secret_key, &identifier).as_slice())
+            .fetch_optional(&state.db)
+            .await?
     } else {
-        "SELECT id, password_hash, is_active FROM users WHERE lower(username) = $1"
+        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE lower(username) = $1")
+            .bind(&identifier)
+            .fetch_optional(&state.db)
+            .await?
     };
-    let found: Option<Credentials> = sqlx::query_as(sql)
-        .bind(&identifier)
-        .fetch_optional(&state.db)
-        .await?;
     // Username and email of one account share a bucket.
     let key = found.as_ref().map_or_else(
-        || limiter::name_key(&identifier),
+        || limiter::name_key(&state.config.secret_key, &identifier),
         |c| limiter::account_key(c.id),
     );
     let Some(attempt) = limiter::admit(
@@ -501,7 +505,7 @@ async fn signup(
         &state.db,
         &state.config.login_limits,
         limiter::Kind::Signup,
-        &limiter::name_key(&username),
+        &limiter::name_key(&state.config.secret_key, &username),
         client.ip.as_deref(),
     )
     .await?
@@ -519,8 +523,11 @@ async fn signup(
         is_admin: false,
         must_change_password: false,
     }
-    .insert(&mut *tx)
+    .insert(&mut *tx, &state.config.secret_key)
     .await?;
+    if user.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     audit::record(
         &mut *tx,
         audit::Entry {

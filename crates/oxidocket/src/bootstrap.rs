@@ -72,7 +72,7 @@ pub async fn create_admin(
         is_admin: true,
         must_change_password: false,
     }
-    .insert(&mut *tx)
+    .insert_without_email(&mut *tx)
     .await?;
     audit::record(
         &mut *tx,
@@ -91,10 +91,22 @@ pub async fn create_admin(
     Ok(user.id)
 }
 
+/// What an older pod leaves behind during a rolling deploy (see
+/// [`crate::users::backfill::purge_rollout_leftovers`]).
+pub async fn housekeeping_once(db: &PgPool) -> sqlx::Result<()> {
+    let mut conn = db.acquire().await?;
+    crate::users::backfill::purge_rollout_leftovers(&mut conn).await
+}
+
 /// Hourly cluster-wide cleanup (one pod wins the lock).
 pub fn spawn_housekeeping(db: PgPool) {
+    spawn_housekeeping_every(db, Duration::from_secs(3600));
+}
+
+/// [`spawn_housekeeping`] with its own period (tests use a short one).
+pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut tick = tokio::time::interval(period);
         loop {
             tick.tick().await;
             match lock::try_singleton(&db, "housekeeping").await {
@@ -106,10 +118,13 @@ pub fn spawn_housekeeping(db: PgPool) {
                         tracing::warn!(error = %e, "session cleanup failed");
                     }
                     let _ = tx.commit().await;
+                    if let Err(e) = housekeeping_once(&db).await {
+                        tracing::warn!(error = %e, "rollout cleanup failed");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),
             }
         }
-    });
+    })
 }

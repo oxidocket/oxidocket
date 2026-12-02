@@ -142,21 +142,7 @@ impl Events {
         db: impl PgExecutor<'e>,
         events: &[Event],
     ) -> sqlx::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let payloads = events
-            .iter()
-            .map(payload)
-            .collect::<sqlx::Result<Vec<_>>>()?;
-        sqlx::query(
-            "SELECT pg_notify($1, p) FROM unnest($2::text[]) WITH ORDINALITY AS x(p, n) ORDER BY n",
-        )
-        .bind(CHANNEL)
-        .bind(payloads)
-        .execute(db)
-        .await?;
-        Ok(())
+        notify(db, events).await
     }
 
     /// Deliver directly to this pod's subscribers (used by tests and the listener).
@@ -205,6 +191,27 @@ impl Events {
             }
         })
     }
+}
+
+/// Send events through Postgres NOTIFY (delivered on commit when `db` is a
+/// transaction). Needs no [`Events`] handle, so code that has none (the SSO
+/// provisioning) can announce too.
+pub async fn notify<'e>(db: impl PgExecutor<'e>, events: &[Event]) -> sqlx::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let payloads = events
+        .iter()
+        .map(payload)
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    sqlx::query(
+        "SELECT pg_notify($1, p) FROM unnest($2::text[]) WITH ORDINALITY AS x(p, n) ORDER BY n",
+    )
+    .bind(CHANNEL)
+    .bind(payloads)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// The NOTIFY payload: the event as JSON, without `data` if it is too big.
