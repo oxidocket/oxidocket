@@ -54,6 +54,7 @@ pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
 }
 
 async fn run_locked(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
+    purge_unsealed_archives(db).await?;
     let mut total = encrypt_all(db, key).await?;
     if !constraint_exists(db).await? {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -192,4 +193,28 @@ pub async fn pending(db: &PgPool) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT count(*) FROM users WHERE email IS NOT NULL")
         .fetch_one(db)
         .await
+}
+
+/// Archives staged before chunks were sealed (or by an older pod still
+/// running during a rolling deploy) hold their addresses in the clear. They
+/// are temporary (exports and uploads live 24 hours), so they are treated as
+/// expired and deleted rather than converted: a sealed chunk starts with the
+/// version byte 1, anything else is a plain chunk. Users re-export or
+/// re-upload. Returns how many archives were removed.
+pub async fn purge_unsealed_archives(db: &PgPool) -> sqlx::Result<u64> {
+    let removed = sqlx::query(
+        "DELETE FROM portability_archives WHERE id IN (
+             SELECT archive_id FROM portability_chunks
+              WHERE substring(data FROM 1 FOR 1) <> '\\x01'::bytea)",
+    )
+    .execute(db)
+    .await?
+    .rows_affected();
+    if removed > 0 {
+        tracing::warn!(
+            archives = removed,
+            "deleted staged import/export archives that were not encrypted; they must be exported or uploaded again"
+        );
+    }
+    Ok(removed)
 }

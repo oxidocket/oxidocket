@@ -169,6 +169,7 @@ impl Sink {
 /// The output side of a pass: the sink and (pass 2) the chunk writer.
 struct Out<'a> {
     write: Option<&'a mut PgConnection>,
+    key: &'a SecretKey,
     archive_id: Uuid,
     seq: i32,
     sink: Option<Sink>,
@@ -200,7 +201,7 @@ impl Out<'_> {
     async fn store(&mut self, chunks: Vec<Vec<u8>>) -> ApiResult<()> {
         if let Some(conn) = self.write.as_deref_mut() {
             for c in chunks {
-                store::put_chunk(conn, self.archive_id, self.seq, &c).await?;
+                store::put_chunk(conn, self.key, self.archive_id, self.seq, &c).await?;
                 self.seq += 1;
             }
         }
@@ -513,6 +514,7 @@ pub async fn run(
         .enumerate()
     {
         let mut out = Out {
+            key: &state.config.secret_key,
             write: None,
             archive_id,
             seq: 0,
@@ -581,6 +583,7 @@ pub async fn run(
             .begin(e.file(), entries[e.file()].clone())
             .map_err(io_err)?;
         let mut out = Out {
+            key: &state.config.secret_key,
             write: Some(&mut write),
             archive_id,
             seq,
@@ -599,6 +602,7 @@ pub async fn run(
     super::close_job_connection(read_conn).await;
     let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
     let mut out = Out {
+        key: &state.config.secret_key,
         write: Some(&mut write),
         archive_id,
         seq,

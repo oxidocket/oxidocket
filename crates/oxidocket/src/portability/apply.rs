@@ -172,7 +172,11 @@ pub async fn apply(
     }
 
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
-    let source = store::ChunkReader::new(state.portability_db.clone(), import_id);
+    let source = store::ChunkReader::new(
+        state.portability_db.clone(),
+        state.config.secret_key.clone(),
+        import_id,
+    );
     let cause = source.cause();
     let limits = limits_for(&stored.source);
     let mut forward = Forward::new(tx_records);

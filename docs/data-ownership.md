@@ -58,8 +58,8 @@ OxiDocket encrypts email addresses in its database ([Personal data at rest](oper
 but **an archive is not the database**: it carries the addresses in plaintext
 whenever it includes them, so that export, import and export again give
 identical bytes. Treat archives that include emails (every instance export
-does) as personal data, and keep them out of shared places. Encrypting archives
-is planned.
+does) as personal data, and keep them out of shared places. While an archive
+waits in the database (24 hours) it is stored sealed.
 
 ### The whole instance
 

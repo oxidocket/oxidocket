@@ -299,10 +299,11 @@ names, usernames, IP addresses and user agents are planned.
 - **Archives are not the database.** An export archive carries the addresses
   in plaintext when it includes emails (users own their data, and export to
   import must round-trip byte for byte), and an instance export always does.
-  Archives are kept in the database (`portability_chunks`) for 24 hours as the
-  compressed bytes, **not encrypted**, until they expire: treat the database as
-  holding personal data for that long if you export or import. Encrypting
-  archives at rest is a planned follow-up.
+  The copy that waits in the database for 24 hours (`portability_chunks`) is
+  sealed chunk by chunk (the archive id and position are part of the
+  associated data) and opened again on download and import, so the downloaded
+  file is unchanged. Archives staged by the previous release are not sealed:
+  at upgrade they are treated as expired and deleted (export or upload again).
 - **Keys.** There is one instance key. Rotation and a versioned keyring are not
   implemented yet (the format reserves a version byte for them). Losing or
   changing the key makes the addresses unreadable. Nothing else breaks: the

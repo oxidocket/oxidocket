@@ -141,12 +141,17 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
         .execute(app.db())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, 0, $2)")
-        .bind(Uuid::parse_str(&id).unwrap())
-        .bind(&bytes)
-        .execute(app.db())
-        .await
-        .unwrap();
+    // Stored sealed, as the application would (the swap is of the content).
+    let mut conn = app.db().acquire().await.unwrap();
+    oxidocket::portability::store::put_chunk(
+        &mut conn,
+        &app.state.config.secret_key,
+        Uuid::parse_str(&id).unwrap(),
+        0,
+        &bytes,
+    )
+    .await
+    .unwrap();
     let started = app
         .post(&format!("/api/v1/imports/{id}/apply"))
         .token(&root)

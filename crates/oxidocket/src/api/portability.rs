@@ -272,7 +272,11 @@ async fn download_export(
         },
     )
     .await?;
-    let mut res = Response::new(Body::from_stream(store::stream(state.db.clone(), id)));
+    let mut res = Response::new(Body::from_stream(store::stream(
+        state.db.clone(),
+        state.config.secret_key.clone(),
+        id,
+    )));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -496,7 +500,14 @@ async fn store_upload(
         received += chunk.len() as u64;
         pending.extend_from_slice(&chunk);
         while pending.len() >= CHUNK {
-            store::put_chunk(&mut tx, id, seq, &pending[..CHUNK]).await?;
+            store::put_chunk(
+                &mut tx,
+                &state.config.secret_key,
+                id,
+                seq,
+                &pending[..CHUNK],
+            )
+            .await?;
             pending.drain(..CHUNK);
             seq += 1;
         }
@@ -515,7 +526,7 @@ async fn store_upload(
         return Err(ApiError::invalid("file", "is required").into());
     }
     if !pending.is_empty() {
-        store::put_chunk(&mut tx, id, seq, &pending).await?;
+        store::put_chunk(&mut tx, &state.config.secret_key, id, seq, &pending).await?;
     }
     let mut stored = store::complete(&mut tx, id, received, &sha).await?;
     let value = staged::storable(&analysis, &state.config.secret_key, id)?;
