@@ -109,6 +109,41 @@ these items as issues and delete this file.
   - Enforce the maximum on both creation and update. Decide what happens to existing tokens when the policy tightens.
   - Show the expiry in the UI and warn before keys expire.
 
+## Privacy and data ownership
+
+- [ ] **Let every user see their own audit log; grant full-log access separately**
+  - Principle: users own their data, so each user can see **everything** we log about them, not only admins.
+  - "About them" includes:
+    - entries where they are the actor;
+    - entries where they are the target (for example, an admin changing their role, a password reset, an SSO link or unlink);
+    - login attempts and refused logins against their account;
+    - token create and revoke events, and sessions.
+
+    Decide whether to include entries that only mention them in `data` (for example, as an assignee in an issue change). Prefer completeness.
+  - **Record how each action was taken.** Today `audit_log` stores only `actor_id`, with no credential.
+    - Add the credential kind: a signed-in session (UI), an API key on REST, an API key on `/mcp`, SSO, or system (jobs, the CLI).
+    - For API keys, also store the key's id. Show the key's **name** at read time (a join), so a renamed or revoked key still shows something meaningful.
+    - This also closes the MCP follow-up "audit entries do not say a change came through MCP".
+    - Consider recording the session id too, so a user can link actions to a sign-in they don't recognise.
+  - **The user's view.**
+    - `GET /me/audit`: paginated and filterable by action, date and credential, plus a "Security & activity" page in settings.
+    - Entries are shown in plain language. Where they reference other people (the admin who changed your role), show the names that are already visible to that user.
+    - Add the user's own audit history to their portability export. `docs/data-ownership.md` currently says archives leave the audit log out on purpose; revisit that for the user's own entries.
+  - **The full audit log stays restricted.** Non-admins never see other users' entries unless they are explicitly granted access.
+    - Add a dedicated permission, e.g. `audit.read` (instance-wide, optionally per project), that an admin can grant to a user or role. The use case is InfoSec running regular security audits without full admin rights.
+    - It is read-only: it confers no other admin rights, cannot change or delete entries, and cannot grant itself.
+    - Granting and revoking it is audited. Reads of the full log by non-admin auditors are audited too (who looked, when, and with which filters).
+    - Decide whether it can be time-limited, e.g. for the length of an audit engagement. It ties into the fine-grained token permissions item: an `audit.read` token grant for SIEM export.
+  - **Security:**
+    - Audit payloads are PII and fall under the highest-priority encryption rule, so decrypt only for authorised readers.
+    - Never expose secrets, token hashes or other users' emails beyond existing visibility rules.
+    - Rate-limit and paginate the endpoints.
+  - **Tests:**
+    - A user sees all and only their own entries.
+    - A non-admin without the grant gets 403/404 on the full log.
+    - The auditor grant gives read-only access and nothing else.
+    - The credential kind and key name are correct for UI, REST, MCP and system actions.
+
 ## Platform
 
 - [ ] **Multi-tenant support on a wildcard domain**
