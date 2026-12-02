@@ -8,15 +8,6 @@
 //! * `users.display_name_ct`, `users.avatar_url_ct`: sealed only. Anything that
 //!   needs to match or order them uses the per-pod
 //!   [`directory`](super::directory), which holds them decrypted.
-//!
-//! **The plaintext columns.** `users.username` and `users.display_name` are
-//! `NOT NULL` and read by the previous release, which is still serving during a
-//! rolling deploy. For the length of this release they hold *placeholders*
-//! that identify nobody ([`placeholder_username`], [`PLACEHOLDER_DISPLAY_NAME`]),
-//! so an older pod keeps working (it shows the placeholders) instead of failing
-//! on a `NULL`. The next release drops both columns (and `users_username_key`).
-//! What an older pod writes into them is sealed and replaced by housekeeping
-//! (`users::backfill`).
 
 use uuid::Uuid;
 
@@ -34,16 +25,6 @@ pub const DISPLAY_NAME: Column = Column {
 pub const AVATAR_URL: Column = Column {
     name: "users.avatar_url",
 };
-
-/// What the plaintext `display_name` column holds once the real value is
-/// sealed.
-pub const PLACEHOLDER_DISPLAY_NAME: &str = "(encrypted)";
-
-/// What the plaintext `username` column holds once the real value is sealed:
-/// the user's own id, which is unique and personal to nobody.
-pub fn placeholder_username(id: Uuid) -> String {
-    id.to_string()
-}
 
 /// The one normalisation for comparing usernames: surrounding whitespace
 /// removed and ASCII lower-cased (usernames are ASCII: see
@@ -101,9 +82,8 @@ pub struct Names {
 }
 
 impl SealedNames {
-    /// Decrypt. A user whose names are not sealed yet (created by an older
-    /// pod and not yet picked up by housekeeping) or whose ciphertexts do not
-    /// open (a damaged row) has no usable names: `Err`.
+    /// Decrypt. A missing user (a `LEFT JOIN` without a match) or a user whose
+    /// ciphertexts do not open (a damaged row) has no usable names: `Err`.
     pub fn open(&self, key: &SecretKey) -> Result<Names, SecretError> {
         let (Some(username), Some(display_name)) = (&self.username_ct, &self.display_name_ct)
         else {

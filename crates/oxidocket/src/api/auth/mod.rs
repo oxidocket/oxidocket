@@ -548,7 +548,7 @@ async fn signup(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
-    users::directory::announce_change(&mut *tx).await?;
+    users::directory::announce_users(&mut *tx, &[user.id]).await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -562,7 +562,7 @@ async fn signup(
     )
     .await?;
     tx.commit().await?;
-    state.directory.changed();
+    state.directory.changed_users(&[user.id]);
     let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }

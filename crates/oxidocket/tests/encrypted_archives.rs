@@ -15,13 +15,10 @@ mod work_support;
 
 use common::TestApp;
 use futures_util::TryStreamExt;
-use oxidocket::{
-    portability::{
-        codec::CHUNK,
-        format::ScopeKind,
-        store::{self, NewArchive},
-    },
-    users::backfill,
+use oxidocket::portability::{
+    codec::CHUNK,
+    format::ScopeKind,
+    store::{self, NewArchive},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -170,67 +167,4 @@ async fn chunks_cannot_be_swapped_reordered_or_corrupted(pool: PgPool) {
         .await
         .unwrap();
     assert!(read(archives[1].0).await.is_err(), "corrupted");
-}
-
-/// Archives staged before chunks were sealed are treated as expired and
-/// deleted by the backfill (it runs at every start).
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn plain_chunks_from_before_the_upgrade_are_deleted(pool: PgPool) {
-    let app = TestApp::new(pool.clone());
-    let key = app.state.config.secret_key.clone();
-    let owner = app.admin("root").await;
-    let mut conn = pool.acquire().await.unwrap();
-    let (old, new) = (Uuid::now_v7(), Uuid::now_v7());
-    for id in [old, new] {
-        store::save(&mut conn, &key, new_archive(id, owner.id), b"hello archive")
-            .await
-            .unwrap();
-    }
-    // `old` is rewritten the way the previous release stored it.
-    let plain = zstd::encode_all(&b"holds old.stored@distinct-mail.example"[..], 1).unwrap();
-    sqlx::query("UPDATE portability_chunks SET data = $2 WHERE archive_id = $1")
-        .bind(old)
-        .bind(&plain)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(backfill::purge_unsealed_archives(&pool).await.unwrap(), 1);
-    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM portability_archives")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(left, [new]);
-    assert_eq!(backfill::purge_unsealed_archives(&pool).await.unwrap(), 0);
-}
-
-/// A new pod asked for an archive that an old pod staged unsealed answers
-/// with a clear problem before any header goes out, not a 200 with no body.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn an_unreadable_stored_export_is_refused_before_the_download_starts(pool: PgPool) {
-    let app = TestApp::new(pool.clone());
-    let root = app.admin("root").await;
-    let res = app.post("/api/v1/admin/export").token(&root).send().await;
-    res.assert_status(202);
-    let job = res.json["job_id"].as_str().unwrap().to_owned();
-    portability_support::run_jobs(&app).await;
-    let url = format!("/api/v1/exports/{job}/download");
-    app.get(&url).token(&root).send().await.assert_status(200);
-
-    // The way an old pod stored it: plain bytes.
-    sqlx::query("UPDATE portability_chunks SET data = $2 WHERE archive_id = $1 AND seq = 0")
-        .bind(job.parse::<Uuid>().unwrap())
-        .bind(b"plain zstd-ish bytes".as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    let res = app.get(&url).token(&root).send().await;
-    res.assert_status(409);
-    assert!(
-        res.json["detail"]
-            .as_str()
-            .unwrap()
-            .contains("export it again"),
-        "{}",
-        res.text()
-    );
 }

@@ -51,21 +51,19 @@ async fn bench_names_at_scale(pool: PgPool) {
     let hash = oxidocket::auth::password::hash("password123!".into())
         .await
         .unwrap();
-    let (mut ids, mut users, mut ucts, mut ubidx, mut dcts) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let (mut ids, mut ucts, mut ubidx, mut dcts) = (vec![], vec![], vec![], vec![]);
     for i in 0..USERS {
         let id = Uuid::now_v7();
         let (username, display) = (format!("user{i}"), format!("Person {i} Surname{}", i % 97));
         let sealed = name::seal(key, id, &username, &display, None);
         ids.push(id);
-        users.push(username);
         ucts.push(sealed.username.ct);
         ubidx.push(sealed.username.bidx);
         dcts.push(sealed.display_name);
     }
     sqlx::query(
-        "INSERT INTO users (id, username, username_ct, username_bidx, display_name, display_name_ct, password_hash)
-         SELECT i, i::text, c, b, '(encrypted)', d, $5 FROM unnest($1::uuid[], $2::bytea[], $3::bytea[], $4::bytea[]) AS t(i, c, b, d)",
+        "INSERT INTO users (id, username_ct, username_bidx, display_name_ct, password_hash)
+         SELECT i, c, b, d, $5 FROM unnest($1::uuid[], $2::bytea[], $3::bytea[], $4::bytea[]) AS t(i, c, b, d)",
     )
     .bind(&ids)
     .bind(&ucts)
@@ -117,9 +115,36 @@ async fn bench_names_at_scale(pool: PgPool) {
         "BENCH RSS: {before:.0} MB before the directory, {:.0} MB with it loaded (50,000 users)",
         rss_mb()
     );
+    // What a busy instance does: admins rename people, others mention them.
+    let who = app
+        .get("/api/v1/users?q=user1&limit=1")
+        .token(&root)
+        .send()
+        .await;
+    let edited = who.json["items"][0]["id"].as_str().unwrap().to_owned();
+    for round in 1..=200 {
+        if round % 50 == 0 {
+            println!(
+                "BENCH RSS after {round} edits and mentions: {:.0} MB",
+                rss_mb()
+            );
+        }
+        app.patch(&format!("/api/v1/users/{edited}"))
+            .token(&root)
+            .json(json!({ "display_name": format!("Edited {round}") }))
+            .send()
+            .await
+            .assert_status(200);
+        app.get("/api/v1/projects/BNCH/mentionable?q=user4&limit=10")
+            .token(&root)
+            .send()
+            .await
+            .assert_status(200);
+    }
+    // The worst case: the whole directory read again, over and over.
     for round in 1..=80 {
-        if round % 20 == 0 {
-            println!("BENCH RSS after {round} rescans: {:.0} MB", rss_mb());
+        if round % 40 == 0 {
+            println!("BENCH RSS after {round} full rescans: {:.0} MB", rss_mb());
         }
         app.state.directory.invalidate();
         app.get("/api/v1/users?q=zz&limit=5")
@@ -128,7 +153,6 @@ async fn bench_names_at_scale(pool: PgPool) {
             .await
             .assert_status(200);
     }
-    println!("BENCH RSS after 80 rescans: {:.0} MB", rss_mb());
     timed("GET /users?q=surname5 (admin)", async || {
         app.get("/api/v1/users?q=surname5&limit=50")
             .token(&root)
@@ -176,6 +200,57 @@ async fn bench_names_at_scale(pool: PgPool) {
         app.post("/api/v1/search/issues")
             .token(&root)
             .json(json!({ "oql": "ORDER BY assignee", "limit": 50 }))
+            .send()
+            .await
+            .assert_status(200);
+    })
+    .await;
+    // A small project next to the big one: its search must not pay for every user.
+    app.post("/api/v1/projects")
+        .token(&root)
+        .json(json!({ "key": "SMAL", "name": "Small", "visibility": "internal" }))
+        .send()
+        .await
+        .assert_status(201);
+    for n in 0..10 {
+        app.post("/api/v1/projects/SMAL/issues")
+            .token(&root)
+            .json(json!({ "summary": format!("small {n}"), "assignee_id": root.id }))
+            .send()
+            .await
+            .assert_status(201);
+    }
+    timed("OQL ORDER BY assignee, a 10-issue project", async || {
+        app.post("/api/v1/search/issues")
+            .token(&root)
+            .json(json!({ "oql": "project = SMAL ORDER BY assignee", "limit": 50 }))
+            .send()
+            .await
+            .assert_status(200);
+    })
+    .await;
+    timed("OQL a 10-issue project, ORDER BY priority", async || {
+        app.post("/api/v1/search/issues")
+            .token(&root)
+            .json(json!({ "oql": "project = SMAL ORDER BY priority", "limit": 50 }))
+            .send()
+            .await
+            .assert_status(200);
+    })
+    .await;
+    timed("OQL ORDER BY assignee, a few results", async || {
+        app.post("/api/v1/search/issues")
+            .token(&root)
+            .json(json!({ "oql": "assignee = USER4242 ORDER BY assignee", "limit": 50 }))
+            .send()
+            .await
+            .assert_status(200);
+    })
+    .await;
+    timed("OQL assignee filter only (no sort by person)", async || {
+        app.post("/api/v1/search/issues")
+            .token(&root)
+            .json(json!({ "oql": "assignee = USER4242 ORDER BY priority", "limit": 50 }))
             .send()
             .await
             .assert_status(200);

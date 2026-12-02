@@ -96,10 +96,6 @@ pub struct Activity {
     /// Users newly mentioned (by id: a name never goes into a job).
     #[serde(default)]
     pub mentioned: Vec<Uuid>,
-    /// Usernames newly mentioned (lowercase), as queued by a release before
-    /// names were encrypted. Still honoured when such a job runs; never written.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mentions: Vec<String>,
     /// The new assignee, when the assignment changed.
     #[serde(default)]
     pub assigned_to: Option<Uuid>,
@@ -119,8 +115,7 @@ pub struct Activity {
 
 impl Activity {
     fn is_empty(&self) -> bool {
-        self.mentions.is_empty()
-            && self.mentioned.is_empty()
+        self.mentioned.is_empty()
             && self.assigned_to.is_none()
             && self.fields.is_empty()
             && !self.resolved
@@ -278,7 +273,7 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
             > 0;
     let mut delivered = 0usize;
     if fresh {
-        delivered = fan_out(&mut tx, &state.events, &state.config.secret_key, &activity).await?;
+        delivered = fan_out(&mut tx, &state.events, &activity).await?;
     }
     prune(&mut tx).await?;
     tx.commit().await?;
@@ -308,26 +303,9 @@ async fn prune(conn: &mut PgConnection) -> sqlx::Result<()> {
 /// Who should hear about `a`, and why (before visibility and settings).
 async fn audience(
     conn: &mut PgConnection,
-    key: &SecretKey,
     a: &Activity,
 ) -> sqlx::Result<BTreeMap<Uuid, BTreeSet<Reason>>> {
     let mut who: BTreeMap<Uuid, BTreeSet<Reason>> = BTreeMap::new();
-    // Jobs queued by an older release name the mentioned people by username.
-    let legacy: Vec<Vec<u8>> = a
-        .mentions
-        .iter()
-        .map(|m| name::username_index(key, m).to_vec())
-        .collect();
-    if !legacy.is_empty() {
-        let ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE username_bidx = ANY($1)")
-                .bind(&legacy)
-                .fetch_all(&mut *conn)
-                .await?;
-        for id in ids {
-            who.entry(id).or_default().insert(Reason::Mentioned);
-        }
-    }
     for id in &a.mentioned {
         who.entry(*id).or_default().insert(Reason::Mentioned);
     }
@@ -366,12 +344,7 @@ async fn audience(
     Ok(who)
 }
 
-async fn fan_out(
-    conn: &mut PgConnection,
-    events: &Events,
-    key: &SecretKey,
-    a: &Activity,
-) -> ApiResult<usize> {
+async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiResult<usize> {
     let Some(project_id): Option<Uuid> =
         sqlx::query_scalar("SELECT project_id FROM issues WHERE id = $1")
             .bind(a.issue_id)
@@ -380,7 +353,7 @@ async fn fan_out(
     else {
         return Ok(0); // deleted meanwhile
     };
-    let who = audience(conn, key, a).await?;
+    let who = audience(conn, a).await?;
     if who.is_empty() {
         return Ok(0);
     }

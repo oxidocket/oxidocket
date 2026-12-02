@@ -205,17 +205,15 @@ impl TestApp {
             None,
         );
         sqlx::query(
-            "INSERT INTO users (id, username, username_ct, username_bidx, email_ct, email_bidx,
-                                display_name, display_name_ct, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                                display_name_ct, password_hash, is_admin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(id)
-        .bind(name::placeholder_username(id))
         .bind(&names.username.ct)
         .bind(&names.username.bidx)
         .bind(&stored.ct)
         .bind(&stored.bidx)
-        .bind(name::PLACEHOLDER_DISPLAY_NAME)
         .bind(&names.display_name)
         .bind(hash)
         .bind(is_admin)

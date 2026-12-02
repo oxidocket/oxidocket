@@ -68,9 +68,6 @@ fn each_personal(analysis: &mut Value, mut change: impl FnMut(&str, &str, &str) 
 /// the users of an analysis about to be stored.
 pub fn seal_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) {
     each_personal(analysis, |field, user_id, text| {
-        if text.starts_with(SEALED) {
-            return None; // sealed already (an address sealed by the previous release)
-        }
         let sealed = key.seal(&aad(archive_id, field, user_id), text.as_bytes());
         Some(format!("{SEALED}{}", STANDARD.encode(sealed)))
     });

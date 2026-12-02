@@ -96,14 +96,6 @@ fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
     aad
 }
 
-/// The ids of archives that are **not** sealed: some chunk does not start with
-/// the version byte 1 (a plain archive from before the encryption is zstd,
-/// whose first byte is never 1, but its later chunks start with any byte, one
-/// in 256 with 1). An archive is sealed only if every chunk is. The one
-/// definition, used by the purge and by the key probe.
-pub const UNSEALED_ARCHIVE_IDS: &str = "SELECT archive_id FROM portability_chunks
-      WHERE substring(data FROM 1 FOR 1) <> '\x01'::bytea";
-
 /// Open a stored chunk of `archive_id` at position `seq`.
 pub fn open_chunk(
     key: &SecretKey,
@@ -202,21 +194,6 @@ async fn chunk(db: &PgPool, key: &SecretKey, id: Uuid, seq: i32) -> sqlx::Result
         .map(|s| open_chunk(key, id, seq, &s))
         .transpose()
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))
-}
-
-/// Whether the first chunk of an archive opens. Checked before a download
-/// starts: once the headers are out, a failure can only be a broken body. An
-/// archive an older pod staged unsealed (or sealed under another key) is a
-/// 409 with what to do, not a 200 with nothing in it.
-pub async fn ensure_readable(db: &PgPool, key: &SecretKey, id: Uuid) -> ApiResult<()> {
-    match chunk(db, key, id, 0).await {
-        Ok(_) => Ok(()),
-        Err(sqlx::Error::Decode(_)) => Err(crate::error::ApiError::conflict(
-            "this archive cannot be read any more (it was stored before archives were \
-             encrypted, or under another key): export it again",
-        )),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Stream an archive chunk by chunk (downloads hold one chunk at a time).

@@ -109,8 +109,7 @@ pub fn account_key(user_id: Uuid) -> String {
     format!("user:{user_id}")
 }
 
-/// Prefix of every digest stored in `login_attempts` (the hex MAC follows). A
-/// stored value without it was written by a release that kept plaintext.
+/// Prefix of every digest stored in `login_attempts` (the hex MAC follows).
 pub const HASHED: &str = "h1:";
 
 /// MAC contexts: each kind of value has its own, so a digest of an address is
@@ -144,11 +143,6 @@ pub fn name_key(key: &SecretKey, identifier: &str) -> String {
 pub fn ip_digest(key: &SecretKey, bucket: &str) -> String {
     digest(key, IP_CONTEXT, bucket)
 }
-
-/// SQL: rows of `login_attempts` a release that kept plaintext wrote (an
-/// address, or a typed name, in the clear).
-pub const PLAINTEXT_ROWS: &str = "(ip IS NOT NULL AND ip NOT LIKE 'h1:%')
-     OR (key LIKE 'name:%' AND key NOT LIKE 'name:h1:%')";
 
 /// The address bucket an attempt is counted under: the IPv4 address itself,
 /// or the /64 network of an IPv6 address (IPv4-mapped IPv6 counts as IPv4).

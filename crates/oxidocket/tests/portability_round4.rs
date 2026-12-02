@@ -264,8 +264,8 @@ async fn the_same_administrator_matches_without_review(pool: PgPool) {
     let importer = b.admin("importer").await;
     let email = a.email_of(root.id).await.unwrap();
     sqlx::query(
-        "INSERT INTO users (id, username, display_name, is_admin, is_active)
-         VALUES ($1, 'root', 'Root', true, true)",
+        "INSERT INTO users (id, username_ct, username_bidx, display_name_ct, is_admin, is_active)
+         VALUES ($1, '\\x00', '\\x00', '\\x00', true, true)",
     )
     .bind(root.id)
     .execute(b.db())

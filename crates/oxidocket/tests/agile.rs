@@ -3444,6 +3444,8 @@ async fn hard_wip_with_a_person_named_in_the_boards_oql_still_works(pool: PgPool
     )
     .await;
     res.assert_status(409);
+    // The check used this pod's own directory (no second copy of every name).
+    assert!(app.state.directory.is_loaded());
     // Someone else is outside both filters.
     patch("HN-3", json!({ "status_id": doing }))
         .await

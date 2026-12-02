@@ -21,10 +21,8 @@ pub fn hash(token: &str) -> Vec<u8> {
 const MCP_ONLY_DOMAIN: &[u8] = b"oxidocket.mcp-only-key.v1:";
 
 /// The stored digest of a key made only for `/mcp`. It differs from
-/// [`hash`], so a release that predates MCP grants (a pod in a rolling
-/// upgrade, or after a rollback) looks the key up by `hash(raw)`, finds
-/// nothing and answers 401, instead of reading the key's scope marker as
-/// "may read the REST API".
+/// [`hash`], so such a key is never found as an ordinary key, whose scope
+/// marker would read as "may read the REST API".
 pub fn hash_mcp_only(token: &str) -> Vec<u8> {
     Sha256::new()
         .chain_update(MCP_ONLY_DOMAIN)

@@ -79,7 +79,7 @@ pub enum Param {
 }
 
 impl Param {
-    fn cast(&self) -> &'static str {
+    pub fn cast(&self) -> &'static str {
         match self {
             Self::Uuid(_) => "uuid",
             Self::UuidArray(_) => "uuid[]",
@@ -164,6 +164,41 @@ impl Sql {
         let ids = self.bind(Param::UuidArray(ids));
         let ranks = self.bind(Param::IntArray(ranks));
         self.people_ranks = Some((ids, ranks));
+    }
+
+    /// Keep the bound ranks of `wanted` people only: a search that sorts by a
+    /// person needs the ranks of the people in its results, not of everyone
+    /// (the cost would grow with the number of users, not of results).
+    pub fn restrict_ranks(&mut self, people: &Snapshot, wanted: &std::collections::HashSet<Uuid>) {
+        let Some((ids, ranks)) = &self.people_ranks else {
+            return;
+        };
+        let at = |placeholder: &str| {
+            placeholder
+                .trim_start_matches('$')
+                .split(':')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+        };
+        let (Some(ids_at), Some(ranks_at)) = (at(ids), at(ranks)) else {
+            return;
+        };
+        let all = people.display_ranks();
+        if wanted.is_empty() {
+            self.params[ids_at] = Param::UuidArray(Vec::new());
+            self.params[ranks_at] = Param::IntArray(Vec::new());
+            return;
+        }
+        let (mut keep_ids, mut keep_ranks) = (Vec::new(), Vec::new());
+        for (id, rank) in all.ids.iter().zip(&all.ranks) {
+            if wanted.contains(id) {
+                keep_ids.push(*id);
+                keep_ranks.push(*rank);
+            }
+        }
+        self.params[ids_at] = Param::UuidArray(keep_ids);
+        self.params[ranks_at] = Param::IntArray(keep_ranks);
     }
 
     /// Replace [`VISIBLE_PROJECTS`] in compiled SQL by the bound ids (an
@@ -1163,6 +1198,37 @@ fn instant_predicate(sql: &mut Sql, column: &str, op: Op, when: When) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_people_in_the_results_are_ranked() {
+        use crate::users::directory::Person;
+        let people = Snapshot::new(
+            (1..=4u128)
+                .map(|n| {
+                    Person::new(
+                        Uuid::from_u128(n),
+                        &format!("u{n}"),
+                        &format!("Person {}", 5 - n),
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        let mut sql = Sql::new(Uuid::nil());
+        sql.rank_people(Some(&people));
+        let full = people.display_ranks();
+        let wanted = std::collections::HashSet::from([Uuid::from_u128(1), Uuid::from_u128(3)]);
+        sql.restrict_ranks(&people, &wanted);
+        let (Param::UuidArray(ids), Param::IntArray(ranks)) = (&sql.params[1], &sql.params[2])
+        else {
+            panic!("ranks are bound as arrays");
+        };
+        assert_eq!(ids.len(), 2, "two people, not everyone");
+        for (id, rank) in ids.iter().zip(ranks) {
+            let at = full.ids.iter().position(|i| i == id).unwrap();
+            assert_eq!(*rank, full.ranks[at], "the rank is the one among everyone");
+        }
+    }
 
     fn ctx() -> Ctx {
         Ctx {

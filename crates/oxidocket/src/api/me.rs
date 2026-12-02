@@ -212,7 +212,7 @@ async fn update_me(
         .apply(&mut *tx, &state.config.secret_key, user.id)
         .await?;
     if changes.display_name.is_some() || changes.email.is_some() {
-        users::directory::announce_change(&mut *tx).await?;
+        users::directory::announce_users(&mut *tx, &[user.id]).await?;
     }
     audit::record(
         &mut *tx,
@@ -224,7 +224,7 @@ async fn update_me(
     )
     .await?;
     tx.commit().await?;
-    state.directory.changed();
+    state.directory.changed_users(&[user.id]);
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
@@ -923,20 +923,15 @@ pub struct SessionInfo {
 }
 
 /// The columns of [`SessionRow`].
-pub const SESSION_COLUMNS: &str = "id, created_at, last_seen_at, expires_at, user_agent, ip,
-                user_agent_ct, ip_ct";
+pub const SESSION_COLUMNS: &str = "id, created_at, last_seen_at, expires_at, user_agent_ct, ip_ct";
 
-/// A session as stored: its address and user agent sealed (`*_ct`), or, for
-/// a session an older release wrote and housekeeping has not sealed yet, in
-/// the plain `user_agent` and `ip` columns.
+/// A session as stored: its address and user agent sealed (`*_ct`).
 #[derive(Debug, sqlx::FromRow)]
 pub struct SessionRow {
     id: Uuid,
     created_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
-    user_agent: Option<String>,
-    ip: Option<String>,
     user_agent_ct: Option<Vec<u8>>,
     ip_ct: Option<Vec<u8>>,
     current: bool,
@@ -947,13 +942,12 @@ impl SessionRow {
     /// other code reads the sealed columns). A value that does not open is
     /// left out.
     pub fn open(self, key: &crate::crypto::SecretKey) -> SessionInfo {
-        let opened = |column: &crate::users::sealed::Column, ct: Option<Vec<u8>>, plain| {
+        let opened = |column: &crate::users::sealed::Column, ct: Option<Vec<u8>>| {
             ct.and_then(|ct| column.open(key, self.id, &ct).ok())
-                .or(plain)
         };
         SessionInfo {
-            user_agent: opened(&session::USER_AGENT, self.user_agent_ct, self.user_agent),
-            ip: opened(&session::IP, self.ip_ct, self.ip),
+            user_agent: opened(&session::USER_AGENT, self.user_agent_ct),
+            ip: opened(&session::IP, self.ip_ct),
             id: self.id,
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,

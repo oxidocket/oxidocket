@@ -191,20 +191,17 @@ async fn create_user(
     let stored = email.map(|e| user_email::seal(key, id, e));
     let ext = external::seal(key, id, ext_id);
     let names = name::seal(key, id, &username, &display_name, None);
-    // The plaintext columns hold placeholders (see `users::name`).
     let inserted = sqlx::query(
-        "INSERT INTO users (id, username, username_ct, username_bidx, email_ct, email_bidx,
-                            display_name, display_name_ct, auth_source,
+        "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                            display_name_ct, auth_source,
                             external_id_ct, external_id_bidx, external_provider_id, is_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
     )
     .bind(id)
-    .bind(name::placeholder_username(id))
     .bind(&names.username.ct)
     .bind(&names.username.bidx)
     .bind(stored.as_ref().map(|s| &s.ct))
     .bind(stored.as_ref().map(|s| &s.bidx))
-    .bind(name::PLACEHOLDER_DISPLAY_NAME)
     .bind(&names.display_name)
     .bind(provider.kind.as_str())
     .bind(&ext.stored.ct)
@@ -217,7 +214,7 @@ async fn create_user(
     if inserted == 0 {
         return Ok(None);
     }
-    directory::announce_change(&mut **tx).await?;
+    directory::announce_users(&mut **tx, &[id]).await?;
     audit::record(
         &mut **tx,
         Entry {
@@ -281,9 +278,7 @@ async fn sync_attributes(
     }
     sqlx::query(
         "UPDATE users SET display_name_ct = COALESCE($2, display_name_ct),
-                display_name = CASE WHEN $2::bytea IS NOT NULL THEN $6 ELSE display_name END,
                 email_ct = COALESCE($3, email_ct), email_bidx = COALESCE($4, email_bidx),
-                email = CASE WHEN $3::bytea IS NOT NULL THEN NULL ELSE email END,
                 is_admin = COALESCE($5, is_admin), updated_at = now()
           WHERE id = $1",
     )
@@ -292,10 +287,9 @@ async fn sync_attributes(
     .bind(email.as_ref().map(|s| &s.ct))
     .bind(email.as_ref().map(|s| &s.bidx))
     .bind(admin_change)
-    .bind(name::PLACEHOLDER_DISPLAY_NAME)
     .execute(&mut **tx)
     .await?;
-    directory::announce_change(&mut **tx).await?;
+    directory::announce_users(&mut **tx, &[user.id]).await?;
     if let Some(is_admin) = admin_change {
         audit::record(
             &mut **tx,

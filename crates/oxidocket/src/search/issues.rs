@@ -168,6 +168,11 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         });
     }
     let visible = sql.visible(scope.projects.clone());
+    if plan.needs_people
+        && let Some(people) = ctx.people.as_deref()
+    {
+        rank_results(&mut tx, &scope, &plan, &visible, &mut sql, people).await?;
+    }
     let text = scope.sql(&statement(
         &plan,
         &visible,
@@ -345,6 +350,52 @@ pub fn statement(
           ORDER BY {order}
           LIMIT {limit}"
     )
+}
+
+/// Bind the display-name ranks of the people in the results of a search that
+/// sorts by a person, and of nobody else, so the cost follows the results and
+/// not the number of users. No ranks are sent while the results are looked at.
+async fn rank_results(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &guard::Scope,
+    plan: &Plan,
+    visible: &str,
+    sql: &mut Sql,
+    people: &crate::users::directory::Snapshot,
+) -> SearchResult<()> {
+    sql.restrict_ranks(people, &std::collections::HashSet::new());
+    let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    let from = from_clause(&filter);
+    let filter = guard::visible_first(visible, &format!("({filter})"), scope.restricted);
+    let text = scope.sql(&format!(
+        "SELECT DISTINCT i.assignee_id, i.reporter_id {from} WHERE {filter}{}",
+        mention_all(&sql.params)
+    ));
+    let pairs: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(guard::db_error)?;
+    let wanted = pairs
+        .iter()
+        .flat_map(|r| [r.get::<Option<Uuid>, _>(0), r.get::<Option<Uuid>, _>(1)])
+        .flatten()
+        .collect();
+    sql.restrict_ranks(people, &wanted);
+    Ok(())
+}
+
+/// ` AND (true OR $n::type IS NULL)` for every bound parameter, so a statement
+/// that does not use some of them still gives each its type (an unused one
+/// would be taken for text, and its binary value refused).
+fn mention_all(params: &[Param]) -> String {
+    use std::fmt::Write;
+    params
+        .iter()
+        .enumerate()
+        .fold(String::new(), |mut out, (n, p)| {
+            let _ = write!(out, " AND (true OR ${}::{} IS NULL)", n + 1, p.cast());
+            out
+        })
 }
 
 /// Whether an order part sorts by a person (see `Sql::rank_people`).

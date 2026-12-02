@@ -76,15 +76,8 @@ pub enum Bootstrap {
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub public_url: String,
-    /// Users whose email address is still stored as plaintext (zero once the
-    /// backfill that runs after the migrations has finished).
-    pub plaintext_emails: i64,
     /// Users whose encrypted address does not open with this instance's key.
     pub unreadable_emails: i64,
-    /// Rows that still hold a name, a session's address or a user agent in the
-    /// clear (an older release wrote them; the housekeeping seals them within
-    /// a minute, so more than zero for long means it cannot).
-    pub plaintext_personal: i64,
     /// Users whose encrypted names do not open with this instance's key.
     pub unreadable_names: i64,
     pub trusted_proxy_hops: usize,
@@ -183,24 +176,13 @@ fn personal_data_encryption(f: &Facts) -> Check {
             ),
             CONFIG_DOCS,
         )
-    } else if f.plaintext_personal == 0 {
+    } else {
         check(
             "personal_data_encryption",
             Status::Ok,
             "Names and sessions encrypted",
             "Usernames, display names, avatar URLs and the address and user agent of every session are encrypted by the application.",
             CONFIG_DOCS,
-        )
-    } else {
-        check(
-            "personal_data_encryption",
-            Status::Warn,
-            "Some personal data is still stored unencrypted",
-            format!(
-                "{} row(s) (names, or the address or user agent of a session) were written in the clear by an older release. The housekeeping seals them every minute; if this stays, check the logs for a username that two accounts claim (`oxidocket migrate` reports it).",
-                f.plaintext_personal
-            ),
-            UPGRADE_DOCS,
         )
     }
 }
@@ -217,7 +199,7 @@ fn email_encryption(f: &Facts) -> Check {
             ),
             CONFIG_DOCS,
         )
-    } else if f.plaintext_emails == 0 {
+    } else {
         check(
             "email_encryption",
             Status::Ok,
@@ -225,10 +207,6 @@ fn email_encryption(f: &Facts) -> Check {
             "Email addresses are encrypted by the application with OXIDOCKET_SECRET_KEY. Back the key up with the database: without it they cannot be read.",
             CONFIG_DOCS,
         )
-    } else {
-        check("email_encryption", Status::Fail, "Email addresses stored unencrypted",
-            format!("{} email address(es) are still stored as plaintext, so they are invisible to the application. The encryption step runs after the migrations: run `oxidocket migrate` (with OXIDOCKET_SECRET_KEY set).", f.plaintext_emails), UPGRADE_DOCS)
-            .snippet("oxidocket migrate")
     }
 }
 
@@ -493,9 +471,7 @@ mod tests {
     fn healthy() -> Facts {
         Facts {
             public_url: "https://pm.example.com".into(),
-            plaintext_emails: 0,
             unreadable_emails: 0,
-            plaintext_personal: 0,
             unreadable_names: 0,
             trusted_proxy_hops: 1,
             forwarded_for_seen: true,
@@ -586,17 +562,6 @@ mod tests {
                 .starts_with("OXIDOCKET_PUBLIC_URL=https://")
         );
 
-        f.plaintext_emails = 3;
-        assert_eq!(
-            seen(&f, "email_encryption"),
-            bad(Fail, "Email addresses stored unencrypted", None)
-        );
-        assert!(
-            get(&f, "email_encryption")
-                .hint
-                .contains("oxidocket migrate")
-        );
-        f.plaintext_emails = 0;
         f.unreadable_emails = 2;
         assert_eq!(
             seen(&f, "email_encryption"),

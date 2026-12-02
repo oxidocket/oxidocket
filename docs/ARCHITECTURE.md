@@ -136,7 +136,10 @@ its row) and found through a blind index where it must be (`users::name`,
 `ILIKE` such a value in SQL, and never log it. Read a person as a `UserRef`
 through `users::user_ref` (select the `*_ct` columns with `user_ref_columns!`;
 the key comes from `state.config.secret_key`); match or order by name through
-the per-pod directory (`state.people()`, `users::directory`); record people in
+the per-pod directory (`state.people()`, `users::directory`; a write that changes
+names announces the users it touched with `directory::announce_users` in its
+transaction and calls `state.directory.changed_users` after commit, so pods
+update those entries instead of rescanning); record people in
 audit entries, jobs and history by id, or seal the value (`audit::seal_fields`,
 `sealed_json`). Every text/jsonb/bytea column is classified in `src/pii.rs`, and
 a test fails for an unclassified one.

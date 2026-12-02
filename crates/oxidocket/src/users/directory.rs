@@ -34,7 +34,7 @@
 //! pass) used to sort differently; the order is now the same everywhere.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -81,6 +81,26 @@ pub const EVENT_FLOOR: Duration = Duration::ZERO;
 /// Call it in the transaction of the change: it is delivered on commit.
 pub async fn announce_change<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<()> {
     events::notify(db, &[Event::new(TOPIC, CHANGED, serde_json::json!({}))]).await
+}
+
+/// The most users one announcement names (a notification is limited to 8 kB).
+const MAX_NAMED: usize = 100;
+
+/// [`announce_change`] for these users only: other pods update just their
+/// entries instead of reading everyone again.
+pub async fn announce_users<'e>(db: impl PgExecutor<'e>, ids: &[Uuid]) -> sqlx::Result<()> {
+    if ids.is_empty() || ids.len() > MAX_NAMED {
+        return announce_change(db).await;
+    }
+    events::notify(
+        db,
+        &[Event::new(
+            TOPIC,
+            CHANGED,
+            serde_json::json!({ "ids": ids }),
+        )],
+    )
+    .await
 }
 
 /// [`announce_change`] under the name it had when only addresses were
@@ -155,14 +175,27 @@ impl Person {
 }
 
 /// `lower` then `raw`, in one string that compares the way the pair does.
+/// Names that differ only in case order lower case first, as ICU does
+/// (`alice, Alice`): the as-written name is compared with its case swapped.
 fn display_key(lower: &str, raw: &str) -> String {
-    format!("{lower}\u{1}{raw}")
+    let swapped: String = raw
+        .chars()
+        .flat_map(|c| {
+            if c.is_uppercase() {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                c.to_uppercase().collect::<Vec<_>>()
+            }
+        })
+        .collect();
+    format!("{lower}\u{1}{swapped}")
 }
 
 /// Everyone, decrypted, in `(lower(username), id)` order.
 #[derive(Debug)]
 pub struct Snapshot {
-    people: Vec<Person>,
+    /// Shared, so a change to a few users copies pointers, not names.
+    people: Vec<Arc<Person>>,
     /// The ids of `people`, in the same order.
     ids: Vec<Uuid>,
     index: HashMap<Uuid, usize>,
@@ -201,7 +234,11 @@ impl Ranks {
 }
 
 impl Snapshot {
-    pub fn new(mut people: Vec<Person>) -> Self {
+    pub fn new(people: Vec<Person>) -> Self {
+        Self::from_shared(people.into_iter().map(Arc::new).collect())
+    }
+
+    fn from_shared(mut people: Vec<Arc<Person>>) -> Self {
         people.sort_by(|a, b| (&a.username_lower, a.id).cmp(&(&b.username_lower, b.id)));
         let index = people.iter().enumerate().map(|(n, p)| (p.id, n)).collect();
         let ids = people.iter().map(|p| p.id).collect();
@@ -212,6 +249,21 @@ impl Snapshot {
             ranks: OnceLock::new(),
             by_display: OnceLock::new(),
         }
+    }
+
+    /// This snapshot with `changed` people added or replaced and `gone`
+    /// removed: the other entries are shared, not copied.
+    #[must_use]
+    pub fn with_changes(&self, changed: Vec<Person>, gone: &HashSet<Uuid>) -> Self {
+        let replaced: HashSet<Uuid> = changed.iter().map(|p| p.id).collect();
+        let mut people: Vec<Arc<Person>> = self
+            .people
+            .iter()
+            .filter(|p| !gone.contains(&p.id) && !replaced.contains(&p.id))
+            .cloned()
+            .collect();
+        people.extend(changed.into_iter().map(Arc::new));
+        Self::from_shared(people)
     }
 
     pub fn len(&self) -> usize {
@@ -228,11 +280,11 @@ impl Snapshot {
     }
 
     pub fn get(&self, id: Uuid) -> Option<&Person> {
-        self.index.get(&id).map(|&n| &self.people[n])
+        self.index.get(&id).map(|&n| &*self.people[n])
     }
 
     /// Everyone, in `(lower(username), id)` order.
-    pub fn people(&self) -> &[Person] {
+    pub fn people(&self) -> &[Arc<Person>] {
         &self.people
     }
 
@@ -302,7 +354,7 @@ impl Snapshot {
     /// listed where no name was typed (the `@` autocomplete, project members).
     pub fn ids_by_display_name(&self) -> &[Uuid] {
         self.by_display.get_or_init(|| {
-            let mut order: Vec<&Person> = self.people.iter().collect();
+            let mut order: Vec<&Person> = self.people.iter().map(|p| &**p).collect();
             order.sort_by(|a, b| (&a.display_lower, a.id).cmp(&(&b.display_lower, b.id)));
             order.into_iter().map(|p| p.id).collect()
         })
@@ -319,6 +371,7 @@ impl Snapshot {
         let mut hits: Vec<&Person> = self
             .people
             .iter()
+            .map(|p| &**p)
             .filter(|p| p.username_lower.contains(&wanted) || p.display_lower.contains(&wanted))
             .collect();
         hits.sort_by(|a, b| {
@@ -381,14 +434,23 @@ impl Snapshot {
 }
 
 /// Read everyone, decrypted. Rows that do not open are skipped and reported
-/// once, by count and a few ids; users whose names are not sealed yet (an older
-/// pod created them, housekeeping has not caught up) are not listed.
+/// once, by count and a few ids.
 async fn load<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapshot> {
+    Ok(Snapshot::new(read(db, key, None).await?))
+}
+
+/// The people among `only` (everyone when `None`), decrypted.
+async fn read<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    only: Option<&[Uuid]>,
+) -> ApiResult<Vec<Person>> {
     let mut rows =
         sqlx::query_as::<_, (Uuid, Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool, bool, String)>(
             "SELECT id, username_ct, display_name_ct, email_ct, is_active, is_admin, auth_source
-           FROM users WHERE username_ct IS NOT NULL",
+           FROM users WHERE $1::uuid[] IS NULL OR id = ANY($1)",
         )
+        .bind(only)
         .fetch(db);
     let mut people = Vec::new();
     let mut unreadable = Vec::new();
@@ -418,7 +480,7 @@ async fn load<'e>(db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<Snapsho
             "stored user names or emails do not open; skipped in search and sorting"
         );
     }
-    Ok(Snapshot::new(people))
+    Ok(people)
 }
 
 /// Read everyone, decrypted, through `db` (no cache: see [`UserDirectory`]).
@@ -472,8 +534,7 @@ impl People<'_> {
 }
 
 /// Ids of users whose stored names do not open (wrong or changed
-/// `OXIDOCKET_SECRET_KEY`, damaged row). Users whose names are not sealed yet
-/// are not counted: the doctor reports those as plaintext.
+/// `OXIDOCKET_SECRET_KEY`, damaged row).
 pub async fn unreadable_name_ids<'e>(
     db: impl PgExecutor<'e>,
     key: &SecretKey,
@@ -492,21 +553,61 @@ pub async fn unreadable_name_ids<'e>(
     Ok(bad)
 }
 
+/// Each pod's directory, by database and key, for code that runs without the
+/// application state (the hard-WIP guard).
+static SHARED: Mutex<Vec<(String, std::sync::Weak<UserDirectory>)>> = Mutex::new(Vec::new());
+
+fn scope(database: &str, key: &SecretKey) -> String {
+    format!(
+        "{database}:{}",
+        hex::encode(key.mac("directory.shared.v1", b""))
+    )
+}
+
+/// Make `directory` the one [`shared`] finds for this database and key.
+pub fn register(database: &str, key: &SecretKey, directory: &Arc<UserDirectory>) {
+    let scope = scope(database, key);
+    if let Ok(mut all) = SHARED.lock() {
+        all.retain(|(s, d)| *s != scope && d.strong_count() > 0);
+        all.push((scope, Arc::downgrade(directory)));
+    }
+}
+
+/// The directory registered for this database and key, if it is still alive.
+pub fn shared(database: &str, key: &SecretKey) -> Option<Arc<UserDirectory>> {
+    let scope = scope(database, key);
+    let all = SHARED.lock().ok()?;
+    all.iter()
+        .find(|(s, _)| *s == scope)
+        .and_then(|(_, d)| d.upgrade())
+}
+
 struct Loaded {
     at: Instant,
     snapshot: Arc<Snapshot>,
 }
 
+/// Users announced as changed whose entries have not been re-read yet.
+#[derive(Default)]
+struct Pending {
+    ids: HashSet<Uuid>,
+}
+
+/// More named users than this are cheaper to read again as a whole.
+const DELTA_MAX: usize = 500;
+
 /// The per-pod, hard-bounded cache of the [`Snapshot`].
 pub struct UserDirectory {
     cached: RwLock<Option<Loaded>>,
+    pending: Mutex<Pending>,
     events: Mutex<tokio::sync::broadcast::Receiver<Event>>,
-    /// Bumped whenever an invalidation is seen, so a scan that raced one is
-    /// not stored.
+    /// Bumped whenever a whole-directory invalidation is seen, so a scan that
+    /// raced one is not stored.
     epoch: AtomicU64,
     max_age: Duration,
-    /// One scan at a time: searches that arrive while it runs wait for it
-    /// instead of each decrypting every user (a stampede on a cold cache).
+    /// One scan or refresh at a time: searches that arrive while it runs wait
+    /// for it instead of each decrypting every user (a stampede on a cold
+    /// cache), so at most one copy is ever being built per pod.
     loading: tokio::sync::Mutex<()>,
 }
 
@@ -522,6 +623,7 @@ impl UserDirectory {
     pub fn with_max_age(events: &Events, max_age: Duration) -> Self {
         Self {
             cached: RwLock::new(None),
+            pending: Mutex::new(Pending::default()),
             events: Mutex::new(events.subscribe_topics([TOPIC])),
             epoch: AtomicU64::new(0),
             max_age,
@@ -535,13 +637,22 @@ impl UserDirectory {
         if let Ok(mut cached) = self.cached.write() {
             *cached = None;
         }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.ids.clear();
+        }
     }
 
-    /// A name or an address changed through this pod and was committed: drop
-    /// the cached directory now, so the next search or list sees it (other
-    /// pods hear the announcement; see [`announce_change`]).
+    /// Everyone may have changed (an import, a backfill) and it was committed:
+    /// drop the cached directory now.
     pub fn changed(&self) {
         self.invalidate_for_event(Duration::ZERO);
+    }
+
+    /// These users changed through this pod and it was committed: their
+    /// entries are read again by the next search or list (other pods hear the
+    /// announcement; see [`announce_users`]).
+    pub fn changed_users(&self, ids: &[Uuid]) {
+        self.note(ids.iter().copied());
     }
 
     /// Whether a directory is currently held (for tests).
@@ -549,9 +660,26 @@ impl UserDirectory {
         self.cached.read().is_ok_and(|c| c.is_some())
     }
 
-    /// An event said something changed. A large directory held for less than
-    /// [`LARGE_MIN_AGE`] is kept (and its scan epoch not bumped, so the scan
-    /// that built it stays valid).
+    /// Entries to read again. With no directory held there is nothing to
+    /// update; with too many it is cheaper to start over.
+    fn note(&self, ids: impl Iterator<Item = Uuid>) {
+        // A scan that is running may have missed it: it must not be stored.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if !self.is_loaded() {
+            return;
+        }
+        let too_many = self.pending.lock().is_ok_and(|mut pending| {
+            pending.ids.extend(ids);
+            pending.ids.len() > DELTA_MAX
+        });
+        if too_many {
+            self.invalidate();
+        }
+    }
+
+    /// An event said everything may have changed. A large directory held for
+    /// less than [`LARGE_MIN_AGE`] is kept (and its scan epoch not bumped, so
+    /// the scan that built it stays valid).
     fn invalidate_for_event(&self, floor: Duration) {
         let keep = self.cached.read().is_ok_and(|c| {
             c.as_ref().is_some_and(|l| {
@@ -568,25 +696,35 @@ impl UserDirectory {
         }
     }
 
-    /// Drain pending events; drop the cache if any says a name or address changed.
+    /// Drain pending events: a change that names users marks just those, any
+    /// other drops the cache.
     fn apply_events(&self) {
         let Ok(mut rx) = self.events.lock() else {
             return self.invalidate();
         };
-        let mut stale = false;
+        let mut everyone = false;
+        let mut named: Vec<Uuid> = Vec::new();
         loop {
             match rx.try_recv() {
                 Ok(ev) => {
-                    stale |= ev.topic == TOPIC && (ev.kind == CHANGED || ev.kind == EMAIL_CHANGED);
+                    if ev.topic == TOPIC && (ev.kind == CHANGED || ev.kind == EMAIL_CHANGED) {
+                        match ev.data.get("ids").and_then(|v| v.as_array()) {
+                            Some(ids) if ev.kind == CHANGED => named.extend(
+                                ids.iter().filter_map(|v| v.as_str()?.parse::<Uuid>().ok()),
+                            ),
+                            _ => everyone = true,
+                        }
+                    }
                 }
-                Err(TryRecvError::Lagged(_)) => stale = true,
+                Err(TryRecvError::Lagged(_)) => everyone = true,
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
         drop(rx);
-        if stale {
-            // Another pod's change.
+        if everyone {
             self.invalidate_for_event(EVENT_FLOOR);
+        } else if !named.is_empty() {
+            self.note(named.into_iter());
         }
     }
 
@@ -602,18 +740,37 @@ impl UserDirectory {
                 at: Instant::now(),
                 snapshot: Arc::clone(snapshot),
             });
+            // Whatever was announced before the scan began is in it.
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.ids.clear();
+            }
         }
     }
 
-    fn fresh(&self) -> Option<Arc<Snapshot>> {
+    /// The held directory when it is within its age bound, with the users
+    /// whose entries are out of date.
+    fn held(&self) -> Option<(Arc<Snapshot>, Vec<Uuid>)> {
         self.apply_events();
         let cached = self.cached.read().ok()?;
         let loaded = cached.as_ref()?;
-        (loaded.at.elapsed() < self.max_age).then(|| Arc::clone(&loaded.snapshot))
+        if loaded.at.elapsed() >= self.max_age {
+            return None;
+        }
+        let stale = self
+            .pending
+            .lock()
+            .map(|p| p.ids.iter().copied().collect())
+            .unwrap_or_default();
+        Some((Arc::clone(&loaded.snapshot), stale))
     }
 
-    /// The directory: from the cache when it is fresh, else from a scan that
-    /// refreshes it.
+    fn fresh(&self) -> Option<Arc<Snapshot>> {
+        self.held()
+            .and_then(|(snapshot, stale)| stale.is_empty().then_some(snapshot))
+    }
+
+    /// The directory: from the cache when it is fresh, else with the changed
+    /// users read again, else from a scan that refreshes it.
     pub async fn snapshot<'e>(
         &self,
         db: impl PgExecutor<'e>,
@@ -623,13 +780,43 @@ impl UserDirectory {
             return Ok(snapshot);
         }
         let _one_scan = self.loading.lock().await;
-        if let Some(snapshot) = self.fresh() {
-            return Ok(snapshot);
+        if let Some((base, stale)) = self.held() {
+            if stale.is_empty() {
+                return Ok(base);
+            }
+            return self.refresh(db, key, base, stale).await;
         }
         let epoch = self.epoch.load(Ordering::SeqCst);
         let snapshot = Arc::new(load(db, key).await?);
         self.keep(epoch, &snapshot);
         Ok(snapshot)
+    }
+
+    /// Read `stale` again and replace just those entries. The directory keeps
+    /// its age, so the full scan every [`MAX_AGE`] still happens.
+    async fn refresh<'e>(
+        &self,
+        db: impl PgExecutor<'e>,
+        key: &SecretKey,
+        base: Arc<Snapshot>,
+        stale: Vec<Uuid>,
+    ) -> ApiResult<Arc<Snapshot>> {
+        let people = read(db, key, Some(&stale)).await?;
+        let gone: HashSet<Uuid> = stale.iter().copied().collect();
+        let next = Arc::new(base.with_changes(people, &gone));
+        if let Ok(mut cached) = self.cached.write()
+            && let Some(loaded) = cached.as_mut()
+            && Arc::ptr_eq(&loaded.snapshot, &base)
+        {
+            loaded.snapshot = Arc::clone(&next);
+            // Users announced while reading stay pending.
+            if let Ok(mut pending) = self.pending.lock() {
+                for id in &stale {
+                    pending.ids.remove(id);
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// [`ids_matching_email`] from the cache when it is fresh, else from a
@@ -738,8 +925,8 @@ mod tests {
         assert_eq!((rank(1), rank(4)), (2, 2), "equal names, equal rank");
         assert_eq!((rank(2), rank(3)), (4, 6));
         // A key finds its place again after people come and go.
-        assert_eq!(r.key_of(4).unwrap(), "bob büchner\u{1}Bob Büchner");
-        assert_eq!(r.rank_for("bob büchner\u{1}Bob Büchner"), 4);
+        assert_eq!(r.key_of(4).unwrap(), "bob büchner\u{1}bOB bÜCHNER");
+        assert_eq!(r.rank_for("bob büchner\u{1}bOB bÜCHNER"), 4);
         assert_eq!(r.rank_for("bz"), 5, "between two names: an odd rank");
         assert_eq!(r.rank_for("a"), 1);
         assert_eq!(r.rank_for("zzz"), 7);
@@ -811,5 +998,73 @@ mod tests {
             .unwrap();
         events.deliver_local(Event::new(TOPIC, CHANGED, serde_json::json!({})));
         assert!(dir.fresh().is_none());
+    }
+
+    #[test]
+    fn a_change_that_names_users_marks_only_them_and_shares_the_rest() {
+        let events = Events::default();
+        let dir = UserDirectory::new(&events);
+        let base = Arc::new(mixed());
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &base);
+        events.deliver_local(Event::new(
+            TOPIC,
+            CHANGED,
+            serde_json::json!({ "ids": [Uuid::from_u128(2)] }),
+        ));
+        let (held, stale) = dir.held().expect("still held");
+        assert!(Arc::ptr_eq(&held, &base));
+        assert_eq!(stale, [Uuid::from_u128(2)]);
+        assert!(dir.fresh().is_none(), "needs its entry read again");
+        // One replaced, one removed, one added; the others are the same entries.
+        let next = base.with_changes(
+            vec![
+                Person::new(Uuid::from_u128(2), "bobby", "Bobby", None),
+                Person::new(Uuid::from_u128(9), "zed", "Zed", None),
+            ],
+            &HashSet::from([Uuid::from_u128(4)]),
+        );
+        assert_eq!(next.len(), 4);
+        assert_eq!(
+            next.get(Uuid::from_u128(2)).unwrap().display_name(),
+            "Bobby"
+        );
+        assert!(next.get(Uuid::from_u128(4)).is_none());
+        assert_eq!(
+            next.ids_by_username(),
+            [1, 2, 3, 9].map(Uuid::from_u128),
+            "ordered again"
+        );
+        let (before, after) = (
+            &base.people()[base.position(Uuid::from_u128(1)).unwrap()],
+            &next.people()[next.position(Uuid::from_u128(1)).unwrap()],
+        );
+        assert!(Arc::ptr_eq(before, after), "unchanged entries are shared");
+        // Too many named users: start over.
+        let many: Vec<Uuid> = (0..=DELTA_MAX)
+            .map(|n| Uuid::from_u128(n as u128 + 100))
+            .collect();
+        dir.changed_users(&many);
+        assert!(dir.held().is_none(), "dropped");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_order_lower_case_first() {
+        let s = Snapshot::new(vec![
+            Person::new(Uuid::from_u128(1), "x", "Alice", None),
+            Person::new(Uuid::from_u128(2), "y", "alice", None),
+            Person::new(Uuid::from_u128(3), "z", "ALICE", None),
+        ]);
+        let r = s.display_ranks();
+        let rank = |id: u128| {
+            r.ranks[r
+                .ids
+                .iter()
+                .position(|i| *i == Uuid::from_u128(id))
+                .unwrap()]
+        };
+        assert!(
+            rank(2) < rank(1) && rank(1) < rank(3),
+            "alice, Alice, ALICE"
+        );
     }
 }

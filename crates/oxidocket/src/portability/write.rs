@@ -1082,23 +1082,20 @@ async fn insert_user(
         .map(|e| crate::users::external::seal(key, id, e));
     let names =
         crate::users::name::seal(key, id, username, &u.display_name, u.avatar_url.as_deref());
-    // The plaintext columns hold placeholders (see `users::name`).
     sqlx::query(
-        "INSERT INTO users (id, username, username_ct, username_bidx, email_ct, email_bidx,
-                            display_name, display_name_ct, avatar_url_ct,
+        "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                            display_name_ct, avatar_url_ct,
                             password_hash, auth_source,
                             external_id_ct, external_id_bidx, external_provider_id,
                             is_admin, is_active, preferences, created_at, updated_at, last_login_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                 COALESCE($18, now()), COALESCE($19, now()), $20)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 COALESCE($16, now()), COALESCE($17, now()), $18)",
     )
     .bind(id)
-    .bind(crate::users::name::placeholder_username(id))
     .bind(&names.username.ct)
     .bind(&names.username.bidx)
     .bind(email.as_ref().map(|s| &s.ct))
     .bind(email.as_ref().map(|s| &s.bidx))
-    .bind(crate::users::name::PLACEHOLDER_DISPLAY_NAME)
     .bind(&names.display_name)
     .bind(&names.avatar_url)
     .bind(account.and_then(|a| a.password_hash.as_ref()))

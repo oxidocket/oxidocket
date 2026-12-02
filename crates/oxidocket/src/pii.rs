@@ -14,17 +14,12 @@ pub enum Class {
     /// of random secrets, organisation data such as project names).
     NotPii,
     /// Personal data, sealed by the application (`crypto::SecretKey::seal`,
-    /// bound to its row); or a column of a previous release that now holds a
-    /// placeholder or NULL until the contract step drops it.
+    /// bound to its row).
     Sealed,
     /// A keyed blind index (`SecretKey::mac`) of a sealed value.
     BlindIndex,
     /// Only a keyed or unkeyed one-way hash is stored.
     Hashed,
-    /// A column of the previous release that holds a placeholder or NULL until
-    /// the contract release drops it: whatever an older pod writes there is
-    /// sealed (or purged) by the housekeeping within a minute.
-    LegacyPlaintext,
     /// A document whose structure is not personal but whose members can be:
     /// each such member is sealed inside it (`sealed_json`) or kept as an id.
     Mixed,
@@ -111,8 +106,6 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("saved_filters", "oql", Class::FreeTextPending),
     ("saved_filters", "visibility", Class::NotPii),
     ("sessions", "token_hash", Class::Hashed),
-    ("sessions", "user_agent", Class::LegacyPlaintext),
-    ("sessions", "ip", Class::LegacyPlaintext),
     ("sessions", "ip_ct", Class::Sealed),
     ("sessions", "user_agent_ct", Class::Sealed),
     ("sessions", "proves_password", Class::Hashed),
@@ -125,13 +118,8 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("statuses", "name", Class::NotPii),
     ("statuses", "category", Class::NotPii),
     ("statuses", "color", Class::NotPii),
-    ("users", "username", Class::LegacyPlaintext),
-    ("users", "email", Class::LegacyPlaintext),
-    ("users", "display_name", Class::LegacyPlaintext),
     ("users", "password_hash", Class::Hashed),
     ("users", "auth_source", Class::NotPii),
-    ("users", "external_id", Class::LegacyPlaintext),
-    ("users", "avatar_url", Class::LegacyPlaintext),
     ("users", "preferences", Class::NotPii),
     ("users", "email_ct", Class::Sealed),
     ("users", "email_bidx", Class::BlindIndex),

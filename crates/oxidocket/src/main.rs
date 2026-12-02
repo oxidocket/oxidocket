@@ -103,11 +103,6 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
         db::verify_key(&pool, &config.secret_key).await?;
-        // Old pods may still be writing: clean up even without migrations.
-        // Not fatal: the hourly housekeeping retries.
-        if let Err(e) = bootstrap::housekeeping_once(&pool, &config.secret_key).await {
-            tracing::warn!(error = %e, "cleaning rollout leftovers failed");
-        }
     } else {
         db::prepare(&pool, &config.secret_key).await?;
     }
@@ -139,11 +134,8 @@ async fn serve() -> anyhow::Result<()> {
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
         db::verify_key(&pool, &config.secret_key).await?;
-        // Old pods may still be writing: the housekeeping that starts below
-        // cleans up what they left (its first tick is at start), so a long
-        // history does not delay readiness.
     } else {
-        db::prepare_to_serve(&pool, &config.secret_key).await?;
+        db::prepare(&pool, &config.secret_key).await?;
     }
     if let Some(pw) = &config.bootstrap_admin_password {
         bootstrap::ensure_admin(&pool, &config.secret_key, pw)
@@ -160,7 +152,7 @@ async fn serve() -> anyhow::Result<()> {
     let state = AppState::new(pool.clone(), config);
     state.events.spawn_listener(pool.clone());
     let workers = jobs::spawn_workers(&state, worker_count);
-    bootstrap::spawn_housekeeping(pool, state.config.secret_key.clone());
+    bootstrap::spawn_housekeeping(pool);
     metrics::spawn_server(&state)
         .await
         .context("starting metrics listener")?;

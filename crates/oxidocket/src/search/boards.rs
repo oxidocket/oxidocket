@@ -159,16 +159,11 @@ pub async fn matching(
     .map_err(on_field)
 }
 
-/// How long a hard-WIP check keeps the directory it read (see
-/// [`wip_people`]).
-const WIP_PEOPLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
-type WipPeople = Option<(String, std::time::Instant, std::sync::Arc<Snapshot>)>;
-static WIP_PEOPLE: std::sync::Mutex<WipPeople> = std::sync::Mutex::new(None);
-
-/// The directory of names for a hard-WIP check, read through the checking
-/// connection and shared for [`WIP_PEOPLE_TTL`], so a busy project does not
-/// decrypt every user on every change. Scoped to this database and key.
+/// The directory of names for a hard-WIP check: this pod's own (shared with
+/// searches and lists, so no second copy is held and a busy project does not
+/// decrypt every user on every change). The hook has no state at hand, so it
+/// finds the directory registered for this database and key; without one (a
+/// bare connection) it reads the names once for this check.
 async fn wip_people(
     conn: &mut PgConnection,
     secret: &SecretKey,
@@ -176,22 +171,12 @@ async fn wip_people(
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&mut *conn)
         .await?;
-    let scope = format!(
-        "{database}:{}",
-        hex::encode(secret.mac("wip-people.v1", b""))
-    );
-    if let Ok(held) = WIP_PEOPLE.lock()
-        && let Some((held_scope, at, snapshot)) = held.as_ref()
-        && *held_scope == scope
-        && at.elapsed() < WIP_PEOPLE_TTL
-    {
-        return Ok(snapshot.clone());
+    if let Some(shared) = crate::users::directory::shared(&database, secret) {
+        return shared.snapshot(&mut *conn, secret).await;
     }
-    let snapshot = std::sync::Arc::new(crate::users::directory::load_snapshot(conn, secret).await?);
-    if let Ok(mut held) = WIP_PEOPLE.lock() {
-        *held = Some((scope, std::time::Instant::now(), snapshot.clone()));
-    }
-    Ok(snapshot)
+    Ok(std::sync::Arc::new(
+        crate::users::directory::load_snapshot(conn, secret).await?,
+    ))
 }
 
 /// The board's issues for WIP limits: `project_id`'s issues in `scope`

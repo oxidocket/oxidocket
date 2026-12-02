@@ -210,7 +210,7 @@ async fn list_users(
     let wanted_ids: Option<std::collections::HashSet<&Uuid>> =
         f.matches.as_ref().map(|m| m.iter().collect());
     let wanted = usize::try_from(page.limit()).unwrap_or(usize::MAX) + 1;
-    let (mut total, mut candidates) = (0_i64, Vec::with_capacity(wanted));
+    let (mut total, mut candidates) = (0_i64, Vec::new());
     for (n, p) in snapshot.people().iter().enumerate() {
         let passes = wanted_ids.as_ref().is_none_or(|m| m.contains(&p.id))
             && f.is_active.is_none_or(|v| v == p.is_active)
@@ -224,28 +224,37 @@ async fn list_users(
             };
         if passes {
             total += 1;
-            if n >= position && candidates.len() < wanted {
+            if n >= position {
                 candidates.push(p.id);
             }
         }
     }
     // The database re-checks the filters on the page (the directory may be a
     // minute behind a change) and returns the rows in the directory's order.
+    // Candidates it drops are made up from the next ones, so a stale directory
+    // never ends a listing early.
     let rechecked = FilterArgs { matches: None, ..f };
-    let rows: Vec<users::UserRow> = bind_filter!(
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {} FROM users JOIN unnest($9::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = users.id
-              WHERE {filter}
-              ORDER BY o.ord
-              LIMIT $10",
-            user_columns!().replace("id,", "users.id,")
-        ))),
-        rechecked
-    )
-    .bind(&candidates)
-    .bind(i64::from(page.limit()) + 1)
-    .fetch_all(&state.db)
-    .await?;
+    let mut rows: Vec<users::UserRow> = Vec::with_capacity(wanted);
+    for chunk in candidates.chunks(wanted) {
+        let found: Vec<users::UserRow> = bind_filter!(
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {} FROM users JOIN unnest($9::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = users.id
+                  WHERE {filter}
+                  ORDER BY o.ord
+                  LIMIT $10",
+                user_columns!().replace("id,", "users.id,")
+            ))),
+            rechecked
+        )
+        .bind(chunk)
+        .bind(i64::try_from(wanted - rows.len()).unwrap_or(i64::MAX))
+        .fetch_all(&state.db)
+        .await?;
+        rows.extend(found);
+        if rows.len() >= wanted {
+            break;
+        }
+    }
     let key = &state.config.secret_key;
     let mut page = Page::from_rows(
         rows.into_iter().map(|r| r.visible_to(&user, key)).collect(),
@@ -335,7 +344,7 @@ async fn create_user(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
-    users::directory::announce_change(&mut *tx).await?;
+    users::directory::announce_users(&mut *tx, &[user.id]).await?;
     audit::record(
         &mut *tx,
         admin_entry(
@@ -347,7 +356,7 @@ async fn create_user(
     )
     .await?;
     tx.commit().await?;
-    state.directory.changed();
+    state.directory.changed_users(&[user.id]);
     // The same admin view as GET /users/{id}.
     let user = admin_view(user, &state, &admin).await?;
     Ok((
@@ -424,7 +433,7 @@ async fn update_user(
         .apply(&mut *tx, &state.config.secret_key, id)
         .await?;
     // Names, address and the account's state all feed the directory.
-    users::directory::announce_change(&mut *tx).await?;
+    users::directory::announce_users(&mut *tx, &[id]).await?;
     let mut data = changes.audit_data(&state.config.secret_key, &before);
     if before.is_active && !after.is_active {
         // Kill every credential: sessions are deleted, tokens revoked (not
@@ -438,7 +447,7 @@ async fn update_user(
     }
     audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
     tx.commit().await?;
-    state.directory.changed();
+    state.directory.changed_users(&[id]);
     Ok(Json(admin_view(after, &state, &admin).await?))
 }
 

@@ -41,12 +41,18 @@ impl AppState {
         crate::agile::install_hooks();
         crate::search::boards::install();
         let events = Events::default();
+        let directory = Arc::new(crate::users::directory::UserDirectory::new(&events));
+        crate::users::directory::register(
+            db.connect_options().get_database().unwrap_or_default(),
+            &config.secret_key,
+            &directory,
+        );
         Self {
             portability_db: crate::portability::job_pool(&db),
             db,
             config: Arc::new(config),
             instance: Arc::new(crate::admin::settings::Instance::new(&events)),
-            directory: Arc::new(crate::users::directory::UserDirectory::new(&events)),
+            directory,
             events,
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),

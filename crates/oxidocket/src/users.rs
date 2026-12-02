@@ -13,7 +13,6 @@
 //! Every query selects explicit columns (never `*`) so `password_hash` can
 //! never end up in a serialized response.
 
-pub mod backfill;
 pub mod directory;
 pub mod email;
 pub mod external;
@@ -148,7 +147,7 @@ fn warn_unreadable(user_id: Uuid, what: &str, error: &crate::crypto::SecretError
 fn unreadable_names(id: Uuid) -> name::Names {
     name::Names {
         id,
-        username: name::placeholder_username(id),
+        username: id.to_string(),
         display_name: "(unreadable)".to_owned(),
         avatar_url: None,
     }
@@ -796,20 +795,17 @@ impl NewUser {
         stored: Option<email::Stored>,
         names: &name::Sealed,
     ) -> ApiResult<UserRow> {
-        // The plaintext columns hold placeholders (see `users::name`).
         sqlx::query_as::<_, UserRow>(concat!(
-            "INSERT INTO users (id, username, username_ct, username_bidx, email_ct, email_bidx,
-                                display_name, display_name_ct, password_hash, is_admin, must_change_password)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ",
+            "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                                display_name_ct, password_hash, is_admin, must_change_password)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
             user_columns!()
         ))
         .bind(id)
-        .bind(name::placeholder_username(id))
         .bind(&names.username.ct)
         .bind(&names.username.bidx)
         .bind(stored.as_ref().map(|s| &s.ct))
         .bind(stored.as_ref().map(|s| &s.bidx))
-        .bind(name::PLACEHOLDER_DISPLAY_NAME)
         .bind(&names.display_name)
         .bind(&self.password_hash)
         .bind(self.is_admin)
@@ -936,21 +932,15 @@ impl UserChanges {
             .as_ref()
             .and_then(|u| u.as_deref())
             .map(|u| name::AVATAR_URL.seal(key, id, u));
-        // Plaintext columns written by an older release are replaced together
-        // with the change: `email = NULL`, the placeholders for the names (see
-        // `users::name` and `users::backfill`).
         sqlx::query_as::<_, UserRow>(concat!(
             "UPDATE users SET
                 display_name_ct = CASE WHEN $2 THEN $3 ELSE display_name_ct END,
-                display_name    = CASE WHEN $2 THEN $4 ELSE display_name END,
-                email_ct        = CASE WHEN $5 THEN $6 ELSE email_ct END,
-                email_bidx      = CASE WHEN $5 THEN $7 ELSE email_bidx END,
-                email           = CASE WHEN $5 THEN NULL ELSE email END,
-                avatar_url_ct   = CASE WHEN $8 THEN $9 ELSE avatar_url_ct END,
-                avatar_url      = CASE WHEN $8 THEN NULL ELSE avatar_url END,
-                is_admin        = COALESCE($10, is_admin),
-                is_active       = COALESCE($11, is_active),
-                must_change_password = COALESCE($12, must_change_password),
+                email_ct        = CASE WHEN $4 THEN $5 ELSE email_ct END,
+                email_bidx      = CASE WHEN $4 THEN $6 ELSE email_bidx END,
+                avatar_url_ct   = CASE WHEN $7 THEN $8 ELSE avatar_url_ct END,
+                is_admin        = COALESCE($9, is_admin),
+                is_active       = COALESCE($10, is_active),
+                must_change_password = COALESCE($11, must_change_password),
                 updated_at      = now()
               WHERE id = $1 RETURNING ",
             user_columns!()
@@ -958,7 +948,6 @@ impl UserChanges {
         .bind(id)
         .bind(display_name.is_some())
         .bind(&display_name)
-        .bind(name::PLACEHOLDER_DISPLAY_NAME)
         .bind(self.email.is_some())
         .bind(stored.as_ref().map(|s| &s.ct))
         .bind(stored.as_ref().map(|s| &s.bidx))
