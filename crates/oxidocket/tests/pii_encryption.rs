@@ -291,11 +291,14 @@ async fn a_tampered_or_moved_ciphertext_does_not_open(pool: PgPool) {
                 .unwrap()
         }
     };
-    for (column, kind) in [
+    for (position, (column, kind)) in [
         ("username_ct", USERNAME.column()),
         ("display_name_ct", DISPLAY_NAME),
         ("avatar_url_ct", AVATAR_URL),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let id = if column == "avatar_url_ct" {
             carol
         } else {
@@ -310,8 +313,12 @@ async fn a_tampered_or_moved_ciphertext_does_not_open(pool: PgPool) {
             kind.open(key, b.id, &sealed).is_err(),
             "{column}: other row"
         );
-        for other in [USERNAME.column(), DISPLAY_NAME, AVATAR_URL] {
-            if other.name != kind.name {
+        // Every other column, whatever it is called: tell them apart by position.
+        for (n, other) in [USERNAME.column(), DISPLAY_NAME, AVATAR_URL]
+            .into_iter()
+            .enumerate()
+        {
+            if n != position {
                 assert!(
                     other.open(key, id, &sealed).is_err(),
                     "{column}: other column"
@@ -719,28 +726,68 @@ async fn what_an_old_pod_writes_is_cleaned_up_by_the_housekeeping(pool: PgPool) 
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_wrong_key_is_refused_when_only_names_and_sessions_are_sealed(pool: PgPool) {
+async fn a_wrong_key_is_refused_when_any_one_sealed_store_is_all_there_is(pool: PgPool) {
     let app = signup_app(pool.clone());
-    signup(&app, "keycheck").await.assert_status(201);
-    sqlx::query("DELETE FROM instance_key_check")
-        .execute(&pool)
+    let res = signup(&app, "keycheck").await;
+    res.assert_status(201);
+    app.patch("/api/v1/me")
+        .session(&identity_support::session_cookie(&res))
+        .json(json!({ "avatar_url": AVATAR }))
+        .send()
         .await
-        .unwrap();
-    sqlx::query("UPDATE users SET email_ct = NULL, email_bidx = NULL, display_name_ct = NULL, avatar_url_ct = NULL")
-        .execute(&pool)
-        .await
-        .unwrap();
+        .assert_status(200);
     let wrong = SecretKey::from_bytes([9; 32]);
-    assert!(oxidocket::db::verify_key(&pool, &wrong).await.is_err());
-    // Only a session's address is sealed now.
-    sqlx::query("UPDATE users SET username_ct = NULL, username_bidx = NULL")
+    let stored: (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT username_ct, username_bidx, display_name_ct, avatar_url_ct FROM users
+          WHERE username_ct IS NOT NULL AND avatar_url_ct IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let session: (Vec<u8>, Vec<u8>) = sqlx::query_as("SELECT ip_ct, user_agent_ct FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // Each store alone: everything else emptied, the key check forgotten.
+    for only in [
+        "username_ct",
+        "display_name_ct",
+        "avatar_url_ct",
+        "ip_ct",
+        "user_agent_ct",
+    ] {
+        let keep = |column: &str, value: &Vec<u8>| (column == only).then(|| value.clone());
+        sqlx::query("DELETE FROM instance_key_check")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE users SET email_ct = NULL, email_bidx = NULL, username_ct = $1,
+                    username_bidx = CASE WHEN $1::bytea IS NULL THEN NULL ELSE $2 END,
+                    display_name_ct = $3, avatar_url_ct = $4
+              WHERE username_bidx IS NOT NULL OR username_ct IS NULL",
+        )
+        .bind(keep("username_ct", &stored.0))
+        .bind(&stored.1)
+        .bind(keep("display_name_ct", &stored.2))
+        .bind(keep("avatar_url_ct", &stored.3))
         .execute(&pool)
         .await
         .unwrap();
-    assert!(oxidocket::db::verify_key(&pool, &wrong).await.is_err());
-    oxidocket::db::verify_key(&pool, &app.state.config.secret_key)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE sessions SET ip_ct = $1, user_agent_ct = $2")
+            .bind(keep("ip_ct", &session.0))
+            .bind(keep("user_agent_ct", &session.1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            oxidocket::db::verify_key(&pool, &wrong).await.is_err(),
+            "a wrong key passed with only {only} sealed"
+        );
+        oxidocket::db::verify_key(&pool, &app.state.config.secret_key)
+            .await
+            .unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------

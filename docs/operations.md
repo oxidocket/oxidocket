@@ -378,7 +378,15 @@ without a class.
   decrypted to administrators reading the log. **Issue history** stores an
   assignee by id and looks the name up when read. **Jobs** carry ids, and an
   import's stored result seals the usernames it lists.
-- **Logs** never contain names, addresses or user agents at info level or above.
+- **Cost** (release build, 50,000 users and 100,000 issues, local PostgreSQL,
+  `tests/pii_bench.rs`; best of five, before and after). `GET /users?q=` 27 ms to
+  41 ms (first call after a change 41 ms to 138 ms: the directory scan);
+  `GET /users?limit=50` 5 ms to 5 ms for the unfiltered page and about 30 ms with
+  a filter such as `is_active` (the ids go to the database); the `@` autocomplete
+  138 ms to 6 ms; OQL `ORDER BY assignee` 22 ms to 53 ms (first call 102 ms);
+  login 17 ms to 18 ms (Argon2 dominates).
+- **Logs** never contain names, addresses or user agents at info level or above
+  (request logs show `/users/:username` instead of the name).
 
 #### Upgrading to this release (names and sessions)
 
