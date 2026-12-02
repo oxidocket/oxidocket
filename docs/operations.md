@@ -377,8 +377,10 @@ clean them up, so they never linger for long:
 - failed logins by email written into the login limiter as typed
   (`login_attempts`, 15-minute counters) are deleted;
 - archives staged unsealed (up to 24 hours) are deleted;
-- addresses and email- or DN-shaped SSO subjects in the audit entries of the last
-  seven days are redacted.
+- addresses and email- or DN-shaped SSO subjects in audit entries are redacted.
+  A stored high-water mark (`rollout_cleanup`) means each run reads only new
+  entries and the first reads all of them, so a rollback of any length misses
+  nothing; entries younger than five minutes wait for the next run.
 
 One thing cannot be cleaned up afterwards: a profile edit on an old pod that
 **clears** an address (`email: null`) only touches the plaintext column, so the

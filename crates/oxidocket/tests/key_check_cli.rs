@@ -82,11 +82,22 @@ async fn seed_leftovers(pool: &PgPool) {
            ('auth.sso_refused', 'auth_provider', 'c', '{\"subject\": \"leftover.refused@corp.example\"}'),
            ('user.update', 'user', 'd', '{\"changes\": {\"email\": \"leftover.edit@corp.example\"}}'),
            ('user.update', 'user', 'e', '{\"changes\": {\"email\": \"changed\"}}'),
-           ('auth.sso_refused', 'auth_provider', 'f', '{\"subject\": \"opaque-subject-1\"}')",
+           ('auth.sso_refused', 'auth_provider', 'f', '{\"subject\": \"opaque-subject-1\"}'),
+           ('user.sso_linked', 'user', 'g', '{\"subject\": \"leftover.week-old@corp.example\"}')",
     )
     .execute(pool)
     .await
     .unwrap();
+    // Written by an old pod some minutes ago, and (g) more than a week ago: a
+    // rollback can be long.
+    sqlx::query("UPDATE audit_log SET at = now() - interval '10 minutes' WHERE target_id IN ('a', 'b', 'c', 'd', 'e', 'f')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE audit_log SET at = now() - interval '8 days' WHERE target_id = 'g'")
+        .execute(pool)
+        .await
+        .unwrap();
     let owner = uuid::Uuid::now_v7();
     sqlx::query("INSERT INTO users (id, username, display_name) VALUES ($1, $1::text, 'o')")
         .bind(owner)
@@ -136,7 +147,7 @@ async fn a_start_that_skips_migrations_still_cleans_rollout_leftovers(pool: PgPo
         .await
         .unwrap();
     seed_leftovers(&pool).await;
-    assert_eq!(leftovers(&pool).await, (1, 1, 4));
+    assert_eq!(leftovers(&pool).await, (1, 1, 5));
     let out = run(&["create-admin", "root"], &url_of(&pool), &key, true);
     assert!(
         out.status.success(),
@@ -168,4 +179,58 @@ async fn prepare_and_housekeeping_clean_rollout_leftovers(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(leftovers(&pool).await, (0, 0, 0));
+}
+
+/// A failed cleanup is logged: it never keeps a pod from starting (the key
+/// check is the fatal part, and the hourly housekeeping retries).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_failing_cleanup_does_not_stop_a_start_that_skips_migrations(pool: PgPool) {
+    sqlx::query("DROP TABLE login_attempts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let key = STANDARD.encode([3u8; 32]);
+    let out = run(&["create-admin", "root"], &url_of(&pool), &key, true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(logs.contains("cleaning rollout leftovers failed"), "{logs}");
+}
+
+/// Redaction goes by a stored high-water mark, not a time window: nothing an
+/// old pod wrote is missed however long the rollback lasted, and a run only
+/// reads what is new.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn audit_redaction_covers_all_history_once_and_then_only_new_rows(pool: PgPool) {
+    seed_leftovers(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(leftovers(&pool).await.2, 0, "including the 8 days old row");
+    // A row written after the mark but not yet five minutes old is left for a
+    // later run (it may still belong to a transaction that has not committed).
+    sqlx::query(r#"INSERT INTO audit_log (action, target_type, target_id, data) VALUES ('user.sso_linked', 'user', 'h', '{"subject": "leftover.fresh@corp.example"}')"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(leftovers(&pool).await.2, 1);
+    sqlx::query("UPDATE audit_log SET at = now() - interval '10 minutes' WHERE target_id = 'h'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(leftovers(&pool).await.2, 0);
 }

@@ -374,41 +374,66 @@ pub async fn pending<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<i64> {
 
 /// Everything an older pod can write during a rolling deploy that the current
 /// code would not: unsealed archives, plaintext limiter keys, and raw
-/// subjects or addresses in recent audit entries. Idempotent and cheap, so it
+/// subjects or addresses in audit entries. Idempotent and cheap, so it
 /// runs at every start (also the ones that skip migrations, like the Helm app
 /// pods) and from the hourly housekeeping.
 pub async fn purge_rollout_leftovers(conn: &mut PgConnection) -> sqlx::Result<()> {
     purge_unsealed_archives(&mut *conn).await?;
     purge_plaintext_limiter_keys(&mut *conn).await?;
-    redact_recent_audit_entries(&mut *conn).await?;
+    redact_new_audit_entries(&mut *conn).await?;
     Ok(())
 }
 
-/// The audit log is permanent, so what old pods put in it in the last week
-/// (an address as typed, an email- or DN-shaped SSO subject) is redacted the
-/// way migrations 0105 and 0106 redacted older entries.
-pub async fn redact_recent_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> {
+/// The audit log is permanent, so what old pods put in it (an address as
+/// typed, an email- or DN-shaped SSO subject) is redacted the way migrations
+/// 0105 and 0106 redacted older entries. A stored high-water mark
+/// (`rollout_cleanup.audit_log_id`) means each run reads only entries newer
+/// than the last one, and the first run reads all of them: a rollback of any
+/// length misses nothing. Entries younger than five minutes wait for the next
+/// run, so one written by a transaction that has not committed yet is not
+/// skipped over. Returns how many entries were redacted.
+pub async fn redact_new_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> {
+    let mut tx = conn.begin().await?;
+    let mark: i64 = sqlx::query_scalar("SELECT audit_log_id FROM rollout_cleanup FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    let upto: Option<i64> =
+        sqlx::query_scalar("SELECT max(id) FROM audit_log WHERE at < now() - interval '5 minutes'")
+            .fetch_one(&mut *tx)
+            .await?;
+    let Some(upto) = upto.filter(|upto| *upto > mark) else {
+        return Ok(0);
+    };
     let subjects = sqlx::query(
         r#"UPDATE audit_log SET data = jsonb_set(data, '{subject}', '"identifying"')
-            WHERE at > now() - interval '7 days'
+            WHERE id > $1 AND id <= $2
               AND action IN ('auth.sso_refused', 'user.sso_linked', 'user.sso_unlinked')
               AND jsonb_typeof(data -> 'subject') = 'string'
               AND (data ->> 'subject' LIKE '%@%' OR data ->> 'subject' LIKE '%=%')"#,
     )
-    .execute(&mut *conn)
+    .bind(mark)
+    .bind(upto)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     let edits = sqlx::query(
         r#"UPDATE audit_log SET data = jsonb_set(data, '{changes,email}', '"changed"')
-            WHERE at > now() - interval '7 days'
+            WHERE id > $1 AND id <= $2
               AND action = 'user.update'
               AND jsonb_typeof(data -> 'changes') = 'object'
               AND data -> 'changes' ? 'email'
               AND data #>> '{changes,email}' NOT IN ('changed', 'cleared')"#,
     )
-    .execute(&mut *conn)
+    .bind(mark)
+    .bind(upto)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    sqlx::query("UPDATE rollout_cleanup SET audit_log_id = $1")
+        .bind(upto)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(subjects + edits)
 }
 

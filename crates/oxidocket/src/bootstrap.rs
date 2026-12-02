@@ -100,8 +100,13 @@ pub async fn housekeeping_once(db: &PgPool) -> sqlx::Result<()> {
 
 /// Hourly cluster-wide cleanup (one pod wins the lock).
 pub fn spawn_housekeeping(db: PgPool) {
+    spawn_housekeeping_every(db, Duration::from_secs(3600));
+}
+
+/// [`spawn_housekeeping`] with its own period (tests use a short one).
+pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut tick = tokio::time::interval(period);
         loop {
             tick.tick().await;
             match lock::try_singleton(&db, "housekeeping").await {
@@ -121,5 +126,5 @@ pub fn spawn_housekeeping(db: PgPool) {
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),
             }
         }
-    });
+    })
 }

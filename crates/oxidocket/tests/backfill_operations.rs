@@ -23,6 +23,21 @@ async fn single_connection(pool: &PgPool) -> PgPool {
         .unwrap()
 }
 
+/// Advisory locks of the backfill in this database: not other tests' (the
+/// sqlx migrator takes its own advisory lock, in a database of its own).
+async fn backfill_locks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+          WHERE locktype = 'advisory'
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND ((classid::bigint << 32) | objid::bigint)
+                = hashtextextended('oxidocket:users.email.backfill', 0)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn plaintext_user(pool: &PgPool, name: &str, email: &str) {
     sqlx::query("INSERT INTO users (id, username, display_name, email) VALUES ($1, $2, $2, $3)")
         .bind(Uuid::now_v7())
@@ -44,12 +59,7 @@ async fn one_database_connection_is_enough(pool: PgPool) {
     assert_eq!(backfill::run(&one, &key()).await.unwrap(), 0);
     db::prepare(&one, &key()).await.unwrap();
     // The lock is not left behind on the connection the pool hands out next.
-    let locks: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
-            .fetch_one(&one)
-            .await
-            .unwrap();
-    assert_eq!(locks, 0);
+    assert_eq!(backfill_locks(&one).await, 0);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -58,12 +68,7 @@ async fn a_failed_run_still_releases_the_lock(pool: PgPool) {
     plaintext_user(&one, "a", "x@bücher.example").await;
     plaintext_user(&one, "b", "x@xn--bcher-kva.example").await;
     assert!(backfill::run(&one, &key()).await.is_err());
-    let locks: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'")
-            .fetch_one(&one)
-            .await
-            .unwrap();
-    assert_eq!(locks, 0);
+    assert_eq!(backfill_locks(&one).await, 0);
     sqlx::query("UPDATE users SET email = NULL WHERE username = 'b'")
         .execute(&one)
         .await
@@ -158,4 +163,30 @@ async fn adding_the_guard_gives_up_instead_of_blocking_users(pool: PgPool) {
     )
     .await
     .unwrap();
+}
+
+/// The hourly housekeeping runs the rollout cleanup (tested with a short period).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_hourly_housekeeping_cleans_rollout_leftovers(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO login_attempts (kind, key) VALUES ('login', 'name:old.pod@example.com')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let job =
+        oxidocket::bootstrap::spawn_housekeeping_every(pool.clone(), Duration::from_millis(100));
+    let mut left: i64 = 1;
+    for _ in 0..50 {
+        left = sqlx::query_scalar("SELECT count(*) FROM login_attempts WHERE key LIKE '%@%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    job.abort();
+    assert_eq!(left, 0, "the periodic job did not clean up");
 }

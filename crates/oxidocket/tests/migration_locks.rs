@@ -30,7 +30,11 @@ async fn altering_users_gives_up_instead_of_queueing_behind_a_reader(pool: PgPoo
         .unwrap();
 
     let started = Instant::now();
-    let err = migrator_up_to(106).run(&pool).await.unwrap_err();
+    // A hang is a failure, not a stuck test run.
+    let err = tokio::time::timeout(Duration::from_secs(20), migrator_up_to(106).run(&pool))
+        .await
+        .expect("the migration waited for the lock instead of giving up")
+        .unwrap_err();
     let waited = started.elapsed();
     assert!(
         err.to_string().contains("lock timeout") || err.to_string().contains("lock"),
