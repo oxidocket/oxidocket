@@ -2195,3 +2195,30 @@ async fn the_database_defaults_providers_to_off(pool: PgPool) {
     .unwrap();
     assert!(!enabled);
 }
+
+/// A subject that is an email address (a SAML `NameID`) is not written to the
+/// audit log when a login is refused.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn refused_logins_do_not_audit_an_email_shaped_subject(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let s = saml_provider(&app, &root, json!({ "auto_create": false })).await;
+    let err = saml_login(&app, &s, "Refused.Probe@Corp.Example", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(err, "/login?sso_error=not_provisioned");
+    let subject: String = sqlx::query_scalar(
+        "SELECT data ->> 'subject' FROM audit_log WHERE action = 'auth.sso_refused'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert!(subject.starts_with("identifying:"), "{subject}");
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE data::text ILIKE '%refused.probe%'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+}

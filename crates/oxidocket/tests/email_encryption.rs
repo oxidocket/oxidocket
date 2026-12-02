@@ -1221,3 +1221,92 @@ async fn backfill_encrypts_identity_provider_identities_too(pool: PgPool) {
     assert!(err.to_string().contains("users_external_bidx_key"), "{err}");
     assert_eq!(backfill::run(&pool, &key).await.unwrap(), 0);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn linking_an_email_shaped_subject_keeps_the_address_out_of_the_database(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    backfill::run(app.db(), &app.state.config.secret_key)
+        .await
+        .unwrap();
+    let root = app.admin("root").await;
+    let target = app.user("target").await;
+    let p = app
+        .post("/api/v1/admin/auth-providers")
+        .token(&root)
+        .json(json!({
+            "kind": "ldap", "name": "Corp", "enabled": true,
+            "config": {
+                "url": "ldap://127.0.0.1:1",
+                "user_base_dn": "ou=people,dc=example,dc=org",
+                "bind_dn": "cn=admin,dc=example,dc=org",
+            },
+            "secrets": { "bind_password": "s3cr3t-bind-pw" },
+        }))
+        .send()
+        .await;
+    let pid = p.json["id"].as_str().unwrap().to_owned();
+    let url = format!("/api/v1/admin/users/{}/identities", target.id);
+    app.post(&url)
+        .token(&root)
+        .json(json!({ "provider_id": pid, "subject": "Grizelda.Linkprobe@Corp.Example" }))
+        .send()
+        .await
+        .assert_status(201);
+    let hits = plaintext_hits(&pool, "linkprobe").await;
+    assert!(hits.is_empty(), "{hits:?}");
+    // Unlinking records the subject the same way.
+    app.delete(&format!("{url}/{pid}"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+    assert!(plaintext_hits(&pool, "linkprobe").await.is_empty());
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT data ->> 'subject' FROM audit_log WHERE action IN ('user.sso_linked', 'user.sso_unlinked') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        kinds.iter().all(|k| k.starts_with("identifying:")),
+        "{kinds:?}"
+    );
+}
+
+/// Entries written before the upgrade are redacted by migration 0106.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn old_sso_audit_subjects_are_redacted_by_the_migration(pool: PgPool) {
+    sqlx::query(
+        r#"INSERT INTO audit_log (action, target_type, target_id, data) VALUES
+           ('user.sso_linked', 'user', 'a', '{"subject": "old.link@corp.example"}'),
+           ('user.sso_unlinked', 'user', 'b', '{"subject": "cn=Old Person,dc=x"}'),
+           ('auth.sso_refused', 'auth_provider', 'c', '{"subject": "old.refused@corp.example", "reason": "x"}'),
+           ('auth.sso_refused', 'auth_provider', 'd', '{"subject": "opaque-sub-1"}')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let migration = include_str!("../migrations/0106_encrypt_external_id.sql");
+    let redaction = &migration[migration.find("UPDATE audit_log").unwrap()..];
+    for statement in redaction
+        .split(
+            ";
+",
+        )
+        .filter(|s| !s.trim().is_empty())
+    {
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for needle in ["old.link", "old person", "old.refused"] {
+        assert!(plaintext_hits(&pool, needle).await.is_empty(), "{needle}");
+    }
+    let kept: String =
+        sqlx::query_scalar("SELECT data ->> 'subject' FROM audit_log WHERE target_id = 'd'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, "opaque-sub-1");
+}
