@@ -105,6 +105,11 @@ pub struct SearchPage {
     /// How many issues match, on the first page only (null on later pages,
     /// or when counting took too long). Only issues you can see are counted.
     pub total: Option<Total>,
+    /// How many people's display-name ranks the query bound (zero unless it
+    /// sorts by a person): only those in the results, never everyone.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub ranked_people: usize,
 }
 
 /// The number of matches: exact up to [`TOTAL_CAP`], else "at least".
@@ -165,6 +170,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
                 count: 0,
                 exact: true,
             }),
+            ranked_people: 0,
         });
     }
     let visible = sql.visible(scope.projects.clone());
@@ -173,6 +179,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     {
         rank_results(&mut tx, &scope, &plan, &visible, &mut sql, people).await?;
     }
+    let ranked_people = sql.ranked_people();
     let text = scope.sql(&statement(
         &plan,
         &visible,
@@ -218,6 +225,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         next_cursor,
         warnings,
         total,
+        ranked_people,
     })
 }
 

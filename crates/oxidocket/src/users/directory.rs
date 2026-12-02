@@ -573,13 +573,36 @@ pub fn register(database: &str, key: &SecretKey, directory: &Arc<UserDirectory>)
     }
 }
 
+/// The name of the database a connection URL leads to, as the server
+/// reports it (`current_database()`): the one in the URL, else the user name,
+/// which is what PostgreSQL connects to when the URL names none.
+pub fn database_name(options: &sqlx::postgres::PgConnectOptions) -> String {
+    options
+        .get_database()
+        .unwrap_or_else(|| options.get_username())
+        .to_owned()
+}
+
 /// The directory registered for this database and key, if it is still alive.
+/// When the database is not found by name (the URL and the server disagree
+/// about it) and exactly one live directory uses this key, that one is it.
 pub fn shared(database: &str, key: &SecretKey) -> Option<Arc<UserDirectory>> {
     let scope = scope(database, key);
     let all = SHARED.lock().ok()?;
-    all.iter()
+    if let Some(found) = all
+        .iter()
         .find(|(s, _)| *s == scope)
         .and_then(|(_, d)| d.upgrade())
+    {
+        return Some(found);
+    }
+    let suffix = scope.rsplit_once(':')?.1.to_owned();
+    let mut same_key = all
+        .iter()
+        .filter(|(s, _)| s.rsplit_once(':').is_some_and(|(_, k)| k == suffix))
+        .filter_map(|(_, d)| d.upgrade());
+    let only = same_key.next()?;
+    same_key.next().is_none().then_some(only)
 }
 
 struct Loaded {
@@ -653,6 +676,11 @@ impl UserDirectory {
     /// announcement; see [`announce_users`]).
     pub fn changed_users(&self, ids: &[Uuid]) {
         self.note(ids.iter().copied());
+    }
+
+    /// How many users are marked as changed and not read again yet.
+    pub fn marked_users(&self) -> usize {
+        self.pending.lock().map_or(0, |p| p.ids.len())
     }
 
     /// Whether a directory is currently held (for tests).
@@ -792,6 +820,20 @@ impl UserDirectory {
         Ok(snapshot)
     }
 
+    fn unmark(&self, ids: &[Uuid]) {
+        if let Ok(mut pending) = self.pending.lock() {
+            for id in ids {
+                pending.ids.remove(id);
+            }
+        }
+    }
+
+    fn remark(&self, ids: &[Uuid]) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.ids.extend(ids.iter().copied());
+        }
+    }
+
     /// Read `stale` again and replace just those entries. The directory keeps
     /// its age, so the full scan every [`MAX_AGE`] still happens.
     async fn refresh<'e>(
@@ -801,7 +843,16 @@ impl UserDirectory {
         base: Arc<Snapshot>,
         stale: Vec<Uuid>,
     ) -> ApiResult<Arc<Snapshot>> {
-        let people = read(db, key, Some(&stale)).await?;
+        // The marks are taken before the read: a user marked again while it
+        // runs stays marked for the next refresh.
+        self.unmark(&stale);
+        let people = match read(db, key, Some(&stale)).await {
+            Ok(people) => people,
+            Err(e) => {
+                self.remark(&stale);
+                return Err(e);
+            }
+        };
         let gone: HashSet<Uuid> = stale.iter().copied().collect();
         let next = Arc::new(base.with_changes(people, &gone));
         if let Ok(mut cached) = self.cached.write()
@@ -809,12 +860,9 @@ impl UserDirectory {
             && Arc::ptr_eq(&loaded.snapshot, &base)
         {
             loaded.snapshot = Arc::clone(&next);
-            // Users announced while reading stay pending.
-            if let Ok(mut pending) = self.pending.lock() {
-                for id in &stale {
-                    pending.ids.remove(id);
-                }
-            }
+        } else {
+            // The directory was replaced meanwhile: nothing was applied.
+            self.remark(&stale);
         }
         Ok(next)
     }
@@ -1066,5 +1114,67 @@ mod tests {
             rank(2) < rank(1) && rank(1) < rank(3),
             "alice, Alice, ALICE"
         );
+    }
+
+    #[test]
+    fn a_url_without_a_database_registers_under_the_name_the_server_reports() {
+        use std::str::FromStr;
+        let named = sqlx::postgres::PgConnectOptions::from_str("postgres://u@h/dbname").unwrap();
+        let bare = sqlx::postgres::PgConnectOptions::from_str("postgres://someone@h").unwrap();
+        assert_eq!(database_name(&named), "dbname");
+        assert_eq!(
+            database_name(&bare),
+            "someone",
+            "PostgreSQL connects to the user's own database"
+        );
+    }
+
+    #[test]
+    fn the_shared_directory_is_found_when_the_names_disagree_but_only_one_has_the_key() {
+        let key = SecretKey::from_bytes([61; 32]);
+        let other = SecretKey::from_bytes([62; 32]);
+        let events = Events::default();
+        let (a, b, c) = (
+            Arc::new(UserDirectory::new(&events)),
+            Arc::new(UserDirectory::new(&events)),
+            Arc::new(UserDirectory::new(&events)),
+        );
+        register("registered_as", &key, &a);
+        register("elsewhere", &other, &b);
+        assert!(Arc::ptr_eq(&shared("registered_as", &key).unwrap(), &a));
+        assert!(
+            Arc::ptr_eq(&shared("reported_as", &key).unwrap(), &a),
+            "one directory with this key: it is the one"
+        );
+        register("second", &key, &c);
+        assert!(
+            shared("reported_as", &key).is_none(),
+            "two with this key and no name match: not guessed"
+        );
+        assert!(Arc::ptr_eq(&shared("second", &key).unwrap(), &c));
+    }
+
+    #[test]
+    fn a_user_marked_again_while_being_read_stays_marked() {
+        let events = Events::default();
+        let dir = UserDirectory::new(&events);
+        let base = Arc::new(mixed());
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &base);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        dir.changed_users(&[a, b]);
+        let (_, stale) = dir.held().unwrap();
+        assert_eq!(stale.len(), 2);
+        // A refresh takes its marks, then reads; `a` changes again meanwhile.
+        dir.unmark(&stale);
+        dir.changed_users(&[a]);
+        assert_eq!(
+            dir.held().unwrap().1,
+            [a],
+            "the new mark survives; b was handled"
+        );
+        // A refresh that fails puts its marks back.
+        dir.unmark(&[a]);
+        dir.remark(&[a, b]);
+        assert_eq!(dir.held().unwrap().1.len(), 2);
     }
 }

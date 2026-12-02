@@ -166,6 +166,22 @@ impl Sql {
         self.people_ranks = Some((ids, ranks));
     }
 
+    /// How many people's ranks are bound (for tests of the restriction).
+    pub fn ranked_people(&self) -> usize {
+        let Some((ids, _)) = &self.people_ranks else {
+            return 0;
+        };
+        let at = ids
+            .trim_start_matches('$')
+            .split(':')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok());
+        match at.and_then(|n| self.params.get(n.checked_sub(1)?)) {
+            Some(Param::UuidArray(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
     /// Keep the bound ranks of `wanted` people only: a search that sorts by a
     /// person needs the ranks of the people in its results, not of everyone
     /// (the cost would grow with the number of users, not of results).

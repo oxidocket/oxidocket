@@ -125,6 +125,15 @@ async fn every_text_column_is_classified_and_nothing_stale_is_listed(pool: PgPoo
         .filter(|(t, c, _)| !live.contains(&((*t).to_owned(), (*c).to_owned())))
         .collect();
     assert!(stale.is_empty(), "no such column any more: {stale:?}");
+    // A ciphertext column is sealed data, whatever else it was labelled.
+    let mislabelled: Vec<_> = pii::COLUMNS
+        .iter()
+        .filter(|(_, c, class)| c.ends_with("_ct") && *class != Class::Sealed)
+        .collect();
+    assert!(
+        mislabelled.is_empty(),
+        "`*_ct` columns must be Sealed: {mislabelled:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -789,7 +798,9 @@ async fn a_rename_updates_one_entry_of_the_directory_instead_of_rebuilding_it(po
         .await
         .assert_status(200);
     assert!(dir.is_loaded(), "the directory was updated, not dropped");
+    assert_eq!(dir.marked_users(), 1, "ann is marked");
     let after = dir.snapshot(&app.state.db, key).await.unwrap();
+    assert_eq!(dir.marked_users(), 0, "and read again once");
     assert_eq!(after.get(ann.id).unwrap().display_name(), "Annabel Renamed");
     let entry = |s: &oxidocket::users::directory::Snapshot| {
         std::sync::Arc::clone(&s.people()[s.position(bea.id).unwrap()])
@@ -913,4 +924,70 @@ async fn a_user_without_sealed_names_cannot_be_stored(pool: PgPool) {
             "{missing}: {err}"
         );
     }
+}
+
+/// Sorting by a person ranks the people in the results (reporters as well as
+/// assignees) and nobody else, and the order is exact page by page.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn sorting_by_reporter_ranks_only_the_reporters_in_the_results(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.admin("rkadmin").await;
+    work_support::create_project(&app, &admin, "RKR").await;
+    // Created out of order; the reporter is whoever creates the issue.
+    for who in ["c", "a", "e", "b", "d"] {
+        let user = app.user(&format!("r_{who}")).await;
+        work_support::add_member(&app, "RKR", &admin, &user, "member").await;
+        work_support::create_issue(
+            &app,
+            &user,
+            "RKR",
+            json!({ "summary": format!("by {who}") }),
+        )
+        .await;
+    }
+    for n in 0..8 {
+        app.user(&format!("filler{n}")).await; // in the directory, in no result
+    }
+    // Exact, page by page.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let res = app
+            .post("/api/v1/search/issues")
+            .token(&admin)
+            .json(json!({ "oql": "ORDER BY reporter, key", "limit": 2, "cursor": cursor }))
+            .send()
+            .await;
+        res.assert_status(200);
+        seen.extend(
+            res.json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["summary"].as_str().unwrap().to_owned()),
+        );
+        match res.json["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, ["by a", "by b", "by c", "by d", "by e"]);
+    // Only the two reporters in the results are ranked, not the 14 people.
+    let key = &app.state.config.secret_key;
+    let people = app.state.directory.snapshot(app.db(), key).await.unwrap();
+    assert!(people.len() >= 14);
+    let ctx = oxidocket::search::oql::compile::Ctx::new(admin.id, key).with_people(people);
+    let page = oxidocket::search::issues::search(
+        app.db(),
+        &ctx,
+        &oxidocket::search::issues::Request {
+            oql: "key = RKR-1 OR key = RKR-2 ORDER BY reporter",
+            page: &oxidocket::api::pagination::PageParams::default(),
+            include_description: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.ranked_people, 2, "the two reporters, nobody else");
 }

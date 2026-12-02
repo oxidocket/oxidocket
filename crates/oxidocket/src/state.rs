@@ -43,7 +43,7 @@ impl AppState {
         let events = Events::default();
         let directory = Arc::new(crate::users::directory::UserDirectory::new(&events));
         crate::users::directory::register(
-            db.connect_options().get_database().unwrap_or_default(),
+            &crate::users::directory::database_name(&db.connect_options()),
             &config.secret_key,
             &directory,
         );
