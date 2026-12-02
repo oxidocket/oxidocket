@@ -431,11 +431,10 @@ pub async fn purge_plaintext_limiter_keys<'e>(db: impl PgExecutor<'e>) -> sqlx::
 /// version byte 1, anything else is a plain chunk. Users re-export or
 /// re-upload. Returns how many archives were removed.
 pub async fn purge_unsealed_archives<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<u64> {
-    let removed = sqlx::query(
-        "DELETE FROM portability_archives WHERE id IN (
-             SELECT archive_id FROM portability_chunks
-              WHERE substring(data FROM 1 FOR 1) <> '\\x01'::bytea)",
-    )
+    let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM portability_archives WHERE id IN ({})",
+        crate::portability::store::UNSEALED_ARCHIVE_IDS
+    )))
     .execute(db)
     .await?
     .rows_affected();

@@ -96,6 +96,14 @@ fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
     aad
 }
 
+/// The ids of archives that are **not** sealed: some chunk does not start with
+/// the version byte 1 (a plain archive from before the encryption is zstd,
+/// whose first byte is never 1, but its later chunks start with any byte, one
+/// in 256 with 1). An archive is sealed only if every chunk is. The one
+/// definition, used by the purge and by the key probe.
+pub const UNSEALED_ARCHIVE_IDS: &str = "SELECT archive_id FROM portability_chunks
+      WHERE substring(data FROM 1 FOR 1) <> '\x01'::bytea";
+
 /// Open a stored chunk of `archive_id` at position `seq`.
 pub fn open_chunk(
     key: &SecretKey,

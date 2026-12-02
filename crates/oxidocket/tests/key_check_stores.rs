@@ -135,6 +135,88 @@ async fn a_wrong_key_is_refused_when_only_a_staged_analysis_is_sealed(pool: PgPo
     assert_wrong_key_refused_and_right_key_recorded(&app).await;
 }
 
+async fn plain_archive(pool: &PgPool, owner: Uuid, chunks: &[Vec<u8>]) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO portability_archives (id, kind, scope, source, created_by, filename, expires_at)
+         VALUES ($1, 'export', 'instance', 'oxidocket', $2, 'x.tar.zst', now() + interval '1 day')",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (seq, data) in (0i32..).zip(chunks) {
+        sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(seq)
+            .bind(data)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// An archive a release before the encryption staged is plain zstd split at
+/// 1 MiB: about one later chunk in 256 starts with the byte 0x01. That must not
+/// make a sealed-looking sample out of it and refuse the instance's own key.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_plain_chunk_that_happens_to_start_with_0x01_does_not_refuse_the_right_key(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    sqlx::query("DELETE FROM instance_key_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET email_ct = NULL, email_bidx = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    plain_archive(
+        &pool,
+        root.id,
+        &[
+            vec![0x28, 0xb5, 0x2f, 0xfd, 0x00],
+            vec![0x01, 0x7f, 0x33, 0x90],
+        ],
+    )
+    .await;
+    db::verify_key(&pool, &app.state.config.secret_key)
+        .await
+        .expect("the instance's own key was refused because of a plaintext chunk");
+    // And through the whole startup step, whatever the order of its parts.
+    db::prepare(&pool, &app.state.config.secret_key)
+        .await
+        .unwrap();
+}
+
+/// Sealed means every chunk of the archive starts with the version byte, not
+/// just the first one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_archive_is_sealed_only_if_every_chunk_is(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    let mixed = plain_archive(
+        &pool,
+        root.id,
+        &[vec![0x01, 0x00, 0x00], vec![0x28, 0xb5, 0x2f, 0xfd]],
+    )
+    .await;
+    assert_eq!(
+        oxidocket::users::backfill::purge_unsealed_archives(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM portability_archives WHERE id = $1")
+        .bind(mixed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 /// Plain data from before the encryption (nothing sealed yet) records any
 /// valid key: there is nothing it could contradict.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

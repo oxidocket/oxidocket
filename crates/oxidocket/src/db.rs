@@ -70,7 +70,10 @@ pub async fn verify_key(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::
         };
     }
     // Not recorded yet: make sure existing sealed data opens before trusting
-    // this key as the one.
+    // this key as the one. Plain archives staged by the release before the
+    // encryption cannot be probed (and are temporary): remove them first, which
+    // needs no key.
+    crate::users::backfill::purge_unsealed_archives(db).await?;
     if !sealed_data_opens(db, key).await? {
         return Err(mismatch());
     }
@@ -126,11 +129,13 @@ async fn sealed_data_opens(db: &PgPool, key: &crate::crypto::SecretKey) -> anyho
     {
         return Ok(false);
     }
-    // A sealed chunk starts with the version byte 1 (older ones are purged).
-    let chunk: Option<(uuid::Uuid, i32, Vec<u8>)> = sqlx::query_as(
+    // The first chunk of an archive that is sealed all the way through (never
+    // a plain one that happens to have a chunk starting with byte 1).
+    let chunk: Option<(uuid::Uuid, i32, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT archive_id, seq, data FROM portability_chunks
-          WHERE substring(data FROM 1 FOR 1) = '\x01'::bytea LIMIT 1",
-    )
+          WHERE seq = 0 AND archive_id NOT IN ({}) LIMIT 1",
+        store::UNSEALED_ARCHIVE_IDS
+    )))
     .fetch_optional(db)
     .await?;
     if let Some((id, seq, ct)) = chunk
