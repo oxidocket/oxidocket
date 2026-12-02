@@ -70,10 +70,8 @@ pub async fn verify_key(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::
         };
     }
     // Not recorded yet: make sure existing sealed data opens before trusting
-    // this key as the one. Plain archives staged by the release before the
-    // encryption cannot be probed (and are temporary): remove them first, which
-    // needs no key.
-    crate::users::backfill::purge_unsealed_archives(db).await?;
+    // this key as the one (plain archives from before the encryption are not
+    // sealed data and are never sampled).
     if !sealed_data_opens(db, key).await? {
         return Err(mismatch());
     }

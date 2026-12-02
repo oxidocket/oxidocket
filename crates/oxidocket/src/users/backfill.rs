@@ -39,6 +39,7 @@ pub const BATCH: i64 = 500;
 const CHECK: &str = "users_email_plaintext_cleared";
 const EXTERNAL_CHECK: &str = "users_external_id_plaintext_cleared";
 const LOCK_NAME: &str = "oxidocket:users.email.backfill";
+const INDEX_LOCK_NAME: &str = "oxidocket:audit.redaction-indexes";
 
 /// Adding the guard needs a brief exclusive lock on `users`, and while it waits
 /// every other query on the table queues behind it. So it waits only this long
@@ -92,6 +93,11 @@ pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
         .await
         .context("acquiring a connection")?
         .detach();
+    // Before the main lock (see `ensure_audit_indexes`). Not fatal: without the
+    // indexes the redaction below only reads more.
+    if let Err(e) = ensure_audit_indexes(&mut conn).await {
+        tracing::warn!(error = %e, "could not build the audit redaction indexes");
+    }
     sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
         .bind(LOCK_NAME)
         .execute(&mut conn)
@@ -380,61 +386,118 @@ pub async fn pending<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<i64> {
 pub async fn purge_rollout_leftovers(conn: &mut PgConnection) -> sqlx::Result<()> {
     purge_unsealed_archives(&mut *conn).await?;
     purge_plaintext_limiter_keys(&mut *conn).await?;
-    redact_new_audit_entries(&mut *conn).await?;
+    redact_audit_entries(&mut *conn).await?;
     Ok(())
 }
 
+/// The audit entries that still hold a person: an SSO subject that is an email
+/// address or a DN, and a profile edit that recorded the address itself. The
+/// one definition, used by the redaction and by its partial indexes (which only
+/// help the planner when the query repeats the predicate).
+const SUBJECT_PII: &str = "action IN ('auth.sso_refused', 'user.sso_linked', 'user.sso_unlinked')
+    AND jsonb_typeof(data -> 'subject') = 'string'
+    AND (data ->> 'subject' LIKE '%@%' OR data ->> 'subject' LIKE '%=%')";
+const EDIT_PII: &str = "action = 'user.update'
+    AND jsonb_typeof(data -> 'changes') = 'object'
+    AND data -> 'changes' ? 'email'
+    AND data #>> '{changes,email}' NOT IN ('changed', 'cleared')";
+
+/// Entries redacted per statement (and transaction), so the first run over a
+/// long history neither holds locks for long nor builds a huge transaction.
+const REDACT_BATCH: i64 = 5000;
+
 /// The audit log is permanent, so what old pods put in it (an address as
 /// typed, an email- or DN-shaped SSO subject) is redacted the way migrations
-/// 0105 and 0106 redacted older entries. A stored high-water mark
-/// (`rollout_cleanup.audit_log_id`) means each run reads only entries newer
-/// than the last one, and the first run reads all of them: a rollback of any
-/// length misses nothing. Entries younger than five minutes wait for the next
-/// run, so one written by a transaction that has not committed yet is not
-/// skipped over. Returns how many entries were redacted.
-pub async fn redact_new_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> {
-    let mut tx = conn.begin().await?;
-    let mark: i64 = sqlx::query_scalar("SELECT audit_log_id FROM rollout_cleanup FOR UPDATE")
-        .fetch_one(&mut *tx)
+/// 0105 and 0106 redacted older entries. It simply updates every entry that
+/// still matches ([`SUBJECT_PII`], [`EDIT_PII`]): idempotent, independent of
+/// age, ids or commit order (a row written by a long transaction is caught
+/// once it commits), and cheap on later runs because redacted entries leave the
+/// partial indexes of [`ensure_audit_indexes`]. Returns how many were redacted.
+pub async fn redact_audit_entries(conn: &mut PgConnection) -> sqlx::Result<u64> {
+    let mut total = 0;
+    for (predicate, redacted) in [
+        (
+            SUBJECT_PII,
+            r#"jsonb_set(data, '{subject}', '"identifying"')"#,
+        ),
+        (
+            EDIT_PII,
+            r#"jsonb_set(data, '{changes,email}', '"changed"')"#,
+        ),
+    ] {
+        let sql = format!(
+            "UPDATE audit_log SET data = {redacted}
+              WHERE id IN (SELECT id FROM audit_log WHERE {predicate} ORDER BY id LIMIT {REDACT_BATCH})"
+        );
+        loop {
+            let n = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Partial indexes on exactly what [`redact_audit_entries`] looks for, built
+/// `CONCURRENTLY` (writes to the audit log are not blocked while they build; a
+/// migration cannot do that, as it runs in a transaction). A half-built one
+/// left by an interrupted start is dropped and built again.
+pub async fn ensure_audit_indexes(conn: &mut PgConnection) -> sqlx::Result<()> {
+    // One builder at a time, and never waiting for the others: `CREATE INDEX
+    // CONCURRENTLY` waits for every transaction that started before it, so
+    // building while holding the lock other pods wait on (in a transaction of
+    // their own) would deadlock with them. Whoever does not get this lock skips
+    // the build; the pod that has it does it.
+    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(INDEX_LOCK_NAME)
+        .fetch_one(&mut *conn)
         .await?;
-    let upto: Option<i64> =
-        sqlx::query_scalar("SELECT max(id) FROM audit_log WHERE at < now() - interval '5 minutes'")
-            .fetch_one(&mut *tx)
-            .await?;
-    let Some(upto) = upto.filter(|upto| *upto > mark) else {
-        return Ok(0);
-    };
-    let subjects = sqlx::query(
-        r#"UPDATE audit_log SET data = jsonb_set(data, '{subject}', '"identifying"')
-            WHERE id > $1 AND id <= $2
-              AND action IN ('auth.sso_refused', 'user.sso_linked', 'user.sso_unlinked')
-              AND jsonb_typeof(data -> 'subject') = 'string'
-              AND (data ->> 'subject' LIKE '%@%' OR data ->> 'subject' LIKE '%=%')"#,
-    )
-    .bind(mark)
-    .bind(upto)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    let edits = sqlx::query(
-        r#"UPDATE audit_log SET data = jsonb_set(data, '{changes,email}', '"changed"')
-            WHERE id > $1 AND id <= $2
-              AND action = 'user.update'
-              AND jsonb_typeof(data -> 'changes') = 'object'
-              AND data -> 'changes' ? 'email'
-              AND data #>> '{changes,email}' NOT IN ('changed', 'cleared')"#,
-    )
-    .bind(mark)
-    .bind(upto)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    sqlx::query("UPDATE rollout_cleanup SET audit_log_id = $1")
-        .bind(upto)
-        .execute(&mut *tx)
+    if !mine {
+        return Ok(());
+    }
+    let built = build_audit_indexes(&mut *conn).await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+        .bind(INDEX_LOCK_NAME)
+        .execute(&mut *conn)
+        .await;
+    built
+}
+
+async fn build_audit_indexes(conn: &mut PgConnection) -> sqlx::Result<()> {
+    for (name, predicate) in [
+        ("audit_log_unredacted_subject_idx", SUBJECT_PII),
+        ("audit_log_unredacted_edit_idx", EDIT_PII),
+    ] {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+              WHERE c.relname = $1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *conn)
         .await?;
-    tx.commit().await?;
-    Ok(subjects + edits)
+        match valid {
+            Some(true) => continue,
+            Some(false) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP INDEX CONCURRENTLY {name}"
+                )))
+                .execute(&mut *conn)
+                .await?;
+            }
+            None => {}
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX CONCURRENTLY {name} ON audit_log (id) WHERE {predicate}"
+        )))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Failed-login counters keyed by an address as typed (`name:<address>`). The

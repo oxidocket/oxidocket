@@ -378,9 +378,10 @@ clean them up, so they never linger for long:
   (`login_attempts`, 15-minute counters) are deleted;
 - archives staged unsealed (up to 24 hours) are deleted;
 - addresses and email- or DN-shaped SSO subjects in audit entries are redacted.
-  A stored high-water mark (`rollout_cleanup`) means each run reads only new
-  entries and the first reads all of them, so a rollback of any length misses
-  nothing; entries younger than five minutes wait for the next run.
+  The redaction updates every entry that still matches, whatever its age or id,
+  in batches of 5,000, and two partial indexes (built `CONCURRENTLY`, so audit
+  writes are not blocked) keep later runs cheap. On pods that skip migrations
+  it runs in the background after the server is listening.
 
 One thing cannot be cleaned up afterwards: a profile edit on an old pod that
 **clears** an address (`email: null`) only touches the plaintext column, so the

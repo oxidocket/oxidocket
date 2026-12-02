@@ -204,33 +204,176 @@ async fn a_failing_cleanup_does_not_stop_a_start_that_skips_migrations(pool: PgP
     assert!(logs.contains("cleaning rollout leftovers failed"), "{logs}");
 }
 
-/// Redaction goes by a stored high-water mark, not a time window: nothing an
-/// old pod wrote is missed however long the rollback lasted, and a run only
-/// reads what is new.
+/// Redaction does not depend on when or in which order rows were written: it
+/// updates whatever still needs it, so no row is skipped for good.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn audit_redaction_covers_all_history_once_and_then_only_new_rows(pool: PgPool) {
+async fn audit_redaction_covers_every_row_whatever_its_age(pool: PgPool) {
     seed_leftovers(&pool).await;
     let mut conn = pool.acquire().await.unwrap();
-    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
         .await
         .unwrap();
     assert_eq!(leftovers(&pool).await.2, 0, "including the 8 days old row");
-    // A row written after the mark but not yet five minutes old is left for a
-    // later run (it may still belong to a transaction that has not committed).
+    // A row written right now is redacted right now, too.
     sqlx::query(r#"INSERT INTO audit_log (action, target_type, target_id, data) VALUES ('user.sso_linked', 'user', 'h', '{"subject": "leftover.fresh@corp.example"}')"#)
         .execute(&pool)
         .await
         .unwrap();
-    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(leftovers(&pool).await.2, 1);
-    sqlx::query("UPDATE audit_log SET at = now() - interval '10 minutes' WHERE target_id = 'h'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    oxidocket::users::backfill::redact_new_audit_entries(&mut conn)
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
         .await
         .unwrap();
     assert_eq!(leftovers(&pool).await.2, 0);
+    // Nothing is left to do the next time.
+    assert_eq!(
+        oxidocket::users::backfill::redact_audit_entries(&mut conn)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+const PII: &str = r#"{"reason":"not_provisioned","subject":"Late.Commit@Corp.Example"}"#;
+
+/// (b) A short transaction still in flight while an older, long one commits
+/// a higher id: the row must not be passed over for good.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_short_in_flight_row_is_not_skipped_when_a_long_transaction_commits(pool: PgPool) {
+    use sqlx::Connection;
+    let mut short = pool.acquire().await.unwrap();
+    let mut tx = short.begin().await.unwrap();
+    let pii_id: i64 = sqlx::query_scalar(
+        "INSERT INTO audit_log (action, target_type, target_id, data)
+         VALUES ('auth.sso_refused', 'auth_provider', 'x', $1::jsonb) RETURNING id",
+    )
+    .bind(PII)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (at, action, target_type, target_id, data)
+         VALUES (now() - interval '10 minutes', 'import.apply', 'import', 'i', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE audit_log SET at = now() - interval '1 hour' WHERE id = $1")
+        .bind(pii_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    let subject: String =
+        sqlx::query_scalar("SELECT data ->> 'subject' FROM audit_log WHERE id = $1")
+            .bind(pii_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(subject, "identifying", "skipped for good: {subject}");
+}
+
+/// (a) A row in a transaction that stays open for a long time.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_row_in_a_long_open_transaction_is_redacted_once_it_commits(pool: PgPool) {
+    use sqlx::Connection;
+    let mut long = pool.acquire().await.unwrap();
+    let mut tx = long.begin().await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO audit_log (at, action, target_type, target_id, data)
+         VALUES (now() - interval '1 hour', 'auth.sso_refused', 'auth_provider', 'x', $1::jsonb) RETURNING id",
+    )
+    .bind(PII)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (at, action, target_type, target_id, data)
+         VALUES (now() - interval '10 minutes', 'import.apply', 'import', 'i', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    oxidocket::users::backfill::redact_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    let subject: String =
+        sqlx::query_scalar("SELECT data ->> 'subject' FROM audit_log WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(subject, "identifying");
+}
+
+/// A large history is redacted in batches, and the partial indexes that make
+/// each later run cheap exist (and are valid) after the startup data step.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn redaction_is_batched_and_indexed(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO audit_log (action, target_type, target_id, data)
+           SELECT 'user.sso_linked', 'user', g::text, jsonb_build_object('subject', 'p' || g || '@corp.example')
+             FROM generate_series(1, 12000) g",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let n = oxidocket::users::backfill::redact_audit_entries(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(n, 12000);
+    db::prepare(&pool, &SecretKey::from_bytes([3; 32]))
+        .await
+        .unwrap();
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE c.relname LIKE 'audit_log_unredacted_%' AND i.indisvalid",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(valid, 2);
+}
+
+/// `serve` on a pod that skips migrations answers before it cleans up: the
+/// cleanup runs in the background once the listener is bound.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn serve_cleans_rollout_leftovers_in_the_background(pool: PgPool) {
+    let key = STANDARD.encode([3u8; 32]);
+    db::verify_key(&pool, &SecretKey::from_bytes([3; 32]))
+        .await
+        .unwrap();
+    seed_leftovers(&pool).await;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oxidocket"))
+        .arg("serve")
+        .env("OXIDOCKET_DATABASE_URL", url_of(&pool))
+        .env("OXIDOCKET_SECRET_KEY", &key)
+        .env("OXIDOCKET_SKIP_MIGRATIONS", "1")
+        .env("OXIDOCKET_LISTEN", "127.0.0.1:0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut clean = false;
+    for _ in 0..100 {
+        if leftovers(&pool).await == (0, 0, 0) {
+            clean = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(clean, "the server did not clean up in the background");
 }
