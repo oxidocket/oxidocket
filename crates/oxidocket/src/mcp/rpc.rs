@@ -46,9 +46,10 @@ pub fn parse(value: &Value) -> Result<Message, (Value, i64, &'static str)> {
     };
     let id = obj.get("id").cloned();
     if let Some(id) = &id
-        && !(id.is_string() || id.is_number())
+        && !(id.is_string() || id.is_i64() || id.is_u64())
     {
-        return Err((null, INVALID_REQUEST, "id must be a string or a number"));
+        // A float, or an integer beyond 64 bits, could not be echoed back exactly.
+        return Err((null, INVALID_REQUEST, "id must be a string or an integer"));
     }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err((
@@ -110,6 +111,8 @@ mod tests {
             json!("x"),
             json!({"id":1,"method":"ping"}),
             json!({"jsonrpc":"2.0","id":[1],"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":1.5,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":1.0,"method":"ping"}),
             json!({"jsonrpc":"2.0","id":1}),
         ] {
             let (_, code, _) = parse(&bad).unwrap_err();

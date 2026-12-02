@@ -28,8 +28,8 @@ use uuid::Uuid;
 use work_support::{issue, team};
 
 async fn token_id(app: &TestApp, key: &TestUser) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM api_tokens WHERE token_hash = $1")
-        .bind(token::hash(&key.token))
+    sqlx::query_scalar("SELECT id FROM api_tokens WHERE token_hash = ANY($1)")
+        .bind(token::lookup_hashes(&key.token))
         .fetch_one(app.db())
         .await
         .unwrap()

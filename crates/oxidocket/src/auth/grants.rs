@@ -228,6 +228,68 @@ mod tests {
         }
     }
 
+    /// The whole table, written out: what each grant may reach over REST.
+    /// Changing it is a security decision, so it must change here too.
+    #[test]
+    fn the_complete_map_of_what_each_grant_may_reach() {
+        const ISSUE: &str = "/api/v1/issues/{issue_key}";
+        const TYPES: &str = "/api/v1/projects/{key}/issue-types";
+        const STATUSES: &str = "/api/v1/projects/{key}/statuses";
+        let reach = |g: Grant| {
+            let mut v: Vec<(String, &str)> = ROUTES
+                .iter()
+                .filter(|r| r.grants.contains(&g))
+                .map(|r| (r.method.to_string(), r.template))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let want = |mut v: Vec<(&str, &'static str)>| {
+            v.sort_unstable();
+            v.into_iter()
+                .map(|(m, t)| (m.to_owned(), t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reach(Grant::IssuesSearch),
+            want(vec![("GET", "/api/v1/search/issues")])
+        );
+        assert_eq!(
+            reach(Grant::IssuesRead),
+            want(vec![
+                ("GET", ISSUE),
+                ("GET", "/api/v1/issues/{issue_key}/comments")
+            ])
+        );
+        assert_eq!(
+            reach(Grant::IssuesCreate),
+            want(vec![
+                ("POST", "/api/v1/projects/{key}/issues"),
+                ("GET", TYPES),
+                ("GET", STATUSES)
+            ])
+        );
+        assert_eq!(
+            reach(Grant::IssuesUpdate),
+            want(vec![
+                ("GET", ISSUE),
+                ("PATCH", ISSUE),
+                ("POST", "/api/v1/issues/{issue_key}/comments"),
+                ("GET", TYPES),
+                ("GET", STATUSES)
+            ])
+        );
+        assert_eq!(reach(Grant::IssuesDelete), want(vec![("DELETE", ISSUE)]));
+        // `find_users` never calls REST: the resolver runs in-process.
+        assert_eq!(reach(Grant::UsersFind), want(vec![]));
+        // And `permits` agrees with the table for every route and method.
+        for r in ROUTES {
+            for g in Grant::ALL {
+                assert_eq!(g.permits(&r.method, r.template), r.grants.contains(&g));
+            }
+        }
+    }
+
     #[test]
     fn mcp_only_scopes() {
         assert!(is_mcp_only(&["mcp".to_owned()]));

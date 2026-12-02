@@ -41,13 +41,17 @@ img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; \
 frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 pub fn build(state: &AppState) -> Router {
+    let dispatch = crate::mcp::Dispatch::default();
+    dispatch.set(assemble(state, None));
+    assemble(state, Some(dispatch))
+}
+
+fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     let (api_router, openapi) = api::router().split_for_parts();
     let openapi_json = serde_json::to_value(&openapi).unwrap_or_default();
 
-    // The tools of `/mcp` call the finished router (set below).
-    let dispatch = crate::mcp::Dispatch::default();
-    let mut app = Router::new()
-        .merge(crate::mcp::router(dispatch.clone()))
+    let base = mcp.map_or_else(Router::new, crate::mcp::router);
+    let mut app = base
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route(
@@ -116,7 +120,6 @@ pub fn build(state: &AppState) -> Router {
             state.clone(),
             crate::metrics::track,
         ));
-    dispatch.set(app.clone());
     app
 }
 

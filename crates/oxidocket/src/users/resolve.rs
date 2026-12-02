@@ -196,11 +196,21 @@ impl Directory<'_> {
         let hits = self.hits(viewer, &q, search, MAX_MATCHES + 1).await?;
         // The best tier that has exactly one user wins: an exact username
         // beats the people whose names merely contain it.
-        for tier in [Tier::Identifier, Tier::DisplayName] {
-            let mut at_tier = hits.iter().filter(|h| Tier::from(h.tier) == tier);
-            if let (Some(only), None) = (at_tier.next(), at_tier.next()) {
-                return Ok(only.user.id);
-            }
+        let at = |tier: Tier| hits.iter().filter(move |h| Tier::from(h.tier) == tier);
+        if let (Some(only), None) = (at(Tier::Identifier).next(), at(Tier::Identifier).nth(1)) {
+            return Ok(only.user.id);
+        }
+        // Two users matching as identifiers (say a username that looks like
+        // another user's id) is ambiguous: never fall through to a weaker match.
+        if at(Tier::Identifier).nth(1).is_some() {
+            return Err(Self::ambiguous(
+                field,
+                &q,
+                &at(Tier::Identifier).collect::<Vec<_>>(),
+            ));
+        }
+        if let (Some(only), None) = (at(Tier::DisplayName).next(), at(Tier::DisplayName).nth(1)) {
+            return Ok(only.user.id);
         }
         match hits.as_slice() {
             [] if search => Err(ApiError::invalid(
@@ -214,25 +224,29 @@ impl Directory<'_> {
                 ),
             )),
             [only] => Ok(only.user.id),
-            many => {
-                let listed: Vec<String> = many
-                    .iter()
-                    .take(MAX_CANDIDATES)
-                    .map(|h| describe(&h.user))
-                    .collect();
-                let more = if many.len() > MAX_CANDIDATES {
-                    ", and more"
-                } else {
-                    ""
-                };
-                Err(ApiError::invalid(
-                    field,
-                    format!(
-                        "{q:?} matches several users: {}{more}. Repeat it with the exact username.",
-                        listed.join(", ")
-                    ),
-                ))
-            }
+            many => Err(Self::ambiguous(field, &q, &many.iter().collect::<Vec<_>>())),
         }
+    }
+
+    /// The error for a reference that names several users: up to
+    /// [`MAX_CANDIDATES`] of them, as username and display name only.
+    fn ambiguous(field: &str, q: &str, many: &[&Hit]) -> ApiError {
+        let listed: Vec<String> = many
+            .iter()
+            .take(MAX_CANDIDATES)
+            .map(|h| describe(&h.user))
+            .collect();
+        let more = if many.len() > MAX_CANDIDATES {
+            ", and more"
+        } else {
+            ""
+        };
+        ApiError::invalid(
+            field,
+            format!(
+                "{q:?} matches several users: {}{more}. Repeat it with the exact username.",
+                listed.join(", ")
+            ),
+        )
     }
 }

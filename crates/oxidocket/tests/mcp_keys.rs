@@ -219,3 +219,113 @@ async fn grants_imply_nothing_on_rest_for_a_key_that_also_has_scopes(pool: PgPoo
         .await
         .assert_status(403);
 }
+
+/// An MCP-only key is stored under a domain-separated digest, so a release
+/// that predates grants (a pod mid-upgrade, or after a rollback) cannot find
+/// it by the digest it computes and answers 401 instead of reading the scope
+/// marker as "may read REST". Keys with REST scopes are stored as before.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_mcp_only_key_is_not_findable_by_the_legacy_digest(pool: PgPool) {
+    use oxidocket::auth::token;
+    let app = TestApp::new(pool);
+    let alice = app.user("alice").await;
+    let cookie = app.session(&alice).await;
+    let only = create_key(
+        &app,
+        &cookie,
+        json!({ "name": "agent", "mcp_grants": ["issues.read"] }),
+    )
+    .await;
+    only.assert_status(201);
+    let both = create_key(
+        &app,
+        &cookie,
+        json!({ "name": "both", "scopes": ["read"], "mcp_grants": ["issues.read"] }),
+    )
+    .await;
+    both.assert_status(201);
+    let rest_only = create_key(&app, &cookie, json!({ "name": "ci", "scopes": ["read"] })).await;
+    rest_only.assert_status(201);
+
+    let raw = |r: &common::TestResponse| r.json["token"].as_str().unwrap().to_owned();
+    let legacy_rows = |r: &common::TestResponse| {
+        let hash = token::hash(&raw(r));
+        let db = app.db().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM api_tokens WHERE token_hash = $1")
+                .bind(hash)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(legacy_rows(&only).await, 0, "a legacy pod finds nothing");
+    assert_eq!(legacy_rows(&both).await, 1);
+    assert_eq!(legacy_rows(&rest_only).await, 1);
+
+    // The new release still accepts all three, each for what it is.
+    let key = |r: &common::TestResponse| common::TestUser {
+        id: alice.id,
+        username: "alice".into(),
+        token: raw(r),
+    };
+    app.get("/api/v1/me")
+        .token(&key(&only))
+        .send()
+        .await
+        .assert_status(403);
+    app.get("/api/v1/me")
+        .token(&key(&both))
+        .send()
+        .await
+        .assert_status(200);
+    app.get("/api/v1/me")
+        .token(&key(&rest_only))
+        .send()
+        .await
+        .assert_status(200);
+    for r in [&only, &both] {
+        let res = app
+            .post("/mcp")
+            .token(&key(r))
+            .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await;
+        res.assert_status(200);
+        assert_eq!(res.json["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+}
+
+/// One MCP request is one use of the key, however many REST calls its tool
+/// makes (`get_issue` makes two).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_key_is_touched_once_per_mcp_request(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    work_support::issue(&app, &t.member, "OXI", "x").await;
+    let key = app.mcp_key(&t.member, &["issues.read"]).await;
+    for stmt in [
+        "CREATE TABLE touches (n int NOT NULL)",
+        "INSERT INTO touches VALUES (0)",
+        "CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE touches SET n = n + 1; RETURN NEW; END $$",
+        "CREATE TRIGGER bump_after AFTER UPDATE ON api_tokens FOR EACH ROW EXECUTE FUNCTION bump()",
+    ] {
+        sqlx::query(stmt).execute(app.db()).await.unwrap();
+    }
+    let touches = || async {
+        sqlx::query_scalar::<_, i32>("SELECT n FROM touches")
+            .fetch_one(app.db())
+            .await
+            .unwrap()
+    };
+    let res = app
+        .post("/mcp")
+        .token(&key)
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": { "name": "get_issue", "arguments": { "issue": "OXI-1" } } }))
+        .send()
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json["result"]["isError"], false);
+    assert_eq!(touches().await, 1, "two REST calls, one use");
+}

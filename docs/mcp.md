@@ -8,8 +8,9 @@ right now**.
 
 * Endpoint: `POST https://<your-instance>/mcp` (MCP "Streamable HTTP",
   stateless: no sessions, any pod can answer; `GET` is `405`).
-* Protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`. A client that
-  asks for another version gets `400` listing the supported ones. (The
+* Protocol versions: `2025-11-25`, `2025-06-18` (`2025-03-26` allowed JSON-RPC
+  batches, which are not supported, so it is not offered). A client that asks
+  for another version gets `400` listing the supported ones. (The
   `2026-07-28` revision, which drops `initialize`, is a follow-up.)
 * Authentication: `Authorization: Bearer odk_...`. Cookies are ignored.
 
@@ -53,6 +54,13 @@ The key is shown **once**. Treat it like a password and give it an expiry.
   Remove the owner from a project, deactivate them, or demote an administrator,
   and the key loses that right at once. Private projects answer "not found" to
   outsiders, exactly as over REST.
+* **Upgrades and rollbacks.** A key with grants and no scopes is stored under a
+  domain-separated digest (`sha256("oxidocket.mcp-only-key.v1:" || key)`), and
+  the one validator (`auth::validate_token`) checks both digests. A pod from
+  before this feature cannot find such a key, so it answers `401` instead of
+  treating the key as having REST read access. Keys with REST scopes are stored
+  as before. After a rollback, MCP-only keys stop working until you roll
+  forward again.
 * Revoked, expired and deactivated-owner keys are refused, as is an owner who
   must change their password. Each use updates `last_used_at`.
 * Editing the grants of an existing key is not supported yet: create a new key
@@ -170,6 +178,7 @@ the agent can retry with the exact username.
   needed (`initialize`, `notifications/initialized`, `ping`, `tools/list`,
   `tools/call`) is a few hundred lines (`crates/oxidocket/src/mcp/`), so it is
   hand-written, with no new dependency.
-* Requests are limited to 256 KiB and 60 seconds; each REST call a tool makes to
-  25 seconds. Audit entries do not (yet) say a change came through MCP: they
+* Requests are limited to 256 KiB and 60 seconds; the REST calls of one tool
+  call share 45 seconds (each at most 25), so a slow `update_issue` still
+  reports what it saved. Audit entries do not (yet) say a change came through MCP: they
   record the key's owner as the actor.

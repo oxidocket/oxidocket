@@ -305,3 +305,32 @@ async fn minimum_length_cap_and_literal_wildcards(pool: PgPool) {
     assert_eq!(found.users.len(), 10);
     assert!(!found.more);
 }
+
+/// Two users that both match as an identifier (a username that is another
+/// user's id) are ambiguous: the exact tier must not hand the choice to a
+/// weaker one, such as a display name.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn two_identifier_matches_are_ambiguous(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let (alice, _a, bob, root) = people(&app).await;
+    let me = viewer(&bob, false);
+    // Straight into the table: the username rules would refuse this.
+    sqlx::query("UPDATE users SET username = $2 WHERE id = $1")
+        .bind(bob.id)
+        .bind(alice.id.to_string())
+        .execute(app.db())
+        .await
+        .unwrap();
+    // A third user whose display name is that same text: a weaker match.
+    name(&app, &root, &alice.id.to_string()).await;
+    let err = dir(&app)
+        .resolve(&me, &alice.id.to_string(), true, "assignee")
+        .await
+        .unwrap_err();
+    let msg = message(&err, "assignee");
+    assert!(msg.contains("matches several users"), "{msg}");
+    assert!(
+        msg.contains("alice") && msg.contains("Bob Brown") && !msg.contains("root"),
+        "{msg}"
+    );
+}

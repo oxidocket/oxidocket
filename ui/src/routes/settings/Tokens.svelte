@@ -201,7 +201,7 @@
         <code aria-label="New token">{secret}</code>
         <IconButton icon={copied ? 'check' : 'copy'} label={copied ? 'Copied' : 'Copy token'} variant="secondary" onclick={copySecret} />
       </div>
-      <p class="muted try">Save it as <code>OXIDOCKET_TOKEN</code>, then try:</p>
+      <p class="muted try">Save it as <code>OXIDOCKET_TOKEN</code>{createdAccess.scopes.length ? ', then try:' : '.'}</p>
       {#if createdAccess.scopes.length}
         <pre class="snippet">curl -H "Authorization: Bearer $OXIDOCKET_TOKEN" {origin}/api/v1/me</pre>
       {/if}

@@ -193,7 +193,7 @@ impl TestApp {
         )
         .bind(Uuid::now_v7())
         .bind(user.id)
-        .bind(token::hash(&raw))
+        .bind(token::storage_hash(&raw, scopes == ["mcp"]))
         .bind(&raw[..8])
         .bind(scopes.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
         .bind(grants.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())

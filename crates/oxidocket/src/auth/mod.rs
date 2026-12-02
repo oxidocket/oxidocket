@@ -103,20 +103,51 @@ pub struct TokenIdentity {
     pub must_change_password: bool,
 }
 
-/// Validate a raw bearer token and record its use. A presented but invalid
-/// token is an error, never a silent anonymous fallback.
-pub async fn validate_token(db: &sqlx::PgPool, raw: &str) -> Result<TokenIdentity, ApiError> {
-    let row: Option<Row> = sqlx::query_as(
-        "UPDATE api_tokens t SET last_used_at = now()
-           FROM users u
-          WHERE t.token_hash = $1 AND u.id = t.user_id AND u.is_active
-            AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())
-      RETURNING t.id AS token_id, u.id, u.username, u.display_name, u.is_admin, t.scopes,
-                t.mcp_grants, u.must_change_password",
-    )
-    .bind(token::hash(raw))
-    .fetch_optional(db)
-    .await?;
+/// What makes a token usable: found by one of its digests, an active owner,
+/// not revoked, not expired. One text for both ways of reading it.
+macro_rules! usable_token {
+    () => {
+        "t.token_hash = ANY($1) AND u.id = t.user_id AND u.is_active
+            AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())"
+    };
+}
+
+/// The columns of [`Row`].
+macro_rules! token_columns {
+    () => {
+        "t.id AS token_id, u.id, u.username, u.display_name, u.is_admin, t.scopes,
+                t.mcp_grants, u.must_change_password"
+    };
+}
+
+/// Validate a raw bearer token. With `touch` the use is recorded
+/// (`last_used_at`); the in-process calls of one `/mcp` request do not, since
+/// the request itself already did. A presented but invalid token is an
+/// error, never a silent anonymous fallback.
+pub async fn validate_token(
+    db: &sqlx::PgPool,
+    raw: &str,
+    touch: bool,
+) -> Result<TokenIdentity, ApiError> {
+    let sql = if touch {
+        concat!(
+            "UPDATE api_tokens t SET last_used_at = now() FROM users u WHERE ",
+            usable_token!(),
+            " RETURNING ",
+            token_columns!()
+        )
+    } else {
+        concat!(
+            "SELECT ",
+            token_columns!(),
+            " FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE ",
+            usable_token!()
+        )
+    };
+    let row: Option<Row> = sqlx::query_as(sql)
+        .bind(token::lookup_hashes(raw))
+        .fetch_optional(db)
+        .await?;
     let Some(row) = row else {
         return Err(ApiError::Unauthenticated);
     };
@@ -213,7 +244,8 @@ fn require_password_changed(parts: &Parts, must_change: bool) -> Result<(), ApiE
 
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
     if let Some(raw) = bearer(&parts.headers) {
-        let ident = validate_token(&state.db, raw).await?;
+        let internal = parts.extensions.get::<grants::McpGrant>().is_some();
+        let ident = validate_token(&state.db, raw, !internal).await?;
         require_password_changed(parts, ident.must_change_password)?;
         if let Some(mcp) = parts.extensions.get::<grants::McpGrant>() {
             return ident.into_mcp_caller(mcp, parts).map(Some);

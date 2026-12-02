@@ -5,7 +5,9 @@
 //! * **Transport**: MCP "Streamable HTTP", stateless. Every JSON-RPC message
 //!   is a `POST`; the answer is plain JSON (never a stream), and there are no
 //!   sessions, so any pod can serve any request. `GET` is `405`. The
-//!   handshake versions 2025-03-26, 2025-06-18 and 2025-11-25 are supported;
+//!   handshake versions 2025-06-18 and 2025-11-25 are supported (2025-03-26
+//!   allowed JSON-RPC batches, which this server does not do, so it is not
+//!   offered);
 //!   a client that asks for another version gets `400` with the supported
 //!   ones. (The 2026-07-28 revision drops `initialize`; supporting it is a
 //!   follow-up.) It is hand-written rather than built on the `rmcp` SDK, see
@@ -28,8 +30,8 @@ use std::sync::{Arc, OnceLock};
 
 use axum::{
     Extension, Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    body::Body,
+    extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -49,9 +51,13 @@ use crate::{
 };
 
 /// Protocol versions this server speaks, newest first.
-pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 /// A tool call is small: names, ids and some Markdown.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// All the REST calls of one tool call together get this long, so that even
+/// a slow `update_issue` answers (with what was saved) before the 60 second
+/// limit on the whole request.
+const TOOL_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The server's own description, for `initialize`.
 const INSTRUCTIONS: &str = "OxiDocket is a project and issue tracker. These tools act as the \
@@ -83,7 +89,6 @@ impl Dispatch {
 pub fn router(dispatch: Dispatch) -> Router<AppState> {
     Router::new()
         .route("/mcp", post(handle).fallback(not_allowed))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(dispatch))
 }
 
@@ -139,8 +144,16 @@ async fn handle(
     State(state): State<AppState>,
     Extension(dispatch): Extension<Dispatch>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    // Read with our own limit so that an oversized body gets a JSON-RPC error.
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
+        return no_store(rpc_failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            rpc::INVALID_REQUEST,
+            &format!("the request is larger than {} KiB", MAX_BODY_BYTES / 1024),
+        ));
+    };
     match serve(&state, &dispatch, &headers, &body).await {
         Ok(res) | Err(res) => no_store(res),
     }
@@ -165,7 +178,7 @@ async fn serve(
     let Some(raw) = auth::bearer(headers).filter(|t| !t.is_empty()) else {
         return Err(unauthorized());
     };
-    let ident = match auth::validate_token(&state.db, raw).await {
+    let ident = match auth::validate_token(&state.db, raw, true).await {
         Ok(ident) => ident,
         Err(ApiError::Unauthenticated) => return Err(unauthorized()),
         Err(e) => return Err(e.into_response()),
@@ -213,6 +226,7 @@ async fn serve(
                     router,
                     token_id: ident.token_id,
                     bearer: raw,
+                    deadline: tokio::time::Instant::now() + TOOL_BUDGET,
                 },
                 users: Directory {
                     db: &state.db,

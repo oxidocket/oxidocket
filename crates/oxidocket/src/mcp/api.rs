@@ -126,6 +126,8 @@ pub struct Api<'a> {
     pub router: &'a Router,
     pub token_id: Uuid,
     pub bearer: &'a str,
+    /// When the whole tool call must be done (see `mcp::TOOL_BUDGET`).
+    pub deadline: tokio::time::Instant,
 }
 
 impl Api<'_> {
@@ -139,6 +141,16 @@ impl Api<'_> {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<Value, ToolError> {
+        // Each call gets what is left of the tool's budget, at most CALL_TIMEOUT.
+        let limit = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(CALL_TIMEOUT);
+        if limit.is_zero() {
+            return Err(ToolError::new(
+                "the time allowed for this tool call ran out before this step started",
+            ));
+        }
         let Some(mut uri) = fill(route.template, params) else {
             tracing::error!(template = route.template, "MCP route parameters do not fit");
             return Err(ToolError::new("internal error"));
@@ -166,7 +178,7 @@ impl Api<'_> {
             tracing::error!(error = %e, "MCP request could not be built");
             ToolError::new("internal error")
         })?;
-        let res = tokio::time::timeout(CALL_TIMEOUT, self.router.clone().oneshot(req))
+        let res = tokio::time::timeout(limit, self.router.clone().oneshot(req))
             .await
             .map_err(|_| ToolError::new("the request timed out; try again"))?
             .map_err(|e| {
@@ -213,6 +225,27 @@ mod tests {
         // Placeholders and values must match one to one.
         assert!(fill("/api/v1/issues/{issue_key}", &[]).is_none());
         assert!(fill("/api/v1/issues/{issue_key}", &[("other", "x")]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_stops_the_next_call_before_it_is_made() {
+        let api = Api {
+            router: &Router::new(),
+            token_id: Uuid::nil(),
+            bearer: "odk_x",
+            deadline: tokio::time::Instant::now(),
+        };
+        let err = api
+            .call(
+                Grant::IssuesRead,
+                &crate::auth::grants::GET_ISSUE,
+                &[("issue_key", "OXI-1")],
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("time allowed"), "{}", err.message);
     }
 
     #[test]

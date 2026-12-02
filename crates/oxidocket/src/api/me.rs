@@ -30,7 +30,7 @@ use crate::{
     audit,
     auth::{
         AuthUser, Credential, SESSION_COOKIE, bearer,
-        grants::{Grant, MCP_ONLY_SCOPE},
+        grants::{Grant, MCP_ONLY_SCOPE, is_mcp_only},
         password, session, token,
     },
     error::{ApiError, ApiResult, Problem},
@@ -807,7 +807,7 @@ async fn create_token(
     .bind(Uuid::now_v7())
     .bind(user.id)
     .bind(&name)
-    .bind(token::hash(&raw))
+    .bind(token::storage_hash(&raw, is_mcp_only(&scopes)))
     .bind(&raw[..12])
     .bind(&scopes)
     .bind(&mcp_grants)

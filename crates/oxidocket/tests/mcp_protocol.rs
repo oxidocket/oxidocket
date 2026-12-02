@@ -257,14 +257,78 @@ async fn malformed_requests_get_protocol_errors(pool: PgPool) {
             .contains("2025-11-25")
     );
 
-    // Bodies have a small limit.
+    // 2025-03-26 allowed batches, which are not supported, so it is not offered.
+    let res = app
+        .post("/mcp")
+        .token(&key)
+        .header("mcp-protocol-version", "2025-03-26")
+        .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await;
+    res.assert_status(400);
+    assert!(
+        !res.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("supported: 2025-11-25, 2025-06-18, 2025-03-26")
+    );
+    let init = rpc(
+        &app,
+        &key,
+        "initialize",
+        json!({ "protocolVersion": "2025-03-26" }),
+    )
+    .await;
+    assert_eq!(init.json["result"]["protocolVersion"], "2025-11-25");
+
+    // Ids are echoed exactly; ones that could not be are refused.
+    for id in [
+        json!(9_007_199_254_740_993_u64),
+        json!(-5),
+        json!("abc"),
+        json!(0),
+    ] {
+        let res = send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })).await;
+        res.assert_status(200);
+        assert_eq!(res.json["id"], id);
+        // Byte for byte, not only as a parsed value.
+        assert!(
+            res.text().contains(&format!("\"id\":{id}")),
+            "{}",
+            res.text()
+        );
+    }
+    for id in [
+        "1.5",
+        "1.0",
+        "1e3",
+        "18446744073709551616",
+        "-9223372036854775809",
+        "null",
+        "true",
+    ] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#);
+        let res = app
+            .post("/mcp")
+            .token(&key)
+            .body("application/json", body)
+            .send()
+            .await;
+        res.assert_status(400);
+        assert_eq!(res.json["error"]["code"], -32600, "{id}");
+    }
+
+    // Bodies have a small limit, and the refusal is a JSON-RPC error too.
     let big = "x".repeat(300 * 1024);
-    app.post("/mcp")
+    let res = app
+        .post("/mcp")
         .token(&key)
         .json(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": { "pad": big } }))
         .send()
-        .await
-        .assert_status(413);
+        .await;
+    res.assert_status(413);
+    assert_eq!(res.json["error"]["code"], -32600);
+    assert_eq!(res.header("content-type"), Some("application/json"));
 }
 
 async fn list(app: &TestApp, key: &common::TestUser) -> common::TestResponse {
@@ -272,8 +336,8 @@ async fn list(app: &TestApp, key: &common::TestUser) -> common::TestResponse {
 }
 
 async fn last_used(app: &TestApp, key: &common::TestUser) -> Option<chrono::DateTime<chrono::Utc>> {
-    sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE token_hash = $1")
-        .bind(oxidocket::auth::token::hash(&key.token))
+    sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE token_hash = ANY($1)")
+        .bind(oxidocket::auth::token::lookup_hashes(&key.token))
         .fetch_one(app.db())
         .await
         .unwrap()
@@ -286,8 +350,8 @@ async fn keys_that_fail_the_ordinary_checks_are_rejected(pool: PgPool) {
 
     let revoked = app.mcp_key(&alice, &["issues.read"]).await;
     list(&app, &revoked).await.assert_status(200);
-    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE token_hash = $1")
-        .bind(oxidocket::auth::token::hash(&revoked.token))
+    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE token_hash = ANY($1)")
+        .bind(oxidocket::auth::token::lookup_hashes(&revoked.token))
         .execute(app.db())
         .await
         .unwrap();
@@ -295,9 +359,9 @@ async fn keys_that_fail_the_ordinary_checks_are_rejected(pool: PgPool) {
 
     let expired = app.mcp_key(&alice, &["issues.read"]).await;
     sqlx::query(
-        "UPDATE api_tokens SET expires_at = now() - interval '1 minute' WHERE token_hash = $1",
+        "UPDATE api_tokens SET expires_at = now() - interval '1 minute' WHERE token_hash = ANY($1)",
     )
-    .bind(oxidocket::auth::token::hash(&expired.token))
+    .bind(oxidocket::auth::token::lookup_hashes(&expired.token))
     .execute(app.db())
     .await
     .unwrap();
