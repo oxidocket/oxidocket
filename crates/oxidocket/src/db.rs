@@ -71,13 +71,7 @@ pub async fn verify_key(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::
     }
     // Not recorded yet: make sure existing sealed data opens before trusting
     // this key as the one.
-    let sample: Option<(uuid::Uuid, Vec<u8>)> =
-        sqlx::query_as("SELECT id, email_ct FROM users WHERE email_ct IS NOT NULL LIMIT 1")
-            .fetch_optional(db)
-            .await?;
-    if let Some((id, ct)) = sample
-        && crate::users::email::open(key, id, &ct).is_err()
-    {
+    if !sealed_data_opens(db, key).await? {
         return Err(mismatch());
     }
     sqlx::query("INSERT INTO instance_key_check (value) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -93,6 +87,69 @@ pub async fn verify_key(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::
     } else {
         Err(mismatch())
     }
+}
+
+/// Whether one value from every store of sealed data (SSO provider secrets,
+/// email addresses, SSO identities, staged archives and their analyses) opens
+/// with `key`. Stores that hold nothing sealed yet count as fine.
+async fn sealed_data_opens(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Result<bool> {
+    use crate::{
+        portability::{staged, store},
+        sso::Provider,
+        users::{email, external},
+    };
+    let provider: Option<(uuid::Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, secrets FROM auth_providers WHERE secrets IS NOT NULL LIMIT 1")
+            .fetch_optional(db)
+            .await?;
+    if let Some((id, ct)) = provider
+        && key.open(&Provider::secrets_aad(id), &ct).is_err()
+    {
+        return Ok(false);
+    }
+    let address: Option<(uuid::Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, email_ct FROM users WHERE email_ct IS NOT NULL LIMIT 1")
+            .fetch_optional(db)
+            .await?;
+    if let Some((id, ct)) = address
+        && email::open(key, id, &ct).is_err()
+    {
+        return Ok(false);
+    }
+    let identity: Option<(uuid::Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, external_id_ct FROM users WHERE external_id_ct IS NOT NULL LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await?;
+    if let Some((id, ct)) = identity
+        && external::open(key, id, &ct).is_err()
+    {
+        return Ok(false);
+    }
+    // A sealed chunk starts with the version byte 1 (older ones are purged).
+    let chunk: Option<(uuid::Uuid, i32, Vec<u8>)> = sqlx::query_as(
+        "SELECT archive_id, seq, data FROM portability_chunks
+          WHERE substring(data FROM 1 FOR 1) = '\x01'::bytea LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await?;
+    if let Some((id, seq, ct)) = chunk
+        && store::open_chunk(key, id, seq, &ct).is_err()
+    {
+        return Ok(false);
+    }
+    let analyses: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, analysis FROM portability_archives
+          WHERE analysis IS NOT NULL ORDER BY created_at DESC LIMIT 5",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, mut analysis) in analyses {
+        if staged::open_emails(&mut analysis, key, id).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Upper bound for health and metrics database probes, so a stuck pool

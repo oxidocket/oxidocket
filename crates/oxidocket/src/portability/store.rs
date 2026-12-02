@@ -96,6 +96,16 @@ fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
     aad
 }
 
+/// Open a stored chunk of `archive_id` at position `seq`.
+pub fn open_chunk(
+    key: &SecretKey,
+    archive_id: Uuid,
+    seq: i32,
+    sealed: &[u8],
+) -> Result<Vec<u8>, crate::crypto::SecretError> {
+    key.open(&chunk_aad(archive_id, seq), sealed)
+}
+
 pub async fn put_chunk(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -181,7 +191,7 @@ async fn chunk(db: &PgPool, key: &SecretKey, id: Uuid, seq: i32) -> sqlx::Result
     .fetch_optional(db)
     .await?;
     sealed
-        .map(|s| key.open(&chunk_aad(id, seq), &s))
+        .map(|s| open_chunk(key, id, seq, &s))
         .transpose()
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }

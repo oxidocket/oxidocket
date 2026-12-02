@@ -317,7 +317,9 @@ addresses and user agents are planned.
 - **Keys.** There is one instance key. Rotation and a versioned keyring are not
   implemented yet (the format reserves a version byte for them). The first
   start records a check value of the key in the database
-  (`instance_key_check`); every later start (`serve`, `migrate`,
+  (`instance_key_check`), after the key has opened a sample from every store of
+  sealed data that already exists (SSO provider secrets, addresses, SSO
+  identities, staged archives); every later start (`serve`, `migrate`,
   `create-admin`, also with `OXIDOCKET_SKIP_MIGRATIONS=1`) compares it and
   **refuses to start with a different key**, so a wrong key can never store
   new data under a second key. If the key is lost, the encrypted data cannot
