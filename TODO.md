@@ -45,6 +45,48 @@ these items as issues and delete this file.
     - tampered ciphertexts and wrong-row associated data are rejected.
   - Document the threat model in `docs/ARCHITECTURE.md` and the keys in `docs/operations.md`.
 
+- [ ] **Detect personal information in free text and replace it with pointers to an encrypted PI table**
+  - Why: issue descriptions, comments and other free text are full of email addresses pasted in by users. Today they are stored as plaintext, which defeats column encryption. Under the GDPR (and similar EU rules) we must protect them and be able to erase them.
+  - **Detect at write time, and replace.**
+    - When text is saved, find email addresses in it and replace each with an opaque reference such as `{{pi:<uuid>}}`. The exact syntax is to be decided; it must be unambiguous, safe in Markdown, and impossible for users to forge so that it points at someone else's entry.
+    - The value goes into a new `pi_values` table:
+      - the value encrypted with `crate::crypto`, with associated data binding it to the table and row id;
+      - a blind index of the normalised value, for exact search and deduplication;
+      - the kind (`email` to start with);
+      - the owning project or scope, for access checks and erasure.
+    - If the address belongs to a known user, consider a user reference (`{{user:<id>}}`) instead. Their email then lives only in `users`, and visibility rules decide whether it is shown.
+    - Design the mechanism for more kinds later: phone numbers, IBANs, national ids, IP addresses.
+  - **Interpolate at read time.** Virtually every text field must support it.
+    - Fields:
+      - issue summaries, descriptions and comments;
+      - custom-field text;
+      - project and workflow descriptions;
+      - attachment names;
+      - issue history (old and new values);
+      - notification and @mention text;
+      - outgoing email bodies;
+      - webhooks and SSE event payloads;
+      - MCP tool results;
+      - search snippets.
+    - One shared module resolves references in batches, so there are no N+1 lookups.
+    - The REST API returns interpolated text by default, plus an option for the raw form. Edits round-trip: the UI edits the interpolated text and re-tokenises it on save, without creating duplicate rows.
+    - A reader who can see the issue sees the value. Decide whether some kinds are masked by default.
+  - **Erasure (the GDPR right to be forgotten).** Deleting or crypto-shredding a `pi_values` row redacts the value everywhere it is referenced (for example "[removed]"), without rewriting every text field.
+    - Provide an admin flow to find and erase all PI matching an address, by blind-index lookup across every field.
+    - Audit the erasure without recording the value.
+  - **Search and OQL.** An exact email in a text search matches through the blind index. Substring search inside PI values is not supported, or only through the admin decrypt-and-filter path.
+  - **Edge cases:**
+    - addresses inside code blocks, inline code, URLs (`mailto:`), and quoted email headers;
+    - obfuscated forms ("name at example dot com"): decide whether to detect them;
+    - false positives such as `user@host` in logs or `npm` package specs like `@scope/pkg@1.0`;
+    - very large pastes;
+    - concurrent edits.
+  - **Migration.**
+    - A resumable backfill tokenises existing text, issue history and notifications.
+    - Prove nothing is left with the same scan as the email encryption work: `pg_dump` contains no fixture addresses.
+  - **Exports.** Archives carry the user's data, so decide whether they carry interpolated text or tokens plus the PI values. The import → export round-trip must stay byte-identical.
+  - **Compliance.** Record it in a DPIA-style section of `docs/ARCHITECTURE.md` (data minimisation, purpose, retention and erasure), and test every field listed above.
+
 - [ ] **Revisit: problems found while encrypting email addresses** (`feat/encrypt-email`, December 2026 review)
   - Still open: accepted for now and documented, to revisit.
     - **Clears made during a rolling upgrade are lost.** An address cleared on a pod still running the previous release reappears on new pods, and login by it still works. No cheap guard was found; the clear must be redone after the rollout.
