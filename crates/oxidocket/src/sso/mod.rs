@@ -821,6 +821,9 @@ mod tests {
     fn email_shaped_subjects_are_logged_as_a_digest() {
         let key = crate::crypto::SecretKey::from_bytes([1; 32]);
         assert_eq!(audit_subject(&key, "alice-sub-42"), "alice-sub-42");
+        // A distinguished name carries a person's name.
+        let dn = audit_subject(&key, "cn=Alice Smith,ou=people,dc=example");
+        assert!(dn.starts_with("identifying:") && !dn.to_lowercase().contains("alice"));
         let a = audit_subject(&key, "Alice@Example.org");
         assert!(a.starts_with("identifying:") && !a.to_lowercase().contains("alice"));
         assert_eq!(a, audit_subject(&key, "alice@example.org"));

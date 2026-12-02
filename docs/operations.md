@@ -305,7 +305,11 @@ addresses and user agents are planned.
   that look like an email are logged as a digest; logs never contain
   addresses. The identity subject gets the same blind-index treatment as the
   address (unique per sign-in source), and the provider part stays readable so
-  provider-level checks keep working.
+  provider-level checks keep working. An identity imported from an archive that
+  does not have the `<provider id>:<subject>` shape (a hand-edited archive) is
+  stored and matched like any other, but has no readable provider part, so
+  unlinking it and the provider-level checks do not see it; it can never match a
+  real sign-in anyway.
 - **Archives are not the database.** An export archive carries the addresses
   in plaintext when it includes emails (users own their data, and export to
   import must round-trip byte for byte), and an instance export always does.
@@ -351,11 +355,20 @@ Email encryption follows expand/contract:
 old pods are still serving. From then on **old pods cannot read or write
 addresses**: they show no email, login by email fails on them, and a sign-up or
 profile edit that sets an address fails with a server error (the `CHECK`
-refuses plaintext, loudly, instead of silently storing it). Nobody is locked
-out (username login works). The window lasts until the rollout finishes; avoid
-address edits during it. Rolling back to the previous release leaves the data
-intact (it stays encrypted) but that release cannot see addresses; roll
-forward again to fix it.
+refuses plaintext, loudly, instead of silently storing it). The same goes for
+SSO identities (`external_id`): **on an old pod nobody can sign in through
+single sign-on** (the identity cannot be found, and creating the account again
+is refused), while username and password login keeps working. Accounts that
+only have SSO are therefore locked out of old pods for the window. It lasts
+until the rollout finishes; avoid address edits during it. Rolling back to the previous release leaves the data
+intact (it stays encrypted) but that release cannot see addresses or SSO
+identities; roll forward again to fix it.
+
+Exports and uploads staged while pods of both kinds run: a new pod asked for an
+archive that an old pod stored (unsealed) answers `409` with "export it again";
+it is deleted at the next start. An old pod asked for an archive a new pod
+stored gets the sealed bytes, not an archive: download it again once the rollout
+is finished.
 
 Old pods also write things the new code would not. Every start of a new pod
 (including Helm app pods, which skip migrations) and the hourly housekeeping

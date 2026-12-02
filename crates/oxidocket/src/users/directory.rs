@@ -188,6 +188,23 @@ impl EmailDirectory {
         }
     }
 
+    /// Store a scan that started when the epoch was `epoch`. An invalidation
+    /// that arrived while scanning means the scan may be stale: it answers the
+    /// search that made it, but is not kept. Neither is a directory too big to
+    /// hold.
+    fn keep(&self, epoch: u64, entries: &Arc<Vec<(Uuid, String)>>) {
+        self.apply_events();
+        if entries.len() <= MAX_CACHED
+            && epoch == self.epoch.load(Ordering::SeqCst)
+            && let Ok(mut cached) = self.cached.write()
+        {
+            *cached = Some(Loaded {
+                at: Instant::now(),
+                entries: Arc::clone(entries),
+            });
+        }
+    }
+
     fn fresh(&self) -> Option<Arc<Vec<(Uuid, String)>>> {
         self.apply_events();
         let cached = self.cached.read().ok()?;
@@ -213,18 +230,7 @@ impl EmailDirectory {
             }
             let epoch = self.epoch.load(Ordering::SeqCst);
             let entries = Arc::new(load(db, key).await?);
-            // An invalidation that arrived while scanning means the scan
-            // may be stale: use it for this search, but do not keep it.
-            self.apply_events();
-            if entries.len() <= MAX_CACHED
-                && epoch == self.epoch.load(Ordering::SeqCst)
-                && let Ok(mut cached) = self.cached.write()
-            {
-                *cached = Some(Loaded {
-                    at: Instant::now(),
-                    entries: Arc::clone(&entries),
-                });
-            }
+            self.keep(epoch, &entries);
             entries
         };
         Ok(filter(&entries, &wanted))
@@ -237,4 +243,69 @@ fn filter(entries: &[(Uuid, String)], wanted: &Fragment) -> Vec<Uuid> {
         .filter(|(_, address)| wanted.matches_lowered(address))
         .map(|(id, _)| *id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(n: usize) -> Arc<Vec<(Uuid, String)>> {
+        Arc::new(
+            (0..n)
+                .map(|i| (Uuid::now_v7(), format!("user{i}@example.com")))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn filtering_is_a_case_insensitive_substring_match_that_keeps_order() {
+        let list = vec![
+            (Uuid::from_u128(1), "ada@example.com".to_owned()),
+            (Uuid::from_u128(2), "bob@xn--bcher-kva.example".to_owned()),
+            (Uuid::from_u128(3), "carol@example.com".to_owned()),
+        ];
+        let ids = |q: &str| filter(&list, &Fragment::new(q));
+        assert_eq!(ids("EXAMPLE.com"), [Uuid::from_u128(1), Uuid::from_u128(3)]);
+        assert_eq!(ids("b\u{fc}cher"), [Uuid::from_u128(2)]);
+        assert_eq!(ids("nobody"), Vec::<Uuid>::new());
+        assert_eq!(ids("  "), Vec::<Uuid>::new());
+    }
+
+    #[test]
+    fn a_scan_that_raced_an_invalidation_is_not_kept() {
+        let dir = EmailDirectory::new(&Events::default());
+        // No invalidation in between: kept.
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &entries(3));
+        assert!(dir.is_loaded());
+        // Invalidated while a scan was running: the cache is dropped and the
+        // scan is not stored.
+        let epoch = dir.epoch.load(Ordering::SeqCst);
+        dir.invalidate();
+        assert!(!dir.is_loaded());
+        dir.keep(epoch, &entries(3));
+        assert!(!dir.is_loaded());
+    }
+
+    #[test]
+    fn events_drop_the_cache_and_the_age_bounds_it() {
+        let events = Events::default();
+        let dir = EmailDirectory::with_max_age(&events, Duration::from_millis(50));
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &entries(2));
+        assert!(dir.fresh().is_some());
+        events.deliver_local(Event::new("other", EMAIL_CHANGED, serde_json::json!({})));
+        assert!(dir.fresh().is_some(), "other topics do not matter");
+        events.deliver_local(Event::new(TOPIC, EMAIL_CHANGED, serde_json::json!({})));
+        assert!(dir.fresh().is_none());
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &entries(2));
+        assert!(dir.fresh().is_some());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(dir.fresh().is_none(), "the age bound");
+    }
+
+    #[test]
+    fn a_directory_above_the_limit_is_not_kept() {
+        let dir = EmailDirectory::new(&Events::default());
+        dir.keep(dir.epoch.load(Ordering::SeqCst), &entries(MAX_CACHED + 1));
+        assert!(!dir.is_loaded());
+    }
 }

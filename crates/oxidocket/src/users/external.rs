@@ -64,6 +64,21 @@ pub fn open(key: &SecretKey, user_id: Uuid, ct: &[u8]) -> Result<String, SecretE
 mod tests {
     use super::*;
 
+    /// A ciphertext sealed for one column never opens as the other, and the
+    /// blind indexes of the two columns are unrelated (a lower-case value, so
+    /// the email folding cannot be what makes them differ).
+    #[test]
+    fn the_email_and_external_id_columns_do_not_share_ciphertexts_or_indexes() {
+        let key = SecretKey::from_bytes([1; 32]);
+        let id = Uuid::now_v7();
+        let value = "same.value@example.org";
+        let as_email = super::super::email::seal(&key, id, value);
+        let as_external = seal(&key, id, value);
+        assert!(open(&key, id, &as_email.ct).is_err());
+        assert!(super::super::email::open(&key, id, &as_external.stored.ct).is_err());
+        assert_ne!(as_email.bidx, as_external.stored.bidx);
+    }
+
     #[test]
     fn external_ids_are_sealed_per_row_and_indexed_exactly() {
         let key = SecretKey::from_bytes([1; 32]);

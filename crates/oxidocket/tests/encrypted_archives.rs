@@ -202,3 +202,35 @@ async fn plain_chunks_from_before_the_upgrade_are_deleted(pool: PgPool) {
     assert_eq!(left, [new]);
     assert_eq!(backfill::purge_unsealed_archives(&pool).await.unwrap(), 0);
 }
+
+/// A new pod asked for an archive that an old pod staged unsealed answers
+/// with a clear problem before any header goes out, not a 200 with no body.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_unreadable_stored_export_is_refused_before_the_download_starts(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    let res = app.post("/api/v1/admin/export").token(&root).send().await;
+    res.assert_status(202);
+    let job = res.json["job_id"].as_str().unwrap().to_owned();
+    portability_support::run_jobs(&app).await;
+    let url = format!("/api/v1/exports/{job}/download");
+    app.get(&url).token(&root).send().await.assert_status(200);
+
+    // The way an old pod stored it: plain bytes.
+    sqlx::query("UPDATE portability_chunks SET data = $2 WHERE archive_id = $1 AND seq = 0")
+        .bind(job.parse::<Uuid>().unwrap())
+        .bind(b"plain zstd-ish bytes".as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = app.get(&url).token(&root).send().await;
+    res.assert_status(409);
+    assert!(
+        res.json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("export it again"),
+        "{}",
+        res.text()
+    );
+}
