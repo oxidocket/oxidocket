@@ -183,7 +183,7 @@ async fn link_identity(
         ));
     }
     let updated = sqlx::query(
-        "UPDATE users SET auth_source = $2, external_id = NULL, external_id_ct = $3,
+        "UPDATE users SET auth_source = $2, external_id_ct = $3,
                 external_id_bidx = $4, external_provider_id = $5,
                 password_hash = NULL, sso_proven_at = NULL, updated_at = now()
           WHERE id = $1 AND auth_source = 'local'",
@@ -289,7 +289,7 @@ async fn unlink_identity(
         Some(ct) => {
             let full = open_external(&state.config.secret_key, user_id, &ct)?;
             sqlx::query(
-                "UPDATE users SET auth_source = 'local', external_id = NULL, external_id_ct = NULL,
+                "UPDATE users SET auth_source = 'local', external_id_ct = NULL,
                     external_id_bidx = NULL, external_provider_id = NULL,
                     sso_proven_at = NULL, updated_at = now()
               WHERE id = $1",

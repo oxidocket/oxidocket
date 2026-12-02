@@ -754,8 +754,8 @@ impl<'a> Writer<'a> {
             actor.push(h.actor_id);
             at.push(h.at);
             field.push(h.field.clone());
-            old.push(h.old.clone());
-            new.push(h.new.clone());
+            old.push(crate::work::history::recorded(&h.field, &h.old));
+            new.push(crate::work::history::recorded(&h.field, &h.new));
         }
         self.savepoint().await?;
         // In file order, so ids (and ties) keep the archive's order.
@@ -1080,26 +1080,35 @@ async fn insert_user(
         .as_deref()
         .filter(|_| full)
         .map(|e| crate::users::external::seal(key, id, e));
+    let names =
+        crate::users::name::seal(key, id, username, &u.display_name, u.avatar_url.as_deref());
     sqlx::query(
-        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, auth_source,
+        "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                            display_name_ct, avatar_url_ct,
+                            password_hash, auth_source,
                             external_id_ct, external_id_bidx, external_provider_id,
-                            is_admin, is_active, avatar_url, preferences, created_at, updated_at, last_login_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 COALESCE($15, now()), COALESCE($16, now()), $17)",
+                            is_admin, is_active, preferences, created_at, updated_at, last_login_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 COALESCE($16, now()), COALESCE($17, now()), $18)",
     )
     .bind(id)
-    .bind(username)
+    .bind(&names.username.ct)
+    .bind(&names.username.bidx)
     .bind(email.as_ref().map(|s| &s.ct))
     .bind(email.as_ref().map(|s| &s.bidx))
-    .bind(&u.display_name)
+    .bind(&names.display_name)
+    .bind(&names.avatar_url)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
-    .bind(if full { u.auth_source.as_deref().unwrap_or("local") } else { "local" })
+    .bind(if full {
+        u.auth_source.as_deref().unwrap_or("local")
+    } else {
+        "local"
+    })
     .bind(external.as_ref().map(|e| &e.stored.ct))
     .bind(external.as_ref().map(|e| &e.stored.bidx))
     .bind(external.as_ref().and_then(|e| e.provider))
     .bind(account.is_some_and(|a| a.is_admin))
     .bind(account.is_some_and(|a| a.is_active))
-    .bind(&u.avatar_url)
     .bind(account.map_or_else(|| json!({}), |a| a.preferences.clone()))
     .bind(account.map(|a| a.created_at))
     .bind(account.map(|a| a.updated_at))
@@ -1107,9 +1116,7 @@ async fn insert_user(
     .execute(&mut *conn)
     .await
     .map_err(crate::users::map_unique_violation)?;
-    if email.is_some() {
-        crate::users::directory::announce_email_change(&mut *conn).await?;
-    }
+    crate::users::directory::announce_change(&mut *conn).await?;
     Ok(())
 }
 

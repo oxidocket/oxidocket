@@ -15,7 +15,7 @@ use identity_support::{PASSWORD, app_with, login};
 use oxidocket::{
     auth,
     crypto::SecretKey,
-    users::{self, backfill, email},
+    users::{self, email},
 };
 use portability_support::{export, upload};
 use serde_json::{Value, json};
@@ -90,10 +90,6 @@ fn signup_app(pool: PgPool) -> TestApp {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn no_table_holds_an_address_in_plaintext(pool: PgPool) {
     let app = signup_app(pool.clone());
-    // The schema as production has it: backfill run, plaintext guard in place.
-    backfill::run(app.db(), &app.state.config.secret_key)
-        .await
-        .unwrap();
     let root = app.admin("root").await;
 
     // Signup.
@@ -276,8 +272,6 @@ async fn no_table_holds_an_address_in_plaintext(pool: PgPool) {
         let hits = plaintext_hits(&pool, needle).await;
         assert!(hits.is_empty(), "{needle:?} found in plaintext in {hits:?}");
     }
-    // The scan itself works: the harness user's username is findable.
-    assert!(!plaintext_hits(&pool, "selfedit").await.is_empty());
 }
 
 /// A dry run and an apply keep the stored analysis, plan results, job rows and
@@ -300,9 +294,6 @@ async fn import_dry_runs_and_applies_keep_addresses_out_of_the_row_data(pool: Pg
     let archive = export(&a, &root, "/api/v1/admin/export").await;
 
     let (b, db_b) = fresh_instance(&pool).await;
-    backfill::run(b.db(), &b.state.config.secret_key)
-        .await
-        .unwrap();
     let importer = b.admin("importer").await;
     b.set_email(
         importer.id,
@@ -337,12 +328,7 @@ async fn import_dry_runs_and_applies_keep_addresses_out_of_the_row_data(pool: Pg
         assert!(hits.is_empty(), "{needle:?} found in {hits:?}");
     }
     // Imported addresses are readable again through the application.
-    let imported: Option<String> =
-        sqlx::query_scalar("SELECT id::text FROM users WHERE username = 'exported'")
-            .fetch_optional(b.db())
-            .await
-            .unwrap();
-    let imported: Uuid = imported.unwrap().parse().unwrap();
+    let imported: Uuid = b.id_of("exported").await;
     assert_eq!(b.email_of(imported).await.as_deref(), Some(NEEDLE));
     drop_instance(&pool, b, &db_b).await;
 }
@@ -644,10 +630,7 @@ async fn the_limiter_counts_email_failures_by_account_and_never_stores_the_addre
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert!(
-        keys.iter().any(|k| k.starts_with("name:email:")),
-        "{keys:?}"
-    );
+    assert!(keys.iter().any(|k| k.starts_with("name:h1:")), "{keys:?}");
     assert!(keys.iter().all(|k| !k.contains("quux")), "{keys:?}");
 }
 
@@ -775,281 +758,15 @@ async fn audit_entries_say_an_address_changed_not_what_it_became(pool: PgPool) {
     .unwrap();
     assert_eq!(rows[0]["email"], "changed");
     assert_eq!(rows[1]["email"], "cleared");
-    assert_eq!(rows[1]["display_name"], "Carol");
-}
-
-/// Entries written before the encryption are redacted by the migration.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn old_audit_entries_are_redacted_by_the_migration(pool: PgPool) {
-    sqlx::query(
-        "INSERT INTO audit_log (action, target_type, target_id, data) VALUES
-           ('user.update', 'user', 'x', '{\"changes\": {\"email\": \"old.leak@distinct-mail.example\", \"display_name\": \"D\"}}'),
-           ('user.update', 'user', 'y', '{\"changes\": {\"display_name\": \"E\"}}'),
-           ('project.update', 'project', 'z', '{\"changes\": \"not an object\"}')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let migration = include_str!("../migrations/0105_encrypt_email.sql");
-    let redaction = &migration[migration.find("UPDATE audit_log").unwrap()..];
-    // One statement at a time (a prepared statement holds only one).
-    for statement in redaction.split(";\n").filter(|s| !s.trim().is_empty()) {
-        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    assert!(plaintext_hits(&pool, "old.leak").await.is_empty());
-    let kept: Value = sqlx::query_scalar("SELECT data FROM audit_log WHERE target_id = 'x'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     assert_eq!(
-        kept["changes"],
-        json!({ "email": "changed", "display_name": "D" })
+        rows[1]["display_name"], "changed",
+        "the name itself is not recorded"
     );
 }
 
 // ---------------------------------------------------------------------------
 // Backfill (expand/contract)
 // ---------------------------------------------------------------------------
-
-async fn plaintext_user(pool: &PgPool, username: &str, address: Option<&str>) -> Uuid {
-    let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO users (id, username, email, display_name) VALUES ($1, $2, $3, $2)")
-        .bind(id)
-        .bind(username)
-        .bind(address)
-        .execute(pool)
-        .await
-        .unwrap();
-    id
-}
-
-async fn plaintext_count(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM users WHERE email IS NOT NULL")
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn backfill_encrypts_plaintext_rows_and_closes_the_door(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    let ada = plaintext_user(&pool, "ada", Some("Ada@Example.COM")).await;
-    let bue = plaintext_user(&pool, "bue", Some("x@bücher.example")).await;
-    let none = plaintext_user(&pool, "none", None).await;
-    let blank = plaintext_user(&pool, "blank", Some("  ")).await;
-
-    assert!(
-        !plaintext_hits(&pool, "example.com").await.is_empty(),
-        "the scan sees plaintext"
-    );
-    assert_eq!(backfill::run(&pool, &key).await.unwrap(), 3);
-    assert_eq!(plaintext_count(&pool).await, 0);
-
-    let read = |id: Uuid| {
-        let (pool, key) = (pool.clone(), key.clone());
-        async move {
-            let ct: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT email_ct FROM users WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            ct.map(|ct| email::open(&key, id, &ct).unwrap())
-        }
-    };
-    assert_eq!(
-        read(ada).await.as_deref(),
-        Some("Ada@Example.COM"),
-        "kept as written"
-    );
-    assert_eq!(read(bue).await.as_deref(), Some("x@bücher.example"));
-    assert_eq!(read(none).await, None);
-    assert_eq!(read(blank).await, None, "a blank address means none");
-    let bidx: Vec<u8> = sqlx::query_scalar("SELECT email_bidx FROM users WHERE id = $1")
-        .bind(ada)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(bidx, email::blind_index(&key, "ada@example.com"));
-    assert!(plaintext_hits(&pool, "example.com").await.is_empty());
-
-    // Idempotent: nothing left to do, and the contract step is not repeated.
-    assert_eq!(backfill::run(&pool, &key).await.unwrap(), 0);
-
-    // The guard: plaintext writes (an old pod during a rolling deploy) fail.
-    let err = sqlx::query("UPDATE users SET email = 'late@example.com' WHERE id = $1")
-        .bind(ada)
-        .execute(&pool)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("users_email_plaintext_cleared"),
-        "{err}"
-    );
-    let err = sqlx::query("INSERT INTO users (id, username, email, display_name) VALUES ($1, 'late', 'l@example.com', 'L')")
-        .bind(Uuid::now_v7())
-        .execute(&pool)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("users_email_plaintext_cleared"),
-        "{err}"
-    );
-    // The old index is gone; the new one enforces uniqueness.
-    let old: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname = 'users_email_key'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(old, 0);
-    let c = email::seal(&key, none, "ada@example.com");
-    let err = sqlx::query("UPDATE users SET email_ct = $2, email_bidx = $3 WHERE id = $1")
-        .bind(none)
-        .bind(&c.ct)
-        .bind(&c.bidx)
-        .execute(&pool)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("users_email_bidx_key"), "{err}");
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn an_interrupted_backfill_resumes_where_it_stopped(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    let mut ids = Vec::new();
-    for i in 0..5 {
-        ids.push(plaintext_user(&pool, &format!("u{i}"), Some(&format!("u{i}@example.com"))).await);
-    }
-    // Two batches of two, then the process "dies".
-    let mut conn = pool.acquire().await.unwrap();
-    assert_eq!(
-        backfill::encrypt_batch(&mut conn, &key, 2).await.unwrap(),
-        2
-    );
-    assert_eq!(
-        backfill::encrypt_batch(&mut conn, &key, 2).await.unwrap(),
-        2
-    );
-    drop(conn);
-    assert_eq!(plaintext_count(&pool).await, 1);
-    let guard: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_constraint WHERE conname = 'users_email_plaintext_cleared'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(guard, 0, "the guard only follows a complete run");
-
-    // The next start finishes the job without redoing the first four.
-    assert_eq!(backfill::run(&pool, &key).await.unwrap(), 1);
-    assert_eq!(plaintext_count(&pool).await, 0);
-    for (i, id) in ids.iter().enumerate() {
-        let ct: Vec<u8> = sqlx::query_scalar("SELECT email_ct FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            email::open(&key, *id, &ct).unwrap(),
-            format!("u{i}@example.com")
-        );
-    }
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn concurrent_backfills_do_not_race(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    for i in 0..30 {
-        plaintext_user(&pool, &format!("u{i}"), Some(&format!("u{i}@example.com"))).await;
-    }
-    let runs = (0..4).map(|_| backfill::run(&pool, &key));
-    let total: u64 = join_all(runs).await.into_iter().map(|r| r.unwrap()).sum();
-    assert_eq!(total, 30, "every row encrypted exactly once");
-    assert_eq!(plaintext_count(&pool).await, 0);
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn two_spellings_of_one_address_stop_the_backfill_with_a_clear_error(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    // Distinct as text (the old index let both in), one address once normalised.
-    let a = plaintext_user(&pool, "a", Some("x@bücher.example")).await;
-    let b = plaintext_user(&pool, "b", Some("x@xn--bcher-kva.example")).await;
-    let fine = plaintext_user(&pool, "fine", Some("fine@example.com")).await;
-
-    let err = backfill::run(&pool, &key).await.unwrap_err().to_string();
-    assert!(
-        err.contains(&a.to_string()) && err.contains(&b.to_string()),
-        "{err}"
-    );
-    assert!(
-        !err.contains("cher.example") && !err.contains("bcher"),
-        "no address in the error: {err}"
-    );
-    // Nothing was half-done in the failed batch, and no guard was added.
-    assert_eq!(plaintext_count(&pool).await, 3);
-
-    // Fix one of them; the run completes.
-    sqlx::query("UPDATE users SET email = NULL WHERE id = $1")
-        .bind(b)
-        .execute(&pool)
-        .await
-        .unwrap();
-    backfill::run(&pool, &key).await.unwrap();
-    assert_eq!(plaintext_count(&pool).await, 0);
-    let ct: Vec<u8> = sqlx::query_scalar("SELECT email_ct FROM users WHERE id = $1")
-        .bind(fine)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(email::open(&key, fine, &ct).unwrap(), "fine@example.com");
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_collision_across_batches_names_both_accounts(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    let a = plaintext_user(&pool, "a", Some("x@bücher.example")).await;
-    // Already encrypted by a newer pod: holds the blind index.
-    let b = Uuid::now_v7();
-    let sealed = email::seal(&key, b, "x@xn--bcher-kva.example");
-    sqlx::query("INSERT INTO users (id, username, email_ct, email_bidx, display_name) VALUES ($1, 'b', $2, $3, 'b')")
-        .bind(b)
-        .bind(&sealed.ct)
-        .bind(&sealed.bidx)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let err = backfill::run(&pool, &key).await.unwrap_err().to_string();
-    assert!(
-        err.contains(&a.to_string()) && err.contains(&b.to_string()),
-        "{err}"
-    );
-}
-
-/// The write paths a new pod uses clear any plaintext copy an older pod left,
-/// so the backfill can never resurrect a stale address over a newer one.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn editing_an_address_drops_a_leftover_plaintext_copy(pool: PgPool) {
-    let app = TestApp::new(pool.clone());
-    let root = app.admin("root").await;
-    let old = plaintext_user(&pool, "old", Some("old.copy@example.com")).await;
-    app.patch(&format!("/api/v1/users/{old}"))
-        .token(&root)
-        .json(json!({ "email": "fresh@example.com" }))
-        .send()
-        .await
-        .assert_status(200);
-    assert_eq!(plaintext_count(&pool).await, 0);
-    backfill::run(&pool, &app.state.config.secret_key)
-        .await
-        .unwrap();
-    assert_eq!(
-        app.email_of(old).await.as_deref(),
-        Some("fresh@example.com")
-    );
-}
 
 // ---------------------------------------------------------------------------
 // The key is mandatory
@@ -1165,12 +882,12 @@ async fn bench_fragment_search_over_50000_users(pool: PgPool) {
             best = best.min(t.elapsed());
         }
         println!("BENCH GET /users?q={fragment} (warm cache), best of 5: {best:?}");
-        app.state.emails.invalidate();
+        app.state.directory.invalidate();
     }
     // 20 concurrent searches, cold and warm.
     for label in ["cold", "warm"] {
         if label == "cold" {
-            app.state.emails.invalidate();
+            app.state.directory.invalidate();
         }
         let t = std::time::Instant::now();
         let all = (0..20).map(|_| async {
@@ -1192,91 +909,8 @@ async fn bench_fragment_search_over_50000_users(pool: PgPool) {
 // ---------------------------------------------------------------------------
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn backfill_encrypts_identity_provider_identities_too(pool: PgPool) {
-    let key = SecretKey::from_bytes([7; 32]);
-    let provider = Uuid::now_v7();
-    let mut ids = Vec::new();
-    for (name, value) in [
-        (
-            "sso1",
-            format!("{provider}:Alice.NameID@distinct-mail.example"),
-        ),
-        ("sso2", "cn=Alice Smith,ou=people,dc=example".to_owned()),
-    ] {
-        let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO users (id, username, display_name, auth_source, external_id) VALUES ($1, $2, $2, 'saml', $3)")
-            .bind(id)
-            .bind(name)
-            .bind(&value)
-            .execute(&pool)
-            .await
-            .unwrap();
-        ids.push((id, value));
-    }
-    assert!(
-        !plaintext_hits(&pool, "nameid@distinct").await.is_empty(),
-        "the scan sees it"
-    );
-    backfill::run(&pool, &key).await.unwrap();
-    for needle in ["nameid", "alice smith"] {
-        assert!(plaintext_hits(&pool, needle).await.is_empty(), "{needle}");
-    }
-    for (id, value) in &ids {
-        let ct: Vec<u8> = sqlx::query_scalar("SELECT external_id_ct FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(&users::external::open(&key, *id, &ct).unwrap(), value);
-    }
-    let (with_provider,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM users WHERE external_provider_id = $1")
-            .bind(provider)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        with_provider, 1,
-        "only the value shaped <provider>:<subject>"
-    );
-    // The guard and the old index.
-    let err = sqlx::query("UPDATE users SET external_id = 'late' WHERE id = $1")
-        .bind(ids[0].0)
-        .execute(&pool)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("users_external_id_plaintext_cleared"),
-        "{err}"
-    );
-    let old: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_indexes WHERE indexname = 'users_external_key'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(old, 0);
-    // Unique per (auth source, identity).
-    let c = users::external::seal(&key, ids[1].0, &ids[0].1);
-    let err =
-        sqlx::query("UPDATE users SET external_id_ct = $2, external_id_bidx = $3 WHERE id = $1")
-            .bind(ids[1].0)
-            .bind(&c.stored.ct)
-            .bind(&c.stored.bidx)
-            .execute(&pool)
-            .await
-            .unwrap_err();
-    assert!(err.to_string().contains("users_external_bidx_key"), "{err}");
-    assert_eq!(backfill::run(&pool, &key).await.unwrap(), 0);
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn linking_an_email_shaped_subject_keeps_the_address_out_of_the_database(pool: PgPool) {
     let app = TestApp::new(pool.clone());
-    backfill::run(app.db(), &app.state.config.secret_key)
-        .await
-        .unwrap();
     let root = app.admin("root").await;
     let target = app.user("target").await;
     let p = app
@@ -1320,42 +954,4 @@ async fn linking_an_email_shaped_subject_keeps_the_address_out_of_the_database(p
         kinds.iter().all(|k| k.starts_with("identifying:")),
         "{kinds:?}"
     );
-}
-
-/// Entries written before the upgrade are redacted by migration 0106.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn old_sso_audit_subjects_are_redacted_by_the_migration(pool: PgPool) {
-    sqlx::query(
-        r#"INSERT INTO audit_log (action, target_type, target_id, data) VALUES
-           ('user.sso_linked', 'user', 'a', '{"subject": "old.link@corp.example"}'),
-           ('user.sso_unlinked', 'user', 'b', '{"subject": "cn=Old Person,dc=x"}'),
-           ('auth.sso_refused', 'auth_provider', 'c', '{"subject": "old.refused@corp.example", "reason": "x"}'),
-           ('auth.sso_refused', 'auth_provider', 'd', '{"subject": "opaque-sub-1"}')"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let migration = include_str!("../migrations/0106_encrypt_external_id.sql");
-    let redaction = &migration[migration.find("UPDATE audit_log").unwrap()..];
-    for statement in redaction
-        .split(
-            ";
-",
-        )
-        .filter(|s| !s.trim().is_empty())
-    {
-        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-    for needle in ["old.link", "old person", "old.refused"] {
-        assert!(plaintext_hits(&pool, needle).await.is_empty(), "{needle}");
-    }
-    let kept: String =
-        sqlx::query_scalar("SELECT data ->> 'subject' FROM audit_log WHERE target_id = 'd'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(kept, "opaque-sub-1");
 }

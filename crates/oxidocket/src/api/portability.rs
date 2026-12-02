@@ -260,7 +260,6 @@ async fn download_export(
             }
         }
     }
-    store::ensure_readable(&state.db, &state.config.secret_key, id).await?;
     audit::record(
         &state.db,
         audit::Entry {

@@ -45,7 +45,15 @@ async fn list_notifications(
     QueryParams(filter): QueryParams<InboxFilter>,
 ) -> ApiResult<Json<Page<Notification>>> {
     let after: Option<Cursor> = page.after()?;
-    let rows = notifications::list(&state.db, user.id, filter.unread, after, page.limit()).await?;
+    let rows = notifications::list(
+        &state.db,
+        &state.config.secret_key,
+        user.id,
+        filter.unread,
+        after,
+        page.limit(),
+    )
+    .await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |n| {
         (n.updated_at, n.id)
     })))
@@ -181,7 +189,7 @@ async fn mentionable(
         .as_ref()
         .map_or(limit, |u| u32::try_from(u.len()).unwrap_or(limit).max(1));
     Ok(Json(
-        notifications::mentionable(&state.db, p.id, q.q.as_deref(), usernames.as_deref(), limit)
+        notifications::mentionable(&state, p.id, q.q.as_deref(), usernames.as_deref(), limit)
             .await?,
     ))
 }

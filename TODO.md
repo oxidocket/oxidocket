@@ -7,43 +7,41 @@ these items as issues and delete this file.
 
 - [ ] **Encrypt personally identifying information and user-provided API keys in the database**
   - Rule: PII and user-supplied secrets are **always** encrypted at rest by the application, never stored as plaintext. Disk or database encryption alone does not count.
-  - **Done (December 2026, `feat/encrypt-email`):**
-    - email addresses (`users.email_ct` plus the `email_bidx` blind index);
-    - SSO identities (`users.external_id_ct` plus `external_id_bidx`);
-    - staged export and import archives (`portability_chunks`) and stored import analyses;
-    - email-shaped login-limiter keys;
-    - emails and SSO subjects in audit entries;
-    - a mandatory `OXIDOCKET_SECRET_KEY`, checked against every sealed store at start.
-
-    The shared code is in `crate::crypto` and `users::sealed`.
-  - PII still stored in plaintext (audit this list and keep it complete):
-    - `users`: `display_name`, `username`, `avatar_url`;
-    - `sessions`: `ip`, `user_agent`;
-    - `login_attempts`: `ip`, and the usernames typed at login;
-    - `audit_log`: payloads that copy names or IPs;
-    - notification and @mention text, and any other place that copies a user's name.
-  - User-provided API keys (third-party credentials users store for integrations): always encrypted, write-only through the API, never returned, logged or exported in plaintext.
-  - Approach:
-    - Reuse `sso::secrets`: XChaCha20-Poly1305, with associated data that ties each ciphertext to its table, column and row id so ciphertexts cannot be swapped. Generalise it into a shared module (DRY).
-    - For columns that need equality lookup or uniqueness (email, username, `external_id`, `login_attempts` keys), add a keyed blind index: an HMAC-SHA-256 of the normalised (lowercased) value, under a key separate from the encryption key. Move the unique indexes onto it.
-    - Encrypt and decrypt in the repository layer, so handlers never see ciphertext. Add a type, e.g. `Encrypted<T>`, that cannot be bound to SQL as plaintext by mistake.
-    - Key management:
-      - a versioned keyring (key id in the ciphertext header);
-      - an online re-encryption job for key rotation;
-      - KMS/Vault or a Kubernetes Secret as key sources;
-      - fail closed at startup if keys are missing;
-      - a per-tenant data key once multi-tenancy lands.
-  - Migration: a resumable background job encrypts existing rows, then drops the plaintext columns. Prove with tests that no plaintext PII remains, for example by scanning `pg_dump` output for known fixture values.
-  - Knock-on effects to resolve:
-    - admin user search and the @mention autocomplete (no more `ILIKE` on names; use exact matching via the blind index, or a decrypted in-memory index);
-    - sorting by name;
-    - search;
-    - exports, which need a policy for whether archives carry decrypted PII and whether archives are encrypted themselves;
-    - logs, which must never print decrypted PII.
-  - Tests:
-    - a test that fails if a new migration adds a PII-looking column without marking it encrypted;
-    - tampered ciphertexts and wrong-row associated data are rejected.
-  - Document the threat model in `docs/ARCHITECTURE.md` and the keys in `docs/operations.md`.
+  - **Done (December 2026, `feat/encrypt-email` and `feat/encrypt-pii`).** The plaintext columns are dropped; there was no deployed data to migrate. Encrypted:
+    - email addresses and SSO identities (sealed, plus blind indexes);
+    - usernames (sealed, plus a blind index carrying uniqueness), display names and avatar URLs;
+    - session IP addresses and user agents;
+    - the login limiter, which stores keyed digests only;
+    - audit payloads (IPs, user agents and renamed names are sealed inside the entry);
+    - issue history, notifications and mention jobs, which store user ids, not names;
+    - staged export and import archives, stored import analyses and import results;
+    - a mandatory `OXIDOCKET_SECRET_KEY`, checked against `instance_key_check` at every start.
+  - **Where things live.**
+    - Shared code: `crate::crypto`, `users::sealed`, `users::name`.
+    - Name search, @mention autocomplete and sorting by name use a per-pod decrypted directory (`users::directory`). It is patched per user from change events and fully rescanned every 60 s.
+    - `src/pii.rs` classifies every text, jsonb and bytea column, and a test fails on any unclassified column.
+  - **Still plaintext** (classified `free_text_pending`), covered by the PI tokenisation item below:
+    - issue summaries, descriptions, labels and comments;
+    - issue history values;
+    - project descriptions and sprint goals;
+    - saved filter names and OQL (which can name people);
+    - token names;
+    - job errors;
+    - archive filenames and failures.
+  - **User-provided API keys** (third-party credentials stored for integrations): none exist yet. When added, they must be sealed, write-only through the API, and never returned, logged or exported in plaintext.
+  - **Key management** (not started):
+    - a versioned keyring (the sealed format keeps a version byte);
+    - online re-encryption for key rotation;
+    - KMS/Vault or Kubernetes Secret key sources;
+    - a per-tenant data key once multi-tenancy lands.
+  - **Follow-ups from the `feat/encrypt-pii` review:**
+    - OQL `ORDER BY assignee`/`reporter` is about 1.8× slower than plaintext SQL sorting (50 against 29 ms at 50k users and 100k issues), and up to 2.7× with a costly filter, because a pre-query repeats the filter scan. Consider caching rank arrays per directory version.
+    - Under steady renames, a cold directory may keep rescanning instead of caching, because a named event during a full scan discards the scan.
+    - Deleting the `instance_key_check` row by hand makes the next start accept any key, since the per-store probes were removed with the upgrade code.
+    - The hard-WIP check finds the pod's directory through a process-wide registry. If the database name doesn't match, it falls back to "the only directory with this key". Revisit for multi-tenancy (pass the directory through `GuardContext` instead).
+    - Email matching uses simple lowercasing, not a full Unicode case fold. For example, Greek `ας@` and `ασ@` count as different addresses.
+    - Imported `external_id` values without the `<provider-uuid>:` prefix have no provider part, so unlink and the provider guards cannot see them. Reject or normalise on import.
+    - Memory: about 50 MB warm and 140 MB peak at 50k users, in the container. Above 250,000 users, directory refreshes are throttled and searches can be up to 60 s stale. Measure again before claiming support for large instances.
 
 - [ ] **Detect personal information in free text and replace it with pointers to an encrypted PI table**
   - Why: issue descriptions, comments and other free text are full of email addresses pasted in by users. Today they are stored as plaintext, which defeats column encryption. Under the GDPR (and similar EU rules) we must protect them and be able to erase them.
@@ -87,30 +85,23 @@ these items as issues and delete this file.
   - **Exports.** Archives carry the user's data, so decide whether they carry interpolated text or tokens plus the PI values. The import → export round-trip must stay byte-identical.
   - **Compliance.** Record it in a DPIA-style section of `docs/ARCHITECTURE.md` (data minimisation, purpose, retention and erasure), and test every field listed above.
 
-- [ ] **Revisit: problems found while encrypting email addresses** (`feat/encrypt-email`, December 2026 review)
-  - Still open: accepted for now and documented, to revisit.
-    - **Clears made during a rolling upgrade are lost.** An address cleared on a pod still running the previous release reappears on new pods, and login by it still works. No cheap guard was found; the clear must be redone after the rollout.
-    - **SSO sign-in fails on old pods during the rollout.** After 0106, old pods cannot find SSO-only users (`external_id` is cleared), and those users have no password.
-    - **Exports cross versions badly during the rollout.** An old pod downloading a new pod's export gets ciphertext. A new pod refuses an old pod's unsealed export with 409 ("export again"), and the purge deletes it.
-    - **Email matching uses simple lowercasing, not a full Unicode case fold.** For example, Greek `ας@` and `ασ@` count as different addresses (Postgres `lower()` treated them as the same). Fix when an age-gated case-folding crate is acceptable.
-    - **Imported `external_id` values without the `<provider-uuid>:` prefix** have no provider part, so unlink and the provider guards cannot see them. Only a hand-edited archive can produce one. Reject or normalise on import.
-    - **The doctor's `email_encryption` check decrypts every address on each call** (about 65–77 ms at 50,000 users). It is admin-only, not a probe endpoint.
-    - **Admin email-fragment search is a per-pod decrypt-and-filter cache**, held for at most 60 s and invalidated by events. A change made outside the app (raw SQL) stays matchable until that 60 s bound. Above 250,000 users the cache is bypassed and every search is a full scan. Revisit for large instances, and for display names once they are encrypted.
-    - **The rest of the `GET /users?q=` query** (`ILIKE` on username and display name, plus the count) dominates warm search time. Not optimised yet.
-    - **Contract step pending.** Drop the plaintext `users.email` and `users.external_id` columns, now guarded by `CHECK (... IS NULL)`, in the next release.
-    - **Not yet supported:** key rotation, a versioned keyring, and per-tenant keys. The sealed format keeps a version byte so they can be added.
-  - Found and fixed during review (kept so regressions can be checked):
-    - Export archives (`portability_chunks`) were stored in the database unencrypted. The raw-data scan missed it because zstd compression hid the addresses.
-    - Email-shaped SAML NameIDs were stored in plaintext in `users.external_id` and in SSO audit entries (link, unlink, refused login).
-    - A wrong but valid key started normally. It allowed duplicate addresses (the blind index differed) and left data sealed under two keys. Then the key check accepted a wrong key on the upgrade path, because it only sampled emails while SSO secrets were already sealed. The key is now checked against every sealed store.
-    - With `OXIDOCKET_DB_MAX_CONNECTIONS=1`, every start failed: the backfill held a pooled connection while asking for more.
-    - Old pods kept writing plaintext login-limiter keys, unsealed archives and raw SSO subjects during a rollout, and nothing purged them under Helm (`SKIP_MIGRATIONS`).
-    - Migrations 0105 and 0106, and the guard DDL, took `ALTER TABLE users` with no or long lock timeouts. They stalled every `users` query cluster-wide for up to about 60 s behind a long reader.
+- [ ] **Revisit: problems found during the PII encryption reviews** (December 2026; kept so regressions can be checked)
+  - Email (`feat/encrypt-email`, 5 rounds):
+    - Export archives stored in the database were unencrypted; zstd compression hid the addresses from the raw scan.
+    - Email-shaped SAML NameIDs were stored in plaintext in `external_id` and in SSO audit entries.
+    - A wrong but valid key started normally, allowing duplicate addresses and data sealed under two keys.
+    - With `OXIDOCKET_DB_MAX_CONNECTIONS=1`, every start deadlocked.
     - An unsealed export was served as HTTP 200 with 0 bytes.
-    - Admin email-fragment search was about 100–119 ms end to end at 50,000 users, against the builder's reported 45–49 ms. Now cached.
-    - Mutation testing exposed checks no test covered: AAD and blind-index contexts for `external_id`, startup purge wiring, the key check on the `SKIP_MIGRATIONS` path, and DN subject redaction.
-    - Round 3: the key probe treated any staged archive chunk starting with `0x01` as sealed. Plain zstd chunks from the previous release start with it about 1 in 256 times, which refused the instance's own key on upgrade. Also: the 7-day redaction window missed rollbacks longer than a week; a failed cleanup aborted pod start; a flaky advisory-lock test; untested hourly cleanup wiring.
-    - Rounds 4–5: the high-water mark that replaced the 7-day window could still skip a row for good (`at` is the transaction start and ids are assigned at insert, not at commit). It was replaced by redaction by predicate, backed by partial indexes. Also: the first full-history redaction delayed readiness; `CREATE INDEX CONCURRENTLY` waited without bound behind open writers; the wrong-key refusal claimed "nothing was changed" after purging archives.
+    - Mutation testing found AAD and blind-index contexts that no test covered.
+    - Most other findings concerned rolling upgrades and backfills, now removed because nothing has been deployed: lock timeouts on `ALTER TABLE users`, old pods writing plaintext, watermark races in redaction, and unbounded index builds.
+  - Names, sessions, limiter and audit (`feat/encrypt-pii`, 3 rounds):
+    - After the upgrade, hard-WIP boards whose OQL named a person refused every issue write (409).
+    - Old pods let anyone sign up with an existing username (the unique index only saw placeholders), and the duplicate then blocked start. Removed with the contract step.
+    - Plaintext usernames survived in nested audit payloads (`users_created[].username`) and in job payloads. The classification test only checked that a column was listed, not its class.
+    - Sorting by name switched to byte order, and the `ORDER BY assignee` cursor held a snapshot rank, so pages repeated and skipped issues after any signup.
+    - Short user searches got 14× slower (`ANY(all ids)` joined to `unnest(all ids)`).
+    - Every edit rebuilt the whole directory, so memory reached 340–390 MB at 50k users.
+    - Smaller: the users list stopped paging early on a stale directory; a refresh could drop a re-marked user; the hard-WIP lookup key could differ from the directory's registration.
 
 ## API and integrations
 
@@ -124,7 +115,6 @@ these items as issues and delete this file.
     - Audit entries and issue history record the key's owner but do not say a change came through MCP.
     - `update_issue` is two REST calls (PATCH, then comment), not one transaction. A partial failure is reported to the agent.
     - Protocol 2026-07-28 and `server/discover` are not supported, and neither are JSON-RPC batches.
-    - After a rollback to a release before 0108, MCP-only keys stop working until the upgrade is redone (by design).
     - The `Authorization` scheme must be written `Bearer`; lowercase `bearer` gets 401 (this predates MCP).
     - The API explorer's `openapi.json` fixture was not regenerated.
   - Problems found in review (kept so regressions can be checked):

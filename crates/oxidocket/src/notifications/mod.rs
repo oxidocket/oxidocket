@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -40,9 +40,10 @@ use crate::{
         events::{Event, Events},
         jobs::{self, Job},
     },
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     state::AppState,
-    users::UserRef,
+    users::{UserRef, name},
     work::issues::Issue,
 };
 
@@ -92,9 +93,9 @@ impl Reason {
 pub struct Activity {
     pub issue_id: Uuid,
     pub actor_id: Uuid,
-    /// Usernames newly mentioned (lowercase).
+    /// Users newly mentioned (by id: a name never goes into a job).
     #[serde(default)]
-    pub mentions: Vec<String>,
+    pub mentioned: Vec<Uuid>,
     /// The new assignee, when the assignment changed.
     #[serde(default)]
     pub assigned_to: Option<Uuid>,
@@ -114,7 +115,7 @@ pub struct Activity {
 
 impl Activity {
     fn is_empty(&self) -> bool {
-        self.mentions.is_empty()
+        self.mentioned.is_empty()
             && self.assigned_to.is_none()
             && self.fields.is_empty()
             && !self.resolved
@@ -132,21 +133,47 @@ pub async fn queue(conn: &mut PgConnection, activity: &Activity) -> ApiResult<()
     Ok(())
 }
 
-fn new_mentions(before: Option<&str>, after: &str) -> Vec<String> {
+/// The users newly mentioned in `after` (compared with `before`), by id.
+async fn new_mentions(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    before: Option<&str>,
+    after: &str,
+) -> sqlx::Result<Vec<Uuid>> {
     let old = before.map(mentions::usernames).unwrap_or_default();
-    mentions::usernames(after)
+    let fresh: Vec<Vec<u8>> = mentions::usernames(after)
         .into_iter()
         .filter(|m| !old.contains(m))
-        .collect()
+        .map(|m| name::username_index(key, &m).to_vec())
+        .collect();
+    if fresh.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT id FROM users WHERE username_bidx = ANY($1) ORDER BY id")
+        .bind(&fresh)
+        .fetch_all(&mut *conn)
+        .await
 }
 
-pub async fn issue_created(conn: &mut PgConnection, actor: Uuid, issue: &Issue) -> ApiResult<()> {
+pub async fn issue_created(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    actor: Uuid,
+    issue: &Issue,
+) -> ApiResult<()> {
+    let mentioned = new_mentions(
+        conn,
+        key,
+        None,
+        issue.description.as_deref().unwrap_or_default(),
+    )
+    .await?;
     queue(
         conn,
         &Activity {
             issue_id: issue.id,
             actor_id: actor,
-            mentions: new_mentions(None, issue.description.as_deref().unwrap_or_default()),
+            mentioned,
             assigned_to: issue.assignee.as_ref().map(|a| a.id),
             at: issue.created_at,
             ..Activity::default()
@@ -159,6 +186,7 @@ pub async fn issue_created(conn: &mut PgConnection, actor: Uuid, issue: &Issue) 
 /// notify nobody).
 pub async fn issue_changed(
     conn: &mut PgConnection,
+    key: &SecretKey,
     actor: Uuid,
     before: &Issue,
     after: &Issue,
@@ -180,15 +208,19 @@ pub async fn issue_changed(
         .as_ref()
         .map(|a| a.id)
         .filter(|_| fields.iter().any(|f| f == "assignee"));
+    let mentioned = new_mentions(
+        conn,
+        key,
+        before.description.as_deref(),
+        after.description.as_deref().unwrap_or_default(),
+    )
+    .await?;
     queue(
         conn,
         &Activity {
             issue_id: after.id,
             actor_id: actor,
-            mentions: new_mentions(
-                before.description.as_deref(),
-                after.description.as_deref().unwrap_or_default(),
-            ),
+            mentioned,
             assigned_to,
             fields,
             resolved,
@@ -200,8 +232,10 @@ pub async fn issue_changed(
 }
 
 /// After a comment is created (`before` is `None`) or edited.
+#[allow(clippy::too_many_arguments)]
 pub async fn comment_written(
     conn: &mut PgConnection,
+    key: &SecretKey,
     actor: Uuid,
     issue_id: Uuid,
     comment_id: Uuid,
@@ -209,12 +243,13 @@ pub async fn comment_written(
     body: &str,
     at: DateTime<Utc>,
 ) -> ApiResult<()> {
+    let mentioned = new_mentions(conn, key, before, body).await?;
     queue(
         conn,
         &Activity {
             issue_id,
             actor_id: actor,
-            mentions: new_mentions(before, body),
+            mentioned,
             comment_id: Some(comment_id),
             new_comment: before.is_none(),
             at,
@@ -271,15 +306,8 @@ async fn audience(
     a: &Activity,
 ) -> sqlx::Result<BTreeMap<Uuid, BTreeSet<Reason>>> {
     let mut who: BTreeMap<Uuid, BTreeSet<Reason>> = BTreeMap::new();
-    if !a.mentions.is_empty() {
-        let ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = ANY($1)")
-                .bind(&a.mentions)
-                .fetch_all(&mut *conn)
-                .await?;
-        for id in ids {
-            who.entry(id).or_default().insert(Reason::Mentioned);
-        }
+    for id in &a.mentioned {
+        who.entry(*id).or_default().insert(Reason::Mentioned);
     }
     if let Some(id) = a.assigned_to {
         who.entry(id).or_default().insert(Reason::Assigned);
@@ -480,9 +508,9 @@ struct Row {
     project_id: Uuid,
     project_key: String,
     actor_id: Option<Uuid>,
-    actor_username: Option<String>,
-    actor_display_name: Option<String>,
-    actor_avatar_url: Option<String>,
+    actor_username_ct: Option<Vec<u8>>,
+    actor_display_name_ct: Option<Vec<u8>>,
+    actor_avatar_url_ct: Option<Vec<u8>>,
     reasons: Vec<String>,
     fields: Vec<String>,
     comment_id: Option<Uuid>,
@@ -493,11 +521,12 @@ struct Row {
     read_at: Option<DateTime<Utc>>,
 }
 
-impl From<Row> for Notification {
-    fn from(r: Row) -> Self {
+impl Row {
+    fn into_notification(self, key: &SecretKey) -> Notification {
+        let r = self;
         let mut reasons: Vec<Reason> = r.reasons.iter().filter_map(|s| Reason::parse(s)).collect();
         reasons.sort();
-        Self {
+        Notification {
             id: r.id,
             issue: NotificationIssue {
                 id: r.issue_id,
@@ -506,11 +535,12 @@ impl From<Row> for Notification {
                 project_id: r.project_id,
                 project_key: r.project_key,
             },
-            actor: crate::work::user_ref(
+            actor: crate::users::user_ref(
+                key,
                 r.actor_id,
-                r.actor_username,
-                r.actor_display_name,
-                r.actor_avatar_url,
+                r.actor_username_ct,
+                r.actor_display_name_ct,
+                r.actor_avatar_url_ct,
             ),
             reasons,
             fields: r.fields,
@@ -530,6 +560,7 @@ pub type Cursor = (DateTime<Utc>, Uuid);
 /// `user_id`'s notifications, newest first, at most `limit + 1` rows.
 pub async fn list<'e>(
     db: impl PgExecutor<'e>,
+    key: &SecretKey,
     user_id: Uuid,
     unread_only: bool,
     after: Option<Cursor>,
@@ -538,8 +569,9 @@ pub async fn list<'e>(
     let (after_at, after_id) = after.unzip();
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT n.id, i.id AS issue_id, i.number, i.summary, p.id AS project_id, p.key AS project_key,
-                a.id AS actor_id, a.username AS actor_username, a.display_name AS actor_display_name,
-                a.avatar_url AS actor_avatar_url, n.reasons, n.fields, n.comment_id, n.events, n.comments,
+                a.id AS actor_id, a.username_ct AS actor_username_ct,
+                a.display_name_ct AS actor_display_name_ct,
+                a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
                 n.created_at, n.updated_at, n.read_at
            FROM notifications n
            JOIN issues i ON i.id = n.issue_id
@@ -559,7 +591,7 @@ pub async fn list<'e>(
     .bind(i64::from(limit) + 1)
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    Ok(rows.into_iter().map(|r| r.into_notification(key)).collect())
 }
 
 /// Unread notifications `user_id` can still see.
@@ -687,35 +719,51 @@ pub async fn save_settings<'e>(
 // ----------------------------------------------------------------- mentions
 
 /// People who can see `project_id` and so can be mentioned there: matching
-/// `q` (username or display name prefix/substring), or exactly `usernames`.
+/// `q` (username or display name fragment), or exactly `usernames`.
+///
+/// Names are encrypted, so a fragment is matched against the per-pod
+/// [`directory`](crate::users::directory) (cached, in memory: a keystroke
+/// never reads or decrypts the table) and the database only checks who can
+/// see the project and returns the first `limit` in the directory's order:
+/// usernames that start with `q` first, then by display name.
 pub async fn mentionable(
-    db: &PgPool,
+    state: &AppState,
     project_id: Uuid,
     q: Option<&str>,
     usernames: Option<&[String]>,
     limit: u32,
 ) -> ApiResult<Vec<UserRef>> {
+    let key = &state.config.secret_key;
     let q = q.map(str::trim).filter(|q| !q.is_empty());
-    let pattern = q.map(crate::work::issues::like_pattern);
-    let names: Option<Vec<String>> =
-        usernames.map(|u| u.iter().map(|n| n.to_lowercase()).collect());
-    if names.as_ref().is_some_and(|n| n.len() > 100) {
+    if usernames.is_some_and(|n| n.len() > 100) {
         return Err(ApiError::invalid("usernames", "at most 100 usernames"));
     }
-    Ok(sqlx::query_as(
-        "SELECT u.id, u.username, u.display_name, u.avatar_url
-           FROM users u
+    let bidx: Option<Vec<Vec<u8>>> = usernames.map(|u| {
+        u.iter()
+            .map(|n| name::username_index(key, n).to_vec())
+            .collect()
+    });
+    let snapshot = state.directory.snapshot(&state.db, key).await?;
+    let ordered: Vec<Uuid> = match q {
+        Some(q) => snapshot.autocomplete(q),
+        None => snapshot.ids_by_display_name().to_vec(),
+    };
+    let rows: Vec<name::SealedNames> = sqlx::query_as(
+        "SELECT u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct
+           FROM users u JOIN unnest($2::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = u.id
           WHERE u.is_active AND project_role_of(u.id, $1) IS NOT NULL
-            AND ($2::text IS NULL OR u.username ILIKE $2 OR u.display_name ILIKE $2)
-            AND ($3::text[] IS NULL OR lower(u.username) = ANY($3))
-          ORDER BY starts_with(lower(u.username), lower($4)) DESC, lower(u.display_name), u.id
-          LIMIT $5",
+            AND ($3::bytea[] IS NULL OR u.username_bidx = ANY($3))
+          ORDER BY o.ord
+          LIMIT $4",
     )
     .bind(project_id)
-    .bind(pattern)
-    .bind(names)
-    .bind(q.unwrap_or_default())
+    .bind(&ordered)
+    .bind(&bidx)
     .bind(i64::from(limit))
-    .fetch_all(db)
-    .await?)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| crate::users::open_names(key, r).into())
+        .collect())
 }

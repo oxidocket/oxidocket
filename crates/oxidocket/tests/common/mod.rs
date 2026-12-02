@@ -22,7 +22,7 @@ use oxidocket::{
     auth::{self, token},
     config::Config,
     state::AppState,
-    users::{self, email, external},
+    users::{self, email, external, name},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -77,7 +77,7 @@ impl TestApp {
             .execute(self.db())
             .await
             .expect("set email");
-        self.state.emails.invalidate();
+        self.state.directory.invalidate();
     }
 
     /// Link a user to an identity-provider identity as the application stores
@@ -108,6 +108,61 @@ impl TestApp {
                 .await
                 .expect("user");
         ct.map(|ct| external::open(&self.state.config.secret_key, id, &ct).expect("opens"))
+    }
+
+    /// The id of the user with this username (found through its blind index:
+    /// the `username` column holds a placeholder).
+    pub async fn id_of(&self, username: &str) -> Uuid {
+        users::id_by_username(self.db(), &self.state.config.secret_key, username)
+            .await
+            .expect("query")
+            .unwrap_or_else(|| panic!("no user {username}"))
+    }
+
+    /// Change a user's username as the application stores it (sealed, with
+    /// its blind index). Tests must not write the `username` column.
+    pub async fn set_username(&self, id: Uuid, username: &str) {
+        let current = users::get(self.db(), &self.state.config.secret_key, id)
+            .await
+            .expect("user");
+        self.set_names(id, username, &current.display_name).await;
+    }
+
+    /// Seal a user's username and display name again for the row `id` (after a
+    /// test changed the id itself, which they are bound to).
+    pub async fn set_names(&self, id: Uuid, username: &str, display_name: &str) {
+        let sealed = name::seal(
+            &self.state.config.secret_key,
+            id,
+            username,
+            display_name,
+            None,
+        );
+        sqlx::query(
+            "UPDATE users SET username_ct = $2, username_bidx = $3, display_name_ct = $4 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&sealed.username.ct)
+        .bind(&sealed.username.bidx)
+        .bind(&sealed.display_name)
+        .execute(self.db())
+        .await
+        .expect("set names");
+        self.state.directory.invalidate();
+    }
+
+    /// The address of the newest session, decrypted.
+    pub async fn latest_session_ip(&self) -> Option<String> {
+        let (id, ct): (Uuid, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT id, ip_ct FROM sessions ORDER BY created_at DESC LIMIT 1")
+                .fetch_one(self.db())
+                .await
+                .expect("a session");
+        ct.map(|ct| {
+            auth::session::IP
+                .open(&self.state.config.secret_key, id, &ct)
+                .expect("opens")
+        })
     }
 
     /// A user's decrypted email address.
@@ -142,15 +197,24 @@ impl TestApp {
             id,
             &format!("{username}@example.com"),
         );
+        let names = name::seal(
+            &self.state.config.secret_key,
+            id,
+            username,
+            &username.to_uppercase(),
+            None,
+        );
         sqlx::query(
-            "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                                display_name_ct, password_hash, is_admin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(id)
-        .bind(username)
+        .bind(&names.username.ct)
+        .bind(&names.username.bidx)
         .bind(&stored.ct)
         .bind(&stored.bidx)
-        .bind(username.to_uppercase())
+        .bind(&names.display_name)
         .bind(hash)
         .bind(is_admin)
         .execute(self.db())
@@ -170,6 +234,8 @@ impl TestApp {
         .execute(self.db())
         .await
         .expect("insert token");
+        // Written straight into the table: tell the cached directory.
+        self.state.directory.invalidate();
         TestUser {
             id,
             username: username.to_owned(),

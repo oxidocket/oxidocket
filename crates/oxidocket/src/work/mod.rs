@@ -30,7 +30,6 @@ use uuid::Uuid;
 use crate::{
     coord::events::{Event, Events},
     error::{ApiError, ApiResult},
-    users::UserRef,
 };
 
 /// Collects field validation errors and turns them into a 422.
@@ -100,21 +99,6 @@ impl FieldErrors {
             Err(ApiError::Validation(self.0))
         }
     }
-}
-
-/// A [`UserRef`] from the nullable columns of a `LEFT JOIN users`.
-pub fn user_ref(
-    id: Option<Uuid>,
-    username: Option<String>,
-    display_name: Option<String>,
-    avatar_url: Option<String>,
-) -> Option<UserRef> {
-    Some(UserRef {
-        id: id?,
-        username: username?,
-        display_name: display_name?,
-        avatar_url,
-    })
 }
 
 /// Whether `id` is an existing, active user (leads, members, assignees).

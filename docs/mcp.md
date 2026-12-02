@@ -54,13 +54,10 @@ The key is shown **once**. Treat it like a password and give it an expiry.
   Remove the owner from a project, deactivate them, or demote an administrator,
   and the key loses that right at once. Private projects answer "not found" to
   outsiders, exactly as over REST.
-* **Upgrades and rollbacks.** A key with grants and no scopes is stored under a
+* **Key storage.** A key with grants and no scopes is stored under a
   domain-separated digest (`sha256("oxidocket.mcp-only-key.v1:" || key)`), and
-  the one validator (`auth::validate_token`) checks both digests. A pod from
-  before this feature cannot find such a key, so it answers `401` instead of
-  treating the key as having REST read access. Keys with REST scopes are stored
-  as before. After a rollback, MCP-only keys stop working until you roll
-  forward again.
+  the one validator (`auth::validate_token`) checks both digests. Keys with REST
+  scopes are stored under the plain digest.
 * Revoked, expired and deactivated-owner keys are refused, as is an owner who
   must change their password. Each use updates `last_used_at`.
 * Editing the grants of an existing key is not supported yet: create a new key

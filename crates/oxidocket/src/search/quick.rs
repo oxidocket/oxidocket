@@ -20,6 +20,7 @@ use super::{
     prefix_pattern,
 };
 use crate::{
+    crypto::SecretKey,
     error::ApiResult,
     work::{access::parse_issue_key, issues as work_issues, issues::Issue, issues::like_pattern},
 };
@@ -74,7 +75,13 @@ struct Scored {
 }
 
 /// Search issues and projects visible to `user_id`.
-pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResult<QuickResults> {
+pub async fn search(
+    db: &PgPool,
+    key: &SecretKey,
+    user_id: Uuid,
+    q: &str,
+    limit: u32,
+) -> ApiResult<QuickResults> {
     let q: String = q.trim().chars().take(MAX_QUERY_LEN).collect();
     if q.is_empty() {
         return Ok(QuickResults {
@@ -92,7 +99,7 @@ pub async fn search(db: &PgPool, user_id: Uuid, q: &str, limit: u32) -> ApiResul
             projects: Vec::new(),
         });
     }
-    let issues = issues(&mut tx, user_id, &scope, &q, limit).await?;
+    let issues = issues(&mut tx, key, user_id, &scope, &q, limit).await?;
     let projects = projects(&mut tx, &scope, &q, limit.min(10)).await?;
     tx.commit().await?;
     Ok(QuickResults {
@@ -202,6 +209,7 @@ pub fn issue_statement(
 
 async fn issues(
     conn: &mut PgConnection,
+    key: &SecretKey,
     user_id: Uuid,
     scope: &guard::Scope,
     q: &str,
@@ -221,7 +229,7 @@ async fn issues(
     .await
     .map_err(guard::db_error)?;
     let ids: Vec<Uuid> = scored.iter().map(|s| s.id).collect();
-    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, &ids)
+    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, key, &ids)
         .await?
         .into_iter()
         .map(|i| (i.id, i))

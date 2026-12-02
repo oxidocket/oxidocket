@@ -133,7 +133,7 @@ impl Credential {
                 .fetch_one(db)
                 .await?
             }
-            Self::Session(raw) => auth::session::lookup(db, raw).await?.is_some(),
+            Self::Session(raw) => auth::session::lookup_user_id(db, raw).await?.is_some(),
         })
     }
 }

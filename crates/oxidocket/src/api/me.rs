@@ -207,18 +207,24 @@ async fn update_me(
     }
     .normalized()?;
     let mut tx = state.db.begin().await?;
+    let before = users::get(&mut *tx, &state.config.secret_key, user.id).await?;
     changes
         .apply(&mut *tx, &state.config.secret_key, user.id)
         .await?;
-    if changes.email.is_some() {
-        users::directory::announce_email_change(&mut *tx).await?;
+    if changes.display_name.is_some() || changes.email.is_some() {
+        users::directory::announce_users(&mut *tx, &[user.id]).await?;
     }
     audit::record(
         &mut *tx,
-        audit_self(&user, "user.update", json!({ "changes": changes })),
+        audit_self(
+            &user,
+            "user.update",
+            changes.audit_data(&state.config.secret_key, &before),
+        ),
     )
     .await?;
     tx.commit().await?;
+    state.directory.changed_users(&[user.id]);
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
@@ -418,6 +424,7 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
         (status = 429, body = Problem),
     )
 )]
+#[allow(clippy::too_many_lines)]
 async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
@@ -457,6 +464,7 @@ async fn change_password(
     errs.into_result()?;
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Password,
         &limiter::account_key(user.id),
@@ -480,7 +488,10 @@ async fn change_password(
             audit_self(
                 &user,
                 "user.password_change_failed",
-                json!({ "ip": client.ip, "reason": "wrong_current_password" }),
+                client.sealed_into(
+                    &state.config.secret_key,
+                    json!({ "reason": "wrong_current_password" }),
+                ),
             ),
         )
         .await?;
@@ -511,12 +522,14 @@ async fn change_password(
         audit_self(
             &user,
             "user.password_change",
-            json!({
-                "sessions_revoked": sessions_revoked,
-                "tokens_revoked": tokens_revoked,
-                "current_password": if proven { "session" } else { "verified" },
-                "ip": client.ip,
-            }),
+            client.sealed_into(
+                &state.config.secret_key,
+                json!({
+                    "sessions_revoked": sessions_revoked,
+                    "tokens_revoked": tokens_revoked,
+                    "current_password": if proven { "session" } else { "verified" },
+                }),
+            ),
         ),
     )
     .await?;
@@ -897,7 +910,7 @@ async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> Api
 // Sessions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct SessionInfo {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
@@ -907,6 +920,41 @@ pub struct SessionInfo {
     pub ip: Option<String>,
     /// True for the session making this request.
     pub current: bool,
+}
+
+/// The columns of [`SessionRow`].
+pub const SESSION_COLUMNS: &str = "id, created_at, last_seen_at, expires_at, user_agent_ct, ip_ct";
+
+/// A session as stored: its address and user agent sealed (`*_ct`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct SessionRow {
+    id: Uuid,
+    created_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    user_agent_ct: Option<Vec<u8>>,
+    ip_ct: Option<Vec<u8>>,
+    current: bool,
+}
+
+impl SessionRow {
+    /// Decrypt the address and user agent (here, in the repository layer: no
+    /// other code reads the sealed columns). A value that does not open is
+    /// left out.
+    pub fn open(self, key: &crate::crypto::SecretKey) -> SessionInfo {
+        let opened = |column: &crate::users::sealed::Column, ct: Option<Vec<u8>>| {
+            ct.and_then(|ct| column.open(key, self.id, &ct).ok())
+        };
+        SessionInfo {
+            user_agent: opened(&session::USER_AGENT, self.user_agent_ct),
+            ip: opened(&session::IP, self.ip_ct),
+            id: self.id,
+            created_at: self.created_at,
+            last_seen_at: self.last_seen_at,
+            expires_at: self.expires_at,
+            current: self.current,
+        }
+    }
 }
 
 /// Your active browser sessions, newest first. Browser sessions only.
@@ -928,14 +976,14 @@ async fn list_sessions(
     // Keyed on (created_at, id), which never change, so pages stay stable
     // while sessions are in use.
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
-    let rows: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip,
+    let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SESSION_COLUMNS},
                 COALESCE(token_hash = $2, false) AS current
            FROM sessions
           WHERE user_id = $1 AND expires_at > now()
             AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
           ORDER BY created_at DESC, id DESC LIMIT $5",
-    )
+    )))
     .bind(user.id)
     .bind(current_session_hash(&user, &jar))
     .bind(after.map(|a| a.0))
@@ -943,9 +991,12 @@ async fn list_sessions(
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |s| {
-        (s.created_at, s.id)
-    })))
+    let key = &state.config.secret_key;
+    Ok(Json(Page::from_rows(
+        rows.into_iter().map(|r| r.open(key)).collect(),
+        page.limit(),
+        |s: &SessionInfo| (s.created_at, s.id),
+    )))
 }
 
 /// Revoke one of your sessions. Revoking the current one signs you out.

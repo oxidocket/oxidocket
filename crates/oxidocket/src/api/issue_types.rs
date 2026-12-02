@@ -101,6 +101,7 @@ async fn delete_issue_type(
     issue_types::delete(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         p.id,
         type_id,

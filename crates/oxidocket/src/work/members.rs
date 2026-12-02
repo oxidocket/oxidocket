@@ -12,8 +12,9 @@ use crate::{
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::UserRef,
+    users::{self, UserRef, name::SealedNames},
 };
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -25,25 +26,18 @@ pub struct Member {
 
 #[derive(sqlx::FromRow)]
 struct Row {
-    id: Uuid,
-    username: String,
-    display_name: String,
-    avatar_url: Option<String>,
+    #[sqlx(flatten)]
+    names: SealedNames,
     role: ProjectRole,
     added_at: DateTime<Utc>,
 }
 
-impl From<Row> for Member {
-    fn from(r: Row) -> Self {
-        Self {
-            user: UserRef {
-                id: r.id,
-                username: r.username,
-                display_name: r.display_name,
-                avatar_url: r.avatar_url,
-            },
-            role: r.role,
-            added_at: r.added_at,
+impl Row {
+    fn into_member(self, key: &SecretKey) -> Member {
+        Member {
+            user: users::open_names(key, &self.names).into(),
+            role: self.role,
+            added_at: self.added_at,
         }
     }
 }
@@ -51,7 +45,7 @@ impl From<Row> for Member {
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT u.id, u.username, u.display_name, u.avatar_url, m.role, m.added_at
+            "SELECT u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct, m.role, m.added_at
                FROM project_members m JOIN users u ON u.id = m.user_id
               WHERE m.project_id = $1 ",
             $rest
@@ -59,16 +53,23 @@ macro_rules! select {
     };
 }
 
-pub async fn list<'e>(db: impl PgExecutor<'e>, project_id: Uuid) -> ApiResult<Vec<Member>> {
-    let rows: Vec<Row> = sqlx::query_as(select!("ORDER BY lower(u.display_name), u.id"))
+pub async fn list<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    project_id: Uuid,
+) -> ApiResult<Vec<Member>> {
+    let rows: Vec<Row> = sqlx::query_as(select!(""))
         .bind(project_id)
         .fetch_all(db)
         .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let mut members: Vec<Member> = rows.into_iter().map(|r| r.into_member(key)).collect();
+    members.sort_by(|a, b| UserRef::display_order(&a.user, &b.user));
+    Ok(members)
 }
 
 pub async fn get<'e>(
     db: impl PgExecutor<'e>,
+    key: &SecretKey,
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<Member> {
@@ -78,7 +79,7 @@ pub async fn get<'e>(
         .fetch_optional(db)
         .await?
         .ok_or_else(|| ApiError::not_found("member"))?;
-    Ok(row.into())
+    Ok(row.into_member(key))
 }
 
 async fn record(
@@ -118,6 +119,7 @@ async fn record(
 pub async fn add(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     user_id: Uuid,
@@ -149,7 +151,7 @@ pub async fn add(
         Some(role),
     )
     .await?;
-    get(&mut *conn, project_id, user_id).await
+    get(&mut *conn, key, project_id, user_id).await
 }
 
 /// Fails if removing `user_id`'s admin role would leave no admin member.
@@ -176,12 +178,13 @@ async fn ensure_other_admin(
 pub async fn change_role(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
-    let current = get(&mut *conn, project_id, user_id).await?;
+    let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == role {
         return Ok(current);
     }
@@ -204,17 +207,18 @@ pub async fn change_role(
         Some(role),
     )
     .await?;
-    get(&mut *conn, project_id, user_id).await
+    get(&mut *conn, key, project_id, user_id).await
 }
 
 pub async fn remove(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    let current = get(&mut *conn, project_id, user_id).await?;
+    let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == ProjectRole::Admin {
         ensure_other_admin(conn, project_id, user_id).await?;
     }

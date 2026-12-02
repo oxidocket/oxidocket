@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
     api::pagination::encode_cursor,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef},
     work::{issue_types, issues::Priority, statuses, statuses::StatusCategory},
@@ -320,6 +321,7 @@ impl Lookups {
     /// Lookups for `cards`, plus `extra` ids (lane ids) as users and parents.
     pub async fn build(
         conn: &mut PgConnection,
+        key: &SecretKey,
         project_id: Uuid,
         project_key: &str,
         cards: &[Card],
@@ -339,7 +341,7 @@ impl Lookups {
                 .chain(extra.iter().copied())
                 .collect(),
         );
-        let users = users::refs_by_ids(&mut *conn, &user_ids).await?;
+        let users = users::refs_by_ids(&mut *conn, key, &user_ids).await?;
         let parents: Vec<ParentRow> = sqlx::query_as(
             "SELECT id, number, summary, type_id FROM issues
               WHERE project_id = $1 AND id = ANY($2)",
@@ -645,7 +647,8 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
              SELECT id::text || name || icon || color || level::text || position::text
                FROM issue_types WHERE project_id = $1
              UNION ALL
-             SELECT u.id::text || u.username || u.display_name || COALESCE(u.avatar_url, '')
+             SELECT u.id::text || md5(COALESCE(u.username_ct, ''::bytea) || COALESCE(u.display_name_ct, ''::bytea)
+                                     || COALESCE(u.avatar_url_ct, ''::bytea))
                FROM users u
               WHERE u.id IN (SELECT assignee_id FROM issues WHERE project_id = $1)
              UNION ALL
@@ -718,6 +721,7 @@ fn totals(board: &Board, cell_rows: &[CellRow]) -> (Totals, CellTotals) {
 /// cards of each column.
 pub async fn render(
     conn: &mut PgConnection,
+    key: &SecretKey,
     p: Prepared,
     project_key: &str,
     limit: i64,
@@ -746,7 +750,7 @@ pub async fn render(
         .filter_map(|c| Uuid::try_parse(&c.lane).ok())
         .collect();
     let all: Vec<Card> = columns_cards.iter().flatten().cloned().collect();
-    let lookups = Lookups::build(conn, board.project_id, project_key, &all, &lane_ids).await?;
+    let lookups = Lookups::build(conn, key, board.project_id, project_key, &all, &lane_ids).await?;
 
     let (lane_totals, cell_totals) = totals(&board, &cell_rows);
     let lanes = sort_lanes(
@@ -858,6 +862,7 @@ pub fn column_limit(limit: Option<i64>) -> ApiResult<i64> {
 /// The next cards of one column (optionally one lane), after `cursor`.
 pub async fn column_cards(
     conn: &mut PgConnection,
+    key: &SecretKey,
     p: &Prepared,
     project_key: &str,
     column_id: Uuid,
@@ -885,7 +890,7 @@ pub async fn column_cards(
     let mut items = query_cards(conn, &p.scope, project_key, &query).await?;
     let more = i64::try_from(items.len()).unwrap_or(i64::MAX) > limit;
     items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    let lookups = Lookups::build(conn, p.board.project_id, project_key, &items, &[]).await?;
+    let lookups = Lookups::build(conn, key, p.board.project_id, project_key, &items, &[]).await?;
     Ok(CardPage {
         next_cursor: more.then(|| items.last().map(Card::cursor)).flatten(),
         items,

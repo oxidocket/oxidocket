@@ -64,7 +64,7 @@ async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSetting
         settings: s.clone(),
         version: stored.version,
         updated_at: stored.updated_at,
-        updated_by: users::get_ref(&state.db, stored.updated_by).await?,
+        updated_by: users::get_ref(&state.db, &state.config.secret_key, stored.updated_by).await?,
     })
 }
 

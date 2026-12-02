@@ -38,6 +38,15 @@ const JOINS: &[(&str, &str)] = &[
     ("t", "JOIN issue_types t ON t.id = i.type_id"),
     ("a", "LEFT JOIN users a ON a.id = i.assignee_id"),
     ("r", "LEFT JOIN users r ON r.id = i.reporter_id"),
+    // Sorting by a person: the directory's rank of their display name.
+    (
+        "an",
+        "LEFT JOIN unnest({{rank_ids}}, {{rank_values}}) AS an(uid, rank) ON an.uid = i.assignee_id",
+    ),
+    (
+        "rn",
+        "LEFT JOIN unnest({{rank_ids}}, {{rank_values}}) AS rn(uid, rank) ON rn.uid = i.reporter_id",
+    ),
 ];
 
 /// Whether `sql` refers to `alias.` as a whole identifier.
@@ -78,6 +87,8 @@ pub fn bind_all<'q>(
             Param::Date(v) => q.bind(*v),
             Param::UuidArray(v) => q.bind(v.as_slice()),
             Param::TextArray(v) => q.bind(v.as_slice()),
+            Param::IntArray(v) => q.bind(v.as_slice()),
+            Param::Bytes(v) => q.bind(v.as_slice()),
         };
     }
     q
@@ -94,6 +105,11 @@ pub struct SearchPage {
     /// How many issues match, on the first page only (null on later pages,
     /// or when counting took too long). Only issues you can see are counted.
     pub total: Option<Total>,
+    /// How many people's display-name ranks the query bound (zero unless it
+    /// sorts by a person): only those in the results, never everyone.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub ranked_people: usize,
 }
 
 /// The number of matches: exact up to [`TOTAL_CAP`], else "at least".
@@ -123,7 +139,13 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     let cursor: Option<Cursor> = req.page.after()?;
     let after = match &cursor {
         Some(c) => Some(
-            keyset::after(&plan.order, &plan.order_id, c, &mut sql).ok_or_else(|| {
+            keyset::after(
+                &plan.order,
+                &plan.order_id,
+                &ranks_from_keys(&plan.order, c, ctx),
+                &mut sql,
+            )
+            .ok_or_else(|| {
                 ApiError::invalid(
                     "cursor",
                     "malformed cursor, or from a query with another ORDER BY",
@@ -148,9 +170,16 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
                 count: 0,
                 exact: true,
             }),
+            ranked_people: 0,
         });
     }
     let visible = sql.visible(scope.projects.clone());
+    if plan.needs_people
+        && let Some(people) = ctx.people.as_deref()
+    {
+        rank_results(&mut tx, &scope, &plan, &visible, &mut sql, people).await?;
+    }
+    let ranked_people = sql.ranked_people();
     let text = scope.sql(&statement(
         &plan,
         &visible,
@@ -172,7 +201,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         .take(limit as usize)
         .map(|(id, _)| *id)
         .collect();
-    let mut issues = work_issues::get_many(&mut *tx, &ids).await?;
+    let mut issues = work_issues::get_many(&mut *tx, &ctx.key, &ids).await?;
     let total = if cursor.is_none() {
         count(&mut tx, &scope, &plan, &visible, &sql).await?
     } else {
@@ -187,12 +216,16 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     let next_cursor = (keys.len() > limit as usize)
         .then(|| keys.get(limit as usize - 1))
         .flatten()
-        .map(|(id, values)| encode_cursor(&keyset::cursor_of(&plan.order_id, values, *id)));
+        .map(|(id, values)| {
+            let values = keys_from_ranks(&plan.order, values, ctx);
+            encode_cursor(&keyset::cursor_of(&plan.order_id, &values, *id))
+        });
     Ok(SearchPage {
         items: issues,
         next_cursor,
         warnings,
         total,
+        ranked_people,
     })
 }
 
@@ -317,7 +350,7 @@ pub fn statement(
     let order = keyset::order_by(&plan.order);
     let limit = sql.bind(Param::Int(i64::from(limit) + 1));
     let filter = sql.resolve(filter);
-    let from = from_clause(&format!("{select} {filter} {after}"));
+    let from = sql.resolve(&from_clause(&format!("{select} {filter} {after}")));
     let filter = guard::visible_first(visible, &format!("({filter}) AND {after}"), restricted);
     format!(
         "SELECT i.id{comma}{select} {from}
@@ -325,6 +358,96 @@ pub fn statement(
           ORDER BY {order}
           LIMIT {limit}"
     )
+}
+
+/// Bind the display-name ranks of the people in the results of a search that
+/// sorts by a person, and of nobody else, so the cost follows the results and
+/// not the number of users. No ranks are sent while the results are looked at.
+async fn rank_results(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &guard::Scope,
+    plan: &Plan,
+    visible: &str,
+    sql: &mut Sql,
+    people: &crate::users::directory::Snapshot,
+) -> SearchResult<()> {
+    sql.restrict_ranks(people, &std::collections::HashSet::new());
+    let filter = sql.resolve(plan.predicate.as_deref().unwrap_or("true"));
+    let from = from_clause(&filter);
+    let filter = guard::visible_first(visible, &format!("({filter})"), scope.restricted);
+    let text = scope.sql(&format!(
+        "SELECT DISTINCT i.assignee_id, i.reporter_id {from} WHERE {filter}{}",
+        mention_all(&sql.params)
+    ));
+    let pairs: Vec<PgRow> = bind_all(sqlx::query(sqlx::AssertSqlSafe(text)), &sql.params)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(guard::db_error)?;
+    let wanted = pairs
+        .iter()
+        .flat_map(|r| [r.get::<Option<Uuid>, _>(0), r.get::<Option<Uuid>, _>(1)])
+        .flatten()
+        .collect();
+    sql.restrict_ranks(people, &wanted);
+    Ok(())
+}
+
+/// ` AND (true OR $n::type IS NULL)` for every bound parameter, so a statement
+/// that does not use some of them still gives each its type (an unused one
+/// would be taken for text, and its binary value refused).
+fn mention_all(params: &[Param]) -> String {
+    use std::fmt::Write;
+    params
+        .iter()
+        .enumerate()
+        .fold(String::new(), |mut out, (n, p)| {
+            let _ = write!(out, " AND (true OR ${}::{} IS NULL)", n + 1, p.cast());
+            out
+        })
+}
+
+/// Whether an order part sorts by a person (see `Sql::rank_people`).
+fn sorts_by_person(part: &compile::OrderPart) -> bool {
+    part.part.sql.starts_with("an.") || part.part.sql.starts_with("rn.")
+}
+
+/// A cursor's person components hold the sort key of the name (text), not a
+/// rank: ranks shift whenever anybody signs up or is renamed, and differ
+/// between pods whose directories are of different ages. Turn the keys into
+/// the ranks of the directory this search runs with, so paging resumes at the
+/// same place in the order.
+fn ranks_from_keys(order: &[compile::OrderPart], cursor: &Cursor, ctx: &Ctx) -> Cursor {
+    let mut cursor = cursor.clone();
+    let Some(people) = ctx.people.as_deref() else {
+        return cursor;
+    };
+    for (n, part) in order.iter().enumerate() {
+        if sorts_by_person(part)
+            && let Some(key) = cursor.k.get(n).and_then(|v| v.as_str())
+        {
+            cursor.k[n] = serde_json::Value::from(people.display_ranks().rank_for(key));
+        }
+    }
+    cursor
+}
+
+/// The inverse of [`ranks_from_keys`], for the cursor of the next page.
+fn keys_from_ranks(
+    order: &[compile::OrderPart],
+    values: &[SortValue],
+    ctx: &Ctx,
+) -> Vec<SortValue> {
+    values
+        .iter()
+        .zip(order)
+        .map(|(value, part)| match (value, ctx.people.as_deref()) {
+            (SortValue::Int(rank), Some(people)) if sorts_by_person(part) => people
+                .display_ranks()
+                .key_of(*rank)
+                .map_or(SortValue::Null, |key| SortValue::Text(key.to_owned())),
+            _ => value.clone(),
+        })
+        .collect()
 }
 
 /// Read the order components back from a result row.

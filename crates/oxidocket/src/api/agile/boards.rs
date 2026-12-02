@@ -264,7 +264,7 @@ async fn get_board_view(
     let limit = view::column_limit(q.limit)?;
     // One pooled connection for the whole view.
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
     let extra = format!("{}|{limit}|{}", q.sprint.unwrap_or_default(), user.id);
@@ -273,7 +273,14 @@ async fn get_board_view(
     if not_modified(&headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
     }
-    let v = view::render(&mut conn, prepared, &b.project.key, limit).await?;
+    let v = view::render(
+        &mut conn,
+        &state.config.secret_key,
+        prepared,
+        &b.project.key,
+        limit,
+    )
+    .await?;
     Ok(([(header::ETAG, etag_header)], Json(v)).into_response())
 }
 
@@ -305,11 +312,19 @@ async fn list_column_cards(
 ) -> ApiResult<Json<CardPage>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
-    let scope = filter::Scope::of_board(&state.db, user.id, &b.board).await?;
+    let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
     let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
     Ok(Json(
-        view::column_cards(&mut conn, &prepared, &b.project.key, column_id, &q).await?,
+        view::column_cards(
+            &mut conn,
+            &state.config.secret_key,
+            &prepared,
+            &b.project.key,
+            column_id,
+            &q,
+        )
+        .await?,
     ))
 }
 
@@ -374,11 +389,12 @@ async fn move_card(
     let run = async {
         let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
         // OQL is evaluated before the transaction takes the project lock.
-        let (oql, _) = filter::oql_ids(&state.db, user.id, &b.board).await?;
+        let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
             &mut tx,
             &state.events,
+            &state.config.secret_key,
             user.id,
             b.project.role,
             b.board.id,
@@ -437,7 +453,15 @@ async fn get_board_backlog(
 ) -> ApiResult<Json<Backlog>> {
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     Ok(Json(
-        sprints::backlog(&state.db, user.id, &b.board, &b.project.key, &page).await?,
+        sprints::backlog(
+            &state.db,
+            state.people(),
+            user.id,
+            &b.board,
+            &b.project.key,
+            &page,
+        )
+        .await?,
     ))
 }
 

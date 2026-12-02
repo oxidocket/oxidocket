@@ -154,7 +154,7 @@ pub static BUILTIN: &[Field] = &[
             alias: "a",
         },
         nullable: true,
-        sort: &[part("a.display_name", SortType::Text, true)],
+        sort: &[part("an.rank", SortType::Int, true)],
     },
     Field {
         name: "reporter",
@@ -165,7 +165,7 @@ pub static BUILTIN: &[Field] = &[
             alias: "r",
         },
         nullable: true,
-        sort: &[part("r.display_name", SortType::Text, true)],
+        sort: &[part("rn.rank", SortType::Int, true)],
     },
     Field {
         name: "watcher",

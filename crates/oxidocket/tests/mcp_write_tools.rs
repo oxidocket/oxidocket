@@ -153,11 +153,7 @@ async fn assignees_by_name_fragment_and_email(pool: PgPool) {
     let root = app.admin("root").await;
     let vera = app.user("vera_v").await;
     work_support::add_member(&app, "OXI", &t.admin, &vera, "member").await;
-    sqlx::query("UPDATE users SET display_name = 'Vera Viewer' WHERE id = $1")
-        .bind(vera.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_names(vera.id, "vera_v", "Vera Viewer").await;
     app.set_email(vera.id, Some("vera@corp.example")).await;
 
     // As an administrator (a sysadmin acts as a project admin everywhere).

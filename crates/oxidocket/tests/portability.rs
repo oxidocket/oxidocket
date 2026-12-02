@@ -102,11 +102,7 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     seed_project(&a, "OPS").await;
     // Instance-wide data: an SSO user, a provider (with a secret that must not
     // travel) and customised settings.
-    let ops_member: uuid::Uuid =
-        sqlx::query_scalar("SELECT id FROM users WHERE username = 'ops_member'")
-            .fetch_one(a.db())
-            .await
-            .unwrap();
+    let ops_member: uuid::Uuid = a.id_of("ops_member").await;
     a.set_external_id(ops_member, "ldap", "cn=ops_member,dc=example")
         .await;
     sqlx::query(
@@ -129,8 +125,9 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     sqlx::query(
         "INSERT INTO notification_settings (user_id, mentioned, assigned, commented, updated, resolved, updated_at)
          SELECT id, false, true, true, false, true, '2026-01-02T03:04:05.123456Z' FROM users
-          WHERE username IN ('ops_member', 'root')",
+          WHERE id = ANY($1)",
     )
+    .bind(vec![ops_member, root_a.id])
     .execute(a.db())
     .await
     .unwrap();
@@ -208,12 +205,19 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(instance_name.as_deref(), Some("Acme Docket"));
-    let muted: Vec<(String, bool, bool)> = sqlx::query_as(
-        "SELECT u.username, s.mentioned, s.updated FROM notification_settings s JOIN users u ON u.id = s.user_id ORDER BY 1",
-    )
-    .fetch_all(b.db())
-    .await
-    .unwrap();
+    let rows: Vec<(Uuid, bool, bool)> =
+        sqlx::query_as("SELECT user_id, mentioned, updated FROM notification_settings")
+            .fetch_all(b.db())
+            .await
+            .unwrap();
+    let mut muted: Vec<(String, bool, bool)> = Vec::new();
+    for (id, mentioned, updated) in rows {
+        let user = oxidocket::users::get(b.db(), &b.state.config.secret_key, id)
+            .await
+            .unwrap();
+        muted.push((user.username, mentioned, updated));
+    }
+    muted.sort();
     assert_eq!(
         muted,
         [

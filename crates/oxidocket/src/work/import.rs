@@ -463,8 +463,8 @@ pub async fn insert_change(conn: &mut PgConnection, h: ImportedChange) -> ApiRes
     .bind(h.actor_id)
     .bind(h.at)
     .bind(&h.field)
-    .bind(&h.old)
-    .bind(&h.new)
+    .bind(super::history::recorded(&h.field, &h.old))
+    .bind(super::history::recorded(&h.field, &h.new))
     .execute(&mut *conn)
     .await?;
     Ok(())

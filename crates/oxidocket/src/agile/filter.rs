@@ -15,6 +15,7 @@ use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use crate::users::directory::People;
 use crate::{
     error::ApiResult,
     work::{FieldErrors, hooks::ProposedValues, issues::Priority},
@@ -222,6 +223,7 @@ pub trait OqlEvaluator: Send + Sync {
     fn matching_for_wip<'a>(
         &'a self,
         _conn: &'a mut PgConnection,
+        _secret: &'a crate::crypto::SecretKey,
         _project_id: Uuid,
         _oql: &'a str,
         _scope: WipScope<'a>,
@@ -235,6 +237,7 @@ pub trait OqlEvaluator: Send + Sync {
     fn matching<'a>(
         &'a self,
         db: &'a PgPool,
+        people: People<'a>,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
@@ -260,11 +263,15 @@ pub fn inspect_oql(oql: &str) -> ApiResult<OqlInfo> {
 /// A board's OQL scope for WIP counting (`None`: no OQL, or no evaluator).
 pub async fn wip_oql_ids(
     conn: &mut PgConnection,
+    secret: &crate::crypto::SecretKey,
     board: &super::boards::Board,
     scope: WipScope<'_>,
 ) -> ApiResult<Option<Vec<Uuid>>> {
     match (board.filter_oql.as_deref(), oql_evaluator()) {
-        (Some(oql), Some(e)) => e.matching_for_wip(conn, board.project_id, oql, scope).await,
+        (Some(oql), Some(e)) => {
+            e.matching_for_wip(conn, secret, board.project_id, oql, scope)
+                .await
+        }
         _ => Ok(None),
     }
 }
@@ -301,6 +308,7 @@ pub struct Scope {
 /// Call it before taking locks: the evaluator uses its own connection.
 pub async fn oql_ids(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &super::boards::Board,
 ) -> ApiResult<(Option<Vec<Uuid>>, bool)> {
@@ -309,7 +317,10 @@ pub async fn oql_ids(
     };
     match oql_evaluator() {
         Some(e) => Ok((
-            Some(e.matching(db, user_id, board.project_id, oql).await?),
+            Some(
+                e.matching(db, people, user_id, board.project_id, oql)
+                    .await?,
+            ),
             true,
         )),
         None => Ok((None, false)),
@@ -349,10 +360,11 @@ impl Scope {
     /// applied. Evaluates OQL: call it before acquiring other connections.
     pub async fn of_board(
         db: &PgPool,
+        people: People<'_>,
         user_id: Uuid,
         board: &super::boards::Board,
     ) -> ApiResult<(Self, bool)> {
-        let (ids, applied) = oql_ids(db, user_id, board).await?;
+        let (ids, applied) = oql_ids(db, people, user_id, board).await?;
         Ok((Self::for_board(board, ids), applied))
     }
 }

@@ -215,7 +215,7 @@ async fn get_board_cfd(
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cfd(&state.db, user.id, &b.board, &range, tz).await?,
+        reports::cfd(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
     ))
 }
 
@@ -235,7 +235,7 @@ async fn get_board_cycle_time(
     let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cycle_time(&state.db, user.id, &b.board, &range, tz).await?,
+        reports::cycle_time(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
     ))
 }
 

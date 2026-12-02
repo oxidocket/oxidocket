@@ -162,6 +162,7 @@ async fn delete_status(
     statuses::delete(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         p.id,
         status_id,

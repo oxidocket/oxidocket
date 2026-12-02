@@ -27,6 +27,7 @@ use crate::{
     auth::authz::ProjectRole,
     coord::events::Events,
     error::{ApiError, ApiResult},
+    users::directory::People,
     work::{
         FieldErrors, history, hooks::ProposedValues, issues, lock_project, rank::Placement,
         statuses::StatusCategory,
@@ -568,6 +569,7 @@ async fn add_issues(
 pub async fn add_issues_at(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &crate::crypto::SecretKey,
     actor: Uuid,
     target: AddTarget,
     idents: &[String],
@@ -593,9 +595,9 @@ pub async fn add_issues_at(
     let active = get(conn, target.sprint_id).await?.state == SprintState::Active;
     let mut values = Vec::with_capacity(ids.len());
     for id in &ids {
-        values.push(ProposedValues::of(&issues::get(&mut *conn, *id).await?));
+        values.push(ProposedValues::load(&mut *conn, *id).await?);
     }
-    super::wip::sprint_add(conn, board, active, &values).await?;
+    super::wip::sprint_add(conn, secret, board, active, &values).await?;
     let sprint = add_issues(conn, events, actor, target.sprint_id, &ids).await?;
     if let Some(p) = placement {
         super::moves::place_ranks(conn, events, board, &ids, p).await?;
@@ -763,6 +765,7 @@ fn count_of(ids: &[Uuid]) -> i32 {
 pub async fn start(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &crate::crypto::SecretKey,
     actor: (Uuid, ProjectRole),
     board_id: Uuid,
     sprint_id: Uuid,
@@ -812,9 +815,9 @@ pub async fn start(
     // Starting puts the sprint's issues on the board at once: hard WIP applies.
     let mut values = Vec::with_capacity(ids.len());
     for id in &ids {
-        values.push(ProposedValues::of(&issues::get(&mut *conn, *id).await?));
+        values.push(ProposedValues::load(&mut *conn, *id).await?);
     }
-    super::wip::sprint_add(conn, board, true, &values).await?;
+    super::wip::sprint_add(conn, secret, board, true, &values).await?;
     sqlx::query(
         "UPDATE sprints SET state = 'active', start_date = $2, end_date = $3, started_at = clock_timestamp(),
                 committed_count = $4, committed_points = $5, updated_at = now()
@@ -1050,6 +1053,7 @@ pub const DEFAULT_BACKLOG_PAGE: i64 = 100;
 
 pub async fn backlog(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &Board,
     project_key: &str,
@@ -1060,7 +1064,7 @@ pub async fn backlog(
         .limit
         .map_or(DEFAULT_BACKLOG_PAGE, |l| i64::from(l.clamp(1, 1000)));
     let after: Option<view::CardKey> = page.after()?;
-    let (scope, filter_applied) = Scope::of_board(db, user_id, board).await?;
+    let (scope, filter_applied) = Scope::of_board(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let open: Vec<Sprint> = list(&mut conn, board.id)
         .await?
@@ -1099,7 +1103,15 @@ pub async fn backlog(
     let (total, points) = view::count(&mut conn, &backlog_scope, &not_done, None).await?;
     let mut all = sprint_cards.clone();
     all.extend(items.iter().cloned());
-    let lookups = Lookups::build(&mut conn, board.project_id, project_key, &all, &[]).await?;
+    let lookups = Lookups::build(
+        &mut conn,
+        people.key,
+        board.project_id,
+        project_key,
+        &all,
+        &[],
+    )
+    .await?;
     let sprints = if sprint_cards.is_empty() && !open.is_empty() && q.after.is_some() {
         Vec::new()
     } else {

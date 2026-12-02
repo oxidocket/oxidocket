@@ -5,18 +5,27 @@ use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use super::publish_issue;
-use crate::{coord::events::Events, error::ApiResult, users::UserRef};
+use crate::{
+    coord::events::Events,
+    crypto::SecretKey,
+    error::ApiResult,
+    users::{self, UserRef, name::SealedNames},
+};
 
-pub async fn list<'e>(db: impl PgExecutor<'e>, issue_id: Uuid) -> ApiResult<Vec<UserRef>> {
-    Ok(sqlx::query_as(
-        "SELECT u.id, u.username, u.display_name, u.avatar_url
+pub async fn list<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    issue_id: Uuid,
+) -> ApiResult<Vec<UserRef>> {
+    let rows: Vec<SealedNames> = sqlx::query_as(
+        "SELECT u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct
            FROM issue_watchers w JOIN users u ON u.id = w.user_id
-          WHERE w.issue_id = $1
-          ORDER BY lower(u.display_name), u.id",
+          WHERE w.issue_id = $1",
     )
     .bind(issue_id)
     .fetch_all(db)
-    .await?)
+    .await?;
+    Ok(users::refs_in_display_order(key, &rows))
 }
 
 /// Add a watcher without publishing (used inside other changes). Returns

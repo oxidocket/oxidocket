@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{
     error::{ApiError, ApiResult},
+    users::directory::People,
     work::statuses::StatusCategory,
 };
 
@@ -573,13 +574,14 @@ fn column_flows(board: &Board, series: &[FlowSeries], days: usize) -> Vec<Column
 /// name, else the first current status of the same category.
 pub async fn cfd(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<Cfd> {
     let (from, to) = range.resolve(30, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
+    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
@@ -769,13 +771,14 @@ fn finished(i: &IssueTimes) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
 
 pub async fn cycle_time(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<CycleTime> {
     let (from, to) = range.resolve(90, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
+    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;

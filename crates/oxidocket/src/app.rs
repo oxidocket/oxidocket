@@ -221,6 +221,24 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+/// The path as it may be logged: a username in `/users/{id or username}` is
+/// personal data, so anything there that is not an id becomes `:username`.
+fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
+    const PREFIX: &str = "/api/v1/users/";
+    let Some(rest) = path.strip_prefix(PREFIX) else {
+        return path.into();
+    };
+    let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
+    if first.is_empty() || first.parse::<uuid::Uuid>().is_ok() {
+        return path.into();
+    }
+    if tail.is_empty() {
+        format!("{PREFIX}:username").into()
+    } else {
+        format!("{PREFIX}:username/{tail}").into()
+    }
+}
+
 /// Request span with the path only: query strings can carry OAuth codes,
 /// SSO tickets and other secrets that must never reach the logs.
 fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
@@ -232,7 +250,7 @@ fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
     tracing::info_span!(
         "request",
         method = %req.method(),
-        path = %req.uri().path(),
+        path = %loggable_path(req.uri().path()),
         request_id = %request_id,
     )
 }
@@ -240,6 +258,26 @@ fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usernames_do_not_reach_the_logs() {
+        assert_eq!(
+            loggable_path("/api/v1/users/alice"),
+            "/api/v1/users/:username"
+        );
+        assert_eq!(
+            loggable_path("/api/v1/users/alice/tokens"),
+            "/api/v1/users/:username/tokens"
+        );
+        let id = uuid::Uuid::now_v7();
+        let path = format!("/api/v1/users/{id}/tokens");
+        assert_eq!(loggable_path(&path), path);
+        assert_eq!(loggable_path("/api/v1/users"), "/api/v1/users");
+        assert_eq!(
+            loggable_path("/api/v1/projects/OXI"),
+            "/api/v1/projects/OXI"
+        );
+    }
 
     #[test]
     fn request_spans_never_record_query_strings() {

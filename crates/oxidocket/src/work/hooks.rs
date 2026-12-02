@@ -48,6 +48,37 @@ pub struct ProposedValues {
 }
 
 impl ProposedValues {
+    /// The values of the issue as stored, read without joining anyone's
+    /// name (a guard judges ids and categories, not people).
+    pub async fn load(conn: &mut sqlx::PgConnection, id: Uuid) -> crate::error::ApiResult<Self> {
+        #[derive(sqlx::FromRow)]
+        struct Stored {
+            status_id: Uuid,
+            type_id: Uuid,
+            priority: super::issues::Priority,
+            assignee_id: Option<Uuid>,
+            labels: Vec<String>,
+            parent_id: Option<Uuid>,
+        }
+        let s: Stored = sqlx::query_as(
+            "SELECT status_id, type_id, priority, assignee_id, labels, parent_id
+               FROM issues WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| crate::error::ApiError::not_found("issue"))?;
+        Ok(Self {
+            issue_id: id,
+            status_id: s.status_id,
+            type_id: s.type_id,
+            priority: s.priority,
+            assignee_id: s.assignee_id,
+            labels: s.labels,
+            parent_id: s.parent_id,
+        })
+    }
+
     pub fn of(issue: &Issue) -> Self {
         Self {
             issue_id: issue.id,
@@ -82,6 +113,8 @@ pub struct GuardContext<'a> {
     /// The values it will have.
     pub after: &'a ProposedValues,
     pub guards: Guards,
+    /// The instance key, for guards that evaluate names (a board's OQL).
+    pub secret: &'a crate::crypto::SecretKey,
 }
 
 /// Vetoes issue changes (e.g. hard WIP limits). Return an error to refuse.

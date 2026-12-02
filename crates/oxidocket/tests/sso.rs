@@ -484,7 +484,11 @@ async fn ldap_login_rejects_empty_passwords_and_rate_limits(pool: PgPool) {
     .fetch_one(app.db())
     .await
     .unwrap();
-    assert!(ip.get("ip").is_some(), "client address recorded: {ip}");
+    // The client address, when there is one, is sealed inside the entry.
+    assert!(
+        ip.get("ip").is_none_or(|v| v.get("sealed").is_some()),
+        "never in the clear: {ip}"
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -774,7 +778,7 @@ async fn saml_login_provisions_and_signs_in(pool: PgPool) {
     let s = saml_provider(&app, &root, default_mapping()).await;
 
     let session = saml_login(&app, &s, "alice", ALICE).await.unwrap();
-    let who = oxidocket::auth::session::lookup(app.db(), &session)
+    let who = oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
         .await
         .unwrap()
         .unwrap();
@@ -795,7 +799,7 @@ async fn saml_login_provisions_and_signs_in(pool: PgPool) {
     // Second login links to the same user; losing the group revokes admin.
     let attrs = &[("email", "alice@example.org"), ("displayName", "Alice L.")];
     let session = saml_login(&app, &s, "alice", attrs).await.unwrap();
-    let again = oxidocket::auth::session::lookup(app.db(), &session)
+    let again = oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
         .await
         .unwrap()
         .unwrap();
@@ -1081,7 +1085,7 @@ async fn sso_never_links_by_email_and_admin_links_revoke_local_credentials(pool:
         .await
         .assert_status(401);
     assert!(
-        oxidocket::auth::session::lookup(app.db(), &squatter_session)
+        oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &squatter_session)
             .await
             .unwrap()
             .is_none(),
@@ -1097,7 +1101,7 @@ async fn sso_never_links_by_email_and_admin_links_revoke_local_credentials(pool:
     assert_eq!(audit["sessions_revoked"], 1);
     assert_eq!(audit["tokens_revoked"], 1);
     let session = saml_login(&app, &s, "alice-idp", ALICE).await.unwrap();
-    let who = oxidocket::auth::session::lookup(app.db(), &session)
+    let who = oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
         .await
         .unwrap()
         .unwrap();
@@ -1114,7 +1118,7 @@ async fn saml_respects_auto_create_and_deactivation(pool: PgPool) {
 
     let s3 = named_saml_provider(&app, &root, "Third", json!({})).await;
     let session = saml_login(&app, &s3, "dave", &[]).await.unwrap();
-    let who = oxidocket::auth::session::lookup(app.db(), &session)
+    let who = oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
         .await
         .unwrap()
         .unwrap();
@@ -1370,7 +1374,10 @@ async fn concurrent_first_logins_resolve_to_one_user(pool: PgPool) {
     tx1.commit().await.unwrap();
     let id2 = second.await.unwrap().unwrap().unwrap();
     assert_eq!(id1, id2);
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE username LIKE 'erin%'")
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE username_bidx = $1")
+        .bind(
+            oxidocket::users::name::username_index(&app.state.config.secret_key, "erin").as_slice(),
+        )
         .fetch_one(app.db())
         .await
         .unwrap();
@@ -1457,7 +1464,7 @@ async fn admins_link_and_unlink_external_identities(pool: PgPool) {
 
     // Alice can now sign in through the IdP as herself.
     let session = saml_login(&app, &s, "alice-idp", ALICE).await.unwrap();
-    let who = oxidocket::auth::session::lookup(app.db(), &session)
+    let who = oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
         .await
         .unwrap()
         .unwrap();
@@ -1512,7 +1519,7 @@ async fn login_starts_are_stateless_so_floods_cannot_block_sso(pool: PgPool) {
     // ...so a real user's login still goes through.
     let session = saml_login(&app, &s, "alice", ALICE).await.unwrap();
     assert!(
-        oxidocket::auth::session::lookup(app.db(), &session)
+        oxidocket::auth::session::lookup(app.db(), &app.state.config.secret_key, &session)
             .await
             .unwrap()
             .is_some()

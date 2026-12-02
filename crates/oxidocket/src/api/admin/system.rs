@@ -252,8 +252,9 @@ async fn bootstrap_state(state: &AppState) -> ApiResult<Bootstrap> {
         return Ok(Bootstrap::Unset);
     };
     let hash: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT password_hash FROM users WHERE lower(username) = 'admin' AND is_active",
+        "SELECT password_hash FROM users WHERE username_bidx = $1 AND is_active",
     )
+    .bind(crate::users::name::username_index(&state.config.secret_key, "admin").as_slice())
     .fetch_optional(&state.db)
     .await?;
     let Some(hash) = hash.flatten() else {
@@ -322,14 +323,14 @@ async fn health_checks(
         .is_some_and(|t| Utc::now() - t < Duration::hours(24));
     let facts = Facts {
         public_url: state.config.public_url.clone(),
-        plaintext_emails: sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM users WHERE email IS NOT NULL)
-                  + (SELECT count(*) FROM users WHERE external_id IS NOT NULL)",
-        )
-        .fetch_one(db)
-        .await?,
         unreadable_emails: i64::try_from(
             crate::users::directory::unreadable_email_ids(db, &state.config.secret_key)
+                .await?
+                .len(),
+        )
+        .unwrap_or(i64::MAX),
+        unreadable_names: i64::try_from(
+            crate::users::directory::unreadable_name_ids(db, &state.config.secret_key)
                 .await?
                 .len(),
         )

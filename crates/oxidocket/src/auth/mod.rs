@@ -80,9 +80,8 @@ impl AuthUser {
 #[derive(sqlx::FromRow)]
 struct Row {
     token_id: Uuid,
-    id: Uuid,
-    username: String,
-    display_name: String,
+    #[sqlx(flatten)]
+    names: crate::users::name::SealedNames,
     is_admin: bool,
     scopes: Vec<String>,
     mcp_grants: Vec<String>,
@@ -115,7 +114,7 @@ macro_rules! usable_token {
 /// The columns of [`Row`].
 macro_rules! token_columns {
     () => {
-        "t.id AS token_id, u.id, u.username, u.display_name, u.is_admin, t.scopes,
+        "t.id AS token_id, u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct, u.is_admin, t.scopes,
                 t.mcp_grants, u.must_change_password"
     };
 }
@@ -126,6 +125,7 @@ macro_rules! token_columns {
 /// error, never a silent anonymous fallback.
 pub async fn validate_token(
     db: &sqlx::PgPool,
+    key: &crate::crypto::SecretKey,
     raw: &str,
     touch: bool,
 ) -> Result<TokenIdentity, ApiError> {
@@ -151,12 +151,13 @@ pub async fn validate_token(
     let Some(row) = row else {
         return Err(ApiError::Unauthenticated);
     };
+    let names = crate::users::open_names(key, &row.names);
     Ok(TokenIdentity {
         token_id: row.token_id,
         user: AuthUser {
-            id: row.id,
-            username: row.username,
-            display_name: row.display_name,
+            id: names.id,
+            username: names.username,
+            display_name: names.display_name,
             is_admin: row.is_admin,
             credential: Credential::ApiToken,
             scopes: row.scopes,
@@ -245,7 +246,7 @@ fn require_password_changed(parts: &Parts, must_change: bool) -> Result<(), ApiE
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
     if let Some(raw) = bearer(&parts.headers) {
         let internal = parts.extensions.get::<grants::McpGrant>().is_some();
-        let ident = validate_token(&state.db, raw, !internal).await?;
+        let ident = validate_token(&state.db, &state.config.secret_key, raw, !internal).await?;
         require_password_changed(parts, ident.must_change_password)?;
         if let Some(mcp) = parts.extensions.get::<grants::McpGrant>() {
             return ident.into_mcp_caller(mcp, parts).map(Some);
@@ -267,7 +268,8 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser
     let Some(cookie) = jar.get(SESSION_COOKIE) else {
         return Ok(None);
     };
-    let Some(row) = session::lookup(&state.db, cookie.value()).await? else {
+    let Some(row) = session::lookup(&state.db, &state.config.secret_key, cookie.value()).await?
+    else {
         return Ok(None);
     };
     if !is_safe(&parts.method)

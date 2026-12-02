@@ -197,7 +197,7 @@ fn hint(r: &Row, registered: bool, now: DateTime<Utc>) -> String {
 
 async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> {
     let ids: Vec<Uuid> = rows.iter().filter_map(|r| r.job.created_by).collect();
-    let refs = users::refs_by_ids(&state.db, &ids).await?;
+    let refs = users::refs_by_ids(&state.db, &state.config.secret_key, &ids).await?;
     let mut project_ids: Vec<Uuid> = rows
         .iter()
         .flat_map(|r| payload_projects(&r.job.payload))
@@ -217,7 +217,8 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
     let now = Utc::now();
     Ok(rows
         .into_iter()
-        .map(|r| {
+        .map(|mut r| {
+            r.job.reveal(&state.config.secret_key);
             let registered = state.jobs.kinds().any(|k| *k == r.job.kind);
             AdminJob {
                 hint: hint(&r, registered, now),

@@ -6,9 +6,23 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{SESSION_COOKIE, token};
-use crate::config::Config;
+use crate::{
+    config::Config,
+    crypto::SecretKey,
+    users::{name, sealed::Column},
+};
 
-#[derive(Debug, sqlx::FromRow)]
+/// The address and user agent a session was opened with, sealed and bound to
+/// the session's id (`sessions.ip_ct`, `sessions.user_agent_ct`): they identify a
+/// person, so they are not stored as text.
+pub const IP: Column = Column {
+    name: "sessions.ip",
+};
+pub const USER_AGENT: Column = Column {
+    name: "sessions.user_agent",
+};
+
+#[derive(Debug)]
 pub struct SessionUser {
     pub id: Uuid,
     pub username: String,
@@ -16,6 +30,15 @@ pub struct SessionUser {
     pub is_admin: bool,
     /// The account may only change its password until it does.
     pub must_change_password: bool,
+}
+
+/// [`SessionUser`] as stored: the names sealed.
+#[derive(sqlx::FromRow)]
+struct SessionUserRow {
+    #[sqlx(flatten)]
+    names: name::SealedNames,
+    is_admin: bool,
+    must_change_password: bool,
 }
 
 /// Create a session for `user_id` and return the cookie to set.
@@ -74,15 +97,20 @@ pub async fn create_in(
 ) -> sqlx::Result<Cookie<'static>> {
     let raw = token::generate("");
     let ttl = Duration::from_std(ttl).unwrap_or_else(|_| Duration::days(14));
+    // The session's id is bound into its sealed address and user agent, so it
+    // exists before the row.
+    let id = Uuid::now_v7();
+    let key = &config.secret_key;
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip, via_sso, proves_password)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(token::hash(&raw))
-    .bind(user_id)
-    .bind(Utc::now() + ttl)
-    .bind(new.user_agent)
-    .bind(new.ip)
+    "INSERT INTO sessions (id, token_hash, user_id, expires_at, user_agent_ct, ip_ct, via_sso, proves_password)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+)
+.bind(id)
+.bind(token::hash(&raw))
+.bind(user_id)
+.bind(Utc::now() + ttl)
+.bind(new.user_agent.map(|v| USER_AGENT.seal(key, id, v)))
+.bind(new.ip.map(|v| IP.seal(key, id, v)))
     .bind(new.via_sso)
     .bind(new.proves_password)
     .execute(&mut *conn)
@@ -95,13 +123,37 @@ pub async fn create_in(
 }
 
 /// Resolve a raw session token to its active user, sliding `last_seen_at`.
-pub async fn lookup(db: &PgPool, raw: &str) -> sqlx::Result<Option<SessionUser>> {
-    sqlx::query_as(
+pub async fn lookup(db: &PgPool, key: &SecretKey, raw: &str) -> sqlx::Result<Option<SessionUser>> {
+    let row: Option<SessionUserRow> = sqlx::query_as(
         "UPDATE sessions s SET last_seen_at = now()
            FROM users u
           WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.is_active
-      RETURNING u.id, u.username, u.display_name, u.is_admin,
+      RETURNING u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct, u.is_admin,
                 u.must_change_password AND NOT s.via_sso AS must_change_password",
+    )
+    .bind(token::hash(raw))
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| {
+        let names = crate::users::open_names(key, &r.names);
+        SessionUser {
+            id: names.id,
+            username: names.username,
+            display_name: names.display_name,
+            is_admin: r.is_admin,
+            must_change_password: r.must_change_password,
+        }
+    }))
+}
+
+/// The user a session token belongs to if it is still valid (sliding
+/// `last_seen_at` like [`lookup`]), without reading anything private.
+pub async fn lookup_user_id(db: &PgPool, raw: &str) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "UPDATE sessions s SET last_seen_at = now()
+           FROM users u
+          WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.is_active
+      RETURNING u.id",
     )
     .bind(token::hash(raw))
     .fetch_optional(db)

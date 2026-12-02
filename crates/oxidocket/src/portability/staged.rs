@@ -1,10 +1,10 @@
-//! Email addresses inside a stored analysis.
+//! Personal data inside a stored analysis.
 //!
 //! An upload is analysed once and the result is kept in
 //! `portability_archives.analysis` (jsonb) for the dry runs and the apply. It
-//! holds every archive user's record, email address included, and the row
-//! lives for hours: so the addresses are sealed before the row is written and
-//! opened when it is read back. The archive itself (a compressed file the
+//! holds every archive user's record (names, email address, avatar, sign-in
+//! identity), and the row lives for hours: so those are sealed before the row
+//! is written and opened when it is read back. The archive itself (a compressed file the
 //! user brought) is not the database and is out of scope here.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,17 +20,27 @@ use crate::{
 
 /// Marks an address in a stored analysis as sealed. It starts with a control
 /// character, so no real address can be mistaken for it.
-const SEALED: &str = "\u{1}sealed:";
+pub const SEALED: &str = "\u{1}sealed:";
 
-/// Table, column and archive: the same sealed address does not open in
-/// another upload or for another archive user.
-fn aad(archive_id: Uuid, user_id: &str) -> Vec<u8> {
-    format!("portability_archives.analysis.email:{archive_id}:{user_id}").into_bytes()
+/// What an archive user record holds that identifies a person, and so is
+/// sealed in the stored analysis.
+const PERSONAL: [&str; 5] = [
+    "email",
+    "username",
+    "display_name",
+    "avatar_url",
+    "external_id",
+];
+
+/// Table, column, field and archive: the same sealed value does not open in
+/// another upload, for another archive user or as another field.
+fn aad(archive_id: Uuid, field: &str, user_id: &str) -> Vec<u8> {
+    format!("portability_archives.analysis.{field}:{archive_id}:{user_id}").into_bytes()
 }
 
-/// Apply `change(user id, email)` to the `email` of every user record in a
-/// stored analysis (`{"users": [{"record": {"id": .., "email": ..}}]}`).
-fn each_email(analysis: &mut Value, mut change: impl FnMut(&str, &str) -> Option<String>) {
+/// Apply `change(field, user id, text)` to every personal member of every user
+/// record in a stored analysis (`{"users": [{"record": {"id": .., "email": ..}}]}`).
+fn each_personal(analysis: &mut Value, mut change: impl FnMut(&str, &str, &str) -> Option<String>) {
     let Some(users) = analysis.get_mut("users").and_then(Value::as_array_mut) else {
         return;
     };
@@ -43,33 +53,36 @@ fn each_email(analysis: &mut Value, mut change: impl FnMut(&str, &str) -> Option
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if let Some(email) = record.get_mut("email")
-            && let Some(text) = email.as_str()
-            && let Some(replaced) = change(&id, text)
-        {
-            *email = Value::String(replaced);
+        for field in PERSONAL {
+            if let Some(member) = record.get_mut(field)
+                && let Some(text) = member.as_str()
+                && let Some(replaced) = change(field, &id, text)
+            {
+                *member = Value::String(replaced);
+            }
         }
     }
 }
 
-/// Seal the users' email addresses of an analysis about to be stored.
-pub fn seal_emails(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) {
-    each_email(analysis, |user_id, email| {
-        let sealed = key.seal(&aad(archive_id, user_id), email.as_bytes());
+/// Seal the personal members (names, address, avatar, sign-in identity) of
+/// the users of an analysis about to be stored.
+pub fn seal_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) {
+    each_personal(analysis, |field, user_id, text| {
+        let sealed = key.seal(&aad(archive_id, field, user_id), text.as_bytes());
         Some(format!("{SEALED}{}", STANDARD.encode(sealed)))
     });
 }
 
-/// The inverse of [`seal_emails`]. A value that is not sealed (a row staged
+/// The inverse of [`seal_personal`]. A value that is not sealed (a row staged
 /// before the upgrade) is left as it is.
-pub fn open_emails(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) -> ApiResult<()> {
+pub fn open_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) -> ApiResult<()> {
     let mut failed = None;
-    each_email(analysis, |user_id, stored| {
+    each_personal(analysis, |field, user_id, stored| {
         let sealed = stored.strip_prefix(SEALED)?;
         let opened = STANDARD
             .decode(sealed)
             .ok()
-            .and_then(|b| key.open(&aad(archive_id, user_id), &b).ok())
+            .and_then(|b| key.open(&aad(archive_id, field, user_id), &b).ok())
             .and_then(|p| String::from_utf8(p).ok());
         if opened.is_none() {
             failed = Some(user_id.to_owned());
@@ -79,10 +92,15 @@ pub fn open_emails(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) -> A
     match failed {
         None => Ok(()),
         Some(user) => Err(ApiError::Internal(anyhow::anyhow!(
-            "import {archive_id}: the staged email of archive user {user} does not open"
+            "import {archive_id}: a staged value of archive user {user} does not open"
         ))),
     }
 }
+
+/// [`open_personal`] under the name it had when only addresses were sealed.
+pub use open_personal as open_emails;
+/// [`seal_personal`] under the name it had when only addresses were sealed.
+pub use seal_personal as seal_emails;
 
 /// The analysis as `jsonb` for storage: NUL (which Postgres cannot store in
 /// text or `jsonb`; the analysis reports it as an error) becomes U+FFFD and
@@ -90,7 +108,7 @@ pub fn open_emails(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) -> A
 pub fn storable(analysis: &Analysis, key: &SecretKey, archive_id: Uuid) -> ApiResult<Value> {
     let mut value = serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.into()))?;
     super::format::without_nul(&mut value);
-    seal_emails(&mut value, key, archive_id);
+    seal_personal(&mut value, key, archive_id);
     Ok(value)
 }
 
@@ -100,7 +118,7 @@ pub fn stored_analysis(stored: &StoredArchive, key: &SecretKey) -> ApiResult<Opt
     let Some(mut value) = stored.analysis.clone() else {
         return Ok(None);
     };
-    open_emails(&mut value, key, stored.id)?;
+    open_personal(&mut value, key, stored.id)?;
     Ok(serde_json::from_value(value).ok())
 }
 
@@ -120,19 +138,19 @@ mod tests {
             {"record": {"id": "u3", "email": null}, "has_password": true},
         ], "projects": []});
         let mut staged = original.clone();
-        seal_emails(&mut staged, &key, archive);
+        seal_personal(&mut staged, &key, archive);
         assert!(!staged.to_string().contains("a@x.example"));
         assert_ne!(staged, original);
         let mut copy = staged.clone();
-        open_emails(&mut copy, &key, archive).unwrap();
+        open_personal(&mut copy, &key, archive).unwrap();
         assert_eq!(copy, original);
         // Moved to another upload, or opened with another key: refused.
-        assert!(open_emails(&mut staged.clone(), &key, other).is_err());
+        assert!(open_personal(&mut staged.clone(), &key, other).is_err());
         let wrong = SecretKey::from_bytes([4; 32]);
-        assert!(open_emails(&mut staged, &wrong, archive).is_err());
+        assert!(open_personal(&mut staged, &wrong, archive).is_err());
         // Rows staged before the upgrade are plain and left alone.
         let mut legacy = original.clone();
-        open_emails(&mut legacy, &key, archive).unwrap();
+        open_personal(&mut legacy, &key, archive).unwrap();
         assert_eq!(legacy, original);
     }
 }
