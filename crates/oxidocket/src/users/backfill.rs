@@ -460,7 +460,23 @@ pub async fn ensure_audit_indexes(conn: &mut PgConnection) -> sqlx::Result<()> {
     if !mine {
         return Ok(());
     }
-    let built = build_audit_indexes(&mut *conn).await;
+    // `CREATE INDEX CONCURRENTLY` waits for every transaction that is writing to
+    // the table, without bound. The index is only a convenience, so it waits a
+    // few seconds at most and the start goes on without it; a cancelled build
+    // leaves an invalid index that the next start drops and builds again.
+    let _ = sqlx::query("SET lock_timeout = '5s'")
+        .execute(&mut *conn)
+        .await;
+    let built = match build_audit_indexes(&mut *conn).await {
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
+            tracing::warn!(
+                "audit_log is busy: the redaction indexes were skipped and are built at a later start"
+            );
+            Ok(())
+        }
+        other => other,
+    };
+    let _ = sqlx::query("RESET lock_timeout").execute(&mut *conn).await;
     let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
         .bind(INDEX_LOCK_NAME)
         .execute(&mut *conn)

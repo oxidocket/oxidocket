@@ -130,7 +130,6 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    let mut cleanup_in_background = false;
     let config = Config::from_env()?;
     telemetry::init(config.log_json);
     tracing::info!(?config, "starting OxiDocket {}", env!("CARGO_PKG_VERSION"));
@@ -140,10 +139,9 @@ async fn serve() -> anyhow::Result<()> {
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
         db::verify_key(&pool, &config.secret_key).await?;
-        // Old pods may still be writing: the cleanup of what they left runs in
-        // the background once the listener is bound (a long history must not
-        // delay readiness; the hourly housekeeping repeats it).
-        cleanup_in_background = true;
+        // Old pods may still be writing: the housekeeping that starts below
+        // cleans up what they left (its first tick is at start), so a long
+        // history does not delay readiness.
     } else {
         db::prepare(&pool, &config.secret_key).await?;
     }
@@ -169,14 +167,6 @@ async fn serve() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "listening");
-    if cleanup_in_background {
-        let db = state.db.clone();
-        tokio::spawn(async move {
-            if let Err(e) = bootstrap::housekeeping_once(&db).await {
-                tracing::warn!(error = %e, "cleaning rollout leftovers failed");
-            }
-        });
-    }
     axum::serve(
         listener,
         app::build(&state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
