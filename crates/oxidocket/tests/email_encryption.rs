@@ -203,6 +203,51 @@ async fn no_table_holds_an_address_in_plaintext(pool: PgPool) {
         tx.commit().await.unwrap();
     }
 
+    // An identity whose subject is an email address (a SAML NameID): the
+    // second login finds the same account through the blind index.
+    let nameid = oxidocket::sso::ExternalIdentity {
+        subject: "saml.nameid@distinct-mail.example".into(),
+        username: Some("nameid_user".into()),
+        ..Default::default()
+    };
+    let mut first = None;
+    for _ in 0..2 {
+        let mut tx = app.db().begin().await.unwrap();
+        let id = oxidocket::sso::provision::resolve_user(
+            &mut tx,
+            &app.state.config.secret_key,
+            &provider,
+            &nameid,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(*first.get_or_insert(id), id, "same identity, same account");
+    }
+    assert_eq!(
+        app.external_id_of(first.unwrap()).await.unwrap(),
+        format!("{}:saml.nameid@distinct-mail.example", provider.id)
+    );
+    // An administrator links another account to such an identity.
+    let linkee = app.user("linkee").await;
+    let linked = app
+        .post(&format!("/api/v1/admin/users/{}/identities", linkee.id))
+        .token(&root)
+        .json(json!({ "provider_id": provider.id, "subject": "link.nameid@distinct-mail.example" }))
+        .send()
+        .await;
+    linked.assert_status(201);
+    let listed = app
+        .get(&format!("/api/v1/admin/users/{}/identities", linkee.id))
+        .token(&root)
+        .send()
+        .await;
+    assert_eq!(
+        listed.json[0]["subject"],
+        "link.nameid@distinct-mail.example"
+    );
+
     // The application still reads them all back.
     assert_eq!(app.email_of(zelda).await.as_deref(), Some(NEEDLE));
     assert_eq!(
@@ -223,6 +268,8 @@ async fn no_table_holds_an_address_in_plaintext(pool: PgPool) {
         "link.edited",
         "selfedit.new",
         "sso.zed",
+        "saml.nameid",
+        "link.nameid",
         "ldap.person",
         "distinct-mail.example",
     ] {
@@ -1089,4 +1136,88 @@ async fn bench_fragment_search_over_50000_users(pool: PgPool) {
         }
         println!("BENCH {n} users, fragment {fragment:?}: {hits} hits, best of 5: {best:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// users.external_id
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn backfill_encrypts_identity_provider_identities_too(pool: PgPool) {
+    let key = SecretKey::from_bytes([7; 32]);
+    let provider = Uuid::now_v7();
+    let mut ids = Vec::new();
+    for (name, value) in [
+        (
+            "sso1",
+            format!("{provider}:Alice.NameID@distinct-mail.example"),
+        ),
+        ("sso2", "cn=Alice Smith,ou=people,dc=example".to_owned()),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO users (id, username, display_name, auth_source, external_id) VALUES ($1, $2, $2, 'saml', $3)")
+            .bind(id)
+            .bind(name)
+            .bind(&value)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push((id, value));
+    }
+    assert!(
+        !plaintext_hits(&pool, "nameid@distinct").await.is_empty(),
+        "the scan sees it"
+    );
+    backfill::run(&pool, &key).await.unwrap();
+    for needle in ["nameid", "alice smith"] {
+        assert!(plaintext_hits(&pool, needle).await.is_empty(), "{needle}");
+    }
+    for (id, value) in &ids {
+        let ct: Vec<u8> = sqlx::query_scalar("SELECT external_id_ct FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(&users::external::open(&key, *id, &ct).unwrap(), value);
+    }
+    let (with_provider,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM users WHERE external_provider_id = $1")
+            .bind(provider)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        with_provider, 1,
+        "only the value shaped <provider>:<subject>"
+    );
+    // The guard and the old index.
+    let err = sqlx::query("UPDATE users SET external_id = 'late' WHERE id = $1")
+        .bind(ids[0].0)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("users_external_id_plaintext_cleared"),
+        "{err}"
+    );
+    let old: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE indexname = 'users_external_key'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(old, 0);
+    // Unique per (auth source, identity).
+    let c = users::external::seal(&key, ids[1].0, &ids[0].1);
+    let err =
+        sqlx::query("UPDATE users SET external_id_ct = $2, external_id_bidx = $3 WHERE id = $1")
+            .bind(ids[1].0)
+            .bind(&c.stored.ct)
+            .bind(&c.stored.bidx)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+    assert!(err.to_string().contains("users_external_bidx_key"), "{err}");
+    assert_eq!(backfill::run(&pool, &key).await.unwrap(), 0);
 }

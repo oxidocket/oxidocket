@@ -22,7 +22,7 @@ use oxidocket::{
     auth::{self, token},
     config::Config,
     state::AppState,
-    users::{self, email},
+    users::{self, email, external},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -69,6 +69,36 @@ impl TestApp {
             .execute(self.db())
             .await
             .expect("set email");
+    }
+
+    /// Link a user to an identity-provider identity as the application stores
+    /// it (sealed, with its blind index and provider). Tests must not write
+    /// the `external_id` column.
+    pub async fn set_external_id(&self, id: Uuid, auth_source: &str, external_id: &str) {
+        let c = external::seal(&self.state.config.secret_key, id, external_id);
+        sqlx::query(
+            "UPDATE users SET auth_source = $2, external_id_ct = $3, external_id_bidx = $4,
+                external_provider_id = $5 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(auth_source)
+        .bind(&c.stored.ct)
+        .bind(&c.stored.bidx)
+        .bind(c.provider)
+        .execute(self.db())
+        .await
+        .expect("set external id");
+    }
+
+    /// A user's decrypted identity-provider identity (`<provider id>:<subject>`).
+    pub async fn external_id_of(&self, id: Uuid) -> Option<String> {
+        let ct: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT external_id_ct FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(self.db())
+                .await
+                .expect("user");
+        ct.map(|ct| external::open(&self.state.config.secret_key, id, &ct).expect("opens"))
     }
 
     /// A user's decrypted email address.

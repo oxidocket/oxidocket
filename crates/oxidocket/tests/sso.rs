@@ -362,15 +362,13 @@ async fn local_login_can_be_disabled_but_never_locks_everyone_out(pool: PgPool) 
         .await
         .assert_status(409);
     let dir_admin = app.admin("diradmin").await;
-    sqlx::query(
-        "UPDATE users SET auth_source = 'ldap', external_id = $2 || ':uuid-1',
-                sso_proven_at = now() WHERE id = $1",
-    )
-    .bind(dir_admin.id)
-    .bind(id.to_string())
-    .execute(app.db())
-    .await
-    .unwrap();
+    app.set_external_id(dir_admin.id, "ldap", &format!("{id}:uuid-1"))
+        .await;
+    sqlx::query("UPDATE users SET sso_proven_at = now() WHERE id = $1")
+        .bind(dir_admin.id)
+        .execute(app.db())
+        .await
+        .unwrap();
     let res = app
         .patch(settings)
         .token(&root)
@@ -783,12 +781,12 @@ async fn saml_login_provisions_and_signs_in(pool: PgPool) {
     assert_eq!(who.username, "alice");
     assert_eq!(who.display_name, "Alice Liddell");
     assert!(who.is_admin, "admin group mapped");
-    let (source, ext): (String, String) =
-        sqlx::query_as("SELECT auth_source, external_id FROM users WHERE id = $1")
-            .bind(who.id)
-            .fetch_one(app.db())
-            .await
-            .unwrap();
+    let source: String = sqlx::query_scalar("SELECT auth_source FROM users WHERE id = $1")
+        .bind(who.id)
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    let ext = app.external_id_of(who.id).await.unwrap();
     let email = app.email_of(who.id).await.unwrap();
     assert_eq!(source, "saml");
     assert_eq!(ext, format!("{}:alice", s.id));

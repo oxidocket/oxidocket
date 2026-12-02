@@ -268,8 +268,11 @@ it reaches the database, so a database dump, a replica, a backup or an
 administrator with SQL access sees no readable addresses. Disk or volume
 encryption is a good complement, not a substitute.
 
-**What is encrypted today: email addresses** (`users.email_ct`). Display
-names, usernames, IP addresses and user agents are planned.
+**What is encrypted today:** email addresses (`users.email_ct`), the
+identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
+`NameID` is often an email address and an LDAP subject a distinguished name)
+and the staged export and import archives. Display names, usernames, IP
+addresses and user agents are planned.
 
 - **Cipher.** XChaCha20-Poly1305 with a random 192-bit nonce per value. The
   associated data names the table, the column and the user id, so a value
@@ -293,9 +296,9 @@ names, usernames, IP addresses and user agents are planned.
   login limiter keys failed logins by email with a keyed digest; the stored
   analysis of an uploaded archive seals the addresses it holds; SSO subjects
   that look like an email are logged as a digest; logs never contain
-  addresses. **Not yet covered:** `users.external_id` (an SAML `NameID` that is
-  an email address is the link key of that account and is stored as is) and
-  the other personal fields named above.
+  addresses. The identity subject gets the same blind-index treatment as the
+  address (unique per sign-in source), and the provider part stays readable so
+  provider-level checks keep working.
 - **Archives are not the database.** An export archive carries the addresses
   in plaintext when it includes emails (users own their data, and export to
   import must round-trip byte for byte), and an instance export always does.
@@ -317,15 +320,17 @@ names, usernames, IP addresses and user agents are planned.
 
 Email encryption follows expand/contract:
 
-1. **Expand** (migration `0105`): adds `email_ct` and `email_bidx` and a unique
-   index on the blind index. Nothing is removed.
+1. **Expand** (migrations `0105`, `0106`): add `email_ct`/`email_bidx` and
+   `external_id_ct`/`external_id_bidx`/`external_provider_id`, with unique
+   indexes on the blind indexes. Nothing is removed.
 2. **Data step** (in Rust, right after the SQL migrations: in `oxidocket
    migrate`, and in `serve` and `create-admin` unless
    `OXIDOCKET_SKIP_MIGRATIONS=1`): under a PostgreSQL advisory lock (pods wait
    for each other) every plaintext address is encrypted in batches of 500 and
    the plaintext cleared. It is idempotent and resumable: if it is
    interrupted, the next start continues. Finally it adds
-   `CHECK (email IS NULL)` and drops the old unique index.
+   `CHECK (email IS NULL)` (and the same for `external_id`) and drops the old
+   unique indexes.
 3. **Contract** (a later release): the plaintext `email` column is dropped.
 
 **Rolling upgrade caveat.** The Helm migration Job runs the data step while the

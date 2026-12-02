@@ -14,6 +14,8 @@
 
 use uuid::Uuid;
 
+use super::sealed::Field;
+pub use super::sealed::Stored;
 use crate::crypto::{SecretError, SecretKey};
 
 /// Domain separation for the blind index (a different context gives an
@@ -21,8 +23,10 @@ use crate::crypto::{SecretError, SecretKey};
 /// normalisation changes every index: they would all need recomputing.
 pub const BIDX_CONTEXT: &str = "users.email.bidx.v1";
 
-/// Associated-data prefix naming the table and column the ciphertext lives in.
-const AAD_PREFIX: &[u8] = b"users.email:";
+const FIELD: Field = Field {
+    name: "users.email",
+    bidx_context: BIDX_CONTEXT,
+};
 
 /// The one normalisation for comparing addresses: surrounding whitespace
 /// removed, the domain in IDNA ASCII form (`users::canonical_email`) and the
@@ -33,34 +37,17 @@ pub fn normalize(email: &str) -> String {
 
 /// Blind index of an address (normalised first).
 pub fn blind_index(key: &SecretKey, email: &str) -> [u8; 32] {
-    key.mac(BIDX_CONTEXT, normalize(email).as_bytes())
-}
-
-fn aad(user_id: Uuid) -> Vec<u8> {
-    let mut aad = AAD_PREFIX.to_vec();
-    aad.extend_from_slice(user_id.as_bytes());
-    aad
-}
-
-/// What is stored for an address: both columns, always written together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stored {
-    pub ct: Vec<u8>,
-    pub bidx: Vec<u8>,
+    FIELD.blind_index(key, &normalize(email))
 }
 
 /// Seal `email` for the row of `user_id`.
 pub fn seal(key: &SecretKey, user_id: Uuid, email: &str) -> Stored {
-    Stored {
-        ct: key.seal(&aad(user_id), email.as_bytes()),
-        bidx: blind_index(key, email).to_vec(),
-    }
+    FIELD.seal(key, user_id, email, &normalize(email))
 }
 
 /// Open the ciphertext of `user_id`'s row.
 pub fn open(key: &SecretKey, user_id: Uuid, ct: &[u8]) -> Result<String, SecretError> {
-    let plain = key.open(&aad(user_id), ct)?;
-    String::from_utf8(plain).map_err(|_| SecretError::Corrupt)
+    FIELD.open(key, user_id, ct)
 }
 
 /// Case-insensitive substring match of a search fragment against an address,

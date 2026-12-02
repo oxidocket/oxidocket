@@ -17,7 +17,7 @@ use crate::{
     audit::{self, Entry},
     crypto::SecretKey,
     error::ApiError,
-    users::email as user_email,
+    users::{email as user_email, external},
 };
 
 const MAX_USERNAME: usize = 64;
@@ -70,7 +70,7 @@ struct Existing {
 }
 
 pub fn external_id(provider_id: Uuid, subject: &str) -> String {
-    format!("{provider_id}:{subject}")
+    external::compose(provider_id, subject)
 }
 
 /// Find, link or create the user for `ident`, updating synced attributes
@@ -125,10 +125,10 @@ async fn resolve_once(
 
     let linked: Option<Existing> = sqlx::query_as(
         "SELECT id, is_active, is_admin, email_bidx, display_name FROM users
-          WHERE auth_source = $1 AND external_id = $2 FOR UPDATE",
+          WHERE auth_source = $1 AND external_id_bidx = $2 FOR UPDATE",
     )
     .bind(source)
-    .bind(&ext_id)
+    .bind(external::blind_index(key, &ext_id).as_slice())
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -188,9 +188,11 @@ async fn create_user(
     let is_admin = wants_admin.unwrap_or(false);
     // The id is part of what the address is sealed for, so it is chosen first.
     let stored = email.map(|e| user_email::seal(key, id, e));
+    let ext = external::seal(key, id, ext_id);
     let inserted = sqlx::query(
-        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, auth_source, external_id, is_admin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, auth_source,
+                            external_id_ct, external_id_bidx, external_provider_id, is_admin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(&username)
@@ -198,7 +200,9 @@ async fn create_user(
     .bind(stored.as_ref().map(|s| &s.bidx))
     .bind(&display_name)
     .bind(provider.kind.as_str())
-    .bind(ext_id)
+    .bind(&ext.stored.ct)
+    .bind(&ext.stored.bidx)
+    .bind(provider.id)
     .bind(is_admin)
     .execute(&mut **tx)
     .await?

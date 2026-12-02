@@ -487,9 +487,10 @@ impl TryFrom<ProviderRow> for Provider {
 /// providers use the email address as the subject (SAML `NameID`); that is
 /// personal data, so it is recorded as a short keyed digest instead.
 pub fn audit_subject(key: &crate::crypto::SecretKey, subject: &str) -> String {
-    if subject.contains('@') {
+    // An email address or a distinguished name (`cn=Alice Smith,...`).
+    if subject.contains('@') || subject.contains('=') {
         let digest = key.mac("sso.subject.audit.v1", subject.to_lowercase().as_bytes());
-        format!("email-shaped:{}", hex::encode(&digest[..8]))
+        format!("identifying:{}", hex::encode(&digest[..8]))
     } else {
         subject.to_owned()
     }
@@ -821,7 +822,7 @@ mod tests {
         let key = crate::crypto::SecretKey::from_bytes([1; 32]);
         assert_eq!(audit_subject(&key, "alice-sub-42"), "alice-sub-42");
         let a = audit_subject(&key, "Alice@Example.org");
-        assert!(a.starts_with("email-shaped:") && !a.to_lowercase().contains("alice"));
+        assert!(a.starts_with("identifying:") && !a.to_lowercase().contains("alice"));
         assert_eq!(a, audit_subject(&key, "alice@example.org"));
         assert_ne!(
             a,

@@ -16,6 +16,8 @@
 pub mod backfill;
 pub mod directory;
 pub mod email;
+pub mod external;
+pub mod sealed;
 
 use std::collections::{BTreeMap, HashMap};
 

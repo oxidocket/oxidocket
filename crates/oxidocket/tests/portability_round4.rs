@@ -146,11 +146,7 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
     let a = TestApp::new(pool.clone());
     let root = a.admin("root").await;
     let t = seed_project(&a, "OXI").await;
-    sqlx::query("UPDATE users SET auth_source = 'oidc', external_id = 'sub-42' WHERE id = $1")
-        .bind(t.member.id)
-        .execute(a.db())
-        .await
-        .unwrap();
+    a.set_external_id(t.member.id, "oidc", "sub-42").await;
     let project = export(&a, &root, "/api/v1/projects/OXI/export?include_emails=true").await;
     let instance = export(&a, &root, "/api/v1/admin/export").await;
     let no_emails = export(&a, &root, "/api/v1/projects/OXI/export").await;
@@ -174,8 +170,7 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
             "external_id",
             "/api/v1/admin/import",
             &instance,
-            "UPDATE users SET auth_source = 'oidc', external_id = 'sub-42' WHERE username = 'boss'"
-                .into(),
+            "SELECT 1".into(), // the identity is set below
         ),
         (
             "email",
@@ -212,6 +207,9 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
         .fetch_one(b.db())
         .await
         .unwrap();
+        if how == "external_id" {
+            b.set_external_id(boss_id, "oidc", "sub-42").await;
+        }
         let address = if how == "email" {
             "oxi_member@example.com"
         } else {

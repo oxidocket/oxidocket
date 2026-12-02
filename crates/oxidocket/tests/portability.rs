@@ -102,10 +102,13 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     seed_project(&a, "OPS").await;
     // Instance-wide data: an SSO user, a provider (with a secret that must not
     // travel) and customised settings.
-    sqlx::query("UPDATE users SET auth_source = 'ldap', external_id = 'cn=ops_member,dc=example' WHERE username = 'ops_member'")
-        .execute(a.db())
-        .await
-        .unwrap();
+    let ops_member: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE username = 'ops_member'")
+            .fetch_one(a.db())
+            .await
+            .unwrap();
+    a.set_external_id(ops_member, "ldap", "cn=ops_member,dc=example")
+        .await;
     sqlx::query(
         r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config, secrets, secret_names)
          VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer_url": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,

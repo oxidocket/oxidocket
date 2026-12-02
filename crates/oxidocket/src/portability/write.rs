@@ -1075,11 +1075,17 @@ async fn insert_user(
         .as_deref()
         .filter(|_| full)
         .map(|e| crate::users::email::seal(key, id, e));
+    let external = u
+        .external_id
+        .as_deref()
+        .filter(|_| full)
+        .map(|e| crate::users::external::seal(key, id, e));
     sqlx::query(
-        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, auth_source, external_id,
+        "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, auth_source,
+                            external_id_ct, external_id_bidx, external_provider_id,
                             is_admin, is_active, avatar_url, preferences, created_at, updated_at, last_login_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                 COALESCE($13, now()), COALESCE($14, now()), $15)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                 COALESCE($15, now()), COALESCE($16, now()), $17)",
     )
     .bind(id)
     .bind(username)
@@ -1088,7 +1094,9 @@ async fn insert_user(
     .bind(&u.display_name)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
     .bind(if full { u.auth_source.as_deref().unwrap_or("local") } else { "local" })
-    .bind(u.external_id.as_ref().filter(|_| full))
+    .bind(external.as_ref().map(|e| &e.stored.ct))
+    .bind(external.as_ref().map(|e| &e.stored.bidx))
+    .bind(external.as_ref().and_then(|e| e.provider))
     .bind(account.is_some_and(|a| a.is_admin))
     .bind(account.is_some_and(|a| a.is_active))
     .bind(&u.avatar_url)

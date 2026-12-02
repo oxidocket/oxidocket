@@ -19,7 +19,7 @@ use super::{
 use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::{self, email},
+    users::{self, email, external},
     work::projects::valid_key,
 };
 
@@ -257,6 +257,9 @@ struct Local {
     #[sqlx(skip)]
     email: Option<String>,
     auth_source: String,
+    /// The sealed `<provider>:<subject>`; opened into `external_id` by [`candidates`].
+    external_id_ct: Option<Vec<u8>>,
+    #[sqlx(skip)]
     external_id: Option<String>,
 }
 
@@ -389,11 +392,14 @@ async fn candidates(
         .filter_map(|u| u.email.as_deref())
         .map(|e| email::blind_index(key, e).to_vec())
         .collect();
-    let externals: Vec<String> = records().filter_map(|u| u.external_id.clone()).collect();
+    let externals: Vec<Vec<u8>> = records()
+        .filter_map(|u| u.external_id.as_deref())
+        .map(|e| external::blind_index(key, e).to_vec())
+        .collect();
     let locals: Vec<Local> = sqlx::query_as(
-        "SELECT id, is_admin, username, display_name, email_ct, auth_source, external_id FROM users
+        "SELECT id, is_admin, username, display_name, email_ct, auth_source, external_id_ct FROM users
           WHERE id = ANY($1) OR lower(username) = ANY($2) OR email_bidx = ANY($3)
-             OR external_id = ANY($4)",
+             OR external_id_bidx = ANY($4)",
     )
     .bind(&ids)
     .bind(&names)
@@ -406,6 +412,11 @@ async fn candidates(
         .map(|mut l| {
             if let Some(ct) = l.email_ct.take() {
                 l.email = Some(users::reveal_email(key, l.id, &ct)?);
+            }
+            if let Some(ct) = l.external_id_ct.take() {
+                l.external_id = Some(external::open(key, l.id, &ct).map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!("user {}: stored external id: {e}", l.id))
+                })?);
             }
             Ok(l)
         })

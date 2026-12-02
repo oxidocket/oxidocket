@@ -61,7 +61,7 @@ struct UserRow {
     email_ct: Option<Vec<u8>>,
     avatar_url: Option<String>,
     auth_source: String,
-    external_id: Option<String>,
+    external_id_ct: Option<Vec<u8>>,
     is_admin: bool,
     is_active: bool,
     preferences: Value,
@@ -80,6 +80,14 @@ impl UserRow {
             Some(ct) if req.include_emails => Some(users::reveal_email(key, self.id, ct)?),
             _ => None,
         };
+        let external_id = match &self.external_id_ct {
+            Some(ct) if instance => {
+                Some(crate::users::external::open(key, self.id, ct).map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!("user {}: stored external id: {e}", self.id))
+                })?)
+            }
+            _ => None,
+        };
         Ok(UserRecord {
             id: self.id,
             username: self.username,
@@ -87,7 +95,7 @@ impl UserRow {
             email,
             avatar_url: self.avatar_url,
             auth_source: instance.then_some(self.auth_source),
-            external_id: self.external_id.filter(|_| instance),
+            external_id,
             account: instance.then(|| AccountRecord {
                 is_admin: self.is_admin,
                 is_active: self.is_active,
@@ -286,7 +294,7 @@ async fn entity(
     let ids = Some(p.projects.as_slice());
     match e {
         Entity::Users => {
-            let sql = "SELECT id, username, display_name, email_ct, avatar_url, auth_source, external_id, is_admin,
+            let sql = "SELECT id, username, display_name, email_ct, avatar_url, auth_source, external_id_ct, is_admin,
                         is_active, preferences, created_at, updated_at, last_login_at, password_hash
                    FROM users WHERE id = ANY($1) ORDER BY id";
             rows_try(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {

@@ -22,6 +22,7 @@ use crate::{
     error::{ApiError, ApiResult, Problem},
     sso::{self, ProviderKind, guards, provision::external_id},
     state::AppState,
+    users::external,
 };
 
 const TAG: &str = "auth-providers";
@@ -49,17 +50,30 @@ pub struct LinkIdentity {
 #[derive(sqlx::FromRow)]
 struct Row {
     auth_source: String,
+    external_id_ct: Option<Vec<u8>>,
+    #[sqlx(skip)]
     external_id: Option<String>,
     is_admin: bool,
     is_active: bool,
 }
 
 async fn user_row(state: &AppState, user_id: Uuid) -> ApiResult<Row> {
-    sqlx::query_as("SELECT auth_source, external_id, is_admin, is_active FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::not_found("user"))
+    let mut row: Row = sqlx::query_as(
+        "SELECT auth_source, external_id_ct, is_admin, is_active FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("user"))?;
+    if let Some(ct) = row.external_id_ct.take() {
+        row.external_id = Some(open_external(&state.config.secret_key, user_id, &ct)?);
+    }
+    Ok(row)
+}
+
+fn open_external(key: &crate::crypto::SecretKey, user_id: Uuid, ct: &[u8]) -> ApiResult<String> {
+    external::open(key, user_id, ct)
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("user {user_id}: stored external id: {e}")))
 }
 
 async fn linked(state: &AppState, row: &Row) -> ApiResult<Vec<LinkedIdentity>> {
@@ -150,6 +164,7 @@ async fn link_identity(
         ));
     }
     let ext = external_id(provider.id, subject);
+    let sealed = external::seal(&state.config.secret_key, user_id, &ext);
     let mut tx = state.db.begin().await?;
     // Linking clears the password, and the new identity is unproven: the
     // target no longer counts as an administrator who can sign in.
@@ -168,13 +183,16 @@ async fn link_identity(
         ));
     }
     let updated = sqlx::query(
-        "UPDATE users SET auth_source = $2, external_id = $3, password_hash = NULL, sso_proven_at = NULL,
-                updated_at = now()
+        "UPDATE users SET auth_source = $2, external_id = NULL, external_id_ct = $3,
+                external_id_bidx = $4, external_provider_id = $5,
+                password_hash = NULL, sso_proven_at = NULL, updated_at = now()
           WHERE id = $1 AND auth_source = 'local'",
     )
     .bind(user_id)
     .bind(provider.kind.as_str())
-    .bind(&ext)
+    .bind(&sealed.stored.ct)
+    .bind(&sealed.stored.bidx)
+    .bind(provider.id)
     .execute(&mut *tx)
     .await
     .map_err(|e| match ApiError::from(e) {
@@ -206,7 +224,7 @@ async fn link_identity(
             data: json!({
                 "provider_id": provider.id,
                 "provider": provider.name,
-                "subject": subject,
+                "subject": sso::audit_subject(&state.config.secret_key, subject),
                 "by": "admin",
                 "password_cleared": true,
                 "sessions_revoked": sessions_revoked,
@@ -256,18 +274,33 @@ async fn unlink_identity(
         },
     )
     .await?;
-    let subject: Option<String> = sqlx::query_scalar(
-        "UPDATE users u SET auth_source = 'local', external_id = NULL, sso_proven_at = NULL,
-                updated_at = now()
-           FROM (SELECT id, external_id FROM users WHERE id = $1 FOR UPDATE) old
-          WHERE u.id = old.id AND u.auth_source <> 'local'
-            AND starts_with(old.external_id, $2 || ':')
-      RETURNING substr(old.external_id, length($2) + 2)",
+    // Lock the row, check it is linked to this provider, and read the subject
+    // (sealed in the database) before clearing the link.
+    let current: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT external_id_ct FROM users
+      WHERE id = $1 AND auth_source <> 'local' AND external_provider_id = $2 FOR UPDATE",
     )
     .bind(user_id)
-    .bind(provider_id.to_string())
+    .bind(provider_id)
     .fetch_optional(&mut *tx)
-    .await?;
+    .await?
+    .flatten();
+    let subject: Option<String> = match current {
+        Some(ct) => {
+            let full = open_external(&state.config.secret_key, user_id, &ct)?;
+            sqlx::query(
+                "UPDATE users SET auth_source = 'local', external_id = NULL, external_id_ct = NULL,
+                    external_id_bidx = NULL, external_provider_id = NULL,
+                    sso_proven_at = NULL, updated_at = now()
+              WHERE id = $1",
+            )
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            external::subject_of(&full).map(str::to_owned)
+        }
+        None => None,
+    };
     let Some(subject) = subject else {
         return Err(ApiError::not_found("linked identity"));
     };
