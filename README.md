@@ -109,6 +109,7 @@ No Helm? Use the plain manifests: `kubectl apply -k deploy/k8s`. See
 | [Deploy](docs/deploy.md) | Compose, the container image, the Helm chart, plain manifests and production checklist |
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
+| [MCP](docs/mcp.md) | Let an AI agent search and edit issues through `/mcp`: keys with grants, client configuration, the tools |
 | API | `GET /api/v1/openapi.json` on any running instance |
 
 ## Development

@@ -60,6 +60,7 @@ crates/oxidocket/
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
+    mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
 deploy/                  Containerfile, Kubernetes manifests / Helm chart
@@ -91,6 +92,11 @@ docs/                    this file, API and admin guides
   anonymous callers. `admin: AdminUser` requires an administrator; such
   handlers add `extensions(("x-oxidocket-admin" = json!(true)))` to their
   `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails on drift).
+- API keys and MCP: a key may also carry `mcp_grants` (what an agent may do on
+  `/mcp`, see `docs/mcp.md`), independent of its REST scopes. Never add
+  business logic to `crate::mcp`: a tool names a route from the table in
+  `auth::grants` and the REST handler decides. A key with grants and no scopes
+  is stored with the scope `mcp` and is refused on every REST route.
 - Project access: `auth::authz::require_project_role(&db, &user, project_id, ProjectRole::Member)`.
   Use `Viewer` for reads, `Member` for issue edits, and `Admin` for project
   settings.

@@ -14,6 +14,7 @@
   import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, relativeTime } from '../../lib/format.js';
+  import { MCP_GRANTS, createPayload, mcpSnippets, missingAccess, restScopes } from '../../lib/mcpGrants.js';
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
@@ -53,6 +54,9 @@
   let createOpen = $state(false);
   let name = $state('');
   let scopes = $state(['read']);
+  /** @type {string[]} */ let grants = $state([]);
+  /** What was just created, to show how to use it. */
+  let createdAccess = $state({ scopes: [], grants: [] });
   let expiry = $state('90');
   let errors = $state({});
   let busy = $state(false);
@@ -62,6 +66,7 @@
   function openCreate() {
     name = '';
     scopes = ['read'];
+    grants = [];
     expiry = '90';
     errors = {};
     secret = null;
@@ -84,11 +89,18 @@
   async function create(e) {
     e.preventDefault();
     const formEl = e.currentTarget;
-    busy = true;
     errors = {};
+    const missing = missingAccess(scopes, grants);
+    if (missing) {
+      errors = { scopes: [missing] };
+      focusFirstInvalid(formEl);
+      return;
+    }
+    busy = true;
     try {
       const expires_at = expiry === 'never' ? null : new Date(Date.now() + Number(expiry) * 864e5).toISOString();
-      const { token, ...meta } = await api.post('/me/tokens', { name: name.trim(), scopes, expires_at });
+      const { token, ...meta } = await api.post('/me/tokens', createPayload({ name, scopes, grants, expires_at }));
+      createdAccess = { scopes: restScopes(meta.scopes), grants: meta.mcp_grants ?? [] };
       secret = token;
       // The form (and the focused submit button) just disappeared: put focus
       // on the one thing to do next.
@@ -129,6 +141,7 @@
 
   const expired = (t) => t.expires_at && new Date(t.expires_at) < new Date();
   const origin = typeof location !== 'undefined' ? location.origin : '';
+  const mcp = $derived(mcpSnippets(origin, secret ?? ''));
 </script>
 
 <section class="panel card" aria-labelledby="tokens-title">
@@ -160,7 +173,11 @@
             <div class="what">
               <strong>{t.name}</strong>
               {#if t.token_prefix}<span class="mono muted prefix">{t.token_prefix}…</span>{/if}
-              {#each t.scopes ?? [] as s}<Badge mono>{s}</Badge>{/each}
+              {#each restScopes(t.scopes) as s}<Badge mono>{s}</Badge>{/each}
+              {#if t.mcp_grants?.length}
+                <Badge tone="accent" mono>{restScopes(t.scopes).length ? 'MCP' : 'MCP only'}</Badge>
+                {#each t.mcp_grants as g}<Badge mono>{g}</Badge>{/each}
+              {/if}
               {#if expired(t)}<Lozenge tone="danger">Expired</Lozenge>{/if}
             </div>
             <div class="when muted">
@@ -185,13 +202,21 @@
         <IconButton icon={copied ? 'check' : 'copy'} label={copied ? 'Copied' : 'Copy token'} variant="secondary" onclick={copySecret} />
       </div>
       <p class="muted try">Save it as <code>OXIDOCKET_TOKEN</code>, then try:</p>
-      <pre class="snippet">curl -H "Authorization: Bearer $OXIDOCKET_TOKEN" {origin}/api/v1/me</pre>
+      {#if createdAccess.scopes.length}
+        <pre class="snippet">curl -H "Authorization: Bearer $OXIDOCKET_TOKEN" {origin}/api/v1/me</pre>
+      {/if}
+      {#if createdAccess.grants.length}
+        <p class="muted try">To connect an AI agent (MCP at <code>{origin}/mcp</code>):</p>
+        <pre class="snippet">{mcp.cli}</pre>
+        <p class="muted try">Or in a client's JSON configuration:</p>
+        <pre class="snippet">{mcp.json}</pre>
+      {/if}
     </div>
   {:else}
     <form id="create-token" class="form" onsubmit={create} {@attach submitOnModEnter} novalidate>
       <Input label="Name" bind:value={name} error={errors.name} placeholder="e.g. CI pipeline" maxlength={100} autofocus />
       <fieldset>
-        <legend>Access</legend>
+        <legend>REST API access</legend>
         {#each SCOPES.filter((s) => !s.adminOnly || session.user?.is_admin) as s (s.id)}
           <label class="scope">
             <input type="checkbox" value={s.id} bind:group={scopes} />
@@ -199,6 +224,19 @@
           </label>
         {/each}
         {#if errors.scopes}<p class="field-error" role="alert">{errors.scopes.join(' ')}</p>{/if}
+      </fieldset>
+      <fieldset aria-describedby="mcp-help">
+        <legend>AI agents (MCP)</legend>
+        <p id="mcp-help" class="muted help">
+          What an agent connected to <code>{origin}/mcp</code> with this token may do. These apply to that endpoint only, never to the REST API, and never go beyond what you can do yourself. Leave all unchecked for no agent access.
+        </p>
+        {#each MCP_GRANTS as g (g.id)}
+          <label class="scope" class:danger={g.danger}>
+            <input type="checkbox" value={g.id} bind:group={grants} />
+            <span><strong>{g.label}</strong><span class="muted">{g.body}</span></span>
+          </label>
+        {/each}
+        {#if errors.mcp_grants}<p class="field-error" role="alert">{errors.mcp_grants.join(' ')}</p>{/if}
       </fieldset>
       <Select label="Expires after" bind:value={expiry} options={EXPIRY} error={errors.expires_at} hint={expiry === 'never' ? 'Tokens without an expiry are riskier. Prefer rotating them.' : undefined} />
     </form>
@@ -321,6 +359,15 @@
   .scope input {
     margin-top: 3px;
     accent-color: var(--accent-solid);
+  }
+  .scope.danger:has(input:checked) {
+    border-color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+  }
+  .help {
+    font-size: var(--text-sm);
+    margin: 0 0 var(--space-1);
+    max-width: 60ch;
   }
   .scope > span {
     display: grid;
