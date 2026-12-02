@@ -7,7 +7,7 @@
 //! finishes with [`crate::auth::session::create`].
 //!
 //! Secrets (LDAP bind password, OIDC client secret, SAML SP private key) are
-//! write-only and sealed with [`secrets::SecretKey`] before they are stored.
+//! write-only and sealed with [`crate::crypto::SecretKey`] before they are stored.
 
 pub mod flow;
 pub mod guards;
@@ -15,7 +15,6 @@ pub mod ldap;
 pub mod oidc;
 pub mod provision;
 pub mod saml;
-pub mod secrets;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -484,6 +483,18 @@ impl TryFrom<ProviderRow> for Provider {
     }
 }
 
+/// An identity provider's subject for the audit log and the logs. Some
+/// providers use the email address as the subject (SAML `NameID`); that is
+/// personal data, so it is recorded as a short keyed digest instead.
+pub fn audit_subject(key: &crate::crypto::SecretKey, subject: &str) -> String {
+    if subject.contains('@') {
+        let digest = key.mac("sso.subject.audit.v1", subject.to_lowercase().as_bytes());
+        format!("email-shaped:{}", hex::encode(&digest[..8]))
+    } else {
+        subject.to_owned()
+    }
+}
+
 /// Write-only provider secrets, by name.
 pub type Secrets = BTreeMap<String, String>;
 
@@ -498,12 +509,8 @@ impl Provider {
         let Some(sealed) = &self.sealed_secrets else {
             return Ok(Secrets::new());
         };
-        let key = config.secret_key.as_ref().ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!(
-                "OXIDOCKET_SECRET_KEY is not set; cannot decrypt identity provider secrets"
-            ))
-        })?;
-        let plain = key
+        let plain = config
+            .secret_key
             .open(&Self::secrets_aad(self.id), sealed)
             .map_err(|e| ApiError::Internal(anyhow::anyhow!("provider {}: {e}", self.id)))?;
         serde_json::from_slice(&plain).map_err(|e| ApiError::Internal(e.into()))
@@ -513,7 +520,7 @@ impl Provider {
         Ok(self.secrets(config)?.remove(name))
     }
 
-    /// Seal secrets for storage. Requires `OXIDOCKET_SECRET_KEY`.
+    /// Seal secrets for storage.
     pub fn seal_secrets(
         config: &Config,
         id: Uuid,
@@ -522,14 +529,8 @@ impl Provider {
         if secrets.is_empty() {
             return Ok(None);
         }
-        let key = config.secret_key.as_ref().ok_or_else(|| {
-            ApiError::invalid(
-                "secrets",
-                "the server has no OXIDOCKET_SECRET_KEY configured, so secrets cannot be stored",
-            )
-        })?;
         let plain = serde_json::to_vec(secrets).map_err(|e| ApiError::Internal(e.into()))?;
-        Ok(Some(key.seal(&Self::secrets_aad(id), &plain)))
+        Ok(Some(config.secret_key.seal(&Self::secrets_aad(id), &plain)))
     }
 
     /// OIDC redirect URI to register at the identity provider.
@@ -814,6 +815,22 @@ pub fn dedup(values: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_shaped_subjects_are_logged_as_a_digest() {
+        let key = crate::crypto::SecretKey::from_bytes([1; 32]);
+        assert_eq!(audit_subject(&key, "alice-sub-42"), "alice-sub-42");
+        let a = audit_subject(&key, "Alice@Example.org");
+        assert!(a.starts_with("email-shaped:") && !a.to_lowercase().contains("alice"));
+        assert_eq!(a, audit_subject(&key, "alice@example.org"));
+        assert_ne!(
+            a,
+            audit_subject(
+                &crate::crypto::SecretKey::from_bytes([2; 32]),
+                "alice@example.org"
+            )
+        );
+    }
 
     fn field_errors(kind: ProviderKind, v: serde_json::Value) -> BTreeMap<String, Vec<String>> {
         match ProviderConfig::parse(kind, v) {

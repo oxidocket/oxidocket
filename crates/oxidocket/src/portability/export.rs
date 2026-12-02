@@ -34,8 +34,10 @@ use super::{
 use crate::{
     admin::settings::Settings,
     agile::import::{self as agile_import, AgileData},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     state::AppState,
+    users,
 };
 
 /// The export job's payload (ids and flags only: it is shown to the requester).
@@ -56,7 +58,7 @@ struct UserRow {
     id: Uuid,
     username: String,
     display_name: String,
-    email: Option<String>,
+    email_ct: Option<Vec<u8>>,
     avatar_url: Option<String>,
     auth_source: String,
     external_id: Option<String>,
@@ -70,13 +72,19 @@ struct UserRow {
 }
 
 impl UserRow {
-    fn into_record(self, req: &ExportJob) -> UserRecord {
+    /// The archive carries the address in plaintext (users own their data; the
+    /// archive is not the database), so it is decrypted here, only when asked for.
+    fn into_record(self, req: &ExportJob, key: &SecretKey) -> ApiResult<UserRecord> {
         let instance = req.scope == ScopeKind::Instance;
-        UserRecord {
+        let email = match &self.email_ct {
+            Some(ct) if req.include_emails => Some(users::reveal_email(key, self.id, ct)?),
+            _ => None,
+        };
+        Ok(UserRecord {
             id: self.id,
             username: self.username,
             display_name: self.display_name,
-            email: self.email.filter(|_| req.include_emails),
+            email,
             avatar_url: self.avatar_url,
             auth_source: instance.then_some(self.auth_source),
             external_id: self.external_id.filter(|_| instance),
@@ -89,7 +97,7 @@ impl UserRow {
                 last_login_at: self.last_login_at,
                 password_hash: self.password_hash.filter(|_| req.include_password_hashes),
             }),
-        }
+        })
     }
 }
 
@@ -219,6 +227,21 @@ where
     T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
     R: Serialize + Weight + Send + 'static,
 {
+    rows_try(read, sql, bind, out, |row| Ok(map(row))).await
+}
+
+/// [`rows`] for a mapping that can fail (decrypting a column).
+async fn rows_try<T, R>(
+    read: &mut PgConnection,
+    sql: String,
+    bind: Option<&[Uuid]>,
+    out: &mut Out<'_>,
+    map: impl Fn(T) -> ApiResult<R>,
+) -> ApiResult<()>
+where
+    T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    R: Serialize + Weight + Send + 'static,
+{
     let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
     if let Some(ids) = bind {
         query = query.bind(ids.to_vec());
@@ -226,7 +249,7 @@ where
     let mut stream = query.fetch(&mut *read);
     let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
     while let Some(row) = stream.try_next().await? {
-        let row = map(row);
+        let row = map(row)?;
         bytes += row.weight();
         batch.push(row);
         if batch.len() >= BATCH || bytes >= BATCH_BYTES {
@@ -242,6 +265,7 @@ where
 /// What to export, fixed at the start of the snapshot.
 struct Plan<'a> {
     req: &'a ExportJob,
+    key: &'a SecretKey,
     projects: Vec<Uuid>,
     users: Vec<Uuid>,
     /// Boards and sprints of the exported projects (read once, in the
@@ -261,11 +285,11 @@ async fn entity(
     let ids = Some(p.projects.as_slice());
     match e {
         Entity::Users => {
-            let sql = "SELECT id, username, display_name, email, avatar_url, auth_source, external_id, is_admin,
+            let sql = "SELECT id, username, display_name, email_ct, avatar_url, auth_source, external_id, is_admin,
                         is_active, preferences, created_at, updated_at, last_login_at, password_hash
                    FROM users WHERE id = ANY($1) ORDER BY id";
-            rows(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
-                r.into_record(p.req)
+            rows_try(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
+                r.into_record(p.req, p.key)
             })
             .await
         }
@@ -472,6 +496,7 @@ pub async fn run(
     }
     let plan = Plan {
         req,
+        key: &state.config.secret_key,
         projects: project_ids.clone(),
         users,
         agile,

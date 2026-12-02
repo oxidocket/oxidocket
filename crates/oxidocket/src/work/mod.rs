@@ -119,9 +119,11 @@ pub fn user_ref(
 
 /// Whether `id` is an existing, active user (leads, members, assignees).
 pub async fn is_active_user(conn: &mut PgConnection, id: Uuid) -> ApiResult<bool> {
-    Ok(crate::users::find(&mut *conn, id)
-        .await?
-        .is_some_and(|u| u.is_active))
+    let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(active.unwrap_or(false))
 }
 
 pub fn project_topic(project_id: Uuid) -> String {

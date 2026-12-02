@@ -195,13 +195,12 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
     let ldap = b.user("oxi_member").await;
-    sqlx::query(
-        "UPDATE users SET auth_source = 'ldap', external_id = 'cn=x', email = NULL WHERE id = $1",
-    )
-    .bind(ldap.id)
-    .execute(b.db())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE users SET auth_source = 'ldap', external_id = 'cn=x' WHERE id = $1")
+        .bind(ldap.id)
+        .execute(b.db())
+        .await
+        .unwrap();
+    b.set_email(ldap.id, None).await;
     let plan = upload(&b, &importer, "/api/v1/projects/import", bytes)
         .await
         .json
@@ -241,8 +240,8 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
     apply_import(&b, &importer, id, options).await;
 
     // Placeholders carry names only: no email, sign-in identity or password.
-    let (email, source, external, active, password): (Option<String>, String, Option<String>, bool, Option<String>) =
-        sqlx::query_as("SELECT email, auth_source, external_id, is_active, password_hash FROM users WHERE username = 'oxi_admin'")
+    let (email, source, external, active, password): (Option<Vec<u8>>, String, Option<String>, bool, Option<String>) =
+        sqlx::query_as("SELECT email_ct, auth_source, external_id, is_active, password_hash FROM users WHERE username = 'oxi_admin'")
             .fetch_one(b.db())
             .await
             .unwrap();

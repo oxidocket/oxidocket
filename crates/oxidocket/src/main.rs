@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
             let pool = db::connect(&config)
                 .await
                 .context("connecting to database")?;
-            db::migrate(&pool).await.context("running migrations")?;
+            db::prepare(&pool, &config.secret_key).await?;
             tracing::info!("migrations applied");
             Ok(())
         }
@@ -102,7 +102,7 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
         .await
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() != Ok("1") {
-        db::migrate(&pool).await.context("running migrations")?;
+        db::prepare(&pool, &config.secret_key).await?;
     }
     match bootstrap::create_admin(&pool, &username, &password).await {
         Ok(_) => {
@@ -131,7 +131,7 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .context("connecting to database")?;
     if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() != Ok("1") {
-        db::migrate(&pool).await.context("running migrations")?;
+        db::prepare(&pool, &config.secret_key).await?;
     }
     if let Some(pw) = &config.bootstrap_admin_password {
         bootstrap::ensure_admin(&pool, pw)

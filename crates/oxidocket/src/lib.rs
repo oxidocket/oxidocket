@@ -11,6 +11,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod config;
 pub mod coord;
+pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod healthcheck;

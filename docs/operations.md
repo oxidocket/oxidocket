@@ -8,6 +8,7 @@ This guide covers running OxiDocket after it is installed. See
 - [Metrics](#metrics)
 - [Scaling](#scaling)
 - [Backup and restore](#backup-and-restore)
+- [Personal data at rest](#personal-data-at-rest)
 - [Upgrading](#upgrading)
 - [Administration](#administration)
 - [Troubleshooting](#troubleshooting)
@@ -40,7 +41,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_METRICS_TOKEN` | unset | If set, a scrape must send `Authorization: Bearer <token>`. **Secret.** |
 | `OXIDOCKET_DOCS_URL` | unset (no doc links) | Base URL of the documentation for the release you run, e.g. your own docs site or a release-tagged copy. Published in `GET /api/v1/meta` as `docs_url` (normalised to end in `/`); the UI joins relative doc paths such as the health checks' `operations.md#upgrading` onto it. Must be `http(s)://`. |
 | `OXIDOCKET_SKIP_MIGRATIONS` | unset | `1` skips migrations at startup. Set it when a separate `oxidocket migrate` step runs them, as the Helm migration Job does. |
-| `OXIDOCKET_SECRET_KEY` | unset | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`; any other format stops the server at startup. It encrypts stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and SSO providers cannot be saved until it is set. The chart generates one if you leave it empty. **Never change it once in use**: the stored credentials become unreadable and must be re-entered. Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it, which is safe because nothing could have been encrypted with it. **Secret.** (Read by the SSO feature.) |
+| `OXIDOCKET_SECRET_KEY` | **required** | **32 random bytes, base64-encoded** (44 characters). Generate it with `openssl rand -base64 32`. `serve`, `migrate` and `create-admin` refuse to start without a valid key. It encrypts personal data (email addresses, see [Personal data at rest](#personal-data-at-rest)) and stored SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and keys the blind index that finds an account by email. The chart generates one if you leave it empty. **Never change it once in use**: encrypted data becomes unreadable (key rotation is not supported yet). Back it up with the database. Chart 0.1.0 generated an incompatible value; chart 0.2.0 refuses to upgrade until you replace it. **Secret.** |
 | `OXIDOCKET_FORCE_LOCAL_LOGIN` | unset | Set to `1` or `true` as an emergency override: it turns username/password login back on even if an administrator disabled it, for example when the identity provider is down. Remove it afterwards. Chart: add it through `extraEnv`. (Read by the SSO feature.) |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
@@ -198,8 +199,9 @@ Guidance:
 ## Backup and restore
 
 Your data lives entirely in PostgreSQL. Back up the database together with
-`OXIDOCKET_SECRET_KEY`: stored SSO credentials are encrypted with it and
-cannot be read without it. Use two complementary kinds of
+`OXIDOCKET_SECRET_KEY`: email addresses and stored SSO credentials are
+encrypted with it and cannot be read without it. A database restored without
+the key works, but nobody can sign in by email and no address can be shown. Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -258,6 +260,97 @@ data between instances or versions, to hand a project to another team, or to
 keep a human-readable copy outside PostgreSQL. It complements `pg_dump`
 rather than replacing it, because it is not a point-in-time snapshot of
 sessions, jobs and audit internals.
+
+## Personal data at rest
+
+Personally identifying information is encrypted **by the application** before
+it reaches the database, so a database dump, a replica, a backup or an
+administrator with SQL access sees no readable addresses. Disk or volume
+encryption is a good complement, not a substitute.
+
+**What is encrypted today: email addresses** (`users.email_ct`). Display
+names, usernames, IP addresses and user agents are planned.
+
+- **Cipher.** XChaCha20-Poly1305 with a random 192-bit nonce per value. The
+  associated data names the table, the column and the user id, so a value
+  copied to another row or column does not open. The stored format starts with
+  a version byte so a keyring can be added later.
+- **Finding an account.** Login by email, sign-up and SSO account matching need
+  exact lookups, and uniqueness needs to compare addresses. For that the row
+  also stores `email_bidx`, a keyed HMAC-SHA-256 of the normalised address
+  (case folded, domain in IDNA form). Without `OXIDOCKET_SECRET_KEY` it reveals
+  nothing, but equal addresses have equal indexes, so someone holding the
+  database can tell that two rows share an address.
+- **Searching.** The administrator search for a fragment of an address
+  (`GET /users?q=`) cannot be done by the database. The application decrypts
+  every stored address and filters in memory; the matching ids go back into the
+  query, so paging and counts are unchanged. Non-administrators never match on
+  addresses, so addresses cannot be enumerated. Measured with 50,000 users
+  (release build, local PostgreSQL): about 46 ms per search, so no cache is
+  kept; it grows linearly with the number of users.
+- **Elsewhere.** The audit log records that an address *changed*, not the new
+  value (entries written before the upgrade are redacted by the migration); the
+  login limiter keys failed logins by email with a keyed digest; the stored
+  analysis of an uploaded archive seals the addresses it holds; SSO subjects
+  that look like an email are logged as a digest; logs never contain
+  addresses. **Not yet covered:** `users.external_id` (an SAML `NameID` that is
+  an email address is the link key of that account and is stored as is) and
+  the other personal fields named above.
+- **Archives are not the database.** An export archive carries the addresses
+  in plaintext when it includes emails (users own their data, and export to
+  import must round-trip byte for byte), and an instance export always does.
+  Archives are kept in the database (`portability_chunks`) for 24 hours as the
+  compressed bytes, **not encrypted**, until they expire: treat the database as
+  holding personal data for that long if you export or import. Encrypting
+  archives at rest is a planned follow-up.
+- **Keys.** There is one instance key. Rotation and a versioned keyring are not
+  implemented yet (the format reserves a version byte for them). Losing or
+  changing the key makes the addresses unreadable. Nothing else breaks: the
+  affected users show no email, sign-in by email fails (sign-in by username and
+  password keeps working), administrator search by address finds nothing, and
+  the health check *Stored email addresses cannot be read* fails. An
+  administrator can set a new address for a user (`PATCH /users/{id}`). Restore
+  the original key to get everything back.
+
+### Upgrading to the encrypted release
+
+Email encryption follows expand/contract:
+
+1. **Expand** (migration `0105`): adds `email_ct` and `email_bidx` and a unique
+   index on the blind index. Nothing is removed.
+2. **Data step** (in Rust, right after the SQL migrations: in `oxidocket
+   migrate`, and in `serve` and `create-admin` unless
+   `OXIDOCKET_SKIP_MIGRATIONS=1`): under a PostgreSQL advisory lock (pods wait
+   for each other) every plaintext address is encrypted in batches of 500 and
+   the plaintext cleared. It is idempotent and resumable: if it is
+   interrupted, the next start continues. Finally it adds
+   `CHECK (email IS NULL)` and drops the old unique index.
+3. **Contract** (a later release): the plaintext `email` column is dropped.
+
+**Rolling upgrade caveat.** The Helm migration Job runs the data step while the
+old pods are still serving. From then on **old pods cannot read or write
+addresses**: they show no email, login by email fails on them, and a sign-up or
+profile edit that sets an address fails with a server error (the `CHECK`
+refuses plaintext, loudly, instead of silently storing it). Nobody is locked
+out (username login works). The window lasts until the rollout finishes; avoid
+address edits during it. Rolling back to the previous release leaves the data
+intact (it stays encrypted) but that release cannot see addresses; roll
+forward again to fix it.
+
+**Two accounts with one address.** Spellings that differ only in case or in the
+domain's Unicode versus `xn--` form are one address now. If the existing data
+holds two such accounts, the data step stops with an error naming the two user
+ids (never the address), for example:
+
+```text
+cannot encrypt email addresses: users 0190… and 0190… have the same address
+once letter case and internationalised domain spelling are ignored …
+```
+
+Clear or change the address of one
+(`UPDATE users SET email = NULL WHERE id = '…'`) and start again; it resumes
+where it stopped. Until it has finished, the health check *Email addresses
+encrypted* in the admin console fails.
 
 ## Upgrading
 

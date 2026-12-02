@@ -22,6 +22,7 @@ use oxidocket::{
     auth::{self, token},
     config::Config,
     state::AppState,
+    users::{self, email},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -57,6 +58,27 @@ impl TestApp {
         &self.state.db
     }
 
+    /// Set (or clear) a user's email address as the application stores it:
+    /// sealed, with its blind index. Tests must not write the `email` column.
+    pub async fn set_email(&self, id: Uuid, email: Option<&str>) {
+        let stored = email.map(|e| email::seal(&self.state.config.secret_key, id, e));
+        sqlx::query("UPDATE users SET email_ct = $2, email_bidx = $3 WHERE id = $1")
+            .bind(id)
+            .bind(stored.as_ref().map(|s| &s.ct))
+            .bind(stored.as_ref().map(|s| &s.bidx))
+            .execute(self.db())
+            .await
+            .expect("set email");
+    }
+
+    /// A user's decrypted email address.
+    pub async fn email_of(&self, id: Uuid) -> Option<String> {
+        users::get(self.db(), &self.state.config.secret_key, id)
+            .await
+            .expect("user")
+            .email
+    }
+
     /// Insert an active local user (password `password123!`) with an API token.
     pub async fn user(&self, username: &str) -> TestUser {
         self.create_user(username, false, &[]).await
@@ -76,13 +98,19 @@ impl TestApp {
         let hash = auth::password::hash("password123!".into())
             .await
             .expect("hash");
+        let stored = email::seal(
+            &self.state.config.secret_key,
+            id,
+            &format!("{username}@example.com"),
+        );
         sqlx::query(
-            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, is_admin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(username)
-        .bind(format!("{username}@example.com"))
+        .bind(&stored.ct)
+        .bind(&stored.bidx)
         .bind(username.to_uppercase())
         .bind(hash)
         .bind(is_admin)

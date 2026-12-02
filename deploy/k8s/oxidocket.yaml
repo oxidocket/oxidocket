@@ -185,7 +185,6 @@ spec:
                 secretKeyRef:
                   name: oxidocket
                   key: secret-key
-                  optional: true
             - name: OXIDOCKET_LOG_FORMAT
               value: "json"
             - name: OXIDOCKET_LISTEN

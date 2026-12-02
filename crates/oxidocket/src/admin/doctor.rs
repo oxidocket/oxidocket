@@ -63,12 +63,6 @@ impl Check {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretKey {
-    Missing,
-    Present,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bootstrap {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` is not set.
     Unset,
@@ -82,7 +76,11 @@ pub enum Bootstrap {
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub public_url: String,
-    pub secret_key: SecretKey,
+    /// Users whose email address is still stored as plaintext (zero once the
+    /// backfill that runs after the migrations has finished).
+    pub plaintext_emails: i64,
+    /// Users whose encrypted address does not open with this instance's key.
+    pub unreadable_emails: i64,
     pub trusted_proxy_hops: usize,
     /// This request (or a recent one on this pod) carried `X-Forwarded-For`.
     pub forwarded_for_seen: bool,
@@ -167,13 +165,30 @@ fn public_url(f: &Facts) -> Check {
     }
 }
 
-fn secret_key(f: &Facts) -> Check {
-    match f.secret_key {
-        SecretKey::Present => check("secret_key", Status::Ok, "Secret key set",
-            "OXIDOCKET_SECRET_KEY is set. Back it up with the database.", CONFIG_DOCS),
-        SecretKey::Missing => check("secret_key", Status::Warn, "Secret key not set",
-            "OXIDOCKET_SECRET_KEY is not set, so SSO providers cannot be saved. Generate one and keep it with your database backups.", CONFIG_DOCS)
-            .snippet("OXIDOCKET_SECRET_KEY=$(openssl rand -base64 32)"),
+fn email_encryption(f: &Facts) -> Check {
+    if f.unreadable_emails > 0 {
+        check(
+            "email_encryption",
+            Status::Fail,
+            "Stored email addresses cannot be read",
+            format!(
+                "{} stored email address(es) do not open with this OXIDOCKET_SECRET_KEY: the key was changed, or the rows were damaged. Restore the original key. Those users show no email and cannot sign in by email; an administrator can set a new address (PATCH /users/{{id}}).",
+                f.unreadable_emails
+            ),
+            CONFIG_DOCS,
+        )
+    } else if f.plaintext_emails == 0 {
+        check(
+            "email_encryption",
+            Status::Ok,
+            "Email addresses encrypted",
+            "Email addresses are encrypted by the application with OXIDOCKET_SECRET_KEY. Back the key up with the database: without it they cannot be read.",
+            CONFIG_DOCS,
+        )
+    } else {
+        check("email_encryption", Status::Fail, "Email addresses stored unencrypted",
+            format!("{} email address(es) are still stored as plaintext, so they are invisible to the application. The encryption step runs after the migrations: run `oxidocket migrate` (with OXIDOCKET_SECRET_KEY set).", f.plaintext_emails), UPGRADE_DOCS)
+            .snippet("oxidocket migrate")
     }
 }
 
@@ -409,7 +424,7 @@ fn signup(f: &Facts) -> Check {
 pub fn checks(f: &Facts) -> Vec<Check> {
     vec![
         public_url(f),
-        secret_key(f),
+        email_encryption(f),
         proxy_hops(f),
         admins(f),
         bootstrap(f),
@@ -437,7 +452,8 @@ mod tests {
     fn healthy() -> Facts {
         Facts {
             public_url: "https://pm.example.com".into(),
-            secret_key: SecretKey::Present,
+            plaintext_emails: 0,
+            unreadable_emails: 0,
             trusted_proxy_hops: 1,
             forwarded_for_seen: true,
             active_admins: 2,
@@ -490,7 +506,7 @@ mod tests {
             ("admins", "2 administrators"),
             ("bootstrap_password", "Bootstrap password retired"),
             ("public_url_https", "Public URL uses HTTPS"),
-            ("secret_key", "Secret key set"),
+            ("email_encryption", "Email addresses encrypted"),
             ("trusted_proxy_hops", "Client IPs read correctly"),
             ("jobs_stuck", "Background jobs flowing"),
             ("jobs_unhandled", "Every queued job can run"),
@@ -526,17 +542,23 @@ mod tests {
                 .starts_with("OXIDOCKET_PUBLIC_URL=https://")
         );
 
-        f.secret_key = SecretKey::Missing;
+        f.plaintext_emails = 3;
         assert_eq!(
-            seen(&f, "secret_key"),
-            bad(Warn, "Secret key not set", None)
+            seen(&f, "email_encryption"),
+            bad(Fail, "Email addresses stored unencrypted", None)
         );
         assert!(
-            get(&f, "secret_key")
-                .snippet
-                .unwrap()
-                .contains("openssl rand -base64 32")
+            get(&f, "email_encryption")
+                .hint
+                .contains("oxidocket migrate")
         );
+        f.plaintext_emails = 0;
+        f.unreadable_emails = 2;
+        assert_eq!(
+            seen(&f, "email_encryption"),
+            bad(Fail, "Stored email addresses cannot be read", None)
+        );
+        f.unreadable_emails = 0;
 
         f.trusted_proxy_hops = 0;
         assert_eq!(

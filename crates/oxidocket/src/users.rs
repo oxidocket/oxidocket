@@ -13,6 +13,10 @@
 //! Every query selects explicit columns (never `*`) so `password_hash` can
 //! never end up in a serialized response.
 
+pub mod backfill;
+pub mod directory;
+pub mod email;
+
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -23,6 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{AuthUser, password},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
 };
 
@@ -30,7 +35,7 @@ use crate::{
 #[macro_export]
 macro_rules! user_columns {
     () => {
-        "id, username, email, display_name, avatar_url, is_admin, is_active, auth_source, created_at, last_login_at, must_change_password"
+        "id, username, email_ct, display_name, avatar_url, is_admin, is_active, auth_source, created_at, last_login_at, must_change_password"
     };
 }
 
@@ -40,7 +45,12 @@ pub struct User {
     pub id: Uuid,
     pub username: String,
     /// Visible to the user themself and to administrators; `null` otherwise.
+    #[sqlx(skip)]
     pub email: Option<String>,
+    // The sealed address as stored (decrypted into `email` by `User::reveal`).
+    #[serde(skip)]
+    #[schema(ignore)]
+    email_ct: Option<Vec<u8>>,
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub is_admin: bool,
@@ -72,6 +82,23 @@ pub struct User {
 }
 
 impl User {
+    /// Decrypt the stored email address into [`email`](Self::email). An address
+    /// that does not open (wrong key, damaged row) is shown as `null` and
+    /// logged by user id, so one bad row never takes down sign-in, the user
+    /// list or the repair of that very row; the health check counts them.
+    #[must_use]
+    pub fn reveal(mut self, key: &SecretKey) -> Self {
+        if let Some(ct) = self.email_ct.take() {
+            match email::open(key, self.id, &ct) {
+                Ok(address) => self.email = Some(address),
+                Err(e) => {
+                    tracing::warn!(user_id = %self.id, error = %e, "stored email does not open");
+                }
+            }
+        }
+        self
+    }
+
     /// Fill in `sign_in_method(s)` for administrators (no-op for others):
     /// they reveal authentication details.
     pub async fn with_sign_in_methods(
@@ -95,14 +122,24 @@ impl User {
             .collect())
     }
 
-    /// Hide the email address from viewers other than the user and admins.
+    /// Whether `viewer` may see this user's email address and password-change
+    /// flag: the user themself and administrators.
+    pub fn may_see_private(&self, viewer: &AuthUser) -> bool {
+        viewer.is_admin || viewer.id == self.id
+    }
+
+    /// Apply the email visibility rule: the address is decrypted only for
+    /// the user themself and administrators, and is `null` for everyone else.
     #[must_use]
-    pub fn visible_to(mut self, viewer: &AuthUser) -> Self {
-        if !viewer.is_admin && viewer.id != self.id {
+    pub fn visible_to(mut self, viewer: &AuthUser, key: &SecretKey) -> Self {
+        if self.may_see_private(viewer) {
+            self.reveal(key)
+        } else {
             self.email = None;
+            self.email_ct = None;
             self.must_change_password = None;
+            self
         }
-        self
     }
 }
 
@@ -127,28 +164,56 @@ impl From<&User> for UserRef {
     }
 }
 
-pub async fn find<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Option<User>> {
-    Ok(sqlx::query_as(concat!(
+/// Decrypt a stored address (`users.email_ct`) of `user_id`, strictly: for the
+/// paths where a silent gap would be a wrong result (archives, import matching).
+pub fn reveal_email(key: &SecretKey, user_id: Uuid, ct: &[u8]) -> ApiResult<String> {
+    email::open(key, user_id, ct).map_err(|e| {
+        // Never the address: only whose row it is.
+        ApiError::Internal(anyhow::anyhow!("user {user_id}: stored email: {e}"))
+    })
+}
+
+/// A user by id, with the email address decrypted.
+pub async fn find<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    id: Uuid,
+) -> ApiResult<Option<User>> {
+    Ok(sqlx::query_as::<_, User>(concat!(
         "SELECT ",
         user_columns!(),
         " FROM users WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(db)
-    .await?)
+    .await?
+    .map(|u| u.reveal(key)))
 }
 
 /// Fetch a user that must exist (404 otherwise).
-pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<User> {
-    find(db, id)
+pub async fn get<'e>(db: impl PgExecutor<'e>, key: &SecretKey, id: Uuid) -> ApiResult<User> {
+    find(db, key, id)
         .await?
         .ok_or_else(|| ApiError::not_found("user"))
 }
 
+/// 404 unless the user exists (no decryption: for existence checks).
+pub async fn require<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<()> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("user"))
+    }
+}
+
 /// Resolve a path key that is either a UUID or a username.
-pub async fn get_by_key(db: &PgPool, key: &str) -> ApiResult<User> {
+pub async fn get_by_key(db: &PgPool, secret: &SecretKey, key: &str) -> ApiResult<User> {
     if let Ok(id) = key.parse::<Uuid>() {
-        return get(db, id).await;
+        return get(db, secret, id).await;
     }
     // Anything that cannot be a username (NUL, '@', spaces) cannot exist.
     if !username_errors(key).is_empty() {
@@ -163,6 +228,27 @@ pub async fn get_by_key(db: &PgPool, key: &str) -> ApiResult<User> {
     .fetch_optional(db)
     .await?
     .ok_or_else(|| ApiError::not_found("user"))
+    .map(|u| u.reveal(secret))
+}
+
+/// The id of the user a path key (UUID or username) names, without reading
+/// anything private (404 if there is none).
+pub async fn id_by_key<'e>(db: impl PgExecutor<'e>, key: &str) -> ApiResult<Uuid> {
+    if let Ok(id) = key.parse::<Uuid>() {
+        return sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| ApiError::not_found("user"));
+    }
+    if !username_errors(key).is_empty() {
+        return Err(ApiError::not_found("user"));
+    }
+    sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = lower($1)")
+        .bind(key)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user"))
 }
 
 /// One [`UserRef`], or `None` for a `None` id or a deleted user.
@@ -335,8 +421,8 @@ pub fn normalize_email(email: Option<String>) -> Option<String> {
 
 /// An email address with its domain in IDNA ASCII form (lower-cased, UTS-46
 /// mapped: `x@ＡＣＭＥ.com` and `x@acme.com` are the same address, as are
-/// `bücher.example` and `xn--bcher-kva.example`), so the unique index on
-/// `lower(email)` sees one spelling. The local part is kept as typed. A
+/// `bücher.example` and `xn--bcher-kva.example`), so the blind index (see
+/// [`email::normalize`]) sees one spelling. The local part is kept as typed. A
 /// domain that IDNA rejects is left as is for validation to report.
 pub fn canonical_email(email: &str) -> String {
     match email.rsplit_once('@') {
@@ -355,7 +441,9 @@ pub fn map_unique_violation(err: sqlx::Error) -> ApiError {
             Some("users_username_key") => {
                 return ApiError::invalid("username", "is already taken");
             }
-            Some("users_email_key") => return ApiError::invalid("email", "is already in use"),
+            Some("users_email_bidx_key") => {
+                return ApiError::invalid("email", "is already in use");
+            }
             _ => {}
         }
     }
@@ -447,18 +535,42 @@ impl NewUser {
         errs.into_result()
     }
 
-    pub async fn insert<'e>(self, db: impl PgExecutor<'e>) -> ApiResult<User> {
+    /// Insert the account, sealing its email address (if any) for its row.
+    pub async fn insert<'e>(self, db: impl PgExecutor<'e>, key: &SecretKey) -> ApiResult<User> {
+        // The id is bound into the sealed address, so it exists before the row.
+        let id = Uuid::now_v7();
+        let stored = self.email.as_deref().map(|e| email::seal(key, id, e));
+        Ok(self.insert_row(db, id, stored).await?.reveal(key))
+    }
+
+    /// [`insert`](Self::insert) for accounts that have no email address (the
+    /// `create-admin` command), which need no key.
+    pub async fn insert_without_email<'e>(self, db: impl PgExecutor<'e>) -> ApiResult<User> {
+        assert!(
+            self.email.is_none(),
+            "use `insert` for accounts with an email"
+        );
+        self.insert_row(db, Uuid::now_v7(), None).await
+    }
+
+    async fn insert_row<'e>(
+        self,
+        db: impl PgExecutor<'e>,
+        id: Uuid,
+        stored: Option<email::Stored>,
+    ) -> ApiResult<User> {
         let display_name = self
             .display_name
             .map_or_else(|| self.username.clone(), |d| d.trim().to_owned());
-        sqlx::query_as(concat!(
-            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin, must_change_password)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        sqlx::query_as::<_, User>(concat!(
+            "INSERT INTO users (id, username, email_ct, email_bidx, display_name, password_hash, is_admin, must_change_password)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
             user_columns!()
         ))
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(&self.username)
-        .bind(&self.email)
+        .bind(stored.as_ref().map(|s| &s.ct))
+        .bind(stored.as_ref().map(|s| &s.bidx))
         .bind(display_name)
         .bind(&self.password_hash)
         .bind(self.is_admin)
@@ -475,7 +587,11 @@ impl NewUser {
 pub struct UserChanges {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Audited as `"changed"` or `"cleared"`, never as the address.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_email_marker"
+    )]
     pub email: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<Option<String>>,
@@ -485,6 +601,20 @@ pub struct UserChanges {
     pub is_active: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub must_change_password: Option<bool>,
+}
+
+/// The audit log records that an address changed, not the address itself.
+/// (serde passes the field by reference, hence the `&Option`.)
+#[allow(clippy::ref_option)]
+fn serialize_email_marker<S: serde::Serializer>(
+    change: &Option<Option<String>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(if matches!(change, Some(None)) {
+        "cleared"
+    } else {
+        "changed"
+    })
 }
 
 impl UserChanges {
@@ -509,15 +639,29 @@ impl UserChanges {
         Ok(self)
     }
 
-    pub async fn apply<'e>(&self, db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<User> {
+    pub async fn apply<'e>(
+        &self,
+        db: impl PgExecutor<'e>,
+        key: &SecretKey,
+        id: Uuid,
+    ) -> ApiResult<User> {
+        let stored = self
+            .email
+            .as_ref()
+            .and_then(|e| e.as_deref())
+            .map(|e| email::seal(key, id, e));
+        // `email = NULL`: a plaintext copy left by an older release is dropped
+        // together with the change (see `users::backfill`).
         sqlx::query_as::<_, User>(concat!(
             "UPDATE users SET
                 display_name = COALESCE($2, display_name),
-                email        = CASE WHEN $3 THEN $4 ELSE email END,
-                avatar_url   = CASE WHEN $5 THEN $6 ELSE avatar_url END,
-                is_admin     = COALESCE($7, is_admin),
-                is_active    = COALESCE($8, is_active),
-                must_change_password = COALESCE($9, must_change_password),
+                email_ct     = CASE WHEN $3 THEN $4 ELSE email_ct END,
+                email_bidx   = CASE WHEN $3 THEN $5 ELSE email_bidx END,
+                email        = CASE WHEN $3 THEN NULL ELSE email END,
+                avatar_url   = CASE WHEN $6 THEN $7 ELSE avatar_url END,
+                is_admin     = COALESCE($8, is_admin),
+                is_active    = COALESCE($9, is_active),
+                must_change_password = COALESCE($10, must_change_password),
                 updated_at   = now()
               WHERE id = $1 RETURNING ",
             user_columns!()
@@ -525,7 +669,8 @@ impl UserChanges {
         .bind(id)
         .bind(&self.display_name)
         .bind(self.email.is_some())
-        .bind(self.email.clone().flatten())
+        .bind(stored.as_ref().map(|s| &s.ct))
+        .bind(stored.as_ref().map(|s| &s.bidx))
         .bind(self.avatar_url.is_some())
         .bind(self.avatar_url.clone().flatten())
         .bind(self.is_admin)
@@ -535,6 +680,7 @@ impl UserChanges {
         .await
         .map_err(map_unique_violation)?
         .ok_or_else(|| ApiError::not_found("user"))
+        .map(|u| u.reveal(key))
     }
 }
 

@@ -286,7 +286,11 @@ async fn unlink_identity(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "provider_id": provider_id, "subject": subject, "sign_in_method": method }),
+            data: json!({
+                "provider_id": provider_id,
+                "subject": sso::audit_subject(&state.config.secret_key, &subject),
+                "sign_in_method": method,
+            }),
         },
     )
     .await?;

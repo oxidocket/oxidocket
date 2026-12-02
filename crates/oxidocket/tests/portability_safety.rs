@@ -454,11 +454,8 @@ async fn self_parents_and_admin_matches_are_explained(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
     // An administrator here shares an archived member's email.
-    b.admin("boss").await;
-    sqlx::query("UPDATE users SET email = 'oxi_member@example.com' WHERE username = 'boss'")
-        .execute(b.db())
-        .await
-        .unwrap();
+    let boss = b.admin("boss").await;
+    b.set_email(boss.id, Some("oxi_member@example.com")).await;
     let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files))
         .await
         .json

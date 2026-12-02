@@ -181,7 +181,7 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
             "email",
             "/api/v1/projects/import",
             &project,
-            "UPDATE users SET email = 'oxi_member@example.com' WHERE username = 'boss'".into(),
+            "SELECT 1".into(), // the email is set below
         ),
         (
             "username",
@@ -203,6 +203,21 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
             .execute(b.db())
             .await
             .unwrap();
+        // A sealed address opens only for the id it was sealed for: some cases
+        // above changed the id, so seal it again under the current one.
+        let boss_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM users WHERE username IN ('boss', 'oxi_member') AND id <> $1",
+        )
+        .bind(importer.id)
+        .fetch_one(b.db())
+        .await
+        .unwrap();
+        let address = if how == "email" {
+            "oxi_member@example.com"
+        } else {
+            "boss@example.com"
+        };
+        b.set_email(boss_id, Some(address)).await;
         let plan = upload(&b, &importer, path, archive.clone()).await;
         plan.assert_status(201);
         let m = user_plan(&plan.json, "oxi_member");
@@ -245,20 +260,16 @@ async fn the_same_administrator_matches_without_review(pool: PgPool) {
     let instance = export(&a, &root, "/api/v1/admin/export").await;
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
-    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-        .bind(root.id)
-        .fetch_one(a.db())
-        .await
-        .unwrap();
+    let email = a.email_of(root.id).await.unwrap();
     sqlx::query(
-        "INSERT INTO users (id, username, email, display_name, is_admin, is_active)
-         VALUES ($1, 'root', $2, 'Root', true, true)",
+        "INSERT INTO users (id, username, display_name, is_admin, is_active)
+         VALUES ($1, 'root', 'Root', true, true)",
     )
     .bind(root.id)
-    .bind(email)
     .execute(b.db())
     .await
     .unwrap();
+    b.set_email(root.id, Some(&email)).await;
     let plan = upload(&b, &importer, "/api/v1/admin/import", instance).await;
     assert_eq!(user_plan(&plan.json, "root")["matched_by"], "id");
     assert!(admin_matches(&plan.json).is_empty(), "{}", plan.json);
@@ -278,11 +289,7 @@ async fn username_matches_with_another_email_need_review(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("root").await;
     let ada = b.user("oxi_member").await;
-    sqlx::query("UPDATE users SET email = 'ada.other@b.example' WHERE id = $1")
-        .bind(ada.id)
-        .execute(b.db())
-        .await
-        .unwrap();
+    b.set_email(ada.id, Some("ada.other@b.example")).await;
 
     let plan = upload(&b, &importer, "/api/v1/projects/import", with_emails).await;
     plan.assert_status(201);

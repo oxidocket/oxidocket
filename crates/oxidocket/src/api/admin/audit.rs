@@ -95,10 +95,9 @@ impl AuditFilter {
         let actor_id = match actor {
             None => None,
             Some(key) => Some(
-                users::get_by_key(db, &key)
+                users::id_by_key(db, &key)
                     .await
-                    .map_err(|_| ApiError::invalid("actor", "no such user"))?
-                    .id,
+                    .map_err(|_| ApiError::invalid("actor", "no such user"))?,
             ),
         };
         Ok(Resolved {

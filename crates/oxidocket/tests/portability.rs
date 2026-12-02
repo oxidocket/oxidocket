@@ -1073,11 +1073,7 @@ async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
     let bob = app.user("bobby").await;
-    sqlx::query("UPDATE users SET email = 'bob@corp.example' WHERE id = $1")
-        .bind(bob.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_email(bob.id, Some("bob@corp.example")).await;
 
     // Multipart upload, as a browser form would send it.
     let mut body = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"search.json\"\r\nContent-Type: application/json\r\n\r\n".to_vec();

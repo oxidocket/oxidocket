@@ -22,8 +22,13 @@ upgrades) are covered in [operations.md](operations.md).
 Requires Podman (with `podman compose`) or Docker. From the repository root:
 
 ```sh
+export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"   # required; reuse it on every later run
 podman compose -f deploy/compose.yaml up -d --build     # or: docker compose -f deploy/compose.yaml up -d --build
 ```
+
+The key encrypts email addresses and stored SSO credentials. Keep it (for
+example in `deploy/.env`): with another key the data in the volume is
+unreadable.
 
 Open <http://localhost:8080> and sign in as **admin** with the password
 **change-me-please**. Change it right away.
@@ -176,7 +181,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    | Key                        | Required | Becomes                              |
    |----------------------------|----------|--------------------------------------|
    | `database-url`             | yes      | `OXIDOCKET_DATABASE_URL`             |
-   | `secret-key`               | no       | `OXIDOCKET_SECRET_KEY`               |
+   | `secret-key`               | **yes**  | `OXIDOCKET_SECRET_KEY`               |
    | `bootstrap-admin-password` | no       | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` |
    | `redis-url`                | no       | `OXIDOCKET_REDIS_URL`                |
    | `metrics-token`            | no       | `OXIDOCKET_METRICS_TOKEN`            |
@@ -240,7 +245,7 @@ production, evaluation and an external database with a chart-managed Secret.
 |----------|-------|
 | Deployment | Has N replicas, or an HPA. Probes: startup and liveness on `/healthz`, readiness on `/readyz`, which checks the database. Rolling updates use `maxUnavailable: 0`. The `preStop` sleep plus `terminationGracePeriodSeconds` drains pods gracefully. Pods spread across zones and nodes. The pod runs as a non-root UID with a read-only root filesystem, all capabilities dropped, the `RuntimeDefault` seccomp profile and no service account token. |
 | Migration Job | A `pre-install`/`pre-upgrade` hook that runs `oxidocket migrate`. App pods then start with `OXIDOCKET_SKIP_MIGRATIONS=1`. A failed Job is kept for `kubectl logs`; a successful one is deleted. |
-| Secret | Only created without `existingSecret`. It is always a pre-install/pre-upgrade hook (see below). If you leave `secret-key` empty, the chart generates 32 random bytes (base64) and keeps them across upgrades. |
+| Secret | Only created without `existingSecret`. It is always a pre-install/pre-upgrade hook (see below). If you leave `secret-key` empty, the chart generates 32 random bytes (base64) and keeps them across upgrades. The server refuses to start without the key (it encrypts email addresses and SSO credentials), so with `existingSecret` the Secret must contain it; the chart fails when it can see the Secret lacks the key. Back the key up with the database. |
 | Service | Has two: `http` (port 80) for the app, and a separate `-metrics` Service on 9090 that the Ingress never exposes. |
 | Ingress | Optional. |
 | HorizontalPodAutoscaler | Optional. Scales on CPU, and optionally on memory. |

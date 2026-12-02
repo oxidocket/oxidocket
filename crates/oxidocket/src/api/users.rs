@@ -51,12 +51,15 @@ pub struct UserSearch {
 
 const AUTH_SOURCES: [&str; 4] = ["local", "ldap", "saml", "oidc"];
 
-/// Filters shared by the list and its count ($1..$9). Static SQL.
+/// Filters shared by the list and its count ($1..$10). Static SQL. `$10` holds
+/// the ids whose (encrypted) email matches the search, found in the
+/// application (`users::directory`); it is empty unless the caller is an
+/// administrator.
 fn user_filter() -> String {
     format!(
         "($1::text IS NULL
              OR username ILIKE $1 OR display_name ILIKE $1
-             OR ($2 AND email ILIKE $1))
+             OR ($2 AND id = ANY($10)))
         AND ($3::boolean IS NULL OR is_active = $3)
         AND ($4::boolean IS NULL OR is_admin = $4)
         AND ($5::text IS NULL OR auth_source = $5)
@@ -65,7 +68,7 @@ fn user_filter() -> String {
     )
 }
 
-/// Bind the nine [`user_filter`] parameters.
+/// Bind the ten [`user_filter`] parameters.
 macro_rules! bind_filter {
     ($q:expr, $f:expr) => {
         $q.bind(&$f.pattern)
@@ -77,6 +80,7 @@ macro_rules! bind_filter {
             .bind($f.window)
             .bind($f.per_user)
             .bind($f.per_account)
+            .bind(&$f.email_ids)
     };
 }
 
@@ -90,6 +94,7 @@ struct FilterArgs {
     window: i64,
     per_user: i64,
     per_account: i64,
+    email_ids: Vec<Uuid>,
 }
 
 /// One user with the administrator extras (for create/update responses).
@@ -174,6 +179,14 @@ async fn list_users(
     if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
         return Err(ApiError::invalid("cursor", "malformed cursor"));
     }
+    // Emails are encrypted, so `q` is matched against them in the application
+    // (administrators only: a match on an address is itself information).
+    let email_ids = match q.as_deref() {
+        Some(q) if user.is_admin => {
+            users::directory::ids_matching_email(&state.db, &state.config.secret_key, q).await?
+        }
+        _ => Vec::new(),
+    };
     let limits = state.config.login_limits;
     let f = FilterArgs {
         pattern: q.as_deref().map(like_pattern),
@@ -185,15 +198,16 @@ async fn list_users(
         window: limiter::window_secs(&limits),
         per_user: i64::from(limits.per_user),
         per_account: i64::from(limits.per_account),
+        email_ids,
     };
     let filter = user_filter();
     let rows: Vec<User> = bind_filter!(
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM users
               WHERE {filter}
-                AND ($10::text IS NULL OR (lower(username), id) > ($10, $11))
+                AND ($11::text IS NULL OR (lower(username), id) > ($11, $12))
               ORDER BY lower(username), id
-              LIMIT $12",
+              LIMIT $13",
             user_columns!()
         ))),
         f
@@ -215,7 +229,7 @@ async fn list_users(
     page.items = page
         .items
         .into_iter()
-        .map(|u| u.visible_to(&user))
+        .map(|u| u.visible_to(&user, &state.config.secret_key))
         .collect();
     page.items = with_admin_extras(page.items, &state, &user).await?;
     Ok(Json(CountedPage::new(page, total)))
@@ -232,7 +246,9 @@ async fn get_user(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<User>> {
-    let found = users::get_by_key(&state.db, &key).await?.visible_to(&user);
+    let found = users::get_by_key(&state.db, &state.config.secret_key, &key)
+        .await?
+        .visible_to(&user, &state.config.secret_key);
     Ok(Json(admin_view(found, &state, &user).await?))
 }
 
@@ -296,7 +312,7 @@ async fn create_user(
             .must_change_password
             .unwrap_or(password.generated.is_some()),
     }
-    .insert(&mut *tx)
+    .insert(&mut *tx, &state.config.secret_key)
     .await?;
     audit::record(
         &mut *tx,
@@ -374,14 +390,16 @@ async fn update_user(
     )
     .fetch_all(&mut *tx)
     .await?;
-    let before = users::get(&mut *tx, id).await?;
+    let before = users::get(&mut *tx, &state.config.secret_key, id).await?;
     let loses_admin = changes.is_admin == Some(false) || changes.is_active == Some(false);
     if loses_admin && admins == [id] {
         return Err(ApiError::conflict(
             "this is the last active administrator; promote another user first",
         ));
     }
-    let after = changes.apply(&mut *tx, id).await?;
+    let after = changes
+        .apply(&mut *tx, &state.config.secret_key, id)
+        .await?;
     let mut data = json!({ "changes": changes });
     if before.is_active && !after.is_active {
         // Kill every credential: sessions are deleted, tokens revoked (not
@@ -463,7 +481,7 @@ async fn reset_password(
             ));
         }
     }
-    let target = users::get(&state.db, id).await?;
+    let target = users::get(&state.db, &state.config.secret_key, id).await?;
     if target.auth_source != "local" {
         return Err(ApiError::conflict(format!(
             "this account signs in through {} and has no local password",
@@ -529,7 +547,7 @@ async fn unlock_user(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    users::get(&mut *tx, id).await?;
+    users::require(&mut *tx, id).await?;
     let cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
         &mut *tx,
@@ -561,7 +579,7 @@ async fn list_user_tokens(
     Path(id): Path<Uuid>,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<TokenInfo>>> {
-    users::get(&state.db, id).await?;
+    users::require(&state.db, id).await?;
     Ok(Json(me::token_page(&state.db, id, &page).await?))
 }
 
@@ -623,7 +641,7 @@ async fn list_user_projects(
     Path(id): Path<Uuid>,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<UserProject>>> {
-    users::get(&state.db, id).await?;
+    users::require(&state.db, id).await?;
     let after: Option<String> = page.after()?;
     if after.as_deref().is_some_and(users::has_nul) {
         return Err(ApiError::invalid("cursor", "malformed cursor"));

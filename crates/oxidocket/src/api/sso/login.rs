@@ -109,7 +109,8 @@ async fn resolve(
     ident: &ExternalIdentity,
 ) -> ApiResult<Result<Uuid, LoginError>> {
     let mut tx = state.db.begin().await?;
-    let resolved = provision::resolve_user(&mut tx, provider, ident).await?;
+    let resolved =
+        provision::resolve_user(&mut tx, &state.config.secret_key, provider, ident).await?;
     if let Err(e) = &resolved {
         audit::record(
             &mut *tx,
@@ -119,7 +120,10 @@ async fn resolve(
                 target_type: "auth_provider",
                 target_id: provider.id.to_string(),
                 project_id: None,
-                data: json!({ "reason": e.code(), "subject": ident.subject }),
+                data: json!({
+                    "reason": e.code(),
+                    "subject": sso::audit_subject(&state.config.secret_key, &ident.subject),
+                }),
             },
         )
         .await?;
@@ -203,7 +207,10 @@ async fn ldap_login(
         .bind(&login)
         .fetch_optional(&state.db)
         .await?;
-    let key = known.map_or_else(|| limiter::name_key(&login), limiter::account_key);
+    let key = known.map_or_else(
+        || limiter::name_key(&state.config.secret_key, &login),
+        limiter::account_key,
+    );
     let Some(attempt) = limiter::admit(
         &state.db,
         &state.config.login_limits,
@@ -516,7 +523,7 @@ async fn confirm(
         Ok(t) => t,
         Err(e) => return Ok(fail(e.code())),
     };
-    let user = crate::users::get(&state.db, ticket.user_id).await?;
+    let user = crate::users::get(&state.db, &state.config.secret_key, ticket.user_id).await?;
     let provider = sso::get_provider(&state.db, ticket.provider_id)
         .await?
         .map_or_else(|| "Your identity provider".to_owned(), |p| p.name);

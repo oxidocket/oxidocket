@@ -54,6 +54,13 @@ them as matching hints with `?include_emails=true` (or
 `"include_emails": true`). The importer uses them only to find existing
 accounts, never to create one.
 
+OxiDocket encrypts email addresses in its database ([Personal data at rest](operations.md#personal-data-at-rest)),
+but **an archive is not the database**: it carries the addresses in plaintext
+whenever it includes them, so that export, import and export again give
+identical bytes. Treat archives that include emails (every instance export
+does) as personal data, and keep them out of shared places. Encrypting archives
+is planned.
+
 ### The whole instance
 
 Instance administrators can export everything: all users and projects, every

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use anyhow::Context;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::config::Config;
@@ -25,6 +26,18 @@ pub async fn migrate(db: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_ignore_missing(true);
     migrator.run(db).await
+}
+
+/// Everything a pod does to the schema and data before serving: apply the SQL
+/// migrations, then the Rust data steps that SQL cannot do (encrypting email
+/// addresses: the key lives in the application). Safe to run concurrently from
+/// several pods; the data steps hold their own advisory lock.
+pub async fn prepare(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Result<()> {
+    migrate(db).await.context("running migrations")?;
+    crate::users::backfill::run(db, key)
+        .await
+        .context("encrypting stored email addresses")?;
+    Ok(())
 }
 
 /// Upper bound for health and metrics database probes, so a stuck pool

@@ -424,22 +424,6 @@ async fn local_login_can_be_disabled_but_never_locks_everyone_out(pool: PgPool) 
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn secrets_need_the_instance_key(pool: PgPool) {
-    let mut config = oxidocket::config::Config::for_tests("postgres://unused");
-    config.secret_key = None;
-    let app = TestApp::with_config(pool, config);
-    let root = app.admin("root").await;
-    let res = create(&app, &root, ldap_body("Corp")).await;
-    res.assert_status(422);
-    assert!(
-        res.json["errors"]["secrets"][0]
-            .as_str()
-            .unwrap()
-            .contains("OXIDOCKET_SECRET_KEY")
-    );
-}
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn ldap_login_rejects_empty_passwords_and_rate_limits(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
@@ -799,12 +783,13 @@ async fn saml_login_provisions_and_signs_in(pool: PgPool) {
     assert_eq!(who.username, "alice");
     assert_eq!(who.display_name, "Alice Liddell");
     assert!(who.is_admin, "admin group mapped");
-    let (source, ext, email): (String, String, String) =
-        sqlx::query_as("SELECT auth_source, external_id, email FROM users WHERE id = $1")
+    let (source, ext): (String, String) =
+        sqlx::query_as("SELECT auth_source, external_id FROM users WHERE id = $1")
             .bind(who.id)
             .fetch_one(app.db())
             .await
             .unwrap();
+    let email = app.email_of(who.id).await.unwrap();
     assert_eq!(source, "saml");
     assert_eq!(ext, format!("{}:alice", s.id));
     assert_eq!(email, "alice@example.org");
@@ -1054,11 +1039,7 @@ async fn sso_never_links_by_email_and_admin_links_revoke_local_credentials(pool:
     // (`PATCH /me` does not verify e-mail addresses).
     let squatter = app.user("squatter").await;
     let squatter_session = app.session(&squatter).await;
-    sqlx::query("UPDATE users SET email = 'alice@example.org' WHERE id = $1")
-        .bind(squatter.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_email(squatter.id, Some("alice@example.org")).await;
 
     // The real Alice signs in through the IdP: never linked into that account.
     let s = saml_provider(&app, &root, default_mapping()).await;
@@ -1177,7 +1158,7 @@ async fn saml_metadata_and_open_redirect_protection(pool: PgPool) {
 
 fn config_with_key(byte: u8) -> oxidocket::config::Config {
     let mut c = oxidocket::config::Config::for_tests("postgres://unused");
-    c.secret_key = Some(oxidocket::sso::secrets::SecretKey::from_bytes([byte; 32]));
+    c.secret_key = oxidocket::crypto::SecretKey::from_bytes([byte; 32]);
     c
 }
 
@@ -1370,14 +1351,20 @@ async fn concurrent_first_logins_resolve_to_one_user(pool: PgPool) {
     // tx1 inserts (uncommitted); tx2's insert waits for it, then must find
     // tx1's row instead of failing with a unique violation.
     let mut tx1 = app.db().begin().await.unwrap();
-    let id1 = oxidocket::sso::provision::resolve_user(&mut tx1, &provider, &ident)
-        .await
-        .unwrap()
-        .unwrap();
+    let id1 = oxidocket::sso::provision::resolve_user(
+        &mut tx1,
+        &app.state.config.secret_key,
+        &provider,
+        &ident,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let (db, p2, i2) = (app.db().clone(), provider.clone(), ident.clone());
+    let key = app.state.config.secret_key.clone();
     let second = tokio::spawn(async move {
         let mut tx2 = db.begin().await.unwrap();
-        let r = oxidocket::sso::provision::resolve_user(&mut tx2, &p2, &i2).await;
+        let r = oxidocket::sso::provision::resolve_user(&mut tx2, &key, &p2, &i2).await;
         tx2.commit().await.unwrap();
         r
     });

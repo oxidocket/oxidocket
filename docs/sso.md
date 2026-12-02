@@ -16,7 +16,7 @@ provisioning), then a normal session is created (`auth::session::create`).
 
 | Variable | Purpose |
 |----------|---------|
-| `OXIDOCKET_SECRET_KEY` | **Required to store IdP secrets.** 32 random bytes, base64: `openssl rand -base64 32`. Seals the LDAP bind password, OIDC client secret and SAML SP private key (XChaCha20-Poly1305, RustCrypto). Keep it in a Kubernetes Secret, give every pod the same key, and back it up: if it is lost, re-enter the provider secrets. |
+| `OXIDOCKET_SECRET_KEY` | **Required (the server does not start without it).** 32 random bytes, base64: `openssl rand -base64 32`. Seals the LDAP bind password, OIDC client secret and SAML SP private key (XChaCha20-Poly1305, RustCrypto). Keep it in a Kubernetes Secret, give every pod the same key, and back it up: if it is lost, re-enter the provider secrets. |
 | `OXIDOCKET_PUBLIC_URL` | External base URL. It sets the OIDC redirect URI, the SAML ACS URL and entity ID, and the cookie `Secure` flag (https). |
 | `OXIDOCKET_FORCE_LOCAL_LOGIN=1` | Emergency override. It re-enables username/password login even after an administrator disabled it, for example when the IdP is down. |
 

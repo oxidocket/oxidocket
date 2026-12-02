@@ -147,14 +147,18 @@ pub async fn apply(
     if let (Some(_), Some(result)) = (stored.applied_at, &stored.result) {
         return Ok(result.clone());
     }
-    let analysis: Analysis = stored
-        .analysis
-        .clone()
-        .and_then(|a| serde_json::from_value(a).ok())
+    let analysis: Analysis = super::staged::stored_analysis(&stored, &state.config.secret_key)?
         .ok_or_else(|| ApiError::conflict("the upload was not analyzed; upload it again"))?;
     let mut upload = Upload::of(&stored);
     upload.failure = None;
-    let (plan, res) = plan::build(&mut tx, upload, &analysis, options).await?;
+    let (plan, res) = plan::build(
+        &mut tx,
+        &state.config.secret_key,
+        upload,
+        &analysis,
+        options,
+    )
+    .await?;
     if !plan.errors.is_empty() {
         return Err(ApiError::conflict(format!(
             "the import cannot be applied: {}",
@@ -185,6 +189,7 @@ pub async fn apply(
     let mut writer = Writer::new(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         &res,
         plan.scope,
         stored.created_by,

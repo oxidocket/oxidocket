@@ -72,7 +72,7 @@ pub async fn create_admin(
         is_admin: true,
         must_change_password: false,
     }
-    .insert(&mut *tx)
+    .insert_without_email(&mut *tx)
     .await?;
     audit::record(
         &mut *tx,
