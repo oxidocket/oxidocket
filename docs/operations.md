@@ -308,13 +308,18 @@ addresses and user agents are planned.
   file is unchanged. Archives staged by the previous release are not sealed:
   at upgrade they are treated as expired and deleted (export or upload again).
 - **Keys.** There is one instance key. Rotation and a versioned keyring are not
-  implemented yet (the format reserves a version byte for them). Losing or
-  changing the key makes the addresses unreadable. Nothing else breaks: the
-  affected users show no email, sign-in by email fails (sign-in by username and
-  password keeps working), administrator search by address finds nothing, and
-  the health check *Stored email addresses cannot be read* fails. An
-  administrator can set a new address for a user (`PATCH /users/{id}`). Restore
-  the original key to get everything back.
+  implemented yet (the format reserves a version byte for them). The first
+  start records a check value of the key in the database
+  (`instance_key_check`); every later start (`serve`, `migrate`,
+  `create-admin`, also with `OXIDOCKET_SKIP_MIGRATIONS=1`) compares it and
+  **refuses to start with a different key**, so a wrong key can never store
+  new data under a second key. If the key is lost, the encrypted data cannot
+  be recovered: restore it from your backup. As a last resort an
+  administrator with SQL access can `DELETE FROM instance_key_check`, start
+  with a new key and enter every address again; previously sealed values stay
+  unreadable (the health check *Stored email addresses cannot be read* counts
+  them, and users show no email until an administrator sets a new address with
+  `PATCH /users/{id}`).
 
 ### Upgrading to the encrypted release
 
