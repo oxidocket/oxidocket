@@ -924,8 +924,16 @@ async fn an_interrupted_backfill_resumes_where_it_stopped(pool: PgPool) {
         ids.push(plaintext_user(&pool, &format!("u{i}"), Some(&format!("u{i}@example.com"))).await);
     }
     // Two batches of two, then the process "dies".
-    assert_eq!(backfill::encrypt_batch(&pool, &key, 2).await.unwrap(), 2);
-    assert_eq!(backfill::encrypt_batch(&pool, &key, 2).await.unwrap(), 2);
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        backfill::encrypt_batch(&mut conn, &key, 2).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        backfill::encrypt_batch(&mut conn, &key, 2).await.unwrap(),
+        2
+    );
+    drop(conn);
     assert_eq!(plaintext_count(&pool).await, 1);
     let guard: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_constraint WHERE conname = 'users_email_plaintext_cleared'",

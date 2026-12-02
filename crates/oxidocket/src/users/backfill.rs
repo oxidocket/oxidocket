@@ -24,10 +24,10 @@
 //! `ada@x.com`) cannot both be indexed. That stops the run with an error
 //! naming the user ids (never the address); fix one account and restart.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, bail};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Connection, PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{email, external};
@@ -40,127 +40,199 @@ const CHECK: &str = "users_email_plaintext_cleared";
 const EXTERNAL_CHECK: &str = "users_external_id_plaintext_cleared";
 const LOCK_NAME: &str = "oxidocket:users.email.backfill";
 
+/// How long adding a guard waits for its table lock, how often it retries and
+/// the pause before the first retry (doubling).
+const GUARD_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const GUARD_ATTEMPTS: u32 = 6;
+
+/// The two columns this module moves.
+#[derive(Clone, Copy)]
+enum Column {
+    Email,
+    ExternalId,
+}
+
+impl Column {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::ExternalId => "external_id",
+        }
+    }
+
+    fn guard(self) -> &'static str {
+        match self {
+            Self::Email => CHECK,
+            Self::ExternalId => EXTERNAL_CHECK,
+        }
+    }
+
+    fn old_index(self) -> &'static str {
+        match self {
+            Self::Email => "users_email_key",
+            Self::ExternalId => "users_external_key",
+        }
+    }
+}
+
 /// Encrypt every plaintext address and apply the contract step. Returns how
-/// many rows were encrypted. Safe to run concurrently from several pods.
+/// many addresses were encrypted. Safe to run concurrently from several pods.
+///
+/// Everything runs on one dedicated connection (so a pool of one is enough),
+/// under a session-level advisory lock that other pods wait for. The
+/// connection is detached from the pool: if this future is dropped the
+/// connection closes, which releases the lock, and a connection holding the
+/// lock is never handed to anyone else.
 pub async fn run(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
-    // A transaction-scoped advisory lock (as in `coord::lock`): other pods wait
-    // here, then find nothing left to do, and the lock goes with the
-    // transaction if this future is dropped or the process dies.
-    let mut lock = db.begin().await.context("acquiring a connection")?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    let mut conn = db
+        .acquire()
+        .await
+        .context("acquiring a connection")?
+        .detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
         .bind(LOCK_NAME)
-        .execute(&mut *lock)
+        .execute(&mut conn)
         .await
         .context("taking the email backfill lock")?;
-    let result = run_locked(db, key).await;
-    lock.commit().await?;
+    let result = run_locked(&mut conn, key).await;
+    // Closing releases the lock whether or not the explicit unlock worked.
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+        .bind(LOCK_NAME)
+        .execute(&mut conn)
+        .await;
+    let _ = conn.close().await;
     result
 }
 
-async fn run_locked(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
-    purge_unsealed_archives(db).await?;
-    let emails = contract(db, CHECK, "email", "users_email_key", || {
-        encrypt_all(db, key)
-    })
-    .await?;
-    let externals = contract(
-        db,
-        EXTERNAL_CHECK,
-        "external_id",
-        "users_external_key",
-        || encrypt_all_external(db, key),
-    )
-    .await?;
+async fn run_locked(conn: &mut PgConnection, key: &SecretKey) -> anyhow::Result<u64> {
+    purge_unsealed_archives(&mut *conn).await?;
+    purge_plaintext_limiter_keys(&mut *conn).await?;
+    let emails = contract(conn, key, Column::Email).await?;
+    let externals = contract(conn, key, Column::ExternalId).await?;
     if emails + externals > 0 {
         tracing::info!(emails, externals, "encrypted stored personal data");
     }
     Ok(emails)
 }
 
-/// One column's expand/contract data step: encrypt every plaintext value,
-/// add `CHECK (<column> IS NULL)` as NOT VALID (older pods fail loudly instead
-/// of writing plaintext), encrypt stragglers written before it took effect,
-/// validate, and drop the old unique index. Returns rows encrypted.
-async fn contract<F, Fut>(
-    db: &PgPool,
-    constraint: &str,
-    column: &str,
-    old_index: &str,
-    mut encrypt: F,
-) -> anyhow::Result<u64>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<u64>>,
-{
-    let mut total = encrypt().await?;
-    if !constraint_exists(db, constraint).await? {
-        // Identifiers are constants of this module, never input.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE users ADD CONSTRAINT {constraint} CHECK ({column} IS NULL) NOT VALID"
-        )))
-        .execute(db)
-        .await
-        .with_context(|| format!("adding the plaintext {column} guard"))?;
-        total += encrypt().await?;
+/// One column's expand/contract data step. When its guard is already
+/// validated there is nothing to do (and no DDL is issued on a normal start).
+/// Otherwise: encrypt every plaintext value, add `CHECK (<column> IS NULL)` as
+/// NOT VALID (older pods fail loudly instead of writing plaintext), encrypt
+/// stragglers written before it took effect, validate, and drop the old
+/// unique index. Returns rows encrypted.
+async fn contract(conn: &mut PgConnection, key: &SecretKey, column: Column) -> anyhow::Result<u64> {
+    let guard = column.guard();
+    let state: Option<bool> = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint WHERE conname = $1 AND conrelid = 'users'::regclass",
+    )
+    .bind(guard)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if state == Some(true) {
+        return Ok(0);
     }
+    let mut total = encrypt_all(conn, key, column).await?;
+    if state.is_none() {
+        add_guard(
+            conn,
+            guard,
+            column.name(),
+            GUARD_LOCK_TIMEOUT,
+            GUARD_ATTEMPTS,
+        )
+        .await?;
+        total += encrypt_all(conn, key, column).await?;
+    }
+    // Identifiers are constants of this module, never input.
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER TABLE users VALIDATE CONSTRAINT {constraint}"
+        "ALTER TABLE users VALIDATE CONSTRAINT {guard}"
     )))
-    .execute(db)
+    .execute(&mut *conn)
     .await
-    .with_context(|| format!("validating the plaintext {column} guard"))?;
+    .with_context(|| format!("validating the plaintext {} guard", column.name()))?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP INDEX IF EXISTS {old_index}"
+        "DROP INDEX IF EXISTS {}",
+        column.old_index()
     )))
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
     Ok(total)
 }
 
-async fn constraint_exists(db: &PgPool, name: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = $1 AND conrelid = 'users'::regclass)")
-        .bind(name)
-        .fetch_one(db)
-        .await
-}
-
-/// Encrypt `users.external_id` rows (`<provider id>:<subject>`).
-async fn encrypt_all_external(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
-    let mut total = 0;
-    loop {
-        let mut tx = db.begin().await?;
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, external_id FROM users WHERE external_id IS NOT NULL ORDER BY id LIMIT $1 FOR UPDATE",
-        )
-        .bind(BATCH)
-        .fetch_all(&mut *tx)
+/// `ALTER TABLE users ADD CONSTRAINT <constraint> CHECK (<column> IS NULL)
+/// NOT VALID`, which needs a brief exclusive lock on `users`. It waits at most
+/// `lock_timeout` for it (so it cannot queue behind a long transaction and,
+/// behind it, every other query on the table) and retries with a growing
+/// pause, up to `attempts` times. Public for tests.
+pub async fn add_guard(
+    conn: &mut PgConnection,
+    constraint: &str,
+    column: &str,
+    lock_timeout: Duration,
+    attempts: u32,
+) -> anyhow::Result<()> {
+    let mut pause = Duration::from_millis(250);
+    for attempt in 1..=attempts {
+        let mut tx = conn.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{}ms'",
+            lock_timeout.as_millis()
+        )))
+        .execute(&mut *tx)
         .await?;
-        if rows.is_empty() {
-            return Ok(total);
+        let added = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE users ADD CONSTRAINT {constraint} CHECK ({column} IS NULL) NOT VALID"
+        )))
+        .execute(&mut *tx)
+        .await;
+        match added {
+            Ok(_) => {
+                tx.commit().await?;
+                return Ok(());
+            }
+            Err(e) if is_lock_timeout(&e) && attempt < attempts => {
+                tx.rollback().await?;
+                tracing::warn!(
+                    attempt,
+                    "waiting for a lock on users to add the {column} guard"
+                );
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                let timed_out = is_lock_timeout(&e);
+                return Err(anyhow::Error::new(e).context(if timed_out {
+                    format!(
+                        "could not get a lock on users to add the plaintext {column} guard after \
+                         {attempts} attempts: a long transaction holds the table; end it and start again"
+                    )
+                } else {
+                    format!("adding the plaintext {column} guard")
+                }));
+            }
         }
-        for (id, value) in &rows {
-            let sealed = external::seal(key, *id, value);
-            sqlx::query(
-                "UPDATE users SET external_id_ct = $2, external_id_bidx = $3,
-                        external_provider_id = $4, external_id = NULL WHERE id = $1",
-            )
-            .bind(id)
-            .bind(&sealed.stored.ct)
-            .bind(&sealed.stored.bidx)
-            .bind(sealed.provider)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("encrypting the identity of user {id}"))?;
-        }
-        tx.commit().await?;
-        total += u64::try_from(rows.len()).unwrap_or(u64::MAX);
     }
+    unreachable!("the last attempt returns")
 }
 
-async fn encrypt_all(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
+/// PostgreSQL `lock_not_available` (SQLSTATE 55P03).
+fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03"))
+}
+
+async fn encrypt_all(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    column: Column,
+) -> anyhow::Result<u64> {
     let mut total = 0;
     loop {
-        let n = encrypt_batch(db, key, BATCH).await?;
+        let n = match column {
+            Column::Email => encrypt_batch(&mut *conn, key, BATCH).await?,
+            Column::ExternalId => encrypt_external_batch(&mut *conn, key, BATCH).await?,
+        };
         if n == 0 {
             return Ok(total);
         }
@@ -168,10 +240,46 @@ async fn encrypt_all(db: &PgPool, key: &SecretKey) -> anyhow::Result<u64> {
     }
 }
 
+/// Encrypt up to `limit` `users.external_id` rows (`<provider id>:<subject>`)
+/// in one transaction.
+async fn encrypt_external_batch(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    limit: i64,
+) -> anyhow::Result<u64> {
+    let mut tx = conn.begin().await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, external_id FROM users WHERE external_id IS NOT NULL ORDER BY id LIMIT $1 FOR UPDATE",
+    )
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, value) in &rows {
+        let sealed = external::seal(key, *id, value);
+        sqlx::query(
+            "UPDATE users SET external_id_ct = $2, external_id_bidx = $3,
+                    external_provider_id = $4, external_id = NULL WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&sealed.stored.ct)
+        .bind(&sealed.stored.bidx)
+        .bind(sealed.provider)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("encrypting the identity of user {id}"))?;
+    }
+    tx.commit().await?;
+    Ok(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+}
+
 /// Encrypt up to `limit` plaintext rows in one transaction; returns how many
 /// it handled (0 when none are left). Public so tests can interrupt a run.
-pub async fn encrypt_batch(db: &PgPool, key: &SecretKey, limit: i64) -> anyhow::Result<u64> {
-    let mut tx = db.begin().await?;
+pub async fn encrypt_batch(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    limit: i64,
+) -> anyhow::Result<u64> {
+    let mut tx = conn.begin().await?;
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, email FROM users WHERE email IS NOT NULL ORDER BY id LIMIT $1 FOR UPDATE",
     )
@@ -211,7 +319,8 @@ pub async fn encrypt_batch(db: &PgPool, key: &SecretKey, limit: i64) -> anyhow::
         .execute(&mut *tx)
         .await;
         if let Err(e) = updated {
-            return Err(explain_unique(tx, e, *id, &stored.bidx, db).await);
+            tx.rollback().await?; // this batch is undone
+            return Err(explain_unique(conn, e, *id, &stored.bidx).await);
         }
     }
     tx.commit().await?;
@@ -222,15 +331,13 @@ pub async fn encrypt_batch(db: &PgPool, key: &SecretKey, limit: i64) -> anyhow::
 /// the same address (in an earlier batch, or entered through the new code):
 /// say which, without printing the address.
 async fn explain_unique(
-    tx: Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     err: sqlx::Error,
     id: Uuid,
     bidx: &[u8],
-    db: &PgPool,
 ) -> anyhow::Error {
     let is_collision =
         matches!(&err, sqlx::Error::Database(d) if d.constraint() == Some("users_email_bidx_key"));
-    drop(tx); // roll back this batch
     if !is_collision {
         return err.into();
     }
@@ -238,7 +345,7 @@ async fn explain_unique(
         sqlx::query_scalar("SELECT id FROM users WHERE email_bidx = $1 AND id <> $2")
             .bind(bidx)
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(conn)
             .await
             .ok()
             .flatten();
@@ -258,10 +365,22 @@ fn collision(a: Uuid, b: Uuid) -> String {
 }
 
 /// Users whose address is still stored as plaintext.
-pub async fn pending(db: &PgPool) -> sqlx::Result<i64> {
+pub async fn pending<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT count(*) FROM users WHERE email IS NOT NULL")
         .fetch_one(db)
         .await
+}
+
+/// Failed-login counters keyed by an address as typed (`name:<address>`). The
+/// current code keys them by a digest; an older pod still running during a
+/// rolling deploy writes the old form, so this runs at every start.
+pub async fn purge_plaintext_limiter_keys<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM login_attempts WHERE key LIKE 'name:%@%'")
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Archives staged before chunks were sealed (or by an older pod still
@@ -270,7 +389,7 @@ pub async fn pending(db: &PgPool) -> sqlx::Result<i64> {
 /// expired and deleted rather than converted: a sealed chunk starts with the
 /// version byte 1, anything else is a plain chunk. Users re-export or
 /// re-upload. Returns how many archives were removed.
-pub async fn purge_unsealed_archives(db: &PgPool) -> sqlx::Result<u64> {
+pub async fn purge_unsealed_archives<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<u64> {
     let removed = sqlx::query(
         "DELETE FROM portability_archives WHERE id IN (
              SELECT archive_id FROM portability_chunks

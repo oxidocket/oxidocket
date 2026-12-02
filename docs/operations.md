@@ -348,6 +348,23 @@ address edits during it. Rolling back to the previous release leaves the data
 intact (it stays encrypted) but that release cannot see addresses; roll
 forward again to fix it.
 
+Two more things old pods do during that window, and what happens to them:
+
+- Their failed logins by email still write the address into the login limiter
+  (`login_attempts`). Every start of a new pod deletes those rows (they are
+  15-minute counters), so they linger only until the next start.
+- A profile edit on an old pod that **clears** an address (`email: null`) only
+  touches the plaintext column, so the encrypted address is still there and
+  comes back on the new pods (login by it works again). Clears made during the
+  rollout are lost: redo them afterwards. Edits that set a new address fail, as
+  above.
+
+The data step itself needs a brief exclusive lock on `users` once, to add the
+guard. It waits at most 5 seconds for it, retries with a growing pause, and
+fails with a clear message if a long transaction still holds the table; later
+starts do no schema changes at all (the guard is already validated). It runs on
+one database connection, so `OXIDOCKET_DB_MAX_CONNECTIONS=1` works.
+
 **Two accounts with one address.** Spellings that differ only in case or in the
 domain's Unicode versus `xn--` form are one address now. If the existing data
 holds two such accounts, the data step stops with an error naming the two user
