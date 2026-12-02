@@ -281,16 +281,23 @@ addresses and user agents are planned.
 - **Finding an account.** Login by email, sign-up and SSO account matching need
   exact lookups, and uniqueness needs to compare addresses. For that the row
   also stores `email_bidx`, a keyed HMAC-SHA-256 of the normalised address
-  (case folded, domain in IDNA form). Without `OXIDOCKET_SECRET_KEY` it reveals
+  (lower-cased, domain in IDNA form; this is Unicode lower-casing, not full case
+  folding, so for example the Greek `ας` and `ασ` stay different addresses). Without `OXIDOCKET_SECRET_KEY` it reveals
   nothing, but equal addresses have equal indexes, so someone holding the
   database can tell that two rows share an address.
 - **Searching.** The administrator search for a fragment of an address
   (`GET /users?q=`) cannot be done by the database. The application decrypts
   every stored address and filters in memory; the matching ids go back into the
   query, so paging and counts are unchanged. Non-administrators never match on
-  addresses, so addresses cannot be enumerated. Measured with 50,000 users
-  (release build, local PostgreSQL): about 46 ms per search, so no cache is
-  kept; it grows linearly with the number of users.
+  addresses, so addresses cannot be enumerated. Scanning 50,000 users takes about 46 ms (release build, local
+  PostgreSQL), 90 to 120 ms for the whole `GET /users?q=` request cold; so each
+  pod keeps the decrypted, lower-cased addresses in memory, for at most 60
+  seconds and dropped at once when any address changes anywhere (every write
+  path announces it through the same Postgres NOTIFY channel as other events;
+  a missed notification is bounded by the 60 seconds). Searches that arrive
+  during a reload share one scan. A warm request is dominated by the rest of the
+  query (about 35 to 70 ms at 50,000 users) and 20 concurrent cold searches take
+  about 0.25 s. The cache holds up to 250,000 users and is bypassed above that.
 - **Elsewhere.** The audit log records that an address *changed*, not the new
   value (entries written before the upgrade are redacted by the migration); the
   login limiter keys failed logins by email with a keyed digest; the stored

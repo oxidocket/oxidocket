@@ -54,6 +54,14 @@ impl TestApp {
         Self { state, router }
     }
 
+    /// Deliver events to this pod through Postgres, as `serve` does (needed
+    /// by tests that rely on caches being invalidated by events). Holds one
+    /// connection, so only the tests that need it ask for it.
+    pub async fn listen_for_events(&self) {
+        self.state.events.spawn_listener(self.db().clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
     pub fn db(&self) -> &PgPool {
         &self.state.db
     }
@@ -69,6 +77,7 @@ impl TestApp {
             .execute(self.db())
             .await
             .expect("set email");
+        self.state.emails.invalidate();
     }
 
     /// Link a user to an identity-provider identity as the application stores

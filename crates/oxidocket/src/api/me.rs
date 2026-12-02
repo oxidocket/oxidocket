@@ -206,6 +206,9 @@ async fn update_me(
     changes
         .apply(&mut *tx, &state.config.secret_key, user.id)
         .await?;
+    if changes.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     audit::record(
         &mut *tx,
         audit_self(&user, "user.update", json!({ "changes": changes })),

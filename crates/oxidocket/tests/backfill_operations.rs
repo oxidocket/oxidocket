@@ -1,7 +1,7 @@
 //! How the startup data step behaves in operation: on a one-connection pool,
 //! without redoing DDL on every start, without queueing behind long
 //! transactions, and cleaning what old pods write during a rolling deploy.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::assert_is_empty)]
 
 use std::time::Duration;
 

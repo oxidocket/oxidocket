@@ -17,7 +17,7 @@ use crate::{
     audit::{self, Entry},
     crypto::SecretKey,
     error::ApiError,
-    users::{email as user_email, external},
+    users::{directory, email as user_email, external},
 };
 
 const MAX_USERNAME: usize = 64;
@@ -210,6 +210,9 @@ async fn create_user(
     if inserted == 0 {
         return Ok(None);
     }
+    if stored.is_some() {
+        directory::announce_email_change(&mut **tx).await?;
+    }
     audit::record(
         &mut **tx,
         Entry {
@@ -281,6 +284,9 @@ async fn sync_attributes(
     .bind(admin_change)
     .execute(&mut **tx)
     .await?;
+    if email.is_some() {
+        directory::announce_email_change(&mut **tx).await?;
+    }
     if let Some(is_admin) = admin_change {
         audit::record(
             &mut **tx,

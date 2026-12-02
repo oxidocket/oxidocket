@@ -20,6 +20,9 @@ pub struct AppState {
     pub shutdown: crate::coord::shutdown::Shutdown,
     /// Per-pod administration state: the instance-settings cache and more.
     pub instance: Arc<crate::admin::settings::Instance>,
+    /// Per-pod, hard-bounded cache of the decrypted addresses behind the
+    /// administrator's email search.
+    pub emails: Arc<crate::users::directory::EmailDirectory>,
 }
 
 impl AppState {
@@ -33,6 +36,7 @@ impl AppState {
             db,
             config: Arc::new(config),
             instance: Arc::new(crate::admin::settings::Instance::new(&events)),
+            emails: Arc::new(crate::users::directory::EmailDirectory::new(&events)),
             events,
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),

@@ -1144,6 +1144,47 @@ async fn bench_fragment_search_over_50000_users(pool: PgPool) {
         }
         println!("BENCH {n} users, fragment {fragment:?}: {hits} hits, best of 5: {best:?}");
     }
+
+    // End to end: `GET /users?q=` as an administrator, through the router.
+    let app = TestApp::new(pool.clone());
+    let root = app.admin("root").await;
+    for fragment in ["company-42", "person", "nomatch-anywhere"] {
+        let url = format!("/api/v1/users?q={fragment}&limit=50");
+        let t = std::time::Instant::now();
+        let first = app.get(&url).token(&root).send().await;
+        first.assert_status(200);
+        println!(
+            "BENCH GET /users?q={fragment} (cold cache, {} matches): {:?}",
+            first.json["total"],
+            t.elapsed()
+        );
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            app.get(&url).token(&root).send().await.assert_status(200);
+            best = best.min(t.elapsed());
+        }
+        println!("BENCH GET /users?q={fragment} (warm cache), best of 5: {best:?}");
+        app.state.emails.invalidate();
+    }
+    // 20 concurrent searches, cold and warm.
+    for label in ["cold", "warm"] {
+        if label == "cold" {
+            app.state.emails.invalidate();
+        }
+        let t = std::time::Instant::now();
+        let all = (0..20).map(|_| async {
+            app.get("/api/v1/users?q=company-42&limit=50")
+                .token(&root)
+                .send()
+                .await
+                .status
+                .as_u16()
+        });
+        let statuses = join_all(all).await;
+        assert!(statuses.iter().all(|s| *s == 200));
+        println!("BENCH 20 concurrent searches ({label}): {:?}", t.elapsed());
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -83,6 +83,25 @@ pub struct User {
     pub lockout: Option<crate::api::auth::limiter::Lockout>,
 }
 
+/// Warn about an address that does not open, at most once a minute (a wrong
+/// key would otherwise log a line per row per request); the count of the
+/// ones skipped since is included.
+fn warn_unreadable(user_id: Uuid, error: &crate::crypto::SecretError) {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    let now = Utc::now().timestamp();
+    let last = LAST.load(Relaxed);
+    if now - last >= 60 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        tracing::warn!(
+            %user_id, %error, skipped_since_last_warning = SKIPPED.swap(0, Relaxed),
+            "stored email does not open (logged at most once a minute)"
+        );
+    } else {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+}
+
 impl User {
     /// Decrypt the stored email address into [`email`](Self::email). An address
     /// that does not open (wrong key, damaged row) is shown as `null` and
@@ -93,9 +112,7 @@ impl User {
         if let Some(ct) = self.email_ct.take() {
             match email::open(key, self.id, &ct) {
                 Ok(address) => self.email = Some(address),
-                Err(e) => {
-                    tracing::warn!(user_id = %self.id, error = %e, "stored email does not open");
-                }
+                Err(e) => warn_unreadable(self.id, &e),
             }
         }
         self

@@ -183,7 +183,10 @@ async fn list_users(
     // (administrators only: a match on an address is itself information).
     let email_ids = match q.as_deref() {
         Some(q) if user.is_admin => {
-            users::directory::ids_matching_email(&state.db, &state.config.secret_key, q).await?
+            state
+                .emails
+                .ids_matching(&state.db, &state.config.secret_key, q)
+                .await?
         }
         _ => Vec::new(),
     };
@@ -314,6 +317,9 @@ async fn create_user(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
+    if user.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     audit::record(
         &mut *tx,
         admin_entry(
@@ -400,6 +406,9 @@ async fn update_user(
     let after = changes
         .apply(&mut *tx, &state.config.secret_key, id)
         .await?;
+    if changes.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     let mut data = json!({ "changes": changes });
     if before.is_active && !after.is_active {
         // Kill every credential: sessions are deleted, tokens revoked (not

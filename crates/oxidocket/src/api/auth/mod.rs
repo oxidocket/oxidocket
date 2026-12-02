@@ -525,6 +525,9 @@ async fn signup(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
+    if user.email.is_some() {
+        users::directory::announce_email_change(&mut *tx).await?;
+    }
     audit::record(
         &mut *tx,
         audit::Entry {

@@ -30,7 +30,10 @@ const FIELD: Field = Field {
 
 /// The one normalisation for comparing addresses: surrounding whitespace
 /// removed, the domain in IDNA ASCII form (`users::canonical_email`) and the
-/// whole address case-folded.
+/// whole address lower-cased. That is Unicode lower-casing, not full case
+/// folding: `ας`, `ασ` and `ΑΣ` (final sigma) stay different addresses. A
+/// full fold would need a case-folding crate and a recomputation of every
+/// stored index.
 pub fn normalize(email: &str) -> String {
     super::canonical_email(email.trim()).to_lowercase()
 }
@@ -50,23 +53,39 @@ pub fn open(key: &SecretKey, user_id: Uuid, ct: &[u8]) -> Result<String, SecretE
     FIELD.open(key, user_id, ct)
 }
 
-/// Case-insensitive substring match of a search fragment against an address,
-/// also through IDNA (so `Bücher` finds `x@xn--bcher-kva.example`). An empty
-/// fragment matches nothing.
-pub fn contains_fragment(email: &str, fragment: &str) -> bool {
-    let fragment = fragment.trim().to_lowercase();
-    if fragment.is_empty() {
-        return false;
-    }
-    let email = email.to_lowercase();
-    email.contains(&fragment) || {
+/// A search fragment prepared once for many addresses: case-insensitive
+/// substring match, also through IDNA (so `Bücher` finds
+/// `x@xn--bcher-kva.example`). An empty fragment matches nothing.
+#[derive(Debug, Clone)]
+pub struct Fragment(Vec<String>);
+
+impl Fragment {
+    pub fn new(fragment: &str) -> Self {
+        let fragment = fragment.trim().to_lowercase();
+        if fragment.is_empty() {
+            return Self(Vec::new());
+        }
         let ascii = if fragment.contains('@') {
             normalize(&fragment)
         } else {
             idna::domain_to_ascii(&fragment).unwrap_or_default()
         };
-        !ascii.is_empty() && ascii != fragment && email.contains(&ascii)
+        let mut forms = vec![fragment.clone()];
+        if !ascii.is_empty() && ascii != fragment {
+            forms.push(ascii);
+        }
+        Self(forms)
     }
+
+    /// Whether the (already lower-cased) address contains the fragment.
+    pub fn matches_lowered(&self, lowered_email: &str) -> bool {
+        self.0.iter().any(|f| lowered_email.contains(f.as_str()))
+    }
+}
+
+/// [`Fragment::matches_lowered`] for a single address as stored.
+pub fn contains_fragment(email: &str, fragment: &str) -> bool {
+    Fragment::new(fragment).matches_lowered(&email.to_lowercase())
 }
 
 #[cfg(test)]

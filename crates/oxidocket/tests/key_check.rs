@@ -1,7 +1,7 @@
 //! The instance key is checked against the database before anything is read
 //! or written with it: a wrong but valid key must not "work" (and quietly
 //! store new data under a second key).
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::assert_is_empty)]
 
 mod common;
 

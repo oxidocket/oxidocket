@@ -1107,6 +1107,9 @@ async fn insert_user(
     .execute(&mut *conn)
     .await
     .map_err(crate::users::map_unique_violation)?;
+    if email.is_some() {
+        crate::users::directory::announce_email_change(&mut *conn).await?;
+    }
     Ok(())
 }
 
