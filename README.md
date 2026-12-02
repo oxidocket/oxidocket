@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="ui/public/logo.svg" alt="OxiDocket" width="420">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/oxidocket-wordmark-on-dark.svg">
+    <img src="docs/brand/oxidocket-wordmark-on-light.svg" alt="OxiDocket" width="420">
+  </picture>
 </p>
 
 <p align="center">

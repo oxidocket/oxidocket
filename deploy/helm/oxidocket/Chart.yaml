@@ -8,7 +8,7 @@ kubeVersion: ">=1.27.0-0"
 home: https://github.com/oxidocket/oxidocket
 sources:
   - https://github.com/oxidocket/oxidocket
-icon: https://raw.githubusercontent.com/oxidocket/oxidocket/main/ui/public/logo.svg
+icon: https://raw.githubusercontent.com/oxidocket/oxidocket/main/docs/brand/oxidocket-mark.svg
 keywords:
   - project-management
   - issue-tracker
