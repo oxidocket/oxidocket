@@ -707,6 +707,7 @@ async fn oql_scope_is_stored_and_evaluated_through_the_hook(pool: PgPool) {
         fn matching<'a>(
             &'a self,
             db: &'a PgPool,
+            _people: filter::People<'a>,
             _user: Uuid,
             project: Uuid,
             oql: &'a str,
@@ -2818,11 +2819,8 @@ async fn view_is_bounded_with_continuation_and_an_etag(pool: PgPool) {
         .assert_status(200);
     let e2 = current_etag(&app, &t.viewer, &path).await;
     assert_ne!(e1, e2, "status rename");
-    sqlx::query("UPDATE users SET display_name = 'Renamed' WHERE id = $1")
-        .bind(t.member.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_names(t.member.id, &t.member.username, "Renamed")
+        .await;
     assert_ne!(
         e2,
         current_etag(&app, &t.viewer, &path).await,

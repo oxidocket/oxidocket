@@ -129,7 +129,9 @@ async fn list_watchers(
     Path(issue_key): Path<String>,
 ) -> ApiResult<Json<Vec<UserRef>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
-    Ok(Json(watchers::list(&state.db, i.id).await?))
+    Ok(Json(
+        watchers::list(&state.db, &state.config.secret_key, i.id).await?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -172,7 +174,7 @@ async fn add_watcher(
     }
     let mut tx = state.db.begin().await?;
     watchers::add(&mut tx, &state.events, i.project.id, i.id, target).await?;
-    let list = watchers::list(&mut *tx, i.id).await?;
+    let list = watchers::list(&mut *tx, &state.config.secret_key, i.id).await?;
     tx.commit().await?;
     Ok(Json(list))
 }

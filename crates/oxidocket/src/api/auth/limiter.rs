@@ -2,8 +2,10 @@
 //!
 //! **Keys.** Attempts are keyed by account (`user:<uuid>`) whenever the
 //! identifier resolves to one, so a username and an email share one bucket.
-//! Unknown identifiers get `name:<identifier>` (for an email address `name:email:<blind index>`, never the address) and the same treatment, so the
-//! limiter's behaviour does not reveal whether an account exists.
+//! Unknown identifiers get `name:h1:<keyed digest of the identifier>` (never what was typed:
+//! a username or an address is personal data) and the same treatment, so the
+//! limiter's behaviour does not reveal whether an account exists. The `ip` column
+//! holds a keyed digest of the address bucket too (`h1:<hex>`), never the address.
 //!
 //! **Address buckets.** IPv4 clients are counted per address (/32). IPv6
 //! clients are counted per /64, the smallest block a single subscriber is
@@ -107,21 +109,46 @@ pub fn account_key(user_id: Uuid) -> String {
     format!("user:{user_id}")
 }
 
-/// Limiter key for an identifier that matches no account. An email address
-/// is personal data and must not land in `login_attempts` as typed, so
-/// email-shaped identifiers are keyed by their blind index instead (the
-/// same spelling-insensitive digest that finds the account).
-pub fn name_key(key: &SecretKey, identifier: &str) -> String {
-    let identifier = identifier.to_lowercase();
-    if identifier.contains('@') {
-        format!(
-            "name:email:{}",
-            hex::encode(email::blind_index(key, &identifier))
-        )
-    } else {
-        format!("name:{identifier}")
-    }
+/// Prefix of every digest stored in `login_attempts` (the hex MAC follows). A
+/// stored value without it was written by a release that kept plaintext.
+pub const HASHED: &str = "h1:";
+
+/// MAC contexts: each kind of value has its own, so a digest of an address is
+/// never a digest of a typed name.
+const NAME_CONTEXT: &str = "login_attempts.name.v1";
+const IP_CONTEXT: &str = "login_attempts.ip.v1";
+
+fn digest(key: &SecretKey, context: &str, value: &str) -> String {
+    format!(
+        "{HASHED}{}",
+        hex::encode(key.mac(context, value.as_bytes()))
+    )
 }
+
+/// Limiter key for an identifier that matches no account. What was typed (a
+/// username, an email address, anything) is personal data and must not land
+/// in `login_attempts`, so it is keyed by a keyed digest of its lower-cased
+/// form. Equal spellings share a bucket and nobody can read the name back.
+pub fn name_key(key: &SecretKey, identifier: &str) -> String {
+    // An address is folded the way the account lookup folds it (IDNA included).
+    let normalized = if identifier.contains('@') {
+        email::normalize(identifier)
+    } else {
+        identifier.trim().to_lowercase()
+    };
+    format!("name:{}", digest(key, NAME_CONTEXT, &normalized))
+}
+
+/// What the `ip` column holds for an address bucket (see [`ip_bucket`]): a
+/// keyed digest, never the address.
+pub fn ip_digest(key: &SecretKey, bucket: &str) -> String {
+    digest(key, IP_CONTEXT, bucket)
+}
+
+/// SQL: rows of `login_attempts` a release that kept plaintext wrote (an
+/// address, or a typed name, in the clear).
+pub const PLAINTEXT_ROWS: &str = "(ip IS NOT NULL AND ip NOT LIKE 'h1:%')
+     OR (key LIKE 'name:%' AND key NOT LIKE 'name:h1:%')";
 
 /// The address bucket an attempt is counted under: the IPv4 address itself,
 /// or the /64 network of an IPv6 address (IPv4-mapped IPv6 counts as IPv4).
@@ -170,13 +197,14 @@ pub fn delay_for(limits: &LoginLimits, failures: i64) -> Duration {
 /// threshold are delayed before this returns.
 pub async fn admit(
     db: &PgPool,
+    secret: &SecretKey,
     limits: &LoginLimits,
     kind: Kind,
     key: &str,
     ip: Option<&str>,
 ) -> ApiResult<Option<Attempt>> {
     let window = window_secs(limits);
-    let bucket = ip.map(ip_bucket);
+    let bucket = ip.map(|ip| ip_digest(secret, &ip_bucket(ip)));
     let ip = bucket.as_deref();
     let mut tx = db.begin().await?;
     // Always key first, then IP: a fixed order cannot deadlock.
@@ -414,17 +442,31 @@ mod tests {
     #[test]
     fn keys() {
         let k = SecretKey::from_bytes([5; 32]);
-        assert_eq!(name_key(&k, "Alice"), "name:alice");
+        let alice = name_key(&k, "Alice");
+        assert!(alice.starts_with("name:h1:"), "{alice}");
+        assert!(!alice.contains("lice"), "{alice}");
+        assert_eq!(alice, name_key(&k, "  alice "));
+        assert_ne!(alice, name_key(&k, "alice2"));
+        assert_ne!(alice, name_key(&SecretKey::from_bytes([6; 32]), "alice"));
         // An email address never appears in the key, whatever its spelling.
         let by_email = name_key(&k, "Ada@Example.COM");
-        assert!(by_email.starts_with("name:email:"), "{by_email}");
+        assert!(by_email.starts_with("name:h1:"), "{by_email}");
         assert!(!by_email.to_lowercase().contains("ada"));
         assert_eq!(by_email, name_key(&k, "ada@example.com"));
-        assert_ne!(
-            by_email,
-            name_key(&SecretKey::from_bytes([6; 32]), "ada@example.com")
+        assert_eq!(
+            name_key(&k, "x@bücher.example"),
+            name_key(&k, "X@xn--bcher-kva.example"),
+            "the same folding as the account lookup"
         );
         assert_eq!(account_key(Uuid::nil()), format!("user:{}", Uuid::nil()));
+        // The address column.
+        let ip = ip_digest(&k, "203.0.113.9");
+        assert!(ip.starts_with("h1:") && !ip.contains("203"), "{ip}");
+        assert_ne!(ip, ip_digest(&k, "203.0.113.10"));
+        assert_ne!(
+            ip,
+            ip_digest(&SecretKey::from_bytes([6; 32]), "203.0.113.9")
+        );
     }
 
     #[test]

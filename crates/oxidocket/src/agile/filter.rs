@@ -15,6 +15,7 @@ use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use crate::users::directory::People;
 use crate::{
     error::ApiResult,
     work::{FieldErrors, hooks::ProposedValues, issues::Priority},
@@ -175,6 +176,10 @@ pub struct OqlInfo {
     /// sprints...): they change without the issue changing, so no WIP check
     /// would see them change.
     pub related_fields: Vec<String>,
+    /// It names people (`assignee = alice`) or sorts by them. Names are
+    /// encrypted and read from a per-pod directory, which a check under the
+    /// project lock does not have.
+    pub names_people: bool,
 }
 
 impl OqlInfo {
@@ -185,6 +190,7 @@ impl OqlInfo {
             cost: 0,
             hard_wip_budget: u32::MAX,
             related_fields: Vec::new(),
+            names_people: false,
         }
     }
 
@@ -196,6 +202,8 @@ impl OqlInfo {
             Some(format!(
                 "this OQL uses `{field}`, whose values live outside the issue (adding a comment, a watcher or a sprint does not change the issue), so a hard WIP limit could not be checked when they change: remove the hard limits or the `{field}` condition"
             ))
+        } else if self.names_people {
+            Some("this OQL matches people by name (such as `assignee = alice` or `assignee ~ ali`), which a hard WIP limit cannot check when an issue changes: use ids, remove the hard limits or the name condition".to_owned())
         } else if self.cost > self.hard_wip_budget {
             Some(format!(
                 "boards with hard WIP limits allow OQL costing at most {} (this costs {}), because it is checked on every issue change: simplify it or remove the hard limits",
@@ -235,6 +243,7 @@ pub trait OqlEvaluator: Send + Sync {
     fn matching<'a>(
         &'a self,
         db: &'a PgPool,
+        people: People<'a>,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
@@ -301,6 +310,7 @@ pub struct Scope {
 /// Call it before taking locks: the evaluator uses its own connection.
 pub async fn oql_ids(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &super::boards::Board,
 ) -> ApiResult<(Option<Vec<Uuid>>, bool)> {
@@ -309,7 +319,10 @@ pub async fn oql_ids(
     };
     match oql_evaluator() {
         Some(e) => Ok((
-            Some(e.matching(db, user_id, board.project_id, oql).await?),
+            Some(
+                e.matching(db, people, user_id, board.project_id, oql)
+                    .await?,
+            ),
             true,
         )),
         None => Ok((None, false)),
@@ -349,10 +362,11 @@ impl Scope {
     /// applied. Evaluates OQL: call it before acquiring other connections.
     pub async fn of_board(
         db: &PgPool,
+        people: People<'_>,
         user_id: Uuid,
         board: &super::boards::Board,
     ) -> ApiResult<(Self, bool)> {
-        let (ids, applied) = oql_ids(db, user_id, board).await?;
+        let (ids, applied) = oql_ids(db, people, user_id, board).await?;
         Ok((Self::for_board(board, ids), applied))
     }
 }

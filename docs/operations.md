@@ -271,8 +271,14 @@ encryption is a good complement, not a substitute.
 **What is encrypted today:** email addresses (`users.email_ct`), the
 identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
 `NameID` is often an email address and an LDAP subject a distinguished name)
-and the staged export and import archives. Display names, usernames, IP
-addresses and user agents are planned.
+usernames, display names and avatar URLs (`users.username_ct`,
+`display_name_ct`, `avatar_url_ct`), the address and user agent of every session
+(`sessions.ip_ct`, `user_agent_ct`), the personal values in audit payloads and
+import results, and the staged export and import archives. Free text people
+write (descriptions, comments, filter queries) can still mention people; that is
+the separate "PI tokenisation" item. `src/pii.rs` classifies every text,
+jsonb, bytea and text-array column, and a test fails when a column is added
+without a class.
 
 - **Cipher.** XChaCha20-Poly1305 with a random 192-bit nonce per value. The
   associated data names the table, the column and the user id, so a value
@@ -333,6 +339,72 @@ addresses and user agents are planned.
   unreadable (the health check *Stored email addresses cannot be read* counts
   them, and users show no email until an administrator sets a new address with
   `PATCH /users/{id}`).
+
+### Names, sessions, the login limiter and the audit log
+
+- **Usernames** are sealed (`users.username_ct`, bound to the user id) and found
+  through a blind index (`username_bidx`, HMAC-SHA-256 of the lower-cased
+  name, its own key context). The unique index is on the blind index, so two
+  concurrent sign-ups of one name give exactly one account. Login, `/users/{name}`,
+  `@mentions`, OQL `assignee = alice` and the importer use the index.
+- **Display names and avatar URLs** are sealed per row and column. Anything that
+  matches a fragment of a name or orders by a name uses a per-pod **directory**
+  of decrypted `(id, username, display name, email)`: it serves `GET /users?q=`,
+  the `@` autocomplete, the user resolver, OQL name filters and sorting, and
+  the OQL editor's suggestions. It is rebuilt at most every 60 seconds and
+  dropped when a name or address changes anywhere in the cluster. Email
+  addresses are matched only for administrators. Above 250,000 users an
+  announcement drops the directory at most every 30 seconds (searches there can
+  be that much staler). A search or keystroke never reads or decrypts the
+  table: it scans the in-memory directory (about a millisecond at 50,000 users);
+  the scan that rebuilds it costs about 0.2 s and is shared by concurrent callers.
+- **Ordering.** Lists that sorted by `lower(username)` or `display_name` in SQL
+  now sort in the application (`GET /users`, project members, watchers, the
+  `@` autocomplete) or by a rank from the directory (`ORDER BY assignee`
+  in OQL, which joins `unnest(ids, ranks)`). The order is the byte order of the
+  text, the order of the `C` collation: an instance on a database with another
+  collation (for example `en_US.UTF-8` on glibc, which ignores case at first
+  pass) sees names ordered slightly differently than before. A cursor of
+  `ORDER BY assignee` holds a rank, so a rename between two pages can repeat or
+  skip an issue.
+- **Sessions** keep the address and user agent sealed, bound to the session id
+  (`ip_ct`, `user_agent_ct`); the session list and the administrator view
+  decrypt them. The **login limiter** stores only keyed digests (`h1:<hex>`)
+  of the typed identifier and of the client address bucket, never the text.
+- **Audit entries** record user ids, not names. Values kept for a security
+  review (a sign-in's address and user agent, a rename's old and new display
+  name, the usernames of accounts an import created) are sealed inside the
+  payload (`{"sealed": ...}`, bound to the entry's `entry` id) and shown
+  decrypted to administrators reading the log. **Issue history** stores an
+  assignee by id and looks the name up when read. **Jobs** carry ids, and an
+  import's stored result seals the usernames it lists.
+- **Logs** never contain names, addresses or user agents at info level or above.
+
+#### Upgrading to this release (names and sessions)
+
+Migrations `0109` (users) and `0002` (sessions) only add columns; the Rust step
+after them seals what exists. Rolling deploys keep working because the
+plaintext `username`, `display_name` (both `NOT NULL`) and `avatar_url` columns
+stay for one release: sealed rows hold a placeholder (the user's id, and
+`(encrypted)`), which older pods show instead of a name. There is **no CHECK
+guard** for these columns, because it would make older pods' sign-ups and
+logins fail. Instead the step runs again at every start and **every minute**
+from the housekeeping: it seals whatever an older pod wrote (a new user, a
+rename, a session's address) and replaces it with the placeholder, redacts audit
+entries and history rows, and deletes limiter rows in the clear. During the
+rollout:
+
+- users created by an older pod cannot sign in on new pods until the next
+  housekeeping run (at most a minute);
+- on older pods, names show as placeholders and **login by username fails**
+  once the new release has sealed the names (sessions keep working); finish
+  the rollout promptly;
+- a username that an older pod let two accounts claim (differing only by case
+  from a sealed one) cannot be indexed: `oxidocket migrate` stops with the user
+  ids, and the housekeeping logs it and skips them; rename one account.
+
+The **next release** drops `users.username`, `display_name`, `avatar_url`,
+`email`, `external_id` and the old unique indexes (`users_username_key`).
 
 ### Upgrading to the encrypted release
 

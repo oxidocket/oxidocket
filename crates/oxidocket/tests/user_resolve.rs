@@ -27,18 +27,13 @@ fn viewer(user: &TestUser, is_admin: bool) -> AuthUser {
 fn dir(app: &TestApp) -> Directory<'_> {
     Directory {
         db: app.db(),
-        emails: &app.state.emails,
+        directory: &app.state.directory,
         key: &app.state.config.secret_key,
     }
 }
 
 async fn name(app: &TestApp, u: &TestUser, display: &str) {
-    sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
-        .bind(u.id)
-        .bind(display)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_names(u.id, &u.username, display).await;
 }
 
 fn message(err: &ApiError, field: &str) -> String {
@@ -315,12 +310,7 @@ async fn two_identifier_matches_are_ambiguous(pool: PgPool) {
     let (alice, _a, bob, root) = people(&app).await;
     let me = viewer(&bob, false);
     // Straight into the table: the username rules would refuse this.
-    sqlx::query("UPDATE users SET username = $2 WHERE id = $1")
-        .bind(bob.id)
-        .bind(alice.id.to_string())
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_username(bob.id, &alice.id.to_string()).await;
     // A third user whose display name is that same text: a weaker match.
     name(&app, &root, &alice.id.to_string()).await;
     let err = dir(&app)

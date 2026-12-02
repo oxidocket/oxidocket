@@ -48,6 +48,7 @@ async fn list_projects(
     let after: Option<String> = page.after()?;
     let rows = projects::list(
         &state.db,
+        &state.config.secret_key,
         Viewer::from(&user),
         filter.archived,
         after.as_deref(),
@@ -72,7 +73,14 @@ async fn create_project(
         body.visibility = Some(crate::admin::settings::default_project_visibility(&state).await?);
     }
     let mut tx = state.db.begin().await?;
-    let project = projects::create(&mut tx, &state.events, Viewer::from(&user), body).await?;
+    let project = projects::create(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        Viewer::from(&user),
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
@@ -90,7 +98,13 @@ async fn get_project(
 ) -> ApiResult<Json<Project>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     Ok(Json(
-        projects::get(&state.db, Viewer::from(&user), p.id).await?,
+        projects::get(
+            &state.db,
+            &state.config.secret_key,
+            Viewer::from(&user),
+            p.id,
+        )
+        .await?,
     ))
 }
 
@@ -109,7 +123,15 @@ async fn update_project(
 ) -> ApiResult<Json<Project>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    let project = projects::update(&mut tx, &state.events, Viewer::from(&user), p.id, body).await?;
+    let project = projects::update(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        Viewer::from(&user),
+        p.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(project))
 }
@@ -128,7 +150,14 @@ async fn archive_project(
 ) -> ApiResult<StatusCode> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    projects::archive(&mut tx, &state.events, Viewer::from(&user), p.id).await?;
+    projects::archive(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        Viewer::from(&user),
+        p.id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -145,7 +174,9 @@ async fn list_members(
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Member>>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
-    Ok(Json(members::list(&state.db, p.id).await?))
+    Ok(Json(
+        members::list(&state.db, &state.config.secret_key, p.id).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -179,6 +210,7 @@ async fn add_member(
     let m = members::add(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         p.id,
         body.user_id,
@@ -204,7 +236,16 @@ async fn update_member(
 ) -> ApiResult<Json<Member>> {
     let p = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
-    let m = members::change_role(&mut tx, &state.events, user.id, p.id, user_id, body.role).await?;
+    let m = members::change_role(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        user.id,
+        p.id,
+        user_id,
+        body.role,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(m))
 }
@@ -227,7 +268,15 @@ async fn remove_member(
     };
     let p = access::project(&state.db, &user, &key, min).await?;
     let mut tx = state.db.begin().await?;
-    members::remove(&mut tx, &state.events, user.id, p.id, user_id).await?;
+    members::remove(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        user.id,
+        p.id,
+        user_id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

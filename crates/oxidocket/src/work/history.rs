@@ -4,12 +4,16 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{issues::Issue, projects::Viewer};
-use crate::{error::ApiResult, users::UserRef};
+use crate::{
+    crypto::SecretKey,
+    error::ApiResult,
+    users::{self, UserRef},
+};
 
 /// Issue fields whose changes are recorded (JSON names of [`Issue`]).
 pub const TRACKED_FIELDS: [&str; 10] = [
@@ -24,6 +28,20 @@ pub const TRACKED_FIELDS: [&str; 10] = [
     "estimate",
     "parent",
 ];
+
+/// What is stored of a field's value: a person by id only. Imports use it
+/// too, so an archive cannot put a name into the database through history.
+pub fn recorded(field: &str, value: &Value) -> Value {
+    if field == PERSON_FIELD {
+        return value
+            .get("id")
+            .map_or(Value::Null, |id| serde_json::json!({ "id": id }));
+    }
+    value.clone()
+}
+
+/// The tracked field whose values are people.
+const PERSON_FIELD: &str = "assignee";
 
 pub async fn record(
     conn: &mut PgConnection,
@@ -50,8 +68,11 @@ pub async fn record(
 }
 
 /// Record every tracked field that differs between two snapshots of an issue.
-/// References (type, status, assignee, parent) are stored as their embedded
-/// objects, so history keeps the names as they were at the time.
+/// References (type, status, parent) are stored as their embedded objects, so
+/// history keeps their names as they were at the time. A person (the assignee)
+/// is stored by id only: names are personal data and are encrypted, so the
+/// feed looks them up when it is read ([`activity`]), which also shows a
+/// rename.
 pub async fn record_changes(
     conn: &mut PgConnection,
     actor: Uuid,
@@ -67,7 +88,15 @@ pub async fn record_changes(
         .filter(|f| b[f] != a[f])
         .collect();
     for field in &changed {
-        record(conn, actor, after.id, field, &b[field], &a[field]).await?;
+        record(
+            conn,
+            actor,
+            after.id,
+            field,
+            &recorded(field, &b[field]),
+            &recorded(field, &a[field]),
+        )
+        .await?;
     }
     Ok(changed)
 }
@@ -110,9 +139,9 @@ struct Row {
     id: String,
     at: DateTime<Utc>,
     actor_id: Option<Uuid>,
-    actor_username: Option<String>,
-    actor_display_name: Option<String>,
-    actor_avatar_url: Option<String>,
+    actor_username_ct: Option<Vec<u8>>,
+    actor_display_name_ct: Option<Vec<u8>>,
+    actor_avatar_url_ct: Option<Vec<u8>>,
     field: Option<String>,
     old_value: Option<Value>,
     new_value: Option<Value>,
@@ -122,8 +151,9 @@ struct Row {
 
 /// Activity in time order, after the `(at, id)` cursor, at most `limit + 1`
 /// rows. Link changes to issues `viewer` cannot see are left out.
-pub async fn activity<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn activity(
+    db: &PgPool,
+    key: &SecretKey,
     viewer: Viewer,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, String)>,
@@ -133,15 +163,15 @@ pub async fn activity<'e>(
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT * FROM (
          SELECT 'created' AS kind, lpad('0', 20, '0') AS id, i.created_at AS at,
-                i.reporter_id AS actor_id, u.username AS actor_username,
-                u.display_name AS actor_display_name, u.avatar_url AS actor_avatar_url,
+                i.reporter_id AS actor_id, u.username_ct AS actor_username_ct,
+                u.display_name_ct AS actor_display_name_ct, u.avatar_url_ct AS actor_avatar_url_ct,
                 NULL::text AS field, NULL::jsonb AS old_value, NULL::jsonb AS new_value,
                 NULL::text AS body, NULL::timestamptz AS updated_at
            FROM issues i LEFT JOIN users u ON u.id = i.reporter_id
           WHERE i.id = $1
       UNION ALL
          SELECT 'change', lpad(h.id::text, 20, '0'), h.at, h.actor_id,
-                u.username, u.display_name, u.avatar_url,
+                u.username_ct, u.display_name_ct, u.avatar_url_ct,
                 h.field, h.old_value, h.new_value, NULL, NULL
            FROM issue_history h LEFT JOIN users u ON u.id = h.actor_id
           WHERE h.issue_id = $1
@@ -153,7 +183,7 @@ pub async fn activity<'e>(
                     AND project_role_of($5, o.project_id) IS NOT NULL))
       UNION ALL
          SELECT 'comment', c.id::text, c.created_at, c.author_id,
-                u.username, u.display_name, u.avatar_url,
+                u.username_ct, u.display_name_ct, u.avatar_url_ct,
                 NULL, NULL, NULL, c.body, c.updated_at
            FROM comments c LEFT JOIN users u ON u.id = c.author_id
           WHERE c.issue_id = $1
@@ -169,15 +199,37 @@ pub async fn activity<'e>(
     .bind(viewer.user_id)
     .fetch_all(db)
     .await?;
+    // People are recorded by id: show them as they are now.
+    let person_ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.field.as_deref() == Some(PERSON_FIELD))
+        .flat_map(|r| [&r.old_value, &r.new_value])
+        .filter_map(|v| v.as_ref()?.get("id")?.as_str()?.parse().ok())
+        .collect();
+    let people = users::refs_by_ids(db, key, &person_ids).await?;
     Ok(rows
         .into_iter()
+        .map(|mut r| {
+            if r.field.as_deref() == Some(PERSON_FIELD) {
+                for v in [&mut r.old_value, &mut r.new_value] {
+                    let id = v
+                        .as_ref()
+                        .and_then(|v| v.get("id")?.as_str()?.parse::<Uuid>().ok());
+                    if let Some(person) = id.and_then(|id| people.get(&id)) {
+                        *v = serde_json::to_value(person).ok();
+                    }
+                }
+            }
+            r
+        })
         .map(|r| Activity {
             kind: r.kind,
-            actor: super::user_ref(
+            actor: users::user_ref(
+                key,
                 r.actor_id,
-                r.actor_username,
-                r.actor_display_name,
-                r.actor_avatar_url,
+                r.actor_username_ct,
+                r.actor_display_name_ct,
+                r.actor_avatar_url_ct,
             ),
             edited_at: r
                 .updated_at

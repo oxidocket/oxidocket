@@ -16,8 +16,9 @@ use crate::{
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::UserRef,
+    users::{self, UserRef},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
@@ -105,13 +106,13 @@ struct Row {
     status_color: String,
     priority: Priority,
     assignee_id: Option<Uuid>,
-    assignee_username: Option<String>,
-    assignee_display_name: Option<String>,
-    assignee_avatar_url: Option<String>,
+    assignee_username_ct: Option<Vec<u8>>,
+    assignee_display_name_ct: Option<Vec<u8>>,
+    assignee_avatar_url_ct: Option<Vec<u8>>,
     reporter_id: Option<Uuid>,
-    reporter_username: Option<String>,
-    reporter_display_name: Option<String>,
-    reporter_avatar_url: Option<String>,
+    reporter_username_ct: Option<Vec<u8>>,
+    reporter_display_name_ct: Option<Vec<u8>>,
+    reporter_avatar_url_ct: Option<Vec<u8>>,
     labels: Vec<String>,
     due_date: Option<NaiveDate>,
     estimate: Option<f64>,
@@ -124,8 +125,9 @@ struct Row {
     resolved_at: Option<DateTime<Utc>>,
 }
 
-impl From<Row> for Issue {
-    fn from(r: Row) -> Self {
+impl Row {
+    fn into_issue(self, secret: &SecretKey) -> Issue {
+        let r = self;
         let key = format!("{}-{}", r.project_key, r.number);
         let parent = match (r.parent_id, r.parent_number, r.parent_summary) {
             (Some(id), Some(n), Some(summary)) => Some(IssueRef {
@@ -135,7 +137,7 @@ impl From<Row> for Issue {
             }),
             _ => None,
         };
-        Self {
+        Issue {
             id: r.id,
             key,
             project_id: r.project_id,
@@ -156,17 +158,19 @@ impl From<Row> for Issue {
                 color: r.status_color,
             },
             priority: r.priority,
-            assignee: super::user_ref(
+            assignee: users::user_ref(
+                secret,
                 r.assignee_id,
-                r.assignee_username,
-                r.assignee_display_name,
-                r.assignee_avatar_url,
+                r.assignee_username_ct,
+                r.assignee_display_name_ct,
+                r.assignee_avatar_url_ct,
             ),
-            reporter: super::user_ref(
+            reporter: users::user_ref(
+                secret,
                 r.reporter_id,
-                r.reporter_username,
-                r.reporter_display_name,
-                r.reporter_avatar_url,
+                r.reporter_username_ct,
+                r.reporter_display_name_ct,
+                r.reporter_avatar_url_ct,
             ),
             labels: r.labels,
             due_date: r.due_date,
@@ -187,10 +191,8 @@ macro_rules! select {
                     t.id AS type_id, t.name AS type_name, t.icon AS type_icon, t.color AS type_color,
                     s.id AS status_id, s.name AS status_name, s.category AS status_category,
                     s.color AS status_color, i.priority,
-                    a.id AS assignee_id, a.username AS assignee_username,
-                    a.display_name AS assignee_display_name, a.avatar_url AS assignee_avatar_url,
-                    r.id AS reporter_id, r.username AS reporter_username,
-                    r.display_name AS reporter_display_name, r.avatar_url AS reporter_avatar_url,
+                    ", crate::user_ref_columns!("a", "assignee"), ",
+                    ", crate::user_ref_columns!("r", "reporter"), ",
                     i.labels, i.due_date, i.estimate,
                     i.parent_id, pi.number AS parent_number, pi.summary AS parent_summary,
                     i.rank::text AS rank, i.created_at, i.updated_at, i.resolved_at
@@ -206,37 +208,43 @@ macro_rules! select {
     };
 }
 
-pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> ApiResult<Issue> {
+pub async fn get<'e>(db: impl PgExecutor<'e>, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
     let row: Row = sqlx::query_as(select!("WHERE i.id = $1"))
         .bind(id)
         .fetch_optional(db)
         .await?
         .ok_or_else(|| ApiError::not_found("issue"))?;
-    Ok(row.into())
+    Ok(row.into_issue(key))
 }
 
 /// The issues with these ids, in the order given (missing ids are skipped).
 /// No permission check: callers pass ids they have already authorized.
-pub async fn get_many<'e>(db: impl PgExecutor<'e>, ids: &[Uuid]) -> ApiResult<Vec<Issue>> {
+pub async fn get_many<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    ids: &[Uuid],
+) -> ApiResult<Vec<Issue>> {
     let rows: Vec<Row> = sqlx::query_as(select!("WHERE i.id = ANY($1)"))
         .bind(ids)
         .fetch_all(db)
         .await?;
-    let mut by_id: std::collections::HashMap<Uuid, Issue> =
-        rows.into_iter().map(|r| (r.id, r.into())).collect();
+    let mut by_id: std::collections::HashMap<Uuid, Issue> = rows
+        .into_iter()
+        .map(|r| (r.id, r.into_issue(key)))
+        .collect();
     Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
 /// Lock the bare issue row, then read it. (Locking through the joined SELECT
 /// would make Postgres re-evaluate the joins after waiting for a concurrent
 /// change of status, type or parent, and report a spurious "not found".)
-async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Issue> {
+async fn get_for_update(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
     sqlx::query("SELECT 1 FROM issues WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("issue"))?;
-    get(&mut *conn, id).await
+    get(&mut *conn, key, id).await
 }
 
 /// Foreign-key violations on issue writes (e.g. a status deleted concurrently)
@@ -584,6 +592,7 @@ async fn status_or_default(
 pub async fn create(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     new: NewIssue,
@@ -679,8 +688,8 @@ pub async fn create(
     if let Some(assignee) = new.assignee_id {
         watchers::add_silently(conn, id, assignee).await?;
     }
-    let issue = get(&mut *conn, id).await?;
-    crate::notifications::issue_created(conn, actor, &issue).await?;
+    let issue = get(&mut *conn, key, id).await?;
+    crate::notifications::issue_created(conn, key, actor, &issue).await?;
     let data = json!({ "id": id, "key": issue.key, "actor_id": actor });
     publish_issue(conn, events, project_id, id, "issue.created", data).await?;
     Ok(issue)
@@ -931,12 +940,13 @@ async fn resolve_placement(
 pub async fn update(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     issue_id: Uuid,
     changes: IssueChanges,
     enforce: Enforce,
 ) -> ApiResult<Issue> {
-    let (after, fields) = apply(conn, events, actor, issue_id, changes, enforce).await?;
+    let (after, fields) = apply(conn, events, key, actor, issue_id, changes, enforce).await?;
     if !fields.is_empty() {
         let data = updated_data(&after, &fields, actor);
         publish_issue(
@@ -968,6 +978,7 @@ pub fn updated_data(after: &Issue, fields: &[&str], actor: Uuid) -> Value {
 pub async fn apply(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     issue_id: Uuid,
     changes: IssueChanges,
@@ -989,7 +1000,7 @@ pub async fn apply(
     if hierarchy || guarded {
         lock_project(conn, project_id).await?;
     }
-    let before = get_for_update(conn, issue_id).await?;
+    let before = get_for_update(conn, key, issue_id).await?;
     if changes
         .expected_updated_at
         .is_some_and(|seen| seen != before.updated_at)
@@ -1060,7 +1071,7 @@ pub async fn apply(
         hooks::check_written(conn, ctx, pending).await?;
     }
 
-    let after = get(&mut *conn, issue_id).await?;
+    let after = get(&mut *conn, key, issue_id).await?;
     let mut fields = history::record_changes(conn, actor, &before, &after).await?;
     if after.rank != before.rank {
         fields.push("rank"); // ordering is not history, but clients need to know
@@ -1068,7 +1079,7 @@ pub async fn apply(
     if let Some(a) = v.assignee_id.filter(|_| fields.contains(&"assignee")) {
         watchers::add_silently(conn, issue_id, a).await?;
     }
-    crate::notifications::issue_changed(conn, actor, &before, &after, &fields).await?;
+    crate::notifications::issue_changed(conn, key, actor, &before, &after, &fields).await?;
     Ok((after, fields))
 }
 
@@ -1076,6 +1087,7 @@ pub async fn apply(
 pub async fn bulk_update(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     issue_ids: &[Uuid],
@@ -1097,7 +1109,7 @@ pub async fn bulk_update(
     lock_project(conn, project_id).await?;
     let mut out = Vec::with_capacity(issue_ids.len());
     for id in issue_ids {
-        let current = get(&mut *conn, *id).await?;
+        let current = get(&mut *conn, secret, *id).await?;
         if current.project_id != project_id {
             return Err(ApiError::invalid(
                 "issues",
@@ -1108,6 +1120,7 @@ pub async fn bulk_update(
         let updated = update(
             conn,
             events,
+            secret,
             actor,
             *id,
             changes.clone(),
@@ -1320,13 +1333,14 @@ async fn place(
 pub async fn rank(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     issue_id: Uuid,
     placement: Placement,
 ) -> ApiResult<Issue> {
-    let project_id = get(&mut *conn, issue_id).await?.project_id;
+    let project_id = get(&mut *conn, key, issue_id).await?.project_id;
     lock_project(conn, project_id).await?;
     let new_rank = place(conn, events, project_id, issue_id, placement).await?;
-    let after = get(&mut *conn, issue_id).await?;
+    let after = get(&mut *conn, key, issue_id).await?;
     let data = json!({ "id": issue_id, "key": after.key, "rank": new_rank });
     publish_issue(conn, events, project_id, issue_id, "issue.ranked", data).await?;
     Ok(after)
@@ -1337,10 +1351,11 @@ pub async fn rank(
 pub async fn delete(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     issue_id: Uuid,
 ) -> ApiResult<()> {
-    let issue = get_for_update(conn, issue_id).await?;
+    let issue = get_for_update(conn, key, issue_id).await?;
     sqlx::query("DELETE FROM issues WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)
@@ -1442,8 +1457,10 @@ pub(crate) fn like_pattern(q: &str) -> String {
 }
 
 /// Issues of a project matching `filter`, at most `limit + 1` (for paging).
+#[allow(clippy::too_many_arguments)]
 pub async fn list<'e>(
     db: impl PgExecutor<'e>,
+    key: &SecretKey,
     project_id: Uuid,
     project_key: &str,
     filter: &ListFilter,
@@ -1525,7 +1542,7 @@ pub async fn list<'e>(
         .bind(i64::from(limit) + 1)
         .fetch_all(db)
         .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    Ok(rows.into_iter().map(|r| r.into_issue(key)).collect())
 }
 
 #[cfg(test)]

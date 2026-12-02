@@ -128,6 +128,19 @@ docs/                    this file, API and admin guides
 | 0800–0899 | administration: settings, notifications, webhooks       |
 | 0900–0999 | attachments, custom fields, misc                        |
 
+**Personal data**: anything that identifies a person (username, display name,
+avatar URL, email address, SSO identity, a session's address and user agent)
+is sealed by the application before it is written (`users::sealed`, bound to
+its row) and found through a blind index where it must be (`users::name`,
+`users::email`). Never add a plaintext column for it, never `lower()` or
+`ILIKE` such a value in SQL, and never log it. Read a person as a `UserRef`
+through `users::user_ref` (select the `*_ct` columns with `user_ref_columns!`;
+the key comes from `state.config.secret_key`); match or order by name through
+the per-pod directory (`state.people()`, `users::directory`); record people in
+audit entries, jobs and history by id, or seal the value (`audit::seal_fields`,
+`sealed_json`). Every text/jsonb/bytea column is classified in `src/pii.rs`, and
+a test fails for an unclassified one.
+
 **Realtime**: publish an `Event { topic, kind, data }` with
 `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
 `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the

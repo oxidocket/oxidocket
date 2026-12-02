@@ -49,19 +49,19 @@ async fn a_build_blocked_by_an_open_writer_gives_up_and_the_next_start_finishes_
         .unwrap();
     assert_eq!(timeout, "0");
 
-    // Once the writer is gone, the next start leaves two valid indexes (the
+    // Once the writer is gone, the next start leaves four valid indexes (the
     // cancelled build's invalid leftover is dropped and built again).
     tx.rollback().await.unwrap();
     ensure_audit_indexes(&mut conn).await.unwrap();
-    assert_eq!(valid_indexes(&pool).await, 2);
-    assert_eq!(all_indexes(&pool).await, 2);
+    assert_eq!(valid_indexes(&pool).await, 4);
+    assert_eq!(all_indexes(&pool).await, 4);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_invalid_index_is_rebuilt(pool: PgPool) {
     let mut conn = pool.acquire().await.unwrap();
     ensure_audit_indexes(&mut conn).await.unwrap();
-    assert_eq!(valid_indexes(&pool).await, 2);
+    assert_eq!(valid_indexes(&pool).await, 4);
     // What an interrupted CREATE INDEX CONCURRENTLY leaves behind.
     sqlx::query(
         "UPDATE pg_index SET indisvalid = false
@@ -70,9 +70,9 @@ async fn an_invalid_index_is_rebuilt(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(valid_indexes(&pool).await, 1);
+    assert_eq!(valid_indexes(&pool).await, 3);
     ensure_audit_indexes(&mut conn).await.unwrap();
-    assert_eq!(valid_indexes(&pool).await, 2);
+    assert_eq!(valid_indexes(&pool).await, 4);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -95,5 +95,5 @@ async fn only_one_pod_builds_the_indexes_at_a_time(pool: PgPool) {
     .await
     .unwrap();
     ensure_audit_indexes(&mut conn).await.unwrap();
-    assert_eq!(valid_indexes(&pool).await, 2);
+    assert_eq!(valid_indexes(&pool).await, 4);
 }

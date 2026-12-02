@@ -312,11 +312,7 @@ async fn ipv6_clients_are_limited_per_64(pool: PgPool) {
         .await
         .assert_status(200);
     // Sessions still record the client's real address.
-    let ip: Option<String> =
-        sqlx::query_scalar("SELECT ip FROM sessions ORDER BY created_at DESC LIMIT 1")
-            .fetch_one(app.db())
-            .await
-            .unwrap();
+    let ip = app.latest_session_ip().await;
     assert_eq!(ip.as_deref(), Some("2001:db8:0:1::1"));
 }
 
@@ -439,11 +435,7 @@ async fn login_is_rate_limited_per_client_ip(pool: PgPool) {
     login_from(&app, "10.0.0.1, 10.0.0.2", "alice", PASSWORD)
         .await
         .assert_status(200);
-    let ip: Option<String> =
-        sqlx::query_scalar("SELECT ip FROM sessions ORDER BY created_at DESC LIMIT 1")
-            .fetch_one(app.db())
-            .await
-            .unwrap();
+    let ip = app.latest_session_ip().await;
     assert_eq!(ip.as_deref(), Some("10.0.0.2"));
 }
 
@@ -1202,7 +1194,8 @@ async fn users_directory_searches_paginates_and_protects_emails(pool: PgPool) {
         app.user(name).await;
     }
     let gone = app.user("zed").await;
-    sqlx::query("UPDATE users SET is_active = false, display_name = 'Gone Person' WHERE id = $1")
+    app.set_names(gone.id, "zed", "Gone Person").await;
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
         .bind(gone.id)
         .execute(app.db())
         .await
@@ -1640,18 +1633,22 @@ async fn user_refs_resolve_in_batches(pool: PgPool) {
     let app = TestApp::new(pool);
     let alice = app.user("alice").await;
     let bob = app.user("bob").await;
-    let refs = oxidocket::users::refs_by_ids(app.db(), &[alice.id, bob.id, uuid::Uuid::nil()])
-        .await
-        .unwrap();
+    let refs = oxidocket::users::refs_by_ids(
+        app.db(),
+        &app.state.config.secret_key,
+        &[alice.id, bob.id, uuid::Uuid::nil()],
+    )
+    .await
+    .unwrap();
     assert_eq!(refs.len(), 2);
     assert_eq!(refs[&bob.id].display_name, "BOB");
-    let one = oxidocket::users::get_ref(app.db(), Some(alice.id))
+    let one = oxidocket::users::get_ref(app.db(), &app.state.config.secret_key, Some(alice.id))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(one.username, "alice");
     assert!(
-        oxidocket::users::get_ref(app.db(), None)
+        oxidocket::users::get_ref(app.db(), &app.state.config.secret_key, None)
             .await
             .unwrap()
             .is_none()

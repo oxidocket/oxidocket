@@ -591,8 +591,9 @@ async fn session_ttl_and_default_theme_apply_live(pool: PgPool) {
     login(&app, "alice").await.assert_status(200);
     let secs: f64 = sqlx::query_scalar(
         "SELECT EXTRACT(EPOCH FROM s.expires_at - s.created_at)::float8
-           FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.username = 'alice'",
+           FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.username_bidx = $1",
     )
+    .bind(oxidocket::users::name::username_index(&app.state.config.secret_key, "alice").as_slice())
     .fetch_one(app.db())
     .await
     .unwrap();
@@ -2133,8 +2134,9 @@ async fn user_list_filters_by_role_and_source_and_counts(pool: PgPool) {
     let alice = app.user("alice").await;
     app.user("bob").await;
     sqlx::query(
-        "UPDATE users SET auth_source = 'ldap', password_hash = NULL WHERE username = 'bob'",
+        "UPDATE users SET auth_source = 'ldap', password_hash = NULL WHERE username_bidx = $1",
     )
+    .bind(oxidocket::users::name::username_index(&app.state.config.secret_key, "bob").as_slice())
     .execute(app.db())
     .await
     .unwrap();

@@ -28,7 +28,6 @@ use crate::{
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
-    work::issues::like_pattern,
 };
 
 pub use crate::users::resolve::MAX_QUERY;
@@ -52,28 +51,25 @@ pub struct UserSearch {
 
 const AUTH_SOURCES: [&str; 4] = ["local", "ldap", "saml", "oidc"];
 
-/// Filters shared by the list and its count ($1..$10). Static SQL. `$10` holds
-/// the ids whose (encrypted) email matches the search, found in the
-/// application (`users::directory`); it is empty unless the caller is an
-/// administrator.
+/// Filters shared by the list and its count ($1..$8). Static SQL. `$1` holds the
+/// ids whose username, display name or (for administrators) email address
+/// matches the search, found in the application (`users::directory`), or NULL
+/// when there is no search.
 fn user_filter() -> String {
     format!(
-        "($1::text IS NULL
-             OR username ILIKE $1 OR display_name ILIKE $1
-             OR ($2 AND id = ANY($10)))
-        AND ($3::boolean IS NULL OR is_active = $3)
-        AND ($4::boolean IS NULL OR is_admin = $4)
-        AND ($5::text IS NULL OR auth_source = $5)
-        AND ($6::boolean IS NULL OR $6 = {})",
-        limiter::locked_condition("users.id", "$7", "$8", "$9")
+        "($1::uuid[] IS NULL OR users.id = ANY($1))
+        AND ($2::boolean IS NULL OR is_active = $2)
+        AND ($3::boolean IS NULL OR is_admin = $3)
+        AND ($4::text IS NULL OR auth_source = $4)
+        AND ($5::boolean IS NULL OR $5 = {})",
+        limiter::locked_condition("users.id", "$6", "$7", "$8")
     )
 }
 
-/// Bind the ten [`user_filter`] parameters.
+/// Bind the eight [`user_filter`] parameters.
 macro_rules! bind_filter {
     ($q:expr, $f:expr) => {
-        $q.bind(&$f.pattern)
-            .bind($f.admin)
+        $q.bind(&$f.matches)
             .bind($f.is_active)
             .bind($f.is_admin)
             .bind(&$f.auth_source)
@@ -81,13 +77,11 @@ macro_rules! bind_filter {
             .bind($f.window)
             .bind($f.per_user)
             .bind($f.per_account)
-            .bind(&$f.email_ids)
     };
 }
 
 struct FilterArgs {
-    pattern: Option<String>,
-    admin: bool,
+    matches: Option<Vec<Uuid>>,
     is_active: Option<bool>,
     is_admin: Option<bool>,
     auth_source: Option<String>,
@@ -95,7 +89,6 @@ struct FilterArgs {
     window: i64,
     per_user: i64,
     per_account: i64,
-    email_ids: Vec<Uuid>,
 }
 
 /// One user with the administrator extras (for create/update responses).
@@ -130,6 +123,7 @@ async fn with_admin_extras(
     params(UserSearch, PageParams),
     responses((status = 200, body = CountedPage<User>), (status = 401, body = Problem), (status = 403, body = Problem, description = "Admin-only filter used by a non-administrator"), (status = 422, body = Problem))
 )]
+#[allow(clippy::too_many_lines)]
 async fn list_users(
     State(state): State<AppState>,
     user: AuthUser,
@@ -166,21 +160,24 @@ async fn list_users(
     if after.as_ref().is_some_and(|(name, _)| users::has_nul(name)) {
         return Err(ApiError::invalid("cursor", "malformed cursor"));
     }
-    // Emails are encrypted, so `q` is matched against them in the application
-    // (administrators only: a match on an address is itself information).
-    let email_ids = match q.as_deref() {
-        Some(q) if user.is_admin => {
-            state
-                .emails
-                .ids_matching(&state.db, &state.config.secret_key, q)
-                .await?
+    // Names and addresses are encrypted, so `q` is matched in the application
+    // (`users::directory`), which also gives the order: the database filters,
+    // pages and counts the ids it is handed. An address match is itself
+    // information, so only administrators match on addresses.
+    let snapshot = state
+        .directory
+        .snapshot(&state.db, &state.config.secret_key)
+        .await?;
+    let matches = q.as_deref().map(|q| {
+        let mut ids = snapshot.ids_matching_names(q);
+        if user.is_admin {
+            ids.extend(snapshot.ids_matching_email(q));
         }
-        _ => Vec::new(),
-    };
+        ids
+    });
     let limits = state.config.login_limits;
     let f = FilterArgs {
-        pattern: q.as_deref().map(like_pattern),
-        admin: user.is_admin,
+        matches,
         is_active: search.is_active,
         is_admin: search.is_admin,
         auth_source,
@@ -188,39 +185,61 @@ async fn list_users(
         window: limiter::window_secs(&limits),
         per_user: i64::from(limits.per_user),
         per_account: i64::from(limits.per_account),
-        email_ids,
     };
     let filter = user_filter();
-    let rows: Vec<User> = bind_filter!(
+    let everyone = snapshot.ids_by_username();
+    let position = after
+        .as_ref()
+        .map_or(0, |(name, id)| snapshot.position_after_username(name, *id));
+    let rest = &everyone[position.min(everyone.len())..];
+    // Nothing to filter in SQL: only this page's ids go to the database.
+    let unfiltered = f.matches.is_none()
+        && f.is_active.is_none()
+        && f.is_admin.is_none()
+        && f.auth_source.is_none()
+        && f.locked.is_none();
+    let wanted = usize::try_from(page.limit()).unwrap_or(usize::MAX) + 1;
+    let candidates = if unfiltered {
+        &rest[..wanted.min(rest.len())]
+    } else {
+        rest
+    };
+    let rows: Vec<users::UserRow> = bind_filter!(
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {} FROM users
+            "SELECT {} FROM users JOIN unnest($9::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = users.id
               WHERE {filter}
-                AND ($11::text IS NULL OR (lower(username), id) > ($11, $12))
-              ORDER BY lower(username), id
-              LIMIT $13",
-            user_columns!()
+              ORDER BY o.ord
+              LIMIT $10",
+            user_columns!().replace("id,", "users.id,")
         ))),
         f
     )
-    .bind(after.as_ref().map(|a| a.0.clone()))
-    .bind(after.as_ref().map(|a| a.1))
+    .bind(candidates)
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
-    let total: i64 = bind_filter!(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM users WHERE {filter}"
-        ))),
-        f
-    )
-    .fetch_one(&state.db)
-    .await?;
-    let mut page = Page::from_rows(rows, page.limit(), |u| (u.username.to_lowercase(), u.id));
-    page.items = page
-        .items
-        .into_iter()
-        .map(|u| u.visible_to(&user, &state.config.secret_key))
-        .collect();
+    let total: i64 = if unfiltered {
+        sqlx::query_scalar("SELECT count(*) FROM users")
+            .fetch_one(&state.db)
+            .await?
+    } else {
+        bind_filter!(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM users JOIN unnest($9::uuid[]) AS o(oid) ON o.oid = users.id
+                  WHERE {filter}"
+            ))),
+            f
+        )
+        .bind(&everyone)
+        .fetch_one(&state.db)
+        .await?
+    };
+    let key = &state.config.secret_key;
+    let mut page = Page::from_rows(
+        rows.into_iter().map(|r| r.visible_to(&user, key)).collect(),
+        page.limit(),
+        |u: &User| (u.username.to_lowercase(), u.id),
+    );
     page.items = with_admin_extras(page.items, &state, &user).await?;
     Ok(Json(CountedPage::new(page, total)))
 }
@@ -304,20 +323,19 @@ async fn create_user(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
-    if user.email.is_some() {
-        users::directory::announce_email_change(&mut *tx).await?;
-    }
+    users::directory::announce_change(&mut *tx).await?;
     audit::record(
         &mut *tx,
         admin_entry(
             &admin,
             "user.create",
             user.id,
-            json!({ "username": user.username, "is_admin": user.is_admin }),
+            json!({ "is_admin": user.is_admin }),
         ),
     )
     .await?;
     tx.commit().await?;
+    state.directory.changed();
     // The same admin view as GET /users/{id}.
     let user = admin_view(user, &state, &admin).await?;
     Ok((
@@ -393,10 +411,10 @@ async fn update_user(
     let after = changes
         .apply(&mut *tx, &state.config.secret_key, id)
         .await?;
-    if changes.email.is_some() {
-        users::directory::announce_email_change(&mut *tx).await?;
+    if changes.display_name.is_some() || changes.email.is_some() {
+        users::directory::announce_change(&mut *tx).await?;
     }
-    let mut data = json!({ "changes": changes });
+    let mut data = changes.audit_data(&state.config.secret_key, &before);
     if before.is_active && !after.is_active {
         // Kill every credential: sessions are deleted, tokens revoked (not
         // merely inert), so reactivation does not resurrect them.
@@ -409,6 +427,7 @@ async fn update_user(
     }
     audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
     tx.commit().await?;
+    state.directory.changed();
     Ok(Json(admin_view(after, &state, &admin).await?))
 }
 
@@ -665,15 +684,4 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_user_tokens))
         .routes(routes!(revoke_user_token))
         .routes(routes!(list_user_projects))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::like_pattern;
-
-    #[test]
-    fn like_patterns_escape_wildcards() {
-        assert_eq!(like_pattern("al"), "%al%");
-        assert_eq!(like_pattern("100%_\\"), "%100\\%\\_\\\\%");
-    }
 }

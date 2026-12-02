@@ -49,6 +49,24 @@ pub struct ClientInfo {
 }
 
 impl ClientInfo {
+    /// `data` with the address and user agent sealed into it (they identify a
+    /// person; see [`audit::seal_fields`]) for an audit entry.
+    #[must_use]
+    pub fn sealed_into(
+        &self,
+        key: &crate::crypto::SecretKey,
+        data: serde_json::Value,
+    ) -> serde_json::Value {
+        audit::seal_fields(
+            key,
+            data,
+            &[
+                ("ip", self.ip.as_deref()),
+                ("user_agent", self.user_agent.as_deref()),
+            ],
+        )
+    }
+
     fn from_parts(parts: &Parts, trusted_hops: usize) -> Self {
         let peer = parts
             .extensions
@@ -213,7 +231,10 @@ async fn start_session(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "method": method, "provider_id": provider_id, "ip": client.ip }),
+            data: client.sealed_into(
+                &state.config.secret_key,
+                json!({ "method": method, "provider_id": provider_id }),
+            ),
         },
     )
     .await?;
@@ -313,8 +334,8 @@ async fn login(
             .fetch_optional(&state.db)
             .await?
     } else {
-        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE lower(username) = $1")
-            .bind(&identifier)
+        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE username_bidx = $1")
+            .bind(users::name::username_index(&state.config.secret_key, &identifier).as_slice())
             .fetch_optional(&state.db)
             .await?
     };
@@ -325,6 +346,7 @@ async fn login(
     );
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Login,
         &key,
@@ -332,7 +354,7 @@ async fn login(
     )
     .await?
     else {
-        tracing::warn!(ip = ?client.ip, "login rate limit hit");
+        tracing::warn!("login rate limit hit");
         return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
 
@@ -358,7 +380,7 @@ async fn login(
                 target_type: "user",
                 target_id: found.map_or_else(|| "unknown".to_owned(), |c| c.id.to_string()),
                 project_id: None,
-                data: json!({ "ip": client.ip, "reason": reason }),
+                data: client.sealed_into(&state.config.secret_key, json!({ "reason": reason })),
             },
         )
         .await?;
@@ -395,16 +417,16 @@ async fn logout(
 ) -> ApiResult<(CookieJar, StatusCode)> {
     require_csrf(&headers)?;
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
-        if let Some(user) = session::lookup(&state.db, cookie.value()).await? {
+        if let Some(user_id) = session::lookup_user_id(&state.db, cookie.value()).await? {
             audit::record(
                 &state.db,
                 audit::Entry {
-                    actor_id: Some(user.id),
+                    actor_id: Some(user_id),
                     action: "auth.logout",
                     target_type: "user",
-                    target_id: user.id.to_string(),
+                    target_id: user_id.to_string(),
                     project_id: None,
-                    data: json!({ "ip": client.ip }),
+                    data: client.sealed_into(&state.config.secret_key, json!({})),
                 },
             )
             .await?;
@@ -503,6 +525,7 @@ async fn signup(
     )?;
     if limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Signup,
         &limiter::name_key(&state.config.secret_key, &username),
@@ -525,9 +548,7 @@ async fn signup(
     }
     .insert(&mut *tx, &state.config.secret_key)
     .await?;
-    if user.email.is_some() {
-        users::directory::announce_email_change(&mut *tx).await?;
-    }
+    users::directory::announce_change(&mut *tx).await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -536,11 +557,12 @@ async fn signup(
             target_type: "user",
             target_id: user.id.to_string(),
             project_id: None,
-            data: json!({ "username": user.username, "ip": client.ip }),
+            data: client.sealed_into(&state.config.secret_key, json!({})),
         },
     )
     .await?;
     tx.commit().await?;
+    state.directory.changed();
     let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }

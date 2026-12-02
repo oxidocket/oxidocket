@@ -19,6 +19,7 @@ use super::{
 use crate::{
     auth::authz::ProjectRole,
     coord::events::{Event, Events},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     work::{
         hooks::{Guards, ProposedValues},
@@ -360,6 +361,7 @@ async fn stats_after(
 pub async fn move_card(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Uuid,
     role: ProjectRole,
     board_id: Uuid,
@@ -416,7 +418,7 @@ pub async fn move_card(
         lane_changes(board.swimlanes, lane, &mut changes)?;
     }
     // WIP limits judge the values after the move (status and lane).
-    let values_before = ProposedValues::of(&issues::get(&mut *conn, issue_id).await?);
+    let values_before = ProposedValues::load(&mut *conn, issue_id).await?;
     let values_after = proposed(&values_before, &changes);
     let overridden = check_hard(
         conn,
@@ -453,9 +455,10 @@ pub async fn move_card(
         },
         ..Enforce::default()
     };
-    let (issue, issue_fields) = issues::apply(conn, events, actor, issue_id, changes, enforce)
-        .await
-        .map_err(rename_fields)?;
+    let (issue, issue_fields) =
+        issues::apply(conn, events, secret, actor, issue_id, changes, enforce)
+            .await
+            .map_err(rename_fields)?;
 
     let mut board_rank_changed = false;
     if board.ordering == Ordering::Board

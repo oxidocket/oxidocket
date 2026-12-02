@@ -246,7 +246,8 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
 
     // Placeholders carry names only: no email, sign-in identity or password.
     let (email, source, external, active, password): Placeholder =
-        sqlx::query_as("SELECT email_ct, auth_source, external_id_ct, is_active, password_hash FROM users WHERE username = 'oxi_admin'")
+        sqlx::query_as("SELECT email_ct, auth_source, external_id_ct, is_active, password_hash FROM users WHERE username_bidx = $1")
+            .bind(oxidocket::users::name::username_index(&b.state.config.secret_key, "oxi_admin").as_slice())
             .fetch_one(b.db())
             .await
             .unwrap();

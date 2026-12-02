@@ -56,10 +56,10 @@ pub struct ExportJob {
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
-    username: String,
-    display_name: String,
+    username_ct: Option<Vec<u8>>,
+    display_name_ct: Option<Vec<u8>>,
     email_ct: Option<Vec<u8>>,
-    avatar_url: Option<String>,
+    avatar_url_ct: Option<Vec<u8>>,
     auth_source: String,
     external_id_ct: Option<Vec<u8>>,
     is_admin: bool,
@@ -76,6 +76,15 @@ impl UserRow {
     /// archive is not the database), so it is decrypted here, only when asked for.
     fn into_record(self, req: &ExportJob, key: &SecretKey) -> ApiResult<UserRecord> {
         let instance = req.scope == ScopeKind::Instance;
+        let names = users::reveal_names(
+            key,
+            &users::name::SealedNames {
+                id: self.id,
+                username_ct: self.username_ct.clone(),
+                display_name_ct: self.display_name_ct.clone(),
+                avatar_url_ct: self.avatar_url_ct.clone(),
+            },
+        )?;
         let email = match &self.email_ct {
             Some(ct) if req.include_emails => Some(users::reveal_email(key, self.id, ct)?),
             _ => None,
@@ -90,10 +99,10 @@ impl UserRow {
         };
         Ok(UserRecord {
             id: self.id,
-            username: self.username,
-            display_name: self.display_name,
+            username: names.username,
+            display_name: names.display_name,
             email,
-            avatar_url: self.avatar_url,
+            avatar_url: names.avatar_url,
             auth_source: instance.then_some(self.auth_source),
             external_id,
             account: instance.then(|| AccountRecord {
@@ -294,7 +303,7 @@ async fn entity(
     let ids = Some(p.projects.as_slice());
     match e {
         Entity::Users => {
-            let sql = "SELECT id, username, display_name, email_ct, avatar_url, auth_source, external_id_ct, is_admin,
+            let sql = "SELECT id, username_ct, display_name_ct, email_ct, avatar_url_ct, auth_source, external_id_ct, is_admin,
                         is_active, preferences, created_at, updated_at, last_login_at, password_hash
                    FROM users WHERE id = ANY($1) ORDER BY id";
             rows_try(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {

@@ -54,6 +54,23 @@ pub struct Job {
     pub waiting_for: Option<String>,
 }
 
+impl Job {
+    /// Open the personal values sealed inside this job's result (an import
+    /// names the accounts it created). Call it for whoever may read the job.
+    pub fn reveal(&mut self, key: &crate::crypto::SecretKey) {
+        if self.kind == crate::portability::IMPORT_JOB
+            && let Some(result) = self.result.as_mut()
+            && let Some(import_id) = self
+                .payload
+                .get("import_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+        {
+            crate::portability::apply::reveal_result(key, import_id, result);
+        }
+    }
+}
+
 /// Columns matching [`Job`], for queries that select jobs.
 pub const JOB_COLUMNS: &str = "id, kind, payload, status, progress, attempts, max_attempts, last_error, result, created_by, created_at, finished_at";
 

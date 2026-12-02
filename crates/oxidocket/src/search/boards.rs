@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use futures_util::future::BoxFuture;
 use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
@@ -35,8 +34,10 @@ use super::{
 };
 use crate::{
     agile::filter::{
-        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, WipScope, priority_name, register_oql_evaluator,
+        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, People, WipScope, priority_name,
+        register_oql_evaluator,
     },
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     work::hooks::ProposedValues,
 };
@@ -55,11 +56,12 @@ impl OqlEvaluator for BoardOql {
     fn matching<'a>(
         &'a self,
         db: &'a PgPool,
+        people: People<'a>,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
     ) -> BoxFuture<'a, ApiResult<Vec<Uuid>>> {
-        Box::pin(matching(db.clone(), user_id, project_id, oql.to_owned()))
+        Box::pin(matching(db, people, user_id, project_id, oql.to_owned()))
     }
 
     fn inspect(&self, oql: &str) -> ApiResult<OqlInfo> {
@@ -88,13 +90,8 @@ pub fn install() -> bool {
 
 /// Compile for no particular caller.
 fn compile_unattended(oql: &str) -> Result<(Plan, Sql), OqlError> {
-    compile::check(
-        oql,
-        &Ctx {
-            user_id: Uuid::nil(),
-            now: Utc::now(),
-        },
-    )
+    // Never run: a throwaway key will do.
+    compile::check(oql, &Ctx::new(Uuid::nil(), &SecretKey::from_bytes([0; 32])))
 }
 
 /// Whether `oql` compiles within the budget, and whether it depends on the
@@ -105,6 +102,7 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
         viewer_dependent: plan.predicate.as_deref().is_some_and(|p| p.contains(USER)),
         cost: plan.cost,
         hard_wip_budget: HARD_WIP_MAX_COST,
+        names_people: plan.needs_people,
         related_fields: plan
             .related_fields
             .iter()
@@ -117,18 +115,25 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
 /// if they cannot see the project); up to [`MAX_OQL_ISSUES`] + 1 in project
 /// rank order. OQL errors are 422s on `filter_oql`.
 pub async fn matching(
-    db: PgPool,
+    db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     project_id: Uuid,
     oql: String,
 ) -> ApiResult<Vec<Uuid>> {
-    let ctx = Ctx {
-        user_id,
-        now: Utc::now(),
-    };
-    let (plan, mut sql) = compile::check(&oql, &ctx)
+    let mut ctx = Ctx::new(user_id, people.key);
+    let mut compiled = compile::check(&oql, &ctx)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
+    if compiled.0.needs_people {
+        // Names are encrypted: match them in the per-pod directory.
+        ctx = ctx.with_people(people.snapshot(db).await?);
+        compiled = compile::check(&oql, &ctx)
+            .map_err(SearchError::oql)
+            .map_err(on_field)?;
+    }
+    let (plan, mut sql) = compiled;
+    let db = db.clone();
     let pool = db.clone();
     guard::run(&pool, user_id, Class::Board, async move {
         let mut tx = guard::timed(&db).await?;
@@ -164,6 +169,14 @@ pub async fn matching_for_wip(
     let (plan, mut sql) = compile_unattended(oql)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
+    if plan.needs_people {
+        // The directory of names is not at hand under the project lock; the
+        // board refuses such a filter when it gets hard limits (`inspect`).
+        return Err(ApiError::invalid(
+            "filter_oql",
+            "matches people by name, which a hard WIP limit cannot check",
+        ));
+    }
     if plan.cost > HARD_WIP_MAX_COST {
         return Err(ApiError::invalid(
             "filter_oql",

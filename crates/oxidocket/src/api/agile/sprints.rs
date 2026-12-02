@@ -235,7 +235,7 @@ async fn add_sprint_issues(
     JsonBody(body): JsonBody<SprintIssues>,
 ) -> ApiResult<Json<Sprint>> {
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
-    let (oql_ids, _) = filter::oql_ids(&state.db, user.id, &b.board).await?;
+    let (oql_ids, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
     let mut tx = state.db.begin().await?;
     let target = AddTarget {
         board_id: b.board.id,

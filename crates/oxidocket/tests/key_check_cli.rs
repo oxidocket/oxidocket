@@ -175,7 +175,7 @@ async fn prepare_and_housekeeping_clean_rollout_leftovers(pool: PgPool) {
     db::prepare(&pool, &key).await.unwrap();
     assert_eq!(leftovers(&pool).await, (0, 0, 0));
     seed_leftovers(&pool).await;
-    oxidocket::bootstrap::housekeeping_once(&pool)
+    oxidocket::bootstrap::housekeeping_once(&pool, &SecretKey::from_bytes([3; 32]))
         .await
         .unwrap();
     assert_eq!(leftovers(&pool).await, (0, 0, 0));
@@ -343,7 +343,7 @@ async fn redaction_is_batched_and_indexed(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(valid, 2);
+    assert_eq!(valid, 4);
 }
 
 /// `serve` on a pod that skips migrations answers before it cleans up: the

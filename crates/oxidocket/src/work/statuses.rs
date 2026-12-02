@@ -14,6 +14,7 @@ use super::{FieldErrors, issues, lock_project, publish_project};
 use crate::{
     audit,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
 };
 
@@ -506,6 +507,7 @@ pub async fn set_transitions(
 pub async fn delete(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     id: Uuid,
@@ -559,7 +561,16 @@ pub async fn delete(
             ..issues::Enforce::default()
         };
         for issue_id in in_use {
-            issues::update(conn, events, actor, issue_id, changes.clone(), enforce).await?;
+            issues::update(
+                conn,
+                events,
+                secret,
+                actor,
+                issue_id,
+                changes.clone(),
+                enforce,
+            )
+            .await?;
         }
     }
     super::hooks::status_deleted(conn, events, project_id, id).await?;

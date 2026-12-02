@@ -29,15 +29,15 @@ pub async fn migrate(db: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
 }
 
 /// Everything a pod does to the schema and data before serving: apply the SQL
-/// migrations, then the Rust data steps that SQL cannot do (encrypting email
-/// addresses: the key lives in the application). Safe to run concurrently from
+/// migrations, then the Rust data steps that SQL cannot do (encrypting personal
+/// data: the key lives in the application). Safe to run concurrently from
 /// several pods; the data steps hold their own advisory lock.
 pub async fn prepare(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Result<()> {
     migrate(db).await.context("running migrations")?;
     verify_key(db, key).await?;
     crate::users::backfill::run(db, key)
         .await
-        .context("encrypting stored email addresses")?;
+        .context("encrypting stored personal data")?;
     Ok(())
 }
 
@@ -91,13 +91,14 @@ pub async fn verify_key(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::
 }
 
 /// Whether one value from every store of sealed data (SSO provider secrets,
-/// email addresses, SSO identities, staged archives and their analyses) opens
-/// with `key`. Stores that hold nothing sealed yet count as fine.
+/// email addresses, SSO identities, names, session addresses and user agents,
+/// staged archives and their analyses) opens with `key`. Stores that hold nothing sealed yet count as fine.
 async fn sealed_data_opens(db: &PgPool, key: &crate::crypto::SecretKey) -> anyhow::Result<bool> {
     use crate::{
+        auth::session,
         portability::{staged, store},
         sso::Provider,
-        users::{email, external},
+        users::{email, external, name},
     };
     let provider: Option<(uuid::Uuid, Vec<u8>)> =
         sqlx::query_as("SELECT id, secrets FROM auth_providers WHERE secrets IS NOT NULL LIMIT 1")
@@ -127,6 +128,37 @@ async fn sealed_data_opens(db: &PgPool, key: &crate::crypto::SecretKey) -> anyho
     {
         return Ok(false);
     }
+    // Names, and a session's address and user agent: each sealed column is
+    // probed on its own (a database may hold some of them only).
+    for (sql, column) in [
+        (
+            "SELECT id, username_ct FROM users WHERE username_ct IS NOT NULL LIMIT 1",
+            &name::USERNAME.column(),
+        ),
+        (
+            "SELECT id, display_name_ct FROM users WHERE display_name_ct IS NOT NULL LIMIT 1",
+            &name::DISPLAY_NAME,
+        ),
+        (
+            "SELECT id, avatar_url_ct FROM users WHERE avatar_url_ct IS NOT NULL LIMIT 1",
+            &name::AVATAR_URL,
+        ),
+        (
+            "SELECT id, ip_ct FROM sessions WHERE ip_ct IS NOT NULL LIMIT 1",
+            &session::IP,
+        ),
+        (
+            "SELECT id, user_agent_ct FROM sessions WHERE user_agent_ct IS NOT NULL LIMIT 1",
+            &session::USER_AGENT,
+        ),
+    ] {
+        let row: Option<(uuid::Uuid, Vec<u8>)> = sqlx::query_as(sql).fetch_optional(db).await?;
+        if let Some((id, ct)) = row
+            && column.open(key, id, &ct).is_err()
+        {
+            return Ok(false);
+        }
+    }
     // The first chunk of an archive that is sealed all the way through (never
     // a plain one that happens to have a chunk starting with byte 1).
     let chunk: Option<(uuid::Uuid, i32, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -148,7 +180,7 @@ async fn sealed_data_opens(db: &PgPool, key: &crate::crypto::SecretKey) -> anyho
     .fetch_all(db)
     .await?;
     for (id, mut analysis) in analyses {
-        if staged::open_emails(&mut analysis, key, id).is_err() {
+        if staged::open_personal(&mut analysis, key, id).is_err() {
             return Ok(false);
         }
     }

@@ -105,13 +105,13 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
         db::verify_key(&pool, &config.secret_key).await?;
         // Old pods may still be writing: clean up even without migrations.
         // Not fatal: the hourly housekeeping retries.
-        if let Err(e) = bootstrap::housekeeping_once(&pool).await {
+        if let Err(e) = bootstrap::housekeeping_once(&pool, &config.secret_key).await {
             tracing::warn!(error = %e, "cleaning rollout leftovers failed");
         }
     } else {
         db::prepare(&pool, &config.secret_key).await?;
     }
-    match bootstrap::create_admin(&pool, &username, &password).await {
+    match bootstrap::create_admin(&pool, &config.secret_key, &username, &password).await {
         Ok(_) => {
             println!(
                 "Created administrator {:?}. Sign in with that username and password.",
@@ -146,7 +146,7 @@ async fn serve() -> anyhow::Result<()> {
         db::prepare(&pool, &config.secret_key).await?;
     }
     if let Some(pw) = &config.bootstrap_admin_password {
-        bootstrap::ensure_admin(&pool, pw)
+        bootstrap::ensure_admin(&pool, &config.secret_key, pw)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
@@ -160,7 +160,7 @@ async fn serve() -> anyhow::Result<()> {
     let state = AppState::new(pool.clone(), config);
     state.events.spawn_listener(pool.clone());
     let workers = jobs::spawn_workers(&state, worker_count);
-    bootstrap::spawn_housekeeping(pool);
+    bootstrap::spawn_housekeeping(pool, state.config.secret_key.clone());
     metrics::spawn_server(&state)
         .await
         .context("starting metrics listener")?;

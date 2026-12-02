@@ -69,10 +69,12 @@ async fn a_failed_run_still_releases_the_lock(pool: PgPool) {
     plaintext_user(&one, "b", "x@xn--bcher-kva.example").await;
     assert!(backfill::run(&one, &key()).await.is_err());
     assert_eq!(backfill_locks(&one).await, 0);
-    sqlx::query("UPDATE users SET email = NULL WHERE username = 'b'")
-        .execute(&one)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE users SET email = NULL WHERE id = (SELECT id FROM users ORDER BY id DESC LIMIT 1)",
+    )
+    .execute(&one)
+    .await
+    .unwrap();
     backfill::run(&one, &key()).await.unwrap();
 }
 
@@ -98,7 +100,8 @@ async fn plaintext_limiter_keys_written_by_old_pods_are_purged_at_every_start(po
         .await
         .unwrap();
     left.sort();
-    assert_eq!(left, ["name:email:abc123", "name:plainusername", "user:x"]);
+    // Anything typed that is not a keyed digest goes, whatever its shape.
+    assert_eq!(left, ["user:x"]);
 }
 
 /// Once the guards are validated a start does no DDL: it must not wait for
@@ -174,8 +177,11 @@ async fn the_hourly_housekeeping_cleans_rollout_leftovers(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let job =
-        oxidocket::bootstrap::spawn_housekeeping_every(pool.clone(), Duration::from_millis(100));
+    let job = oxidocket::bootstrap::spawn_housekeeping_every(
+        pool.clone(),
+        key(),
+        Duration::from_millis(100),
+    );
     let mut left: i64 = 1;
     for _ in 0..50 {
         left = sqlx::query_scalar("SELECT count(*) FROM login_attempts WHERE key LIKE '%@%'")

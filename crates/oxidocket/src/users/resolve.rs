@@ -22,16 +22,17 @@
 //! Results carry an email address only where [`User::visible_to`] allows it
 //! (the user themself and administrators).
 
+use std::collections::HashMap;
+
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{User, directory::EmailDirectory, email};
+use super::{User, UserRow, directory::UserDirectory, email, name};
 use crate::{
     auth::AuthUser,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     user_columns,
-    work::issues::like_pattern,
 };
 
 /// Shortest query (after trimming) that is searched for.
@@ -42,12 +43,13 @@ pub const MAX_MATCHES: usize = 25;
 /// Most candidates an ambiguous reference lists.
 pub const MAX_CANDIDATES: usize = 10;
 
-/// What a search needs: the database, the per-pod email directory and the
-/// instance key (for the blind index and decrypting addresses).
+/// What a search needs: the database, the per-pod directory of decrypted
+/// names and addresses, and the instance key (for the blind indexes and
+/// decrypting).
 #[derive(Clone, Copy)]
 pub struct Directory<'a> {
     pub db: &'a PgPool,
-    pub emails: &'a EmailDirectory,
+    pub directory: &'a UserDirectory,
     pub key: &'a SecretKey,
 }
 
@@ -60,7 +62,7 @@ pub struct Found {
 }
 
 /// How exactly a user matched. Lower is better.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Tier {
     /// The id, the username or the full email address.
     Identifier = 0,
@@ -70,21 +72,16 @@ enum Tier {
     Fragment = 2,
 }
 
-impl From<i32> for Tier {
-    fn from(n: i32) -> Self {
-        match n {
-            0 => Self::Identifier,
-            1 => Self::DisplayName,
-            _ => Self::Fragment,
-        }
-    }
+struct Hit {
+    user: UserRow,
+    names: name::Names,
+    tier: Tier,
 }
 
 #[derive(sqlx::FromRow)]
-struct Hit {
+struct HitRow {
     #[sqlx(flatten)]
-    user: User,
-    tier: i32,
+    user: UserRow,
 }
 
 /// Trim and validate a reference or query.
@@ -110,8 +107,8 @@ fn clean(raw: &str, field: &str) -> ApiResult<String> {
 }
 
 /// `username (Display Name)`, the only thing a candidate list reveals.
-fn describe(u: &User) -> String {
-    format!("{} ({})", u.username, u.display_name)
+fn describe(n: &name::Names) -> String {
+    format!("{} ({})", n.username, n.display_name)
 }
 
 impl Directory<'_> {
@@ -124,41 +121,78 @@ impl Directory<'_> {
         limit: usize,
     ) -> ApiResult<Vec<Hit>> {
         let id = Uuid::try_parse(q).ok();
-        // A full address goes through the blind index, whoever asks. Only
-        // administrators may scan addresses for fragments.
-        let bidx = (search && q.contains('@') && !q.contains(char::is_whitespace))
+        // Identifiers, whoever asks: an id, a username (blind index), and
+        // with the search right a full address (blind index).
+        let by_address = (search && q.contains('@') && !q.contains(char::is_whitespace))
             .then(|| email::blind_index(self.key, q));
-        let email_ids = if search && viewer.is_admin {
-            self.emails.ids_matching(self.db, self.key, q).await?
-        } else {
-            Vec::new()
-        };
-        Ok(sqlx::query_as::<_, Hit>(concat!(
+        let identifiers: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM users
+          WHERE id = $1 OR username_bidx = $2 OR email_bidx = $3",
+        )
+        .bind(id)
+        .bind(name::username_index(self.key, q).as_slice())
+        .bind(by_address.as_ref().map(<[u8; 32]>::as_slice))
+        .fetch_all(self.db)
+        .await?;
+        let mut tiers: HashMap<Uuid, Tier> = identifiers
+            .into_iter()
+            .map(|u| (u, Tier::Identifier))
+            .collect();
+        if search {
+            // Names and addresses are encrypted: they are matched in the
+            // per-pod directory (see `users::directory`), which also
+            // orders by `(tier, lower(username), id)`. Only administrators
+            // may match fragments of addresses.
+            let snapshot = self.directory.snapshot(self.db, self.key).await?;
+            for u in snapshot.ids_with_display_name(q) {
+                tiers.entry(u).or_insert(Tier::DisplayName);
+            }
+            let mut fragments = snapshot.ids_matching_names(q);
+            if viewer.is_admin {
+                fragments.extend(snapshot.ids_matching_email(q));
+            }
+            for u in fragments {
+                tiers.entry(u).or_insert(Tier::Fragment);
+            }
+            let mut ordered: Vec<(Tier, usize, Uuid)> = tiers
+                .iter()
+                .map(|(u, t)| (*t, snapshot.position(*u).unwrap_or(usize::MAX), *u))
+                .collect();
+            ordered.sort_unstable();
+            return self
+                .fetch(ordered.into_iter().map(|(t, _, u)| (u, t)).collect(), limit)
+                .await;
+        }
+        let mut ordered: Vec<(Uuid, Tier)> = tiers.into_iter().collect();
+        ordered.sort_unstable_by_key(|(u, _)| *u);
+        self.fetch(ordered, limit).await
+    }
+
+    /// The active users among `ordered` (id, tier), in that order, at most `limit`.
+    async fn fetch(&self, ordered: Vec<(Uuid, Tier)>, limit: usize) -> ApiResult<Vec<Hit>> {
+        let ids: Vec<Uuid> = ordered.iter().map(|(u, _)| *u).collect();
+        let tier_of: HashMap<Uuid, Tier> = ordered.into_iter().collect();
+        let rows: Vec<HitRow> = sqlx::query_as(concat!(
             "SELECT ",
             user_columns!(),
-            ", CASE
-                 WHEN id = $1 OR lower(username) = lower($2) OR email_bidx = $3 THEN 0
-                 WHEN lower(display_name) = lower($2) THEN 1
-                 ELSE 2
-               END AS tier
-              FROM users
-             WHERE is_active
-               AND (id = $1 OR lower(username) = lower($2)
-                    OR ($4 AND (email_bidx = $3 OR lower(display_name) = lower($2)
-                                OR username ILIKE $5 OR display_name ILIKE $5
-                                OR id = ANY($6))))
-             ORDER BY tier, lower(username), id
-             LIMIT $7"
+            " FROM users JOIN unnest($1::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = users.id
+         WHERE is_active ORDER BY o.ord LIMIT $2"
         ))
-        .bind(id)
-        .bind(q)
-        .bind(bidx.as_ref().map(<[u8; 32]>::as_slice))
-        .bind(search)
-        .bind(like_pattern(q))
-        .bind(&email_ids)
+        .bind(&ids)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(self.db)
-        .await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let tier = tier_of.get(&r.user.id()).copied().unwrap_or(Tier::Fragment);
+                Hit {
+                    names: r.user.names(self.key),
+                    user: r.user,
+                    tier,
+                }
+            })
+            .collect())
     }
 
     /// Search users (`users.find`). `search` says whether the caller may
@@ -196,9 +230,9 @@ impl Directory<'_> {
         let hits = self.hits(viewer, &q, search, MAX_MATCHES + 1).await?;
         // The best tier that has exactly one user wins: an exact username
         // beats the people whose names merely contain it.
-        let at = |tier: Tier| hits.iter().filter(move |h| Tier::from(h.tier) == tier);
+        let at = |tier: Tier| hits.iter().filter(move |h| h.tier == tier);
         if let (Some(only), None) = (at(Tier::Identifier).next(), at(Tier::Identifier).nth(1)) {
-            return Ok(only.user.id);
+            return Ok(only.user.id());
         }
         // Two users matching as identifiers (say a username that looks like
         // another user's id) is ambiguous: never fall through to a weaker match.
@@ -210,7 +244,7 @@ impl Directory<'_> {
             ));
         }
         if let (Some(only), None) = (at(Tier::DisplayName).next(), at(Tier::DisplayName).nth(1)) {
-            return Ok(only.user.id);
+            return Ok(only.user.id());
         }
         match hits.as_slice() {
             [] if search => Err(ApiError::invalid(
@@ -223,7 +257,7 @@ impl Directory<'_> {
                     "no active user has the id or username {q:?} (this key can only name users by id or username)"
                 ),
             )),
-            [only] => Ok(only.user.id),
+            [only] => Ok(only.user.id()),
             many => Err(Self::ambiguous(field, &q, &many.iter().collect::<Vec<_>>())),
         }
     }
@@ -234,7 +268,7 @@ impl Directory<'_> {
         let listed: Vec<String> = many
             .iter()
             .take(MAX_CANDIDATES)
-            .map(|h| describe(&h.user))
+            .map(|h| describe(&h.names))
             .collect();
         let more = if many.len() > MAX_CANDIDATES {
             ", and more"

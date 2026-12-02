@@ -250,7 +250,13 @@ pub struct Resolution {
 struct Local {
     id: Uuid,
     is_admin: bool,
+    /// The sealed names as stored; opened into `username` and `display_name`
+    /// by [`candidates`].
+    username_ct: Option<Vec<u8>>,
+    display_name_ct: Option<Vec<u8>>,
+    #[sqlx(skip)]
     username: String,
+    #[sqlx(skip)]
     display_name: String,
     /// The sealed address as stored; opened into `email` by [`candidates`].
     email_ct: Option<Vec<u8>>,
@@ -377,7 +383,6 @@ async fn candidates(
     analysis: &Analysis,
     options: &ImportOptions,
 ) -> ApiResult<Vec<Local>> {
-    let lower = |s: &str| s.to_lowercase();
     let records = || analysis.users.iter().map(|u| &u.record);
     let ids: Vec<Uuid> = records()
         .map(|u| u.id)
@@ -386,7 +391,9 @@ async fn candidates(
             UserChoice::Create => None,
         }))
         .collect();
-    let names: Vec<String> = records().map(|u| lower(&u.username)).collect();
+    let names: Vec<Vec<u8>> = records()
+        .map(|u| users::name::username_index(key, &u.username).to_vec())
+        .collect();
     // Emails are found through their blind index (see `users::email`).
     let emails: Vec<Vec<u8>> = records()
         .filter_map(|u| u.email.as_deref())
@@ -397,8 +404,8 @@ async fn candidates(
         .map(|e| external::blind_index(key, e).to_vec())
         .collect();
     let locals: Vec<Local> = sqlx::query_as(
-        "SELECT id, is_admin, username, display_name, email_ct, auth_source, external_id_ct FROM users
-          WHERE id = ANY($1) OR lower(username) = ANY($2) OR email_bidx = ANY($3)
+        "SELECT id, is_admin, username_ct, display_name_ct, email_ct, auth_source, external_id_ct FROM users
+          WHERE id = ANY($1) OR username_bidx = ANY($2) OR email_bidx = ANY($3)
              OR external_id_bidx = ANY($4)",
     )
     .bind(&ids)
@@ -410,6 +417,17 @@ async fn candidates(
     locals
         .into_iter()
         .map(|mut l| {
+            let names = users::reveal_names(
+                key,
+                &users::name::SealedNames {
+                    id: l.id,
+                    username_ct: l.username_ct.take(),
+                    display_name_ct: l.display_name_ct.take(),
+                    avatar_url_ct: None,
+                },
+            )?;
+            l.username = names.username;
+            l.display_name = names.display_name;
             if let Some(ct) = l.email_ct.take() {
                 l.email = Some(users::reveal_email(key, l.id, &ct)?);
             }
@@ -556,6 +574,7 @@ fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKi
 /// and no other created user has.
 async fn free_username(
     conn: &mut PgConnection,
+    key: &SecretKey,
     name: &str,
     taken: &HashSet<String>,
 ) -> ApiResult<String> {
@@ -570,12 +589,11 @@ async fn free_username(
             .take(users::MAX_USERNAME - suffix.len())
             .collect();
         let candidate = format!("{stem}{suffix}");
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE lower(username) = lower($1))",
-        )
-        .bind(&candidate)
-        .fetch_one(&mut *conn)
-        .await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username_bidx = $1)")
+                .bind(users::name::username_index(key, &candidate).as_slice())
+                .fetch_one(&mut *conn)
+                .await?;
         if !exists && !taken.contains(&candidate.to_lowercase()) {
             return Ok(candidate);
         }
@@ -769,7 +787,7 @@ async fn plan_users(
             .any(|l| lower(&l.username) == lower(&u.username))
             || created_names.contains(&lower(&u.username))
         {
-            username = free_username(conn, &u.username, &created_names).await?;
+            username = free_username(conn, key, &u.username, &created_names).await?;
             res.usernames.insert(u.id, username.clone());
         }
         created_names.insert(lower(&username));

@@ -153,18 +153,13 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
 
     // (matched by, endpoint, archive, SQL making B's admin "boss" match oxi_member)
     let id = t.member.id.to_string();
-    let by_id = format!("UPDATE users SET id = '{id}' WHERE username = 'boss'");
+    let by_id = format!(
+        "UPDATE users SET id = '{id}' WHERE id = (SELECT id FROM users ORDER BY id DESC LIMIT 1)"
+    );
     let cases: [(&str, &str, &Vec<u8>, String); 6] = [
         ("id", "/api/v1/projects/import", &project, by_id.clone()),
         // The administrator's own id and name, nothing to compare: still asked.
-        (
-            "id",
-            "/api/v1/projects/import",
-            &no_emails,
-            format!(
-                "UPDATE users SET id = '{id}', username = 'oxi_member' WHERE username = 'boss'"
-            ),
-        ),
+        ("id", "/api/v1/projects/import", &no_emails, by_id.clone()),
         ("id", "/api/v1/admin/import", &instance, by_id),
         (
             "external_id",
@@ -182,7 +177,7 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
             "username",
             "/api/v1/projects/import",
             &project,
-            "UPDATE users SET username = 'oxi_member' WHERE username = 'boss'".into(),
+            "SELECT 1".into(), // the username is set below
         ),
     ];
     for (how, path, archive, sql) in cases {
@@ -200,13 +195,22 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
             .unwrap();
         // A sealed address opens only for the id it was sealed for: some cases
         // above changed the id, so seal it again under the current one.
-        let boss_id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM users WHERE username IN ('boss', 'oxi_member') AND id <> $1",
+        let boss_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE id <> $1")
+            .bind(importer.id)
+            .fetch_one(b.db())
+            .await
+            .unwrap();
+        // Names are sealed for the id too.
+        b.set_names(
+            boss_id,
+            if how == "username" {
+                "oxi_member"
+            } else {
+                "boss"
+            },
+            "BOSS",
         )
-        .bind(importer.id)
-        .fetch_one(b.db())
-        .await
-        .unwrap();
+        .await;
         if how == "external_id" {
             b.set_external_id(boss_id, "oidc", "sub-42").await;
         }
@@ -228,11 +232,11 @@ async fn archive_users_never_quietly_become_administrators(pool: PgPool) {
         );
         assert_eq!(plan.json["ready"], false, "{how} via {path}");
         // Mapping it on purpose is the confirmation.
-        let local: Uuid =
-            sqlx::query_scalar("SELECT id FROM users WHERE is_admin AND username <> 'root'")
-                .fetch_one(b.db())
-                .await
-                .unwrap();
+        let local: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE is_admin AND id <> $1")
+            .bind(importer.id)
+            .fetch_one(b.db())
+            .await
+            .unwrap();
         let confirmed = replan(
             &b,
             &importer,
@@ -267,6 +271,7 @@ async fn the_same_administrator_matches_without_review(pool: PgPool) {
     .execute(b.db())
     .await
     .unwrap();
+    b.set_names(root.id, "root", "Root").await;
     b.set_email(root.id, Some(&email)).await;
     let plan = upload(&b, &importer, "/api/v1/admin/import", instance).await;
     assert_eq!(user_plan(&plan.json, "root")["matched_by"], "id");

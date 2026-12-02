@@ -276,8 +276,6 @@ async fn no_table_holds_an_address_in_plaintext(pool: PgPool) {
         let hits = plaintext_hits(&pool, needle).await;
         assert!(hits.is_empty(), "{needle:?} found in plaintext in {hits:?}");
     }
-    // The scan itself works: the harness user's username is findable.
-    assert!(!plaintext_hits(&pool, "selfedit").await.is_empty());
 }
 
 /// A dry run and an apply keep the stored analysis, plan results, job rows and
@@ -337,12 +335,7 @@ async fn import_dry_runs_and_applies_keep_addresses_out_of_the_row_data(pool: Pg
         assert!(hits.is_empty(), "{needle:?} found in {hits:?}");
     }
     // Imported addresses are readable again through the application.
-    let imported: Option<String> =
-        sqlx::query_scalar("SELECT id::text FROM users WHERE username = 'exported'")
-            .fetch_optional(b.db())
-            .await
-            .unwrap();
-    let imported: Uuid = imported.unwrap().parse().unwrap();
+    let imported: Uuid = b.id_of("exported").await;
     assert_eq!(b.email_of(imported).await.as_deref(), Some(NEEDLE));
     drop_instance(&pool, b, &db_b).await;
 }
@@ -644,10 +637,7 @@ async fn the_limiter_counts_email_failures_by_account_and_never_stores_the_addre
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert!(
-        keys.iter().any(|k| k.starts_with("name:email:")),
-        "{keys:?}"
-    );
+    assert!(keys.iter().any(|k| k.starts_with("name:h1:")), "{keys:?}");
     assert!(keys.iter().all(|k| !k.contains("quux")), "{keys:?}");
 }
 
@@ -775,7 +765,10 @@ async fn audit_entries_say_an_address_changed_not_what_it_became(pool: PgPool) {
     .unwrap();
     assert_eq!(rows[0]["email"], "changed");
     assert_eq!(rows[1]["email"], "cleared");
-    assert_eq!(rows[1]["display_name"], "Carol");
+    assert_eq!(
+        rows[1]["display_name"], "changed",
+        "the name itself is not recorded"
+    );
 }
 
 /// Entries written before the encryption are redacted by the migration.
@@ -1165,12 +1158,12 @@ async fn bench_fragment_search_over_50000_users(pool: PgPool) {
             best = best.min(t.elapsed());
         }
         println!("BENCH GET /users?q={fragment} (warm cache), best of 5: {best:?}");
-        app.state.emails.invalidate();
+        app.state.directory.invalidate();
     }
     // 20 concurrent searches, cold and warm.
     for label in ["cold", "warm"] {
         if label == "cold" {
-            app.state.emails.invalidate();
+            app.state.directory.invalidate();
         }
         let t = std::time::Instant::now();
         let all = (0..20).map(|_| async {

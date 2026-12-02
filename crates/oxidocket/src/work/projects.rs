@@ -13,8 +13,9 @@ use crate::{
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::UserRef,
+    users::{self, UserRef},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
@@ -60,20 +61,22 @@ struct Row {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     lead_id: Option<Uuid>,
-    lead_username: Option<String>,
-    lead_display_name: Option<String>,
-    lead_avatar_url: Option<String>,
+    lead_username_ct: Option<Vec<u8>>,
+    lead_display_name_ct: Option<Vec<u8>>,
+    lead_avatar_url_ct: Option<Vec<u8>>,
     my_role: Option<ProjectRole>,
 }
 
-impl From<Row> for Project {
-    fn from(r: Row) -> Self {
-        Self {
-            lead: super::user_ref(
+impl Row {
+    fn into_project(self, key: &SecretKey) -> Project {
+        let r = self;
+        Project {
+            lead: users::user_ref(
+                key,
                 r.lead_id,
-                r.lead_username,
-                r.lead_display_name,
-                r.lead_avatar_url,
+                r.lead_username_ct,
+                r.lead_display_name_ct,
+                r.lead_avatar_url_ct,
             ),
             id: r.id,
             key: r.key,
@@ -98,8 +101,9 @@ macro_rules! select {
             "SELECT * FROM (
                  SELECT p.id, p.key, p.name, p.description, p.visibility, p.color, p.icon,
                         p.is_archived, p.transitions_restricted, p.created_at, p.updated_at,
-                        l.id AS lead_id, l.username AS lead_username,
-                        l.display_name AS lead_display_name, l.avatar_url AS lead_avatar_url,
+                        ",
+            crate::user_ref_columns!("l", "lead"),
+            ",
                         project_role_of($1, p.id) AS my_role
                    FROM projects p
               LEFT JOIN users l ON l.id = p.lead_id
@@ -121,19 +125,25 @@ impl From<&crate::auth::AuthUser> for Viewer {
     }
 }
 
-pub async fn get<'e>(db: impl PgExecutor<'e>, viewer: Viewer, id: Uuid) -> ApiResult<Project> {
+pub async fn get<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    viewer: Viewer,
+    id: Uuid,
+) -> ApiResult<Project> {
     let row: Row = sqlx::query_as(select!("WHERE p.id = $2"))
         .bind(viewer.user_id)
         .bind(id)
         .fetch_optional(db)
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
-    Ok(row.into())
+    Ok(row.into_project(key))
 }
 
 /// Visible projects ordered by key, after `after_key`, at most `limit + 1` rows.
 pub async fn list<'e>(
     db: impl PgExecutor<'e>,
+    key: &SecretKey,
     viewer: Viewer,
     include_archived: bool,
     after_key: Option<&str>,
@@ -151,7 +161,7 @@ pub async fn list<'e>(
     .bind(i64::from(limit) + 1)
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    Ok(rows.into_iter().map(|r| r.into_project(key)).collect())
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -215,6 +225,7 @@ async fn check_lead(
 pub async fn create(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Viewer,
     new: NewProject,
 ) -> ApiResult<Project> {
@@ -295,7 +306,7 @@ pub async fn create(
         json!({ "id": id, "key": key }),
     )
     .await?;
-    get(&mut *conn, actor, id).await
+    get(&mut *conn, secret, actor, id).await
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -325,6 +336,7 @@ pub struct ProjectPatch {
 pub async fn update(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Viewer,
     id: Uuid,
     patch: ProjectPatch,
@@ -342,7 +354,7 @@ pub async fn update(
     }
     errors.finish()?;
 
-    let before = get(&mut *conn, actor, id).await?;
+    let before = get(&mut *conn, secret, actor, id).await?;
     sqlx::query(
         "UPDATE projects SET
             name = COALESCE($2, name),
@@ -368,7 +380,7 @@ pub async fn update(
     .bind(patch.is_archived)
     .execute(&mut *conn)
     .await?;
-    let after = get(&mut *conn, actor, id).await?;
+    let after = get(&mut *conn, secret, actor, id).await?;
 
     let changed = changed_fields(&before, &after);
     if !changed.is_empty() {
@@ -406,6 +418,7 @@ pub async fn update(
 pub async fn archive(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Viewer,
     id: Uuid,
 ) -> ApiResult<Project> {
@@ -413,7 +426,7 @@ pub async fn archive(
         is_archived: Some(true),
         ..ProjectPatch::default()
     };
-    update(conn, events, actor, id, patch).await
+    update(conn, events, secret, actor, id, patch).await
 }
 
 fn changed_fields(before: &Project, after: &Project) -> Vec<&'static str> {

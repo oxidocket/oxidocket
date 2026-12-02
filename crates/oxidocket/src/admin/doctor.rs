@@ -81,6 +81,12 @@ pub struct Facts {
     pub plaintext_emails: i64,
     /// Users whose encrypted address does not open with this instance's key.
     pub unreadable_emails: i64,
+    /// Rows that still hold a name, a session's address or a user agent in the
+    /// clear (an older release wrote them; the housekeeping seals them within
+    /// a minute, so more than zero for long means it cannot).
+    pub plaintext_personal: i64,
+    /// Users whose encrypted names do not open with this instance's key.
+    pub unreadable_names: i64,
     pub trusted_proxy_hops: usize,
     /// This request (or a recent one on this pod) carried `X-Forwarded-For`.
     pub forwarded_for_seen: bool,
@@ -162,6 +168,40 @@ fn public_url(f: &Facts) -> Check {
         (false, false) => check(id, Status::Fail, "Public URL isn't HTTPS",
             format!("OXIDOCKET_PUBLIC_URL is {}. Serve OxiDocket over TLS and set the https:// URL, or session cookies travel unencrypted.", f.public_url), CONFIG_DOCS)
             .snippet(fix),
+    }
+}
+
+fn personal_data_encryption(f: &Facts) -> Check {
+    if f.unreadable_names > 0 {
+        check(
+            "personal_data_encryption",
+            Status::Fail,
+            "Stored names cannot be read",
+            format!(
+                "{} user(s) have names that do not open with this OXIDOCKET_SECRET_KEY: the key was changed, or the rows were damaged. Restore the original key.",
+                f.unreadable_names
+            ),
+            CONFIG_DOCS,
+        )
+    } else if f.plaintext_personal == 0 {
+        check(
+            "personal_data_encryption",
+            Status::Ok,
+            "Names and sessions encrypted",
+            "Usernames, display names, avatar URLs and the address and user agent of every session are encrypted by the application.",
+            CONFIG_DOCS,
+        )
+    } else {
+        check(
+            "personal_data_encryption",
+            Status::Warn,
+            "Some personal data is still stored unencrypted",
+            format!(
+                "{} row(s) (names, or the address or user agent of a session) were written in the clear by an older release. The housekeeping seals them every minute; if this stays, check the logs for a username that two accounts claim (`oxidocket migrate` reports it).",
+                f.plaintext_personal
+            ),
+            UPGRADE_DOCS,
+        )
     }
 }
 
@@ -425,6 +465,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     vec![
         public_url(f),
         email_encryption(f),
+        personal_data_encryption(f),
         proxy_hops(f),
         admins(f),
         bootstrap(f),
@@ -454,6 +495,8 @@ mod tests {
             public_url: "https://pm.example.com".into(),
             plaintext_emails: 0,
             unreadable_emails: 0,
+            plaintext_personal: 0,
+            unreadable_names: 0,
             trusted_proxy_hops: 1,
             forwarded_for_seen: true,
             active_admins: 2,
@@ -507,6 +550,7 @@ mod tests {
             ("bootstrap_password", "Bootstrap password retired"),
             ("public_url_https", "Public URL uses HTTPS"),
             ("email_encryption", "Email addresses encrypted"),
+            ("personal_data_encryption", "Names and sessions encrypted"),
             ("trusted_proxy_hops", "Client IPs read correctly"),
             ("jobs_stuck", "Background jobs flowing"),
             ("jobs_unhandled", "Every queued job can run"),

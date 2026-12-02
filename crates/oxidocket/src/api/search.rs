@@ -11,7 +11,6 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -42,11 +41,18 @@ use crate::{
     work::{access, issues::Issue},
 };
 
-fn ctx(user: &AuthUser) -> Ctx {
-    Ctx {
-        user_id: user.id,
-        now: Utc::now(),
+/// The context a query for `user` is compiled in, with the directory of
+/// people loaded when the query names or sorts them (names are encrypted: see
+/// `users::directory`). The directory is the per-pod cache, so this costs a
+/// scan at most once a minute.
+async fn ctx(state: &AppState, user: &AuthUser, oql: &str) -> ApiResult<Ctx> {
+    let key = &state.config.secret_key;
+    let ctx = Ctx::new(user.id, key);
+    if compile::check(oql, &ctx).is_ok_and(|(plan, _)| plan.needs_people) {
+        let people = state.directory.snapshot(&state.db, key).await?;
+        return Ok(ctx.with_people(people));
     }
+    Ok(ctx)
 }
 
 /// `include` values: only `description` exists.
@@ -74,7 +80,8 @@ async fn run(
     page: PageParams,
     description: bool,
 ) -> SearchResult<Json<SearchPage>> {
-    let (db, ctx) = (state.db.clone(), ctx(user));
+    let ctx = ctx(state, user, &oql).await?;
+    let db = state.db.clone();
     let page = guard::run(&state.db, user.id, Class::Search, async move {
         let req = Request {
             oql: &oql,
@@ -183,27 +190,29 @@ async fn validate(
     user: AuthUser,
     QueryParams(q): QueryParams<ValidateQuery>,
 ) -> Json<ValidateResponse> {
-    Json(match compile::check(&q.oql, &ctx(&user)) {
-        Ok((plan, _)) => {
-            let mut warnings = plan.warnings;
-            // Best effort: when busy, validate without the name check.
-            if !plan.names.is_empty()
-                && let Ok(more) = unknown_names(&state, user.id, plan.names).await
-            {
-                warnings.extend(more);
+    Json(
+        match compile::check(&q.oql, &Ctx::new(user.id, &state.config.secret_key)) {
+            Ok((plan, _)) => {
+                let mut warnings = plan.warnings;
+                // Best effort: when busy, validate without the name check.
+                if !plan.names.is_empty()
+                    && let Ok(more) = unknown_names(&state, user.id, plan.names).await
+                {
+                    warnings.extend(more);
+                }
+                ValidateResponse {
+                    valid: true,
+                    error: None,
+                    warnings,
+                }
             }
-            ValidateResponse {
-                valid: true,
-                error: None,
-                warnings,
-            }
-        }
-        Err(e) => ValidateResponse {
-            valid: false,
-            error: Some(e),
-            warnings: Vec::new(),
+            Err(e) => ValidateResponse {
+                valid: false,
+                error: Some(e),
+                warnings: Vec::new(),
+            },
         },
-    })
+    )
 }
 
 /// Warnings for the names in `refs` that none of the user's projects has (see `search::names`).
@@ -251,9 +260,9 @@ async fn suggest_oql(
         return Err(ApiError::invalid("oql", "must not contain NUL characters").into());
     }
     let cursor = q.cursor_pos.unwrap_or(usize::MAX);
-    let (db, user_id) = (state.db.clone(), user.id);
+    let (shared, user_id) = (state.clone(), user.id);
     let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(suggest::suggest(&db, user_id, &q.oql, cursor).await?)
+        Ok(suggest::suggest(&shared.db, shared.people(), user_id, &q.oql, cursor).await?)
     })
     .await?;
     Ok(Json(found))
@@ -288,9 +297,9 @@ async fn quick_search(
         return Err(ApiError::invalid("q", "must not contain NUL characters").into());
     }
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
-    let (db, user_id) = (state.db.clone(), user.id);
+    let (db, user_id, key) = (state.db.clone(), user.id, state.config.secret_key.clone());
     let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(quick::search(&db, user_id, &q.q, limit).await?)
+        Ok(quick::search(&db, &key, user_id, &q.q, limit).await?)
     })
     .await?;
     Ok(Json(found))
@@ -325,6 +334,7 @@ async fn list_filters(
 ) -> ApiResult<Json<Page<SavedFilter>>> {
     let mut rows = filters::list(
         &state.db,
+        &state.config.secret_key,
         user.id,
         q.scope.unwrap_or_default(),
         q.q.as_deref(),
@@ -360,7 +370,7 @@ async fn create_filter(
             annotated(
                 &state,
                 user.id,
-                filters::create(&state.db, &user, body).await?,
+                filters::create(&state.db, &state.config.secret_key, &user, body).await?,
             )
             .await?,
         ),
@@ -384,7 +394,13 @@ async fn get_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
-    let f = filters::get(&state.db, user.id, filter_id(&id)?).await?;
+    let f = filters::get(
+        &state.db,
+        &state.config.secret_key,
+        user.id,
+        filter_id(&id)?,
+    )
+    .await?;
     Ok(Json(annotated(&state, user.id, f).await?))
 }
 
@@ -404,7 +420,14 @@ async fn update_filter(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<FilterPatch>,
 ) -> SearchResult<Json<SavedFilter>> {
-    let f = filters::update(&state.db, &user, filter_id(&id)?, body).await?;
+    let f = filters::update(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        filter_id(&id)?,
+        body,
+    )
+    .await?;
     Ok(Json(annotated(&state, user.id, f).await?))
 }
 
@@ -420,7 +443,7 @@ async fn delete_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    filters::delete(&state.db, &user, filter_id(&id)?).await?;
+    filters::delete(&state.db, &state.config.secret_key, &user, filter_id(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -435,7 +458,14 @@ async fn star_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
-    let f = filters::set_star(&state.db, &user, filter_id(&id)?, true).await?;
+    let f = filters::set_star(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        filter_id(&id)?,
+        true,
+    )
+    .await?;
     Ok(Json(annotated(&state, user.id, f).await?))
 }
 
@@ -450,7 +480,14 @@ async fn unstar_filter(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    filters::set_star(&state.db, &user, filter_id(&id)?, false).await?;
+    filters::set_star(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        filter_id(&id)?,
+        false,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -479,7 +516,13 @@ async fn filter_issues(
     QueryParams(q): QueryParams<FilterIssuesQuery>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> SearchResult<Json<SearchPage>> {
-    let filter = filters::get(&state.db, user.id, filter_id(&id)?).await?;
+    let filter = filters::get(
+        &state.db,
+        &state.config.secret_key,
+        user.id,
+        filter_id(&id)?,
+    )
+    .await?;
     if let Some(e) = filter.validation.error {
         return Err(SearchError::oql(e));
     }
@@ -526,7 +569,13 @@ async fn recent_issues(
 ) -> ApiResult<Json<RecentIssues>> {
     let limit = q.limit.unwrap_or(10).clamp(1, 20);
     Ok(Json(RecentIssues {
-        items: recent::list(&state.db, user.id, i64::from(limit)).await?,
+        items: recent::list(
+            &state.db,
+            &state.config.secret_key,
+            user.id,
+            i64::from(limit),
+        )
+        .await?,
     }))
 }
 
@@ -574,7 +623,8 @@ async fn search_facets(
     if q.by != "status" {
         return Err(ApiError::invalid("by", "the only facet is \"status\"").into());
     }
-    let (db, ctx) = (state.db.clone(), ctx(&user));
+    let ctx = ctx(&state, &user, &q.oql).await?;
+    let db = state.db.clone();
     let facets = guard::run(&state.db, user.id, Class::Search, async move {
         issues::status_facets(&db, &ctx, &q.oql).await
     })

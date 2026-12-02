@@ -38,6 +38,15 @@ const JOINS: &[(&str, &str)] = &[
     ("t", "JOIN issue_types t ON t.id = i.type_id"),
     ("a", "LEFT JOIN users a ON a.id = i.assignee_id"),
     ("r", "LEFT JOIN users r ON r.id = i.reporter_id"),
+    // Sorting by a person: the directory's rank of their display name.
+    (
+        "an",
+        "LEFT JOIN unnest({{rank_ids}}, {{rank_values}}) AS an(uid, rank) ON an.uid = i.assignee_id",
+    ),
+    (
+        "rn",
+        "LEFT JOIN unnest({{rank_ids}}, {{rank_values}}) AS rn(uid, rank) ON rn.uid = i.reporter_id",
+    ),
 ];
 
 /// Whether `sql` refers to `alias.` as a whole identifier.
@@ -78,6 +87,8 @@ pub fn bind_all<'q>(
             Param::Date(v) => q.bind(*v),
             Param::UuidArray(v) => q.bind(v.as_slice()),
             Param::TextArray(v) => q.bind(v.as_slice()),
+            Param::IntArray(v) => q.bind(v.as_slice()),
+            Param::Bytes(v) => q.bind(v.as_slice()),
         };
     }
     q
@@ -172,7 +183,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         .take(limit as usize)
         .map(|(id, _)| *id)
         .collect();
-    let mut issues = work_issues::get_many(&mut *tx, &ids).await?;
+    let mut issues = work_issues::get_many(&mut *tx, &ctx.key, &ids).await?;
     let total = if cursor.is_none() {
         count(&mut tx, &scope, &plan, &visible, &sql).await?
     } else {
@@ -317,7 +328,7 @@ pub fn statement(
     let order = keyset::order_by(&plan.order);
     let limit = sql.bind(Param::Int(i64::from(limit) + 1));
     let filter = sql.resolve(filter);
-    let from = from_clause(&format!("{select} {filter} {after}"));
+    let from = sql.resolve(&from_clause(&format!("{select} {filter} {after}")));
     let filter = guard::visible_first(visible, &format!("({filter}) AND {after}"), restricted);
     format!(
         "SELECT i.id{comma}{select} {from}

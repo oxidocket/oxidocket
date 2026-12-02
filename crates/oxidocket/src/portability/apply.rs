@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::sealed_json;
+
 use super::{
     Heartbeat,
     analysis::Analysis,
@@ -132,6 +134,16 @@ pub fn describe(e: &ApiError) -> String {
 
 /// Run an import. `beat` reports progress for a job.
 #[allow(clippy::too_many_lines)] // check, stream, record: one transaction
+/// What the sealed names in an import's stored result are bound to.
+pub const RESULT_DOMAIN: &str = "portability.import.result";
+
+/// The stored result of an import with its sealed usernames opened, for the
+/// people who may read it (the job's creator and administrators).
+pub fn reveal_result(key: &crate::crypto::SecretKey, import_id: Uuid, result: &mut Value) {
+    sealed_json::open_all(key, RESULT_DOMAIN, Some(import_id), result);
+}
+
+#[allow(clippy::too_many_lines)]
 pub async fn apply(
     state: &AppState,
     import_id: Uuid,
@@ -236,7 +248,12 @@ pub async fn apply(
         .users
         .iter()
         .filter(|u| res.creates.contains_key(&u.archive_id))
-        .map(|u| json!({ "id": u.local_id, "archive_id": u.archive_id, "archive_username": u.username, "username": u.local_username }))
+        .map(|u| json!({
+            "id": u.local_id,
+            "archive_id": u.archive_id,
+            "archive_username": sealed_json::seal(&state.config.secret_key, RESULT_DOMAIN, import_id, "archive_username", &u.username),
+            "username": sealed_json::seal(&state.config.secret_key, RESULT_DOMAIN, import_id, "username", &u.local_username),
+        }))
         .collect();
     let result = json!({
         "import_id": import_id,
@@ -247,11 +264,14 @@ pub async fn apply(
         "ids_regenerated": regenerated,
         "warnings": warnings,
     });
+    // The accounts an import creates are named in the audit entry, with their
+    // usernames sealed inside it (see `crate::audit`).
+    let entry = Uuid::now_v7();
     let created: Vec<Value> = plan
         .users
         .iter()
         .filter(|u| res.creates.contains_key(&u.archive_id))
-        .map(|u| json!({ "id": u.local_id, "username": u.local_username, "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
+        .map(|u| json!({ "id": u.local_id, "username": audit::sealed(&state.config.secret_key, entry, "username", &u.local_username), "is_admin": u.is_admin, "is_active": u.is_active, "has_password": u.has_password }))
         .collect();
     for p in &analysis.projects {
         let id = ids.get(p.record.id);
@@ -291,6 +311,7 @@ pub async fn apply(
                 "counts": analysis.counts,
                 // Imports can create accounts (and administrators): name them.
                 "users_created": created,
+                "entry": entry,
                 "replaced_settings": plan.privileges.replaces_settings,
                 "providers_added": plan.privileges.providers_added,
             }),

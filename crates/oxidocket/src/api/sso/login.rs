@@ -203,16 +203,14 @@ async fn ldap_login(
     // Same limiter and keys as local login: a name that belongs to an account
     // counts against that account (so `POST /users/{id}/unlock` clears it),
     // any other name against `name:<login>`.
-    let known: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = $1")
-        .bind(&login)
-        .fetch_optional(&state.db)
-        .await?;
+    let known = crate::users::id_by_username(&state.db, &state.config.secret_key, &login).await?;
     let key = known.map_or_else(
         || limiter::name_key(&state.config.secret_key, &login),
         limiter::account_key,
     );
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Login,
         &key,
@@ -220,7 +218,7 @@ async fn ldap_login(
     )
     .await?
     else {
-        tracing::warn!(ip = ?client.ip, "LDAP login rate limit hit");
+        tracing::warn!("LDAP login rate limit hit");
         return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
     let bind_password = provider.secret(&state.config, BIND_PASSWORD)?;
@@ -239,10 +237,15 @@ async fn ldap_login(
                 Entry {
                     actor_id: None,
                     action: "auth.login_failed",
-                    target_type: "login",
-                    target_id: login,
+                    // Who it was, never what was typed: the account's id, or
+                    // nothing for a name that is not one.
+                    target_type: "user",
+                    target_id: known.map_or_else(|| "unknown".to_owned(), |id| id.to_string()),
                     project_id: None,
-                    data: json!({ "provider_id": id, "method": "ldap", "ip": client.ip }),
+                    data: client.sealed_into(
+                        &state.config.secret_key,
+                        json!({ "provider_id": id, "method": "ldap" }),
+                    ),
                 },
             )
             .await?;
