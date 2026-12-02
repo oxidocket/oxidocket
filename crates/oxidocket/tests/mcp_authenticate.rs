@@ -236,3 +236,26 @@ async fn an_outside_client_cannot_grant_itself_anything(pool: PgPool) {
         .await
         .assert_status(403);
 }
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_deactivated_owner_is_refused_inside_too(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    issue(&app, &t.member, "OXI", "x").await;
+    let key = app.mcp_key(&t.member, &["issues.read"]).await;
+    let id = token_id(&app, &key).await;
+    let path = "/api/v1/issues/OXI-1";
+    assert_eq!(
+        send(&app, &key, Some((id, Grant::IssuesRead)), Method::GET, path).await,
+        200
+    );
+    sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        .bind(t.member.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, &key, Some((id, Grant::IssuesRead)), Method::GET, path).await,
+        401
+    );
+}
