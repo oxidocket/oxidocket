@@ -304,14 +304,13 @@ pub async fn list(
          AND ($2 <> 'starred' OR EXISTS (SELECT 1 FROM saved_filter_stars st
                                           WHERE st.filter_id = f.id AND st.user_id = $1))
          AND ($3::text IS NULL OR f.name ILIKE $3 OR f.description ILIKE $3
-              OR ($7::bytea IS NOT NULL AND f.id::text IN (
-                    SELECT v.owner_id FROM pi_values v
-                     WHERE v.value_bidx = $7 AND v.owner_table = 'saved_filters'
+              OR ($7::bytea IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM pi_values v
+                     WHERE v.owner_table = 'saved_filters' AND v.owner_id = f.id::text
                        AND v.owner_column IN ('name', 'description')
-                    UNION ALL
-                    SELECT v.owner_id FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
-                     WHERE a.alias_bidx = $7 AND v.owner_table = 'saved_filters'
-                       AND v.owner_column IN ('name', 'description'))))
+                       AND (v.value_bidx = $7
+                            OR EXISTS (SELECT 1 FROM pi_value_aliases a
+                                        WHERE a.value_id = v.id AND a.alias_bidx = $7)))))
          AND ($4::text IS NULL OR (f.name_sort, f.id) > ($4, $5::uuid))
          ORDER BY f.name_sort, f.id LIMIT $6"
     ))

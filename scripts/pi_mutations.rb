@@ -91,8 +91,17 @@ MUTATIONS = [
   Mutation.new("detector: a keycap is part of a name", [
     edit("pi/detect.rs", /&& c\.general_category\(\) != GeneralCategory::EnclosingMark/, "&& true"),
   ]),
-  Mutation.new("alias: a lone non-Latin character before the address not known", [
-    edit("pi/detect.rs", /\(head\.chars\(\)\.count\(\) >= 2\s*\|\|\s*head\.chars\(\)\.all\(\|h\| !is_latin_script\(h\)\)\)/, "(head.chars().count() >= 2)"),
+  Mutation.new("alias: a word in a script written with spaces counts as glued", [
+    edit("pi/detect.rs", /\.all\(is_unspaced_script\)/, ".all(|c| !c.is_ascii())"),
+  ]),
+  Mutation.new("alias: a one-character tail counts", [
+    edit("pi/detect.rs", "tail.chars().count() >= 2", "tail.chars().count() >= 1"),
+  ]),
+  Mutation.new("export: the guard ignores the description of an issue", [
+    edit("portability/export.rs", /&\["summary",\s*"description"\]/, '&["summary"]'),
+  ]),
+  Mutation.new("export: the guard ignores the old value of a history row", [
+    edit("portability/export.rs", /&\["old_value",\s*"new_value"\]/, '&["new_value"]'),
   ]),
   Mutation.new("detector: invisible characters hide an address", [edit("pi/detect.rs", "if !text.chars().any(is_ignorable) {", "if true {")]),
   Mutation.new("detector: invisible characters change the blind index", [
@@ -141,7 +150,20 @@ MUTATIONS = [
     edit("pi/search.rs", /AND v\.owner_column IN \(\{columns\}\)\n/, "AND true\n"),
   ]),
   Mutation.new("search: the alias side-table lookup removed", [
-    edit("pi/search.rs", "WHERE a.alias_bidx = {bidx} AND", "WHERE false AND a.alias_bidx = {bidx} AND"),
+    edit("pi/search.rs", "WHERE a.value_id = v.id AND a.alias_bidx = {bidx}", "WHERE false AND a.value_id = v.id AND a.alias_bidx = {bidx}"),
+  ]),
+  Mutation.new("search: the hits are one set joined to the rows", [
+    edit("pi/search.rs", /EXISTS \(SELECT 1 FROM pi_values v\s+WHERE v\.owner_table = '\{table\}' AND v\.owner_id = .*?alias_bidx = \{bidx\}\)\)\)"/m,
+         %q{{id_expr} IN (SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END FROM pi_values v WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}' AND v.owner_column IN ({columns}) UNION ALL SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id WHERE a.alias_bidx = {bidx} AND v.owner_table = '{table}' AND v.owner_column IN ({columns}))"}),
+  ]),
+  Mutation.new("quick search: the window's candidates are joined to a set of hits", [
+    edit("search/quick.rs", "sql.address_by_row = true;", "sql.address_by_row = false;"),
+  ]),
+  Mutation.new("search: the set of hits is not limited to the visible projects", [
+    edit("pi/search.rs", /format!\(" AND v\.project_id = ANY\(\{p\}\)"\)/, "String::new()"),
+  ]),
+  Mutation.new("search: the owner lookup cannot use its index", [
+    edit("pi/search.rs", "v.owner_id = ({id_expr})::text", "(v.owner_id || '') = ({id_expr})::text"),
   ]),
   Mutation.new("search: summary cursor holds the stored text", [
     edit("search/oql/fields.rs", /"regexp_replace\(i\.summary,[^"]*"/, '"i.summary"'),

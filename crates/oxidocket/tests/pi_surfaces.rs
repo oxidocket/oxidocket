@@ -508,6 +508,198 @@ async fn an_export_carries_the_text_as_written(pool: PgPool) {
     assert!(!all.contains('\u{E000}'), "no reference leaves the server");
 }
 
+/// What a restricted caller's search costs must not depend on how many values
+/// of the address sit in projects the caller cannot see (nor on how popular the
+/// address is): the same search by a member while many hidden values hold the
+/// address stays well inside its time limit, run again and again (the plan is
+/// generic for such a caller). A plan that nests a loop over the hits, such as
+/// a set of hits joined to the candidate rows, takes seconds and answers 422.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_popular_address_costs_a_restricted_member_the_same_whoever_else_holds_it(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
+    app.post("/api/v1/projects")
+        .token(root)
+        .json(json!({ "key": "HID", "name": "Hidden", "visibility": "private" }))
+        .send()
+        .await
+        .assert_status(201);
+    let address = "popular.pi9r@zz-miss.example";
+    let bidx = pi::detect::blind_index(&app.state.config.secret_key, "email", address)
+        .unwrap()
+        .to_vec();
+    // Six thousand more issues in the member's project, a tenth of them with
+    // the address; and a hundred and twenty thousand values of it in the hidden one.
+    sqlx::query(
+        "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
+                             rank, created_at, updated_at)
+         SELECT gen_random_uuid(), p.id, 1000 + n,
+                (SELECT id FROM issue_types WHERE project_id = p.id LIMIT 1),
+                (SELECT id FROM statuses WHERE project_id = p.id LIMIT 1),
+                'Scale issue ' || n, 'plain', lpad((5000 + n)::text, 12, '0'),
+                now() - make_interval(secs => n), now() - make_interval(secs => n)
+           FROM projects p, generate_series(1, 6000) n WHERE p.key = 'PIT'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx, project_id)
+         SELECT gen_random_uuid(), 'email', 'issues', i.id::text, 'description', '\\x00'::bytea, $1, i.project_id
+           FROM issues i WHERE i.number > 1000 AND i.number % 10 = 0",
+    )
+    .bind(&bidx)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx, project_id)
+         SELECT gen_random_uuid(), 'email', 'issues', gen_random_uuid()::text, 'description', '\\x00'::bytea, $1,
+                (SELECT id FROM projects WHERE key = 'HID')
+           FROM generate_series(1, 120000)",
+    )
+    .bind(&bidx)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for table in ["issues", "pi_values", "pi_value_aliases"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // The plan of the quick search's statement, as a restricted caller runs it
+    // (generic, no bitmap scans): the candidate rows are looked up through the
+    // owner index, not joined to a set of every hit (that nests a loop over
+    // them: the hits times the rows).
+    let project: Uuid = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'PIT'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut sql = oxidocket::search::oql::compile::Sql::new(Uuid::nil())
+        .with_key(&app.state.config.secret_key);
+    let statement =
+        oxidocket::search::quick::issue_statement(&mut sql, vec![project], true, address, 10)
+            .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('enable_bitmapscan', 'off', true),
+            set_config('plan_cache_mode', 'force_generic_plan', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN) {statement}"
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| sqlx::Row::get::<String, _>(row, 0))
+    .collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("pi_values_owner_idx"), "{plan}");
+    assert!(!plan.contains("Materialize"), "{plan}");
+    drop(tx);
+    for round in 0..8 {
+        let started = std::time::Instant::now();
+        let res = app
+            .get(&format!("/api/v1/search?q={}", urlencode(address)))
+            .token(m)
+            .send()
+            .await;
+        res.assert_status(200);
+        assert!(
+            !res.json["issues"].as_array().unwrap().is_empty(),
+            "round {round}: {}",
+            res.text()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1200),
+            "round {round}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// An export reads the values of a row only when a text of it holds a
+/// reference, so every text column that can hold one must be one it checks:
+/// each address below is the only one in its row (the other texts are plain).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_export_carries_an_address_that_is_alone_in_its_column(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let alone = [
+        "Only.Summary.pi9r@zz-miss.example",
+        "Only.Description.pi9r@zz-miss.example",
+        "Only.Comment.pi9r@zz-miss.example",
+        "Only.Old.pi9r@zz-miss.example",
+        "Only.New.pi9r@zz-miss.example",
+        "Only.FilterName.pi9r@zz-miss.example",
+        "Only.FilterDescription.pi9r@zz-miss.example",
+        "Only.FilterOql.pi9r@zz-miss.example",
+    ];
+    let make = |summary: String, description: String| async move {
+        create_issue(
+            app,
+            m,
+            "PIT",
+            json!({ "summary": summary, "description": description }),
+        )
+        .await["key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    make(format!("hello {}", alone[0]), "plain".to_owned()).await;
+    make("plain".to_owned(), format!("hello {}", alone[1])).await;
+    let key = make("plain too".to_owned(), "plain".to_owned()).await;
+    app.post(&format!("/api/v1/issues/{key}/comments"))
+        .token(m)
+        .json(json!({ "body": format!("hello {}", alone[2]) }))
+        .send()
+        .await
+        .assert_status(201);
+    // History: a summary that held an address and no longer does (the old
+    // value alone), and one that came to hold it (the new value alone).
+    let old = make(format!("was {}", alone[3]), "plain".to_owned()).await;
+    app.patch(&format!("/api/v1/issues/{old}"))
+        .token(m)
+        .json(json!({ "summary": "now plain" }))
+        .send()
+        .await
+        .assert_status(200);
+    let new = make("was plain".to_owned(), "plain".to_owned()).await;
+    app.patch(&format!("/api/v1/issues/{new}"))
+        .token(m)
+        .json(json!({ "summary": format!("now {}", alone[4]) }))
+        .send()
+        .await
+        .assert_status(200);
+    for body in [
+        json!({ "name": format!("by {}", alone[5]), "description": "plain", "oql": "priority = high", "visibility": "project", "project": "PIT" }),
+        json!({ "name": "plain filter two", "description": format!("by {}", alone[6]), "oql": "priority = high", "visibility": "project", "project": "PIT" }),
+        json!({ "name": "plain filter three", "description": "plain", "oql": format!("text ~ \"{}\"", alone[7]), "visibility": "project", "project": "PIT" }),
+    ] {
+        app.post("/api/v1/filters")
+            .token(m)
+            .json(body)
+            .send()
+            .await
+            .assert_status(201);
+    }
+    let bytes =
+        portability_support::export(&fx.app, &fx.t.admin, "/api/v1/projects/PIT/export").await;
+    let all: String = portability_support::unpack(&bytes)
+        .iter()
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .collect();
+    let missing: Vec<&&str> = alone.iter().filter(|a| !all.contains(**a)).collect();
+    assert!(missing.is_empty(), "the archive lacks {missing:?}");
+    assert!(!all.contains('\u{E000}'), "no reference leaves the server");
+}
+
 // ------------------------------------------------------------------- search
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -694,29 +886,42 @@ async fn the_address_predicate_needs_no_bitmap_scan(pool: PgPool) {
     .execute(&mut *tx)
     .await
     .unwrap();
-    for (table, id, columns) in [
-        ("issues", "i.id", ["summary", "description"].as_slice()),
-        ("comments", "c.id", ["body"].as_slice()),
-    ] {
-        let predicate = pi::search::mentions_sql(table, id, columns, "$1::bytea");
-        let alias = &id[..id.find('.').unwrap()];
-        let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (GENERIC_PLAN) SELECT 1 FROM {table} {alias} WHERE {predicate}"
-        )))
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| sqlx::Row::get::<String, _>(row, 0))
-        .collect();
-        let plan = plan.join("\n");
-        for table in ["pi_values", "pi_value_aliases"] {
-            assert!(
-                !plan.contains(&format!("Seq Scan on {table}")),
-                "{table} is scanned whole: {plan}"
-            );
+    // (the lookup, what its plan must contain)
+    let lookups = [
+        (pi::search::Lookup::Rows, "pi_values_owner_idx"),
+        (
+            pi::search::Lookup::Set {
+                visible: Some("$2::uuid[]"),
+            },
+            "project_id = ANY",
+        ),
+    ];
+    for (lookup, expected) in lookups {
+        for (table, id, columns) in [
+            ("issues", "i.id", ["summary", "description"].as_slice()),
+            ("comments", "c.id", ["body"].as_slice()),
+        ] {
+            let predicate = pi::search::mentions_sql(table, id, columns, "$1::bytea", lookup);
+            let alias = &id[..id.find('.').unwrap()];
+            let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (GENERIC_PLAN) SELECT 1 FROM {table} {alias} WHERE {predicate}"
+            )))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| sqlx::Row::get::<String, _>(row, 0))
+            .collect();
+            let plan = plan.join("\n");
+            for table in ["pi_values", "pi_value_aliases"] {
+                assert!(
+                    !plan.contains(&format!("Seq Scan on {table}")),
+                    "{lookup:?}: {table} is scanned whole: {plan}"
+                );
+            }
+            assert!(plan.contains(expected), "{lookup:?}: {plan}");
+            assert!(plan.contains("pi_value_aliases_pkey"), "{lookup:?}: {plan}");
         }
-        assert!(plan.contains("pi_value_aliases_pkey"), "{plan}");
     }
 }
 

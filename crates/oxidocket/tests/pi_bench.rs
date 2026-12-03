@@ -13,7 +13,7 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use common::TestApp;
 use serde_json::json;
@@ -27,13 +27,19 @@ async fn timed(label: &str, mut run: impl AsyncFnMut()) {
     let t = Instant::now();
     run().await;
     let cold = t.elapsed();
-    let mut best = Duration::MAX;
+    let mut runs = Vec::new();
     for _ in 0..5 {
         let t = Instant::now();
         run().await;
-        best = best.min(t.elapsed());
+        runs.push(t.elapsed());
     }
-    println!("BENCH {label}: first {cold:?}, best of 5 {best:?}");
+    // The last run is the sixth on its connection: the plan is a cached
+    // generic one by then (a restricted search runs a generic plan always).
+    println!(
+        "BENCH {label}: first {cold:?}, best of 5 {:?}, last {:?}",
+        runs.iter().min().unwrap(),
+        runs.last().unwrap()
+    );
 }
 
 /// The address written in every item that has addresses (a tenth of them):
@@ -163,7 +169,7 @@ async fn bench_free_text_at_scale(pool: PgPool) {
                 for (id, text) in ids.iter().zip(texts.iter_mut()) {
                     slots.push(oxidocket::pi::Slot {
                         owner: oxidocket::pi::Owner::new("issues", id, column),
-                        scope: oxidocket::pi::Scope::None,
+                        scope: oxidocket::pi::Scope::Issue(*id),
                         text,
                     });
                 }
@@ -195,10 +201,11 @@ async fn bench_free_text_at_scale(pool: PgPool) {
         if tokenised {
             let mut slots: Vec<oxidocket::pi::Slot<'_>> = ids
                 .iter()
+                .zip(chunk.iter().map(|r| r.1))
                 .zip(bodies.iter_mut())
-                .map(|(id, text)| oxidocket::pi::Slot {
+                .map(|((id, issue), text)| oxidocket::pi::Slot {
                     owner: oxidocket::pi::Owner::new("comments", id, "body"),
-                    scope: oxidocket::pi::Scope::None,
+                    scope: oxidocket::pi::Scope::Issue(issue),
                     text,
                 })
                 .collect();
@@ -240,6 +247,25 @@ async fn bench_free_text_at_scale(pool: PgPool) {
         .await
         .unwrap();
     let find_issue = "bench0x0@bench.example".to_owned();
+    if tokenised {
+        // Forty thousand more values of the popular address, in the project the
+        // member cannot see: they must not slow the member's searches.
+        let bidx = oxidocket::pi::detect::blind_index(key, "email", POPULAR).unwrap();
+        sqlx::query(
+        "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx, project_id)
+         SELECT gen_random_uuid(), 'email', 'issues', gen_random_uuid()::text, 'description',
+                '\\x00'::bytea, $1, (SELECT id FROM projects WHERE key = 'OTHR')
+           FROM generate_series(1, 40000)",
+    )
+    .bind(bidx.to_vec())
+    .execute(&pool)
+    .await
+    .unwrap();
+        sqlx::raw_sql("ANALYZE pi_values; ANALYZE pi_value_aliases;")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     timed("issue list page (50, with descriptions)", async || {
         app.get("/api/v1/projects/BNCH/issues?limit=50&include=description")
             .token(&root)
@@ -298,7 +324,9 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             ("absent address", "nobody@bench.example", false),
         ] {
             let expect = |res: &common::TestResponse, items: &str| {
-                if tokenised {
+                // (The rare address is written in one issue, which the member may
+                // not see: nothing is asserted for it.)
+                if tokenised && (who == "admin" || what != "rare address") {
                     let found = res.json[items].as_array().is_some_and(|a| !a.is_empty());
                     assert_eq!(found, present, "{who} {what}: {}", res.text());
                 }

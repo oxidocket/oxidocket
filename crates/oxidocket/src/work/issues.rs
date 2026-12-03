@@ -1602,15 +1602,12 @@ pub async fn list(
         .map(|(_, b)| b);
     let sql = if address.is_some() {
         ordered!(
-            "(i.id IN (SELECT CASE WHEN v.owner_table = 'issues' THEN v.owner_id::uuid END
-                          FROM pi_values v
-                         WHERE v.value_bidx = $14::bytea AND v.owner_table = 'issues'
-                           AND v.owner_column IN ('summary', 'description')
-                        UNION ALL
-                        SELECT CASE WHEN v.owner_table = 'issues' THEN v.owner_id::uuid END
-                          FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
-                         WHERE a.alias_bidx = $14::bytea AND v.owner_table = 'issues'
-                           AND v.owner_column IN ('summary', 'description'))
+            "(EXISTS (SELECT 1 FROM pi_values v
+                       WHERE v.owner_table = 'issues' AND v.owner_id = i.id::text
+                         AND v.owner_column IN ('summary', 'description')
+                         AND (v.value_bidx = $14::bytea
+                              OR EXISTS (SELECT 1 FROM pi_value_aliases a
+                                          WHERE a.value_id = v.id AND a.alias_bidx = $14::bytea)))
                 OR i.number = $9) AND "
         )
     } else if q.is_some() {

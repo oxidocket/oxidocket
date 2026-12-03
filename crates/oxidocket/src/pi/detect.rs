@@ -390,23 +390,33 @@ fn email_aliases(spelling: &str) -> Vec<String> {
     aliases
 }
 
-/// The ASCII tail of a local part that follows a word in another script with
-/// no separator: `jp.name` of `連絡先はjp.name`. The word must consist of non-ASCII
-/// letters alone and be two characters or more, or one in a script that is not
-/// Latin (`请ada@`, not the `ü` of `ünal@`).
+/// The ASCII tail of a local part that follows a word with no separator in a
+/// script written without spaces between words (`jp.name` of `連絡先はjp.name`,
+/// the `ada` of `请ada`). Words in scripts that are written with spaces (Latin,
+/// Greek, Cyrillic) are not glued to what follows: `Σam`, `Яna`, `ünal` are
+/// names, not a word and `am`. The tail is at least two characters (`中x` is
+/// not read as `x`).
 fn glued_local_tail(local: &str) -> Option<&str> {
     let (i, c) = local.char_indices().rev().find(|(_, c)| !c.is_ascii())?;
     let (head, tail) = local.split_at(i + c.len_utf8());
     (tail.starts_with(|t: char| t.is_ascii_alphanumeric())
-        && (head.chars().count() >= 2 || head.chars().all(|h| !is_latin_script(h)))
-        && head.chars().all(|h| !h.is_ascii() && is_word(h)))
+        && tail.chars().count() >= 2
+        && head.chars().all(is_unspaced_script))
     .then_some(tail)
 }
 
-/// Whether a non-ASCII character is in the Latin script (Latin-1 to Latin
-/// Extended-B, Latin Extended Additional): `ü`, `é`, `ł`.
-fn is_latin_script(c: char) -> bool {
-    matches!(u32::from(c), 0x80..=0x24F | 0x1E00..=0x1EFF)
+/// Whether a character is of a script whose words are not separated by spaces
+/// (Han, Hiragana, Katakana, Hangul, Thai, Lao, Khmer, Myanmar), marks included.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0EFF   // Thai, Lao
+        | 0x1000..=0x109F // Myanmar
+        | 0x1100..=0x11FF // Hangul Jamo
+        | 0x1780..=0x17FF // Khmer
+        | 0x3005..=0x3007 | 0x3040..=0x30FF // iteration marks, Hiragana, Katakana
+        | 0x3130..=0x318F | 0xAC00..=0xD7AF // Hangul
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF // Han
+        | 0x20000..=0x323AF) // Han, extensions
 }
 
 /// The domain without a word glued to its end: `example.com` of
@@ -557,10 +567,6 @@ mod tests {
             "请联系cn.person@zz-miss.example谢谢",
             "cn.person@zz-miss.example",
         ),
-        (
-            "Привет,спросиada@zz-miss.example Спасибо",
-            "ada@zz-miss.example",
-        ),
         ("请ada.person@zz-miss.example", "ada.person@zz-miss.example"),
     ];
 
@@ -587,6 +593,14 @@ mod tests {
             "ünal@zz-miss.example",
             "müller@zz-miss.example",
             "日本.taro@zz-miss.example",
+            // A name in a script written with spaces is not a word glued to a tail.
+            "Σam@zz-miss.example",
+            "Яna@zz-miss.example",
+            "ωmega@zz-miss.example",
+            "ʃon@zz-miss.example",
+            "Привет,спросиada@zz-miss.example",
+            // One character glued to one character is not enough to say.
+            "中x@zz-miss.example",
         ] {
             assert_eq!(
                 alias_indexes(&key, "email", none),

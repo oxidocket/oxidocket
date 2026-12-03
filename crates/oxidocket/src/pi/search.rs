@@ -45,10 +45,25 @@ pub fn is_searchable_column(column: &str) -> bool {
     TEXT_COLUMNS.iter().any(|(c, ..)| *c == column)
 }
 
+/// How a search looks a value up.
+#[derive(Debug, Clone, Copy)]
+pub enum Lookup<'a> {
+    /// One set of hits for the whole statement, joined to its rows (hashed once
+    /// by the planner): best for a statement that looks at many rows. Limited
+    /// to the projects bound at the placeholder, if any, so values of projects
+    /// the caller cannot see are not even read.
+    Set { visible: Option<&'a str> },
+    /// A probe of the owner index per row: best for a short list of
+    /// candidate rows. What a row costs does not depend on how many rows
+    /// mention the address (a set of hits nested in a loop over the rows did,
+    /// under the generic plans a restricted search runs).
+    Rows,
+}
+
 /// SQL predicates (OR them) true when a row has the value with the blind
 /// index bound at `bidx` (a typed placeholder such as `$3::bytea`) in one of
-/// the SQL `columns` (`i.summary`, `c.body`): one `EXISTS` per owner table.
-pub fn mentions_in(columns: &[&str], bidx: &str) -> Vec<String> {
+/// the SQL `columns` (`i.summary`, `c.body`): one predicate per owner table.
+pub fn mentions_in(columns: &[&str], bidx: &str, lookup: Lookup<'_>) -> Vec<String> {
     let mut tables: Vec<(&str, &str, Vec<&str>)> = Vec::new();
     for column in columns {
         let Some((_, table, id, owner_column)) = TEXT_COLUMNS.iter().find(|(c, ..)| c == column)
@@ -62,33 +77,51 @@ pub fn mentions_in(columns: &[&str], bidx: &str) -> Vec<String> {
     }
     tables
         .into_iter()
-        .map(|(table, id, cols)| mentions_sql(table, id, &cols, bidx))
+        .map(|(table, id, cols)| mentions_sql(table, id, &cols, bidx, lookup))
         .collect()
 }
 
 /// SQL true when the row `id_expr` of `table` has a value with the blind
 /// index bound at `bidx` (a typed placeholder such as `$3::bytea`) in one of
-/// `columns`. All four are written by code, never by users.
-pub fn mentions_sql(table: &str, id_expr: &str, columns: &[&str], bidx: &str) -> String {
+/// `columns`. All of them are written by code, never by users. Neither form
+/// puts an OR inside one scan (it would need a bitmap scan, which a restricted
+/// search is not allowed, see `search::guard`): an alias is a second lookup,
+/// by its own btree.
+pub fn mentions_sql(
+    table: &str,
+    id_expr: &str,
+    columns: &[&str],
+    bidx: &str,
+    lookup: Lookup<'_>,
+) -> String {
     let columns = columns
         .iter()
         .map(|c| format!("'{c}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    // One `IN` over two arms, each served by a btree index (a value's own index,
-    // an alias index): a plain `IN` the planner can turn into a join (two
-    // `EXISTS` joined by `OR` it cannot: it then scans every row), and no OR
-    // inside one scan, which would need a bitmap scan, which a restricted search
-    // is not allowed (see `search::guard`).
-    format!(
-        "{id_expr} IN (SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
-                         FROM pi_values v
-                        WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}'
-                          AND v.owner_column IN ({columns})
-                       UNION ALL
-                       SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
-                         FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
-                        WHERE a.alias_bidx = {bidx} AND v.owner_table = '{table}'
-                          AND v.owner_column IN ({columns}))"
-    )
+    match lookup {
+        Lookup::Rows => format!(
+            "EXISTS (SELECT 1 FROM pi_values v
+                      WHERE v.owner_table = '{table}' AND v.owner_id = ({id_expr})::text
+                        AND v.owner_column IN ({columns})
+                        AND (v.value_bidx = {bidx}
+                             OR EXISTS (SELECT 1 FROM pi_value_aliases a
+                                         WHERE a.value_id = v.id AND a.alias_bidx = {bidx})))"
+        ),
+        Lookup::Set { visible } => {
+            let visible =
+                visible.map_or(String::new(), |p| format!(" AND v.project_id = ANY({p})"));
+            format!(
+                "{id_expr} IN (SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
+                                 FROM pi_values v
+                                WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}'
+                                  AND v.owner_column IN ({columns}){visible}
+                               UNION ALL
+                               SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
+                                 FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
+                                WHERE a.alias_bidx = {bidx} AND v.owner_table = '{table}'
+                                  AND v.owner_column IN ({columns}){visible})"
+            )
+        }
+    }
 }

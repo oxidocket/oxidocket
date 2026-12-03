@@ -21,7 +21,7 @@ CREATE TABLE pi_values (
     created_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX pi_values_owner_idx ON pi_values (owner_table, owner_id, owner_column);
-CREATE INDEX pi_values_bidx_idx ON pi_values (value_bidx);
+CREATE INDEX pi_values_bidx_idx ON pi_values (value_bidx, project_id);
 
 -- The other values a value is also known by (an address glued to the next word
 -- is also found, searched and, on request, erased as the address). A table of

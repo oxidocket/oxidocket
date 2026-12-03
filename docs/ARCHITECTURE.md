@@ -240,17 +240,27 @@ reference in its place; reads interpolate the references back.
   were not there, stored with them, and its blind index ignores them. One text
   may hold at most 500 addresses, every occurrence counted (422 on its field
   above that: each reference is 102 bytes). An address captured together with
-  a word glued to it is stored whole and also known by the address it really
-  holds (`pi_value_aliases`, a side table with a btree index: a restricted search may not
-  use bitmap scans), so find, erase (on request) and search match that: a word glued
-  after a dot (`ada@example.com.Thanks`, `.thanks`, `.THANKS`: five letters or
-  more, or capitalised after a lower-case label), a word in another script
-  glued behind the domain (`ada@example.comです`) or before the local part
-  (`連絡先はada@example.com`, `请ada@example.com`). What remains: a glued word of up to four letters
-  after a dot, and a lower-case word glued without a dot
-  (`ada@example.comthanks`), read as part of the domain; and a real address
-  with a long top-level domain (`ada@mail.example.technology`) is also known as
-  `ada@mail.example`, so erasing that shorter address erases it too.
+a word glued to it is stored whole and also known by the address it really
+holds (`pi_value_aliases`, a side table with a btree index). `find` and
+search match that address (`find` marks those places `match: alias`); `erase`
+deletes them only with `include_aliases: true` (a default erase reports how
+many it left in `aliases_kept`), because the alias may be another person's
+address. The forms: a word glued after a dot (`ada@example.com.Thanks`,
+`.thanks`, `.THANKS`: five letters or more, or capitalised after a lower-case
+label); a word in another script glued behind the domain
+(`ada@example.comです`); and a Latin local part glued behind a word in a
+script written without spaces between words (Han, Hiragana, Katakana,
+Hangul, Thai, Lao, Khmer, Myanmar: `連絡先はada@example.com`,
+`请ada@example.com`; at least two characters of tail, so `中x@` is not `x@`,
+and never for Latin, Greek or Cyrillic names: `Σam@`, `Яna@`, `ünal@` have
+no alias). What remains, found and erased only as the longer text: a glued
+word of up to four letters after a dot (`.then`, `.ok`: it reads as a
+top-level domain); a lower-case word glued without a dot
+(`ada@example.comthanks`), read as part of the domain; an accented Latin
+letter glued before the address (`éada@example.com`: it reads as a name); and
+a real address with a long top-level domain (`ada@mail.example.technology`)
+also reads as `ada@mail.example` (an alias, so only a deliberate
+`include_aliases` erase takes it).
   Kept false positives, which round trip and cost nothing: `logo@2x.png`,
   `pkg@1.0.0-rc.next`, the `p@host` of `https://u:p@host`.
 - **Purpose and minimisation.** The addresses are kept only so that the text a
@@ -306,6 +316,10 @@ reference in its place; reads interpolate the references back.
   see references, not addresses). A fragment of an address (`ada@exa`,
   `example.com`) finds nothing. Saved filters and boards keep an address
   literal in their query: it is interpolated before the OQL parser sees it.
+  Each row is looked up through the owner index of `pi_values`, so what a
+  search costs does not depend on how many values of the address exist,
+  including in projects the caller cannot see (a join of the hits to the rows
+  did, and timed out under the generic plans a restricted caller runs).
 - **Names and sort keys.** A saved filter's name is unique per owner through
   a keyed index of the lower-cased name (`name_bidx`, migration 0603), so a
   name holding an address behaves like any other; lists order by `name_sort`

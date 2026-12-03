@@ -108,6 +108,9 @@ pub struct Sql {
     /// The placeholders of the people ranked by display name, once bound
     /// ([`Sql::rank_people`]): what `ORDER BY assignee` sorts by.
     pub people_ranks: Option<(String, String)>,
+    /// Look an address up row by row (a short list of candidates) rather than
+    /// as one set joined to the rows ([`crate::pi::search::Lookup`]).
+    pub address_by_row: bool,
 }
 
 /// Stands for the visible project ids in compiled SQL until they are bound
@@ -129,6 +132,7 @@ impl Sql {
             key: None,
             visible_projects: None,
             people_ranks: None,
+            address_by_row: false,
         }
     }
 
@@ -1186,7 +1190,23 @@ pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String>
                     .into_iter()
                     .map(|bidx| {
                         let bidx = sql.bind(Param::Bytes(bidx));
-                        join(crate::pi::search::mentions_in(columns, &bidx), " OR ")
+                        // The set of hits is limited to the visible projects (the
+                        // placeholder is bound by the time the statement is).
+                        let visible = sql
+                            .visible_projects
+                            .clone()
+                            .unwrap_or_else(|| VISIBLE_PROJECTS.to_owned());
+                        let lookup = if sql.address_by_row {
+                            crate::pi::search::Lookup::Rows
+                        } else {
+                            crate::pi::search::Lookup::Set {
+                                visible: Some(&visible),
+                            }
+                        };
+                        join(
+                            crate::pi::search::mentions_in(columns, &bidx, lookup),
+                            " OR ",
+                        )
                     })
                     .collect(),
                 " AND ",
