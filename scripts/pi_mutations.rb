@@ -8,10 +8,11 @@
 #   ruby scripts/pi_mutations.rb            # all mutations
 #   ruby scripts/pi_mutations.rb aad        # those whose name contains "aad"
 #
-# Needs DATABASE_URL (see scripts/test_db.rb). Each mutation is a plain string
-# replacement applied to a source file and restored afterwards (also if the
-# script is interrupted). It runs cargo itself and waits for it: there is no
-# process polling.
+# Needs DATABASE_URL (see scripts/test_db.rb). Each mutation is a replacement
+# (a string, or a regexp where rustfmt may move whitespace) applied to a source
+# file and restored afterwards, also if the script is interrupted. A pattern
+# that no longer matches stops the script: it never reports a mutation it did
+# not apply. It runs cargo itself and waits for it (no process polling).
 
 ROOT = File.expand_path("..", __dir__)
 SRC = "crates/oxidocket/src"
@@ -21,7 +22,7 @@ CARGO = "cargo test -p oxidocket --no-fail-fast"
 def tests_for(name)
   case name
   when /^detector/ then "#{CARGO} --lib"
-  when /^(aad|bidx|interpolation|neutralise|ownership)/ then "#{CARGO} --lib --test pi_store"
+  when /^(aad|bidx|interpolation|neutralise|ownership: (not|values|existing))/ then "#{CARGO} --lib --test pi_store"
   else "#{CARGO} --lib --test pi_store --test pi_surfaces"
   end
 end
@@ -29,6 +30,14 @@ end
 Mutation = Struct.new(:name, :edits)
 
 def edit(file, from, to) = [File.join(SRC, file), from, to]
+
+# `admin_entry(&admin, <action>, ...)` on any number of lines.
+def audit_call(action) = /admin_entry\(\s*&admin,\s*"#{action}",\s*"pi",\s*&kind,\s*json!\(\{[^}]*\}\),?\s*\)/m
+
+def raw_entry(action, data)
+  "crate::audit::Entry { actor_id: Some(admin.id), action: \"#{action}\", target_type: \"pi\", " \
+    "target_id: kind.to_owned(), project_id: None, data: json!(#{data}) }"
+end
 
 MUTATIONS = [
   Mutation.new("aad: owner id not bound", [edit("pi/store.rs", "{table}:{owner_id}:{column}\")", "{table}:{column}\")")]),
@@ -41,26 +50,32 @@ MUTATIONS = [
   Mutation.new("interpolation: owner not checked", [edit("pi/store.rs", ".filter(|s| s.is_owned_by(&owner))", ".filter(|_| true)")]),
   Mutation.new("neutralise: incoming reference characters kept", [edit("pi/reference.rs", "if text.contains(OPEN) {", "if false {")]),
   Mutation.new("erasure: open to any signed-in user", [
-    edit("api/admin/pi.rs", "    admin: AdminUser,\n    JsonBody(body): JsonBody<PiRequest>,\n) -> ApiResult<Json<PiErased>> {",
-         "    admin: crate::auth::AuthUser,\n    JsonBody(body): JsonBody<PiRequest>,\n) -> ApiResult<Json<PiErased>> {"),
-    edit("api/admin/pi.rs", "        admin_entry(\n            &admin,\n            \"pi.erase\",\n            \"pi\",\n            &kind,\n            json!({ \"kind\": kind, \"erased\": erased }),\n        ),",
-         "        crate::audit::Entry {\n            actor_id: Some(admin.id),\n            action: \"pi.erase\",\n            target_type: \"pi\",\n            target_id: kind.to_owned(),\n            project_id: None,\n            data: json!({ \"kind\": kind, \"erased\": erased }),\n        },"),
+    edit("api/admin/pi.rs", /admin: AdminUser,(\s*JsonBody\(body\): JsonBody<PiRequest>,\s*\) -> ApiResult<Json<PiErased>>)/, 'admin: crate::auth::AuthUser,\1'),
+    edit("api/admin/pi.rs", audit_call("pi.erase"), raw_entry("pi.erase", '{ "kind": kind, "erased": erased }')),
   ]),
   Mutation.new("erasure: find open to any signed-in user", [
-    edit("api/admin/pi.rs", "    admin: AdminUser,\n    JsonBody(body): JsonBody<PiRequest>,\n) -> ApiResult<Json<PiFound>> {", "    admin: crate::auth::AuthUser,\n    JsonBody(body): JsonBody<PiRequest>,\n) -> ApiResult<Json<PiFound>> {"),
-    edit("api/admin/pi.rs", "admin_entry(&admin, \"pi.find\", \"pi\", &kind, json!({ \"kind\": kind, \"found\": count }))", "crate::audit::Entry { actor_id: Some(admin.id), action: \"pi.find\", target_type: \"pi\", target_id: kind.to_owned(), project_id: None, data: json!({ \"kind\": kind, \"found\": count }) }"),
+    edit("api/admin/pi.rs", /admin: AdminUser,(\s*JsonBody\(body\): JsonBody<PiRequest>,\s*\) -> ApiResult<Json<PiFound>>)/, 'admin: crate::auth::AuthUser,\1'),
+    edit("api/admin/pi.rs", audit_call("pi.find"), raw_entry("pi.find", '{ "kind": kind, "found": count }')),
   ]),
   Mutation.new("erasure: audit records the value", [
     edit("api/admin/pi.rs", "json!({ \"kind\": kind, \"erased\": erased })", "json!({ \"kind\": kind, \"erased\": erased, \"email\": body.email })"),
   ]),
-  Mutation.new("detector: single-label domains accepted", [edit("pi/detect.rs", "labels.len() >= 2", "labels.len() >= 1")]),
-  Mutation.new("detector: one-letter top-level domains accepted", [edit("pi/detect.rs", "tld.chars().count() >= 2 &&", "tld.chars().count() >= 1 &&")]),
-  Mutation.new("detector: numeric top-level domains accepted", [edit("pi/detect.rs", "tld.chars().all(char::is_alphabetic)", "tld.chars().all(char::is_alphanumeric)")]),
+  Mutation.new("erasure: text containing an address accepted", [
+    edit("pi/search.rs", ".filter(|f| found.is_empty() && f.range == (0..text.len()))?;", ".filter(|f| found.is_empty())?;"),
+  ]),
+  Mutation.new("detector: single-label domains accepted", [edit("pi/detect.rs", "(1..labels.len()).rev()", "(0..labels.len()).rev()")]),
+  Mutation.new("detector: one-letter top-level domains accepted", [edit("pi/detect.rs", "letters.chars().count() >= 2", "letters.chars().count() >= 1")]),
+  Mutation.new("detector: numeric top-level domains accepted", [edit("pi/detect.rs", ".find(|c: char| !is_letter_or_mark(c))", ".find(|c: char| !is_word(c))")]),
   Mutation.new("detector: local part limit 64 -> 65", [edit("pi/detect.rs", "const MAX_LOCAL: usize = 64;", "const MAX_LOCAL: usize = 65;")]),
   Mutation.new("detector: trailing dot kept", [edit("pi/detect.rs", "trim_end_matches(['.', '-'])", "trim_end_matches(['-'])")]),
-  Mutation.new("detector: leading punctuation kept", [edit("pi/detect.rs", "let trimmed = text[start..at].trim_start_matches(|c: char| !(c.is_alphanumeric() || c == '_'));", "let trimmed = &text[start..at];")]),
+  Mutation.new("detector: leading punctuation kept", [edit("pi/detect.rs", "kept = kept.trim_start_matches(|c: char| !(is_word(c) || c == '_'));", "kept = &kept[..];")]),
+  Mutation.new("detector: over-long local part skipped, not clamped", [
+    edit("pi/detect.rs", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {\n            return None;\n        }\n        if false {"),
+  ]),
+  Mutation.new("detector: combining marks not part of a name", [edit("pi/detect.rs", "!c.is_whitespace() && !c.is_control() && !is_unicode_punctuation(c)", "c.is_alphanumeric()")]),
+  Mutation.new("alias: glued word not known as the address", [edit("pi/detect.rs", "if init.len() >= 2 && capitalised(last)", "if false && init.len() >= 2 && capitalised(last)")]),
   Mutation.new("ownership: values no longer used are not deleted", [
-    edit("pi/store.rs", "                AND NOT (id = ANY($4))\",", "                AND id = ANY($4)\","),
+    edit("pi/store.rs", "AND NOT (id = ANY($4))\",", "AND id = ANY($4)\","),
   ]),
   Mutation.new("ownership: no lock around concurrent edits", [
     edit("pi/store.rs", "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "SELECT hashtextextended($1, 0)"),
@@ -68,11 +83,26 @@ MUTATIONS = [
   Mutation.new("ownership: existing values not reused", [
     edit("pi/store.rs", "known.insert((kind, spelling), id);", "let _ = (kind, spelling, id);"),
   ]),
+  Mutation.new("ownership: comment edit does not lock the comment first", [
+    edit("work/comments.rs", "WHERE issue_id = $1 AND id = $2 FOR UPDATE\")", "WHERE issue_id = $1 AND id = $2\")"),
+  ]),
+  Mutation.new("ownership: every occurrence not counted", [
+    edit("pi/store.rs", "prepared.iter().map(Prepared::occurrences).sum::<usize>() > MAX_VALUES", "values.len() > MAX_VALUES"),
+  ]),
   Mutation.new("history: values not tokenised", [
     edit("work/history.rs", "Some(key) if pi::holds_values(&old) || pi::holds_values(&new) => {", "Some(key) if false && (pi::holds_values(&old) || pi::holds_values(&new)) => {"),
   ]),
   Mutation.new("search: address words fall back to ILIKE", [
     edit("search/oql/compile.rs", "if addresses.is_empty() {", "if true || addresses.is_empty() {"),
+  ]),
+  Mutation.new("search: the owner column is ignored", [
+    edit("pi/search.rs", "AND v.owner_column IN ({columns}))\"", "AND true)\""),
+  ]),
+  Mutation.new("search: summary cursor holds the stored text", [
+    edit("search/oql/fields.rs", /"regexp_replace\(i\.summary,[^"]*"/, '"i.summary"'),
+  ]),
+  Mutation.new("filters: names compared by their stored text", [
+    edit("search/filters.rs", "name_bidx: name_index(secret, &f.name),", "name_bidx: Uuid::now_v7().as_bytes().to_vec(),"),
   ]),
   Mutation.new("redaction: job errors stored as they are", [
     edit("coord/jobs.rs", "let described = crate::pi::redact(&format!(\"{err:#}\"));", "let described = format!(\"{err:#}\");"),
@@ -97,13 +127,16 @@ results = []
 selected.each do |m|
   m.edits.each do |file, from, to|
     path = File.join(ROOT, file)
-    text = originals[file] ||= File.read(path)
+    originals[file] ||= File.read(path)
     current = File.read(path)
-    abort "cannot apply #{m.name}: #{from.inspect} not in #{file}" unless current.include?(from)
-    File.write(path, current.sub(from) { to })
-    text # keep the original
+    applies = from.is_a?(Regexp) ? current.match?(from) : current.include?(from)
+    abort "cannot apply #{m.name}: #{from.inspect} not in #{file}" unless applies
+    replaced = from.is_a?(Regexp) ? current.sub(from, to) : current.sub(from) { to }
+    File.write(path, replaced) unless ENV["DRY"]
   end
   puts "\n=== #{m.name}"
+  next puts("    (dry run: the patterns apply)") if ENV["DRY"]
+
   output = IO.popen(tests_for(m.name), chdir: ROOT, err: %i[child out], &:read)
   restore.call
   failed = output.scan(/^test (\S+) \.\.\. FAILED$/).flatten.uniq.sort

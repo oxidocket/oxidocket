@@ -213,7 +213,14 @@ async fn bench_free_text_at_scale(pool: PgPool) {
     );
 
     let (id, key_text) = (detail.0, detail.1);
-    let find_issue = format!("bench{}x0@bench.example", 10);
+    // Quick search looks at the most recently updated issues for descriptions:
+    // make the issue holding this address one of them.
+    sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
+        .bind(issue_rows[0].0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let find_issue = "bench0x0@bench.example".to_owned();
     timed("issue list page (50, with descriptions)", async || {
         app.get("/api/v1/projects/BNCH/issues?limit=50&include=description")
             .token(&root)
