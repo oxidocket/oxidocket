@@ -386,44 +386,49 @@ known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
 
   | | plain | tokenised |
   |---|---|---|
-  | issue list page (50, with descriptions) | 21.7 ms | 22.8 ms |
-  | issue detail | 4.3 ms | 4.3 ms |
-  | 50 comments, all with addresses | 10.9 ms | 22.0 ms |
-  | activity feed (50 comments) | 12.0 ms | 22.3 ms |
-  | quick search, a word | 29.0 ms | 29.8 ms |
-  | OQL `comment ~` an address | 0.5 s | 0.3 s |
-  | export of the project (400,000 rows) | 19.8 s | 29.3 s |
+  | issue list page (50, with descriptions) | 21.7 ms | 22.3 ms |
+  | issue detail | 4.0 ms | 4.6 ms |
+  | 50 comments, all with addresses | 10.9 ms | 23.7 ms |
+  | activity feed (50 comments) | 11.6 ms | 23.0 ms |
+  | quick search, a word | 26.7 ms | 29.9 ms |
+  | OQL `comment ~` an address | 0.50 s | 0.54 s |
+  | export of the project (400,000 rows) | 19.1 s | 28.1 s |
 
   The export reads a row's values only when one of its texts holds a
   reference (before that guard: 39.6 s plain, 58.4 s tokenised).
 
-  Searching for an address (best of five, milliseconds), as an administrator
-  and as a member who cannot see every project (those run without bitmap scans
-  and with generic plans, `search::guard`). The popular address is in a tenth of
-  the issues; the rare one in one; the absent one in none. The plain build does
-  not search addresses at all (its text is searched as words): its columns show
-  the cost of the rest of the search.
+  Searching for an address (the sixth run on a connection, so with the generic
+  plan cached, milliseconds), as an administrator and as a member who cannot see
+  every project (those run without bitmap scans and with generic plans,
+  `search::guard`). The popular address is in a tenth of the issues, and
+  40,000 more values of it sit in a project the member cannot see; the rare one
+  is in one issue; the absent one in none. The plain build does not search
+  addresses at all (its text is searched as words): its columns show the cost of
+  the rest of the search.
 
   | | admin plain | admin tokenised | member plain | member tokenised |
   |---|---|---|---|---|
-  | quick search, popular | 5.4 | 27.0 | 18.2 | 524.7 |
-  | quick search, rare | 5.8 | 13.0 | 17.2 | 42.0 |
-  | quick search, absent | 5.4 | 8.2 | 17.4 | 21.8 |
-  | OQL `text ~`, popular (page and total) | 7.1 | 74.4 | 50.2 | 70.3 |
-  | OQL `text ~`, rare | 5.9 | 11.8 | 47.4 | 62.5 |
-  | OQL `text ~`, absent | 6.4 | 10.7 | 47.3 | 53.4 |
-  | project list `q`, popular | 15.3 | 39.9 | 16.3 | 40.0 |
-  | project list `q`, rare | 15.7 | 21.5 | 15.0 | 23.1 |
-  | project list `q`, absent | 16.4 | 21.0 | 17.3 | 21.5 |
+  | quick search, popular | 4.8 | 24.1 | 13.1 | 54.1 |
+  | quick search, rare | 4.6 | 17.4 | 13.5 | 25.9 |
+  | quick search, absent | 6.6 | 16.2 | 15.1 | 23.5 |
+  | OQL `text ~`, popular (page and total) | 6.9 | 258.1 | 33.6 | 54.7 |
+  | OQL `text ~`, rare | 4.8 | 5.3 | 41.9 | 48.7 |
+  | OQL `text ~`, absent | 5.0 | 4.5 | 36.2 | 41.7 |
+  | project list `q`, popular | 12.6 | 59.8 | 12.4 | 56.3 |
+  | project list `q`, rare | 11.3 | 52.1 | 12.1 | 51.1 |
+  | project list `q`, absent | 13.0 | 48.8 | 11.7 | 40.8 |
 
   `comment ~` is slow with or without addresses (it is evaluated per issue).
-  Addresses are searched by index: one `IN` over two lookups (a value's own
-  blind index, and the `pi_value_aliases` side table), each a btree, so a
-  restricted search needs no bitmap scan. (Two `EXISTS` joined by `OR` made the
-  planner scan every issue, and a GIN index on an array column was unusable
-  without bitmap scans: quick search of a common address was a 422 for every
-  non-admin.) A quick search of an address a tenth of the issues mention takes
-  about half a second for a restricted caller, against a 2 s limit.
+  Addresses are searched by index: a statement over a whole table joins one set
+  of hits (a value's own blind index and the `pi_value_aliases` side table,
+  limited to the caller's visible projects through `(value_bidx, project_id)`),
+  a short list of candidate rows (the quick search's window) probes the owner
+  index per row, so what a search costs does not depend on how many values of the
+  address exist, hidden ones included. Nothing needs a bitmap scan. (Joining the
+  set of hits to the candidate rows nested a loop over the hits, which took
+  seconds and timed out under the generic plans a restricted caller runs; two
+  `EXISTS` joined by `OR` scanned every issue; a GIN index on an array column was
+  unusable without bitmap scans.)
 
 ### Names, sessions, the login limiter and the audit log
 
