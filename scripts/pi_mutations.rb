@@ -67,7 +67,8 @@ MUTATIONS = [
   Mutation.new("detector: one-letter top-level domains accepted", [edit("pi/detect.rs", "letters.chars().count() >= 2", "letters.chars().count() >= 1")]),
   Mutation.new("detector: numeric top-level domains accepted", [edit("pi/detect.rs", ".find(|c: char| !is_letter_or_mark(c))", ".find(|c: char| !is_word(c))")]),
   Mutation.new("detector: local part limit 64 -> 65", [edit("pi/detect.rs", "const MAX_LOCAL: usize = 64;", "const MAX_LOCAL: usize = 65;")]),
-  Mutation.new("detector: trailing dot kept", [edit("pi/detect.rs", "trim_end_matches(['.', '-'])", "trim_end_matches(['-'])")]),
+  # (Keeping a trailing dot is an equivalent mutation: it is an empty label,
+  # which ends the list of labels either way. No such mutation here.)
   Mutation.new("detector: leading punctuation kept", [edit("pi/detect.rs", /kept = kept\s*\.trim_start_matches\(.*?\);/m, "kept = &kept[..];")]),
   Mutation.new("detector: over-long local part skipped, not clamped", [
     edit("pi/detect.rs", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {\n            return None;\n        }\n        if false {"),

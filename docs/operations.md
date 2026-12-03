@@ -378,20 +378,24 @@ known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
 
   | | plain | tokenised |
   |---|---|---|
-  | issue list page (50, with descriptions) | 22.0 ms | 23.2 ms |
-  | issue detail | 4.1 ms | 4.2 ms |
-  | 50 comments, all with addresses | 11.5 ms | 18.1 ms |
-  | activity feed (50 comments) | 11.2 ms | 18.5 ms |
-  | quick search, a word | 26.6 ms | 25.9 ms |
-  | quick search, an address | (not searched: text) | 10.4 ms |
-  | OQL `text ~` a word | 217 ms | 32.6 ms (varies with cache) |
-  | OQL `text ~` an address | (not searched: text) | 9.7 ms |
-  | OQL `comment ~` an address | 1.05 s | 1.06 s |
-  | export of the project (400,000 rows) | 38 s | 51 s |
+  | issue list page (50, with descriptions) | 23.1 ms | 24.7 ms |
+  | issue detail | 4.0 ms | 4.4 ms |
+  | 50 comments, all with addresses | 11.8 ms | 22.4 ms |
+  | activity feed (50 comments) | 12.4 ms | 24.0 ms |
+  | quick search, a word | 28.2 ms | 28.9 ms |
+  | quick search, an address | (not searched: text) | 12.5 ms |
+  | quick search, an address in a tenth of the issues | (not searched: text) | 24.4 ms |
+  | OQL `text ~` a word | 34 ms | 233 ms (34 to 233 ms in either mode: a plan that flips with the cache) |
+  | OQL `text ~` an address | (not searched: text) | 11.3 ms |
+  | OQL `text ~` an address in a tenth of the issues (page and total) | (not searched: text) | 89 ms |
+  | OQL `comment ~` an address | 1.29 s | 1.31 s |
+  | export of the project (400,000 rows) | 39.6 s | 58.4 s |
 
   `comment ~` is slow with or without addresses (it is evaluated per issue).
-  Addresses are searched by index; the plain column shows only the cost of
-  the unchanged paths.
+  Addresses are searched by index, as an `EXISTS` over the value rows (a hashed
+  sub-plan: an `ANY(ARRAY(...))` form was several times slower for an address
+  that a tenth of the issues mention, and the total of the count was lost to its
+  time limit); the plain column shows only the cost of the unchanged paths.
 
 ### Names, sessions, the login limiter and the audit log
 
