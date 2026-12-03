@@ -386,24 +386,44 @@ known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
 
   | | plain | tokenised |
   |---|---|---|
-  | issue list page (50, with descriptions) | 23.1 ms | 24.7 ms |
-  | issue detail | 4.0 ms | 4.4 ms |
-  | 50 comments, all with addresses | 11.8 ms | 22.4 ms |
-  | activity feed (50 comments) | 12.4 ms | 24.0 ms |
-  | quick search, a word | 28.2 ms | 28.9 ms |
-  | quick search, an address | (not searched: text) | 12.5 ms |
-  | quick search, an address in a tenth of the issues | (not searched: text) | 24.4 ms |
-  | OQL `text ~` a word | 34 ms | 233 ms (34 to 233 ms in either mode: a plan that flips with the cache) |
-  | OQL `text ~` an address | (not searched: text) | 11.3 ms |
-  | OQL `text ~` an address in a tenth of the issues (page and total) | (not searched: text) | 89 ms |
-  | OQL `comment ~` an address | 1.29 s | 1.31 s |
-  | export of the project (400,000 rows) | 39.6 s | 58.4 s |
+  | issue list page (50, with descriptions) | 21.7 ms | 22.8 ms |
+  | issue detail | 4.3 ms | 4.3 ms |
+  | 50 comments, all with addresses | 10.9 ms | 22.0 ms |
+  | activity feed (50 comments) | 12.0 ms | 22.3 ms |
+  | quick search, a word | 29.0 ms | 29.8 ms |
+  | OQL `comment ~` an address | 0.5 s | 0.3 s |
+  | export of the project (400,000 rows) | 19.8 s | 29.3 s |
+
+  The export reads a row's values only when one of its texts holds a
+  reference (before that guard: 39.6 s plain, 58.4 s tokenised).
+
+  Searching for an address (best of five, milliseconds), as an administrator
+  and as a member who cannot see every project (those run without bitmap scans
+  and with generic plans, `search::guard`). The popular address is in a tenth of
+  the issues; the rare one in one; the absent one in none. The plain build does
+  not search addresses at all (its text is searched as words): its columns show
+  the cost of the rest of the search.
+
+  | | admin plain | admin tokenised | member plain | member tokenised |
+  |---|---|---|---|---|
+  | quick search, popular | 5.4 | 27.0 | 18.2 | 524.7 |
+  | quick search, rare | 5.8 | 13.0 | 17.2 | 42.0 |
+  | quick search, absent | 5.4 | 8.2 | 17.4 | 21.8 |
+  | OQL `text ~`, popular (page and total) | 7.1 | 74.4 | 50.2 | 70.3 |
+  | OQL `text ~`, rare | 5.9 | 11.8 | 47.4 | 62.5 |
+  | OQL `text ~`, absent | 6.4 | 10.7 | 47.3 | 53.4 |
+  | project list `q`, popular | 15.3 | 39.9 | 16.3 | 40.0 |
+  | project list `q`, rare | 15.7 | 21.5 | 15.0 | 23.1 |
+  | project list `q`, absent | 16.4 | 21.0 | 17.3 | 21.5 |
 
   `comment ~` is slow with or without addresses (it is evaluated per issue).
-  Addresses are searched by index, as an `EXISTS` over the value rows (a hashed
-  sub-plan: an `ANY(ARRAY(...))` form was several times slower for an address
-  that a tenth of the issues mention, and the total of the count was lost to its
-  time limit); the plain column shows only the cost of the unchanged paths.
+  Addresses are searched by index: one `IN` over two lookups (a value's own
+  blind index, and the `pi_value_aliases` side table), each a btree, so a
+  restricted search needs no bitmap scan. (Two `EXISTS` joined by `OR` made the
+  planner scan every issue, and a GIN index on an array column was unusable
+  without bitmap scans: quick search of a common address was a 422 for every
+  non-admin.) A quick search of an address a tenth of the issues mention takes
+  about half a second for a restricted caller, against a 2 s limit.
 
 ### Names, sessions, the login limiter and the audit log
 
