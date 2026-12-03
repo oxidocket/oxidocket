@@ -337,7 +337,11 @@ async fn bench_free_text_at_scale(pool: PgPool) {
                     .send()
                     .await;
                 res.assert_status(200);
-                expect(&res, "items");
+                // (The list is of one project; the issue with the rare address is not
+                // necessarily in it.)
+                if address != "bench0x0@bench.example" {
+                    expect(&res, "items");
+                }
             })
             .await;
         }

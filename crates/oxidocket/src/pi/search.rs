@@ -75,17 +75,20 @@ pub fn mentions_sql(table: &str, id_expr: &str, columns: &[&str], bidx: &str) ->
         .map(|c| format!("'{c}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    // Two branches, each served by a btree index (a value's own index, an alias
-    // index): an OR inside one scan would need a bitmap scan, which a restricted
-    // search is not allowed (see `search::guard`).
+    // One `IN` over two arms, each served by a btree index (a value's own index,
+    // an alias index): a plain `IN` the planner can turn into a join (two
+    // `EXISTS` joined by `OR` it cannot: it then scans every row), and no OR
+    // inside one scan, which would need a bitmap scan, which a restricted search
+    // is not allowed (see `search::guard`).
     format!(
-        "(EXISTS (SELECT 1 FROM pi_values v
-                   WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}'
-                     AND (CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END) = {id_expr}
-                     AND v.owner_column IN ({columns}))
-          OR EXISTS (SELECT 1 FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
-                      WHERE a.alias_bidx = {bidx} AND v.owner_table = '{table}'
-                        AND (CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END) = {id_expr}
-                        AND v.owner_column IN ({columns})))"
+        "{id_expr} IN (SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
+                         FROM pi_values v
+                        WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}'
+                          AND v.owner_column IN ({columns})
+                       UNION ALL
+                       SELECT CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END
+                         FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
+                        WHERE a.alias_bidx = {bidx} AND v.owner_table = '{table}'
+                          AND v.owner_column IN ({columns}))"
     )
 }
