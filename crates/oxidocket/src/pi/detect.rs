@@ -243,6 +243,11 @@ mod tests {
         // A service address: tokenised on purpose (it is not worth telling
         // apart from a person's, and a shared mailbox is still personal data).
         ("git clone git@github.com:org/repo.git", &["git@github.com"]),
+        // False positives that are kept: they round trip, so tokenising them
+        // costs nothing, and telling them apart would need lists that go stale.
+        ("logo@2x.png", &["logo@2x.png"]),
+        ("pkg@1.0.0-rc.next", &["pkg@1.0.0-rc.next"]),
+        ("https://u:p@host.example.com/x", &["p@host.example.com"]),
         // Not addresses.
         ("user@host", &[]),
         ("ssh root@server -p 22", &[]),

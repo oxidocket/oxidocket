@@ -266,13 +266,22 @@ async fn settle(
             .bind(format!("pi:{}:{}:{}", owner.table, owner.id, owner.column))
             .execute(&mut *conn)
             .await?;
+        // The owner's values for these addresses (found by blind index; the
+        // spelling decides whether one is reused, so each is opened).
+        let indexes: Vec<Vec<u8>> = values
+            .iter()
+            .filter_map(|v| detect::blind_index(key, v.kind, &v.spelling))
+            .map(|b| b.to_vec())
+            .collect();
         let rows: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(
             "SELECT id, kind, value_ct FROM pi_values
-              WHERE owner_table = $1 AND owner_id = $2 AND owner_column = $3",
+              WHERE owner_table = $1 AND owner_id = $2 AND owner_column = $3
+                AND value_bidx = ANY($4)",
         )
         .bind(owner.table)
         .bind(&owner.id)
         .bind(owner.column)
+        .bind(&indexes)
         .fetch_all(&mut *conn)
         .await?;
         for (id, kind, ct) in rows {

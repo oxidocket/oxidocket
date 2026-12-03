@@ -78,6 +78,7 @@ pub fn mentions_sql(table: &str, id_expr: &str, columns: &[&str], bidx: &str) ->
     format!(
         "EXISTS (SELECT 1 FROM pi_values v
                   WHERE v.value_bidx = {bidx} AND v.owner_table = '{table}'
-                    AND v.owner_id = {id_expr}::text AND v.owner_column IN ({columns}))"
+                    AND (CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END) = {id_expr}
+                    AND v.owner_column IN ({columns}))"
     )
 }

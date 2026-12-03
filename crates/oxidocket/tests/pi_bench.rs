@@ -269,6 +269,11 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        assert!(
+            !res.json["issues"].as_array().unwrap().is_empty(),
+            "{}",
+            res.text()
+        );
     })
     .await;
     timed("OQL text ~ a word", async || {
@@ -288,6 +293,11 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        assert!(
+            !res.json["items"].as_array().unwrap().is_empty(),
+            "{}",
+            res.text()
+        );
     })
     .await;
     timed("OQL comment ~ an address", async || {
@@ -299,6 +309,11 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        assert!(
+            !res.json["items"].as_array().unwrap().is_empty(),
+            "{}",
+            res.text()
+        );
     })
     .await;
 

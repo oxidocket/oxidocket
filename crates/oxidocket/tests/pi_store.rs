@@ -5,6 +5,7 @@
 
 mod common;
 mod pi_support;
+mod scan_support;
 mod work_support;
 
 use futures_util::future::join_all;

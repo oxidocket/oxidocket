@@ -8,7 +8,6 @@
 use serde::Serialize;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
-use uuid::Uuid;
 
 use crate::{
     crypto::SecretKey,
@@ -92,22 +91,4 @@ pub async fn erase(
         .await?
         .rows_affected();
     Ok((kind, deleted))
-}
-
-/// The ids of the values a row owns (for tests and diagnostics).
-pub async fn owned_by(
-    conn: &mut PgConnection,
-    table: &str,
-    id: &str,
-    column: &str,
-) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM pi_values WHERE owner_table = $1 AND owner_id = $2 AND owner_column = $3
-          ORDER BY id",
-    )
-    .bind(table)
-    .bind(id)
-    .bind(column)
-    .fetch_all(&mut *conn)
-    .await
 }

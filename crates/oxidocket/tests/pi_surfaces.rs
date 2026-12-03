@@ -7,6 +7,7 @@ mod common;
 mod mcp_support;
 mod pi_support;
 mod portability_support;
+mod scan_support;
 mod work_support;
 
 use common::{TestApp, TestUser};
@@ -274,6 +275,8 @@ async fn no_column_of_any_table_holds_an_address_written_into_free_text(pool: Pg
     for address in A.all() {
         assert_nowhere(&pool, address).await;
     }
+    // The same, as a backup sees it.
+    pi_support::assert_dump_clean(&pool, &A.all());
     // What was written is stored: sealed values and references, nothing else.
     let values: i64 = sqlx::query_scalar("SELECT count(*) FROM pi_values")
         .fetch_one(&pool)
@@ -429,7 +432,10 @@ async fn every_surface_shows_the_original_text(pool: PgPool) {
         "/api/v1/search/suggest?oql=parent%20%3D%20&pos=9",
     )
     .await;
-    let _ = suggest;
+    assert!(
+        suggest.contains(A.renamed),
+        "issue suggestions show the summary: {suggest}"
+    );
     app.post("/api/v1/search/recent")
         .token(member)
         .json(json!({ "issue": key }))
@@ -439,6 +445,16 @@ async fn every_surface_shows_the_original_text(pool: PgPool) {
         body_of(app, member, "/api/v1/search/recent")
             .await
             .contains(A.renamed)
+    );
+    // The administrators' audit view resolves what an entry is about (a
+    // filter, a token) to its name as it is now.
+    let audit = body_of(app, &fx.root, "/api/v1/admin/audit?limit=200").await;
+    for a in [A.filter_name, A.token] {
+        assert!(audit.contains(a), "the audit view shows {a}: {audit}");
+    }
+    assert!(
+        !audit.contains('\u{E000}'),
+        "no reference in the audit view"
     );
     // MCP: reading and searching.
     let agent = app.mcp_key(member, &["issues.read", "issues.search"]).await;
@@ -1233,8 +1249,54 @@ fn urlencode(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// An unused import keeps the harness honest about what `Uuid` is for.
-#[test]
-fn uuids_are_parsed_by_the_fixture() {
-    assert!(Uuid::parse_str("00000000-0000-0000-0000-000000000000").is_ok());
+/// Realtime events carry ids and field names, never the text: nothing an
+/// address could leak through (SSE, other pods).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn realtime_events_never_carry_the_text(pool: PgPool) {
+    let app = TestApp::new(pool);
+    app.listen_for_events().await;
+    let mut rx = app.state.events.subscribe();
+    let t = team(&app, "EVT").await;
+    let address = "Event.pi7q@zz-pi-test.example";
+    let issue = create_issue(
+        &app,
+        &t.member,
+        "EVT",
+        json!({ "summary": format!("Mail {address}"), "description": format!("cc {address}") }),
+    )
+    .await;
+    let key = issue["key"].as_str().unwrap();
+    app.patch(&format!("/api/v1/issues/{key}"))
+        .token(&t.member)
+        .json(json!({ "summary": format!("Again {address}"), "labels": ["x"] }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/issues/{key}/comments"))
+        .token(&t.member)
+        .json(json!({ "body": format!("write to {address}") }))
+        .send()
+        .await
+        .assert_status(201);
+    portability_support::run_jobs(&app).await;
+    let marker =
+        oxidocket::coord::events::Event::new("user:marker", "test.marker", json!({ "n": 1 }));
+    app.state.events.publish(app.db(), &marker).await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("events arrive")
+            .expect("channel");
+        if event.kind == marker.kind {
+            break;
+        }
+        seen.push(event);
+    }
+    assert!(seen.len() >= 3, "{} events", seen.len());
+    for event in &seen {
+        let text = format!("{} {} {}", event.topic, event.kind, event.data);
+        assert!(!text.to_lowercase().contains("pi7q"), "{text}");
+        assert!(!text.contains('\u{E000}'), "{text}");
+    }
 }

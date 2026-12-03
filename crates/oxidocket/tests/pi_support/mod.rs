@@ -3,11 +3,10 @@
 //! project with an issue that mentions an address everywhere.
 #![allow(dead_code, clippy::unwrap_used, clippy::too_many_lines)]
 
-use std::collections::BTreeSet;
-
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+pub use crate::scan_support::plaintext_hits;
 use crate::{
     common::{TestApp, TestResponse, TestUser},
     work_support::{Team, create_issue, team},
@@ -29,46 +28,6 @@ pub fn needles(address: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
-}
-
-/// Every text, jsonb, bytea and array column of every table.
-pub async fn schema_columns(pool: &PgPool) -> Vec<(String, String, String)> {
-    sqlx::query_as(
-        "SELECT table_name::text, column_name::text, data_type::text
-           FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations'
-            AND data_type IN ('text', 'character varying', 'jsonb', 'json', 'inet', 'bytea', 'ARRAY')
-          ORDER BY 1, 2",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
-/// The `table.column`s whose cells contain `needle` (any case; as text,
-/// jsonb or raw bytes).
-pub async fn plaintext_hits(pool: &PgPool, needle: &str) -> Vec<String> {
-    let mut hits = BTreeSet::new();
-    for (table, column, kind) in schema_columns(pool).await {
-        let sql = if kind == "bytea" {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE position(convert_to($1, 'UTF8') in \"{column}\") > 0"
-            )
-        } else {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%' || $1 || '%'"
-            )
-        };
-        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(needle)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        if n > 0 {
-            hits.insert(format!("{table}.{column}"));
-        }
-    }
-    hits.into_iter().collect()
 }
 
 /// Panic unless no column of any table holds any form of `address`.
@@ -95,4 +54,54 @@ pub async fn body_of(app: &TestApp, user: &TestUser, path: &str) -> String {
     let res: TestResponse = app.get(path).token(user).send().await;
     res.assert_status(200);
     res.text()
+}
+
+/// Panic if a `pg_dump` of the database (what a backup, a replica or a
+/// support engineer would see) contains any form of `address`. Skipped, with a
+/// note, where `pg_dump` is not installed or cannot talk to the server.
+pub fn assert_dump_clean(pool: &PgPool, addresses: &[&str]) {
+    use std::process::Command;
+    let Some(url) = std::env::var("DATABASE_URL")
+        .ok()
+        .and_then(|u| url::Url::parse(&u).ok())
+    else {
+        return;
+    };
+    let database = pool
+        .connect_options()
+        .get_database()
+        .unwrap_or("postgres")
+        .to_owned();
+    let dump = Command::new("pg_dump")
+        .args([
+            "--no-owner",
+            "--format=plain",
+            "-h",
+            url.host_str().unwrap_or("localhost"),
+        ])
+        .args([
+            "-p",
+            &url.port().unwrap_or(5432).to_string(),
+            "-U",
+            url.username(),
+        ])
+        .arg(&database)
+        .env("PGPASSWORD", url.password().unwrap_or_default())
+        .output();
+    let dump = match dump {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_lowercase(),
+        other => {
+            eprintln!("pg_dump skipped: {other:?}");
+            return;
+        }
+    };
+    assert!(dump.contains("pi_values"), "the dump is of this database");
+    for address in addresses {
+        for needle in needles(address) {
+            assert!(
+                !dump.contains(&needle.to_lowercase()),
+                "pg_dump holds {needle:?}"
+            );
+        }
+    }
 }

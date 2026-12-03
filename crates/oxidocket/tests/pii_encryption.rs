@@ -7,6 +7,7 @@
 mod common;
 mod identity_support;
 mod portability_support;
+mod scan_support;
 mod work_support;
 
 use std::collections::BTreeSet;
@@ -22,6 +23,7 @@ use oxidocket::{
         name::{AVATAR_URL, DISPLAY_NAME, USERNAME},
     },
 };
+use scan_support::{Scan, plaintext_hits_in, schema_columns};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -43,53 +45,19 @@ fn signup_app(pool: PgPool) -> TestApp {
 
 /// Every cell of every column that can hold text that contains `needle`
 /// (any case; as text, jsonb or raw bytes), as `table.column`, except tokenised
-/// free text: a username in an `@mention` stays text there (`tests/pi_tokens.rs`
+/// free text: a username in an `@mention` stays text there (`tests/pi_surfaces.rs`
 /// scans those columns for email addresses).
 async fn plaintext_hits(pool: &PgPool, needle: &str) -> Vec<String> {
-    let mut hits = Vec::new();
-    for (table, column, kind) in schema_columns(pool).await {
+    plaintext_hits_in(pool, needle, |table, column| {
         // What is structured in free text (the people in issue history) must
         // not hold a name.
-        let structured = match (pii::class_of(&table, &column), table.as_str()) {
-            (Some(Class::Tokenised), "issue_history") => " AND field = 'assignee'",
-            (Some(Class::Tokenised), _) => continue,
-            _ => "",
-        };
-        let sql = if kind == "bytea" {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE position(convert_to($1, 'UTF8') in \"{column}\") > 0"
-            )
-        } else {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%' || $1 || '%'{structured}"
-            )
-        };
-        let mut n = 0;
-        for candidate in [needle.to_owned(), needle.to_lowercase()] {
-            n += sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.clone()))
-                .bind(candidate)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+        match (pii::class_of(table, column), table) {
+            (Some(Class::Tokenised), "issue_history") => Scan::Where(" AND field = 'assignee'"),
+            (Some(Class::Tokenised), _) => Scan::Skip,
+            _ => Scan::All,
         }
-        if n > 0 {
-            hits.push(format!("{table}.{column}"));
-        }
-    }
-    hits
-}
-
-async fn schema_columns(pool: &PgPool) -> Vec<(String, String, String)> {
-    sqlx::query_as(
-        "SELECT table_name::text, column_name::text, data_type::text
-           FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations'
-            AND data_type IN ('text', 'character varying', 'jsonb', 'json', 'inet', 'bytea', 'ARRAY')
-          ORDER BY 1, 2",
-    )
-    .fetch_all(pool)
+    })
     .await
-    .unwrap()
 }
 
 async fn signup(app: &TestApp, username: &str) -> common::TestResponse {
