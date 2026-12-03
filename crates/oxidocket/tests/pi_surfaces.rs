@@ -2141,6 +2141,61 @@ async fn an_edit_takes_the_owner_row_before_its_values(
     edit.assert_status(200);
 }
 
+/// Edits of one text take turns (an advisory lock per owner column), so none
+/// leaves values nothing points at. Deterministic: another connection holds
+/// the lock; the edit must wait for it, and finish once it is released.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_edit_waits_for_the_lock_of_its_text(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let c = app
+        .post(&format!("/api/v1/issues/{}/comments", fx.issue))
+        .token(m)
+        .json(json!({ "body": "old c1@lock.example" }))
+        .send()
+        .await;
+    c.assert_status(201);
+    let id = c.json["id"].as_str().unwrap();
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *holder).await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pi:comments:{id}:body"))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let edit = app
+        .patch(&format!("/api/v1/issues/{}/comments/{id}", fx.issue))
+        .token(m)
+        .json(json!({ "body": "new c2@lock.example" }))
+        .send();
+    let release = async {
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(
+                waited < 500,
+                "the edit never waited for the lock of its text"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        sqlx::query("COMMIT").execute(&mut *holder).await.unwrap();
+    };
+    let (edit, ()) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        futures_util::future::join(edit, release),
+    )
+    .await
+    .expect("the edit never finished");
+    edit.assert_status(200);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_comment_edit_takes_its_row_before_its_values(pool: PgPool) {
     let fx = fixture(pool.clone()).await;

@@ -147,7 +147,7 @@ MUTATIONS = [
     edit("search/oql/compile.rs", "if addresses.is_empty() {", "if true || addresses.is_empty() {"),
   ]),
   Mutation.new("search: the owner column is ignored", [
-    edit("pi/search.rs", /AND v\.owner_column IN \(\{columns\}\)\n/, "AND true\n"),
+    edit("pi/search.rs", /AND v\.owner_column IN \(\{columns\}\)\{visible\}\n/, "AND true{visible}\n"),
   ]),
   Mutation.new("search: the alias side-table lookup removed", [
     edit("pi/search.rs", "WHERE a.value_id = v.id AND a.alias_bidx = {bidx}", "WHERE false AND a.value_id = v.id AND a.alias_bidx = {bidx}"),
