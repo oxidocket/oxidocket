@@ -200,7 +200,7 @@ async fn list_issues(
         .is_some_and(|i| split(i).any(|f| f == "description"));
     let filter = build_filter(&state, &user, &p, q).await?;
     let rows = issues::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         p.id,
         &p.key,
@@ -331,7 +331,12 @@ async fn get_issue(
 ) -> ApiResult<Json<Issue>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     Ok(Json(
-        issues::get(&state.db, &state.config.secret_key, i.id).await?,
+        issues::get(
+            &mut *state.db.acquire().await?,
+            &state.config.secret_key,
+            i.id,
+        )
+        .await?,
     ))
 }
 
@@ -386,7 +391,12 @@ async fn update_issue(
                     detail: Some(detail),
                     errors: None,
                 },
-                current: issues::get(&state.db, &state.config.secret_key, i.id).await?,
+                current: issues::get(
+                    &mut *state.db.acquire().await?,
+                    &state.config.secret_key,
+                    i.id,
+                )
+                .await?,
             };
             let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
             res.headers_mut().insert(

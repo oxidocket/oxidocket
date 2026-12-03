@@ -246,6 +246,11 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "auth_provider.delete" => format!("deleted {}", t("sign-in provider")),
         "audit.export" => "exported the audit log".into(),
         "job.retry" => format!("retried {job}"),
+        "pi.find" => "looked up an email address in free text".into(),
+        "pi.erase" => {
+            let n = c.data.get("erased").and_then(Value::as_u64).unwrap_or(0);
+            format!("erased an email address from free text ({n} stored value(s))")
+        }
         "job.cancel" => format!("cancelled {job}"),
         "filter.create" => format!("saved {}", t("filter")),
         "filter.update" => format!("changed {}", t("filter")),

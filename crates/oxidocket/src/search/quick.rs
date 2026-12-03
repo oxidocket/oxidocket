@@ -156,7 +156,13 @@ pub fn issue_statement(
     // An issue key (`OXI-12`) is looked up, not searched as text.
     if q.chars().count() >= MIN_TEXT_LEN
         && parse_issue_key(q).is_none()
-        && let Some(anywhere) = text_match(sql, &["i.summary", "i.description"], q)
+        && let Some(anywhere) = {
+            // The window is a short list of candidates: each is looked up.
+            sql.address_by_row = true;
+            let anywhere = text_match(sql, &["i.summary", "i.description"], q);
+            sql.address_by_row = false;
+            anywhere
+        }
     {
         let summary_match =
             text_match(sql, &["i.summary"], q).unwrap_or_else(|| "false".to_owned());
@@ -215,7 +221,7 @@ async fn issues(
     q: &str,
     limit: u32,
 ) -> ApiResult<Vec<IssueHit>> {
-    let mut sql = Sql::new(user_id);
+    let mut sql = Sql::new(user_id).with_key(key);
     let Some(text) = issue_statement(&mut sql, scope.projects.clone(), scope.restricted, q, limit)
     else {
         return Ok(Vec::new());

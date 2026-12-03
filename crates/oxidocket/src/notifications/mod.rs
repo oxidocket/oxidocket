@@ -558,8 +558,8 @@ impl Row {
 pub type Cursor = (DateTime<Utc>, Uuid);
 
 /// `user_id`'s notifications, newest first, at most `limit + 1` rows.
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn list(
+    conn: &mut PgConnection,
     key: &SecretKey,
     user_id: Uuid,
     unread_only: bool,
@@ -589,9 +589,18 @@ pub async fn list<'e>(
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_notification(key)).collect())
+    let mut inbox: Vec<Notification> = rows.into_iter().map(|r| r.into_notification(key)).collect();
+    let mut batch = crate::pi::Batch::new();
+    for n in &mut inbox {
+        batch.text(
+            crate::work::issues::text_owner(n.issue.id, "summary"),
+            &mut n.issue.summary,
+        );
+    }
+    batch.resolve(conn, key).await?;
+    Ok(inbox)
 }
 
 /// Unread notifications `user_id` can still see.

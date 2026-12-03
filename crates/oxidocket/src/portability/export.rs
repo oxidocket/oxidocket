@@ -36,6 +36,7 @@ use crate::{
     agile::import::{self as agile_import, AgileData},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi,
     state::AppState,
     users,
 };
@@ -280,6 +281,46 @@ where
     out.flush(batch).await
 }
 
+/// A record read together with the personal values its texts point at (see
+/// `crate::pi`): the archive carries the texts as written, and a snapshot
+/// export cannot query while it streams, so each row brings its values.
+#[derive(sqlx::FromRow)]
+struct Tokenised<T> {
+    #[sqlx(flatten)]
+    rec: T,
+    pi: Value,
+    pi_owner: String,
+}
+
+impl<T> Tokenised<T> {
+    /// `columns` and `fill` name the texts of the record: `fill` pushes each
+    /// into the batch with `owner(column)`.
+    fn open(
+        mut self,
+        key: &SecretKey,
+        table: &'static str,
+        fill: impl for<'a> FnOnce(&'a mut T, &mut pi::Batch<'a>, &dyn Fn(&'static str) -> pi::Owner),
+    ) -> T {
+        let known = pi::Known::from_json(key, &self.pi);
+        let mut batch = pi::Batch::new();
+        let owner_id = self.pi_owner.clone();
+        fill(&mut self.rec, &mut batch, &|column| {
+            pi::Owner::new(table, &owner_id, column)
+        });
+        batch.apply(&known);
+        self.rec
+    }
+}
+
+/// `SELECT` columns for [`Tokenised`]: the values of row `id` of `table`.
+/// `columns` are its tokenised text columns.
+fn tokens(table: &str, id: &str, columns: &[&str]) -> String {
+    format!(
+        "{}, ({id})::text AS pi_owner",
+        pi::Known::select_sql(table, id, columns)
+    )
+}
+
 /// What to export, fixed at the start of the snapshot.
 struct Plan<'a> {
     req: &'a ExportJob,
@@ -338,11 +379,18 @@ async fn entity(
         }
         Entity::Settings | Entity::Providers | Entity::NotificationSettings => Ok(()),
         Entity::Projects => {
-            let sql =
+            let sql = format!(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
-                              transitions_restricted, issue_seq, created_by, created_at, updated_at
-                         FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"";
-            rows(read, sql.to_owned(), ids, out, |r: ProjectRecord| r).await
+                        transitions_restricted, issue_seq, created_by, created_at, updated_at, {}
+                   FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"",
+                tokens("projects", "projects.id", &["description"])
+            );
+            rows(read, sql, ids, out, |r: Tokenised<ProjectRecord>| {
+                r.open(p.key, "projects", |rec, batch, owner| {
+                    batch.text(owner("description"), &mut rec.description);
+                })
+            })
+            .await
         }
         Entity::Members => {
             let sql = "SELECT project_id, user_id, role, added_at FROM project_members
@@ -365,19 +413,33 @@ async fn entity(
             rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
         }
         Entity::Issues => {
-            let sql =
+            let sql = format!(
                 "SELECT id, project_id, number, type_id, status_id, summary, description, priority,
-                              assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
-                              created_at, updated_at, resolved_at
-                         FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number";
-            rows(read, sql.to_owned(), ids, out, |r: IssueRecord| r).await
+                        assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
+                        created_at, updated_at, resolved_at, {}
+                   FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number",
+                tokens("issues", "issues.id", &["summary", "description"])
+            );
+            rows(read, sql, ids, out, |r: Tokenised<IssueRecord>| {
+                r.open(p.key, "issues", |rec, batch, owner| {
+                    batch.text(owner("summary"), &mut rec.summary);
+                    batch.text(owner("description"), &mut rec.description);
+                })
+            })
+            .await
         }
         Entity::Comments => {
             let sql = format!(
-                "SELECT id, issue_id, author_id, body, created_at, updated_at FROM comments
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id"
+                "SELECT id, issue_id, author_id, body, created_at, updated_at, {} FROM comments
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id",
+                tokens("comments", "comments.id", &["body"])
             );
-            rows(read, sql, ids, out, |r: CommentRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<CommentRecord>| {
+                r.open(p.key, "comments", |rec, batch, owner| {
+                    batch.text(owner("body"), &mut rec.body);
+                })
+            })
+            .await
         }
         Entity::Links => {
             // Both ends must be exported; the rest are counted as dropped.
@@ -396,11 +458,25 @@ async fn entity(
         }
         Entity::History => {
             // Insertion order breaks ties; imports re-insert in file order.
-            let sql = format!(
-                "SELECT issue_id, actor_id, at, field, old_value, new_value FROM issue_history
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id"
+            let sql =
+                format!(
+                "SELECT issue_id, actor_id, at, field, old_value, new_value, {} FROM issue_history
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id",
+                tokens("issue_history", "issue_history.id", &["old_value", "new_value"])
             );
-            rows(read, sql, ids, out, |r: HistoryRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<HistoryRecord>| {
+                r.open(p.key, "issue_history", |rec, batch, owner| {
+                    for (column, value) in [
+                        ("old_value", &mut rec.old_value),
+                        ("new_value", &mut rec.new_value),
+                    ] {
+                        if let Some(value) = value {
+                            batch.json(&owner(column), value);
+                        }
+                    }
+                })
+            })
+            .await
         }
         Entity::Boards => cached(out, &p.agile.boards).await,
         Entity::BoardColumns => cached(out, &p.agile.columns).await,
@@ -409,11 +485,19 @@ async fn entity(
         Entity::SprintIssues => cached(out, &p.agile.sprint_issues).await,
         Entity::SavedFilters => {
             let sql = format!(
-                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at
+                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at, {}
                    FROM saved_filters WHERE {} ORDER BY id",
+                tokens("saved_filters", "saved_filters.id", &["name", "description", "oql"]),
                 filters_where(instance)
             );
-            rows(read, sql, ids, out, |r: SavedFilterRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<SavedFilterRecord>| {
+                r.open(p.key, "saved_filters", |rec, batch, owner| {
+                    batch.text(owner("name"), &mut rec.name);
+                    batch.text(owner("description"), &mut rec.description);
+                    batch.text(owner("oql"), &mut rec.oql);
+                })
+            })
+            .await
         }
         Entity::FilterStars => {
             let sql = format!(
@@ -505,7 +589,7 @@ pub async fn run(
     .await?;
     let mut agile = AgileData::default();
     for id in &project_ids {
-        let one = agile_import::export_project(&mut read, *id).await?;
+        let one = agile_import::export_project(&mut read, &state.config.secret_key, *id).await?;
         agile.boards.extend(one.boards);
         agile.columns.extend(one.columns);
         agile.board_ranks.extend(one.board_ranks);

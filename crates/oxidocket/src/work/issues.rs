@@ -4,7 +4,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -18,6 +18,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     users::{self, UserRef},
 };
 
@@ -208,30 +209,56 @@ macro_rules! select {
     };
 }
 
-pub async fn get<'e>(db: impl PgExecutor<'e>, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
+/// The owner of an issue's `summary` or `description` text.
+pub fn text_owner(issue_id: Uuid, column: &'static str) -> Owner {
+    Owner::new("issues", issue_id, column)
+}
+
+/// Put the original text (addresses interpolated, see `crate::pi`) into
+/// `issues` and their parents, with one query.
+pub async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    issues: &mut [Issue],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for i in issues.iter_mut() {
+        batch.text(text_owner(i.id, "summary"), &mut i.summary);
+        batch.opt(text_owner(i.id, "description"), &mut i.description);
+        if let Some(p) = &mut i.parent {
+            batch.text(text_owner(p.id, "summary"), &mut p.summary);
+        }
+    }
+    batch.resolve(conn, key).await
+}
+
+pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Issue> {
     let row: Row = sqlx::query_as(select!("WHERE i.id = $1"))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("issue"))?;
-    Ok(row.into_issue(key))
+    let mut issue = [row.into_issue(key)];
+    interpolate(conn, key, &mut issue).await?;
+    let [issue] = issue;
+    Ok(issue)
 }
 
 /// The issues with these ids, in the order given (missing ids are skipped).
 /// No permission check: callers pass ids they have already authorized.
-pub async fn get_many<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn get_many(
+    conn: &mut PgConnection,
     key: &SecretKey,
     ids: &[Uuid],
 ) -> ApiResult<Vec<Issue>> {
     let rows: Vec<Row> = sqlx::query_as(select!("WHERE i.id = ANY($1)"))
         .bind(ids)
-        .fetch_all(db)
+        .fetch_all(&mut *conn)
         .await?;
-    let mut by_id: std::collections::HashMap<Uuid, Issue> = rows
-        .into_iter()
-        .map(|r| (r.id, r.into_issue(key)))
-        .collect();
+    let mut found: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
+    interpolate(conn, key, &mut found).await?;
+    let mut by_id: std::collections::HashMap<Uuid, Issue> =
+        found.into_iter().map(|i| (i.id, i)).collect();
     Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
@@ -276,7 +303,12 @@ pub(super) fn normalize_labels(
     let mut out: Vec<String> = Vec::new();
     for label in labels {
         let l = label.trim();
-        if l.is_empty()
+        if !pi::detect::find_all(l).is_empty() {
+            errors.add(
+                field,
+                format!("invalid label {l:?}: labels are identifiers, not email addresses"),
+            );
+        } else if l.is_empty()
             || l.chars().count() > 50
             || l.contains(|c: char| c.is_whitespace() || c.is_control() || c == ',')
         {
@@ -491,7 +523,31 @@ pub(super) struct IssueRecord {
     pub resolved_at: Option<Option<DateTime<Utc>>>,
 }
 
-pub(super) async fn insert_record(conn: &mut PgConnection, r: &IssueRecord) -> ApiResult<()> {
+/// Insert an issue; its summary and description are tokenised on the way.
+pub(super) async fn insert_record(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    r: &IssueRecord,
+) -> ApiResult<()> {
+    let (mut summary, mut description) = (r.summary.clone(), r.description.clone());
+    pi::tokenise_in_place(
+        conn,
+        key,
+        &text_owner(r.id, "summary"),
+        pi::Scope::Project(r.project_id),
+        pi::Mode::New,
+        &mut [&mut summary],
+    )
+    .await?;
+    pi::tokenise_in_place(
+        conn,
+        key,
+        &text_owner(r.id, "description"),
+        pi::Scope::Project(r.project_id),
+        pi::Mode::New,
+        &mut [&mut description],
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
                              priority, assignee_id, reporter_id, labels, due_date, estimate,
@@ -506,8 +562,8 @@ pub(super) async fn insert_record(conn: &mut PgConnection, r: &IssueRecord) -> A
     .bind(r.number)
     .bind(r.type_id)
     .bind(r.status_id)
-    .bind(&r.summary)
-    .bind(&r.description)
+    .bind(&summary)
+    .bind(&description)
     .bind(r.priority)
     .bind(r.assignee_id)
     .bind(r.reporter_id)
@@ -659,6 +715,7 @@ pub async fn create(
     let rank = next_rank(conn, events, project_id).await?;
     insert_record(
         conn,
+        key,
         &IssueRecord {
             id,
             project_id,
@@ -976,6 +1033,7 @@ pub fn updated_data(after: &Issue, fields: &[&str], actor: Uuid) -> Value {
 /// [`update`] without publishing `issue.updated`: returns the issue and the
 /// changed fields, so a caller (e.g. a board move) can announce the change
 /// itself in a single event. Neighbour respacing is still published.
+#[allow(clippy::too_many_lines)]
 pub async fn apply(
     conn: &mut PgConnection,
     events: &Events,
@@ -1038,9 +1096,28 @@ pub async fn apply(
         None
     };
 
+    // Only a text that changed is tokenised again; `None` keeps what is stored.
+    let (mut summary, mut description) = (
+        (v.summary != before.summary).then(|| v.summary.clone()),
+        (before.description.as_deref() != Some(v.description.as_str()))
+            .then(|| v.description.clone()),
+    );
+    for (column, text) in [("summary", &mut summary), ("description", &mut description)] {
+        if let Some(text) = text {
+            pi::tokenise_in_place(
+                conn,
+                key,
+                &text_owner(issue_id, column),
+                pi::Scope::Project(before.project_id),
+                pi::Mode::Replace,
+                &mut [text],
+            )
+            .await?;
+        }
+    }
     sqlx::query(
         "UPDATE issues SET
-            summary = $2, description = $3, type_id = $4, status_id = $5, priority = $6,
+            summary = COALESCE($2, summary), description = COALESCE($3, description), type_id = $4, status_id = $5, priority = $6,
             assignee_id = $7, labels = $8, due_date = $9, estimate = $10, parent_id = $11,
             resolved_at = CASE
                 WHEN (SELECT category FROM statuses WHERE id = $5) <> 'done' THEN NULL
@@ -1050,11 +1127,12 @@ pub async fn apply(
           WHERE id = $1
             AND (summary, description, type_id, status_id, priority, assignee_id, labels,
                  due_date, estimate, parent_id)
-                IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                IS DISTINCT FROM (COALESCE($2, summary), COALESCE($3, description),
+                                  $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(issue_id)
-    .bind(&v.summary)
-    .bind(&v.description)
+    .bind(&summary)
+    .bind(&description)
     .bind(v.type_id)
     .bind(v.status_id)
     .bind(v.priority)
@@ -1074,7 +1152,7 @@ pub async fn apply(
     }
 
     let after = get(&mut *conn, key, issue_id).await?;
-    let mut fields = history::record_changes(conn, actor, &before, &after).await?;
+    let mut fields = history::record_changes(conn, key, actor, &before, &after).await?;
     if after.rank != before.rank {
         fields.push("rank"); // ordering is not history, but clients need to know
     }
@@ -1370,7 +1448,8 @@ pub async fn delete(
             target_type: "issue",
             target_id: issue_id.to_string(),
             project_id: Some(issue.project_id),
-            data: json!({ "key": issue.key, "summary": issue.summary }),
+            // A copy of the title in the permanent log: nothing recoverable.
+            data: json!({ "key": issue.key, "summary": pi::redact(&issue.summary) }),
         },
     )
     .await?;
@@ -1460,8 +1539,8 @@ pub(crate) fn like_pattern(q: &str) -> String {
 
 /// Issues of a project matching `filter`, at most `limit + 1` (for paging).
 #[allow(clippy::too_many_arguments)]
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn list(
+    conn: &mut PgConnection,
     key: &SecretKey,
     project_id: Uuid,
     project_key: &str,
@@ -1516,7 +1595,22 @@ pub async fn list<'e>(
             }
         };
     }
-    let sql = if q.is_some() {
+    // An address typed whole is found through its blind index (the text
+    // holds references, not addresses): `$14` is that index.
+    let address = q
+        .and_then(|q| pi::search::whole_value(key, q))
+        .map(|(_, b)| b);
+    let sql = if address.is_some() {
+        ordered!(
+            "(EXISTS (SELECT 1 FROM pi_values v
+                       WHERE v.owner_table = 'issues' AND v.owner_id = i.id::text
+                         AND v.owner_column IN ('summary', 'description')
+                         AND (v.value_bidx = $14::bytea
+                              OR EXISTS (SELECT 1 FROM pi_value_aliases a
+                                          WHERE a.value_id = v.id AND a.alias_bidx = $14::bytea)))
+                OR i.number = $9) AND "
+        )
+    } else if q.is_some() {
         ordered!("(i.summary ILIKE $8 OR i.description ILIKE $8 OR i.number = $9) AND ")
     } else {
         ordered!("")
@@ -1528,7 +1622,7 @@ pub async fn list<'e>(
     {
         return Err(invalid_cursor());
     }
-    let rows: Vec<Row> = sqlx::query_as(sql)
+    let mut query = sqlx::query_as(sql)
         .bind(project_id)
         .bind(&filter.status_ids)
         .bind(categories)
@@ -1541,10 +1635,14 @@ pub async fn list<'e>(
         .bind(filter.parent_id)
         .bind(after_value)
         .bind(after_id)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(db)
-        .await?;
-    Ok(rows.into_iter().map(|r| r.into_issue(key)).collect())
+        .bind(i64::from(limit) + 1);
+    if let Some(bidx) = address {
+        query = query.bind(bidx);
+    }
+    let rows: Vec<Row> = query.fetch_all(&mut *conn).await?;
+    let mut issues: Vec<Issue> = rows.into_iter().map(|r| r.into_issue(key)).collect();
+    interpolate(conn, key, &mut issues).await?;
+    Ok(issues)
 }
 
 #[cfg(test)]

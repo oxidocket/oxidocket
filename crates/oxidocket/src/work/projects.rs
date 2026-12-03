@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     users::{self, UserRef},
 };
 
@@ -125,8 +126,25 @@ impl From<&crate::auth::AuthUser> for Viewer {
     }
 }
 
-pub async fn get<'e>(
-    db: impl PgExecutor<'e>,
+fn description_owner(id: Uuid) -> Owner {
+    Owner::new("projects", id, "description")
+}
+
+/// Put the original descriptions (see `crate::pi`) into `projects`.
+async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    projects: &mut [Project],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for p in projects.iter_mut() {
+        batch.text(description_owner(p.id), &mut p.description);
+    }
+    batch.resolve(conn, key).await
+}
+
+pub async fn get(
+    conn: &mut PgConnection,
     key: &SecretKey,
     viewer: Viewer,
     id: Uuid,
@@ -134,15 +152,18 @@ pub async fn get<'e>(
     let row: Row = sqlx::query_as(select!("WHERE p.id = $2"))
         .bind(viewer.user_id)
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
-    Ok(row.into_project(key))
+    let mut project = [row.into_project(key)];
+    interpolate(conn, key, &mut project).await?;
+    let [project] = project;
+    Ok(project)
 }
 
 /// Visible projects ordered by key, after `after_key`, at most `limit + 1` rows.
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn list(
+    conn: &mut PgConnection,
     key: &SecretKey,
     viewer: Viewer,
     include_archived: bool,
@@ -159,9 +180,11 @@ pub async fn list<'e>(
     .bind(include_archived)
     .bind(after_key)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_project(key)).collect())
+    let mut projects: Vec<Project> = rows.into_iter().map(|r| r.into_project(key)).collect();
+    interpolate(conn, key, &mut projects).await?;
+    Ok(projects)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -259,6 +282,15 @@ pub async fn create(
     }
 
     let id = Uuid::now_v7();
+    let description = pi::tokenise(
+        conn,
+        secret,
+        &description_owner(id),
+        pi::Scope::Project(id),
+        pi::Mode::New,
+        new.description.trim(),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -266,7 +298,7 @@ pub async fn create(
     .bind(id)
     .bind(&key)
     .bind(&name)
-    .bind(new.description.trim())
+    .bind(&description)
     .bind(lead)
     .bind(new.visibility.unwrap_or(Visibility::Private))
     .bind(&new.color)
@@ -354,7 +386,27 @@ pub async fn update(
     }
     errors.finish()?;
 
+    // The project row first (see `comments::update`): then its values.
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
     let before = get(&mut *conn, secret, actor, id).await?;
+    let description = match patch.description.as_deref() {
+        Some(d) => Some(
+            pi::tokenise(
+                conn,
+                secret,
+                &description_owner(id),
+                pi::Scope::Project(id),
+                pi::Mode::Replace,
+                d.trim(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     sqlx::query(
         "UPDATE projects SET
             name = COALESCE($2, name),
@@ -369,7 +421,7 @@ pub async fn update(
     )
     .bind(id)
     .bind(name)
-    .bind(patch.description.as_deref().map(str::trim))
+    .bind(&description)
     .bind(patch.lead_id.is_some())
     .bind(patch.lead_id.flatten())
     .bind(patch.visibility)

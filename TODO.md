@@ -20,14 +20,7 @@ these items as issues and delete this file.
     - Shared code: `crate::crypto`, `users::sealed`, `users::name`.
     - Name search, @mention autocomplete and sorting by name use a per-pod decrypted directory (`users::directory`). It is patched per user from change events and fully rescanned every 60 s.
     - `src/pii.rs` classifies every text, jsonb and bytea column, and a test fails on any unclassified column.
-  - **Still plaintext** (classified `free_text_pending`), covered by the PI tokenisation item below:
-    - issue summaries, descriptions, labels and comments;
-    - issue history values;
-    - project descriptions and sprint goals;
-    - saved filter names and OQL (which can name people);
-    - token names;
-    - job errors;
-    - archive filenames and failures.
+- **Free text** (done December 2026, `feat/pi-tokens`; see the PI item below): no column is left `free_text_pending`. Email addresses in summaries, descriptions, comments, history values, project descriptions, sprint goals, saved filters, board OQL and token names are tokenised. Job errors and archive failures are redacted, and labels and archive filenames reject addresses.
   - **User-provided API keys** (third-party credentials stored for integrations): none exist yet. When added, they must be sealed, write-only through the API, and never returned, logged or exported in plaintext.
   - **Key management** (not started):
     - a versioned keyring (the sealed format keeps a version byte);
@@ -43,47 +36,46 @@ these items as issues and delete this file.
     - Imported `external_id` values without the `<provider-uuid>:` prefix have no provider part, so unlink and the provider guards cannot see them. Reject or normalise on import.
     - Memory: about 50 MB warm and 140 MB peak at 50k users, in the container. Above 250,000 users, directory refreshes are throttled and searches can be up to 60 s stale. Measure again before claiming support for large instances.
 
-- [ ] **Detect personal information in free text and replace it with pointers to an encrypted PI table**
-  - Why: issue descriptions, comments and other free text are full of email addresses pasted in by users. Today they are stored as plaintext, which defeats column encryption. Under the GDPR (and similar EU rules) we must protect them and be able to erase them.
-  - **Detect at write time, and replace.**
-    - When text is saved, find email addresses in it and replace each with an opaque reference such as `{{pi:<uuid>}}`. The exact syntax is to be decided; it must be unambiguous, safe in Markdown, and impossible for users to forge so that it points at someone else's entry.
-    - The value goes into a new `pi_values` table:
-      - the value encrypted with `crate::crypto`, with associated data binding it to the table and row id;
-      - a blind index of the normalised value, for exact search and deduplication;
-      - the kind (`email` to start with);
-      - the owning project or scope, for access checks and erasure.
-    - If the address belongs to a known user, consider a user reference (`{{user:<id>}}`) instead. Their email then lives only in `users`, and visibility rules decide whether it is shown.
-    - Design the mechanism for more kinds later: phone numbers, IBANs, national ids, IP addresses.
-  - **Interpolate at read time.** Virtually every text field must support it.
-    - Fields:
-      - issue summaries, descriptions and comments;
-      - custom-field text;
-      - project and workflow descriptions;
-      - attachment names;
-      - issue history (old and new values);
-      - notification and @mention text;
-      - outgoing email bodies;
-      - webhooks and SSE event payloads;
-      - MCP tool results;
-      - search snippets.
-    - One shared module resolves references in batches, so there are no N+1 lookups.
-    - The REST API returns interpolated text by default, plus an option for the raw form. Edits round-trip: the UI edits the interpolated text and re-tokenises it on save, without creating duplicate rows.
-    - A reader who can see the issue sees the value. Decide whether some kinds are masked by default.
-  - **Erasure (the GDPR right to be forgotten).** Deleting or crypto-shredding a `pi_values` row redacts the value everywhere it is referenced (for example "[removed]"), without rewriting every text field.
-    - Provide an admin flow to find and erase all PI matching an address, by blind-index lookup across every field.
-    - Audit the erasure without recording the value.
-  - **Search and OQL.** An exact email in a text search matches through the blind index. Substring search inside PI values is not supported, or only through the admin decrypt-and-filter path.
-  - **Edge cases:**
-    - addresses inside code blocks, inline code, URLs (`mailto:`), and quoted email headers;
-    - obfuscated forms ("name at example dot com"): decide whether to detect them;
-    - false positives such as `user@host` in logs or `npm` package specs like `@scope/pkg@1.0`;
-    - very large pastes;
-    - concurrent edits.
-  - **Migration.**
-    - A resumable backfill tokenises existing text, issue history and notifications.
-    - Prove nothing is left with the same scan as the email encryption work: `pg_dump` contains no fixture addresses.
-  - **Exports.** Archives carry the user's data, so decide whether they carry interpolated text or tokens plus the PI values. The import → export round-trip must stay byte-identical.
-  - **Compliance.** Record it in a DPIA-style section of `docs/ARCHITECTURE.md` (data minimisation, purpose, retention and erasure), and test every field listed above.
+- [x] **Detect personal information in free text and replace it with pointers to an encrypted PI table** (done December 2026, `feat/pi-tokens`, 5 review rounds; see the DPIA section of `docs/ARCHITECTURE.md`)
+  - `crate::pi` detects email addresses at write time. It stores each one sealed in `pi_values`, bound by AAD to its owner row, column and kind, with a blind index. The text holds an unforgeable private-use reference instead (incoming U+E000 is doubled).
+  - Reads interpolate in batches and check the owner. An unresolvable reference renders `[removed]`. Exports carry the interpolated text, and the import → export round trip is byte-identical.
+  - Admin `POST /api/v1/admin/pi/find` and `/erase`. Find marks each place `exact` or `alias`. Erase takes exact matches only, unless `include_aliases: true`. The audit records counts, never the value.
+  - Exact-address search (quick search, OQL `text ~`, list `q`, saved filters) goes through the blind index and the `pi_value_aliases` side table. It stays indexable under the search guard (no bitmap scans, generic plan). Hidden projects' values do not affect a restricted caller's latency.
+  - Follow-ups:
+    - Other kinds: phone numbers, IBANs, national ids, IP addresses (one more entry in `pi::detect::DETECTORS`). Also consider `{{user:<id>}}` references for addresses that belong to known users.
+    - Detector gaps, documented in the DPIA:
+      - glued words of four letters or fewer after a dot (`.then`, `.ok`);
+      - lower-case words glued without a dot (`ada@example.comthanks`);
+      - an accented Latin letter glued before the address (`éada@`);
+      - words in spaced non-Latin scripts glued before the local part (`спросиada@`, `उदाहरणab@`, `مرحباab@`);
+      - a long real TLD also reading as the shorter domain.
+
+      Each is sealed, but found and erased only as the longer text.
+    - Admin `text ~ <address>` hashes every instance-wide value of that address: 44 ms with none, 353 ms with 120k, about 950 ms with 360k. It approaches the 2 s guard at around 0.8M values of one address. Use the per-row form when the statement is selective.
+    - `pi_values.project_id` must equal the owning issue's project (the visible-project limit relies on it). No path moves issues between projects today. Add a test or trigger if one is added.
+    - The lock-order tests (`a_*_edit_takes_its_row_before_its_values`, `an_edit_waits_for_the_lock_of_its_text`) use fixed 10 s and 30 s waits, and failed under extreme CPU starvation (load 93 on 32 cores). Poll `pg_locks` for the specific lock instead.
+    - Cost, in a debug build, plain → tokenised:
+      - 50 comments: 11 → 24 ms;
+      - activity feed: 12 → 23 ms;
+      - export of 400k rows: 19 → 28 s.
+
+      Release numbers were not measured. OQL `comment ~` takes about 0.5 s with or without addresses.
+    - Running several test binaries against one Postgres can exhaust `max_connections` (100) and cause sporadic 500s (`too many clients`, 53300); that is the likely cause of a one-off `identity` login flake. In testing builds a 500 now carries the error chain in `detail` (compiled out of release builds).
+  - Problems found in review (kept so regressions can be checked):
+    - The detector failed open:
+      - runs of more than 64 local characters and leading dots or dashes discarded the whole match, leaving the address in plaintext;
+      - combining marks split Devanagari, Thai and NFD names;
+      - zero-width characters and soft hyphens hid addresses.
+    - A comment edit racing a delete deadlocked (500), because values were replaced before the owner row was locked. The first race test was non-deterministic and did not catch the mutation.
+    - Glued words (`.Thanks`, CJK text, emoji) escaped find, erase and search. A later fix made emoji part of names (a regression).
+    - Saved-filter names lost uniqueness, and the filter cursor leaked reference characters (`pi_values` ids).
+    - The occurrence cap counted distinct values only, so text was amplified 14×. `ON DELETE SET NULL` rewrote every value before deleting it.
+    - `id = ANY(ARRAY(subquery))` inside the visibility `CASE` made a popular-address count 6.5× slower.
+    - The GIN alias index was unusable under the search guard. A restricted member's popular-address quick search returned 422 every time, and the benchmarks, run as root, missed it.
+    - The set-of-hits join then made restricted latency depend on data in hidden projects (422 with 40k hidden values), and admins took about 1.1 s once the generic plan was cached. Fresh-connection benchmarks hid both.
+    - Alias matches erased a different person's address (`ada@news.acme` erased `ada@news.acme.cloud`).
+    - A one-letter non-Latin rule gave Greek, Cyrillic and IPA names false aliases (`Σam@` → `am@`).
+    - The mutation script aborted on a rustfmt line split. The builder blamed machine load for not finishing the gate; the gate takes about 6 minutes.
 
 - [ ] **Revisit: problems found during the PII encryption reviews** (December 2026; kept so regressions can be checked)
   - Email (`feat/encrypt-email`, 5 rounds):

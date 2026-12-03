@@ -47,7 +47,7 @@ async fn list_boards(
     let mut conn = state.db.acquire().await?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(b) = boards::find(&mut conn, id).await? {
+        if let Some(b) = boards::find(&mut conn, &state.config.secret_key, id).await? {
             out.push(b);
         }
     }
@@ -71,9 +71,16 @@ async fn create_board(
     let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let oql = body.filter_oql.clone();
     let mut tx = state.db.begin().await?;
-    let board = boards::create(&mut tx, &state.events, user.id, p.id, body)
-        .await
-        .map_err(|e| oql_problem(e, oql.as_deref()))?;
+    let board = boards::create(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        p.id,
+        body,
+    )
+    .await
+    .map_err(|e| oql_problem(e, oql.as_deref()))?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(board)))
 }
@@ -89,7 +96,14 @@ async fn get_board(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     with_version(b.board)
 }
 
@@ -113,12 +127,26 @@ async fn update_board(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<BoardChanges>,
 ) -> Result<Response, SearchError> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let b = boards::active_access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Admin,
+    )
+    .await?;
     let oql = body.filter_oql.clone().flatten();
     let mut tx = state.db.begin().await?;
-    let board = boards::update(&mut tx, &state.events, user.id, b.board.id, body)
-        .await
-        .map_err(|e| oql_problem(e, oql.as_deref()))?;
+    let board = boards::update(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        b.board.id,
+        body,
+    )
+    .await
+    .map_err(|e| oql_problem(e, oql.as_deref()))?;
     tx.commit().await?;
     Ok(with_version(board)?)
 }
@@ -146,9 +174,23 @@ async fn delete_board(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let b = boards::active_access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Admin,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
-    boards::delete(&mut tx, &state.events, user.id, b.board.id).await?;
+    boards::delete(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        b.board.id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -196,11 +238,19 @@ async fn set_board_columns(
     headers: HeaderMap,
     JsonBody(body): JsonBody<ColumnLayout>,
 ) -> ApiResult<Response> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Admin).await?;
+    let b = boards::active_access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Admin,
+    )
+    .await?;
     let version = if_match(&headers)?;
     let mut tx = state.db.begin().await?;
     let board = boards::set_columns(
         &mut tx,
+        &state.config.secret_key,
         &state.events,
         user.id,
         b.board.id,
@@ -260,13 +310,27 @@ async fn get_board_view(
     headers: HeaderMap,
     QueryParams(q): QueryParams<ViewQuery>,
 ) -> ApiResult<Response> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let limit = view::column_limit(q.limit)?;
     // One pooled connection for the whole view.
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
     let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
-    let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
+    let prepared = view::prepare(
+        &mut conn,
+        &state.config.secret_key,
+        b.board,
+        scope,
+        q.sprint,
+    )
+    .await?;
     let extra = format!("{}|{limit}|{}", q.sprint.unwrap_or_default(), user.id);
     let etag = view::etag(&mut conn, &prepared, &extra).await?;
     let etag_header = HeaderValue::from_str(&etag).map_err(|e| anyhow::anyhow!(e))?;
@@ -310,11 +374,25 @@ async fn list_column_cards(
     Path((id, column_id)): Path<(String, Uuid)>,
     QueryParams(q): QueryParams<CardPageQuery>,
 ) -> ApiResult<Json<CardPage>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     // Evaluate the scope (OQL) before taking a connection: see `view::prepare`.
     let scope = filter::Scope::of_board(&state.db, state.people(), user.id, &b.board).await?;
     let mut conn = state.db.acquire().await?;
-    let prepared = view::prepare(&mut conn, b.board, scope, q.sprint).await?;
+    let prepared = view::prepare(
+        &mut conn,
+        &state.config.secret_key,
+        b.board,
+        scope,
+        q.sprint,
+    )
+    .await?;
     Ok(Json(
         view::column_cards(
             &mut conn,
@@ -387,7 +465,14 @@ async fn move_card(
     JsonBody(body): JsonBody<MoveCard>,
 ) -> Response {
     let run = async {
-        let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
+        let b = boards::active_access(
+            &state.db,
+            &state.config.secret_key,
+            &user,
+            &id,
+            ProjectRole::Member,
+        )
+        .await?;
         // OQL is evaluated before the transaction takes the project lock.
         let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
         let mut tx = state.db.begin().await?;
@@ -428,9 +513,16 @@ async fn rank_cards(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<RankCards>,
 ) -> ApiResult<Json<Vec<RankChange>>> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
+    let b = boards::active_access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Member,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
-    let board = boards::get(&mut tx, b.board.id).await?;
+    let board = boards::get(&mut tx, &state.config.secret_key, b.board.id).await?;
     let changes = moves::rank_cards(&mut tx, &state.events, &board, &body).await?;
     tx.commit().await?;
     Ok(Json(changes))
@@ -451,7 +543,14 @@ async fn get_board_backlog(
     Path(id): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Backlog>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     Ok(Json(
         sprints::backlog(
             &state.db,

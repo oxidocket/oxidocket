@@ -125,6 +125,10 @@ impl IntoResponse for ApiError {
             tracing::error!(error = ?err, "internal error");
         }
         let detail = match &self {
+            // Tests name the cause of a 500 (never a release build).
+            #[cfg(feature = "testing")]
+            Self::Internal(err) => Some(format!("{err:#}")),
+            #[cfg(not(feature = "testing"))]
             Self::Internal(_) => None,
             other => Some(other.to_string()),
         };

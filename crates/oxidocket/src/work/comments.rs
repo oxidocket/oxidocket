@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     users::{self, UserRef},
 };
 
@@ -62,6 +63,23 @@ impl Row {
     }
 }
 
+fn body_owner(id: Uuid) -> Owner {
+    Owner::new("comments", id, "body")
+}
+
+/// Put the original text (see `crate::pi`) into these comments: one query.
+pub async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    comments: &mut [Comment],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for c in comments.iter_mut() {
+        batch.text(body_owner(c.id), &mut c.body);
+    }
+    batch.resolve(conn, key).await
+}
+
 macro_rules! select {
     ($rest:literal) => {
         concat!(
@@ -75,8 +93,8 @@ macro_rules! select {
 }
 
 /// Comments in time order after the `(created_at, id)` cursor, `limit + 1` rows.
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn list(
+    conn: &mut PgConnection,
     key: &SecretKey,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, Uuid)>,
@@ -91,14 +109,16 @@ pub async fn list<'e>(
     .bind(at)
     .bind(id)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(|r| r.into_comment(key)).collect())
+    let mut comments: Vec<Comment> = rows.into_iter().map(|r| r.into_comment(key)).collect();
+    interpolate(conn, key, &mut comments).await?;
+    Ok(comments)
 }
 
 /// A comment of the given issue.
-pub async fn get<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn get(
+    conn: &mut PgConnection,
     key: &SecretKey,
     issue_id: Uuid,
     id: Uuid,
@@ -106,10 +126,13 @@ pub async fn get<'e>(
     let row: Row = sqlx::query_as(select!("AND c.id = $2"))
         .bind(issue_id)
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("comment"))?;
-    Ok(row.into_comment(key))
+    let mut comment = [row.into_comment(key)];
+    interpolate(conn, key, &mut comment).await?;
+    let [comment] = comment;
+    Ok(comment)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -137,11 +160,20 @@ pub async fn create(
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
     let id = Uuid::now_v7();
+    let stored = pi::tokenise(
+        conn,
+        key,
+        &body_owner(id),
+        pi::Scope::Project(project_id),
+        pi::Mode::New,
+        &body,
+    )
+    .await?;
     sqlx::query("INSERT INTO comments (id, issue_id, author_id, body) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(issue_id)
         .bind(actor)
-        .bind(&body)
+        .bind(&stored)
         .execute(&mut *conn)
         .await?;
     sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
@@ -220,6 +252,13 @@ pub async fn update(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    // The comment row first, as a delete takes it: then its values.
+    sqlx::query("SELECT 1 FROM comments WHERE issue_id = $1 AND id = $2 FOR UPDATE")
+        .bind(issue_id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("comment"))?;
     let before = get(&mut *conn, key, issue_id, id).await?.body;
     audit_moderation(
         conn,
@@ -230,12 +269,21 @@ pub async fn update(
         "comment.moderate_update",
     )
     .await?;
+    let stored = pi::tokenise(
+        conn,
+        key,
+        &body_owner(id),
+        pi::Scope::Project(project_id),
+        pi::Mode::Replace,
+        &body,
+    )
+    .await?;
     sqlx::query(
         "UPDATE comments SET body = $3, updated_at = now() WHERE issue_id = $1 AND id = $2",
     )
     .bind(issue_id)
     .bind(id)
-    .bind(&body)
+    .bind(&stored)
     .execute(&mut *conn)
     .await?;
     crate::notifications::comment_written(

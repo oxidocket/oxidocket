@@ -18,6 +18,7 @@ pub mod healthcheck;
 pub mod mcp;
 pub mod metrics;
 pub mod notifications;
+pub mod pi;
 pub mod pii;
 pub mod portability;
 pub mod sealed_json;

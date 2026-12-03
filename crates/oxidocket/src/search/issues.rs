@@ -201,7 +201,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
         .take(limit as usize)
         .map(|(id, _)| *id)
         .collect();
-    let mut issues = work_issues::get_many(&mut *tx, &ctx.key, &ids).await?;
+    let mut issues = work_issues::get_many(&mut tx, &ctx.key, &ids).await?;
     let total = if cursor.is_none() {
         count(&mut tx, &scope, &plan, &visible, &sql).await?
     } else {

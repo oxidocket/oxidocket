@@ -409,7 +409,7 @@ pub struct Velocity {
 /// their snapshots (replayed from history when a snapshot is missing, e.g.
 /// for imported sprints).
 pub async fn velocity(conn: &mut PgConnection, board: &Board, n: u32) -> ApiResult<Velocity> {
-    let mut closed: Vec<Sprint> = sprints::list(conn, board.id)
+    let mut closed: Vec<Sprint> = sprints::list_stored(conn, board.id)
         .await?
         .into_iter()
         .filter(|s| s.state == SprintState::Closed)

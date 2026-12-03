@@ -96,6 +96,9 @@ pub async fn suggest(
 struct Labelled {
     label: String,
     detail: Option<String>,
+    /// The issue, for suggestions whose detail is its summary.
+    #[sqlx(default)]
+    issue_id: Option<Uuid>,
 }
 
 /// Values of a field containing `prefix` from the `visible` projects, those
@@ -153,13 +156,15 @@ async fn values(
               GROUP BY l.v
               ORDER BY bool_or(l.v ILIKE $3) DESC, count(*) DESC, l.v LIMIT $4"
             .to_owned(),
-        ValueSource::Issues => "SELECT p.key || '-' || i.number AS label, i.summary AS detail
+        ValueSource::Issues => {
+            "SELECT p.key || '-' || i.number AS label, i.summary AS detail, i.id AS issue_id
                FROM issues i JOIN projects p ON p.id = i.project_id
               WHERE i.project_id = ANY($5)
                 AND CASE WHEN i.project_id = ANY($5)
                          THEN p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2 ELSE false END
               ORDER BY (p.key || '-' || i.number ILIKE $3) DESC, i.updated_at DESC LIMIT $4"
-            .to_owned(),
+                .to_owned()
+        }
         // Contributed values: generated here so the visibility guard always
         // applies (see `oql::ext`).
         ValueSource::Ext(e) => format!(
@@ -180,7 +185,18 @@ async fn values(
         .bind(prefix_pattern(prefix))
         .bind(VALUES_LIMIT)
         .bind(&scope.projects);
-    let rows: Vec<Labelled> = query.fetch_all(conn).await.map_err(guard::db_error)?;
+    let mut rows: Vec<Labelled> = query.fetch_all(&mut *conn).await.map_err(guard::db_error)?;
+    // An issue's summary is stored tokenised (`crate::pi`).
+    let mut batch = crate::pi::Batch::new();
+    for r in &mut rows {
+        if let Some(id) = r.issue_id {
+            batch.opt(
+                crate::work::issues::text_owner(id, "summary"),
+                &mut r.detail,
+            );
+        }
+    }
+    batch.resolve(conn, people.key).await?;
     Ok(rows
         .into_iter()
         .map(|r| Suggestion::value(&r.label, r.detail))

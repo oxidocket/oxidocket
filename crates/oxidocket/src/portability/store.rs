@@ -13,7 +13,13 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{CLEANUP_JOB, codec::CHUNK, format::ScopeKind};
-use crate::{coord::jobs::Job, crypto::SecretKey, error::ApiResult, state::AppState};
+use crate::{
+    coord::jobs::Job,
+    crypto::SecretKey,
+    error::{ApiError, ApiResult},
+    pi,
+    state::AppState,
+};
 
 /// Metadata of a stored archive.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -61,6 +67,14 @@ pub struct NewArchive<'a> {
 /// Start an archive (replacing any partial copy with the same id, so retried
 /// jobs are idempotent). Add chunks with [`put_chunk`], then [`complete`].
 pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<()> {
+    // The server names archives (`oxidocket-<project key>-<time>.tar.zst`); a
+    // name that holds an address would be personal data in a plain column.
+    if pi::redact(&new.filename) != new.filename {
+        return Err(ApiError::invalid(
+            "filename",
+            "must not contain an email address",
+        ));
+    }
     let expires_at = Utc::now()
         + chrono::Duration::from_std(*super::RETENTION).unwrap_or(chrono::Duration::hours(24));
     sqlx::query("DELETE FROM portability_archives WHERE id = $1")

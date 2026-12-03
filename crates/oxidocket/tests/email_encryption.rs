@@ -7,6 +7,7 @@
 mod common;
 mod identity_support;
 mod portability_support;
+mod scan_support;
 mod work_support;
 
 use common::TestApp;
@@ -18,6 +19,7 @@ use oxidocket::{
     users::{self, email},
 };
 use portability_support::{export, upload};
+use scan_support::plaintext_hits;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,47 +28,6 @@ use uuid::Uuid;
 const NEEDLE: &str = "zelda.quuxington@distinct-mail.example";
 /// The part before the `@`, which would survive a "mask the domain" scheme.
 const NEEDLE_LOCAL: &str = "zelda.quuxington";
-
-/// Every table and column of the database that can hold text: any cell that
-/// contains `needle` (case-insensitively, as text, as jsonb or as raw bytes)
-/// is returned as `table.column`.
-async fn plaintext_hits(pool: &PgPool, needle: &str) -> Vec<String> {
-    let columns: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT table_name::text, column_name::text, data_type::text
-           FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND data_type IN ('text', 'character varying', 'jsonb', 'json', 'bytea', 'ARRAY')
-          ORDER BY 1, 2",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut hits = Vec::new();
-    for (table, column, kind) in columns {
-        // Identifiers come from the catalog, never from input.
-        let sql = if kind == "bytea" {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE position(convert_to($1, 'UTF8') in \"{column}\") > 0"
-            )
-        } else {
-            format!(
-                "SELECT count(*) FROM \"{table}\" WHERE \"{column}\"::text ILIKE '%' || $1 || '%'"
-            )
-        };
-        let mut n = 0;
-        for candidate in [needle.to_owned(), needle.to_lowercase()] {
-            n += sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.clone()))
-                .bind(candidate)
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        }
-        if n > 0 {
-            hits.push(format!("{table}.{column}"));
-        }
-    }
-    hits
-}
 
 async fn signup(app: &TestApp, username: &str, email: &str) -> common::TestResponse {
     app.post("/api/v1/auth/signup")

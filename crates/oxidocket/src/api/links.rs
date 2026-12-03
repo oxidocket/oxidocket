@@ -45,7 +45,13 @@ async fn list_links(
 ) -> ApiResult<Json<Vec<Link>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     Ok(Json(
-        links::list(&state.db, Viewer::from(&user), i.id).await?,
+        links::list(
+            &mut *state.db.acquire().await?,
+            &state.config.secret_key,
+            Viewer::from(&user),
+            i.id,
+        )
+        .await?,
     ))
 }
 
@@ -81,6 +87,7 @@ async fn create_link(
     let mut tx = state.db.begin().await?;
     let link = links::create(
         &mut tx,
+        &state.config.secret_key,
         &state.events,
         Viewer::from(&user),
         &end(&this),
@@ -107,6 +114,7 @@ async fn delete_link(
     let mut tx = state.db.begin().await?;
     links::delete(
         &mut tx,
+        &state.config.secret_key,
         &state.events,
         Viewer::from(&user),
         &end(&this),

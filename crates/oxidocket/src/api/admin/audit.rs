@@ -29,6 +29,7 @@ use crate::{
     auth::AdminUser,
     crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
+    pi,
     state::AppState,
     users::{self, FieldErrors, UserRef},
 };
@@ -257,9 +258,22 @@ const TARGET_NAMES: [(&str, &str); 10] = [
     ),
 ];
 
+/// The table whose `name` column is free text, for a target type.
+fn pi_table(target_type: &str) -> Option<&'static str> {
+    match target_type {
+        "saved_filter" => Some("saved_filters"),
+        "api_token" => Some("api_tokens"),
+        _ => None,
+    }
+}
+
 /// Current names of the entries' targets (users excluded: they resolve as
 /// subjects), keyed by `(target_type, target_id)`.
-async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, String), String>> {
+async fn target_names(
+    db: &PgPool,
+    key: &SecretKey,
+    rows: &[Row],
+) -> ApiResult<HashMap<(String, String), String>> {
     let mut out = HashMap::new();
     for (kind, sql) in TARGET_NAMES {
         let mut ids: Vec<Uuid> = rows
@@ -272,10 +286,18 @@ async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, S
         }
         ids.sort_unstable();
         ids.dedup();
-        let found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let mut found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(&ids)
             .fetch_all(db)
             .await?;
+        // Names that people type are stored tokenised (`crate::pi`).
+        if let Some(table) = pi_table(kind) {
+            let mut batch = pi::Batch::new();
+            for (id, name) in &mut found {
+                batch.text(pi::Owner::new(table, &*id, "name"), name);
+            }
+            batch.resolve(&mut *db.acquire().await?, key).await?;
+        }
         out.extend(
             found
                 .into_iter()
@@ -329,7 +351,7 @@ async fn entries(
         audit::open_fields(key, &mut r.data);
     }
     let names = if full {
-        target_names(db, &rows).await?
+        target_names(db, key, &rows).await?
     } else {
         HashMap::new()
     };

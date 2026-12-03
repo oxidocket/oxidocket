@@ -274,9 +274,10 @@ identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
 usernames, display names and avatar URLs (`users.username_ct`,
 `display_name_ct`, `avatar_url_ct`), the address and user agent of every session
 (`sessions.ip_ct`, `user_agent_ct`), the personal values in audit payloads and
-import results, and the staged export and import archives. Free text people
-write (descriptions, comments, filter queries) can still mention people; that is
-the separate "PI tokenisation" item. `src/pii.rs` classifies every text,
+import results, and the staged export and import archives. Email addresses that
+people write into free text (descriptions, comments, history, filter queries,
+token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
+`src/pii.rs` classifies every text,
 jsonb, bytea and text-array column, and a test fails when a column is added
 without a class.
 
@@ -336,6 +337,98 @@ without a class.
   unreadable (the health check *Stored email addresses cannot be read* counts
   them, and users show no email until an administrator sets a new address with
   `PATCH /users/{id}`).
+
+### Free text and erasure
+
+Email addresses written into summaries, descriptions, comments, issue history,
+project descriptions, sprint goals, saved filters, board scopes and token names
+are found when the text is saved, sealed in the `pi_values` table, and replaced
+in the text by an opaque reference; reading interpolates them back, so nothing
+changes for users. The database holds no readable address (a database dump shows
+references and ciphertext). The design, what is and is not detected and the
+known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
+
+- **Right to be forgotten.** Administrators find and erase an address:
+
+  ```sh
+  curl -sX POST $URL/api/v1/admin/pi/find -H "Authorization: Bearer $TOKEN" \
+       -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
+  # {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
+  #   "owner_id":"...","owner_column":"description","project_key":"OXI",
+  #   "issue_key":"OXI-12","match":"exact"}, ...]}
+  curl -sX POST $URL/api/v1/admin/pi/erase -H "Authorization: Bearer $TOKEN" \
+       -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
+  # {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1}
+  ```
+
+  `match` is `exact` where the text holds the address and `alias` where it holds
+  something that reads as it with a word glued to it (`ada@example.com.Thanks`,
+  `ada@example.com谢谢`): that may be another person's address
+  (`ada@example.com.cloud`). `erase` deletes the exact ones and leaves the
+  aliases (it reports how many in `aliases_kept`); review them in `find`, and
+  erase again with `"include_aliases": true` when they are the same person.
+
+  Erasing deletes the stored values (the address is gone for good: backups
+  taken before the call still hold it, as with any erasure), and every text that
+  mentioned it reads `[removed]`. It is idempotent and matches the address in
+  any case. The audit log records that a lookup or an erasure happened, its
+  kind and count, never the address. A lookup lists at most 500 places (and
+  the total). It does not touch the account of a user with that address:
+  deactivate or delete the user separately.
+- **Archives** carry the text as written (users own their data); an archive
+  made before an erasure still contains the address.
+- **Cost.** Reading a page of issues or comments costs one extra query to
+  resolve the references on it, and none when the page holds no address.
+  Measured with `tests/pi_bench.rs` (debug build, local PostgreSQL, 100,000
+  issues and 300,000 comments, a tenth of them with one to three addresses,
+  best of five; "plain" is the same data with the addresses written in the
+  text, as before the feature):
+
+  | | plain | tokenised |
+  |---|---|---|
+  | issue list page (50, with descriptions) | 21.7 ms | 22.3 ms |
+  | issue detail | 4.0 ms | 4.6 ms |
+  | 50 comments, all with addresses | 10.9 ms | 23.7 ms |
+  | activity feed (50 comments) | 11.6 ms | 23.0 ms |
+  | quick search, a word | 26.7 ms | 29.9 ms |
+  | OQL `comment ~` an address | 0.50 s | 0.54 s |
+  | export of the project (400,000 rows) | 19.1 s | 28.1 s |
+
+  The export reads a row's values only when one of its texts holds a
+  reference (before that guard: 39.6 s plain, 58.4 s tokenised).
+
+  Searching for an address (the sixth run on a connection, so with the generic
+  plan cached, milliseconds), as an administrator and as a member who cannot see
+  every project (those run without bitmap scans and with generic plans,
+  `search::guard`). The popular address is in a tenth of the issues, and
+  40,000 more values of it sit in a project the member cannot see; the rare one
+  is in one issue; the absent one in none. The plain build does not search
+  addresses at all (its text is searched as words): its columns show the cost of
+  the rest of the search.
+
+  | | admin plain | admin tokenised | member plain | member tokenised |
+  |---|---|---|---|---|
+  | quick search, popular | 4.8 | 24.1 | 13.1 | 54.1 |
+  | quick search, rare | 4.6 | 17.4 | 13.5 | 25.9 |
+  | quick search, absent | 6.6 | 16.2 | 15.1 | 23.5 |
+  | OQL `text ~`, popular (page and total) | 6.9 | 258.1 | 33.6 | 54.7 |
+  | OQL `text ~`, rare | 4.8 | 5.3 | 41.9 | 48.7 |
+  | OQL `text ~`, absent | 5.0 | 4.5 | 36.2 | 41.7 |
+  | project list `q`, popular | 12.6 | 59.8 | 12.4 | 56.3 |
+  | project list `q`, rare | 11.3 | 52.1 | 12.1 | 51.1 |
+  | project list `q`, absent | 13.0 | 48.8 | 11.7 | 40.8 |
+
+  `comment ~` is slow with or without addresses (it is evaluated per issue).
+  Addresses are searched by index: a statement over a whole table joins one set
+  of hits (a value's own blind index and the `pi_value_aliases` side table,
+  limited to the caller's visible projects through `(value_bidx, project_id)`),
+  a short list of candidate rows (the quick search's window) probes the owner
+  index per row, so what a search costs does not depend on how many values of the
+  address exist, hidden ones included. Nothing needs a bitmap scan. (Joining the
+  set of hits to the candidate rows nested a loop over the hits, which took
+  seconds and timed out under the generic plans a restricted caller runs; two
+  `EXISTS` joined by `OR` scanned every issue; a GIN index on an array column was
+  unusable without bitmap scans.)
 
 ### Names, sessions, the login limiter and the audit log
 

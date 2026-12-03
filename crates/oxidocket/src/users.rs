@@ -967,13 +967,21 @@ impl UserChanges {
 /// Revoke every active API token of a user (admin reset, deactivation, or
 /// "sign out everywhere"). Returns how many were revoked.
 pub async fn revoke_all_tokens<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> ApiResult<u64> {
-    Ok(sqlx::query(
-        "UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+    // A revoked token is never shown again: its name (tokenised, `crate::pi`)
+    // goes with it.
+    let revoked: i64 = sqlx::query_scalar(
+        "WITH revoked AS (
+             UPDATE api_tokens SET revoked_at = now()
+              WHERE user_id = $1 AND revoked_at IS NULL RETURNING id),
+         gone AS (
+             DELETE FROM pi_values WHERE owner_table = 'api_tokens'
+                AND owner_id IN (SELECT id::text FROM revoked))
+         SELECT count(*) FROM revoked",
     )
     .bind(user_id)
-    .execute(db)
-    .await?
-    .rows_affected())
+    .fetch_one(db)
+    .await?;
+    Ok(u64::try_from(revoked).unwrap_or_default())
 }
 
 /// Tell open event streams of `user_id` to re-validate their credential now

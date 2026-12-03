@@ -37,6 +37,7 @@ async fn imported_issues_keep_numbers_authors_and_timestamps(pool: PgPool) {
     let mut tx = app.db().begin().await.unwrap();
     import::insert_issue(
         &mut tx,
+        &app.state.config.secret_key,
         &app.state.events,
         project,
         ImportedIssue {
@@ -64,6 +65,7 @@ async fn imported_issues_keep_numbers_authors_and_timestamps(pool: PgPool) {
     let comment_id = Uuid::now_v7();
     import::insert_comment(
         &mut tx,
+        &app.state.config.secret_key,
         ImportedComment {
             id: comment_id,
             issue_id: id,
@@ -77,6 +79,7 @@ async fn imported_issues_keep_numbers_authors_and_timestamps(pool: PgPool) {
     .unwrap();
     import::insert_change(
         &mut tx,
+        &app.state.config.secret_key,
         ImportedChange {
             issue_id: id,
             actor_id: Some(t.admin.id),
@@ -122,6 +125,7 @@ async fn imported_issues_keep_numbers_authors_and_timestamps(pool: PgPool) {
     let mut tx = app.db().begin().await.unwrap();
     let again = import::insert_issue(
         &mut tx,
+        &app.state.config.secret_key,
         &app.state.events,
         project,
         ImportedIssue {
@@ -186,6 +190,7 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
     let mut tx = app.db().begin().await.unwrap();
     import::insert_project(
         &mut tx,
+        &app.state.config.secret_key,
         ImportedProject {
             id: project,
             key: "OLD".into(),
@@ -250,6 +255,7 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
     let (e, s1, s2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     import::insert_issue(
         &mut tx,
+        &app.state.config.secret_key,
         &app.state.events,
         project,
         ImportedIssue {
@@ -261,6 +267,7 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
     .unwrap();
     import::insert_issue(
         &mut tx,
+        &app.state.config.secret_key,
         &app.state.events,
         project,
         imported(s1, 2, story, todo),
@@ -269,6 +276,7 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
     .unwrap();
     import::insert_issue(
         &mut tx,
+        &app.state.config.secret_key,
         &app.state.events,
         project,
         imported(s2, 3, story, done),
@@ -288,9 +296,15 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
         ..imported(Uuid::now_v7(), 4, story, todo)
     };
     assert!(
-        import::insert_issue(&mut tx, &app.state.events, project, dup)
-            .await
-            .is_err()
+        import::insert_issue(
+            &mut tx,
+            &app.state.config.secret_key,
+            &app.state.events,
+            project,
+            dup
+        )
+        .await
+        .is_err()
     );
     tx.rollback().await.unwrap();
     let mut tx = app.db().begin().await.unwrap();
@@ -299,9 +313,15 @@ async fn whole_projects_import_with_their_ids_and_rules(pool: PgPool) {
         ..imported(Uuid::now_v7(), 5, story, todo)
     };
     assert!(
-        import::insert_issue(&mut tx, &app.state.events, project, bad)
-            .await
-            .is_err()
+        import::insert_issue(
+            &mut tx,
+            &app.state.config.secret_key,
+            &app.state.events,
+            project,
+            bad
+        )
+        .await
+        .is_err()
     );
     tx.rollback().await.unwrap();
 

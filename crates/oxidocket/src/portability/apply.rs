@@ -81,7 +81,12 @@ impl ApplyError {
         let what = describe(&self.error);
         match &self.at {
             Some((at, record)) => {
-                format!("{} line {} ({}): {what}", at.file(), at.line, clip(record))
+                format!(
+                    "{} line {} ({}): {what}",
+                    at.file(),
+                    at.line,
+                    clip(&crate::pi::redact(record))
+                )
             }
             None => what,
         }
@@ -91,10 +96,11 @@ impl ApplyError {
         Failure {
             at: Utc::now(),
             job_id,
-            message: self.message(),
+            // What failed may quote the record: never an address.
+            message: crate::pi::redact(&self.message()),
             file: self.at.as_ref().map(|(a, _)| a.file().to_owned()),
             line: self.at.as_ref().map(|(a, _)| a.line),
-            record: self.at.as_ref().map(|(_, r)| clip(r)),
+            record: self.at.as_ref().map(|(_, r)| clip(&crate::pi::redact(r))),
             permanent: self.permanent(),
             fingerprint: None,
         }
