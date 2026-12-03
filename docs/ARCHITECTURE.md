@@ -229,8 +229,17 @@ reference in its place; reads interpolate the references back.
   person's, and a shared mailbox is personal data too). Other kinds (phone numbers,
   IBANs, national ids, IP addresses) are one more entry in `pi::detect::DETECTORS`;
   the schema stores a `kind` and needs no change. Detection scans linearly
-  (no backtracking engine) and is bounded per candidate; one text may hold at
-  most 500 distinct addresses (422 on its field above that).
+  (no backtracking engine) and is bounded per candidate. It clamps rather than
+  skips: an over-long local part keeps its last 64 characters, leading dots or
+  dashes are dropped, a domain keeps the labels that are well formed, and
+  letters of any script count, combining marks included (Devanagari, Thai,
+  accents written as separate characters). One text may hold at most 500
+  addresses, every occurrence counted (422 on its field above that: each
+  reference is 102 bytes). An address glued to the next sentence
+  (`ada@example.com.Thanks`) is stored whole and also known as
+  `ada@example.com` (`value_alias_bidx`), so find, erase and search match it.
+  Kept false positives, which round trip and cost nothing: `logo@2x.png`,
+  `pkg@1.0.0-rc.next`, the `p@host` of `https://u:p@host`.
 - **Purpose and minimisation.** The addresses are kept only so that the text a
   person wrote reads as they wrote it, and so that an exact address can be
   searched (blind index) and erased. Nothing else reads them: no list of
@@ -251,9 +260,13 @@ reference in its place; reads interpolate the references back.
   reads `[removed]`.
 - **Ownership and retention.** Each row and column owns its values. Editing
   reuses the rows of addresses it keeps and deletes those it drops, under an
-  advisory lock per owner column, so concurrent edits leave no orphans.
+  advisory lock per owner column, so concurrent edits leave no orphans. An
+  edit locks the owner row (comment, saved filter, project, issue, board,
+  sprint) before it touches the values, the order a delete uses, so an edit
+  racing a delete never deadlocks.
   Deleting an owner (an issue, comment, project, sprint, board, filter, token,
-  or anything that cascades to them) deletes its values: a statement-level
+  or anything that cascades to them) deletes its values; so does revoking a
+  token (a revoked token is never shown again): a statement-level
   trigger per owner table (migration 0902). History rows own their own values,
   so history keeps what was written until the issue is deleted.
 - **Erasure (right to be forgotten).** `POST /api/v1/admin/pi/find` lists where
@@ -277,12 +290,16 @@ reference in its place; reads interpolate the references back.
   see references, not addresses). A fragment of an address (`ada@exa`,
   `example.com`) finds nothing. Saved filters and boards keep an address
   literal in their query: it is interpolated before the OQL parser sees it.
+- **Names and sort keys.** A saved filter's name is unique per owner through
+  a keyed index of the lower-cased name (`name_bidx`, migration 0603), so a
+  name holding an address behaves like any other; lists order by `name_sort`
+  (the name with addresses redacted). `ORDER BY summary` sorts the summary with
+  references replaced by `[email]`. Page cursors therefore never hold a
+  reference or an address.
 - **Known gaps.** Usernames in `@mentions` are plain text (not tokenised);
-  obfuscated addresses and other kinds are not detected; names of saved filters
-  that contain an address are no longer unique per owner (each name stores its
-  own references); sorting by `summary` orders by the stored text, so summaries
-  with addresses sort by their references; key rotation (the key is never
-  changed) and a per-user audit view are separate items.
+  obfuscated addresses and other kinds are not detected; an address glued to a
+  lower-case word (`ada@example.comthanks`) cannot be told apart; key rotation
+  (the key is never changed) and a per-user audit view are separate items.
 
 ## UI
 

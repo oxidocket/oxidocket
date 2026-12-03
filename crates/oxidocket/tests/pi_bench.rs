@@ -276,8 +276,10 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        // Plain mode keeps addresses in the text, which address searches no
+        // longer look at: only the tokenised data answers them.
         assert!(
-            !res.json["issues"].as_array().unwrap().is_empty(),
+            !tokenised || !res.json["issues"].as_array().unwrap().is_empty(),
             "{}",
             res.text()
         );
@@ -300,8 +302,10 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        // Plain mode keeps addresses in the text, which address searches no
+        // longer look at: only the tokenised data answers them.
         assert!(
-            !res.json["items"].as_array().unwrap().is_empty(),
+            !tokenised || !res.json["items"].as_array().unwrap().is_empty(),
             "{}",
             res.text()
         );
@@ -316,8 +320,10 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .send()
             .await;
         res.assert_status(200);
+        // Plain mode keeps addresses in the text, which address searches no
+        // longer look at: only the tokenised data answers them.
         assert!(
-            !res.json["items"].as_array().unwrap().is_empty(),
+            !tokenised || !res.json["items"].as_array().unwrap().is_empty(),
             "{}",
             res.text()
         );

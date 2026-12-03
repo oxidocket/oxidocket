@@ -96,7 +96,7 @@ MUTATIONS = [
     edit("search/oql/compile.rs", "if addresses.is_empty() {", "if true || addresses.is_empty() {"),
   ]),
   Mutation.new("search: the owner column is ignored", [
-    edit("pi/search.rs", "AND v.owner_column IN ({columns}))\"", "AND true)\""),
+    edit("pi/search.rs", "AND v.owner_column IN ({columns})))\"", "AND true))\""),
   ]),
   Mutation.new("search: summary cursor holds the stored text", [
     edit("search/oql/fields.rs", /"regexp_replace\(i\.summary,[^"]*"/, '"i.summary"'),
