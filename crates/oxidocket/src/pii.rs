@@ -109,7 +109,6 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("pi_values", "value_ct", Class::Sealed),
     ("pi_values", "value_bidx", Class::BlindIndex),
     ("pi_value_aliases", "alias_bidx", Class::BlindIndex),
-    ("pi_value_aliases", "value_id", Class::NotPii),
     ("portability_chunks", "data", Class::Sealed),
     ("project_members", "role", Class::NotPii),
     ("projects", "key", Class::NotPii),
