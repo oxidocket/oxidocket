@@ -173,7 +173,8 @@ struct NewRow {
     owner: Owner,
     ct: Vec<u8>,
     bidx: Vec<u8>,
-    alias: Option<Vec<u8>>,
+    /// The indexes of its aliases, one after the other (32 bytes each).
+    aliases: Vec<u8>,
     scope: Scope,
 }
 
@@ -189,7 +190,7 @@ fn new_row(key: &SecretKey, owner: &Owner, scope: Scope, v: &Value) -> NewRow {
         bidx: detect::blind_index(key, v.kind, &v.spelling)
             .map(|b| b.to_vec())
             .unwrap_or_default(),
-        alias: detect::alias_index(key, v.kind, &v.spelling).map(|b| b.to_vec()),
+        aliases: detect::alias_indexes(key, v.kind, &v.spelling).concat(),
         owner: owner.clone(),
         scope,
     }
@@ -199,14 +200,16 @@ async fn insert_rows(conn: &mut PgConnection, rows: Vec<NewRow>) -> ApiResult<()
     for chunk in rows.chunks(5_000) {
         sqlx::query(
             "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct,
-                                    value_bidx, value_alias_bidx, project_id)
+                                    value_bidx, value_aliases, project_id)
              SELECT u.id, u.kind, u.owner_table, u.owner_id, u.owner_column, u.value_ct, u.value_bidx,
-                    u.alias,
+                    NULLIF(ARRAY(SELECT substring(u.aliases FROM n * 32 + 1 FOR 32)
+                                   FROM generate_series(0, length(u.aliases) / 32 - 1) AS n),
+                           '{}'::bytea[]),
                     COALESCE(u.project_id, (SELECT i.project_id FROM issues i WHERE i.id = u.issue_id))
                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
                            $6::bytea[], $7::bytea[], $8::bytea[], $9::uuid[], $10::uuid[])
                     AS u(id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx,
-                         alias, project_id, issue_id)",
+                         aliases, project_id, issue_id)",
         )
         .bind(chunk.iter().map(|r| r.id).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.kind).collect::<Vec<_>>())
@@ -215,7 +218,7 @@ async fn insert_rows(conn: &mut PgConnection, rows: Vec<NewRow>) -> ApiResult<()
         .bind(chunk.iter().map(|r| r.owner.column).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.ct.as_slice()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.bidx.as_slice()).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.alias.as_deref()).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|r| r.aliases.as_slice()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.scope.ids().0).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.scope.ids().1).collect::<Vec<_>>())
         .execute(&mut *conn)

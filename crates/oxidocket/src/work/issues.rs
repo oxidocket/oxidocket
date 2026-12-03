@@ -1603,7 +1603,8 @@ pub async fn list(
     let sql = if address.is_some() {
         ordered!(
             "(EXISTS (SELECT 1 FROM pi_values v
-                       WHERE (v.value_bidx = $14::bytea OR v.value_alias_bidx = $14::bytea) AND v.owner_table = 'issues'
+                       WHERE (v.value_bidx = $14::bytea OR v.value_aliases @> ARRAY[$14::bytea])
+                         AND v.owner_table = 'issues'
                          AND (CASE WHEN v.owner_table = 'issues' THEN v.owner_id::uuid END) = i.id
                          AND v.owner_column IN ('summary', 'description'))
                 OR i.number = $9) AND "

@@ -15,9 +15,9 @@ CREATE TABLE pi_values (
     value_ct        bytea NOT NULL,
     -- Keyed blind index of the normalised value: exact search, erasure.
     value_bidx      bytea NOT NULL,
-    -- The index of the value it is also known by, if any (an address glued to the
-    -- next word is also found, erased and searched as the address).
-    value_alias_bidx bytea,
+    -- The indexes of the other values it is also known by, if any (an address
+    -- glued to the next word is also found, erased and searched as the address).
+    value_aliases   bytea[],
     -- The project the owner belongs to, for access checks and erasure reports.
     -- Deferred: a project's own description is written before the project row.
     project_id      uuid REFERENCES projects (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
@@ -25,7 +25,7 @@ CREATE TABLE pi_values (
 );
 CREATE INDEX pi_values_owner_idx ON pi_values (owner_table, owner_id, owner_column);
 CREATE INDEX pi_values_bidx_idx ON pi_values (value_bidx);
-CREATE INDEX pi_values_alias_idx ON pi_values (value_alias_bidx) WHERE value_alias_bidx IS NOT NULL;
+CREATE INDEX pi_values_aliases_idx ON pi_values USING gin (value_aliases) WHERE value_aliases IS NOT NULL;
 CREATE INDEX pi_values_project_idx ON pi_values (project_id) WHERE project_id IS NOT NULL;
 
 COMMENT ON TABLE pi_values IS

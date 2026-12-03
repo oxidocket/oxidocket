@@ -9,6 +9,8 @@
 
 use std::ops::Range;
 
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
+
 use crate::crypto::SecretKey;
 
 /// What one detector knows about its kind of value.
@@ -24,9 +26,9 @@ pub struct Detector {
     /// The one spelling under which two spellings of a value are the same
     /// value (searching, erasing).
     pub normalise: fn(&str) -> String,
-    /// Another normalised value the same text is also known by (searching,
+    /// Other normalised values the same text is also known by (searching,
     /// erasing): an address glued to the next word is found as the address.
-    pub alias: fn(&str) -> Option<String>,
+    pub aliases: fn(&str) -> Vec<String>,
 }
 
 /// Every kind of personal information that is tokenised.
@@ -37,8 +39,8 @@ const EMAIL: Detector = Detector {
     bidx_context: "pi.email.bidx.v1",
     redacted: "[email]",
     find: find_emails,
-    normalise: crate::users::email::normalize,
-    alias: email_alias,
+    normalise: normalise_email,
+    aliases: email_aliases,
 };
 
 /// The detector of a stored kind.
@@ -83,10 +85,15 @@ pub fn blind_index(key: &SecretKey, kind: &str, value: &str) -> Option<[u8; 32]>
     Some(key.mac(d.bidx_context, (d.normalise)(value).as_bytes()))
 }
 
-/// The blind index of the other value `value` is also known by, if any.
-pub fn alias_index(key: &SecretKey, kind: &str, value: &str) -> Option<[u8; 32]> {
-    let d = detector(kind)?;
-    (d.alias)(value).map(|a| key.mac(d.bidx_context, a.as_bytes()))
+/// The blind indexes of the other values `value` is also known by (usually
+/// none).
+pub fn alias_indexes(key: &SecretKey, kind: &str, value: &str) -> Vec<[u8; 32]> {
+    detector(kind).map_or_else(Vec::new, |d| {
+        (d.aliases)(value)
+            .iter()
+            .map(|a| key.mac(d.bidx_context, a.as_bytes()))
+            .collect()
+    })
 }
 
 /// `text` with every value replaced by its kind's placeholder (`[email]`),
@@ -119,26 +126,55 @@ const MAX_LABEL: usize = 63;
 /// How far from the `@` a run is followed: bounds the work per candidate.
 const MAX_RUN: usize = 512;
 
-/// Non-ASCII punctuation and symbols that end an address (general
-/// punctuation, CJK punctuation, full-width forms, Latin-1 signs).
-fn is_unicode_punctuation(c: char) -> bool {
-    matches!(u32::from(c),
-        0x00A1..=0x00BF | 0x00D7 | 0x00F7 | 0x2000..=0x206F | 0x20A0..=0x20CF
-        | 0x2190..=0x2BFF | 0x2E00..=0x2E7F | 0x3000..=0x3004 | 0x3008..=0x3020
-        | 0x3030 | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F | 0xFF01..=0xFF0F
-        | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65)
+/// A combining mark: the virama of Devanagari, Thai tone marks, an accent
+/// written as a separate character.
+fn is_mark(c: char) -> bool {
+    !c.is_ascii() && c.general_category_group() == GeneralCategoryGroup::Mark
 }
 
-/// A letter, a digit or a mark of any script. Combining marks (the virama of
-/// Devanagari, Thai tone marks, accents written as separate characters) are
-/// not "alphanumeric" to Rust but are part of a name: everything non-ASCII
-/// that is not white space, a control character or punctuation counts.
+/// A letter, a digit or a combining mark of any script. Marks are not
+/// "alphanumeric" to Rust but are part of a name. Punctuation, symbols and
+/// emoji (`📧ada@example.com`), spaces and format characters are not.
 fn is_word(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
     } else {
-        !c.is_whitespace() && !c.is_control() && !is_unicode_punctuation(c)
+        matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Letter
+                | GeneralCategoryGroup::Number
+                | GeneralCategoryGroup::Mark
+        )
     }
+}
+
+/// Invisible characters that change nothing a reader sees and that can be put
+/// anywhere in an address to hide it from a scanner: format characters
+/// (zero-width space and joiners, the soft hyphen, bidirectional marks, the
+/// byte order mark), the combining grapheme joiner, Mongolian and standard
+/// variation selectors. Detection looks at the text without them.
+fn is_ignorable(c: char) -> bool {
+    !c.is_ascii()
+        && (c.general_category() == GeneralCategory::Format
+            || matches!(u32::from(c), 0x034F | 0x180B..=0x180F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF))
+}
+
+/// `text` without its [ignorable](is_ignorable) characters.
+fn strip_ignorable(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(is_ignorable) {
+        text.chars()
+            .filter(|&c| !is_ignorable(c))
+            .collect::<String>()
+            .into()
+    } else {
+        text.into()
+    }
+}
+
+/// The normalised spelling of an address: without invisible characters, then
+/// as for a user's own address.
+fn normalise_email(address: &str) -> String {
+    crate::users::email::normalize(&strip_ignorable(address))
 }
 
 fn is_local_char(c: char) -> bool {
@@ -162,9 +198,33 @@ fn is_domain_char(c: char) -> bool {
 ///   addresses. Any script is fine, in the local part and in the domain.
 /// * What looks like an address but is too long is clamped, not skipped, so
 ///   it never stays in plaintext.
+/// * Invisible characters ([`is_ignorable`]) inside an address do not hide it:
+///   it is found as if they were not there and the range covers them.
 /// * Not detected: obfuscated forms (`ada at example dot com`), full-width
 ///   `@`, addresses in quoted-printable or other encodings.
 fn find_emails(text: &str) -> Vec<Range<usize>> {
+    if !text.chars().any(is_ignorable) {
+        return scan_emails(text);
+    }
+    // Scan the text without the invisible characters, then map the ranges
+    // back to the text as written (which keeps what is inside them).
+    let mut seen = String::with_capacity(text.len());
+    let mut origin: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (i, c) in text.char_indices().filter(|&(_, c)| !is_ignorable(c)) {
+        seen.push(c);
+        origin.extend(std::iter::repeat_n(i, c.len_utf8()));
+    }
+    origin.push(text.len());
+    scan_emails(&seen)
+        .into_iter()
+        .map(|r| {
+            let last = seen[..r.end].chars().next_back().map_or(0, char::len_utf8);
+            origin[r.start]..origin[r.end - last] + last
+        })
+        .collect()
+}
+
+fn scan_emails(text: &str) -> Vec<Range<usize>> {
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut taken = 0;
     for (at, _) in text.match_indices('@') {
@@ -201,7 +261,8 @@ fn clamp_local(run: &str) -> Option<&str> {
     let mut kept = run;
     loop {
         let before = kept.len();
-        kept = kept.trim_start_matches(|c: char| !(is_word(c) || c == '_'));
+        // A name starts with a letter or digit (a mark has nothing to mark).
+        kept = kept.trim_start_matches(|c: char| !((is_word(c) && !is_mark(c)) || c == '_'));
         let excess = kept.chars().count().saturating_sub(MAX_LOCAL);
         if excess > 0 {
             let cut = kept
@@ -270,25 +331,96 @@ fn domain_end(text: &str, from: usize) -> Option<usize> {
 /// Part of a top-level domain: a letter, or a mark of a script written with
 /// them (not a digit, not `-`).
 fn is_letter_or_mark(c: char) -> bool {
-    c.is_alphabetic() || (!c.is_ascii() && !c.is_numeric() && is_word(c))
+    if c.is_ascii() {
+        c.is_ascii_alphabetic()
+    } else {
+        is_word(c) && c.general_category_group() != GeneralCategoryGroup::Number
+    }
 }
 
-/// The normalised address an address glued to the next sentence
-/// (`ada@example.com.Thanks`, captured whole) is also known as
-/// (`ada@example.com`), so it is also found, erased and searched as that.
-fn email_alias(address: &str) -> Option<String> {
-    let (local, domain) = address.rsplit_once('@')?;
-    let labels: Vec<&str> = domain.split('.').collect();
+/// A label written like a sentence-ending word rather than a top-level
+/// domain: `Thanks` after a lowercase label, or five or more ASCII letters.
+/// (Short real top-level domains are `com`, `net`, `org`, two-letter country
+/// codes; a glued word of up to four letters cannot be told from one.)
+fn is_glued_word(label: &str, before: &str) -> bool {
     let capitalised = |l: &str| {
         let mut chars = l.chars();
-        chars.next().is_some_and(char::is_uppercase) && chars.any(char::is_lowercase)
+        chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            && chars.any(|c| c.is_ascii_lowercase())
     };
-    match labels.as_slice() {
-        [init @ .., last] if init.len() >= 2 && capitalised(last) => Some(
-            crate::users::email::normalize(&format!("{local}@{}", init.join("."))),
-        ),
-        _ => None,
+    label.chars().all(|c| c.is_ascii_alphabetic())
+        && (label.len() >= 5 || (capitalised(label) && !capitalised(before)))
+}
+
+/// The other spellings (normalised) an address captured with its surroundings
+/// is also known by, so it is also found, erased and searched as the address
+/// it really is:
+///
+/// * a word glued to the end of the domain, after a dot
+///   (`ada@example.com.Thanks`, `ada@example.com.thanks`) or in another
+///   script (`ada@example.comです`, `ada@example.com谢谢`);
+/// * the Latin letters of the local part after a word in another script
+///   (`連絡先はada@example.com`, no space in that script).
+///
+/// All combinations, without the spelling itself. What remains: a word of up
+/// to four ASCII letters glued behind a dot (it reads as a top-level
+/// domain), and a lowercase word glued without a dot (`ada@example.comthanks`).
+/// A real address with a long top-level domain (`ada@mail.example.technology`)
+/// is also known as `ada@mail.example`.
+fn email_aliases(spelling: &str) -> Vec<String> {
+    let spelling = strip_ignorable(spelling);
+    let Some((local, domain)) = spelling.rsplit_once('@') else {
+        return Vec::new();
+    };
+    let mut locals = vec![local];
+    locals.extend(glued_local_tail(local));
+    let mut domains = vec![domain.to_owned()];
+    domains.extend(glued_domain_head(domain));
+    let own = crate::users::email::normalize(&spelling);
+    let mut aliases: Vec<String> = Vec::new();
+    for local in &locals {
+        for domain in &domains {
+            let alias = crate::users::email::normalize(&format!("{local}@{domain}"));
+            if alias != own && !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
     }
+    aliases
+}
+
+/// The ASCII tail of a local part that follows a word in another script with
+/// no separator: `jp.name` of `連絡先はjp.name`. The word must be at least two
+/// characters (not `ünal`) and consist of non-ASCII letters alone.
+fn glued_local_tail(local: &str) -> Option<&str> {
+    let (i, c) = local.char_indices().rev().find(|(_, c)| !c.is_ascii())?;
+    let (head, tail) = local.split_at(i + c.len_utf8());
+    (tail.starts_with(|t: char| t.is_ascii_alphanumeric())
+        && head.chars().count() >= 2
+        && head.chars().all(|h| !h.is_ascii() && is_word(h)))
+    .then_some(tail)
+}
+
+/// The domain without a word glued to its end: `example.com` of
+/// `example.com.Thanks` and of `example.comです`.
+fn glued_domain_head(domain: &str) -> Option<String> {
+    let labels: Vec<&str> = domain.split('.').collect();
+    let (last, init) = labels.split_last()?;
+    if let Some(n) = last.find(|c: char| !c.is_ascii()) {
+        // The last label starts with letters of the Latin script (two or
+        // more) and goes on in another.
+        let latin = &last[..n];
+        return (!init.is_empty() && n >= 2 && latin.chars().all(|c| c.is_ascii_alphabetic()))
+            .then(|| {
+                init.iter()
+                    .copied()
+                    .chain([latin])
+                    .collect::<Vec<_>>()
+                    .join(".")
+            });
+    }
+    let before = init.last()?;
+    (init.len() >= 2 && is_glued_word(last, before)).then(|| init.join("."))
 }
 
 #[cfg(test)]
@@ -394,18 +526,107 @@ mod tests {
         }
     }
 
+    /// What was written and the address it really holds: the text is found as
+    /// one value, and that value is also known as the address.
+    const GLUED: &[(&str, &str)] = &[
+        (
+            "Mail glued.person@zz-miss.example.Thanks for the help",
+            "glued.person@zz-miss.example",
+        ),
+        (
+            "Mail lowercase.person@zz-miss.example.thanks for the help",
+            "lowercase.person@zz-miss.example",
+        ),
+        (
+            "Mail Upper.Person@zz-miss.example.THANKS for the help",
+            "upper.person@zz-miss.example",
+        ),
+        (
+            "連絡先はjp.person@zz-miss.exampleです。",
+            "jp.person@zz-miss.example",
+        ),
+        (
+            "请联系cn.person@zz-miss.example谢谢",
+            "cn.person@zz-miss.example",
+        ),
+        (
+            "Привет,спросиada@zz-miss.example Спасибо",
+            "ada@zz-miss.example",
+        ),
+    ];
+
     #[test]
     fn a_glued_word_is_an_alias_of_the_address() {
         let key = SecretKey::from_bytes([1; 32]);
-        let plain = blind_index(&key, "email", "glued.person@zz-miss.example").unwrap();
-        let alias = alias_index(&key, "email", "glued.person@zz-miss.example.Thanks");
-        assert_eq!(alias, Some(plain));
+        for (text, address) in GLUED {
+            let found = emails(text);
+            assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+            let real = blind_index(&key, "email", address).unwrap();
+            let aliases = alias_indexes(&key, "email", found[0]);
+            assert!(aliases.contains(&real), "{text:?} is not also {address}");
+            // Found as that address by a search word, too.
+            assert_eq!(emails(address), [*address], "{address}");
+        }
         for none in [
             "ada@example.COM",
             "ada@mail.example.co.uk",
             "ada@Example.Com",
+            // Both labels capitalised: a domain written in title case.
+            "ada@mail.Example.Com",
+            "ada@example.com",
+            "josé.nfd@zz-miss.example",
+            "ünal@zz-miss.example",
+            "müller@zz-miss.example",
+            "日本.taro@zz-miss.example",
         ] {
-            assert_eq!(alias_index(&key, "email", none), None, "{none}");
+            assert_eq!(
+                alias_indexes(&key, "email", none),
+                Vec::<[u8; 32]>::new(),
+                "{none}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbols_and_emoji_are_not_part_of_an_address() {
+        for (text, address) in [
+            ("📧ada@example.com", "ada@example.com"),
+            ("❤\u{fe0f}ada@example.com", "ada@example.com"),
+            ("ada@example.com🙂", "ada@example.com"),
+            ("©ada@example.com™", "ada@example.com"),
+            ("→ada@example.com←", "ada@example.com"),
+            ("✉ada@example.com", "ada@example.com"),
+        ] {
+            assert_eq!(emails(text), [address], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn invisible_characters_do_not_hide_an_address() {
+        let key = SecretKey::from_bytes([1; 32]);
+        let plain = blind_index(&key, "email", "zw.person@zz-miss.example").unwrap();
+        for text in [
+            "zw.person\u{200b}@zz-miss.example",
+            "zw.pe\u{200d}rson@zz-miss.example",
+            "zw.person@zz-miss.exam\u{ad}ple",
+            "zw.person@zz-miss.example\u{200b}",
+            "\u{feff}zw.person@zz-miss.example",
+            "zw.pe\u{2060}rson@zz-m\u{200c}iss.example",
+            "zw.pe\u{fe0f}rson@zz-miss.example",
+            "zw.person@zz-miss.exam\u{180b}ple",
+        ] {
+            let found = emails(text);
+            assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+            // The range keeps what is inside it (a round trip is byte for byte),
+            // and the spelling is the same address as the plain one.
+            assert!(text.contains(found[0]), "{text:?}: {found:?}");
+            assert_eq!(
+                blind_index(&key, "email", found[0]),
+                Some(plain),
+                "{text:?}"
+            );
+            assert!(!redact(text).contains("zw.pe"), "{text:?}");
+            assert!(!redact(text).contains("zz-m"), "{text:?}");
         }
     }
 
@@ -420,6 +641,9 @@ mod tests {
             "सम्पर्क@उदाहरण.भारत",
             "jose\u{301}.nfd@zz-miss.example",
             "Ada@Example.COM",
+            "zw.addr\u{200b}@zz-miss.example",
+            "ada@exam\u{ad}ple.example",
+            "ad\u{200d}a@zz-miss.example",
         ];
         const PIECES: &[&str] = &[
             "",
@@ -443,6 +667,10 @@ mod tests {
             "<",
             ">",
             "mailto:",
+            "📧",
+            "\u{200b}",
+            "\u{ad}",
+            "連絡先は",
         ];
         let long_run = "a".repeat(70);
         let long_dots = ".".repeat(300);

@@ -306,7 +306,8 @@ pub async fn list(
          AND ($3::text IS NULL OR f.name ILIKE $3 OR f.description ILIKE $3
               OR ($7::bytea IS NOT NULL AND EXISTS (
                     SELECT 1 FROM pi_values v
-                     WHERE (v.value_bidx = $7 OR v.value_alias_bidx = $7) AND v.owner_table = 'saved_filters'
+                     WHERE (v.value_bidx = $7 OR v.value_aliases @> ARRAY[$7::bytea])
+                       AND v.owner_table = 'saved_filters'
                        AND v.owner_id = f.id::text AND v.owner_column IN ('name', 'description'))))
          AND ($4::text IS NULL OR (f.name_sort, f.id) > ($4, $5::uuid))
          ORDER BY f.name_sort, f.id LIMIT $6"

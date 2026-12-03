@@ -66,6 +66,12 @@ pub fn mentions_in(columns: &[&str], bidx: &str) -> Vec<String> {
         .collect()
 }
 
+/// SQL true when the value row (columns prefixed `prefix`, such as `v.`) has the
+/// blind index bound at `bidx` as its own or as one of its aliases.
+pub fn is_value(prefix: &str, bidx: &str) -> String {
+    format!("({prefix}value_bidx = {bidx} OR {prefix}value_aliases @> ARRAY[{bidx}::bytea])")
+}
+
 /// SQL true when the row `id_expr` of `table` has a value with the blind
 /// index bound at `bidx` (a typed placeholder such as `$3::bytea`) in one of
 /// `columns`. All four are written by code, never by users.
@@ -75,9 +81,10 @@ pub fn mentions_sql(table: &str, id_expr: &str, columns: &[&str], bidx: &str) ->
         .map(|c| format!("'{c}'"))
         .collect::<Vec<_>>()
         .join(", ");
+    let is_value = is_value("v.", bidx);
     format!(
         "EXISTS (SELECT 1 FROM pi_values v
-                  WHERE (v.value_bidx = {bidx} OR v.value_alias_bidx = {bidx}) AND v.owner_table = '{table}'
+                  WHERE {is_value} AND v.owner_table = '{table}'
                     AND (CASE WHEN v.owner_table = '{table}' THEN v.owner_id::uuid END) = {id_expr}
                     AND v.owner_column IN ({columns}))"
     )

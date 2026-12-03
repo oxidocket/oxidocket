@@ -9,6 +9,7 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 
+use super::search::is_value;
 use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -47,7 +48,8 @@ pub async fn find(
     email: &str,
 ) -> ApiResult<(&'static str, i64, Vec<Occurrence>)> {
     let (kind, bidx) = lookup(key, "email", email)?;
-    let rows = sqlx::query_as(
+    let matching = is_value("v.", "$1");
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
                 CASE WHEN x.id IS NULL THEN NULL ELSE p.key || '-' || x.number END AS issue_key
            FROM pi_values v
@@ -58,21 +60,23 @@ pub async fn find(
                     WHEN 'comments' THEN c.issue_id
                     WHEN 'issue_history' THEN h.issue_id END
            LEFT JOIN projects p ON p.id = COALESCE(v.project_id, x.project_id)
-          WHERE (v.value_bidx = $1 OR v.value_alias_bidx = $1) AND v.kind = $2
+          WHERE {matching} AND v.kind = $2
           ORDER BY v.owner_table, v.owner_id, v.owner_column
-          LIMIT $3",
-    )
+          LIMIT $3"
+    )))
     .bind(&bidx)
     .bind(kind)
     .bind(MAX_LISTED)
     .fetch_all(&mut *conn)
     .await?;
-    let total: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pi_values WHERE (value_bidx = $1 OR value_alias_bidx = $1) AND kind = $2")
-            .bind(&bidx)
-            .bind(kind)
-            .fetch_one(&mut *conn)
-            .await?;
+    let matching = is_value("", "$1");
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM pi_values WHERE {matching} AND kind = $2"
+    )))
+    .bind(&bidx)
+    .bind(kind)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok((kind, total, rows))
 }
 
@@ -84,9 +88,10 @@ pub async fn erase(
     email: &str,
 ) -> ApiResult<(&'static str, u64)> {
     let (kind, bidx) = lookup(key, "email", email)?;
-    let deleted = sqlx::query(
-        "DELETE FROM pi_values WHERE (value_bidx = $1 OR value_alias_bidx = $1) AND kind = $2",
-    )
+    let matching = is_value("", "$1");
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM pi_values WHERE {matching} AND kind = $2"
+    )))
     .bind(bidx)
     .bind(kind)
     .execute(&mut *conn)

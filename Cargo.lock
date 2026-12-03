@@ -2309,6 +2309,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
  "url",
  "utoipa",
  "utoipa-axum",
