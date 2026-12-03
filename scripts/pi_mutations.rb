@@ -50,7 +50,7 @@ MUTATIONS = [
   Mutation.new("interpolation: owner not checked", [edit("pi/store.rs", ".filter(|s| s.is_owned_by(&owner))", ".filter(|_| true)")]),
   Mutation.new("neutralise: incoming reference characters kept", [edit("pi/reference.rs", "if text.contains(OPEN) {", "if false {")]),
   Mutation.new("erasure: open to any signed-in user", [
-    edit("api/admin/pi.rs", /admin: AdminUser,(\s*JsonBody\(body\): JsonBody<PiRequest>,\s*\) -> ApiResult<Json<PiErased>>)/, 'admin: crate::auth::AuthUser,\1'),
+    edit("api/admin/pi.rs", /admin: AdminUser,(\s*JsonBody\(body\): JsonBody<PiEraseRequest>,\s*\) -> ApiResult<Json<PiErased>>)/, 'admin: crate::auth::AuthUser,\1'),
     edit("api/admin/pi.rs", audit_call("pi.erase"), raw_entry("pi.erase", '{ "kind": kind, "erased": erased }')),
   ]),
   Mutation.new("erasure: find open to any signed-in user", [
@@ -58,7 +58,16 @@ MUTATIONS = [
     edit("api/admin/pi.rs", audit_call("pi.find"), raw_entry("pi.find", '{ "kind": kind, "found": count }')),
   ]),
   Mutation.new("erasure: audit records the value", [
-    edit("api/admin/pi.rs", "json!({ \"kind\": kind, \"erased\": erased })", "json!({ \"kind\": kind, \"erased\": erased, \"email\": body.email })"),
+    edit("api/admin/pi.rs", "\"include_aliases\": body.include_aliases,", "\"include_aliases\": body.include_aliases, \"email\": body.email,"),
+  ]),
+  Mutation.new("erasure: erase includes aliases without the flag", [
+    edit("pi/admin.rs", "let (aliases, aliases_kept) = if include_aliases {", "let (aliases, aliases_kept) = if true || include_aliases {"),
+  ]),
+  Mutation.new("erasure: find reports an alias as exact", [
+    edit("pi/admin.rs", "SELECT v.id, 'alias' FROM pi_value_aliases", "SELECT v.id, 'exact' FROM pi_value_aliases"),
+  ]),
+  Mutation.new("export: the values of every row are read", [
+    edit("pi/store.rs", "let holds_one = if holds_one.is_empty() {", "let holds_one = if true {"),
   ]),
   Mutation.new("erasure: text containing an address accepted", [
     edit("pi/search.rs", ".filter(|f| found.is_empty() && f.range == (0..text.len()))?;", ".filter(|f| found.is_empty())?;"),
@@ -78,6 +87,12 @@ MUTATIONS = [
   ]),
   Mutation.new("detector: symbols and emoji count as part of a name", [
     edit("pi/detect.rs", /GeneralCategoryGroup::Number\s*\|\s*GeneralCategoryGroup::Mark\s*\)/, "GeneralCategoryGroup::Number | GeneralCategoryGroup::Mark | GeneralCategoryGroup::Symbol)"),
+  ]),
+  Mutation.new("detector: a keycap is part of a name", [
+    edit("pi/detect.rs", /&& c\.general_category\(\) != GeneralCategory::EnclosingMark/, "&& true"),
+  ]),
+  Mutation.new("alias: a lone non-Latin character before the address not known", [
+    edit("pi/detect.rs", /\(head\.chars\(\)\.count\(\) >= 2\s*\|\|\s*head\.chars\(\)\.all\(\|h\| !is_latin_script\(h\)\)\)/, "(head.chars().count() >= 2)"),
   ]),
   Mutation.new("detector: invisible characters hide an address", [edit("pi/detect.rs", "if !text.chars().any(is_ignorable) {", "if true {")]),
   Mutation.new("detector: invisible characters change the blind index", [
@@ -123,7 +138,10 @@ MUTATIONS = [
     edit("search/oql/compile.rs", "if addresses.is_empty() {", "if true || addresses.is_empty() {"),
   ]),
   Mutation.new("search: the owner column is ignored", [
-    edit("pi/search.rs", "AND v.owner_column IN ({columns}))\"", "AND true)\""),
+    edit("pi/search.rs", /AND v\.owner_column IN \(\{columns\}\)\)\n/, "AND true)\n"),
+  ]),
+  Mutation.new("search: the alias side-table lookup removed", [
+    edit("pi/search.rs", "WHERE a.alias_bidx = {bidx} AND", "WHERE false AND a.alias_bidx = {bidx} AND"),
   ]),
   Mutation.new("search: summary cursor holds the stored text", [
     edit("search/oql/fields.rs", /"regexp_replace\(i\.summary,[^"]*"/, '"i.summary"'),

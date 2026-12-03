@@ -60,6 +60,21 @@ async fn bench_free_text_at_scale(pool: PgPool) {
         .send()
         .await
         .assert_status(201);
+    // A project the member below cannot see: searches of a caller who cannot see
+    // every project run without bitmap scans and with generic plans.
+    app.post("/api/v1/projects")
+        .token(&root)
+        .json(json!({ "key": "OTHR", "name": "Hidden", "visibility": "private" }))
+        .send()
+        .await
+        .assert_status(201);
+    let member = app.user("benchmember").await;
+    app.post("/api/v1/projects/BNCH/members")
+        .token(&root)
+        .json(json!({ "user_id": member.id, "role": "member" }))
+        .send()
+        .await
+        .assert_status(201);
     for statement in include_str!("fixtures/search_seed.sql").split("-- split") {
         let statement = statement.trim();
         if statement.starts_with("VACUUM") {
@@ -273,73 +288,60 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             .assert_status(200);
     })
     .await;
-    timed("quick search, an address", async || {
-        let res = app
-            .get(&format!("/api/v1/search?q={find_issue}"))
-            .token(&root)
-            .send()
+    // Every address search, as an administrator (sees every project) and as a
+    // member (restricted), for an address a tenth of the issues mention, one
+    // that one issue mentions, and one nothing mentions.
+    for (who, user) in [("admin", &root), ("member", &member)] {
+        for (what, address, present) in [
+            ("popular address", POPULAR, true),
+            ("rare address", "bench0x0@bench.example", true),
+            ("absent address", "nobody@bench.example", false),
+        ] {
+            let expect = |res: &common::TestResponse, items: &str| {
+                if tokenised {
+                    let found = res.json[items].as_array().is_some_and(|a| !a.is_empty());
+                    assert_eq!(found, present, "{who} {what}: {}", res.text());
+                }
+            };
+            timed(&format!("{who}: quick search, {what}"), async || {
+                let res = app
+                    .get(&format!("/api/v1/search?q={address}"))
+                    .token(user)
+                    .send()
+                    .await;
+                res.assert_status(200);
+                expect(&res, "issues");
+            })
             .await;
-        res.assert_status(200);
-        // Plain mode keeps addresses in the text, which address searches no
-        // longer look at: only the tokenised data answers them.
-        assert!(
-            !tokenised || !res.json["issues"].as_array().unwrap().is_empty(),
-            "{}",
-            res.text()
-        );
-    })
-    .await;
-    timed("OQL text ~ a word", async || {
-        app.get("/api/v1/search/issues?oql=text%20~%20%22sidebar%22&limit=50")
-            .token(&root)
-            .send()
-            .await
-            .assert_status(200);
-    })
-    .await;
-    timed("OQL text ~ an address", async || {
-        let res = app
-            .get(&format!(
-                "/api/v1/search/issues?oql=text%20~%20%22{find_issue}%22&limit=50"
-            ))
-            .token(&root)
-            .send()
+            timed(&format!("{who}: OQL text ~, {what}"), async || {
+                let res = app
+                    .get(&format!(
+                        "/api/v1/search/issues?oql=text%20~%20%22{address}%22&limit=50"
+                    ))
+                    .token(user)
+                    .send()
+                    .await;
+                res.assert_status(200);
+                expect(&res, "items");
+                if tokenised && present && address == POPULAR {
+                    assert!(!res.json["total"].is_null(), "{who}: the total timed out");
+                }
+            })
             .await;
-        res.assert_status(200);
-        // Plain mode keeps addresses in the text, which address searches no
-        // longer look at: only the tokenised data answers them.
-        assert!(
-            !tokenised || !res.json["items"].as_array().unwrap().is_empty(),
-            "{}",
-            res.text()
-        );
-    })
-    .await;
-    // A tenth of the issues mention it: the count must finish within its
-    // time limit (the total is lost when it does not) and the page is fast.
-    timed("OQL text ~ a popular address (10% of issues)", async || {
-        let res = app
-            .get(&format!(
-                "/api/v1/search/issues?oql=text%20~%20%22{POPULAR}%22&limit=50"
-            ))
-            .token(&root)
-            .send()
+            timed(&format!("{who}: project list q, {what}"), async || {
+                let res = app
+                    .get(&format!(
+                        "/api/v1/projects/BNCH/issues?q={address}&limit=50"
+                    ))
+                    .token(user)
+                    .send()
+                    .await;
+                res.assert_status(200);
+                expect(&res, "items");
+            })
             .await;
-        res.assert_status(200);
-        if tokenised {
-            assert_eq!(res.json["items"].as_array().unwrap().len(), 50);
-            assert!(!res.json["total"].is_null(), "the total timed out");
         }
-    })
-    .await;
-    timed("quick search, a popular address", async || {
-        app.get(&format!("/api/v1/search?q={POPULAR}"))
-            .token(&root)
-            .send()
-            .await
-            .assert_status(200);
-    })
-    .await;
+    }
     timed("OQL comment ~ an address", async || {
         let res = app
             .get(&format!(
