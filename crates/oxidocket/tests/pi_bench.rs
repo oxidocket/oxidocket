@@ -36,10 +36,14 @@ async fn timed(label: &str, mut run: impl AsyncFnMut()) {
     println!("BENCH {label}: first {cold:?}, best of 5 {best:?}");
 }
 
-/// One to three addresses for item `n`.
+/// The address written in every item that has addresses (a tenth of them):
+/// a popular address, as a shared mailbox is.
+const POPULAR: &str = "popular@bench.example";
+
+/// The popular address and one to three others for item `n`.
 fn addresses(n: usize) -> String {
-    (0..=(n / 10) % 3)
-        .map(|k| format!("bench{n}x{k}@bench.example"))
+    std::iter::once(POPULAR.to_owned())
+        .chain((0..=(n / 10) % 3).map(|k| format!("bench{n}x{k}@bench.example")))
         .collect::<Vec<_>>()
         .join(" and ")
 }
@@ -309,6 +313,31 @@ async fn bench_free_text_at_scale(pool: PgPool) {
             "{}",
             res.text()
         );
+    })
+    .await;
+    // A tenth of the issues mention it: the count must finish within its
+    // time limit (the total is lost when it does not) and the page is fast.
+    timed("OQL text ~ a popular address (10% of issues)", async || {
+        let res = app
+            .get(&format!(
+                "/api/v1/search/issues?oql=text%20~%20%22{POPULAR}%22&limit=50"
+            ))
+            .token(&root)
+            .send()
+            .await;
+        res.assert_status(200);
+        if tokenised {
+            assert_eq!(res.json["items"].as_array().unwrap().len(), 50);
+            assert!(!res.json["total"].is_null(), "the total timed out");
+        }
+    })
+    .await;
+    timed("quick search, a popular address", async || {
+        app.get(&format!("/api/v1/search?q={POPULAR}"))
+            .token(&root)
+            .send()
+            .await
+            .assert_status(200);
     })
     .await;
     timed("OQL comment ~ an address", async || {

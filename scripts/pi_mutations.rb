@@ -86,6 +86,12 @@ MUTATIONS = [
   Mutation.new("ownership: comment edit does not lock the comment first", [
     edit("work/comments.rs", "WHERE issue_id = $1 AND id = $2 FOR UPDATE\")", "WHERE issue_id = $1 AND id = $2\")"),
   ]),
+  Mutation.new("ownership: filter edit does not lock the filter first", [
+    edit("search/filters.rs", "SELECT 1 FROM saved_filters WHERE id = $1 FOR UPDATE", "SELECT 1 FROM saved_filters WHERE id = $1"),
+  ]),
+  Mutation.new("ownership: project edit does not lock the project first", [
+    edit("work/projects.rs", "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE", "SELECT 1 FROM projects WHERE id = $1"),
+  ]),
   Mutation.new("ownership: every occurrence not counted", [
     edit("pi/store.rs", "prepared.iter().map(Prepared::occurrences).sum::<usize>() > MAX_VALUES", "values.len() > MAX_VALUES"),
   ]),
@@ -96,7 +102,7 @@ MUTATIONS = [
     edit("search/oql/compile.rs", "if addresses.is_empty() {", "if true || addresses.is_empty() {"),
   ]),
   Mutation.new("search: the owner column is ignored", [
-    edit("pi/search.rs", "AND v.owner_column IN ({columns})))\"", "AND true))\""),
+    edit("pi/search.rs", "AND v.owner_column IN ({columns}))\"", "AND true)\""),
   ]),
   Mutation.new("search: summary cursor holds the stored text", [
     edit("search/oql/fields.rs", /"regexp_replace\(i\.summary,[^"]*"/, '"i.summary"'),
