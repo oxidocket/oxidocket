@@ -1413,6 +1413,98 @@ async fn addresses_in_odd_company_are_never_stored_in_plaintext(pool: PgPool) {
     assert_eq!(shown.json["description"], "Mail [removed] for the help");
 }
 
+/// Forms an address is written in that are not the plain one: glued to a word
+/// in the same script or in another, behind a symbol or emoji, with invisible
+/// characters inside. Each is stored sealed, found, searched and erased by the
+/// address it really holds.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn glued_and_disguised_forms_are_found_searched_and_erased_by_their_address(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
+    // (what was written, the address it holds)
+    let cases = [
+        (
+            "Mail lower.pi8r@zz-miss.example.thanks soon",
+            "lower.pi8r@zz-miss.example",
+        ),
+        (
+            "Mail upper.pi8r@zz-miss.example.THANKS soon",
+            "upper.pi8r@zz-miss.example",
+        ),
+        (
+            "連絡先はjp.pi8r@zz-miss.exampleです。",
+            "jp.pi8r@zz-miss.example",
+        ),
+        (
+            "请联系cn.pi8r@zz-miss.example谢谢",
+            "cn.pi8r@zz-miss.example",
+        ),
+        (
+            "\u{1f4e7}emoji.pi8r@zz-miss.example",
+            "emoji.pi8r@zz-miss.example",
+        ),
+        (
+            "Mail zw.pi8r\u{200b}@zz-miss.example",
+            "zw.pi8r@zz-miss.example",
+        ),
+        (
+            "Mail shy.pi8r@zz-miss.exam\u{ad}ple",
+            "shy.pi8r@zz-miss.example",
+        ),
+        (
+            "Mail ad\u{200d}a.pi8r@zz-miss.example",
+            "ada.pi8r@zz-miss.example",
+        ),
+    ];
+    for (n, (text, address)) in cases.into_iter().enumerate() {
+        let issue = app
+            .post("/api/v1/projects/PIT/issues")
+            .token(m)
+            .json(json!({ "summary": format!("disguised {n}"), "description": text }))
+            .send()
+            .await;
+        issue.assert_status(201);
+        assert_eq!(issue.json["description"], text, "{text:?}");
+        let key = issue.json["key"].as_str().unwrap();
+        let local = address.split('@').next().unwrap();
+        let hits = pi_support::plaintext_hits(&pool, local).await;
+        assert!(hits.is_empty(), "{text:?}: {hits:?}");
+        // Searched by the address.
+        let search = app
+            .get(&format!(
+                "/api/v1/search/issues?oql={}",
+                urlencode(&format!("text ~ \"{address}\""))
+            ))
+            .token(m)
+            .send()
+            .await;
+        assert_eq!(search.json["items"][0]["key"], key, "{text:?}: search");
+        // Found, then erased, by the address.
+        let found = app
+            .post("/api/v1/admin/pi/find")
+            .token(root)
+            .json(json!({ "email": address }))
+            .send()
+            .await;
+        assert_eq!(found.json["count"], 1, "{text:?}: {}", found.text());
+        let erased = app
+            .post("/api/v1/admin/pi/erase")
+            .token(root)
+            .json(json!({ "email": address }))
+            .send()
+            .await;
+        assert_eq!(erased.json["erased"], 1, "{text:?}: {}", erased.text());
+        let shown = app
+            .get(&format!("/api/v1/issues/{key}"))
+            .token(m)
+            .send()
+            .await;
+        let description = shown.json["description"].as_str().unwrap();
+        assert!(description.contains("[removed]"), "{text:?}: {description}");
+        assert!(!description.contains(local), "{text:?}: {description}");
+    }
+}
+
 /// An edit racing a delete of the same thing takes its locks in the same order
 /// as the delete: the owner row first, then its values. Whatever order they
 /// land in, both answer (never a deadlock, a 500).
@@ -1541,6 +1633,129 @@ async fn an_edit_racing_a_delete_never_deadlocks(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(orphans, 0, "no value outlives its comment");
+}
+
+/// Plays a delete's first two steps around `edit` (a request that changes an
+/// address written in the row `table`.`id`): hold the owner row, wait until
+/// the edit is blocked behind it, then delete the owner's values and commit.
+///
+/// An edit that takes the owner row first waits holding nothing, so the
+/// delete goes through and the edit then succeeds. An edit that touches the
+/// owner's values before the owner row (the opposite order) holds them while
+/// it waits, the delete waits for them in turn, and Postgres aborts one of
+/// the two: this fails. Deterministic, unlike two requests started together.
+async fn an_edit_takes_the_owner_row_before_its_values(
+    pool: &PgPool,
+    table: &str,
+    id: &str,
+    edit: impl std::future::Future<Output = common::TestResponse>,
+) {
+    let mut delete = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *delete).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM {table} WHERE id::text = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_one(&mut *delete)
+    .await
+    .unwrap();
+    let delete_the_values = async {
+        // The edit is blocked once a backend waits for a lock.
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(waited < 500, "the edit never waited for the owner row");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let values = sqlx::query("DELETE FROM pi_values WHERE owner_table = $1 AND owner_id = $2")
+            .bind(table)
+            .bind(id)
+            .execute(&mut *delete)
+            .await;
+        let commit = sqlx::query("COMMIT").execute(&mut *delete).await;
+        (values, commit)
+    };
+    let (edit, (values, commit)) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        futures_util::future::join(edit, delete_the_values),
+    )
+    .await
+    .expect("the edit and the delete deadlocked");
+    assert!(
+        values.is_ok() && commit.is_ok(),
+        "the delete failed: {values:?} {commit:?}"
+    );
+    edit.assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_comment_edit_takes_its_row_before_its_values(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let c = app
+        .post(&format!("/api/v1/issues/{}/comments", fx.issue))
+        .token(m)
+        .json(json!({ "body": "old c1@lock.example" }))
+        .send()
+        .await;
+    c.assert_status(201);
+    let id = c.json["id"].as_str().unwrap();
+    let edit = app
+        .patch(&format!("/api/v1/issues/{}/comments/{id}", fx.issue))
+        .token(m)
+        .json(json!({ "body": "new c2@lock.example" }))
+        .send();
+    an_edit_takes_the_owner_row_before_its_values(&pool, "comments", id, edit).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_filter_edit_takes_its_row_before_its_values(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let f = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "lock", "description": "old f1@lock.example", "oql": "priority = high" }))
+        .send()
+        .await;
+    f.assert_status(201);
+    let id = f.json["id"].as_str().unwrap();
+    let edit = app
+        .patch(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .json(json!({ "description": "new f2@lock.example" }))
+        .send();
+    an_edit_takes_the_owner_row_before_its_values(&pool, "saved_filters", id, edit).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_project_edit_takes_its_row_before_its_values(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, admin) = (&fx.app, &fx.t.admin);
+    app.patch("/api/v1/projects/PIT")
+        .token(admin)
+        .json(json!({ "description": "old p1@lock.example" }))
+        .send()
+        .await
+        .assert_status(200);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'PIT'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let edit = app
+        .patch("/api/v1/projects/PIT")
+        .token(admin)
+        .json(json!({ "description": "new p2@lock.example" }))
+        .send();
+    an_edit_takes_the_owner_row_before_its_values(&pool, "projects", &id.to_string(), edit).await;
 }
 
 /// Names stay unique per owner, in any case, even when they hold an address

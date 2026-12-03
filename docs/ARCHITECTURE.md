@@ -232,12 +232,24 @@ reference in its place; reads interpolate the references back.
   (no backtracking engine) and is bounded per candidate. It clamps rather than
   skips: an over-long local part keeps its last 64 characters, leading dots or
   dashes are dropped, a domain keeps the labels that are well formed, and
-  letters of any script count, combining marks included (Devanagari, Thai,
-  accents written as separate characters). One text may hold at most 500
-  addresses, every occurrence counted (422 on its field above that: each
-  reference is 102 bytes). An address glued to the next sentence
-  (`ada@example.com.Thanks`) is stored whole and also known as
-  `ada@example.com` (`value_alias_bidx`), so find, erase and search match it.
+  letters and digits of any script count, combining marks included (Devanagari,
+  Thai, accents written as separate characters); symbols, emoji and
+  punctuation end an address (`📧ada@example.com` is `ada@example.com`).
+  Invisible characters (zero-width space and joiners, the soft hyphen, bidi
+  marks, variation selectors) do not hide an address: it is found as if they
+  were not there, stored with them, and its blind index ignores them. One text
+  may hold at most 500 addresses, every occurrence counted (422 on its field
+  above that: each reference is 102 bytes). An address captured together with
+  a word glued to it is stored whole and also known by the address it really
+  holds (`value_aliases`), so find, erase and search match that: a word glued
+  after a dot (`ada@example.com.Thanks`, `.thanks`, `.THANKS`: five letters or
+  more, or capitalised after a lower-case label), a word in another script
+  glued behind the domain (`ada@example.comです`) or before the local part
+  (`連絡先はada@example.com`). What remains: a glued word of up to four letters
+  after a dot, and a lower-case word glued without a dot
+  (`ada@example.comthanks`), read as part of the domain; and a real address
+  with a long top-level domain (`ada@mail.example.technology`) is also known as
+  `ada@mail.example`, so erasing that shorter address erases it too.
   Kept false positives, which round trip and cost nothing: `logo@2x.png`,
   `pkg@1.0.0-rc.next`, the `p@host` of `https://u:p@host`.
 - **Purpose and minimisation.** The addresses are kept only so that the text a
@@ -297,9 +309,12 @@ reference in its place; reads interpolate the references back.
   references replaced by `[email]`. Page cursors therefore never hold a
   reference or an address.
 - **Known gaps.** Usernames in `@mentions` are plain text (not tokenised);
-  obfuscated addresses and other kinds are not detected; an address glued to a
-  lower-case word (`ada@example.comthanks`) cannot be told apart; key rotation
-  (the key is never changed) and a per-user audit view are separate items.
+  obfuscated addresses and other kinds are not detected; the glued forms listed
+  above that cannot be told apart from a domain; `name_bidx` (a keyed hash of a
+  saved filter's whole name, which may include an address) is not rewritten by
+  an erasure, it goes with the filter and identifies nothing without the key
+  and the exact name; key rotation (the key is never changed) and a per-user
+  audit view are separate items.
 
 ## UI
 

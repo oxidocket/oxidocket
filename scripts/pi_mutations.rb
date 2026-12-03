@@ -21,7 +21,7 @@ CARGO = "cargo test -p oxidocket --no-fail-fast"
 # The fewest test binaries that can notice a mutation (building each costs minutes).
 def tests_for(name)
   case name
-  when /^detector/ then "#{CARGO} --lib"
+  when /^(detector|alias)/ then "#{CARGO} --lib"
   when /^(aad|bidx|interpolation|neutralise|ownership: (not|values|existing))/ then "#{CARGO} --lib --test pi_store"
   else "#{CARGO} --lib --test pi_store --test pi_surfaces"
   end
@@ -46,7 +46,7 @@ MUTATIONS = [
   Mutation.new("aad: kind not bound", [edit("pi/store.rs", "pi_values.value:{id}:{kind}:", "pi_values.value:{id}:")]),
   Mutation.new("aad: value id not bound", [edit("pi/store.rs", "pi_values.value:{id}:{kind}:", "pi_values.value:{kind}:")]),
   Mutation.new("bidx: context shared with users.email", [edit("pi/detect.rs", "bidx_context: \"pi.email.bidx.v1\"", "bidx_context: \"users.email.bidx.v1\"")]),
-  Mutation.new("bidx: address not normalised", [edit("pi/detect.rs", "normalise: crate::users::email::normalize,", "normalise: |s| s.to_owned(),")]),
+  Mutation.new("bidx: address not normalised", [edit("pi/detect.rs", "normalise: normalise_email,", "normalise: |s| s.to_owned(),")]),
   Mutation.new("interpolation: owner not checked", [edit("pi/store.rs", ".filter(|s| s.is_owned_by(&owner))", ".filter(|_| true)")]),
   Mutation.new("neutralise: incoming reference characters kept", [edit("pi/reference.rs", "if text.contains(OPEN) {", "if false {")]),
   Mutation.new("erasure: open to any signed-in user", [
@@ -68,12 +68,32 @@ MUTATIONS = [
   Mutation.new("detector: numeric top-level domains accepted", [edit("pi/detect.rs", ".find(|c: char| !is_letter_or_mark(c))", ".find(|c: char| !is_word(c))")]),
   Mutation.new("detector: local part limit 64 -> 65", [edit("pi/detect.rs", "const MAX_LOCAL: usize = 64;", "const MAX_LOCAL: usize = 65;")]),
   Mutation.new("detector: trailing dot kept", [edit("pi/detect.rs", "trim_end_matches(['.', '-'])", "trim_end_matches(['-'])")]),
-  Mutation.new("detector: leading punctuation kept", [edit("pi/detect.rs", "kept = kept.trim_start_matches(|c: char| !(is_word(c) || c == '_'));", "kept = &kept[..];")]),
+  Mutation.new("detector: leading punctuation kept", [edit("pi/detect.rs", /kept = kept\s*\.trim_start_matches\(.*?\);/m, "kept = &kept[..];")]),
   Mutation.new("detector: over-long local part skipped, not clamped", [
     edit("pi/detect.rs", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {", "let excess = kept.chars().count().saturating_sub(MAX_LOCAL);\n        if excess > 0 {\n            return None;\n        }\n        if false {"),
   ]),
-  Mutation.new("detector: combining marks not part of a name", [edit("pi/detect.rs", "!c.is_whitespace() && !c.is_control() && !is_unicode_punctuation(c)", "c.is_alphanumeric()")]),
-  Mutation.new("alias: glued word not known as the address", [edit("pi/detect.rs", "if init.len() >= 2 && capitalised(last)", "if false && init.len() >= 2 && capitalised(last)")]),
+  Mutation.new("detector: combining marks not part of a name", [
+    edit("pi/detect.rs", /GeneralCategoryGroup::Number\s*\|\s*GeneralCategoryGroup::Mark\s*\)/, "GeneralCategoryGroup::Number)"),
+  ]),
+  Mutation.new("detector: symbols and emoji count as part of a name", [
+    edit("pi/detect.rs", /GeneralCategoryGroup::Number\s*\|\s*GeneralCategoryGroup::Mark\s*\)/, "GeneralCategoryGroup::Number | GeneralCategoryGroup::Mark | GeneralCategoryGroup::Symbol)"),
+  ]),
+  Mutation.new("detector: invisible characters hide an address", [edit("pi/detect.rs", "if !text.chars().any(is_ignorable) {", "if true {")]),
+  Mutation.new("detector: invisible characters change the blind index", [
+    edit("pi/detect.rs", "crate::users::email::normalize(&strip_ignorable(address))", "crate::users::email::normalize(address)"),
+  ]),
+  Mutation.new("alias: glued domain word not known as the address", [
+    edit("pi/detect.rs", "domains.extend(glued_domain_head(domain));", "let _ = glued_domain_head(domain);"),
+  ]),
+  Mutation.new("alias: word in another script before the address not known", [
+    edit("pi/detect.rs", "locals.extend(glued_local_tail(local));", "let _ = glued_local_tail(local);"),
+  ]),
+  Mutation.new("alias: a title-case domain is also known as a shorter one", [
+    edit("pi/detect.rs", "(capitalised(label) && !capitalised(before))", "capitalised(label)"),
+  ]),
+  Mutation.new("alias: a long top-level word is not a glued word", [
+    edit("pi/detect.rs", "label.len() >= 5 ||", "label.len() >= 50 ||"),
+  ]),
   Mutation.new("ownership: values no longer used are not deleted", [
     edit("pi/store.rs", "AND NOT (id = ANY($4))\",", "AND id = ANY($4)\","),
   ]),
