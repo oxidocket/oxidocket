@@ -19,9 +19,10 @@ use crate::{
 /// text that points at it.
 pub const REMOVED: &str = "[removed]";
 
-/// The most values one owner column may hold: above it a write is refused
-/// with 422 (a text can be 100,000 characters; this bounds the rows and the
-/// time of one write).
+/// The most addresses one owner column may hold, counting every occurrence:
+/// above it a write is refused with 422 (a text can be 100,000 characters;
+/// this bounds the rows, the time of one write and the size of the stored
+/// text, since each reference is 102 bytes).
 pub const MAX_VALUES: usize = 500;
 
 /// The row and column whose text holds references. Each owner owns the
@@ -142,6 +143,11 @@ fn prepare(text: &str, values: &mut Vec<Value>) -> Prepared {
 }
 
 impl Prepared {
+    /// How many references the text will hold (a value written twice counts twice).
+    fn occurrences(&self) -> usize {
+        self.0.iter().filter(|s| matches!(s, Seg::Value(_))).count()
+    }
+
     fn render(&self, ids: &[Uuid]) -> String {
         self.0
             .iter()
@@ -237,7 +243,7 @@ pub async fn tokenise_in_place(
 ) -> ApiResult<()> {
     let mut values = Vec::new();
     let prepared: Vec<Prepared> = texts.iter().map(|t| prepare(t, &mut values)).collect();
-    if values.len() > MAX_VALUES {
+    if prepared.iter().map(Prepared::occurrences).sum::<usize>() > MAX_VALUES {
         return Err(too_many(owner.column));
     }
     let ids = match (mode, values.is_empty()) {
@@ -342,7 +348,7 @@ pub async fn tokenise_new_batch(
     for slot in slots.iter() {
         let mut values = Vec::new();
         let prepared = prepare(slot.text, &mut values);
-        if values.len() > MAX_VALUES {
+        if prepared.occurrences() > MAX_VALUES {
             return Err(too_many(slot.owner.column));
         }
         let ids: Vec<Uuid> = values

@@ -122,6 +122,8 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("saved_filters", "description", Class::Tokenised),
     ("saved_filters", "oql", Class::Tokenised),
     ("saved_filters", "visibility", Class::NotPii),
+    ("saved_filters", "name_bidx", Class::BlindIndex),
+    ("saved_filters", "name_sort", Class::Redacted),
     ("sessions", "token_hash", Class::Hashed),
     ("sessions", "ip_ct", Class::Sealed),
     ("sessions", "user_agent_ct", Class::Sealed),

@@ -945,10 +945,10 @@ impl<'a> Writer<'a> {
             let mut name = f.name.clone();
             let mut n = 1;
             while sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM saved_filters WHERE owner_id = $1 AND lower(name) = lower($2))",
+                "SELECT EXISTS (SELECT 1 FROM saved_filters WHERE owner_id = $1 AND name_bidx = $2)",
             )
             .bind(owner)
-            .bind(&name)
+            .bind(crate::search::filters::name_index(self.key, &name))
             .fetch_one(&mut *self.conn)
             .await?
             {
@@ -980,8 +980,9 @@ impl<'a> Writer<'a> {
                     at: Some((at, what.clone())),
                 })?;
             sqlx::query(
-                "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id,
+                                           created_at, updated_at, name_bidx, name_sort)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .bind(id)
             .bind(owner)
@@ -992,6 +993,8 @@ impl<'a> Writer<'a> {
             .bind(f.project_id.map(|p| self.ids.get(p)))
             .bind(f.created_at)
             .bind(f.updated_at)
+            .bind(crate::search::filters::name_index(self.key, &name))
+            .bind(crate::pi::redact(&name).to_lowercase())
             .execute(&mut *self.conn)
             .await
             .map_err(|e| ApplyError { error: e.into(), at: Some((at, what)) })?;

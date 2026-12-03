@@ -303,6 +303,26 @@ async fn too_many_addresses_in_one_text_are_refused(pool: PgPool) {
     .unwrap_err();
     let text = format!("{err:?}");
     assert!(text.contains("description"), "{text}");
+    // Copies of one address count each (500 fit, 501 do not).
+    let same = |n: usize| "same@many.example ".repeat(n);
+    let o = owner(Uuid::now_v7(), "description");
+    let stored = tokenise(&mut conn, &app, &o, Mode::New, &same(pi::MAX_VALUES)).await;
+    assert_eq!(
+        interpolate(&mut conn, &app, &o, &stored).await,
+        same(pi::MAX_VALUES)
+    );
+    assert!(
+        pi::tokenise(
+            &mut conn,
+            key(&app),
+            &owner(Uuid::now_v7(), "description"),
+            Scope::None,
+            Mode::New,
+            &same(pi::MAX_VALUES + 1)
+        )
+        .await
+        .is_err()
+    );
     let at_the_cap = (0..pi::MAX_VALUES)
         .map(|n| format!("u{n}@many.example"))
         .collect::<Vec<_>>()
@@ -319,11 +339,18 @@ async fn a_megabyte_of_addresses_is_bounded_in_time_and_refused(pool: PgPool) {
     let paste = "paste-me@bulk.example ".repeat(50_000);
     assert!(paste.len() > 1_000_000);
     let started = std::time::Instant::now();
-    // Fifty thousand copies of one address are one value: stored once.
-    let o = owner(Uuid::now_v7(), "description");
-    let stored = tokenise(&mut conn, &app, &o, Mode::New, &paste).await;
-    assert_eq!(rows_of(&pool, &o).await.len(), 1);
-    assert_eq!(interpolate(&mut conn, &app, &o, &stored).await, paste);
+    // Fifty thousand copies of one address are refused too: every occurrence
+    // is a reference, so the stored text would be 14 times as large.
+    let res = pi::tokenise(
+        &mut conn,
+        key(&app),
+        &owner(Uuid::now_v7(), "description"),
+        Scope::None,
+        Mode::New,
+        &paste,
+    )
+    .await;
+    assert!(res.is_err());
     // Fifty thousand different ones are refused.
     let distinct: String = (0..50_000)
         .map(|n| format!("u{n}@bulk.example"))

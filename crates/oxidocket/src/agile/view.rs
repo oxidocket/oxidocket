@@ -690,10 +690,12 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
     .await?;
     // Erasing a person's address (`crate::pi`) rewrites no row, but the texts
     // the view shows change: the count of the project's values is part of it.
-    let values: i64 = sqlx::query_scalar("SELECT count(*) FROM pi_values WHERE project_id = $1")
-        .bind(p.board.project_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let values: String = sqlx::query_scalar(
+        "SELECT count(*)::text || ':' || COALESCE(max(id::text), '') FROM pi_values WHERE project_id = $1",
+    )
+    .bind(p.board.project_id)
+    .fetch_one(&mut *conn)
+    .await?;
     // Hidden done issues age out daily.
     let day = p
         .board
@@ -708,7 +710,7 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
         digest.unwrap_or_default(),
         names.unwrap_or_default(),
         sprints.unwrap_or_default(),
-        values.to_string(),
+        values,
         day.unwrap_or_default(),
         p.filter_applied.to_string(),
         extra.to_owned(),

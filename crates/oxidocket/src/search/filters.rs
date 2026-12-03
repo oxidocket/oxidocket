@@ -95,7 +95,7 @@ pub struct SavedFilter {
     pub validation: Validation,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// `lower(name)` as the database computes it: the keyset sort key.
+    /// `lower(name)` with addresses redacted (`name_sort`): the keyset sort key.
     #[serde(skip)]
     pub sort_name: String,
     /// The names its query uses, for [`add_name_warnings`].
@@ -212,7 +212,7 @@ macro_rules! select {
                      OR (pr.id IS NOT NULL AND project_role_of($1, pr.id) = 'admin')) AS can_delete,
                     f.run_count, f.last_run_at,
                     f.created_at, f.updated_at,
-                    $1::uuid AS caller, lower(f.name) AS sort_name
+                    $1::uuid AS caller, f.name_sort AS sort_name
                FROM saved_filters f
                JOIN users o ON o.id = f.owner_id
           LEFT JOIN projects pr ON pr.id = f.project_id AND f.visibility = 'project'
@@ -279,7 +279,7 @@ pub enum Scope {
     Shared,
 }
 
-/// Visible filters by name, after `(lower(name), id)`, at most `limit + 1`.
+/// Visible filters by name, after `(name_sort, id)`, at most `limit + 1`.
 pub async fn list(
     conn: &mut PgConnection,
     secret: &SecretKey,
@@ -308,8 +308,8 @@ pub async fn list(
                     SELECT 1 FROM pi_values v
                      WHERE (v.value_bidx = $7 OR v.value_alias_bidx = $7) AND v.owner_table = 'saved_filters'
                        AND v.owner_id = f.id::text AND v.owner_column IN ('name', 'description'))))
-         AND ($4::text IS NULL OR (lower(f.name), f.id) > ($4, $5::uuid))
-         ORDER BY lower(f.name), f.id LIMIT $6"
+         AND ($4::text IS NULL OR (f.name_sort, f.id) > ($4, $5::uuid))
+         ORDER BY f.name_sort, f.id LIMIT $6"
     ))
     .bind(caller)
     .bind(match scope {
@@ -509,6 +509,22 @@ async fn prune_stars(conn: &mut PgConnection, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
+/// What is stored of a filter: its texts tokenised, and the columns that
+/// stand for the name where the text cannot (see migration 0603).
+struct Stored {
+    name: String,
+    description: String,
+    oql: String,
+    name_bidx: Vec<u8>,
+    name_sort: String,
+}
+
+/// The keyed index of a filter name (case-insensitive), unique per owner.
+pub fn name_index(key: &SecretKey, name: &str) -> Vec<u8> {
+    key.mac("saved_filters.name.bidx.v1", name.to_lowercase().as_bytes())
+        .to_vec()
+}
+
 /// The name, description and query of `f` in the form to store: addresses
 /// tokenised for the filter `id`.
 async fn store(
@@ -517,8 +533,9 @@ async fn store(
     id: Uuid,
     f: &Fields,
     mode: pi::Mode,
-) -> ApiResult<(String, String, String)> {
-    let scope = f.project_id.map_or(pi::Scope::None, pi::Scope::Project);
+) -> ApiResult<Stored> {
+    // Not scoped to the project: a filter outlives it (it turns private).
+    let scope = pi::Scope::None;
     let mut out = Vec::with_capacity(3);
     for (column, text) in [
         ("name", &f.name),
@@ -530,7 +547,13 @@ async fn store(
     let oql = out.pop().unwrap_or_default();
     let description = out.pop().unwrap_or_default();
     let name = out.pop().unwrap_or_default();
-    Ok((name, description, oql))
+    Ok(Stored {
+        name_bidx: name_index(secret, &f.name),
+        name_sort: pi::redact(&f.name).to_lowercase(),
+        name,
+        description,
+        oql,
+    })
 }
 
 pub async fn create(
@@ -556,16 +579,19 @@ pub async fn create(
     let mut tx = db.begin().await?;
     let stored = store(&mut tx, secret, id, &f, pi::Mode::New).await?;
     sqlx::query(
-        "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id,
+                                    name_bidx, name_sort)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(user.id)
-    .bind(&stored.0)
-    .bind(&stored.1)
-    .bind(&stored.2)
+    .bind(&stored.name)
+    .bind(&stored.description)
+    .bind(&stored.oql)
     .bind(f.visibility)
     .bind(f.project_id)
+    .bind(&stored.name_bidx)
+    .bind(&stored.name_sort)
     .execute(&mut *tx)
     .await
     .map_err(name_conflict)?;
@@ -622,15 +648,17 @@ pub async fn update(
     let stored = store(&mut tx, secret, id, &f, pi::Mode::Replace).await?;
     sqlx::query(
         "UPDATE saved_filters SET name = $2, description = $3, oql = $4, visibility = $5,
-                project_id = $6, updated_at = now()
+                project_id = $6, name_bidx = $7, name_sort = $8, updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
-    .bind(&stored.0)
-    .bind(&stored.1)
-    .bind(&stored.2)
+    .bind(&stored.name)
+    .bind(&stored.description)
+    .bind(&stored.oql)
     .bind(f.visibility)
     .bind(f.project_id)
+    .bind(&stored.name_bidx)
+    .bind(&stored.name_sort)
     .execute(&mut *tx)
     .await
     .map_err(name_conflict)?;

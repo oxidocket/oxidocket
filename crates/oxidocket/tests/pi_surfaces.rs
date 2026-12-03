@@ -557,6 +557,22 @@ async fn an_address_is_found_whole_in_summaries_descriptions_and_comments(pool: 
     );
     // The first spelling of an edited address is gone with the edit.
     assert!(search(format!("text ~ \"{}\"", A.summary)).await.is_empty());
+    // The column is part of the search: an address in the description is not
+    // in the summary, and the other way round.
+    assert!(
+        search(format!("summary ~ \"{}\"", A.description))
+            .await
+            .is_empty()
+    );
+    assert!(
+        search(format!("description ~ \"{}\"", A.renamed))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        search(format!("description ~ \"{}\"", A.description)).await,
+        vec![fx.issue.clone()]
+    );
     // A fragment of an address matches nothing inside it; other words do.
     assert!(
         search("text ~ \"Renamed.pi7q\"".to_owned())
@@ -982,6 +998,18 @@ async fn only_an_administrator_can_find_or_erase_an_address(pool: PgPool) {
         ] {
             let res = app.post(path).token(user).json(body.clone()).send().await;
             assert_eq!(res.status.as_u16(), 403, "{path} {who}");
+        }
+        for text in [
+            "see ada@example.com",
+            "ada@example.com and bob@example.org",
+            "ada@example",
+        ] {
+            app.post(path)
+                .token(&fx.root)
+                .json(json!({ "email": text }))
+                .send()
+                .await
+                .assert_status(422);
         }
         app.post(path)
             .token(&fx.root)
@@ -1513,4 +1541,156 @@ async fn an_edit_racing_a_delete_never_deadlocks(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(orphans, 0, "no value outlives its comment");
+}
+
+/// Names stay unique per owner, in any case, even when they hold an address
+/// (the stored name holds references, which differ every time).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_filter_name_with_an_address_is_unique_per_owner_like_any_other(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, m, a) = (&fx.app, &fx.t.member, &fx.t.admin);
+    let make = |who: &TestUser, name: &str| {
+        app.post("/api/v1/filters")
+            .token(who)
+            .json(json!({ "name": name, "oql": "priority = high" }))
+            .send()
+    };
+    make(m, "Dup name dup.person@zz-miss.example")
+        .await
+        .assert_status(201);
+    let again = make(m, "Dup name dup.person@zz-miss.example").await;
+    again.assert_status(422);
+    work_support::assert_invalid(&again, "name");
+    make(m, "DUP NAME DUP.PERSON@ZZ-MISS.EXAMPLE")
+        .await
+        .assert_status(422);
+    // Another address is another name; another owner may reuse the name.
+    make(m, "Dup name other.person@zz-miss.example")
+        .await
+        .assert_status(201);
+    make(a, "Dup name dup.person@zz-miss.example")
+        .await
+        .assert_status(201);
+    // Renaming into a taken name is refused too.
+    let other = make(m, "Third").await;
+    other.assert_status(201);
+    let renamed = app
+        .patch(&format!(
+            "/api/v1/filters/{}",
+            other.json["id"].as_str().unwrap()
+        ))
+        .token(m)
+        .json(json!({ "name": "dup name dup.person@zz-miss.example" }))
+        .send()
+        .await;
+    renamed.assert_status(422);
+}
+
+/// A page cursor is a sort key: it never holds a reference (which would show
+/// the ids of stored values) or an address.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn page_cursors_never_hold_references_or_addresses(pool: PgPool) {
+    use base64::Engine as _;
+    let fx = fixture(pool).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    for n in 0..3 {
+        app.post("/api/v1/filters")
+            .token(m)
+            .json(
+                json!({ "name": format!("Cursor c{n}@zz-miss.example"), "oql": "priority = high" }),
+            )
+            .send()
+            .await
+            .assert_status(201);
+    }
+    let decoded = |cursor: &str| -> String {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor.trim_end_matches('='))
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(cursor))
+            .unwrap_or_else(|_| cursor.as_bytes().to_vec());
+        format!("{cursor} {}", String::from_utf8_lossy(&bytes))
+    };
+    let filters = app.get("/api/v1/filters?limit=1").token(m).send().await;
+    filters.assert_status(200);
+    let cursor = filters.json["next_cursor"].as_str().unwrap().to_owned();
+    let text = decoded(&cursor);
+    assert!(
+        !text.contains('\u{E000}') && !text.to_lowercase().contains("zz-miss"),
+        "{text}"
+    );
+    // The next page works from it, in the order of the names.
+    let next = app
+        .get(&format!(
+            "/api/v1/filters?limit=50&cursor={}",
+            urlencode(&cursor)
+        ))
+        .token(m)
+        .send()
+        .await;
+    next.assert_status(200);
+    // Issues ordered by summary.
+    let sorted = app
+        .get(&format!(
+            "/api/v1/search/issues?limit=1&oql={}",
+            urlencode("project = PIT ORDER BY summary")
+        ))
+        .token(m)
+        .send()
+        .await;
+    sorted.assert_status(200);
+    let cursor = sorted.json["next_cursor"].as_str().unwrap().to_owned();
+    let text = decoded(&cursor);
+    assert!(
+        !text.contains('\u{E000}') && !text.to_lowercase().contains("pi7q"),
+        "{text}"
+    );
+}
+
+/// A revoked token is never shown again, so its name (an address, here) goes
+/// with it instead of staying until the user is deleted.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn revoking_a_token_deletes_its_name_value(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let cookie = app.session(m).await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pi_values WHERE owner_table = 'api_tokens'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(count().await, 1);
+    let listed = app.get("/api/v1/me/tokens").session(&cookie).send().await;
+    let id = listed.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str().is_some_and(|n| n.contains(A.token)))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.delete(&format!("/api/v1/me/tokens/{id}"))
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(count().await, 0);
+    for n in 0..2 {
+        app.post("/api/v1/me/tokens")
+            .session(&cookie)
+            .json(json!({ "name": format!("again {n} t{n}@zz-miss.example"), "scopes": ["read"] }))
+            .send()
+            .await
+            .assert_status(201);
+    }
+    assert_eq!(count().await, 2);
+    app.delete("/api/v1/me/tokens")
+        .session(&cookie)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(count().await, 0);
 }

@@ -752,6 +752,11 @@ pub(crate) async fn finish_revoke(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // A revoked token is never shown again: its name goes with it.
+    sqlx::query("DELETE FROM pi_values WHERE owner_table = 'api_tokens' AND owner_id = $1")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
     users::announce_revocation(tx, events, owner, "token.revoked").await?;
     audit::record(
         &mut *tx,
