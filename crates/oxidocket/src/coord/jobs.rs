@@ -310,13 +310,15 @@ async fn finish(
                   WHERE id = $1 AND status = 'running' AND locked_by = $3",
         )
         .bind(job.id)
-        .bind(result.clone())
+        .bind(crate::pi::redact_json(result))
         .bind(worker)
         .execute(db)
         .await?,
         Err(err) => {
             let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
-            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
+            // The error may quote what it choked on: never log an address.
+            let described = crate::pi::redact(&format!("{err:#}"));
+            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = %described, "job failed");
             // Exponential backoff: 10s, 40s, 90s, ...
             let backoff = 10.0 * f64::from(job.attempts.pow(2));
             sqlx::query(
@@ -328,7 +330,8 @@ async fn finish(
             )
             .bind(job.id)
             .bind(retry)
-            .bind(format!("{err:#}"))
+            // Errors quote what they choke on: never an address.
+            .bind(&described)
             .bind(backoff)
             .bind(worker)
             .execute(db)

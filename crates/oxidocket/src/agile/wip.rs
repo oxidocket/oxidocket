@@ -97,7 +97,7 @@ pub async fn counting_scope(
 }
 
 async fn active_sprints(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Vec<Uuid>> {
-    Ok(sprints::list(conn, board_id)
+    Ok(sprints::list_stored(conn, board_id)
         .await?
         .into_iter()
         .filter(|s| s.state == SprintState::Active)
@@ -199,7 +199,7 @@ pub async fn over_limits(
     .await?;
     let mut out = Vec::new();
     for id in board_ids {
-        let board = boards::get(conn, id).await?;
+        let board = boards::get(conn, secret, id).await?;
         if matches!(which, Boards::HardStructured) && board.filter_oql.is_some() {
             continue;
         }
@@ -341,7 +341,7 @@ impl IssueChangeGuard for HardWipGuard {
             // Was the issue already counted in the column it will be in?
             let mut was = Vec::new();
             for (board, column) in
-                hard_oql_columns(conn, ctx.project_id, ctx.after.status_id).await?
+                hard_oql_columns(conn, ctx.secret, ctx.project_id, ctx.after.status_id).await?
             {
                 let counted = match ctx.before {
                     Some(b) if column.status_ids.contains(&b.status.id) => {
@@ -371,7 +371,7 @@ impl IssueChangeGuard for HardWipGuard {
             }
             let issue_id = ctx.after.issue_id;
             for (board, column) in
-                hard_oql_columns(conn, ctx.project_id, ctx.after.status_id).await?
+                hard_oql_columns(conn, ctx.secret, ctx.project_id, ctx.after.status_id).await?
             {
                 let counted_before = was.iter().any(|(c, w)| *c == column.id && *w);
                 // Only an issue that newly counts in the column can overfill
@@ -437,12 +437,13 @@ async fn hard_oql_board_ids(
 /// The hard-limited columns of OQL boards that hold `status_id`.
 async fn hard_oql_columns(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     project_id: Uuid,
     status_id: Uuid,
 ) -> ApiResult<Vec<(Board, Column)>> {
     let mut out = Vec::new();
     for id in hard_oql_board_ids(conn, project_id, Some(status_id)).await? {
-        let board = boards::get(conn, id).await?;
+        let board = boards::get(conn, secret, id).await?;
         if let Some(column) = board.column_of(status_id).cloned()
             && column.enforce == WipEnforce::Hard
             && column.max_wip.is_some()

@@ -215,7 +215,7 @@ async fn issues(
     q: &str,
     limit: u32,
 ) -> ApiResult<Vec<IssueHit>> {
-    let mut sql = Sql::new(user_id);
+    let mut sql = Sql::new(user_id).with_key(key);
     let Some(text) = issue_statement(&mut sql, scope.projects.clone(), scope.restricted, q, limit)
     else {
         return Ok(Vec::new());

@@ -31,7 +31,9 @@ use super::{
 };
 use crate::{
     auth::authz::ProjectRole,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     work::{FieldErrors, rank},
 };
 
@@ -125,8 +127,12 @@ pub struct AgileData {
 }
 
 /// Read a project's boards and sprints.
-pub async fn export_project(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<AgileData> {
-    let boards: Vec<BoardRecord> = sqlx::query_as(
+pub async fn export_project(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    project_id: Uuid,
+) -> ApiResult<AgileData> {
+    let mut boards: Vec<BoardRecord> = sqlx::query_as(
         "SELECT id, project_id, name, kind, filter, filter_oql, swimlanes, ordering,
                 allow_parallel_sprints, hide_done_after_days, sprint_manager_role, sprint_seq,
                 version, created_by, created_at, updated_at
@@ -156,7 +162,7 @@ pub async fn export_project(conn: &mut PgConnection, project_id: Uuid) -> ApiRes
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
-    let sprints: Vec<SprintRecord> = sqlx::query_as(
+    let mut sprints: Vec<SprintRecord> = sqlx::query_as(
         "SELECT id, board_id, project_id, number, name, goal, state, start_date, end_date,
                 started_at, completed_at, committed_count, committed_points, completed_count,
                 completed_points, incomplete_count, incomplete_points, snapshot, created_by,
@@ -173,6 +179,15 @@ pub async fn export_project(conn: &mut PgConnection, project_id: Uuid) -> ApiRes
     .bind(project_id)
     .fetch_all(&mut *conn)
     .await?;
+    // The archive carries the text as written (see `crate::pi`).
+    let mut batch = pi::Batch::new();
+    for b in &mut boards {
+        batch.opt(Owner::new("boards", b.id, "filter_oql"), &mut b.filter_oql);
+    }
+    for s in &mut sprints {
+        batch.text(Owner::new("sprints", s.id, "goal"), &mut s.goal);
+    }
+    batch.resolve(conn, key).await?;
     Ok(AgileData {
         boards,
         columns,
@@ -367,9 +382,22 @@ async fn insert_columns(conn: &mut PgConnection, data: &AgileData) -> ApiResult<
 /// Insert boards, columns, board ranks, sprints and open-sprint membership
 /// exactly as given. The projects, statuses, issues and users they refer to
 /// must exist; a reference that does not is a 400, a duplicate id a 409.
-pub async fn insert(conn: &mut PgConnection, data: &AgileData) -> ApiResult<()> {
+#[allow(clippy::too_many_lines)]
+pub async fn insert(conn: &mut PgConnection, key: &SecretKey, data: &AgileData) -> ApiResult<()> {
     validate(data)?;
     for b in &data.boards {
+        let mut oql = b.filter_oql.clone();
+        if let Some(q) = &mut oql {
+            pi::tokenise_in_place(
+                conn,
+                key,
+                &Owner::new("boards", b.id, "filter_oql"),
+                pi::Scope::Project(b.project_id),
+                pi::Mode::New,
+                &mut [q],
+            )
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO boards (id, project_id, name, kind, filter, filter_oql, swimlanes,
                                  ordering, allow_parallel_sprints, hide_done_after_days,
@@ -382,7 +410,7 @@ pub async fn insert(conn: &mut PgConnection, data: &AgileData) -> ApiResult<()> 
         .bind(&b.name)
         .bind(b.kind)
         .bind(&b.filter)
-        .bind(&b.filter_oql)
+        .bind(&oql)
         .bind(b.swimlanes)
         .bind(b.ordering)
         .bind(b.allow_parallel_sprints)
@@ -413,6 +441,15 @@ pub async fn insert(conn: &mut PgConnection, data: &AgileData) -> ApiResult<()> 
     .execute(&mut *conn)
     .await?;
     for s in &data.sprints {
+        let goal = pi::tokenise(
+            conn,
+            key,
+            &Owner::new("sprints", s.id, "goal"),
+            pi::Scope::Project(s.project_id),
+            pi::Mode::New,
+            &s.goal,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO sprints (id, board_id, project_id, number, name, goal, state, start_date,
                                   end_date, started_at, completed_at, committed_count,
@@ -427,7 +464,7 @@ pub async fn insert(conn: &mut PgConnection, data: &AgileData) -> ApiResult<()> 
         .bind(s.project_id)
         .bind(s.number)
         .bind(&s.name)
-        .bind(&s.goal)
+        .bind(&goal)
         .bind(s.state)
         .bind(s.start_date)
         .bind(s.end_date)

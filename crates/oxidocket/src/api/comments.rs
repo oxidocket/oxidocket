@@ -39,7 +39,7 @@ async fn list_comments(
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
     let rows = comments::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         i.id,
         after,
@@ -88,7 +88,13 @@ async fn own_comment(
     id: Uuid,
 ) -> ApiResult<IssueAccess> {
     let i = access::active_issue(&state.db, user, issue_key, ProjectRole::Viewer).await?;
-    let c = comments::get(&state.db, &state.config.secret_key, i.id, id).await?;
+    let c = comments::get(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        i.id,
+        id,
+    )
+    .await?;
     let is_author = c.author.is_some_and(|a| a.id == user.id);
     if !is_author && i.project.role < ProjectRole::Admin {
         return Err(ApiError::forbidden(

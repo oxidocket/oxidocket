@@ -26,7 +26,9 @@ use super::{
 use crate::{
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     users::directory::People,
     work::{
         FieldErrors, history, hooks::ProposedValues, issues, lock_project, rank::Placement,
@@ -156,7 +158,36 @@ macro_rules! select {
 }
 
 /// A board's sprints: closed (oldest first), then active, then future, each by number.
-pub async fn list(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Vec<Sprint>> {
+fn goal_owner(sprint_id: Uuid) -> Owner {
+    Owner::new("sprints", sprint_id, "goal")
+}
+
+/// Put the original goals (see `crate::pi`) into `sprints`, with one query.
+async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    sprints: &mut [Sprint],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for s in sprints.iter_mut() {
+        batch.text(goal_owner(s.id), &mut s.goal);
+    }
+    batch.resolve(conn, key).await
+}
+
+pub async fn list(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    board_id: Uuid,
+) -> ApiResult<Vec<Sprint>> {
+    let mut sprints = list_stored(conn, board_id).await?;
+    interpolate(conn, key, &mut sprints).await?;
+    Ok(sprints)
+}
+
+/// [`list`] with each goal as stored (tokenised, see `crate::pi`): for
+/// callers that only look at ids, states and numbers and never show a goal.
+pub(super) async fn list_stored(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Vec<Sprint>> {
     let rows: Vec<Row> = sqlx::query_as(select!(
         "WHERE s.board_id = $1
          ORDER BY CASE s.state WHEN 'closed' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, s.number"
@@ -167,16 +198,20 @@ pub async fn list(conn: &mut PgConnection, board_id: Uuid) -> ApiResult<Vec<Spri
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Sprint>> {
+pub async fn find(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Option<Sprint>> {
     let row: Option<Row> = sqlx::query_as(select!("WHERE s.id = $1"))
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(row.map(Into::into))
+    let Some(row) = row else { return Ok(None) };
+    let mut sprint = [Sprint::from(row)];
+    interpolate(conn, key, &mut sprint).await?;
+    let [sprint] = sprint;
+    Ok(Some(sprint))
 }
 
-pub async fn get(conn: &mut PgConnection, id: Uuid) -> ApiResult<Sprint> {
-    find(conn, id)
+pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Sprint> {
+    find(conn, key, id)
         .await?
         .ok_or_else(|| ApiError::not_found("sprint"))
 }
@@ -195,20 +230,20 @@ pub async fn board_of(db: &PgPool, ident: &str) -> ApiResult<Option<Uuid>> {
 }
 
 /// Take the project lock, then lock the sprint row and read it.
-async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Sprint> {
-    let project_id = get(conn, id).await?.project_id;
+async fn lock(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Sprint> {
+    let project_id = get(conn, key, id).await?.project_id;
     lock_project(conn, project_id).await?;
-    get_for_update(conn, id).await
+    get_for_update(conn, key, id).await
 }
 
 /// Lock the sprint row (after the project lock) and read it.
-async fn get_for_update(conn: &mut PgConnection, id: Uuid) -> ApiResult<Sprint> {
+async fn get_for_update(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Sprint> {
     sqlx::query("SELECT 1 FROM sprints WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("sprint"))?;
-    get(conn, id).await
+    get(conn, key, id).await
 }
 
 /// Starting and completing sprints (and editing started ones) needs the
@@ -280,6 +315,7 @@ fn check_dates(errors: &mut FieldErrors, start: Option<NaiveDate>, end: Option<N
 
 pub async fn create(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     board: &Board,
@@ -300,6 +336,15 @@ pub async fn create(
     .await?;
     let id = Uuid::now_v7();
     let name = name.unwrap_or_else(|| format!("Sprint {number}"));
+    let stored_goal = pi::tokenise(
+        conn,
+        key,
+        &goal_owner(id),
+        pi::Scope::Project(board.project_id),
+        pi::Mode::New,
+        &goal,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO sprints (id, board_id, project_id, number, name, goal, start_date, end_date, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -309,13 +354,13 @@ pub async fn create(
     .bind(board.project_id)
     .bind(number)
     .bind(&name)
-    .bind(&goal)
+    .bind(&stored_goal)
     .bind(s.start_date)
     .bind(s.end_date)
     .bind(actor)
     .execute(&mut *conn)
     .await?;
-    let sprint = get(conn, id).await?;
+    let sprint = get(conn, key, id).await?;
     audit(
         conn,
         actor,
@@ -340,15 +385,16 @@ pub async fn create(
 /// the board's `sprint_manager_role`.
 pub async fn update(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: (Uuid, ProjectRole),
     sprint_id: Uuid,
     c: SprintChanges,
 ) -> ApiResult<Sprint> {
     let (actor, role) = actor;
-    let before = lock(conn, sprint_id).await?;
+    let before = lock(conn, key, sprint_id).await?;
     if before.state != SprintState::Future {
-        let board = super::boards::get(conn, before.board_id).await?;
+        let board = super::boards::get(conn, key, before.board_id).await?;
         require_manager(&board, role)?;
     }
     let project_id = before.project_id;
@@ -393,13 +439,22 @@ pub async fn update(
     if fields.is_empty() {
         return Ok(before);
     }
+    let stored_goal = pi::tokenise(
+        conn,
+        key,
+        &goal_owner(sprint_id),
+        pi::Scope::Project(project_id),
+        pi::Mode::Replace,
+        &goal,
+    )
+    .await?;
     sqlx::query(
         "UPDATE sprints SET name = $2, goal = $3, start_date = $4, end_date = $5, updated_at = now()
           WHERE id = $1",
     )
     .bind(sprint_id)
     .bind(&name)
-    .bind(&goal)
+    .bind(&stored_goal)
     .bind(start)
     .bind(end)
     .execute(&mut *conn)
@@ -416,17 +471,18 @@ pub async fn update(
     let mut data = event_data(&before);
     data["fields"] = json!(fields);
     publish(conn, events, project_id, "sprint.updated", data).await?;
-    get(conn, sprint_id).await
+    get(conn, key, sprint_id).await
 }
 
 /// Delete a future sprint; its issues return to the backlog.
 pub async fn delete(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     sprint_id: Uuid,
 ) -> ApiResult<()> {
-    let sprint = lock(conn, sprint_id).await?;
+    let sprint = lock(conn, key, sprint_id).await?;
     let project_id = sprint.project_id;
     if sprint.state != SprintState::Future {
         return Err(ApiError::conflict(
@@ -548,18 +604,19 @@ pub async fn resolve_issues(
 /// Add issues to an open sprint (moving them from any other open sprint).
 async fn add_issues(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     sprint_id: Uuid,
     issue_ids: &[Uuid],
 ) -> ApiResult<Sprint> {
-    let sprint = lock(conn, sprint_id).await?;
+    let sprint = lock(conn, key, sprint_id).await?;
     if sprint.state == SprintState::Closed {
         return Err(ApiError::conflict("the sprint is closed"));
     }
     let n = set_membership(conn, actor, issue_ids, Some(&sprint)).await?;
     scope_event(conn, events, &sprint, "sprint.issues_added", n).await?;
-    get(conn, sprint_id).await
+    get(conn, key, sprint_id).await
 }
 
 /// Resolve `idents` in the board's project and add them to the sprint,
@@ -568,6 +625,7 @@ async fn add_issues(
 #[allow(clippy::too_many_arguments)]
 pub async fn add_issues_at(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     secret: &crate::crypto::SecretKey,
     actor: Uuid,
@@ -576,7 +634,7 @@ pub async fn add_issues_at(
     before: Option<&str>,
     after: Option<&str>,
 ) -> ApiResult<Sprint> {
-    let board = &super::boards::lock(conn, target.board_id).await?;
+    let board = &super::boards::lock(conn, key, target.board_id).await?;
     let ids = resolve_issues(conn, board.project_id, idents).await?;
     check_on_board(conn, board, target.oql_ids, &ids, idents).await?;
     if !target.force {
@@ -592,13 +650,13 @@ pub async fn add_issues_at(
         ));
     }
     // Joining an active sprint puts the issues on the board: hard WIP applies.
-    let active = get(conn, target.sprint_id).await?.state == SprintState::Active;
+    let active = get(conn, key, target.sprint_id).await?.state == SprintState::Active;
     let mut values = Vec::with_capacity(ids.len());
     for id in &ids {
         values.push(ProposedValues::load(&mut *conn, *id).await?);
     }
     super::wip::sprint_add(conn, secret, board, active, &values).await?;
-    let sprint = add_issues(conn, events, actor, target.sprint_id, &ids).await?;
+    let sprint = add_issues(conn, key, events, actor, target.sprint_id, &ids).await?;
     if let Some(p) = placement {
         super::moves::place_ranks(conn, events, board, &ids, p).await?;
     }
@@ -685,12 +743,13 @@ async fn check_not_in_other_active(
 /// Remove issues from an open sprint (back to the backlog).
 pub async fn remove_issues(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     sprint_id: Uuid,
     issue_ids: &[Uuid],
 ) -> ApiResult<Sprint> {
-    let sprint = lock(conn, sprint_id).await?;
+    let sprint = lock(conn, key, sprint_id).await?;
     if sprint.state == SprintState::Closed {
         return Err(ApiError::conflict("the sprint is closed"));
     }
@@ -703,7 +762,7 @@ pub async fn remove_issues(
     .await?;
     let n = set_membership(conn, actor, &members, None).await?;
     scope_event(conn, events, &sprint, "sprint.issues_removed", n).await?;
-    get(conn, sprint_id).await
+    get(conn, key, sprint_id).await
 }
 
 /// Scope events carry a count, not ids: bulk changes would exceed the NOTIFY
@@ -762,8 +821,10 @@ fn count_of(ids: &[Uuid]) -> i32 {
     i32::try_from(ids.len()).unwrap_or(i32::MAX)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     secret: &crate::crypto::SecretKey,
     actor: (Uuid, ProjectRole),
@@ -772,9 +833,9 @@ pub async fn start(
     body: StartSprint,
 ) -> ApiResult<Sprint> {
     let (actor, role) = actor;
-    let board = &super::boards::lock(conn, board_id).await?;
+    let board = &super::boards::lock(conn, key, board_id).await?;
     require_manager(board, role)?;
-    let sprint = get_for_update(conn, sprint_id).await?;
+    let sprint = get_for_update(conn, key, sprint_id).await?;
     if sprint.state != SprintState::Future {
         return Err(ApiError::conflict(format!(
             "only a future sprint can be started (this one is {})",
@@ -830,7 +891,7 @@ pub async fn start(
     .bind(points)
     .execute(&mut *conn)
     .await?;
-    let after = get(conn, sprint_id).await?;
+    let after = get(conn, key, sprint_id).await?;
     audit(
         conn,
         actor,
@@ -890,6 +951,7 @@ pub struct CompleteSprint {
 /// category.
 pub async fn complete(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: (Uuid, ProjectRole),
     board_id: Uuid,
@@ -897,16 +959,16 @@ pub async fn complete(
     body: CompleteSprint,
 ) -> ApiResult<Sprint> {
     let (actor, role) = actor;
-    let board = &super::boards::lock(conn, board_id).await?;
+    let board = &super::boards::lock(conn, key, board_id).await?;
     require_manager(board, role)?;
-    let sprint = get_for_update(conn, sprint_id).await?;
+    let sprint = get_for_update(conn, key, sprint_id).await?;
     if sprint.state != SprintState::Active {
         return Err(ApiError::conflict("only an active sprint can be completed"));
     }
     let target = match body.move_incomplete_to {
         CarryOver::Backlog => None,
         CarryOver::Sprint(id) => {
-            let s = find(conn, id).await?.filter(|s| {
+            let s = find(conn, key, id).await?.filter(|s| {
                 s.board_id == board.id && s.id != sprint_id && s.state != SprintState::Closed
             });
             Some(s.ok_or_else(|| {
@@ -922,8 +984,8 @@ pub async fn complete(
             .fetch_optional(&mut *conn)
             .await?;
             Some(match next {
-                Some(id) => get(conn, id).await?,
-                None => create(conn, events, actor, board, NewSprint::default()).await?,
+                Some(id) => get(conn, key, id).await?,
+                None => create(conn, key, events, actor, board, NewSprint::default()).await?,
             })
         }
     };
@@ -959,7 +1021,7 @@ pub async fn complete(
         .execute(&mut *conn)
         .await?;
     set_membership(conn, actor, &incomplete, target.as_ref()).await?;
-    let after = get(conn, sprint_id).await?;
+    let after = get(conn, key, sprint_id).await?;
     audit(
         conn,
         actor,
@@ -1066,7 +1128,7 @@ pub async fn backlog(
     let after: Option<view::CardKey> = page.after()?;
     let (scope, filter_applied) = Scope::of_board(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
-    let open: Vec<Sprint> = list(&mut conn, board.id)
+    let open: Vec<Sprint> = list(&mut conn, people.key, board.id)
         .await?
         .into_iter()
         .filter(|s| s.state != SprintState::Closed)
@@ -1077,7 +1139,7 @@ pub async fn backlog(
             sprint_ids: Some(open.iter().map(|s| s.id).collect()),
             ..scope.clone()
         };
-        view::cards(&mut conn, &in_sprints, project_key, None, None).await?
+        view::cards(&mut conn, people.key, &in_sprints, project_key, None, None).await?
     } else {
         Vec::new()
     };
@@ -1097,7 +1159,8 @@ pub async fn backlog(
         limit: Some(limit + 1),
         ..view::CardQuery::default()
     };
-    let mut items = view::query_cards(&mut conn, &backlog_scope, project_key, &q).await?;
+    let mut items =
+        view::query_cards(&mut conn, people.key, &backlog_scope, project_key, &q).await?;
     let more = i64::try_from(items.len()).unwrap_or(i64::MAX) > limit;
     items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     let (total, points) = view::count(&mut conn, &backlog_scope, &not_done, None).await?;

@@ -615,7 +615,9 @@ async fn list_user_tokens(
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<TokenInfo>>> {
     users::require(&state.db, id).await?;
-    Ok(Json(me::token_page(&state.db, id, &page).await?))
+    Ok(Json(
+        me::token_page(&state.db, &state.config.secret_key, id, &page).await?,
+    ))
 }
 
 /// Revoke one of a user's API tokens. Admin only; audited as `token.revoke`.
@@ -634,7 +636,7 @@ async fn revoke_user_token(
     Path((id, token_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (name, _) = me::lock_token(&mut tx, id, token_id).await?;
+    let (name, _) = me::lock_token(&mut tx, &state.config.secret_key, id, token_id).await?;
     me::finish_revoke(
         &mut tx,
         &state.events,

@@ -102,6 +102,32 @@ pub use open_personal as open_emails;
 /// [`seal_personal`] under the name it had when only addresses were sealed.
 pub use seal_personal as seal_emails;
 
+/// What sealed texts of a stored analysis are bound to (`crate::sealed_json`).
+const TEXT_DOMAIN: &str = "portability_archives.analysis.text";
+
+/// Seal every string of the analysis that holds an address (a project's
+/// description, a filter's name, a finding that quotes a record): the
+/// analysis is a copy of the archive's texts, kept for hours, and may not
+/// hold an address in plaintext (see `crate::pi`).
+fn seal_texts(value: &mut Value, key: &SecretKey, archive_id: Uuid, at: &str) {
+    match value {
+        Value::String(text) if !crate::pi::detect::find_all(text).is_empty() => {
+            *value = crate::sealed_json::seal(key, TEXT_DOMAIN, archive_id, at, text);
+        }
+        Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                seal_texts(member, key, archive_id, &crate::sealed_json::path(at, name));
+            }
+        }
+        Value::Array(items) => {
+            for (n, item) in items.iter_mut().enumerate() {
+                seal_texts(item, key, archive_id, &crate::sealed_json::path(at, n));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The analysis as `jsonb` for storage: NUL (which Postgres cannot store in
 /// text or `jsonb`; the analysis reports it as an error) becomes U+FFFD and
 /// the email addresses are sealed.
@@ -109,6 +135,7 @@ pub fn storable(analysis: &Analysis, key: &SecretKey, archive_id: Uuid) -> ApiRe
     let mut value = serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.into()))?;
     super::format::without_nul(&mut value);
     seal_personal(&mut value, key, archive_id);
+    seal_texts(&mut value, key, archive_id, "");
     Ok(value)
 }
 
@@ -119,6 +146,7 @@ pub fn stored_analysis(stored: &StoredArchive, key: &SecretKey) -> ApiResult<Opt
         return Ok(None);
     };
     open_personal(&mut value, key, stored.id)?;
+    crate::sealed_json::open_all(key, TEXT_DOMAIN, Some(stored.id), &mut value);
     Ok(serde_json::from_value(value).ok())
 }
 

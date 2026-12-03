@@ -230,11 +230,12 @@ fn rename_fields(e: ApiError) -> ApiError {
 
 async fn card(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     scope: &Scope,
     key: &str,
     id: Uuid,
 ) -> ApiResult<Option<Card>> {
-    Ok(view::cards(conn, scope, key, None, Some(&[id]))
+    Ok(view::cards(conn, secret, scope, key, None, Some(&[id]))
         .await?
         .into_iter()
         .next())
@@ -371,17 +372,17 @@ pub async fn move_card(
     oql_ids: Option<Vec<Uuid>>,
     req: MoveCard,
 ) -> Result<Moved, MoveError> {
-    let board = boards::lock(conn, board_id).await?;
+    let board = boards::lock(conn, secret, board_id).await?;
     let project_id = board.project_id;
     let mut scope = Scope::for_board(&board, oql_ids);
-    scope.sprint_ids = view::sprint_scope(conn, &board, req.sprint)
+    scope.sprint_ids = view::sprint_scope(conn, secret, &board, req.sprint)
         .await?
         .map(|s| s.iter().map(|s| s.id).collect());
 
     let issue_id = issues::resolve_in_project(conn, project_id, &req.issue)
         .await?
         .ok_or_else(|| ApiError::invalid("issue", "no such issue in this project"))?;
-    let before = card(conn, &scope, project_key, issue_id)
+    let before = card(conn, secret, &scope, project_key, issue_id)
         .await?
         .ok_or_else(|| ApiError::invalid("issue", "the issue is not on this board"))?;
     let to = board
@@ -486,7 +487,7 @@ pub async fn move_card(
         board_rank_changed = true;
     }
 
-    let after = card(conn, &scope, project_key, issue_id).await?;
+    let after = card(conn, secret, &scope, project_key, issue_id).await?;
     let lane_before = view::lane_of(board.swimlanes, &before);
     let lane_after = after.as_ref().map_or_else(
         || lane_before.clone(),

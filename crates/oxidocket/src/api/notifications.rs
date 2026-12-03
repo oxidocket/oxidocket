@@ -46,7 +46,7 @@ async fn list_notifications(
 ) -> ApiResult<Json<Page<Notification>>> {
     let after: Option<Cursor> = page.after()?;
     let rows = notifications::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         user.id,
         filter.unread,

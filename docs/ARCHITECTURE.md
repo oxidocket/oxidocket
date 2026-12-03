@@ -144,6 +144,18 @@ audit entries, jobs and history by id, or seal the value (`audit::seal_fields`,
 `sealed_json`). Every text/jsonb/bytea column is classified in `src/pii.rs`, and
 a test fails for an unclassified one.
 
+**Free text** (summaries, descriptions, comments, history values, project
+descriptions, sprint goals, saved filters, board scopes, token names) goes
+through `crate::pi`: write it with `pi::tokenise` (or `tokenise_in_place`,
+`tokenise_json`, `tokenise_new_batch` for imports), read it by collecting every
+text of a response in a `pi::Batch` and resolving it with one query, and use
+`pi::redact` for diagnostics and audit copies that must carry no address. A new
+free-text column must be classified `Tokenised` (or `Redacted`/`Rejected`) in
+`src/pii.rs`, its owner table needs the `pi_owned_delete` trigger (migration
+0902), and its search needs an owner in `pi::search`. Never store or return
+the stored form of a tokenised text (it holds references, not the original),
+and never `ILIKE` it for an address.
+
 **Realtime**: publish an `Event { topic, kind, data }` with
 `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
 `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
@@ -197,6 +209,80 @@ container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
 **Quality gate**: `ruby scripts/check.rb` runs fmt, clippy `-D warnings`
 (pedantic), Rust tests, UI tests and build, and the dependency age gate. It
 must pass before every commit.
+
+
+## Personal information in free text (data protection impact)
+
+People paste email addresses into issue descriptions, comments and other free
+text. The product rule is that personal information is encrypted by the
+application at rest, so free text is **tokenised**: `crate::pi` finds the
+addresses when text is saved and stores each in `pi_values`, sealed, with a
+reference in its place; reads interpolate the references back.
+
+- **What is detected.** Email addresses, in prose, Markdown links and `mailto:`
+  links, inline code, fenced code, quoted headers (`From: Ada <ada@x.org>`),
+  with Unicode local parts and internationalised domains. Not detected:
+  `user@host` (no dot), `pkg@1.0.2` and `pkg@1.0.0-beta` (the last label must be
+  letters), `@scope/pkg`, obfuscated forms (`ada at example dot com`), full-width
+  `@`, and addresses split by formatting. A service address such as
+  `git@github.com:org/repo.git` **is** tokenised (it cannot be told from a
+  person's, and a shared mailbox is personal data too). Other kinds (phone numbers,
+  IBANs, national ids, IP addresses) are one more entry in `pi::detect::DETECTORS`;
+  the schema stores a `kind` and needs no change. Detection scans linearly
+  (no backtracking engine) and is bounded per candidate; one text may hold at
+  most 500 distinct addresses (422 on its field above that).
+- **Purpose and minimisation.** The addresses are kept only so that the text a
+  person wrote reads as they wrote it, and so that an exact address can be
+  searched (blind index) and erased. Nothing else reads them: no list of
+  addresses exists, the log and diagnostics carry `[email]` instead
+  (`pi::redact`), and audit copies of a title are redacted, not tokenised.
+- **How it is stored.** `pi_values(id, kind, owner_table, owner_id,
+  owner_column, value_ct, value_bidx, project_id)`. `value_ct` is the original
+  spelling sealed with the instance key; its associated data names the value's
+  id, its kind and its owner, so a ciphertext moved to another row, or a row
+  pointed at another owner, does not open. `value_bidx` is an HMAC of the
+  normalised address (the same normalisation as `users::email`) under its own
+  context. A reference is a private-use delimiter pair around the 32 hex digits
+  of the id written as private-use characters: no letters or digits, so it
+  never collides with Markdown and text search never matches inside one. Every
+  private-use opener in incoming text is doubled, so **a client cannot forge a
+  reference**; interpolation additionally resolves a reference only for the
+  owner it was written for, so a reference copied to another row or column
+  reads `[removed]`.
+- **Ownership and retention.** Each row and column owns its values. Editing
+  reuses the rows of addresses it keeps and deletes those it drops, under an
+  advisory lock per owner column, so concurrent edits leave no orphans.
+  Deleting an owner (an issue, comment, project, sprint, board, filter, token,
+  or anything that cascades to them) deletes its values: a statement-level
+  trigger per owner table (migration 0902). History rows own their own values,
+  so history keeps what was written until the issue is deleted.
+- **Erasure (right to be forgotten).** `POST /api/v1/admin/pi/find` lists where
+  an address is written (the first 500 owners, project and issue key, and the
+  total; never the text, and the lookup itself is audited);
+  `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
+  blind index (crypto-shredding: the references stay and read `[removed]`),
+  returns the count, is idempotent, and audits the count and the kind, never
+  the address. Board views include the count of a project's values in their
+  `ETag`, so cached views do not outlive an erasure.
+- **Read surfaces.** REST (issues, comments, activity, links, notifications,
+  boards and cards, sprints, projects, filters, tokens, search, suggestions,
+  recent issues), MCP tools (they call the REST handlers), exports (archives
+  carry the text as written and import tokenises it again, so
+  export, import, export is byte for byte the same) and the web UI all show the
+  original text to anyone who may read the text. There is no raw-form option and
+  no masking.
+- **Search.** `text ~`, `summary ~`, `description ~`, `comment ~`, quick search
+  and the issue list `q` find an address typed whole (any case) through the
+  blind index; the rest of the text is searched as before (the trigram indexes
+  see references, not addresses). A fragment of an address (`ada@exa`,
+  `example.com`) finds nothing. Saved filters and boards keep an address
+  literal in their query: it is interpolated before the OQL parser sees it.
+- **Known gaps.** Usernames in `@mentions` are plain text (not tokenised);
+  obfuscated addresses and other kinds are not detected; names of saved filters
+  that contain an address are no longer unique per owner (each name stores its
+  own references); sorting by `summary` orders by the stored text, so summaries
+  with addresses sort by their references; key rotation (the key is never
+  changed) and a per-user audit view are separate items.
 
 ## UI
 

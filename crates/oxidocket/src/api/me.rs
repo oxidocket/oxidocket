@@ -33,7 +33,9 @@ use crate::{
         grants::{Grant, MCP_ONLY_SCOPE, is_mcp_only},
         password, session, token,
     },
+    crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
+    pi,
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
 };
@@ -676,12 +678,15 @@ async fn list_tokens(
     user: AuthUser,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<TokenInfo>>> {
-    Ok(Json(token_page(&state.db, user.id, &page).await?))
+    Ok(Json(
+        token_page(&state.db, &state.config.secret_key, user.id, &page).await?,
+    ))
 }
 
 /// A page of a user's active tokens, newest first (also the admin view).
 pub(crate) async fn token_page(
     db: &sqlx::PgPool,
+    key: &SecretKey,
     user_id: Uuid,
     page: &PageParams,
 ) -> ApiResult<Page<TokenInfo>> {
@@ -696,25 +701,40 @@ pub(crate) async fn token_page(
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(db)
     .await?;
+    let mut rows = rows;
+    let mut batch = pi::Batch::new();
+    for t in &mut rows {
+        batch.text(token_name_owner(t.id), &mut t.name);
+    }
+    batch.resolve(&mut *db.acquire().await?, key).await?;
     Ok(Page::from_rows(rows, page.limit(), |t| t.id))
+}
+
+fn token_name_owner(id: Uuid) -> pi::Owner {
+    pi::Owner::new("api_tokens", id, "name")
 }
 
 /// One of `owner`'s active tokens, locked for revocation: `(name, hash)`.
 /// 404 when it is not theirs, does not exist or is already revoked.
 pub(crate) async fn lock_token(
     tx: &mut sqlx::PgConnection,
+    key: &SecretKey,
     owner: Uuid,
     id: Uuid,
 ) -> ApiResult<(String, Vec<u8>)> {
-    sqlx::query_as(
+    let (mut name, hash): (String, Vec<u8>) = sqlx::query_as(
         "SELECT name, token_hash FROM api_tokens
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
-    .fetch_optional(tx)
+    .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| ApiError::not_found("token"))
+    .ok_or_else(|| ApiError::not_found("token"))?;
+    let mut batch = pi::Batch::new();
+    batch.text(token_name_owner(id), &mut name);
+    batch.resolve(tx, key).await?;
+    Ok((name, hash))
 }
 
 /// Revoke a token locked with [`lock_token`]: announce it to the owner's
@@ -741,7 +761,8 @@ pub(crate) async fn finish_revoke(
             target_type: "api_token",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({ "name": name, "by": by, "user_id": owner }),
+            // A copy in the permanent log: nothing recoverable.
+            data: json!({ "name": pi::redact(name), "by": by, "user_id": owner }),
         },
     )
     .await?;
@@ -813,13 +834,23 @@ async fn create_token(
             format!("you already have {MAX_ACTIVE_TOKENS} active tokens; revoke one first"),
         ));
     }
-    let info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let token_id = Uuid::now_v7();
+    let stored_name = pi::tokenise(
+        &mut tx,
+        &state.config.secret_key,
+        &token_name_owner(token_id),
+        pi::Scope::None,
+        pi::Mode::New,
+        &name,
+    )
+    .await?;
+    let mut info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {TOKEN_COLUMNS}"
     )))
-    .bind(Uuid::now_v7())
+    .bind(token_id)
     .bind(user.id)
-    .bind(&name)
+    .bind(&stored_name)
     .bind(token::storage_hash(&raw, is_mcp_only(&scopes)))
     .bind(&raw[..12])
     .bind(&scopes)
@@ -827,6 +858,7 @@ async fn create_token(
     .bind(req.expires_at)
     .fetch_one(&mut *tx)
     .await?;
+    info.name.clone_from(&name);
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -836,7 +868,7 @@ async fn create_token(
             target_id: info.id.to_string(),
             project_id: None,
             data: json!({
-                "name": name, "scopes": scopes, "mcp_grants": mcp_grants,
+                "name": pi::redact(&name), "scopes": scopes, "mcp_grants": mcp_grants,
                 "expires_at": req.expires_at
             }),
         },
@@ -864,7 +896,7 @@ async fn revoke_token(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (name, hash) = lock_token(&mut tx, user.id, id).await?;
+    let (name, hash) = lock_token(&mut tx, &state.config.secret_key, user.id, id).await?;
     if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
         return Err(ApiError::forbidden(
             "an API token can only revoke itself; use a browser session to revoke other tokens",

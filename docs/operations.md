@@ -274,9 +274,10 @@ identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
 usernames, display names and avatar URLs (`users.username_ct`,
 `display_name_ct`, `avatar_url_ct`), the address and user agent of every session
 (`sessions.ip_ct`, `user_agent_ct`), the personal values in audit payloads and
-import results, and the staged export and import archives. Free text people
-write (descriptions, comments, filter queries) can still mention people; that is
-the separate "PI tokenisation" item. `src/pii.rs` classifies every text,
+import results, and the staged export and import archives. Email addresses that
+people write into free text (descriptions, comments, history, filter queries,
+token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
+`src/pii.rs` classifies every text,
 jsonb, bytea and text-array column, and a test fails when a column is added
 without a class.
 
@@ -336,6 +337,41 @@ without a class.
   unreadable (the health check *Stored email addresses cannot be read* counts
   them, and users show no email until an administrator sets a new address with
   `PATCH /users/{id}`).
+
+### Free text and erasure
+
+Email addresses written into summaries, descriptions, comments, issue history,
+project descriptions, sprint goals, saved filters, board scopes and token names
+are found when the text is saved, sealed in the `pi_values` table, and replaced
+in the text by an opaque reference; reading interpolates them back, so nothing
+changes for users. The database holds no readable address (a database dump shows
+references and ciphertext). The design, what is and is not detected and the
+known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
+
+- **Right to be forgotten.** Administrators find and erase an address:
+
+  ```sh
+  curl -sX POST $URL/api/v1/admin/pi/find -H "Authorization: Bearer $TOKEN" \
+       -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
+  # {"kind":"email","count":3,"owners":[{"owner_table":"issues","owner_id":"...",
+  #   "owner_column":"description","project_key":"OXI","issue_key":"OXI-12"}, ...]}
+  curl -sX POST $URL/api/v1/admin/pi/erase -H "Authorization: Bearer $TOKEN" \
+       -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
+  # {"kind":"email","erased":3}
+  ```
+
+  Erasing deletes the stored values (the address is gone for good: backups
+  taken before the call still hold it, as with any erasure), and every text that
+  mentioned it reads `[removed]`. It is idempotent and matches the address in
+  any case. The audit log records that a lookup or an erasure happened, its
+  kind and count, never the address. A lookup lists at most 500 places (and
+  the total). It does not touch the account of a user with that address:
+  deactivate or delete the user separately.
+- **Archives** carry the text as written (users own their data); an archive
+  made before an erasure still contains the address.
+- **Cost.** Reading a page of issues or comments costs one extra query to
+  resolve the references on it, and none when the page holds no address. The
+  measured numbers are in the pull request.
 
 ### Names, sessions, the login limiter and the audit log
 

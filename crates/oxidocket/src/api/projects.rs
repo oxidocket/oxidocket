@@ -47,7 +47,7 @@ async fn list_projects(
 ) -> ApiResult<Json<Page<Project>>> {
     let after: Option<String> = page.after()?;
     let rows = projects::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         Viewer::from(&user),
         filter.archived,
@@ -99,7 +99,7 @@ async fn get_project(
     let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     Ok(Json(
         projects::get(
-            &state.db,
+            &mut *state.db.acquire().await?,
             &state.config.secret_key,
             Viewer::from(&user),
             p.id,

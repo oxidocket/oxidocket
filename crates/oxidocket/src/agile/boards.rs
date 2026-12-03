@@ -14,7 +14,9 @@ use super::{audit, filter::BoardFilter, publish, ranks};
 use crate::{
     auth::{AuthUser, authz::ProjectRole},
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
     work::{
         FieldErrors,
         access::{self, ProjectAccess},
@@ -164,7 +166,7 @@ struct ColumnRow {
 }
 
 /// Load a board with its columns (`None` if it does not exist).
-pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>> {
+pub async fn find(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Option<Board>> {
     let Some(r): Option<Row> = sqlx::query_as(
         "SELECT id, project_id, name, kind, filter, filter_oql, swimlanes, ordering,
                 allow_parallel_sprints, hide_done_after_days, sprint_manager_role, version,
@@ -200,7 +202,7 @@ pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>>
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(Some(Board {
+    let mut board = Board {
         id: r.id,
         project_id: r.project_id,
         name: r.name,
@@ -227,18 +229,52 @@ pub async fn find(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<Board>>
         unmapped_status_ids,
         created_at: r.created_at,
         updated_at: r.updated_at,
-    }))
+    };
+    // The scope is stored tokenised (`crate::pi`); everything else sees the
+    // query as it was written, so it parses.
+    let mut batch = pi::Batch::new();
+    batch.opt(oql_owner(board.id), &mut board.filter_oql);
+    batch.resolve(conn, key).await?;
+    Ok(Some(board))
 }
 
-pub async fn get(conn: &mut PgConnection, id: Uuid) -> ApiResult<Board> {
-    find(conn, id)
+fn oql_owner(board_id: Uuid) -> Owner {
+    Owner::new("boards", board_id, "filter_oql")
+}
+
+/// The form of the scope to store: addresses in it tokenised. `None` (no
+/// scope) still clears the values a replaced scope owned.
+async fn tokenise_oql(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    board: (Uuid, Uuid),
+    oql: Option<&str>,
+    mode: pi::Mode,
+) -> ApiResult<Option<String>> {
+    let (board_id, project_id) = board;
+    let mut texts: Vec<String> = oql.map(str::to_owned).into_iter().collect();
+    let mut refs: Vec<&mut String> = texts.iter_mut().collect();
+    pi::tokenise_in_place(
+        conn,
+        key,
+        &oql_owner(board_id),
+        pi::Scope::Project(project_id),
+        mode,
+        &mut refs,
+    )
+    .await?;
+    Ok(texts.pop())
+}
+
+pub async fn get(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Board> {
+    find(conn, key, id)
         .await?
         .ok_or_else(|| ApiError::not_found("board"))
 }
 
 /// Take the project lock, lock the board row, then read the board: callers
 /// decide on the state as of the lock, not on a stale read.
-pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Board> {
+pub async fn lock(conn: &mut PgConnection, key: &SecretKey, id: Uuid) -> ApiResult<Board> {
     let project_id: Uuid = sqlx::query_scalar("SELECT project_id FROM boards WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -249,7 +285,7 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Board> {
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    get(conn, id).await
+    get(conn, key, id).await
 }
 
 /// A board the caller may access with at least `min`, and their project access.
@@ -263,6 +299,7 @@ pub struct BoardAccess {
 /// invisible boards are the same 404.
 pub async fn access(
     db: &PgPool,
+    key: &SecretKey,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
@@ -279,18 +316,19 @@ pub async fn access(
         other => other?,
     };
     let mut conn = db.acquire().await?;
-    let board = find(&mut conn, id).await?.ok_or_else(not_found)?;
+    let board = find(&mut conn, key, id).await?.ok_or_else(not_found)?;
     Ok(BoardAccess { board, project })
 }
 
 /// Same as [`access`] for changes: also rejects archived projects.
 pub async fn active_access(
     db: &PgPool,
+    key: &SecretKey,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<BoardAccess> {
-    let a = access(db, user, ident, min).await?;
+    let a = access(db, key, user, ident, min).await?;
     a.project.ensure_active()?;
     Ok(a)
 }
@@ -448,13 +486,14 @@ async fn default_columns(conn: &mut PgConnection, project_id: Uuid) -> ApiResult
 /// With `if_match`, refuse (409) unless the board is still at that version.
 pub async fn set_columns(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     board_id: Uuid,
     mut columns: Vec<ColumnSpec>,
     if_match: Option<i32>,
 ) -> ApiResult<Board> {
-    let board = lock(conn, board_id).await?;
+    let board = lock(conn, key, board_id).await?;
     if let Some(v) = if_match.filter(|v| *v != board.version) {
         return Err(ApiError::conflict(format!(
             "the board changed (it is at version {}, not {v}); reload it and try again",
@@ -481,7 +520,7 @@ pub async fn set_columns(
     errors.finish()?;
     write_columns(conn, board_id, board.project_id, &columns).await?;
     touch(conn, board_id).await?;
-    let after = get(conn, board_id).await?;
+    let after = get(conn, key, board_id).await?;
     let layout: Vec<Value> = after
         .columns
         .iter()
@@ -665,6 +704,7 @@ fn filter_json(f: Option<&BoardFilter>) -> Option<Value> {
 
 pub async fn create(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     project_id: Uuid,
@@ -710,6 +750,8 @@ pub async fn create(
     }
     errors.finish()?;
     let id = Uuid::now_v7();
+    let stored_oql =
+        tokenise_oql(conn, key, (id, project_id), oql.as_deref(), pi::Mode::New).await?;
     sqlx::query(
         "INSERT INTO boards (id, project_id, name, kind, filter, filter_oql, swimlanes, ordering,
                              allow_parallel_sprints, hide_done_after_days, created_by,
@@ -721,7 +763,7 @@ pub async fn create(
     .bind(&name)
     .bind(b.kind)
     .bind(filter_json(b.filter.as_ref()))
-    .bind(&oql)
+    .bind(&stored_oql)
     .bind(b.swimlanes)
     .bind(b.ordering)
     .bind(b.allow_parallel_sprints)
@@ -751,17 +793,19 @@ pub async fn create(
         json!({ "id": id, "name": name, "kind": b.kind }),
     )
     .await?;
-    get(conn, id).await
+    get(conn, key, id).await
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn update(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     board_id: Uuid,
     c: BoardChanges,
 ) -> ApiResult<Board> {
-    let before = lock(conn, board_id).await?;
+    let before = lock(conn, key, board_id).await?;
     let mut errors = FieldErrors::default();
     let name = c
         .name
@@ -821,6 +865,14 @@ pub async fn update(
     if fields.is_empty() {
         return Ok(before);
     }
+    let stored_oql = tokenise_oql(
+        conn,
+        key,
+        (board_id, before.project_id),
+        oql.as_deref(),
+        pi::Mode::Replace,
+    )
+    .await?;
     sqlx::query(
         "UPDATE boards SET name = $2, filter = $3, filter_oql = $4, swimlanes = $5,
                 ordering = $6, allow_parallel_sprints = $7, hide_done_after_days = $8,
@@ -830,7 +882,7 @@ pub async fn update(
     .bind(board_id)
     .bind(&name)
     .bind(filter_json(filter.as_ref()))
-    .bind(&oql)
+    .bind(&stored_oql)
     .bind(swimlanes)
     .bind(ordering)
     .bind(parallel)
@@ -859,18 +911,19 @@ pub async fn update(
         json!({ "id": board_id, "fields": fields, "actor_id": actor }),
     )
     .await?;
-    get(conn, board_id).await
+    get(conn, key, board_id).await
 }
 
 /// Delete a board with its columns, ranks and sprints. Issues are untouched.
 /// A board with an active sprint cannot be deleted: complete it first.
 pub async fn delete(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Uuid,
     board_id: Uuid,
 ) -> ApiResult<()> {
-    let board = lock(conn, board_id).await?;
+    let board = lock(conn, key, board_id).await?;
     let active: Option<String> = sqlx::query_scalar(
         "SELECT name FROM sprints WHERE board_id = $1 AND state = 'active' LIMIT 1",
     )

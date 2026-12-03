@@ -3281,7 +3281,9 @@ async fn boards_and_sprints_round_trip_through_import(pool: PgPool) {
     let project = Uuid::parse_str(t.id()).unwrap();
 
     let mut conn = app.db().acquire().await.unwrap();
-    let data = import::export_project(&mut conn, project).await.unwrap();
+    let data = import::export_project(&mut conn, &app.state.config.secret_key, project)
+        .await
+        .unwrap();
     assert_eq!(data.boards.len(), 1);
     assert_eq!(data.sprints.len(), 2);
     assert_eq!(data.sprint_issues.len(), 1);
@@ -3297,13 +3299,17 @@ async fn boards_and_sprints_round_trip_through_import(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .unwrap();
-    import::insert(&mut conn, &parsed).await.unwrap();
+    import::insert(&mut conn, &app.state.config.secret_key, &parsed)
+        .await
+        .unwrap();
     assert_eq!(
-        import::export_project(&mut conn, project).await.unwrap(),
+        import::export_project(&mut conn, &app.state.config.secret_key, project)
+            .await
+            .unwrap(),
         data
     );
     assert!(matches!(
-        import::insert(&mut conn, &parsed).await,
+        import::insert(&mut conn, &app.state.config.secret_key, &parsed).await,
         Err(oxidocket::error::ApiError::Conflict(_))
     ));
 
@@ -3330,7 +3336,9 @@ async fn boards_and_sprints_round_trip_through_import(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .unwrap();
-    import::insert(&mut conn, &copy).await.unwrap();
+    import::insert(&mut conn, &app.state.config.secret_key, &copy)
+        .await
+        .unwrap();
     let issues: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM issues WHERE project_id = $1")
         .bind(project)
         .fetch_all(&mut *conn)

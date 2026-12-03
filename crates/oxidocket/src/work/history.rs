@@ -12,6 +12,7 @@ use super::{issues::Issue, projects::Viewer};
 use crate::{
     crypto::SecretKey,
     error::ApiResult,
+    pi::{self, Owner},
     users::{self, UserRef},
 };
 
@@ -43,6 +44,71 @@ pub fn recorded(field: &str, value: &Value) -> Value {
 /// The tracked field whose values are people.
 const PERSON_FIELD: &str = "assignee";
 
+/// One history row to write.
+pub struct Change<'a> {
+    pub issue_id: Uuid,
+    pub actor_id: Option<Uuid>,
+    /// `None`: now.
+    pub at: Option<DateTime<Utc>>,
+    pub field: &'a str,
+    pub old: &'a Value,
+    pub new: &'a Value,
+}
+
+/// Write a history row. With a `key` its values are tokenised (every address
+/// in them is sealed into `pi_values`, owned by this row); without one they
+/// are scrubbed (see [`pi::scrub_json`]), for entries that hold no free text.
+pub async fn insert(
+    conn: &mut PgConnection,
+    key: Option<&SecretKey>,
+    c: &Change<'_>,
+) -> ApiResult<()> {
+    let (mut old, mut new) = (recorded(c.field, c.old), recorded(c.field, c.new));
+    let mut id: Option<i64> = None;
+    match key {
+        Some(key) if pi::holds_values(&old) || pi::holds_values(&new) => {
+            let row: i64 =
+                sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('issue_history', 'id'))")
+                    .fetch_one(&mut *conn)
+                    .await?;
+            id = Some(row);
+            for (column, value) in [("old_value", &mut old), ("new_value", &mut new)] {
+                *value = pi::tokenise_json(
+                    conn,
+                    key,
+                    &Owner::new("issue_history", row, column),
+                    pi::Scope::Issue(c.issue_id),
+                    pi::Mode::New,
+                    value,
+                )
+                .await?;
+            }
+        }
+        _ => {
+            old = pi::scrub_json(&old);
+            new = pi::scrub_json(&new);
+        }
+    }
+    sqlx::query(
+        // clock_timestamp(), not now(): a transaction that waited for a lock
+        // records when the change happened, so history replays in order.
+        "INSERT INTO issue_history (id, issue_id, actor_id, at, field, old_value, new_value)
+         VALUES (COALESCE($1, nextval(pg_get_serial_sequence('issue_history', 'id'))), $2, $3,
+                 COALESCE($4, clock_timestamp()), $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(c.issue_id)
+    .bind(c.actor_id)
+    .bind(c.at)
+    .bind(c.field)
+    .bind(&old)
+    .bind(&new)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Record a change whose values hold no free text (a link, a sprint name).
 pub async fn record(
     conn: &mut PgConnection,
     actor: Uuid,
@@ -51,20 +117,19 @@ pub async fn record(
     old: &Value,
     new: &Value,
 ) -> ApiResult<()> {
-    sqlx::query(
-        // clock_timestamp(), not now(): a transaction that waited for a lock
-        // records when the change happened, so history replays in order.
-        "INSERT INTO issue_history (issue_id, actor_id, at, field, old_value, new_value)
-         VALUES ($1, $2, clock_timestamp(), $3, $4, $5)",
+    insert(
+        conn,
+        None,
+        &Change {
+            issue_id,
+            actor_id: Some(actor),
+            at: None,
+            field,
+            old,
+            new,
+        },
     )
-    .bind(issue_id)
-    .bind(actor)
-    .bind(field)
-    .bind(old)
-    .bind(new)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await
 }
 
 /// Record every tracked field that differs between two snapshots of an issue.
@@ -75,6 +140,7 @@ pub async fn record(
 /// rename.
 pub async fn record_changes(
     conn: &mut PgConnection,
+    key: &SecretKey,
     actor: Uuid,
     before: &Issue,
     after: &Issue,
@@ -88,13 +154,17 @@ pub async fn record_changes(
         .filter(|f| b[f] != a[f])
         .collect();
     for field in &changed {
-        record(
+        insert(
             conn,
-            actor,
-            after.id,
-            field,
-            &recorded(field, &b[field]),
-            &recorded(field, &a[field]),
+            Some(key),
+            &Change {
+                issue_id: after.id,
+                actor_id: Some(actor),
+                at: None,
+                field,
+                old: &b[field],
+                new: &a[field],
+            },
         )
         .await?;
     }
@@ -207,7 +277,7 @@ pub async fn activity(
         .filter_map(|v| v.as_ref()?.get("id")?.as_str()?.parse().ok())
         .collect();
     let people = users::refs_by_ids(db, key, &person_ids).await?;
-    Ok(rows
+    let mut feed: Vec<Activity> = rows
         .into_iter()
         .map(|mut r| {
             if r.field.as_deref() == Some(PERSON_FIELD) {
@@ -241,5 +311,37 @@ pub async fn activity(
             new: r.new_value,
             body: r.body,
         })
-        .collect())
+        .collect();
+    interpolate(&mut *db.acquire().await?, key, &mut feed).await?;
+    Ok(feed)
+}
+
+/// Put the original text (see `crate::pi`) into a feed: comment bodies and
+/// the values of changes, with one query.
+async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    feed: &mut [Activity],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for a in feed.iter_mut() {
+        match a.kind {
+            ActivityKind::Comment => {
+                if let Ok(id) = a.id.parse::<Uuid>() {
+                    batch.opt(Owner::new("comments", id, "body"), &mut a.body);
+                }
+            }
+            ActivityKind::Change => {
+                // The id is the history row's, zero-padded.
+                let row = a.id.trim_start_matches('0').to_owned();
+                for (column, value) in [("old_value", &mut a.old), ("new_value", &mut a.new)] {
+                    if let Some(value) = value {
+                        batch.json(&Owner::new("issue_history", &row, column), value);
+                    }
+                }
+            }
+            ActivityKind::Created => {}
+        }
+    }
+    batch.resolve(conn, key).await
 }

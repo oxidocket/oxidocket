@@ -26,7 +26,9 @@ use super::{
 };
 use crate::{
     auth::authz::ProjectRole,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi::{self, Owner},
 };
 
 /// Map a unique violation to a clear conflict naming what already exists.
@@ -79,8 +81,21 @@ impl ImportedProject {
     }
 }
 
-pub async fn insert_project(conn: &mut PgConnection, p: ImportedProject) -> ApiResult<Uuid> {
+pub async fn insert_project(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    p: ImportedProject,
+) -> ApiResult<Uuid> {
     p.validate()?;
+    let description = pi::tokenise(
+        conn,
+        key,
+        &Owner::new("projects", p.id, "description"),
+        pi::Scope::Project(p.id),
+        pi::Mode::New,
+        &p.description,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO projects (id, key, name, description, lead_id, visibility, color, icon,
                                is_archived, transitions_restricted, created_by, created_at, updated_at)
@@ -89,7 +104,7 @@ pub async fn insert_project(conn: &mut PgConnection, p: ImportedProject) -> ApiR
     .bind(p.id)
     .bind(&p.key)
     .bind(p.name.trim())
-    .bind(&p.description)
+    .bind(&description)
     .bind(p.lead_id)
     .bind(p.visibility)
     .bind(&p.color)
@@ -293,6 +308,7 @@ impl ImportedIssue {
 /// key counter moves past `number`, so later issues never reuse it.
 pub async fn insert_issue(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &crate::coord::events::Events,
     project_id: Uuid,
     issue: ImportedIssue,
@@ -318,6 +334,7 @@ pub async fn insert_issue(
     };
     issues::insert_record(
         conn,
+        key,
         &IssueRecord {
             id: issue.id,
             project_id,
@@ -415,8 +432,21 @@ impl ImportedComment {
     }
 }
 
-pub async fn insert_comment(conn: &mut PgConnection, c: ImportedComment) -> ApiResult<()> {
+pub async fn insert_comment(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    c: ImportedComment,
+) -> ApiResult<()> {
     let body = c.checked()?;
+    let body = pi::tokenise(
+        conn,
+        key,
+        &Owner::new("comments", c.id, "body"),
+        pi::Scope::Issue(c.issue_id),
+        pi::Mode::New,
+        &body,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -453,19 +483,23 @@ impl ImportedChange {
     }
 }
 
-pub async fn insert_change(conn: &mut PgConnection, h: ImportedChange) -> ApiResult<()> {
+pub async fn insert_change(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    h: ImportedChange,
+) -> ApiResult<()> {
     h.validate()?;
-    sqlx::query(
-        "INSERT INTO issue_history (issue_id, actor_id, at, field, old_value, new_value)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+    super::history::insert(
+        conn,
+        Some(key),
+        &super::history::Change {
+            issue_id: h.issue_id,
+            actor_id: h.actor_id,
+            at: Some(h.at),
+            field: &h.field,
+            old: &h.old,
+            new: &h.new,
+        },
     )
-    .bind(h.issue_id)
-    .bind(h.actor_id)
-    .bind(h.at)
-    .bind(&h.field)
-    .bind(super::history::recorded(&h.field, &h.old))
-    .bind(super::history::recorded(&h.field, &h.new))
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await
 }

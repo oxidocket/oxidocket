@@ -100,6 +100,9 @@ impl Param {
 #[derive(Debug, Clone)]
 pub struct Sql {
     pub params: Vec<Param>,
+    /// The instance key, to find addresses in text through their blind
+    /// index (`crate::pi::search`): without it, text search is plain `ILIKE`.
+    pub key: Option<SecretKey>,
     /// The placeholder of the visible project ids, once bound ([`Sql::visible`]).
     pub visible_projects: Option<String>,
     /// The placeholders of the people ranked by display name, once bound
@@ -123,9 +126,17 @@ impl Sql {
     pub fn new(user_id: Uuid) -> Self {
         Self {
             params: vec![Param::Uuid(user_id)],
+            key: None,
             visible_projects: None,
             people_ranks: None,
         }
+    }
+
+    /// The same, able to search for addresses written in text.
+    #[must_use]
+    pub fn with_key(mut self, key: &SecretKey) -> Self {
+        self.key = Some(key.clone());
+        self
     }
 
     /// Bind a value; returns its typed placeholder, e.g. `$3::text`.
@@ -339,7 +350,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
 /// Parse and compile in one step (what validation does).
 pub fn check(oql: &str, ctx: &Ctx) -> Result<(Plan, Sql), OqlError> {
     let q = super::parser::parse(oql)?;
-    let mut sql = Sql::new(ctx.user_id);
+    let mut sql = Sql::new(ctx.user_id).with_key(&ctx.key);
     let plan = compile(&q, ctx, &mut sql)?;
     Ok((plan, sql))
 }
@@ -1142,6 +1153,11 @@ pub const MAX_WORDS: usize = 8;
 
 /// Every word of `text` appears in one of `columns` (case-insensitive, as a
 /// substring). Uses the trigram indexes. `None` when there are no words.
+///
+/// A word that is an email address is not a substring: the text holds
+/// references, not addresses (`crate::pi`), so it matches the rows that
+/// mention that exact address (through its blind index). The words around it
+/// still match as usual; a fragment of an address matches nothing.
 pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().take(MAX_WORDS).collect();
     if words.is_empty() {
@@ -1150,13 +1166,30 @@ pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String>
     let terms = words
         .into_iter()
         .map(|w| {
-            let pattern = sql.bind_contains(w);
+            let addresses = sql
+                .key
+                .as_ref()
+                .map(|key| crate::pi::search::indexes(key, w))
+                .unwrap_or_default();
+            if addresses.is_empty() {
+                let pattern = sql.bind_contains(w);
+                return join(
+                    columns
+                        .iter()
+                        .map(|c| format!("{c} ILIKE {pattern}"))
+                        .collect(),
+                    " OR ",
+                );
+            }
             join(
-                columns
-                    .iter()
-                    .map(|c| format!("{c} ILIKE {pattern}"))
+                addresses
+                    .into_iter()
+                    .map(|bidx| {
+                        let bidx = sql.bind(Param::Bytes(bidx));
+                        join(crate::pi::search::mentions_in(columns, &bidx), " OR ")
+                    })
                     .collect(),
-                " OR ",
+                " AND ",
             )
         })
         .collect();

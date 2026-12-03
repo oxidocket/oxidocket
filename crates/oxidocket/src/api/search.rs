@@ -333,7 +333,7 @@ async fn list_filters(
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<SavedFilter>>> {
     let mut rows = filters::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         user.id,
         q.scope.unwrap_or_default(),
@@ -395,7 +395,7 @@ async fn get_filter(
     Path(id): Path<String>,
 ) -> ApiResult<Json<SavedFilter>> {
     let f = filters::get(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         user.id,
         filter_id(&id)?,
@@ -517,7 +517,7 @@ async fn filter_issues(
     QueryParams(page): QueryParams<PageParams>,
 ) -> SearchResult<Json<SearchPage>> {
     let filter = filters::get(
-        &state.db,
+        &mut *state.db.acquire().await?,
         &state.config.secret_key,
         user.id,
         filter_id(&id)?,

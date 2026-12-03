@@ -102,6 +102,12 @@ finds issues containing **every** word, anywhere, ignoring case:
 ordinary characters. A trailing `*` (`summary ~ log*`, a JQL habit) is
 ignored, since `~` already matches anywhere; validation reports a warning.
 
+An **email address** in a search (`text ~ "ada@example.com"`, `comment ~`, quick
+search, the `q` of an issue list) is found whole, in any case, wherever an
+issue's summary, description or comment mentions it. A fragment of an address
+(`ada@exam`, `example.com`) finds nothing: addresses are stored sealed, so only
+the exact address can be looked up. Other words around it still match as above.
+
 Matching ignores case (as the database's locale defines upper and lower
 case) but not accents: `cafe` does not find "café", and `ß` does not match
 `ss`. Sorting by text (`summary`, names) follows the database's collation.

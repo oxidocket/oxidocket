@@ -50,5 +50,5 @@ pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiRe
     .bind(limit)
     .fetch_all(db)
     .await?;
-    work_issues::get_many(db, key, &ids).await
+    work_issues::get_many(&mut *db.acquire().await?, key, &ids).await
 }

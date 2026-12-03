@@ -1,0 +1,1240 @@
+//! Email addresses written into free text, end to end: nothing in the raw
+//! database holds them, every read surface still shows them, exact search
+//! finds them, an administrator can find and erase them.
+#![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::assert_is_empty)]
+
+mod common;
+mod mcp_support;
+mod pi_support;
+mod portability_support;
+mod work_support;
+
+use common::{TestApp, TestUser};
+use oxidocket::{
+    coord::{jobs, shutdown::Shutdown},
+    pi,
+};
+use pi_support::{assert_nowhere, body_of};
+use portability_support::run_jobs;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+use work_support::{Team, create_issue, team};
+
+/// One address per place, so a leak names the field that leaked.
+pub struct Addresses {
+    pub project: &'static str,
+    pub summary: &'static str,
+    pub description: &'static str,
+    pub renamed: &'static str,
+    pub comment: &'static str,
+    pub edited_comment: &'static str,
+    pub goal: &'static str,
+    pub filter_name: &'static str,
+    pub filter_description: &'static str,
+    pub filter_oql: &'static str,
+    pub board_oql: &'static str,
+    pub token: &'static str,
+    pub mcp: &'static str,
+    pub mentioned: &'static str,
+    pub job: &'static str,
+}
+
+pub const A: Addresses = Addresses {
+    project: "Project.pi7q@zz-pi-test.example",
+    summary: "Summary.pi7q@zz-pi-test.example",
+    description: "Description.pi7q@zz-pi-test.example",
+    renamed: "Renamed.pi7q@zz-pi-test.example",
+    comment: "Comment.pi7q@zz-pi-test.example",
+    edited_comment: "EditedComment.pi7q@zz-pi-test.example",
+    goal: "Goal.pi7q@zz-pi-test.example",
+    filter_name: "FilterName.pi7q@zz-pi-test.example",
+    filter_description: "FilterDescription.pi7q@zz-pi-test.example",
+    filter_oql: "FilterOql.pi7q@zz-pi-test.example",
+    board_oql: "BoardOql.pi7q@zz-pi-test.example",
+    token: "Token.pi7q@zz-pi-test.example",
+    mcp: "Mcp.pi7q@zz-pi-test.example",
+    mentioned: "Mentioned.pi7q@zz-pi-test.example",
+    job: "Job.pi7q@zz-pi-test.example",
+};
+
+impl Addresses {
+    pub fn all(&self) -> Vec<&'static str> {
+        vec![
+            self.project,
+            self.summary,
+            self.description,
+            self.renamed,
+            self.comment,
+            self.edited_comment,
+            self.goal,
+            self.filter_name,
+            self.filter_description,
+            self.filter_oql,
+            self.board_oql,
+            self.token,
+            self.mcp,
+            self.mentioned,
+            self.job,
+        ]
+    }
+}
+
+/// Everything the tests look at, created through the API.
+pub struct Fx {
+    pub app: TestApp,
+    pub t: Team,
+    pub root: TestUser,
+    pub issue: String,
+    pub issue_id: String,
+    pub second: String,
+    pub comment_id: String,
+    pub board_id: String,
+    pub scoped_board_id: String,
+    pub kanban_id: String,
+    pub sprint_id: String,
+    pub filter_id: String,
+}
+
+pub async fn fixture(pool: PgPool) -> Fx {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let t = team(&app, "PIT").await;
+    let (admin, member) = (&t.admin, &t.member);
+
+    // The project's description (a project admin).
+    app.patch("/api/v1/projects/PIT")
+        .token(admin)
+        .json(json!({ "description": format!("Ask {}", A.project) }))
+        .send()
+        .await
+        .assert_status(200);
+
+    // An issue, then edited (history keeps what it was and what it became).
+    let issue = create_issue(
+        &app,
+        member,
+        "PIT",
+        json!({ "summary": format!("Mail {} today", A.summary), "description": format!("Please reply to {}.", A.description) }),
+    )
+    .await;
+    let key = issue["key"].as_str().unwrap().to_owned();
+    let issue_id = issue["id"].as_str().unwrap().to_owned();
+    app.patch(&format!("/api/v1/issues/{key}"))
+        .token(member)
+        .json(json!({ "summary": format!("Mail {} instead", A.renamed) }))
+        .send()
+        .await
+        .assert_status(200);
+
+    // A comment, then edited.
+    let comment = app
+        .post(&format!("/api/v1/issues/{key}/comments"))
+        .token(member)
+        .json(json!({ "body": format!("Wrote to {}", A.comment) }))
+        .send()
+        .await;
+    comment.assert_status(201);
+    let comment_id = comment.json["id"].as_str().unwrap().to_owned();
+    app.patch(&format!("/api/v1/issues/{key}/comments/{comment_id}"))
+        .token(member)
+        .json(json!({ "body": format!("Wrote to {} (typo)", A.edited_comment) }))
+        .send()
+        .await
+        .assert_status(200);
+
+    // A scrum board with a sprint goal, and a board scoped by OQL.
+    let board = app
+        .post("/api/v1/projects/PIT/boards")
+        .token(admin)
+        .json(json!({ "name": "Sprints", "kind": "scrum" }))
+        .send()
+        .await;
+    board.assert_status(201);
+    let board_id = board.json["id"].as_str().unwrap().to_owned();
+    let sprint = app
+        .post(&format!("/api/v1/boards/{board_id}/sprints"))
+        .token(admin)
+        .json(json!({ "goal": format!("Reach {}", A.goal) }))
+        .send()
+        .await;
+    sprint.assert_status(201);
+    let sprint_id = sprint.json["id"].as_str().unwrap().to_owned();
+    let scoped = app
+        .post("/api/v1/projects/PIT/boards")
+        .token(admin)
+        .json(json!({
+            "name": "Scoped", "kind": "kanban",
+            "filter_oql": format!("text ~ \"{}\"", A.board_oql)
+        }))
+        .send()
+        .await;
+    scoped.assert_status(201);
+    let scoped_board_id = scoped.json["id"].as_str().unwrap().to_owned();
+    let kanban = app
+        .post("/api/v1/projects/PIT/boards")
+        .token(admin)
+        .json(json!({ "name": "Kanban", "kind": "kanban" }))
+        .send()
+        .await;
+    kanban.assert_status(201);
+    let kanban_id = kanban.json["id"].as_str().unwrap().to_owned();
+
+    // A saved filter.
+    let filter = app
+        .post("/api/v1/filters")
+        .token(member)
+        .json(json!({
+            "name": format!("For {}", A.filter_name),
+            "description": format!("Owned by {}", A.filter_description),
+            "oql": format!("text ~ \"{}\"", A.filter_oql)
+        }))
+        .send()
+        .await;
+    filter.assert_status(201);
+    let filter_id = filter.json["id"].as_str().unwrap().to_owned();
+
+    // A token name (browser sessions only).
+    let cookie = app.session(member).await;
+    app.post("/api/v1/me/tokens")
+        .session(&cookie)
+        .json(json!({ "name": format!("ci of {}", A.token), "scopes": ["read"] }))
+        .send()
+        .await
+        .assert_status(201);
+
+    // An issue made by an MCP agent, and one that mentions the project admin.
+    let agent = app.mcp_key(member, &["issues.create"]).await;
+    let made = mcp_support::call(
+        &app,
+        &agent,
+        "create_issue",
+        json!({ "project": "PIT", "summary": format!("Agent asks {}", A.mcp) }),
+    )
+    .await;
+    made.ok();
+    let second = create_issue(
+        &app,
+        member,
+        "PIT",
+        json!({
+            "summary": format!("Mention {}", A.mentioned),
+            "description": format!("@{} please look", admin.username)
+        }),
+    )
+    .await;
+    let second = second["key"].as_str().unwrap().to_owned();
+    app.post(&format!("/api/v1/issues/{key}/links"))
+        .token(member)
+        .json(json!({ "kind": "relates_to", "issue": second }))
+        .send()
+        .await
+        .assert_status(201);
+    run_jobs(&app).await;
+
+    // A job that failed while handling an address.
+    let id = jobs::enqueue(app.db(), "test.pi", json!({}), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET status = 'running', attempts = 1, locked_by = 'w',
+                locked_until = now() + interval '300 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let job = jobs::get(app.db(), id).await.unwrap().unwrap();
+    let failed: anyhow::Result<Value> = Err(anyhow::anyhow!("could not mail {}", A.job));
+    jobs::record_outcome(app.db(), &job, "w", &failed, &Shutdown::default())
+        .await
+        .unwrap();
+
+    Fx {
+        app,
+        t,
+        root,
+        issue: key,
+        issue_id,
+        second,
+        comment_id,
+        board_id,
+        scoped_board_id,
+        kanban_id,
+        sprint_id,
+        filter_id,
+    }
+}
+
+// ------------------------------------------------------------------ raw scan
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn no_column_of_any_table_holds_an_address_written_into_free_text(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    for address in A.all() {
+        assert_nowhere(&pool, address).await;
+    }
+    // What was written is stored: sealed values and references, nothing else.
+    let values: i64 = sqlx::query_scalar("SELECT count(*) FROM pi_values")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(values >= 14, "{values} sealed values");
+    // The database still answers for the owner of each field.
+    let owners: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT owner_table || '.' || owner_column FROM pi_values ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Every column classified as tokenised free text holds values here: the
+    // fixture writes each of them through the real API.
+    for (table, column, class) in oxidocket::pii::COLUMNS {
+        if *class == oxidocket::pii::Class::Tokenised {
+            let expected = format!("{table}.{column}");
+            assert!(owners.contains(&expected), "{expected} in {owners:?}");
+        }
+    }
+    drop(fx);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn job_errors_and_audit_copies_are_redacted_never_tokenised(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let error: String = sqlx::query_scalar("SELECT last_error FROM jobs WHERE kind = 'test.pi'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(error, "could not mail [email]");
+    // Deleting an issue copies its title into the log: without the address.
+    fx.app
+        .delete(&format!("/api/v1/issues/{}", fx.second))
+        .token(&fx.t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    let data: Value = sqlx::query_scalar(
+        "SELECT data FROM audit_log WHERE action = 'issue.delete' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(data["summary"], "Mention [email]");
+}
+
+// ------------------------------------------------------------------ read side
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_surface_shows_the_original_text(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, t) = (&fx.app, &fx.t);
+    let (member, admin) = (&t.member, &t.admin);
+    let key = &fx.issue;
+
+    // Issue: detail, list (with and without descriptions), parent.
+    let issue = app
+        .get(&format!("/api/v1/issues/{key}"))
+        .token(member)
+        .send()
+        .await;
+    issue.assert_status(200);
+    assert_eq!(issue.json["summary"], format!("Mail {} instead", A.renamed));
+    assert_eq!(
+        issue.json["description"],
+        format!("Please reply to {}.", A.description)
+    );
+    let list = body_of(
+        app,
+        member,
+        "/api/v1/projects/PIT/issues?include=description",
+    )
+    .await;
+    for a in [A.renamed, A.description, A.mcp, A.mentioned] {
+        assert!(list.contains(a), "list shows {a}");
+    }
+    // Comments and the activity feed (comment bodies, history old and new).
+    let comments = body_of(app, member, &format!("/api/v1/issues/{key}/comments")).await;
+    assert!(comments.contains(A.edited_comment), "{comments}");
+    let activity = body_of(app, member, &format!("/api/v1/issues/{key}/activity")).await;
+    for a in [A.summary, A.renamed, A.edited_comment] {
+        assert!(activity.contains(a), "activity shows {a}: {activity}");
+    }
+    // Links show the other issue's summary.
+    let links = body_of(app, member, &format!("/api/v1/issues/{key}/links")).await;
+    assert!(links.contains(A.mentioned), "{links}");
+    // The project, its sprints and boards.
+    let project = body_of(app, admin, "/api/v1/projects/PIT").await;
+    assert!(project.contains(A.project));
+    assert!(
+        body_of(app, admin, "/api/v1/projects")
+            .await
+            .contains(A.project)
+    );
+    let sprint = body_of(app, admin, &format!("/api/v1/sprints/{}", fx.sprint_id)).await;
+    assert!(sprint.contains(A.goal));
+    assert!(
+        body_of(
+            app,
+            admin,
+            &format!("/api/v1/boards/{}/sprints", fx.board_id)
+        )
+        .await
+        .contains(A.goal)
+    );
+    let board = body_of(
+        app,
+        admin,
+        &format!("/api/v1/boards/{}", fx.scoped_board_id),
+    )
+    .await;
+    assert!(
+        board.contains(&format!("text ~ \\\"{}\\\"", A.board_oql)),
+        "{board}"
+    );
+    let view = body_of(app, admin, &format!("/api/v1/boards/{}/view", fx.kanban_id)).await;
+    assert!(view.contains(A.renamed), "board cards: {view}");
+    let backlog = body_of(
+        app,
+        admin,
+        &format!("/api/v1/boards/{}/backlog", fx.board_id),
+    )
+    .await;
+    assert!(backlog.contains(A.renamed), "backlog: {backlog}");
+    // Saved filters: the name, description and query as written.
+    let filter = body_of(app, member, &format!("/api/v1/filters/{}", fx.filter_id)).await;
+    for a in [A.filter_name, A.filter_description, A.filter_oql] {
+        assert!(filter.contains(a), "filter shows {a}: {filter}");
+    }
+    assert!(
+        body_of(app, member, "/api/v1/filters")
+            .await
+            .contains(A.filter_name)
+    );
+    // Tokens.
+    let cookie = app.session(member).await;
+    let tokens = app.get("/api/v1/me/tokens").session(&cookie).send().await;
+    tokens.assert_status(200);
+    assert!(tokens.text().contains(A.token));
+    // Notifications (the issue's summary), search results, quick search,
+    // suggestions and recent issues.
+    let inbox = body_of(app, admin, "/api/v1/notifications").await;
+    assert!(inbox.contains(A.mentioned), "{inbox}");
+    let found = body_of(app, member, "/api/v1/search/issues?oql=project%20%3D%20PIT").await;
+    assert!(found.contains(A.renamed), "{found}");
+    let quick = body_of(app, member, "/api/v1/search?q=instead").await;
+    assert!(quick.contains(A.renamed), "{quick}");
+    let suggest = body_of(
+        app,
+        member,
+        "/api/v1/search/suggest?oql=parent%20%3D%20&pos=9",
+    )
+    .await;
+    let _ = suggest;
+    app.post("/api/v1/search/recent")
+        .token(member)
+        .json(json!({ "issue": key }))
+        .send()
+        .await;
+    assert!(
+        body_of(app, member, "/api/v1/search/recent")
+            .await
+            .contains(A.renamed)
+    );
+    // MCP: reading and searching.
+    let agent = app.mcp_key(member, &["issues.read", "issues.search"]).await;
+    let got = mcp_support::call(app, &agent, "get_issue", json!({ "issue": key })).await;
+    assert!(got.ok().to_string().contains(A.description), "{got:?}");
+    let searched = mcp_support::call(
+        app,
+        &agent,
+        "search_issues",
+        json!({ "oql": "project = PIT" }),
+    )
+    .await;
+    assert!(searched.ok().to_string().contains(A.mcp), "{searched:?}");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_export_carries_the_text_as_written(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let bytes =
+        portability_support::export(&fx.app, &fx.t.admin, "/api/v1/projects/PIT/export").await;
+    let members = portability_support::unpack(&bytes);
+    let all: String = members
+        .iter()
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .collect();
+    let missing: Vec<&str> = [
+        A.project,
+        A.summary,
+        A.description,
+        A.renamed,
+        A.comment,
+        A.edited_comment,
+        A.goal,
+        A.mcp,
+        A.mentioned,
+        A.board_oql,
+    ]
+    .into_iter()
+    .filter(|a| !all.contains(*a))
+    .collect();
+    let names: Vec<&String> = members.iter().map(|m| &m.0).collect();
+    let issues = members
+        .iter()
+        .find(|m| m.0 == "issues.ndjson")
+        .map(|m| String::from_utf8_lossy(&m.1).into_owned())
+        .unwrap_or_default();
+    assert!(
+        missing.is_empty(),
+        "the archive lacks {missing:?} ({names:?}) {issues}"
+    );
+    assert!(!all.contains('\u{E000}'), "no reference leaves the server");
+}
+
+// ------------------------------------------------------------------- search
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_address_is_found_whole_in_summaries_descriptions_and_comments(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let search = |oql: String| {
+        let path = format!("/api/v1/search/issues?oql={}", urlencode(&oql));
+        async move {
+            let res = app.get(&path).token(m).send().await;
+            res.assert_status(200);
+            res.json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["key"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    // Summary (current), description, and comment: any case.
+    assert_eq!(
+        search(format!("text ~ \"{}\"", A.renamed)).await,
+        vec![fx.issue.clone()]
+    );
+    assert_eq!(
+        search(format!("text ~ \"{}\"", A.description.to_lowercase())).await,
+        vec![fx.issue.clone()]
+    );
+    assert_eq!(
+        search(format!("comment ~ \"{}\"", A.edited_comment.to_uppercase())).await,
+        vec![fx.issue.clone()]
+    );
+    assert_eq!(
+        search(format!("summary ~ \"{}\"", A.renamed)).await,
+        vec![fx.issue.clone()]
+    );
+    // The comment's address is not in the text columns, nor the reverse.
+    assert!(
+        search(format!("text ~ \"{}\"", A.edited_comment))
+            .await
+            .is_empty()
+    );
+    assert!(
+        search(format!("comment ~ \"{}\"", A.description))
+            .await
+            .is_empty()
+    );
+    // The first spelling of an edited address is gone with the edit.
+    assert!(search(format!("text ~ \"{}\"", A.summary)).await.is_empty());
+    // A fragment of an address matches nothing inside it; other words do.
+    assert!(
+        search("text ~ \"Renamed.pi7q\"".to_owned())
+            .await
+            .is_empty()
+    );
+    assert!(
+        search("text ~ \"zz-pi-test.example\"".to_owned())
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        search("text ~ \"reply\"".to_owned()).await,
+        vec![fx.issue.clone()]
+    );
+    // An address and another word together.
+    assert_eq!(
+        search(format!("text ~ \"{} reply\"", A.description)).await,
+        vec![fx.issue.clone()]
+    );
+    assert!(
+        search(format!("text ~ \"{} nonsense\"", A.description))
+            .await
+            .is_empty()
+    );
+    // Quick search and the project's list filter `q`.
+    let quick = body_of(
+        app,
+        m,
+        &format!("/api/v1/search?q={}", urlencode(A.renamed)),
+    )
+    .await;
+    assert!(quick.contains(&fx.issue), "{quick}");
+    let quick = body_of(
+        app,
+        m,
+        &format!("/api/v1/search?q={}", urlencode("Renamed.pi7q")),
+    )
+    .await;
+    assert!(
+        !quick.contains(&fx.issue),
+        "a fragment finds nothing: {quick}"
+    );
+    let listed = body_of(
+        app,
+        m,
+        &format!(
+            "/api/v1/projects/PIT/issues?q={}",
+            urlencode(&A.description.to_uppercase())
+        ),
+    )
+    .await;
+    assert!(listed.contains(&fx.issue), "{listed}");
+    let listed = body_of(app, m, "/api/v1/projects/PIT/issues?q=Description.pi7q").await;
+    assert!(!listed.contains(&fx.issue), "{listed}");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saved_and_board_filters_with_an_address_literal_keep_working(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, admin) = (&fx.app, &fx.t.member, &fx.t.admin);
+    // A saved filter whose query names an address that an issue mentions.
+    let made = app
+        .post("/api/v1/filters")
+        .token(m)
+        .json(json!({ "name": "Mine", "oql": format!("text ~ \"{}\"", A.renamed) }))
+        .send()
+        .await;
+    made.assert_status(201);
+    let id = made.json["id"].as_str().unwrap();
+    assert_eq!(made.json["oql"], format!("text ~ \"{}\"", A.renamed));
+    assert_eq!(made.json["validation"]["valid"], true);
+    let run = app
+        .get(&format!("/api/v1/filters/{id}/issues"))
+        .token(m)
+        .send()
+        .await;
+    run.assert_status(200);
+    assert_eq!(run.json["items"][0]["key"], fx.issue);
+    // Round trip: an update that changes the name only keeps the query.
+    let patched = app
+        .patch(&format!("/api/v1/filters/{id}"))
+        .token(m)
+        .json(json!({ "name": format!("Mine for {}", A.filter_name) }))
+        .send()
+        .await;
+    patched.assert_status(200);
+    assert_eq!(patched.json["oql"], format!("text ~ \"{}\"", A.renamed));
+    assert_eq!(patched.json["name"], format!("Mine for {}", A.filter_name));
+    // The filter list can be searched by an address in its name.
+    let listed = body_of(
+        app,
+        m,
+        &format!("/api/v1/filters?q={}", urlencode(A.filter_name)),
+    )
+    .await;
+    assert!(listed.contains(A.filter_name), "{listed}");
+    // A board scoped by an address literal shows the matching card.
+    let scoped = app
+        .post("/api/v1/projects/PIT/boards")
+        .token(admin)
+        .json(json!({ "name": "Only that", "kind": "kanban", "filter_oql": format!("text ~ \"{}\"", A.renamed) }))
+        .send()
+        .await;
+    scoped.assert_status(201);
+    assert_eq!(
+        scoped.json["filter_oql"],
+        format!("text ~ \"{}\"", A.renamed)
+    );
+    let view = body_of(
+        app,
+        admin,
+        &format!(
+            "/api/v1/boards/{}/view",
+            scoped.json["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert!(view.contains(&fx.issue), "{view}");
+    assert!(!view.contains(&fx.second), "{view}");
+    assert_nowhere(&pool, A.renamed).await;
+}
+
+// ---------------------------------------------------------------- validation
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn labels_are_identifiers_not_addresses(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let res = app
+        .post("/api/v1/projects/PIT/issues")
+        .token(m)
+        .json(json!({ "summary": "x", "labels": ["ok", "ada@example.com"] }))
+        .send()
+        .await;
+    res.assert_status(422);
+    work_support::assert_invalid(&res, "labels");
+    let patch = app
+        .patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "add_labels": ["bob@example.org"] }))
+        .send()
+        .await;
+    patch.assert_status(422);
+    work_support::assert_invalid(&patch, "add_labels");
+    // Names that merely contain an @ are fine.
+    app.patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "add_labels": ["@scope", "v1@2"] }))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_text_with_too_many_addresses_is_a_422_on_its_field(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let many = (0..=pi::MAX_VALUES)
+        .map(|n| format!("u{n}@many.example"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let res = fx
+        .app
+        .post("/api/v1/projects/PIT/issues")
+        .token(&fx.t.member)
+        .json(json!({ "summary": "pasted", "description": many }))
+        .send()
+        .await;
+    res.assert_status(422);
+    work_support::assert_invalid(&res, "description");
+}
+
+// ------------------------------------------------------------------ ownership
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_an_owner_deletes_its_values(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let count = |table: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pi_values WHERE owner_table = $1")
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let (app, admin, m) = (&fx.app, &fx.t.admin, &fx.t.member);
+    // A comment.
+    let before = count("comments").await;
+    assert!(before > 0);
+    app.delete(&format!(
+        "/api/v1/issues/{}/comments/{}",
+        fx.issue, fx.comment_id
+    ))
+    .token(m)
+    .send()
+    .await
+    .assert_status(204);
+    assert_eq!(count("comments").await, 0);
+    // A saved filter, a sprint, a board.
+    assert!(
+        count("saved_filters").await > 0 && count("sprints").await > 0 && count("boards").await > 0
+    );
+    app.delete(&format!("/api/v1/filters/{}", fx.filter_id))
+        .token(m)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(count("saved_filters").await, 0);
+    app.delete(&format!("/api/v1/sprints/{}", fx.sprint_id))
+        .token(admin)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(count("sprints").await, 0);
+    app.delete(&format!("/api/v1/boards/{}", fx.scoped_board_id))
+        .token(admin)
+        .send()
+        .await
+        .assert_status(204);
+    assert_eq!(count("boards").await, 0);
+    // An issue takes its history (and remaining comments) with it.
+    assert!(count("issue_history").await > 0 && count("issues").await > 0);
+    app.delete(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .send()
+        .await
+        .assert_status(204);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pi_values WHERE owner_table IN ('issue_history', 'comments')
+            AND owner_id IN (SELECT id::text FROM comments UNION SELECT id::text FROM issue_history)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let history_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pi_values v WHERE v.owner_table = 'issue_history'
+            AND NOT EXISTS (SELECT 1 FROM issue_history h WHERE h.id::text = v.owner_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(history_left, 0, "no value outlives its history row");
+    let issues_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pi_values v WHERE v.owner_table = 'issues'
+            AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.id::text = v.owner_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(issues_left, 0);
+    // A token, and a whole project (a cascade through issues and comments).
+    sqlx::query("DELETE FROM api_tokens")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count("api_tokens").await, 0);
+    sqlx::query("DELETE FROM projects WHERE key = 'PIT'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let everything: i64 = sqlx::query_scalar("SELECT count(*) FROM pi_values")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(everything, 0, "nothing outlives its owners");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn editing_through_the_api_reuses_values_and_concurrent_edits_leave_no_orphans(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m) = (&fx.app, &fx.t.member);
+    let issue_rows = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM pi_values WHERE owner_table = 'issues' AND owner_id = $1
+               AND owner_column = 'description' ORDER BY id",
+        )
+        .bind(&fx.issue_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = issue_rows().await;
+    assert_eq!(before.len(), 1);
+    // Editing the words around an address keeps the row.
+    app.patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "description": format!("Now please write to {} soon.", A.description) }))
+        .send()
+        .await
+        .assert_status(200);
+    assert_eq!(issue_rows().await, before);
+    // Sending the same text again changes nothing, not even `updated_at`.
+    let at = updated_at(app, m, &fx.issue).await;
+    app.patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "description": format!("Now please write to {} soon.", A.description), "summary": format!("Mail {} instead", A.renamed) }))
+        .send()
+        .await
+        .assert_status(200);
+    assert_eq!(updated_at(app, m, &fx.issue).await, at);
+    // Twenty simultaneous edits, each with its own address.
+    let edits = (0..20).map(|n| {
+        let path = format!("/api/v1/issues/{}", fx.issue);
+        async move {
+            app.patch(&path)
+                .token(m)
+                .json(json!({ "description": format!("racer {n} wrote u{n}@race.example") }))
+                .send()
+                .await
+                .status
+                .as_u16()
+        }
+    });
+    let statuses = futures_util::future::join_all(edits).await;
+    assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
+    let shown = app
+        .get(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .send()
+        .await;
+    let description = shown.json["description"].as_str().unwrap();
+    assert!(description.starts_with("racer "), "{description}");
+    assert!(
+        description.contains("@race.example"),
+        "the winner's address shows: {description}"
+    );
+    assert_eq!(
+        issue_rows().await.len(),
+        1,
+        "one address in the last text, one row"
+    );
+    let history: Vec<Value> = sqlx::query_scalar(
+        "SELECT new_value FROM issue_history WHERE issue_id = $1::uuid AND field = 'description'",
+    )
+    .bind(&fx.issue_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(history.len() >= 20);
+    let orphans: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pi_values v WHERE v.owner_table = 'issue_history'
+            AND NOT EXISTS (SELECT 1 FROM issue_history h WHERE h.id::text = v.owner_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(orphans, 0);
+}
+
+// ---------------------------------------------------------------- forgery API
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_reference_sent_by_a_client_never_shows_another_rows_address(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, admin) = (&fx.app, &fx.t.member, &fx.t.admin);
+    // The stored text of the first issue's description (a reference).
+    let stored: String = sqlx::query_scalar("SELECT description FROM issues WHERE id = $1::uuid")
+        .bind(&fx.issue_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(stored.contains('\u{E000}'));
+    let forged = app
+        .post("/api/v1/projects/PIT/issues")
+        .token(m)
+        .json(json!({ "summary": "forged", "description": stored }))
+        .send()
+        .await;
+    forged.assert_status(201);
+    assert_eq!(forged.json["description"], stored, "kept as the text it is");
+    assert!(!forged.text().contains(A.description));
+    // Copying the stored text into another row with SQL shows the placeholder.
+    let key = forged.json["key"].as_str().unwrap();
+    sqlx::query("UPDATE issues SET description = $2 WHERE id = $1::uuid")
+        .bind(forged.json["id"].as_str().unwrap())
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shown = app
+        .get(&format!("/api/v1/issues/{key}"))
+        .token(admin)
+        .send()
+        .await;
+    assert_eq!(
+        shown.json["description"], "Please reply to [removed].",
+        "the copied reference shows the placeholder"
+    );
+    // Another column of the same row too.
+    sqlx::query("UPDATE issues SET summary = $2 WHERE id = $1::uuid")
+        .bind(&fx.issue_id)
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shown = app
+        .get(&format!("/api/v1/issues/{}", fx.issue))
+        .token(admin)
+        .send()
+        .await;
+    assert_eq!(shown.json["summary"], "Please reply to [removed].");
+    assert!(!shown.text().contains(A.summary));
+}
+
+// -------------------------------------------------------------------- erasure
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_an_administrator_can_find_or_erase_an_address(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let app = &fx.app;
+    for path in ["/api/v1/admin/pi/find", "/api/v1/admin/pi/erase"] {
+        let body = json!({ "email": A.description });
+        let anon = app.post(path).json(body.clone()).send().await;
+        assert_eq!(anon.status.as_u16(), 401, "{path} anonymous");
+        for (who, user) in [
+            ("outsider", &fx.t.outsider),
+            ("viewer", &fx.t.viewer),
+            ("member", &fx.t.member),
+            ("project admin", &fx.t.admin),
+        ] {
+            let res = app.post(path).token(user).json(body.clone()).send().await;
+            assert_eq!(res.status.as_u16(), 403, "{path} {who}");
+        }
+        app.post(path)
+            .token(&fx.root)
+            .json(json!({ "email": "not an address" }))
+            .send()
+            .await
+            .assert_status(422);
+        app.post(path)
+            .token(&fx.root)
+            .json(json!({ "email": A.description, "x": 1 }))
+            .send()
+            .await
+            .assert_status(422);
+        app.post(path)
+            .token(&fx.root)
+            .json(json!({}))
+            .send()
+            .await
+            .assert_status(422);
+    }
+    // Nothing was erased by the refused calls.
+    let shown = app
+        .get(&format!("/api/v1/issues/{}", fx.issue))
+        .token(&fx.t.member)
+        .send()
+        .await;
+    assert!(shown.text().contains(A.description));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn find_reports_where_an_address_is_written_and_erase_removes_it_everywhere(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, root, m) = (&fx.app, &fx.root, &fx.t.member);
+    // Ada is mentioned in an issue summary (first spelling, also in history),
+    // in a comment, and in a description: write all three.
+    let shared = "Shared.pi7q@zz-pi-test.example";
+    app.patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "description": format!("cc {shared}") }))
+        .send()
+        .await
+        .assert_status(200);
+    app.post(&format!("/api/v1/issues/{}/comments", fx.issue))
+        .token(m)
+        .json(json!({ "body": format!("also {}", shared.to_uppercase()) }))
+        .send()
+        .await
+        .assert_status(201);
+    let found = app
+        .post("/api/v1/admin/pi/find")
+        .token(root)
+        .json(json!({ "email": shared.to_lowercase() }))
+        .send()
+        .await;
+    found.assert_status(200);
+    assert_eq!(found.json["kind"], "email");
+    let owners = found.json["owners"].as_array().unwrap();
+    assert!(owners.len() >= 3, "{found:?}");
+    let tables: Vec<&str> = owners
+        .iter()
+        .map(|o| o["owner_table"].as_str().unwrap())
+        .collect();
+    for t in ["issues", "comments", "issue_history"] {
+        assert!(tables.contains(&t), "{t} in {tables:?}");
+    }
+    assert!(
+        owners
+            .iter()
+            .all(|o| o["project_key"] == "PIT" && o["issue_key"] == fx.issue.as_str()),
+        "{owners:?}"
+    );
+    assert!(
+        !found.text().contains("pi7q"),
+        "the value is not echoed: {}",
+        found.text()
+    );
+    let count = found.json["count"].as_u64().unwrap();
+
+    // Erase: the count, the placeholder on every surface, an audit entry
+    // without the value, and nothing of the other addresses touched.
+    let erased = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": format!("  {}  ", shared.to_lowercase()) }))
+        .send()
+        .await;
+    erased.assert_status(200);
+    assert_eq!(erased.json["erased"].as_u64().unwrap(), count);
+    for path in [
+        format!("/api/v1/issues/{}", fx.issue),
+        format!("/api/v1/issues/{}/comments", fx.issue),
+        format!("/api/v1/issues/{}/activity", fx.issue),
+        "/api/v1/projects/PIT/issues?include=description".to_owned(),
+    ] {
+        let text = body_of(app, m, &path).await;
+        assert!(
+            !text.to_lowercase().contains("shared.pi7q"),
+            "{path}: {text}"
+        );
+        assert!(text.contains(pi::REMOVED), "{path}: {text}");
+    }
+    let still = body_of(app, m, &format!("/api/v1/issues/{}", fx.issue)).await;
+    assert!(still.contains(A.renamed), "other addresses stay: {still}");
+    let audit: Value = sqlx::query_scalar("SELECT data FROM audit_log WHERE action = 'pi.erase'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit["kind"], "email");
+    assert_eq!(audit["erased"].as_u64().unwrap(), count);
+    assert!(
+        !audit.to_string().to_lowercase().contains("shared"),
+        "{audit}"
+    );
+    let row: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT action, target_type, target_id FROM audit_log WHERE action = 'pi.erase'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.1, "pi");
+    assert!(!row.2.unwrap_or_default().contains("shared"));
+    // Idempotent; and nothing is found afterwards.
+    let again = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": shared }))
+        .send()
+        .await;
+    again.assert_status(200);
+    assert_eq!(again.json["erased"], 0);
+    let found = app
+        .post("/api/v1/admin/pi/find")
+        .token(root)
+        .json(json!({ "email": shared }))
+        .send()
+        .await;
+    assert_eq!(found.json["count"], 0);
+    assert_nowhere(&pool, shared).await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_erased_address_reads_removed_on_every_surface(pool: PgPool) {
+    let fx = fixture(pool).await;
+    let (app, root, m, admin) = (&fx.app, &fx.root, &fx.t.member, &fx.t.admin);
+    for a in A.all() {
+        if a == A.job {
+            continue;
+        }
+        app.post("/api/v1/admin/pi/erase")
+            .token(root)
+            .json(json!({ "email": a }))
+            .send()
+            .await
+            .assert_status(200);
+    }
+    let cookie = app.session(m).await;
+    let mut surfaces: Vec<(String, String)> = Vec::new();
+    for (as_admin, path) in [
+        (false, format!("/api/v1/issues/{}", fx.issue)),
+        (
+            false,
+            "/api/v1/projects/PIT/issues?include=description".to_owned(),
+        ),
+        (false, format!("/api/v1/issues/{}/comments", fx.issue)),
+        (false, format!("/api/v1/issues/{}/activity", fx.issue)),
+        (false, format!("/api/v1/issues/{}/links", fx.issue)),
+        (true, "/api/v1/projects/PIT".to_owned()),
+        (true, "/api/v1/projects".to_owned()),
+        (true, format!("/api/v1/sprints/{}", fx.sprint_id)),
+        (true, format!("/api/v1/boards/{}", fx.scoped_board_id)),
+        (true, format!("/api/v1/boards/{}/view", fx.kanban_id)),
+        (true, format!("/api/v1/boards/{}/backlog", fx.board_id)),
+        (true, "/api/v1/notifications".to_owned()),
+        (false, format!("/api/v1/filters/{}", fx.filter_id)),
+        (
+            false,
+            "/api/v1/search/issues?oql=project%20%3D%20PIT".to_owned(),
+        ),
+        (false, "/api/v1/search?q=Agent".to_owned()),
+    ] {
+        let user = if as_admin { admin } else { m };
+        surfaces.push((path.clone(), body_of(app, user, &path).await));
+    }
+    let tokens = app.get("/api/v1/me/tokens").session(&cookie).send().await;
+    tokens.assert_status(200);
+    surfaces.push(("tokens".to_owned(), tokens.text()));
+    let bytes = portability_support::export(app, admin, "/api/v1/projects/PIT/export").await;
+    for (name, data) in portability_support::unpack(&bytes) {
+        surfaces.push((name, String::from_utf8_lossy(&data).into_owned()));
+    }
+    let agent = app.mcp_key(m, &["issues.read", "issues.search"]).await;
+    let got = mcp_support::call(app, &agent, "get_issue", json!({ "issue": fx.issue })).await;
+    surfaces.push(("mcp get_issue".to_owned(), got.ok().to_string()));
+    for (name, text) in &surfaces {
+        assert!(
+            !text.contains("pi7q"),
+            "{name} still shows an erased address: {text}"
+        );
+    }
+    assert!(surfaces[0].1.contains(pi::REMOVED));
+}
+
+// --------------------------------------------------------------- round trips
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn export_import_export_is_byte_identical_and_the_import_tokenises(pool: PgPool) {
+    use portability_support::{
+        apply_import, assert_same, comparable, drop_instance, export, fresh_instance, upload,
+    };
+    let fx = fixture(pool.clone()).await;
+    let first = export(&fx.app, &fx.root, "/api/v1/projects/PIT/export").await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let plan = upload(&b, &importer, "/api/v1/projects/import", first.clone()).await;
+    plan.assert_status(201);
+    apply_import(&b, &importer, plan.json["id"].as_str().unwrap(), json!({})).await;
+    // The imported instance keeps no address in plaintext either, and its
+    // texts read as they were written.
+    for a in [
+        A.project,
+        A.summary,
+        A.renamed,
+        A.description,
+        A.comment,
+        A.edited_comment,
+        A.goal,
+        A.board_oql,
+        A.mcp,
+        A.mentioned,
+    ] {
+        assert_nowhere(b.db(), a).await;
+    }
+    let second = export(&b, &importer, "/api/v1/projects/PIT/export").await;
+    assert_same(&comparable(&first), &comparable(&second));
+    let shown = b
+        .get(&format!("/api/v1/issues/{}", fx.issue))
+        .token(&importer)
+        .send()
+        .await;
+    shown.assert_status(200);
+    assert!(shown.text().contains(A.renamed));
+    let activity = body_of(
+        &b,
+        &importer,
+        &format!("/api/v1/issues/{}/activity", fx.issue),
+    )
+    .await;
+    assert!(
+        activity.contains(A.summary),
+        "history came across: {activity}"
+    );
+    drop_instance(&pool, b, &db_b).await;
+}
+
+async fn updated_at(app: &TestApp, user: &TestUser, key: &str) -> Value {
+    let res = app
+        .get(&format!("/api/v1/issues/{key}"))
+        .token(user)
+        .send()
+        .await;
+    res.json["updated_at"].clone()
+}
+
+fn urlencode(s: &str) -> String {
+    form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// An unused import keeps the harness honest about what `Uuid` is for.
+#[test]
+fn uuids_are_parsed_by_the_fixture() {
+    assert!(Uuid::parse_str("00000000-0000-0000-0000-000000000000").is_ok());
+}
