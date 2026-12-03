@@ -58,7 +58,7 @@ pub async fn find(
                     WHEN 'comments' THEN c.issue_id
                     WHEN 'issue_history' THEN h.issue_id END
            LEFT JOIN projects p ON p.id = COALESCE(v.project_id, x.project_id)
-          WHERE v.value_bidx = $1 AND v.kind = $2
+          WHERE (v.value_bidx = $1 OR v.value_alias_bidx = $1) AND v.kind = $2
           ORDER BY v.owner_table, v.owner_id, v.owner_column
           LIMIT $3",
     )
@@ -68,7 +68,7 @@ pub async fn find(
     .fetch_all(&mut *conn)
     .await?;
     let total: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pi_values WHERE value_bidx = $1 AND kind = $2")
+        sqlx::query_scalar("SELECT count(*) FROM pi_values WHERE (value_bidx = $1 OR value_alias_bidx = $1) AND kind = $2")
             .bind(&bidx)
             .bind(kind)
             .fetch_one(&mut *conn)
@@ -84,11 +84,13 @@ pub async fn erase(
     email: &str,
 ) -> ApiResult<(&'static str, u64)> {
     let (kind, bidx) = lookup(key, "email", email)?;
-    let deleted = sqlx::query("DELETE FROM pi_values WHERE value_bidx = $1 AND kind = $2")
-        .bind(bidx)
-        .bind(kind)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+    let deleted = sqlx::query(
+        "DELETE FROM pi_values WHERE (value_bidx = $1 OR value_alias_bidx = $1) AND kind = $2",
+    )
+    .bind(bidx)
+    .bind(kind)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     Ok((kind, deleted))
 }

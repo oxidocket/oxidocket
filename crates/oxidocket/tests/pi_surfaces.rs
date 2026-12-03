@@ -1300,3 +1300,87 @@ async fn realtime_events_never_carry_the_text(pool: PgPool) {
         assert!(!text.contains('\u{E000}'), "{text}");
     }
 }
+
+/// Addresses that sit in odd company are still found: behind long runs of
+/// punctuation, in scripts with combining marks, decomposed accents, and glued
+/// to the next sentence (then also found, erased and searched as the address).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn addresses_in_odd_company_are_never_stored_in_plaintext(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
+    let cores = [
+        "leader.addr@zz-miss.example",
+        "dash.addr@zz-miss.example",
+        "trail.addr@zz-miss.example",
+        "ติดต่อ@ตัวอย่าง.ไทย",
+        "सम्पर्क@उदाहरण.भारत",
+        "jose\u{301}.nfd@zz-miss.example",
+    ];
+    let text = format!(
+        "Contact{}{} {}{} {}{} {} {} {}",
+        ".".repeat(70),
+        cores[0],
+        "-".repeat(70),
+        cores[1],
+        cores[2],
+        ".".repeat(300),
+        cores[3],
+        cores[4],
+        cores[5]
+    );
+    app.post("/api/v1/projects/PIT/issues")
+        .token(m)
+        .json(json!({ "summary": "odd company", "description": text }))
+        .send()
+        .await
+        .assert_status(201);
+    for core in cores {
+        assert_nowhere(&pool, core).await;
+        let local = core.split('@').next().unwrap();
+        let hits = pi_support::plaintext_hits(&pool, local).await;
+        assert!(hits.is_empty(), "{local}: {hits:?}");
+    }
+    // Glued to the next word: stored whole, found as the address.
+    let glued = "Mail glued.person@zz-miss.example.Thanks for the help";
+    let issue = app
+        .post("/api/v1/projects/PIT/issues")
+        .token(m)
+        .json(json!({ "summary": "glued", "description": glued }))
+        .send()
+        .await;
+    issue.assert_status(201);
+    assert_eq!(issue.json["description"], glued);
+    assert_nowhere(&pool, "glued.person@zz-miss.example").await;
+    let search = app
+        .get(&format!(
+            "/api/v1/search/issues?oql={}",
+            urlencode("text ~ \"glued.person@zz-miss.example\"")
+        ))
+        .token(m)
+        .send()
+        .await;
+    assert_eq!(search.json["items"][0]["key"], issue.json["key"]);
+    let found = app
+        .post("/api/v1/admin/pi/find")
+        .token(root)
+        .json(json!({ "email": "Glued.Person@zz-miss.example" }))
+        .send()
+        .await;
+    assert_eq!(found.json["count"], 1, "{}", found.text());
+    let erased = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": "glued.person@zz-miss.example" }))
+        .send()
+        .await;
+    assert_eq!(erased.json["erased"], 1);
+    let shown = app
+        .get(&format!(
+            "/api/v1/issues/{}",
+            issue.json["key"].as_str().unwrap()
+        ))
+        .token(m)
+        .send()
+        .await;
+    assert_eq!(shown.json["description"], "Mail [removed] for the help");
+}
