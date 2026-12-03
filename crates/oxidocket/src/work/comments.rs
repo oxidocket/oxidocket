@@ -252,6 +252,13 @@ pub async fn update(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    // The comment row first, as a delete takes it: then its values.
+    sqlx::query("SELECT 1 FROM comments WHERE issue_id = $1 AND id = $2 FOR UPDATE")
+        .bind(issue_id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("comment"))?;
     let before = get(&mut *conn, key, issue_id, id).await?.body;
     audit_moderation(
         conn,

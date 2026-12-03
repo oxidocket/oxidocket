@@ -1384,3 +1384,133 @@ async fn addresses_in_odd_company_are_never_stored_in_plaintext(pool: PgPool) {
         .await;
     assert_eq!(shown.json["description"], "Mail [removed] for the help");
 }
+
+/// An edit racing a delete of the same thing takes its locks in the same order
+/// as the delete: the owner row first, then its values. Whatever order they
+/// land in, both answer (never a deadlock, a 500).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_edit_racing_a_delete_never_deadlocks(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, admin) = (&fx.app, &fx.t.member, &fx.t.admin);
+    let ok = |s: u16| matches!(s, 200 | 204 | 404);
+    for round in 0..15 {
+        // A comment edited while it is deleted.
+        let c = app
+            .post(&format!("/api/v1/issues/{}/comments", fx.issue))
+            .token(m)
+            .json(json!({ "body": format!("round {round} to c{round}@race.example") }))
+            .send()
+            .await;
+        c.assert_status(201);
+        let path = format!(
+            "/api/v1/issues/{}/comments/{}",
+            fx.issue,
+            c.json["id"].as_str().unwrap()
+        );
+        let (edit, delete) = futures_util::future::join(
+            app.patch(&path)
+                .token(m)
+                .json(json!({ "body": format!("edited to e{round}@race.example") }))
+                .send(),
+            app.delete(&path).token(m).send(),
+        )
+        .await;
+        assert!(ok(edit.status.as_u16()), "comment edit: {}", edit.text());
+        assert!(
+            ok(delete.status.as_u16()),
+            "comment delete: {}",
+            delete.text()
+        );
+
+        // A comment edited while its issue is deleted.
+        let issue = create_issue(
+            app,
+            m,
+            "PIT",
+            json!({ "summary": format!("doomed {round}"), "description": format!("d{round}@race.example") }),
+        )
+        .await;
+        let key = issue["key"].as_str().unwrap();
+        let c = app
+            .post(&format!("/api/v1/issues/{key}/comments"))
+            .token(m)
+            .json(json!({ "body": format!("old b{round}@race.example") }))
+            .send()
+            .await;
+        c.assert_status(201);
+        let comment = format!(
+            "/api/v1/issues/{key}/comments/{}",
+            c.json["id"].as_str().unwrap()
+        );
+        let (edit, delete) = futures_util::future::join(
+            app.patch(&comment)
+                .token(m)
+                .json(json!({ "body": format!("new n{round}@race.example") }))
+                .send(),
+            app.delete(&format!("/api/v1/issues/{key}")).token(m).send(),
+        )
+        .await;
+        assert!(
+            ok(edit.status.as_u16()),
+            "edit vs issue delete: {}",
+            edit.text()
+        );
+        assert!(
+            ok(delete.status.as_u16()),
+            "issue delete: {}",
+            delete.text()
+        );
+
+        // A saved filter edited while it is deleted.
+        let f = app
+            .post("/api/v1/filters")
+            .token(m)
+            .json(json!({ "name": format!("race {round} f{round}@race.example"), "oql": "priority = high" }))
+            .send()
+            .await;
+        f.assert_status(201);
+        let path = format!("/api/v1/filters/{}", f.json["id"].as_str().unwrap());
+        let (edit, delete) = futures_util::future::join(
+            app.patch(&path)
+                .token(m)
+                .json(json!({ "description": format!("by g{round}@race.example") }))
+                .send(),
+            app.delete(&path).token(m).send(),
+        )
+        .await;
+        assert!(ok(edit.status.as_u16()), "filter edit: {}", edit.text());
+        assert!(
+            ok(delete.status.as_u16()),
+            "filter delete: {}",
+            delete.text()
+        );
+
+        // A project description edited while a board of it is deleted is not
+        // a conflict, but two description edits at once must both answer.
+        let (a, b) = futures_util::future::join(
+            app.patch("/api/v1/projects/PIT")
+                .token(admin)
+                .json(json!({ "description": format!("a{round}@race.example") }))
+                .send(),
+            app.patch("/api/v1/projects/PIT")
+                .token(admin)
+                .json(json!({ "description": format!("b{round}@race.example") }))
+                .send(),
+        )
+        .await;
+        assert!(
+            ok(a.status.as_u16()) && ok(b.status.as_u16()),
+            "{} {}",
+            a.text(),
+            b.text()
+        );
+    }
+    let orphans: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pi_values v WHERE v.owner_table = 'comments'
+            AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.id::text = v.owner_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(orphans, 0, "no value outlives its comment");
+}

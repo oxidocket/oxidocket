@@ -386,6 +386,12 @@ pub async fn update(
     }
     errors.finish()?;
 
+    // The project row first (see `comments::update`): then its values.
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
     let before = get(&mut *conn, secret, actor, id).await?;
     let description = match patch.description.as_deref() {
         Some(d) => Some(

@@ -613,6 +613,12 @@ pub async fn update(
     )
     .await?;
     let mut tx = db.begin().await?;
+    // The filter row first, as a delete takes it: then its values.
+    sqlx::query("SELECT 1 FROM saved_filters WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("filter"))?;
     let stored = store(&mut tx, secret, id, &f, pi::Mode::Replace).await?;
     sqlx::query(
         "UPDATE saved_filters SET name = $2, description = $3, oql = $4, visibility = $5,
