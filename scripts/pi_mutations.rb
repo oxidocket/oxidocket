@@ -15,7 +15,16 @@
 
 ROOT = File.expand_path("..", __dir__)
 SRC = "crates/oxidocket/src"
-TESTS = "cargo test -p oxidocket --no-fail-fast --lib --test pi_store --test pi_surfaces"
+CARGO = "cargo test -p oxidocket --no-fail-fast"
+
+# The fewest test binaries that can notice a mutation (building each costs minutes).
+def tests_for(name)
+  case name
+  when /^detector/ then "#{CARGO} --lib"
+  when /^(aad|bidx|interpolation|neutralise|ownership)/ then "#{CARGO} --lib --test pi_store"
+  else "#{CARGO} --lib --test pi_store --test pi_surfaces"
+  end
+end
 
 Mutation = Struct.new(:name, :edits)
 
@@ -95,7 +104,7 @@ selected.each do |m|
     text # keep the original
   end
   puts "\n=== #{m.name}"
-  output = IO.popen(TESTS, chdir: ROOT, err: %i[child out], &:read)
+  output = IO.popen(tests_for(m.name), chdir: ROOT, err: %i[child out], &:read)
   restore.call
   failed = output.scan(/^test (\S+) \.\.\. FAILED$/).flatten.uniq.sort
   compile_error = output.include?("could not compile")

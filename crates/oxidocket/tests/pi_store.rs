@@ -480,6 +480,36 @@ async fn a_value_is_bound_to_its_id_its_kind_and_its_owner(pool: PgPool) {
         interpolate(&mut conn, &app, &o2, &stored).await,
         pi::REMOVED
     );
+    // So are the column and the table: a row edited to claim another.
+    for (column, table) in [("summary", "issues"), ("description", "comments")] {
+        let o = owner(Uuid::now_v7(), "description");
+        let stored = tokenise(&mut conn, &app, &o, Mode::New, ADA).await;
+        sqlx::query("UPDATE pi_values SET owner_column = $2, owner_table = $3 WHERE owner_id = $1")
+            .bind(&o.id)
+            .bind(column)
+            .bind(table)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed = Owner::new(
+            if table == "issues" {
+                "issues"
+            } else {
+                "comments"
+            },
+            &o.id,
+            if column == "summary" {
+                "summary"
+            } else {
+                "description"
+            },
+        );
+        assert_eq!(
+            interpolate(&mut conn, &app, &claimed, &stored).await,
+            pi::REMOVED,
+            "{table}.{column}"
+        );
+    }
 }
 
 #[test]
