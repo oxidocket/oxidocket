@@ -370,8 +370,28 @@ known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
 - **Archives** carry the text as written (users own their data); an archive
   made before an erasure still contains the address.
 - **Cost.** Reading a page of issues or comments costs one extra query to
-  resolve the references on it, and none when the page holds no address. The
-  measured numbers are in the pull request.
+  resolve the references on it, and none when the page holds no address.
+  Measured with `tests/pi_bench.rs` (debug build, local PostgreSQL, 100,000
+  issues and 300,000 comments, a tenth of them with one to three addresses,
+  best of five; "plain" is the same data with the addresses written in the
+  text, as before the feature):
+
+  | | plain | tokenised |
+  |---|---|---|
+  | issue list page (50, with descriptions) | 22.0 ms | 23.2 ms |
+  | issue detail | 4.1 ms | 4.2 ms |
+  | 50 comments, all with addresses | 11.5 ms | 18.1 ms |
+  | activity feed (50 comments) | 11.2 ms | 18.5 ms |
+  | quick search, a word | 26.6 ms | 25.9 ms |
+  | quick search, an address | (not searched: text) | 10.4 ms |
+  | OQL `text ~` a word | 217 ms | 32.6 ms (varies with cache) |
+  | OQL `text ~` an address | (not searched: text) | 9.7 ms |
+  | OQL `comment ~` an address | 1.05 s | 1.06 s |
+  | export of the project (400,000 rows) | 38 s | 51 s |
+
+  `comment ~` is slow with or without addresses (it is evaluated per issue).
+  Addresses are searched by index; the plain column shows only the cost of
+  the unchanged paths.
 
 ### Names, sessions, the login limiter and the audit log
 
