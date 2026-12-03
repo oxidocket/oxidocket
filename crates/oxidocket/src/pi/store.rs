@@ -173,8 +173,8 @@ struct NewRow {
     owner: Owner,
     ct: Vec<u8>,
     bidx: Vec<u8>,
-    /// The indexes of its aliases, one after the other (32 bytes each).
-    aliases: Vec<u8>,
+    /// The indexes of the other values it is also known by.
+    aliases: Vec<[u8; 32]>,
     scope: Scope,
 }
 
@@ -190,7 +190,7 @@ fn new_row(key: &SecretKey, owner: &Owner, scope: Scope, v: &Value) -> NewRow {
         bidx: detect::blind_index(key, v.kind, &v.spelling)
             .map(|b| b.to_vec())
             .unwrap_or_default(),
-        aliases: detect::alias_indexes(key, v.kind, &v.spelling).concat(),
+        aliases: detect::alias_indexes(key, v.kind, &v.spelling),
         owner: owner.clone(),
         scope,
     }
@@ -200,16 +200,13 @@ async fn insert_rows(conn: &mut PgConnection, rows: Vec<NewRow>) -> ApiResult<()
     for chunk in rows.chunks(5_000) {
         sqlx::query(
             "INSERT INTO pi_values (id, kind, owner_table, owner_id, owner_column, value_ct,
-                                    value_bidx, value_aliases, project_id)
+                                    value_bidx, project_id)
              SELECT u.id, u.kind, u.owner_table, u.owner_id, u.owner_column, u.value_ct, u.value_bidx,
-                    NULLIF(ARRAY(SELECT substring(u.aliases FROM n * 32 + 1 FOR 32)
-                                   FROM generate_series(0, length(u.aliases) / 32 - 1) AS n),
-                           '{}'::bytea[]),
                     COALESCE(u.project_id, (SELECT i.project_id FROM issues i WHERE i.id = u.issue_id))
                FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[],
-                           $6::bytea[], $7::bytea[], $8::bytea[], $9::uuid[], $10::uuid[])
+                           $6::bytea[], $7::bytea[], $8::uuid[], $9::uuid[])
                     AS u(id, kind, owner_table, owner_id, owner_column, value_ct, value_bidx,
-                         aliases, project_id, issue_id)",
+                         project_id, issue_id)",
         )
         .bind(chunk.iter().map(|r| r.id).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.kind).collect::<Vec<_>>())
@@ -218,11 +215,24 @@ async fn insert_rows(conn: &mut PgConnection, rows: Vec<NewRow>) -> ApiResult<()
         .bind(chunk.iter().map(|r| r.owner.column).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.ct.as_slice()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.bidx.as_slice()).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|r| r.aliases.as_slice()).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.scope.ids().0).collect::<Vec<_>>())
         .bind(chunk.iter().map(|r| r.scope.ids().1).collect::<Vec<_>>())
         .execute(&mut *conn)
         .await?;
+        let aliases: Vec<(Uuid, &[u8])> = chunk
+            .iter()
+            .flat_map(|r| r.aliases.iter().map(|a| (r.id, a.as_slice())))
+            .collect();
+        if !aliases.is_empty() {
+            sqlx::query(
+                "INSERT INTO pi_value_aliases (value_id, alias_bidx)
+                 SELECT * FROM unnest($1::uuid[], $2::bytea[]) ON CONFLICT DO NOTHING",
+            )
+            .bind(aliases.iter().map(|a| a.0).collect::<Vec<_>>())
+            .bind(aliases.iter().map(|a| a.1).collect::<Vec<_>>())
+            .execute(&mut *conn)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -573,13 +583,34 @@ impl Known {
     /// row `id_expr` of `table` along with the row, for [`Known::from_json`].
     /// Both come from code, never from users; qualify `id_expr` with its table
     /// (`issues.id`): an unqualified `id` would be the value's own.
-    pub fn select_sql(table: &str, id_expr: &str) -> String {
+    ///
+    /// `columns` are the row's tokenised text columns: the lookup runs only for a
+    /// row where one of them holds a reference (most rows hold none); with none
+    /// given it always runs.
+    pub fn select_sql(table: &str, id_expr: &str, columns: &[&str]) -> String {
+        let holds_one = columns
+            .iter()
+            .map(|c| {
+                format!(
+                    "strpos({table}.{c}::text, chr({})) > 0",
+                    u32::from(reference::OPEN)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let holds_one = if holds_one.is_empty() {
+            "true".to_owned()
+        } else {
+            holds_one
+        };
         format!(
-            "COALESCE((SELECT jsonb_agg(jsonb_build_array(v.id, v.kind, v.owner_table, v.owner_id,
-                                                          v.owner_column, encode(v.value_ct, 'base64')))
+            "CASE WHEN {holds_one} THEN COALESCE((SELECT jsonb_agg(jsonb_build_array(v.id, v.kind,
+                                                          v.owner_table, v.owner_id, v.owner_column,
+                                                          encode(v.value_ct, 'base64')))
                          FROM pi_values v
                         WHERE v.owner_table = '{table}' AND v.owner_id = ({id_expr})::text),
-                      '[]'::jsonb) AS pi"
+                      '[]'::jsonb)
+                  ELSE '[]'::jsonb END AS pi"
         )
     }
 

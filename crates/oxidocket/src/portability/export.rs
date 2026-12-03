@@ -313,10 +313,11 @@ impl<T> Tokenised<T> {
 }
 
 /// `SELECT` columns for [`Tokenised`]: the values of row `id` of `table`.
-fn tokens(table: &str, id: &str) -> String {
+/// `columns` are its tokenised text columns.
+fn tokens(table: &str, id: &str, columns: &[&str]) -> String {
     format!(
         "{}, ({id})::text AS pi_owner",
-        pi::Known::select_sql(table, id)
+        pi::Known::select_sql(table, id, columns)
     )
 }
 
@@ -382,7 +383,7 @@ async fn entity(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
                         transitions_restricted, issue_seq, created_by, created_at, updated_at, {}
                    FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"",
-                tokens("projects", "projects.id")
+                tokens("projects", "projects.id", &["description"])
             );
             rows(read, sql, ids, out, |r: Tokenised<ProjectRecord>| {
                 r.open(p.key, "projects", |rec, batch, owner| {
@@ -417,7 +418,7 @@ async fn entity(
                         assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
                         created_at, updated_at, resolved_at, {}
                    FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number",
-                tokens("issues", "issues.id")
+                tokens("issues", "issues.id", &["summary", "description"])
             );
             rows(read, sql, ids, out, |r: Tokenised<IssueRecord>| {
                 r.open(p.key, "issues", |rec, batch, owner| {
@@ -431,7 +432,7 @@ async fn entity(
             let sql = format!(
                 "SELECT id, issue_id, author_id, body, created_at, updated_at, {} FROM comments
                   WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id",
-                tokens("comments", "comments.id")
+                tokens("comments", "comments.id", &["body"])
             );
             rows(read, sql, ids, out, |r: Tokenised<CommentRecord>| {
                 r.open(p.key, "comments", |rec, batch, owner| {
@@ -457,10 +458,11 @@ async fn entity(
         }
         Entity::History => {
             // Insertion order breaks ties; imports re-insert in file order.
-            let sql = format!(
+            let sql =
+                format!(
                 "SELECT issue_id, actor_id, at, field, old_value, new_value, {} FROM issue_history
                   WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id",
-                tokens("issue_history", "issue_history.id")
+                tokens("issue_history", "issue_history.id", &["old_value", "new_value"])
             );
             rows(read, sql, ids, out, |r: Tokenised<HistoryRecord>| {
                 r.open(p.key, "issue_history", |rec, batch, owner| {
@@ -485,7 +487,7 @@ async fn entity(
             let sql = format!(
                 "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at, {}
                    FROM saved_filters WHERE {} ORDER BY id",
-                tokens("saved_filters", "saved_filters.id"),
+                tokens("saved_filters", "saved_filters.id", &["name", "description", "oql"]),
                 filters_where(instance)
             );
             rows(read, sql, ids, out, |r: Tokenised<SavedFilterRecord>| {

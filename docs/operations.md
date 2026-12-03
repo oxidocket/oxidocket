@@ -353,12 +353,20 @@ known gaps are in `docs/ARCHITECTURE.md` ("Personal information in free text").
   ```sh
   curl -sX POST $URL/api/v1/admin/pi/find -H "Authorization: Bearer $TOKEN" \
        -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
-  # {"kind":"email","count":3,"owners":[{"owner_table":"issues","owner_id":"...",
-  #   "owner_column":"description","project_key":"OXI","issue_key":"OXI-12"}, ...]}
+  # {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
+  #   "owner_id":"...","owner_column":"description","project_key":"OXI",
+  #   "issue_key":"OXI-12","match":"exact"}, ...]}
   curl -sX POST $URL/api/v1/admin/pi/erase -H "Authorization: Bearer $TOKEN" \
        -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
-  # {"kind":"email","erased":3}
+  # {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1}
   ```
+
+  `match` is `exact` where the text holds the address and `alias` where it holds
+  something that reads as it with a word glued to it (`ada@example.com.Thanks`,
+  `ada@example.com谢谢`): that may be another person's address
+  (`ada@example.com.cloud`). `erase` deletes the exact ones and leaves the
+  aliases (it reports how many in `aliases_kept`); review them in `find`, and
+  erase again with `"include_aliases": true` when they are the same person.
 
   Erasing deletes the stored values (the address is gone for good: backups
   taken before the call still hold it, as with any erasure), and every text that

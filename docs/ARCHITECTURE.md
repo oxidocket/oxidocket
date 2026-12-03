@@ -241,11 +241,12 @@ reference in its place; reads interpolate the references back.
   may hold at most 500 addresses, every occurrence counted (422 on its field
   above that: each reference is 102 bytes). An address captured together with
   a word glued to it is stored whole and also known by the address it really
-  holds (`value_aliases`), so find, erase and search match that: a word glued
+  holds (`pi_value_aliases`, a side table with a btree index: a restricted search may not
+  use bitmap scans), so find, erase (on request) and search match that: a word glued
   after a dot (`ada@example.com.Thanks`, `.thanks`, `.THANKS`: five letters or
   more, or capitalised after a lower-case label), a word in another script
   glued behind the domain (`ada@example.comです`) or before the local part
-  (`連絡先はada@example.com`). What remains: a glued word of up to four letters
+  (`連絡先はada@example.com`, `请ada@example.com`). What remains: a glued word of up to four letters
   after a dot, and a lower-case word glued without a dot
   (`ada@example.comthanks`), read as part of the domain; and a real address
   with a long top-level domain (`ada@mail.example.technology`) is also known as
@@ -286,8 +287,11 @@ reference in its place; reads interpolate the references back.
   total; never the text, and the lookup itself is audited);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
   blind index (crypto-shredding: the references stay and read `[removed]`),
-  returns the count, is idempotent, and audits the count and the kind, never
-  the address. Board views include the count of a project's values in their
+  returns the count, is idempotent, and audits the counts and the kind, never
+  the address. `find` says per place whether the text holds the address
+  (`match: exact`) or only reads as it (`alias`: a word glued to it, which may
+  be a different person's address); `erase` deletes the exact ones and, with
+  `include_aliases: true`, the aliases too, and reports the aliases it left. Board views include the count of a project's values in their
   `ETag`, so cached views do not outlive an erasure.
 - **Read surfaces.** REST (issues, comments, activity, links, notifications,
   boards and cards, sprints, projects, filters, tokens, search, suggestions,

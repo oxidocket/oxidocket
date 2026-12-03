@@ -134,7 +134,8 @@ fn is_mark(c: char) -> bool {
 
 /// A letter, a digit or a combining mark of any script. Marks are not
 /// "alphanumeric" to Rust but are part of a name. Punctuation, symbols and
-/// emoji (`📧ada@example.com`), spaces and format characters are not.
+/// emoji (`📧ada@example.com`, `1` plus U+FE0F U+20E3 before `ada@example.com`: a keycap is an
+/// enclosing mark), spaces and format characters are not.
 fn is_word(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
@@ -144,7 +145,7 @@ fn is_word(c: char) -> bool {
             GeneralCategoryGroup::Letter
                 | GeneralCategoryGroup::Number
                 | GeneralCategoryGroup::Mark
-        )
+        ) && c.general_category() != GeneralCategory::EnclosingMark
     }
 }
 
@@ -390,15 +391,22 @@ fn email_aliases(spelling: &str) -> Vec<String> {
 }
 
 /// The ASCII tail of a local part that follows a word in another script with
-/// no separator: `jp.name` of `連絡先はjp.name`. The word must be at least two
-/// characters (not `ünal`) and consist of non-ASCII letters alone.
+/// no separator: `jp.name` of `連絡先はjp.name`. The word must consist of non-ASCII
+/// letters alone and be two characters or more, or one in a script that is not
+/// Latin (`请ada@`, not the `ü` of `ünal@`).
 fn glued_local_tail(local: &str) -> Option<&str> {
     let (i, c) = local.char_indices().rev().find(|(_, c)| !c.is_ascii())?;
     let (head, tail) = local.split_at(i + c.len_utf8());
     (tail.starts_with(|t: char| t.is_ascii_alphanumeric())
-        && head.chars().count() >= 2
+        && (head.chars().count() >= 2 || head.chars().all(|h| !is_latin_script(h)))
         && head.chars().all(|h| !h.is_ascii() && is_word(h)))
     .then_some(tail)
+}
+
+/// Whether a non-ASCII character is in the Latin script (Latin-1 to Latin
+/// Extended-B, Latin Extended Additional): `ü`, `é`, `ł`.
+fn is_latin_script(c: char) -> bool {
+    matches!(u32::from(c), 0x80..=0x24F | 0x1E00..=0x1EFF)
 }
 
 /// The domain without a word glued to its end: `example.com` of
@@ -553,6 +561,7 @@ mod tests {
             "Привет,спросиada@zz-miss.example Спасибо",
             "ada@zz-miss.example",
         ),
+        ("请ada.person@zz-miss.example", "ada.person@zz-miss.example"),
     ];
 
     #[test]
@@ -596,6 +605,8 @@ mod tests {
             ("©ada@example.com™", "ada@example.com"),
             ("→ada@example.com←", "ada@example.com"),
             ("✉ada@example.com", "ada@example.com"),
+            ("1\u{fe0f}\u{20e3}ada@example.com", "ada@example.com"),
+            ("#\u{20e3}ada@example.com", "ada@example.com"),
         ] {
             assert_eq!(emails(text), [address], "{text:?}");
         }

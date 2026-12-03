@@ -630,6 +630,197 @@ async fn an_address_is_found_whole_in_summaries_descriptions_and_comments(pool: 
     assert!(!listed.contains(&fx.issue), "{listed}");
 }
 
+/// A caller who cannot see every project is searched for under the guard of
+/// `search::guard`: no bitmap scans, generic plans. Every address search works
+/// for such a caller (a plan that needs a bitmap scan, such as one OR inside
+/// one index scan, would fall back to scanning every value).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn address_searches_work_for_a_member_who_cannot_see_every_project(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
+    app.post("/api/v1/projects")
+        .token(root)
+        .json(json!({ "key": "HID", "name": "Hidden", "visibility": "private" }))
+        .send()
+        .await
+        .assert_status(201);
+    // An address glued to a word (found as an alias) is searched the same way.
+    let glued = "Glued.pi9r@zz-miss.example";
+    app.patch(&format!("/api/v1/issues/{}", fx.issue))
+        .token(m)
+        .json(json!({ "description": format!("write {glued}.Thanks") }))
+        .send()
+        .await
+        .assert_status(200);
+    for address in [A.renamed, glued] {
+        let quick = body_of(app, m, &format!("/api/v1/search?q={}", urlencode(address))).await;
+        assert!(quick.contains(&fx.issue), "quick search {address}: {quick}");
+        let oql = body_of(
+            app,
+            m,
+            &format!(
+                "/api/v1/search/issues?oql={}",
+                urlencode(&format!("text ~ \"{address}\""))
+            ),
+        )
+        .await;
+        assert!(oql.contains(&fx.issue), "text ~ {address}: {oql}");
+        assert!(oql.contains("\"total\""), "{oql}");
+        let listed = body_of(
+            app,
+            m,
+            &format!("/api/v1/projects/PIT/issues?q={}", urlencode(address)),
+        )
+        .await;
+        assert!(listed.contains(&fx.issue), "list q {address}: {listed}");
+    }
+    let absent = body_of(app, m, "/api/v1/search?q=absent.pi9r%40zz-miss.example").await;
+    assert!(!absent.contains(&fx.issue), "{absent}");
+}
+
+/// The address predicate of a restricted search is served by btree indexes
+/// alone: planned as the guard plans it (no bitmap scans, a generic plan, and
+/// no sequential scan to fall back on), it reads `pi_values` and
+/// `pi_value_aliases` through indexes (which index of `pi_values` depends on
+/// the statistics).
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_address_predicate_needs_no_bitmap_scan(pool: PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT set_config('enable_bitmapscan', 'off', true),
+                set_config('plan_cache_mode', 'force_generic_plan', true),
+                set_config('enable_seqscan', 'off', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (table, id, columns) in [
+        ("issues", "i.id", ["summary", "description"].as_slice()),
+        ("comments", "c.id", ["body"].as_slice()),
+    ] {
+        let predicate = pi::search::mentions_sql(table, id, columns, "$1::bytea");
+        let alias = &id[..id.find('.').unwrap()];
+        let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN) SELECT 1 FROM {table} {alias} WHERE {predicate}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| sqlx::Row::get::<String, _>(row, 0))
+        .collect();
+        let plan = plan.join("\n");
+        for table in ["pi_values", "pi_value_aliases"] {
+            assert!(
+                !plan.contains(&format!("Seq Scan on {table}")),
+                "{table} is scanned whole: {plan}"
+            );
+        }
+        assert!(plan.contains("pi_value_aliases_pkey"), "{plan}");
+    }
+}
+
+/// An address that only reads as another (`ada@news.acme.cloud` is read as
+/// `ada@news.acme` followed by a glued word) may be a different person's:
+/// `find` says which is which, `erase` leaves it unless asked.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn erasing_an_address_leaves_what_only_reads_as_it_unless_asked(pool: PgPool) {
+    let fx = fixture(pool.clone()).await;
+    let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
+    let (ada, other) = ("ada.pi9r@zz-news.acme", "Ada.pi9r@zz-news.acme.cloud");
+    let issue = |summary: &str, description: String| {
+        let (summary, description) = (summary.to_owned(), description);
+        async move {
+            let res = app
+                .post("/api/v1/projects/PIT/issues")
+                .token(m)
+                .json(json!({ "summary": summary, "description": description }))
+                .send()
+                .await;
+            res.assert_status(201);
+            res.json["key"].as_str().unwrap().to_owned()
+        }
+    };
+    let hers = issue("hers", format!("mail {ada} please")).await;
+    let theirs = issue("theirs", format!("mail {other} please")).await;
+    let found = app
+        .post("/api/v1/admin/pi/find")
+        .token(root)
+        .json(json!({ "email": ada }))
+        .send()
+        .await;
+    assert_eq!(found.json["count"], 2, "{}", found.text());
+    assert_eq!(
+        (found.json["exact"].as_i64(), found.json["aliases"].as_i64()),
+        (Some(1), Some(1))
+    );
+    let matches: Vec<&str> = found.json["owners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["match"].as_str().unwrap())
+        .collect();
+    assert_eq!(matches, ["exact", "alias"], "exact ones first");
+    assert_eq!(found.json["owners"][0]["issue_key"], hers.as_str());
+    assert_eq!(found.json["owners"][1]["issue_key"], theirs.as_str());
+
+    let erased = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": ada }))
+        .send()
+        .await;
+    assert_eq!(erased.json["erased"], 1, "{}", erased.text());
+    assert_eq!(
+        (
+            erased.json["exact"].as_u64(),
+            erased.json["aliases"].as_u64()
+        ),
+        (Some(1), Some(0))
+    );
+    assert_eq!(erased.json["aliases_kept"], 1);
+    let show = |key: String| async move {
+        let res = app
+            .get(&format!("/api/v1/issues/{key}"))
+            .token(m)
+            .send()
+            .await;
+        res.json["description"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(show(hers.clone()).await, "mail [removed] please");
+    assert_eq!(show(theirs.clone()).await, format!("mail {other} please"));
+    // The audit entry has the counts of each, and no address.
+    let audit: Value = sqlx::query_scalar("SELECT data FROM audit_log WHERE action = 'pi.erase'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            audit["exact"].as_u64(),
+            audit["aliases"].as_u64(),
+            audit["aliases_kept"].as_i64()
+        ),
+        (Some(1), Some(0), Some(1))
+    );
+    assert!(!audit.to_string().contains("pi9r"), "{audit}");
+
+    // Asked for: the other one goes too.
+    let erased = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": ada, "include_aliases": true }))
+        .send()
+        .await;
+    assert_eq!(
+        (
+            erased.json["exact"].as_u64(),
+            erased.json["aliases"].as_u64()
+        ),
+        (Some(0), Some(1))
+    );
+    assert_eq!(show(theirs).await, "mail [removed] please");
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn saved_and_board_filters_with_an_address_literal_keep_working(pool: PgPool) {
     let fx = fixture(pool.clone()).await;
@@ -1395,13 +1586,24 @@ async fn addresses_in_odd_company_are_never_stored_in_plaintext(pool: PgPool) {
         .send()
         .await;
     assert_eq!(found.json["count"], 1, "{}", found.text());
-    let erased = app
+    assert_eq!(found.json["owners"][0]["match"], "alias");
+    // Left alone unless asked for: it may be another person's.
+    let kept = app
         .post("/api/v1/admin/pi/erase")
         .token(root)
         .json(json!({ "email": "glued.person@zz-miss.example" }))
         .send()
         .await;
+    assert_eq!(kept.json["erased"], 0, "{}", kept.text());
+    assert_eq!(kept.json["aliases_kept"], 1);
+    let erased = app
+        .post("/api/v1/admin/pi/erase")
+        .token(root)
+        .json(json!({ "email": "glued.person@zz-miss.example", "include_aliases": true }))
+        .send()
+        .await;
     assert_eq!(erased.json["erased"], 1);
+    assert_eq!(erased.json["aliases"], 1);
     let shown = app
         .get(&format!(
             "/api/v1/issues/{}",
@@ -1421,42 +1623,61 @@ async fn addresses_in_odd_company_are_never_stored_in_plaintext(pool: PgPool) {
 async fn glued_and_disguised_forms_are_found_searched_and_erased_by_their_address(pool: PgPool) {
     let fx = fixture(pool.clone()).await;
     let (app, m, root) = (&fx.app, &fx.t.member, &fx.root);
-    // (what was written, the address it holds)
+    // (what was written, the address it holds, whether it is that address or
+    // only reads as it)
     let cases = [
         (
             "Mail lower.pi8r@zz-miss.example.thanks soon",
             "lower.pi8r@zz-miss.example",
+            "alias",
         ),
         (
             "Mail upper.pi8r@zz-miss.example.THANKS soon",
             "upper.pi8r@zz-miss.example",
+            "alias",
         ),
         (
             "連絡先はjp.pi8r@zz-miss.exampleです。",
             "jp.pi8r@zz-miss.example",
+            "alias",
         ),
         (
             "请联系cn.pi8r@zz-miss.example谢谢",
             "cn.pi8r@zz-miss.example",
+            "alias",
+        ),
+        (
+            "请ch.pi8r@zz-miss.example",
+            "ch.pi8r@zz-miss.example",
+            "alias",
         ),
         (
             "\u{1f4e7}emoji.pi8r@zz-miss.example",
             "emoji.pi8r@zz-miss.example",
+            "exact",
+        ),
+        (
+            "1\u{fe0f}\u{20e3}key.pi8r@zz-miss.example",
+            "key.pi8r@zz-miss.example",
+            "exact",
         ),
         (
             "Mail zw.pi8r\u{200b}@zz-miss.example",
             "zw.pi8r@zz-miss.example",
+            "exact",
         ),
         (
             "Mail shy.pi8r@zz-miss.exam\u{ad}ple",
             "shy.pi8r@zz-miss.example",
+            "exact",
         ),
         (
             "Mail ad\u{200d}a.pi8r@zz-miss.example",
             "ada.pi8r@zz-miss.example",
+            "exact",
         ),
     ];
-    for (n, (text, address)) in cases.into_iter().enumerate() {
+    for (n, (text, address, kind)) in cases.into_iter().enumerate() {
         let issue = app
             .post("/api/v1/projects/PIT/issues")
             .token(m)
@@ -1487,13 +1708,32 @@ async fn glued_and_disguised_forms_are_found_searched_and_erased_by_their_addres
             .send()
             .await;
         assert_eq!(found.json["count"], 1, "{text:?}: {}", found.text());
+        assert_eq!(found.json["owners"][0]["match"], kind, "{text:?}");
+        // An alias is left alone unless asked for.
         let erased = app
             .post("/api/v1/admin/pi/erase")
             .token(root)
             .json(json!({ "email": address }))
             .send()
             .await;
-        assert_eq!(erased.json["erased"], 1, "{text:?}: {}", erased.text());
+        if kind == "alias" {
+            assert_eq!(erased.json["erased"], 0, "{text:?}: {}", erased.text());
+            assert_eq!(erased.json["aliases_kept"], 1, "{text:?}");
+        } else {
+            assert_eq!(erased.json["erased"], 1, "{text:?}: {}", erased.text());
+        }
+        let erased = app
+            .post("/api/v1/admin/pi/erase")
+            .token(root)
+            .json(json!({ "email": address, "include_aliases": true }))
+            .send()
+            .await;
+        assert_eq!(
+            erased.json["erased"],
+            u64::from(kind == "alias"),
+            "{text:?}: {}",
+            erased.text()
+        );
         let shown = app
             .get(&format!("/api/v1/issues/{key}"))
             .token(m)

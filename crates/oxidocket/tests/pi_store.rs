@@ -453,7 +453,10 @@ async fn a_row_read_with_its_values_opens_without_another_query(pool: PgPool) {
         &format!("write {ADA} or {BOB}"),
     )
     .await;
-    let sql = format!("SELECT {} ", pi::Known::select_sql("issues", "$1::uuid"));
+    let sql = format!(
+        "SELECT {} ",
+        pi::Known::select_sql("issues", "$1::uuid", &[])
+    );
     let pi_rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_one(&pool)
@@ -471,6 +474,37 @@ async fn a_row_read_with_its_values_opens_without_another_query(pool: PgPool) {
     batch.text(owner(Uuid::now_v7(), "description"), &mut other);
     batch.apply(&known);
     assert!(other.contains(pi::REMOVED));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_export_looks_up_the_values_of_a_row_only_when_its_text_holds_a_reference(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let mut conn = pool.acquire().await.unwrap();
+    let id = Uuid::now_v7();
+    let stored = tokenise(&mut conn, &app, &owner(id, "summary"), Mode::New, ADA).await;
+    // The row's texts as columns of a table called `issues`.
+    let lookup = |text: String, other: String| {
+        let pool = pool.clone();
+        async move {
+            let sql = format!(
+                "SELECT {} FROM (SELECT $1::uuid AS id, $2::text AS summary, $3::text AS description) issues",
+                pi::Known::select_sql("issues", "issues.id", &["summary", "description"])
+            );
+            let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .bind(text)
+                .bind(other)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            rows.as_array().unwrap().len()
+        }
+    };
+    // The values are there for the row, but its texts hold no reference: not read.
+    assert_eq!(lookup("plain".to_owned(), "text".to_owned()).await, 0);
+    // A reference in either column reads them.
+    assert_eq!(lookup(stored.clone(), "text".to_owned()).await, 1);
+    assert_eq!(lookup("plain".to_owned(), stored).await, 1);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

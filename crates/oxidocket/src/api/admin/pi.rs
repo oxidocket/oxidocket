@@ -26,12 +26,30 @@ pub struct PiRequest {
     pub email: String,
 }
 
+/// The address to erase.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PiEraseRequest {
+    /// One email address, in any case.
+    #[schema(example = "ada@example.com")]
+    pub email: String,
+    /// Also erase the values that only read as this address (an address with
+    /// a word glued to it: `ada@example.com.Thanks`). They may be another
+    /// person's: review them with `find` (`match: alias`) first. Default false.
+    #[serde(default)]
+    pub include_aliases: bool,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PiFound {
     /// The kind of value (`email`).
     pub kind: String,
-    /// How many places write it.
+    /// How many places write it (`exact` and `aliases`).
     pub count: i64,
+    /// How many of them are the address itself.
+    pub exact: i64,
+    /// How many only read as the address (see `owners[].match`).
+    pub aliases: i64,
     /// Where, at most the first 500 (never the text around it, and the value
     /// itself is not repeated).
     pub owners: Vec<Occurrence>,
@@ -43,6 +61,13 @@ pub struct PiErased {
     /// How many stored values were erased (0: there were none, or an earlier
     /// call already erased them).
     pub erased: u64,
+    /// Of those, the address itself.
+    pub exact: u64,
+    /// Of those, values that only read as the address (`include_aliases`).
+    pub aliases: u64,
+    /// Values that only read as the address and were left alone (find them,
+    /// then erase again with `include_aliases` if they are the same person).
+    pub aliases_kept: i64,
 }
 
 /// Where an email address is written in free text (summaries, descriptions,
@@ -62,8 +87,8 @@ async fn find(
     JsonBody(body): JsonBody<PiRequest>,
 ) -> ApiResult<Json<PiFound>> {
     let mut tx = state.db.begin().await?;
-    let (kind, count, owners) =
-        pi::admin::find(&mut tx, &state.config.secret_key, &body.email).await?;
+    let found = pi::admin::find(&mut tx, &state.config.secret_key, &body.email).await?;
+    let (kind, count) = (found.kind, found.exact + found.aliases);
     // Looking someone up is itself recorded (the count, never the address).
     audit::record(
         &mut *tx,
@@ -72,7 +97,7 @@ async fn find(
             "pi.find",
             "pi",
             &kind,
-            json!({ "kind": kind, "found": count }),
+            json!({ "kind": kind, "found": count, "exact": found.exact, "aliases": found.aliases }),
         ),
     )
     .await?;
@@ -80,7 +105,9 @@ async fn find(
     Ok(Json(PiFound {
         kind: kind.to_owned(),
         count,
-        owners,
+        exact: found.exact,
+        aliases: found.aliases,
+        owners: found.owners,
     }))
 }
 
@@ -90,7 +117,7 @@ async fn find(
 /// never the address.
 #[utoipa::path(
     post, path = "/admin/pi/erase", tag = "admin", operation_id = "erasePersonalInformation",
-    request_body = PiRequest,
+    request_body = PiEraseRequest,
     responses(
         (status = 200, body = PiErased),
         (status = 401, body = Problem), (status = 403, body = Problem), (status = 422, body = Problem),
@@ -100,10 +127,17 @@ async fn find(
 async fn erase(
     State(state): State<AppState>,
     admin: AdminUser,
-    JsonBody(body): JsonBody<PiRequest>,
+    JsonBody(body): JsonBody<PiEraseRequest>,
 ) -> ApiResult<Json<PiErased>> {
     let mut tx = state.db.begin().await?;
-    let (kind, erased) = pi::admin::erase(&mut tx, &state.config.secret_key, &body.email).await?;
+    let done = pi::admin::erase(
+        &mut tx,
+        &state.config.secret_key,
+        &body.email,
+        body.include_aliases,
+    )
+    .await?;
+    let (kind, erased) = (done.kind, done.exact + done.aliases);
     audit::record(
         &mut *tx,
         admin_entry(
@@ -111,7 +145,14 @@ async fn erase(
             "pi.erase",
             "pi",
             &kind,
-            json!({ "kind": kind, "erased": erased }),
+            json!({
+                "kind": kind,
+                "erased": erased,
+                "exact": done.exact,
+                "aliases": done.aliases,
+                "aliases_kept": done.aliases_kept,
+                "include_aliases": body.include_aliases,
+            }),
         ),
     )
     .await?;
@@ -119,6 +160,9 @@ async fn erase(
     Ok(Json(PiErased {
         kind: kind.to_owned(),
         erased,
+        exact: done.exact,
+        aliases: done.aliases,
+        aliases_kept: done.aliases_kept,
     }))
 }
 

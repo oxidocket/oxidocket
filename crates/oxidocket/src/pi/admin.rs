@@ -9,7 +9,6 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 
-use super::search::is_value;
 use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -35,33 +34,57 @@ pub struct Occurrence {
     pub project_key: Option<String>,
     /// Issue key, when the text belongs to an issue (its comments and history too).
     pub issue_key: Option<String>,
+    /// `exact`: the text holds this address. `alias`: the text holds an
+    /// address written with something glued to it (`ada@example.com.Thanks`,
+    /// `連絡先はada@example.com`) that reads as this one but may be another:
+    /// check before erasing it.
+    #[serde(rename = "match")]
+    #[sqlx(rename = "match_kind")]
+    pub match_kind: String,
 }
 
 /// The most places [`find`] lists (it still counts them all).
 pub const MAX_LISTED: i64 = 500;
 
+/// The values that are `$1` (a blind index): `exact` where the value is the
+/// address itself, `alias` where it is only known by it.
+const HITS: &str = "WITH hits AS (
+        SELECT v.id, 'exact' AS match_kind FROM pi_values v
+         WHERE v.value_bidx = $1 AND v.kind = $2
+        UNION ALL
+        SELECT v.id, 'alias' FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
+         WHERE a.alias_bidx = $1 AND v.value_bidx <> $1 AND v.kind = $2)";
+
+/// What [`find`] found.
+pub struct Found {
+    pub kind: &'static str,
+    /// Values that are the address.
+    pub exact: i64,
+    /// Values only known by it (see [`Occurrence::match_kind`]).
+    pub aliases: i64,
+    /// The first [`MAX_LISTED`] places, exact ones first.
+    pub owners: Vec<Occurrence>,
+}
+
 /// Every place `email` is written, for review before erasing: the kind
 /// found, how many places there are, and the first [`MAX_LISTED`] of them.
-pub async fn find(
-    conn: &mut PgConnection,
-    key: &SecretKey,
-    email: &str,
-) -> ApiResult<(&'static str, i64, Vec<Occurrence>)> {
+pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiResult<Found> {
     let (kind, bidx) = lookup(key, "email", email)?;
-    let matching = is_value("v.", "$1");
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
-                CASE WHEN x.id IS NULL THEN NULL ELSE p.key || '-' || x.number END AS issue_key
-           FROM pi_values v
+    let owners = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{HITS}
+         SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
+                CASE WHEN x.id IS NULL THEN NULL ELSE p.key || '-' || x.number END AS issue_key,
+                h.match_kind
+           FROM hits h
+           JOIN pi_values v ON v.id = h.id
            LEFT JOIN comments c ON v.owner_table = 'comments' AND c.id::text = v.owner_id
-           LEFT JOIN issue_history h ON v.owner_table = 'issue_history' AND h.id::text = v.owner_id
+           LEFT JOIN issue_history ih ON v.owner_table = 'issue_history' AND ih.id::text = v.owner_id
            LEFT JOIN issues x ON x.id = CASE v.owner_table
                     WHEN 'issues' THEN v.owner_id::uuid
                     WHEN 'comments' THEN c.issue_id
-                    WHEN 'issue_history' THEN h.issue_id END
+                    WHEN 'issue_history' THEN ih.issue_id END
            LEFT JOIN projects p ON p.id = COALESCE(v.project_id, x.project_id)
-          WHERE {matching} AND v.kind = $2
-          ORDER BY v.owner_table, v.owner_id, v.owner_column
+          ORDER BY (h.match_kind = 'alias'), v.owner_table, v.owner_id, v.owner_column
           LIMIT $3"
     )))
     .bind(&bidx)
@@ -69,33 +92,80 @@ pub async fn find(
     .bind(MAX_LISTED)
     .fetch_all(&mut *conn)
     .await?;
-    let matching = is_value("", "$1");
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM pi_values WHERE {matching} AND kind = $2"
+    let (exact, aliases): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{HITS}
+         SELECT count(*) FILTER (WHERE match_kind = 'exact'),
+                count(*) FILTER (WHERE match_kind = 'alias')
+           FROM hits"
     )))
     .bind(&bidx)
     .bind(kind)
     .fetch_one(&mut *conn)
     .await?;
-    Ok((kind, total, rows))
+    Ok(Found {
+        kind,
+        exact,
+        aliases,
+        owners,
+    })
 }
 
-/// Delete every stored occurrence of `email`. Returns the kind and how many
-/// values were deleted (0 when there are none: erasing twice is fine).
+/// What [`erase`] did.
+pub struct Erased {
+    pub kind: &'static str,
+    /// Values that are the address, deleted.
+    pub exact: u64,
+    /// Values only known by the address, deleted (only when asked for).
+    pub aliases: u64,
+    /// Values only known by the address, left alone (see [`find`]).
+    pub aliases_kept: i64,
+}
+
+/// Delete every stored value that is `email`, and with `include_aliases` the
+/// values that are only known by it (an address with a word glued to it: it
+/// may be a different person's, so they are left unless asked for). Erasing
+/// twice is fine.
 pub async fn erase(
     conn: &mut PgConnection,
     key: &SecretKey,
     email: &str,
-) -> ApiResult<(&'static str, u64)> {
+    include_aliases: bool,
+) -> ApiResult<Erased> {
     let (kind, bidx) = lookup(key, "email", email)?;
-    let matching = is_value("", "$1");
-    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM pi_values WHERE {matching} AND kind = $2"
-    )))
-    .bind(bidx)
-    .bind(kind)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    Ok((kind, deleted))
+    let exact = sqlx::query("DELETE FROM pi_values WHERE value_bidx = $1 AND kind = $2")
+        .bind(&bidx)
+        .bind(kind)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    // What is left that is only known by the address (the exact values and
+    // their alias rows are gone).
+    let (aliases, aliases_kept) = if include_aliases {
+        let deleted = sqlx::query(
+            "DELETE FROM pi_values WHERE kind = $2
+                AND id IN (SELECT value_id FROM pi_value_aliases WHERE alias_bidx = $1)",
+        )
+        .bind(&bidx)
+        .bind(kind)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        (deleted, 0)
+    } else {
+        let kept = sqlx::query_scalar(
+            "SELECT count(*) FROM pi_value_aliases a JOIN pi_values v ON v.id = a.value_id
+              WHERE a.alias_bidx = $1 AND v.kind = $2",
+        )
+        .bind(&bidx)
+        .bind(kind)
+        .fetch_one(&mut *conn)
+        .await?;
+        (0, kept)
+    };
+    Ok(Erased {
+        kind,
+        exact,
+        aliases,
+        aliases_kept,
+    })
 }
