@@ -13,6 +13,7 @@
 mod audit;
 mod audit_text;
 mod jobs;
+mod pi;
 mod sessions;
 mod settings;
 mod system;
@@ -96,4 +97,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(jobs::router())
         .merge(system::router())
         .merge(sessions::router())
+        .merge(pi::router())
 }

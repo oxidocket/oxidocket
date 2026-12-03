@@ -42,16 +42,17 @@ fn signup_app(pool: PgPool) -> TestApp {
 }
 
 /// Every cell of every column that can hold text that contains `needle`
-/// (any case; as text, jsonb or raw bytes), as `table.column`, except columns
-/// classified as free text: those wait for the PI tokenisation item.
+/// (any case; as text, jsonb or raw bytes), as `table.column`, except tokenised
+/// free text: a username in an `@mention` stays text there (`tests/pi_tokens.rs`
+/// scans those columns for email addresses).
 async fn plaintext_hits(pool: &PgPool, needle: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for (table, column, kind) in schema_columns(pool).await {
-        // Free text waits for tokenisation, but what is structured in it (the
-        // people in issue history) must not hold a name.
+        // What is structured in free text (the people in issue history) must
+        // not hold a name.
         let structured = match (pii::class_of(&table, &column), table.as_str()) {
-            (Some(Class::FreeTextPending), "issue_history") => " AND field = 'assignee'",
-            (Some(Class::FreeTextPending), _) => continue,
+            (Some(Class::Tokenised), "issue_history") => " AND field = 'assignee'",
+            (Some(Class::Tokenised), _) => continue,
             _ => "",
         };
         let sql = if kind == "bytea" {
@@ -738,7 +739,7 @@ async fn an_assignee_ordered_search_neither_repeats_nor_skips_when_people_come_a
 fn only_the_known_free_text_columns_are_exempt_from_the_scan() {
     let free: BTreeSet<String> = pii::COLUMNS
         .iter()
-        .filter(|(_, _, class)| *class == Class::FreeTextPending)
+        .filter(|(_, _, class)| *class == Class::Tokenised)
         .map(|(t, c, _)| format!("{t}.{c}"))
         .collect();
     let expected: BTreeSet<String> = [
@@ -748,11 +749,7 @@ fn only_the_known_free_text_columns_are_exempt_from_the_scan() {
         "issue_history.new_value",
         "issue_history.old_value",
         "issues.description",
-        "issues.labels",
         "issues.summary",
-        "jobs.last_error",
-        "portability_archives.failure",
-        "portability_archives.filename",
         "projects.description",
         "saved_filters.description",
         "saved_filters.name",
