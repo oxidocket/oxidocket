@@ -168,6 +168,28 @@ these items as issues and delete this file.
     - The auditor grant gives read-only access and nothing else.
     - The credential kind and key name are correct for UI, REST, MCP and system actions.
 
+## Projects
+
+- [ ] **Service desk projects with customer accounts**
+  - Off by default. Only the site operator can turn the feature on for the site (instance setting, audited). While it is off, no project can be made a service desk and no customer account can be created.
+  - **Customer accounts** are a separate kind of account, not a project role:
+    - they do not count against the site's account users (any user limit or licensed count, once one exists), and reports of user counts list them separately;
+    - they can only reach service desk projects they belong to: never ordinary projects, boards, OQL over other projects, the user directory, @mention autocomplete or admin pages;
+    - they can sign up or be invited per service desk (decide whether self-sign-up is a project setting), and can sign in like a user (password or SSO);
+    - their email addresses and names fall under the highest-priority PII encryption rule, like any user's.
+  - **Per-project visibility setting** for customers:
+    - *own tickets*: a customer sees only the tickets they filed or have been CC'd on;
+    - *shared*: a customer sees all of the project's tickets (e.g. one customer organisation per project). Decide whether an organisation-level middle ground is wanted.
+  - **CC:** the reporter or an agent can CC other customers (and decide whether arbitrary email addresses, which would then be invited or tokenised into `pi_values`). CC grants visibility under *own tickets*; removing a CC revokes it. Decide how CC relates to the existing watchers (`work::watchers`).
+  - **What customers see on a ticket:** the summary, description, public comments and a simplified status. Internal comments, history, fields marked internal, assignee details and other customers' identities beyond CCs stay hidden. Agents (project members) see everything and choose public or internal per comment.
+  - **Enforcement in one place:** extend `project_role_of` (or a sibling SQL function) so every visibility query, search, export, event stream, notification and MCP/REST path applies the customer rule. A customer must never learn that a hidden ticket exists (404, not 403; counts and search results exclude it).
+  - **Tests:**
+    - With the operator setting off, customer creation and service desk projects are refused.
+    - Customers are excluded from the user count.
+    - Under *own tickets*, a customer sees exactly their filed and CC'd tickets across issue reads, lists, search, OQL, the activity feed, live events, notifications and exports.
+    - Internal comments and fields never reach a customer.
+    - Losing a CC or a membership revokes access immediately, including open event streams.
+
 ## Platform
 
 - [ ] **Multi-tenant support on a wildcard domain**
