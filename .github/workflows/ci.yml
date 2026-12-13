@@ -103,9 +103,12 @@ jobs:
             --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
       - name: Smoke test (read-only, no capabilities, arbitrary UID)
         run: |
+          # A throwaway key: the server refuses to start without one.
+          OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"
+          export OXIDOCKET_SECRET_KEY
           podman run -d --name oxidocket --network host --read-only --cap-drop=ALL \
             --security-opt no-new-privileges --user 54321:54321 \
-            -e OXIDOCKET_DATABASE_URL="$DATABASE_URL" oxidocket:ci
+            -e OXIDOCKET_DATABASE_URL="$DATABASE_URL" -e OXIDOCKET_SECRET_KEY oxidocket:ci
           for _ in $(seq 1 60); do curl -fsS localhost:8080/readyz && break; sleep 1; done
           curl -fsS localhost:8080/healthz
           curl -fsS localhost:8080/readyz

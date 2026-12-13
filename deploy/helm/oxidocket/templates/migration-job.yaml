@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
-
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 {{- if eq (include "oxidocket.migrationsMode" .) "job" }}
 # Schema migrations run once per install/upgrade, before new pods roll out.
 # Migrations must therefore stay compatible with the previous release's pods

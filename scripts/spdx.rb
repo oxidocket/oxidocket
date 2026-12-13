@@ -20,13 +20,14 @@ module Spdx
   STYLES = [
     [/\.(rs|js)\z/, ->(id) { "// #{id}" }, nil],
     [/\.rb\z/, HASH, /\A#!/],
+    # Helm templates (any extension): trimmed so the comment renders nothing
+    # into manifests or install notes. Before YAML, which they also match.
+    [%r{(\.tpl|/templates/[^/]+)\z}, ->(id) { "{{/* #{id} */ -}}" }, nil],
     [/\.(ya?ml|toml)\z/, HASH, nil],
     [%r{(\A|/)Containerfile\z}, HASH, nil],
     [/\.css\z/, ->(id) { "/* #{id} */" }, nil],
     [/\.svelte\z/, ->(id) { "<!-- #{id} -->" }, nil],
     [/\.html\z/, ->(id) { "<!-- #{id} -->" }, /\A<!doctype/i],
-    # Trimmed so the comment renders nothing into manifests or install notes.
-    [%r{(\.tpl|/templates/NOTES\.txt)\z}, ->(id) { "{{/* #{id} */ -}}" }, nil],
   ].freeze
 
   module_function

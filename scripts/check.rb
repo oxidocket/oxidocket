@@ -25,6 +25,8 @@ steps << ["ui install", "npm ci --prefix ui --no-audit --no-fund"] if stale
   steps << ["ui tests", "npm test --prefix ui -- --passWithNoTests"]
   steps << ["ui build", "npm run build --prefix ui"]
   steps << ["age gate", "ruby scripts/age_gate.rb"]
+  # CI always runs it; locally only where helm is installed.
+  steps << ["chart", "ruby deploy/scripts/chart.rb check"] if system("command -v helm >/dev/null")
 end
 
 failed = steps.reject do |name, cmd|

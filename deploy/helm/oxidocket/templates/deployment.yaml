@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
-
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 {{- $secret := include "oxidocket.secretName" . -}}
 {{- $keys := .Values.secrets.keys -}}
 {{- if le (int .Values.terminationGracePeriodSeconds) (int .Values.preStopSleepSeconds) }}
