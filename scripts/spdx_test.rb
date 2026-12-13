@@ -53,6 +53,11 @@ class SpdxTest < Minitest::Test
                  Spdx.with_header("chart/templates/_helpers.tpl", "{{- define \"x\" -}}\n")
   end
 
+  def test_helm_yaml_templates_get_a_template_comment_not_a_yaml_comment
+    assert_equal "{{/* #{ID} */ -}}\n{{- if .Values.x }}\n",
+                 Spdx.with_header("chart/templates/pdb.yaml", "{{- if .Values.x }}\n")
+  end
+
   def test_no_extra_blank_line_when_the_file_already_starts_with_one
     assert_equal "// #{ID}\n\nfn main() {}\n", Spdx.with_header("a.rs", "\nfn main() {}\n")
   end

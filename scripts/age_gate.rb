@@ -24,15 +24,23 @@ CUTOFF = NOW - (MIN_AGE_DAYS * 86_400)
 USER_AGENT = "oxidocket-age-gate (+https://github.com/oxidocket)"
 CACHE_PATH = File.join(ROOT, "target", "age-gate-cache.json")
 
-# Minimal HTTP JSON fetcher with an on-disk cache (publish dates are immutable).
+# Minimal HTTP JSON fetcher with an on-disk cache. Publish dates never change,
+# but a package's document gains new versions: a cached document is reused
+# only while it has what the block asks for, otherwise it is fetched again.
 class Registry
-  def initialize
-    @cache = File.exist?(CACHE_PATH) ? JSON.parse(File.read(CACHE_PATH)) : {}
+  def initialize(path = CACHE_PATH)
+    @path = path
+    @cache = File.exist?(path) ? JSON.parse(File.read(path)) : {}
   end
 
-  def get_json(url)
-    return @cache[url] if @cache.key?(url)
+  def get_json(url, &has)
+    cached = @cache[url]
+    return cached if cached && (has.nil? || has.call(cached))
 
+    @cache[url] = fetch(url)
+  end
+
+  def fetch(url)
     uri = URI(url)
     res = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 15, read_timeout: 30) do |http|
       req = Net::HTTP::Get.new(uri)
@@ -43,12 +51,12 @@ class Registry
     raise "GET #{url} -> #{res.code}" unless res.is_a?(Net::HTTPSuccess)
 
     sleep 0.05 # be polite to crates.io
-    @cache[url] = JSON.parse(res.body)
+    JSON.parse(res.body)
   end
 
   def save
-    FileUtils.mkdir_p(File.dirname(CACHE_PATH))
-    File.write(CACHE_PATH, JSON.generate(@cache))
+    FileUtils.mkdir_p(File.dirname(@path))
+    File.write(@path, JSON.generate(@cache))
   end
 end
 
@@ -67,8 +75,10 @@ def cargo_packages
   end
 end
 
-def crate_versions(reg, name)
-  reg.get_json("https://crates.io/api/v1/crates/#{name}/versions")["versions"]
+def crate_versions(reg, name, version)
+  reg.get_json("https://crates.io/api/v1/crates/#{name}/versions") do |doc|
+    doc["versions"].any? { |v| v["num"] == version }
+  end["versions"]
 end
 
 # Cargo's caret semantics: 1.x.y ~ 1.*, 0.x.y ~ 0.x.*, 0.0.z ~ 0.0.z
@@ -83,7 +93,7 @@ end
 
 def check_cargo(reg)
   cargo_packages.filter_map do |name, version|
-    versions = crate_versions(reg, name)
+    versions = crate_versions(reg, name, version)
     info = versions.find { |v| v["num"] == version } or raise "crate #{name}@#{version} not found"
     published = Time.parse(info["created_at"])
     next if published <= CUTOFF
@@ -108,7 +118,7 @@ def check_npm(reg)
       next if path.empty? || meta["link"] || !meta["version"]
 
       name = meta["name"] || path.split("node_modules/").last
-      doc = reg.get_json("https://registry.npmjs.org/#{name.sub('/', '%2F')}")
+      doc = reg.get_json("https://registry.npmjs.org/#{name.sub('/', '%2F')}") { |d| d.dig("time", meta["version"]) }
       stamp = doc.dig("time", meta["version"]) or raise "npm #{name}@#{meta['version']} has no publish time"
       published = Time.parse(stamp)
       next if published <= CUTOFF
@@ -126,24 +136,26 @@ def fix_cargo(violations)
   end
 end
 
-reg = Registry.new
-fix = ARGV.include?("--fix")
-violations = []
-begin
-  violations = check_cargo(reg) + check_npm(reg)
-ensure
-  reg.save
-end
+if $PROGRAM_NAME == __FILE__
+  reg = Registry.new
+  fix = ARGV.include?("--fix")
+  violations = []
+  begin
+    violations = check_cargo(reg) + check_npm(reg)
+  ensure
+    reg.save
+  end
 
-puts "Age gate: cutoff #{CUTOFF.utc.iso8601} (#{MIN_AGE_DAYS} days)"
-if violations.empty?
-  puts "OK: #{cargo_packages.size} crates and all npm packages are old enough."
-  exit 0
-end
+  puts "Age gate: cutoff #{CUTOFF.utc.iso8601} (#{MIN_AGE_DAYS} days)"
+  if violations.empty?
+    puts "OK: #{cargo_packages.size} crates and all npm packages are old enough."
+    exit 0
+  end
 
-violations.each do |v|
-  hint = v.suggestion ? " -> try #{v.suggestion}" : ""
-  puts "TOO NEW: #{v.ecosystem} #{v.name}@#{v.version} published #{v.published.utc.iso8601}#{hint}"
+  violations.each do |v|
+    hint = v.suggestion ? " -> try #{v.suggestion}" : ""
+    puts "TOO NEW: #{v.ecosystem} #{v.name}@#{v.version} published #{v.published.utc.iso8601}#{hint}"
+  end
+  fix_cargo(violations) if fix
+  exit 1
 end
-fix_cargo(violations) if fix
-exit 1

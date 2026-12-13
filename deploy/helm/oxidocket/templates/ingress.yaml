@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
-
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 {{- if .Values.ingress.enabled }}
 {{- if not .Values.ingress.hosts }}
 {{- fail "ingress.enabled=true needs at least one entry in ingress.hosts" }}

@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
-
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy -}}
 # OxiDocket pods (server and migration Job).
