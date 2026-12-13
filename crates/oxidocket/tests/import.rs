@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Domain-level import primitives recreate issues, comments and history losslessly.
 
 mod common;

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The board's toolbar: quick filters (in the URL, so a filtered board can
   // be shared), the selection, and card density.

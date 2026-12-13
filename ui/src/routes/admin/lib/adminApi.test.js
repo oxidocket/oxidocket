@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { conflictOf, fetchSettings, hasPath, saveSettings, setMaintenance, fetchPage } from './adminApi.js';
 

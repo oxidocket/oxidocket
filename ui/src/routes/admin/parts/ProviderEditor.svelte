@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Create or edit a sign-in provider. Secrets are write-only: the form shows
   // whether one is stored and lets you replace or clear it, never its value.

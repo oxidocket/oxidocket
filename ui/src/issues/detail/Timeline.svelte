@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // One timeline of comments and field changes, oldest first, with the
   // comment box at the end (members and admins can comment). Comments are Markdown; authors edit and delete

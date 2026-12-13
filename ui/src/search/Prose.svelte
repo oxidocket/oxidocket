@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A server message about OQL, with its `code` shown as code.
   import { prose } from '../lib/oql/prose.js';

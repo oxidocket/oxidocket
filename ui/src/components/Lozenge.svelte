@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Status lozenge. `category` maps the three workflow status categories onto
   // tones so every team renders statuses the same way.

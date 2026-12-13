@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Coloured segments for the editor's backdrop: tokens split wherever a
 // marked range (an error span, a warning, the caret) starts or ends.
 // Positions are UTF-16 indices. Rendered as text nodes, never HTML.

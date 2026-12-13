@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Global quick search for the command palette: issues (exact key first,
 //! then text matches ranked by where and how well they match) and projects.
 //!

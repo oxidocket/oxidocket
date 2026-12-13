@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Delete a status or issue type, moving its issues to a replacement.
   import Dialog from '../../components/Dialog.svelte';

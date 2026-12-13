@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Project membership. A project always keeps at least one admin member.
 
 use chrono::{DateTime, Utc};

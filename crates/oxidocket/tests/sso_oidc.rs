@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OIDC login end to end against an in-process mock identity provider
 //! (discovery, JWKS, token endpoint, RS256 ID tokens). The mock accepts an
 //! authorization code any number of times, like a lax IdP would, so the test

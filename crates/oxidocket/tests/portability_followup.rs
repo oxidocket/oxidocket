@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability follow-ups: text references follow renamed people and
 //! projects (code left alone), and plans warn about OQL that names
 //! projects outside the archive.

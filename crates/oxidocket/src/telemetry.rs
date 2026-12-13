@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 /// Structured logs to stdout (JSON in containers). Filter with `RUST_LOG`.

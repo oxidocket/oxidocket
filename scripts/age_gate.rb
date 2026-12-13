@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+# SPDX-License-Identifier: MPL-2.0
 # frozen_string_literal: true
 
 # Dependency age gate: every crate in Cargo.lock and every package in the UI's

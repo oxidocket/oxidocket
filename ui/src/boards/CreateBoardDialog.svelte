@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Create a board (project admins): Kanban for continuous flow, Scrum for
   // sprints. Columns start as one per workflow status; edit them in the

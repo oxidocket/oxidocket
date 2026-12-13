@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Background jobs console: list, inspect, retry, cancel, and queue stats.
 
 use std::collections::{BTreeMap, HashMap};

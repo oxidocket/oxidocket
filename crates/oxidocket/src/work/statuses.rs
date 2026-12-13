@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Workflows: ordered statuses per project (each in a category) and the
 //! allowed transitions between them. Unrestricted workflows allow any → any.
 

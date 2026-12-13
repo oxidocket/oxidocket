@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A background job's progress: a bar (indeterminate while queued or at
   // 0%), and where it is in words, announced politely.

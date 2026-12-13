@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Personal values sealed inside a JSON document (an audit payload, a job
 //! result): `{"sealed": "<base64>"}` in place of the text.
 //!

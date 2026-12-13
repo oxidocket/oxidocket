@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Administrators link and unlink a user's external (SSO) identity: the
 //! manual path behind "ask an administrator to link it" when a first SSO
 //! login collides with an existing account's e-mail address.

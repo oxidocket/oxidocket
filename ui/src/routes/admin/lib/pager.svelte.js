@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Cursor paging for the console lists (users, audit, jobs, sessions).
 //   const pager = createPager((cursor, signal) => fetchPage('/admin/jobs', params, { cursor, signal }));
 //   pager.reset()    // first page; aborts anything in flight

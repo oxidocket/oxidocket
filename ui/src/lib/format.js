@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Small presentation helpers shared across screens.
 
 /** First letters of the first and last words. Letters only, so names full of markup or emoji stay clean. */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Boards: configuration, the board view, card moves and reordering.
 
 use axum::{

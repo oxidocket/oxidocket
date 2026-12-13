@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Cluster-safe brute-force limiter backed by the `login_attempts` table.
 //!
 //! **Keys.** Attempts are keyed by account (`user:<uuid>`) whenever the

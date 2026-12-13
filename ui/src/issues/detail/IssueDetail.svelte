@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // One issue, everything about it, editable in place. Used as the side
   // panel over the project list and as the full page at /issues/KEY-123

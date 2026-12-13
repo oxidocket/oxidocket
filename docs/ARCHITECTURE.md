@@ -64,7 +64,7 @@ crates/oxidocket/
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
 deploy/                  Containerfile, Kubernetes manifests / Helm chart
-scripts/                 check.rb (quality gate), age_gate.rb
+scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb
 docs/                    this file, API and admin guides
 ```
 
@@ -206,9 +206,14 @@ parallel checkouts sharing one Postgres collide. Use a private, per-checkout
 container: `ruby scripts/test_db.rb up && eval "$(ruby scripts/test_db.rb env)"`
 (`down` removes it).
 
-**Quality gate**: `ruby scripts/check.rb` runs fmt, clippy `-D warnings`
-(pedantic), Rust tests, UI tests and build, and the dependency age gate. It
-must pass before every commit.
+**License headers**: every source file starts with a comment carrying
+`SPDX-License-Identifier: MPL-2.0` (after a shebang or doctype; Helm templates
+use a trimmed template comment). Migrations are exempt, since they are never
+edited once merged. `ruby scripts/spdx.rb --fix` adds missing headers.
+
+**Quality gate**: `ruby scripts/check.rb` checks license headers, runs fmt,
+clippy `-D warnings` (pedantic), Rust tests, UI tests and build, and the
+dependency age gate. It must pass before every commit.
 
 
 ## Personal information in free text (data protection impact)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Label chips on a card show in one row; the ones that don't fit wrap out of
 // sight and a "+N" chip says how many.
 

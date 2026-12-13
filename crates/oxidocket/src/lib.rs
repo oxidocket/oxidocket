@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OxiDocket: open-source, API-first project management.
 //!
 //! See `docs/ARCHITECTURE.md` for the big picture.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Sprints of scrum boards: `future → active → closed`, scope (which issues
 //! are in a sprint), completion with carry-over, the backlog, and the
 //! `currentSprint()` hook for search.

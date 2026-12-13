@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Shell UI state. Sidebar collapse is a per-device convenience, so it lives
 // in localStorage rather than server preferences.
 const KEY = 'oxidocket.sidebar';

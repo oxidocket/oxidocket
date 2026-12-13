@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Single sign-on failures come back as `/login?sso_error=<code>` (the server
 // never puts details in the URL; they are in its log). Map each code to a
 // sentence a person can act on, and take the parameter out of the address

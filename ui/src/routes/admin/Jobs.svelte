@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Background jobs: queue health, a filterable list that refreshes itself,
   // and retry/cancel where the job's state allows it.

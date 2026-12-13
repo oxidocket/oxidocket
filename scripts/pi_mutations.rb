@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+# SPDX-License-Identifier: MPL-2.0
 # frozen_string_literal: true
 
 # Mutation testing of the free-text tokenisation (`crate::pi`): break one

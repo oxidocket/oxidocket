@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { applyState, checkedKey, countRows, decisions, emailWarnings, freshChoices, sniffMismatch, idsText, plainMessage, plainText, uploadErrorText, groupErrors, groupWarnings, locate, optionsFor, resultRows, settingsRows, userSummary } from './plan.js';
 

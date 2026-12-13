@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The single registry of user actions. The command palette lists them, the
 // keymap binds those with `keys`, and the `?` overlay documents them.
 import { navigate } from './nav.svelte.js';

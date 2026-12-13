@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `crate::pi` against a database: tokenising and interpolating round trip
 //! byte for byte, references cannot be forged or moved, owners own their
 //! values and editing reuses them, concurrent edits leave nothing behind.

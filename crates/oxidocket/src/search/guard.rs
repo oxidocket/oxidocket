@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Protecting the server, and other users' data, from searches.
 //!
 //! **Load** (all limits are *per pod*; with N pods multiply by N):

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Quick filters narrow what a board shows without changing the board: text,
 // people (`me`, `none` for unassigned, or user ids), types, priorities and
 // labels. They live in the URL (`?q=&who=&type=&prio=&label=`), so a

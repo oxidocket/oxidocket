@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Background job status (imports, exports, syncs): poll for progress.
 
 use axum::{

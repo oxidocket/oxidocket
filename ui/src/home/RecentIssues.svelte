@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Issues you opened recently, on any device (kept on the server; see
   // GET /search/recent). Issues you lost access to drop out on their own.

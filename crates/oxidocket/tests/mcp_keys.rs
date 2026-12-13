@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! MCP grants on API keys: how they are created and listed, and that a key made
 //! for `/mcp` has no REST access (and the other way round).
 #![allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::match_same_arms)]

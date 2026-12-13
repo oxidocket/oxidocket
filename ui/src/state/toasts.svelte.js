@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Toast notifications. `toast.success('Token created')`, optionally with an
 // action: `toast.info('Project archived', { action: { label: 'Undo', run } })`.
 //

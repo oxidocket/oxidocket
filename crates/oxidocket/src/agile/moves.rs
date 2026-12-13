@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Card moves (status + rank + optional lane in one transaction and one
 //! event) and multi-card reordering.
 

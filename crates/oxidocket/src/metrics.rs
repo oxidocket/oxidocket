@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Prometheus metrics, exposed in the `OpenMetrics` text format.
 //!
 //! `/metrics` is served by its **own listener** (`OXIDOCKET_METRICS_LISTEN`),

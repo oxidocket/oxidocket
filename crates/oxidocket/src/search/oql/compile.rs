@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Compile a parsed query into a SQL predicate over the search aliases (see
 //! [`super::fields`]) plus an ordered list of sort keys.
 //!

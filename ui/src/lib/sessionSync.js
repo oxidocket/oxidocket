@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Tabs of one browser share the session cookie: signing in or out in one tab
 // changes who every other tab acts as. Tabs announce sign-in and sign-out to
 // each other (BroadcastChannel, or `storage` events where that is missing),

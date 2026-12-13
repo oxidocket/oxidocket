@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Local authentication: login, logout and optional self-registration, plus
 //! the pieces every login flow shares (SSO included): [`ClientInfo`],
 //! [`require_csrf`], the Postgres-backed [`limiter`] and [`finish_login`].

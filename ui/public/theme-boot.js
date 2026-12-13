@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Runs synchronously before first paint (the CSP forbids inline scripts) so the
 // cached theme is applied with no flash. Mirrors src/lib/theme.js; the unit
 // tests assert both agree.

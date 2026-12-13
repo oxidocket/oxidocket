@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The signed-in user and their preferences.
 import { api, ApiError, onBeforeWrite, onIdentityChanged, onUnauthorized, setDisplayedUser } from '../lib/api.js';
 import { setDraftOwner } from '../lib/drafts.js';

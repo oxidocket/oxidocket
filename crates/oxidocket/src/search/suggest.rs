@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Autocomplete with values from the database. Values only ever come from
 //! projects the caller can see (users are listed to every signed-in user,
 //! as `GET /users` does).

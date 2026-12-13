@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Fuzzy matching for the command palette. A query matches when its characters
 // appear in order in the text. Among all alignments we pick the best one with a
 // small dynamic program, rewarding word starts and contiguous runs and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Apply an import: one transaction, all or nothing. The plan is recomputed
 //! inside the transaction (the instance may have changed since the dry run)
 //! and the import refuses to run while it has errors. The archive is read

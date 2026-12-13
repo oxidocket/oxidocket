@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Moves and soft WIP limits. Every move offers Undo (a quiet toast, or `z`).
 // A move past a column's limit succeeds, and the server returns a structured
 // `wip_warning`: the toast says so once per column per browser session;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it, vi } from 'vitest';
 import { forgetExports, jobView, recallExport, rememberExport, watchJob } from './jobs.js';
 

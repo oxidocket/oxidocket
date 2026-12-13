@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared helpers for the personal-information tests (`pi_tokens.rs`,
 //! `pi_surfaces.rs`): the distinctive addresses, the raw database scan and a
 //! project with an issue that mentions an address everywhere.

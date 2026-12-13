@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! In-flight browser logins (OIDC and SAML) without server-side state.
 //!
 //! Starting a login is anonymous, so it must not create database rows (an

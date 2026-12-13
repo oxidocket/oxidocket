@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Audit log browser (`GET /admin/audit`) and compliance export
 //! (`GET /admin/audit/export`, NDJSON or CSV, streamed), sharing one filter.
 

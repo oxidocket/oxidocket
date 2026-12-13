@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Finding users by reference: the one resolver behind the MCP `find_users`
 //! tool and the assignee (and other user) fields an agent fills in with a
 //! name instead of an id.

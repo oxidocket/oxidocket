@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Dev-only mock of the wave-1 API contracts (CONTRACTS.md), so the UI can be
 // built and demoed before the identity, SSO and work APIs land. Loaded only
 // when `import.meta.env.DEV && VITE_MOCK === '1'` (see main.js).

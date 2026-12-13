@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! LDAP authentication: bind as a service account, search for the user,
 //! then bind as the user with the supplied password.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { crumbsFor, documentTitle, titlePlan, titleSettled } from './crumbs.js';
 

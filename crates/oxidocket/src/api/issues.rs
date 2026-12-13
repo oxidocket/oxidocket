@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issues: list/filter, create, read, update, bulk update, rank, delete and
 //! the activity feed.
 

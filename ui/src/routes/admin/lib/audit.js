@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Audit log filters and exports.
 import { BASE } from '../../../lib/api.js';
 import { apiParams } from './filters.js';

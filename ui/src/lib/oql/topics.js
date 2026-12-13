@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Which projects the search page follows live. The event stream takes at
 // most 100 topics for the whole tab (shared with every other screen), so
 // search follows at most `max`: the projects of the results first (their

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability, round 2: precise dry runs, explained and permanent failures,
 //! safe user matching, multi-project exports, id remapping on copies,
 //! privilege review, trailing data, and Jira edge cases.

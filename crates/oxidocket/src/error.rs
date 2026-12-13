@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! One error type for the whole API, rendered as RFC 9457 `application/problem+json`.
 //!
 //! Handlers return `ApiResult<T>`; anything unexpected becomes a 500 whose

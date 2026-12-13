@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Rewriting references inside imported Markdown: `@username` mentions of
 //! people who arrive under another username, and `KEY-12` issue keys of
 //! projects imported under a new key.

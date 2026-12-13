@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issues: the single write path for creating, changing, ranking and deleting
 //! issues. Every change records history and publishes realtime events.
 

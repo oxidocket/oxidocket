@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Authorization: what the caller may do in a project.
 //!
 //! Roles are ordered `Viewer < Member < Admin`. System administrators act as

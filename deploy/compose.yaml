@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket for local evaluation and development: PostgreSQL + OxiDocket
 # (+ optional Redis). Works with `podman compose` and `docker compose`.
 #

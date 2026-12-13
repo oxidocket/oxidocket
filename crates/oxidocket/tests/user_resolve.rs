@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The shared user resolver (`users::resolve`): references to exactly one active
 //! user, and fuzzy search, with the email rules of the directory.
 #![allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::match_same_arms)]

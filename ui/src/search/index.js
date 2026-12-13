@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // What search offers other screens.
 //
 // OqlEditor is a drop-in for a <Textarea> holding OQL (syntax colours,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Archive storage in Postgres: one `portability_archives` row plus 1 MiB
 //! `bytea` chunks, so any pod can serve or import any archive. Archives are
 //! written and read chunk by chunk; nothing holds a whole archive in memory.

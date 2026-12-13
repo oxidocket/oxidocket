@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Agile HTTP API: boards, card moves, sprints, backlog and reports.
 //!
 //! Roles: viewers read everything; members move and rank cards and manage

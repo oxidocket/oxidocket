@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Data portability: export projects or the whole instance, and import
 //! OxiDocket archives or Jira exports (dry run first, then apply as a job).
 //! See `docs/data-ownership.md` for the user story and

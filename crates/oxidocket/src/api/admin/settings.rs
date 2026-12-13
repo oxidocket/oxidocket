@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `GET/PATCH /admin/settings` and the public `GET /instance`.
 
 use axum::{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Lock-out guards for identity linking, provider changes and the local
 //! login switch, plus the per-user sign-in summary admins see.
 //!

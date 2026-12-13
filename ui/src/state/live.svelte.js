@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The app's realtime connection (see lib/live.js). Any screen, the boards
 // included, follows topics with:
 //

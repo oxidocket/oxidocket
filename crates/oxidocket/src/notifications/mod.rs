@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! In-app notifications.
 //!
 //! **Producing.** Issue writes call [`queue`] (through [`issue_created`],

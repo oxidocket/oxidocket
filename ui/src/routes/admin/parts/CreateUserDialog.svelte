@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Create an account. Leave the password to the server and it generates a
   // strong one, shown here once.

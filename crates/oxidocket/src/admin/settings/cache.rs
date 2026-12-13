@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Per-pod runtime state: the settings cache, the pod's start time, and what
 //! the doctor has learned about incoming requests.
 

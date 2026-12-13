@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.

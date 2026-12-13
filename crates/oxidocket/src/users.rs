@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared user model: the public `User` and compact `UserRef` shapes, lookups,
 //! validation, and the create/update primitives the identity API (and SSO
 //! provisioning) build on.

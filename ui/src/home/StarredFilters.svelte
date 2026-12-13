@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Your starred filters with how many issues each matches now. Counting
   // runs the query (not the filter endpoint, so Home doesn't inflate its run

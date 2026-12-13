@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // "1,234 issues", "10,000+ issues": the total a search reported (see
 // `total` in docs/oql.md), else what is loaded so far.
 

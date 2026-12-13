@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The single gateway from the UI to the server. The UI talks ONLY to the
 // documented /api/v1 endpoints: anything the UI can do, an API client can do.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The public HTTP API. **Every** feature is reachable here; the web UI uses
 //! nothing else. All `/api/v1` routes are registered with `utoipa_axum::routes!`,
 //! which puts them in the OpenAPI document automatically (served at

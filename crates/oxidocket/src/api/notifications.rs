@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Your notifications inbox, its settings, and who can be `@mentioned` in a
 //! project. Live updates arrive on your `user:<id>` SSE topic
 //! (`notification.created`, `notifications.read`).

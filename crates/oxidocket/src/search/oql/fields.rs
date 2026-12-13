@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The OQL field and function tables: the single source of truth for the
 //! compiler (allow-listed SQL), error hints, autocomplete and the docs.
 //!

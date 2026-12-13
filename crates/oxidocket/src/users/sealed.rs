@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Personal-data columns stored sealed, in two shapes:
 //!
 //! * [`Column`]: a sealed value only (`<column>_ct`), for what is displayed but

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Overview: the doctor's verdict first (what needs attention, worst first,
   // with what to do about it), then the instance's vital signs.

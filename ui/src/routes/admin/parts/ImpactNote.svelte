@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // What a sign-in change would do, from the server's dry run (see
   // impactVerdict): blocked (with the reason), or how many people lose their

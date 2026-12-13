@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Presentation helpers for the admin console.
 
 /** Split `text with `code` spans` into segments, so hints render code without HTML. */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Sign-in provider (SSO) forms: field specs per kind, and conversion between
 // the API's provider (config + write-only secrets) and an editable form.
 // Field specs mirror the server's LdapConfig/OidcConfig/SamlConfig; empty

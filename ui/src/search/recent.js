@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Remember the issues you open (GET/POST /search/recent), for Home's
 // "Recently viewed" on any device. Best effort and silent; skipped while
 // writes are paused for maintenance (a view is not worth a notice).

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A searchable popover list for choosing a status, person, priority, type,
   // labels or an issue. ARIA combobox + listbox, like the command palette.

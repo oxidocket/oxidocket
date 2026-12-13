@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Below the sign-in form: a link to self-registration when the server takes
   // sign-ups, and a first-run note while the instance has no accounts at all.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Leave Jira: convert a Jira project export into an OxiDocket dataset, which
 //! then goes through the normal dry run and apply.
 //!

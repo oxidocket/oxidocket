@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { formatKeys, isMacPlatform } from '../lib/keymap.js';
 

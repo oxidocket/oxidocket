@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The board as plain, immutable data: columns × lanes → cells of cards.
 // Pure functions only (tested in model.test.js); the store (store.js) owns
 // requests and timing.

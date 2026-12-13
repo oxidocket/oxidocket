@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { untrack } from 'svelte';
   import AppShell from './shell/AppShell.svelte';

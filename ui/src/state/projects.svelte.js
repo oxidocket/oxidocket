@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The projects the user can see, archived ones included (screens that list
 // active work leave those out). Shared by the sidebar, palette and Projects screen.
 import { api } from '../lib/api.js';

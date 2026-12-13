@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // What the board and the backlog share: card selection, a roving focus
 // cursor, keyboard moves and pointer drags over lists of cards laid out as
 // a board model (columns × lanes → cells; the backlog is one column with a

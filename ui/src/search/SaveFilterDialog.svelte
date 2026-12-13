@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Save a query as a filter, or rename and share an existing one.
   import Dialog from '../components/Dialog.svelte';

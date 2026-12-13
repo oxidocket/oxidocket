@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // ⌘K / Ctrl-K command palette: fuzzy search over actions, navigation,
   // projects and API operations. ARIA combobox + listbox pattern.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Everything about a project that issue screens need besides the issues:
 // the project itself, its statuses and transitions, issue types and members.
 // One instance per project key, shared and kept fresh over SSE while any

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The inserter of an import: records arrive in file order and are written
 //! in the import's one transaction. The bulky entities (issues, comments,
 //! links, watchers, history) are written in batches with multi-row inserts,

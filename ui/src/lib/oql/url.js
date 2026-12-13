@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The search page's URL is its state: the query last run, the saved filter it
 // came from, the open issue and the editor mode. Shareable and reload-proof.
 import { toSearch } from '../issueFilters.js';

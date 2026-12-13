@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The issue's fields, each editable in place. Edits are optimistic (see
   // editIssue). `show(field)` opens a field's picker from a shortcut.

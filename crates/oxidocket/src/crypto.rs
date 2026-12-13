@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Application-level encryption at rest: the one place that seals, opens and
 //! MACs. Used for write-only secrets (LDAP bind passwords, OIDC client
 //! secrets, SAML SP private keys) and for personal data (email addresses,

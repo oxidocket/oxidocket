@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { toScalar, toUtf16 } from './offsets.js';
 import { tokenize, quoteIfNeeded } from './tokens.js';

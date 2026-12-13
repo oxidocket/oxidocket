@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Request authentication (who is calling) — the shared core every feature uses.
 //!
 //! Two credentials are accepted:

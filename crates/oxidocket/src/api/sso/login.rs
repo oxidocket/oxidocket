@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Public login endpoints for LDAP, OIDC and SAML.
 //!
 //! Browser flows (OIDC, SAML) are top-level navigations: they answer with

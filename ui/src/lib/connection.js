@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Being offline: the browser's view (`navigator.onLine`) and ours (requests
 // that could not reach the server). Pure; see connection.test.js.
 

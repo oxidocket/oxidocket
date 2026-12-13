@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Finding personal information in free text: one registry of detectors.
 //!
 //! A detector scans text and reports byte ranges. Scanning is linear in the

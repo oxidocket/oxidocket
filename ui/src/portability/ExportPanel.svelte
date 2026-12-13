@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Export to an archive: start the job, follow it (it may wait for another
   // export or import), then download it (the button stays as a fallback).

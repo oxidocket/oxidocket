@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! SSO: provider administration, public provider list, and the browser login
 //! flows. SAML runs end to end against an in-process signing IdP; LDAP and
 //! OIDC protocol success paths need real servers (see `tests/sso_live.rs`).

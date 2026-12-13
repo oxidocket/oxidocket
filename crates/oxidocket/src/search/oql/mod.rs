@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OxiDocket Query Language (OQL): a small, JQL-like language for finding
 //! issues, e.g. `project = OXI AND status != Done AND assignee = me() ORDER BY priority DESC`.
 //!

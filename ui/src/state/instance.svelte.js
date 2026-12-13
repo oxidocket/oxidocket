@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Public instance information (GET /instance): name, logo, banner and
 // maintenance state. The login page and the shell brand themselves from it;
 // signed-in screens follow `settings.updated` on the `instance` SSE topic

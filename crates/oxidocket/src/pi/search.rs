@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Searching for a value written in free text, through its blind index.
 //!
 //! The text itself holds references, so `ILIKE` cannot see an address. A

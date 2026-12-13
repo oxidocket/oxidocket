@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! WIP limits.
 //!
 //! * **Soft** (the default, like Jira): a move past `max_wip` succeeds; the

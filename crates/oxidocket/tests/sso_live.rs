@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Live identity-provider tests, `#[ignore]`d by default. Start the servers
 //! and run them explicitly:
 //!

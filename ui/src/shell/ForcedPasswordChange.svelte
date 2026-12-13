@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Shown instead of the app while an administrator-issued password must be
   // replaced (`must_change_password`). The server refuses everything else for

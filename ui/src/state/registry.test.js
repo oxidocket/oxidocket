@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // @vitest-environment jsdom
 // (jsdom: the browser build of Svelte, where effects run.)
 import { flushSync } from 'svelte';

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Child issues with a progress bar; add one with the create dialog.
   import Icon from '../../components/Icon.svelte';

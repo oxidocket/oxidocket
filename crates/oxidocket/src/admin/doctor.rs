@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The "doctor": named health checks with a status and a human hint, so an
 //! administrator can see at a glance what needs attention and how to fix it.
 //!

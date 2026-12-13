@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue types per project (Epic, Story, Task, Bug, Sub-task, ...).
 
 use chrono::{DateTime, Utc};

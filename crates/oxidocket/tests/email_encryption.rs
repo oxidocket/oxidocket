@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Email addresses are personal data: the application encrypts them before
 //! they reach the database. These tests look at the raw database, not at the
 //! API: a plaintext address anywhere in it is a failure.

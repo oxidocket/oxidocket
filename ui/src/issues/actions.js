@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Field edits shared by the detail sidebar, list rows and shortcuts. Each
 // sends the PATCH and shows the result at once (optimistic, see editIssue).
 import { editIssue } from '../state/issues.svelte.js';

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // One card on the board. A link to the issue (middle-click opens a tab;
   // a plain click opens the side panel), focusable for keyboard moves.

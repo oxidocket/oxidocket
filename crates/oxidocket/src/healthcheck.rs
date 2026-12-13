@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `oxidocket healthcheck`: a tiny HTTP client for the container
 //! `HEALTHCHECK`, so the runtime image needs no curl or wget.
 

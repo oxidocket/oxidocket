@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Start requests before the component that needs them exists (e.g. an
 // issue's activity while the issue itself is still loading), so a cold page
 // costs one round trip less. Each prefetch is taken at most once.

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's boards: `/projects/KEY/boards` opens the last board you

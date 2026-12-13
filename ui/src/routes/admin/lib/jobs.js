@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Background job vocabulary for the jobs console.
 
 export const JOB_STATUSES = ['queued', 'running', 'failed', 'succeeded', 'cancelled'];

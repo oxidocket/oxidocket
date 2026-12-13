@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The migrations that alter `users` must not stall every query on it behind
 //! a long reader: they give up after a few seconds, and the migrate Job
 //! retries, instead of freezing sign-in cluster-wide.

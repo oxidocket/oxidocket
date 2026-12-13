@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A secret shown exactly once (a generated password), with the same
   // warning and copy affordance as new API tokens.

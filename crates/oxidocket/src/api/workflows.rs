@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Workflows: statuses (ordered, categorised) and transitions.
 
 use axum::{

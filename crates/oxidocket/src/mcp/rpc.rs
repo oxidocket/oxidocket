@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The JSON-RPC 2.0 envelope MCP speaks.
 
 use serde_json::{Value, json};

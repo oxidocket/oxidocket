@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // A live board: loads the view (revalidating with its ETag), loads more
 // cards per column, moves cards optimistically with rollback, and applies
 // other people's changes as they arrive. Framework-free (tested in

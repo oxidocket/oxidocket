@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Mentions and notifications: who is told what, bursts, visibility, settings,
 //! the inbox API and live delivery.
 

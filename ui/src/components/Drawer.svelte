@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A side sheet for details (a user, a job): Dialog's `side` variant, so it
   // shares Dialog's open/close, focus return and Escape handling.

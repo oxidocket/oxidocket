@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Project references in imported OQL (saved filters, board filters), read
 //! with the search lexer: the values of `project`, `key` (and its aliases)
 //! and `parent` conditions. Everything else, such as quoted text searched

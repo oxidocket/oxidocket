@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Jira REST API search responses (API v2 wiki markup or v3 ADF bodies).
 
 use serde_json::Value;

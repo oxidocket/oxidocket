@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Icon from '../../components/Icon.svelte';
   import { theme, setTheme, THEME_META } from '../../state/theme.svelte.js';

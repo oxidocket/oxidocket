@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Cross-screen issue UI state: the create dialog, and the project it
 // defaults to (the one you're looking at, else the last one you used).
 import { projects } from './projects.svelte.js';

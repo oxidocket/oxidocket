@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Calendar days (due dates): plain `YYYY-MM-DD` strings, handled in local
 // time so a date never shifts by a day across time zones.
 

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The app's single confirmation dialog (see state/confirm.svelte.js).
   import Dialog from '../components/Dialog.svelte';

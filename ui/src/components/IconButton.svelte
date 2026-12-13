@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Icon from './Icon.svelte';
   import { tooltip } from '../lib/tooltip.js';

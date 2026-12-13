@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Run an OQL query: authorization, filter, order and keyset page, then
 //! hydrate the issues through `work::issues` (one row mapping for the app).
 //!

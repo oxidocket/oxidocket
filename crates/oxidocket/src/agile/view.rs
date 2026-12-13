@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The board view: columns → lanes → slim cards with WIP status, in one
 //! round trip. Cards carry ids only; names, avatars and parents are in
 //! `lookups`, once each.

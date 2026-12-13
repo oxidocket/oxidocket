@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Import and export (/admin/data[/<import id>]): bring in a project or
   // instance archive or a Jira project, and export the whole instance.

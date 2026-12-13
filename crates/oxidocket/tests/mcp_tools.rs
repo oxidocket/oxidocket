@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The MCP tools: what each does, what it refuses, and that it does it through
 //! the REST handlers (workflow rules, project roles, audit, events).
 #![allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::match_same_arms)]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Calling the REST API from a tool, in-process, through the full router.
 //!
 //! A tool never builds a path or a method: it names a [`Route`] from the

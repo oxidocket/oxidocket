@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Server hint text with `code` spans rendered as code, never as HTML.
   import { codeSegments } from '../lib/text.js';

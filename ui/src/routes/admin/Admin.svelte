@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The admin console: /admin/:section?/:id?. Administrators only; everyone
   // else gets a friendly 403 (the API refuses them too).

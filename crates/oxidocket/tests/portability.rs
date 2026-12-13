@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Data portability: export, import (dry run and apply), Jira import, and the
 //! acceptance test that matters: export -> import into a fresh database ->
 //! export again gives identical archives.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Saved filters: the calls both the search page and the filters list make.
 import { api } from '../lib/api.js';
 import { toast } from '../state/toasts.svelte.js';

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Maintenance mode: while it is on, API writes from anyone but an
 //! administrator (with the `admin` scope, for API tokens) get `503` with a
 //! problem body and `Retry-After`. Reads keep working.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Command palette search: fuzzy ranking with a boost for recently used
 // commands, grouped for display.
 import { rank } from './fuzzy.js';

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Searching and ordering personal data that is encrypted at rest.
 //!
 //! `ILIKE` and `ORDER BY` cannot see through ciphertext, so anything that

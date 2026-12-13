@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Import primitives: recreate projects, workflows, issues, comments and
 //! history exactly as they were exported (ids, numbers, authors, timestamps,
 //! ranks), for lossless round trips. They validate data (lengths, labels,

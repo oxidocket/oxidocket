@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Self-registration policy: off, open, or restricted to email domains.
 //!
 //! Allow-list entries are either an exact domain (`acme.com`) or every

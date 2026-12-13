@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A colour choice: preset swatches plus any custom hex.
   import { colorLabel } from '../../lib/colors.js';

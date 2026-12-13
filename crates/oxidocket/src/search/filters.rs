@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Saved filters: named OQL queries, private, shared with a project's
 //! members or public to the instance, with per-user stars.
 //!

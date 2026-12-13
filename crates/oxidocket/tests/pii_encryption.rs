@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Personal information beyond email addresses (usernames, display names,
 //! avatar URLs, session addresses and user agents, the login limiter, audit
 //! payloads) is encrypted by the application. These tests look at the raw

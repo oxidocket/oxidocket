@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // "New password" + strength meter + "Confirm" (unless `confirmField` is
   // false), with the server's minimum in the hint. Shared by settings,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! MCP grants: what an API key may do on the `/mcp` endpoint.
 //!
 //! A grant is stored on the key (`api_tokens.mcp_grants`) and is independent

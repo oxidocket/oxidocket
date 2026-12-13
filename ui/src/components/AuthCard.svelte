@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The centred card on dotted "docket paper" used by the public account
   // screens (sign-up, the forced password change). Matches the sign-in page.

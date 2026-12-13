@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The URLs to register at the identity provider (redirect URI, or SAML
   // ACS URL, SP metadata URL and entity ID), each with a copy button.

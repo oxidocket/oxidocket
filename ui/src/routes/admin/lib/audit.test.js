@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { actionOptions, actorName, AUDIT_FILTERS, exportHref, targetLabel, targetTitle } from './audit.js';
 import { dayEndExclusive, dayStart, parseFilters } from './filters.js';

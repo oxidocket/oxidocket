@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket Helm chart values. Every key is validated by values.schema.json.
 # Production checklist: set config.publicUrl, provide secrets.existingSecret
 # (or secrets.databaseUrl), enable ingress, and keep postgresql.enabled=false.

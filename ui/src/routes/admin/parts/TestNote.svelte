@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A provider's test result: a short cause in plain words, with the
   // technical error chain behind "Details".

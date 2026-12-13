@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Email addresses at rest: sealed with the instance key, found through a
 //! keyed blind index.
 //!

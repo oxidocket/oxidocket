@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Realtime event fan-out across pods.
 //!
 //! `publish` issues `pg_notify` — inside a transaction it is delivered only on

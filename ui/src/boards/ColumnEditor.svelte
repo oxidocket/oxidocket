@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Edit a board's columns in one go: rename, reorder, add, remove, map
   // statuses (each status shows in one column at most) and set WIP limits.

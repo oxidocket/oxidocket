@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Palette commands that depend on who you are and where you are.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { baseCommands, paletteCommands } from './commands.js';

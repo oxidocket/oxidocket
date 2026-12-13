@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Choices shared by the board dialogs and settings.
 
 export const SWIMLANES = [

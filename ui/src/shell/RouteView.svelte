@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Loads the current route's chunk and keeps the previous screen (with its
   // own params) visible until the next one is ready. A slim progress bar

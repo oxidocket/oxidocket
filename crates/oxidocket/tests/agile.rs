@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Agile: boards, card moves, WIP limits, per-board ranks, sprints and reports.
 
 mod common;

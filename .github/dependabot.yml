@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # Updates respect the project's 7-day dependency age gate via `cooldown`.
 version: 2
 updates:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // WCAG 2.x contrast maths, used by the token tests.
 
 const channel = (c) => {

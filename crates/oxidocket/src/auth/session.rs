@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Browser sessions backed by Postgres (works across any number of pods).
 
 use axum_extra::extract::cookie::{Cookie, SameSite};

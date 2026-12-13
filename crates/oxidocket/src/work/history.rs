@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Field-level issue history, and the activity feed (history merged with
 //! comments in time order).
 

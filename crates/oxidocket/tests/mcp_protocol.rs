@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `/mcp`: the transport, the handshake and who may connect.
 #![allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::match_same_arms)]
 

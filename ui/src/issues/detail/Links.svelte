@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Links to other issues, grouped by relationship ("blocks", "relates to").
   import Icon from '../../components/Icon.svelte';

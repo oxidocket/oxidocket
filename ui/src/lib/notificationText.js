@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Words for notifications: what happened, from the reader's point of view.
 
 const ORDER = ['mentioned', 'assigned', 'resolved', 'commented', 'updated'];

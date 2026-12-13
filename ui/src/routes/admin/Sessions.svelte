@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Every signed-in browser session across all users, newest first, with
   // revoke. `?user=<id>` narrows to one person.

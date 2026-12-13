@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { tick } from 'svelte';
 
 /** After validation errors render, move focus to the first invalid control in `form`. */

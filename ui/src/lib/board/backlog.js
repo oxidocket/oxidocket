@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // A scrum board's backlog: the open sprints (with all their issues), then
 // the backlog itself (paged). Issues move between them by drag and drop or
 // keyboard: optimistic, rolled back on refusal. Changes made elsewhere

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Personal information in free text.
 //!
 //! Issue descriptions, comments and other free text are full of email

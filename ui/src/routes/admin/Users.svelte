@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Users: search, filter and page through accounts; a drawer (?user=<id>)
   // holds everything you can do to one account.

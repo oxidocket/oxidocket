@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Markdown from '../../issues/Markdown.svelte';
   import SchemaView from './SchemaView.svelte';

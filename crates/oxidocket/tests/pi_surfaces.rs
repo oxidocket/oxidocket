@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Email addresses written into free text, end to end: nothing in the raw
 //! database holds them, every read surface still shows them, exact search
 //! finds them, an administrator can find and erase them.

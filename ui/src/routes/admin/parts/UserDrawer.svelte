@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Everything an administrator can do to one account.
   import { tick, untrack } from 'svelte';

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Reports, derived from `issue_history`: sprint burndown/burnup, velocity,
 //! cumulative flow and cycle/lead time. Every report returns chart-ready
 //! series. An imported copy reports correctly once its history ids are

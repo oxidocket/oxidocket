@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { tick } from 'svelte';
   // Project settings for project admins: details, members, statuses, the

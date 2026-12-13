@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The signed-in user: profile, UI preferences, password, personal access
 //! tokens and browser sessions.
 //!

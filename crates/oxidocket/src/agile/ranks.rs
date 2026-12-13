@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Per-board card order (`board_ranks`), for boards with `ordering: board`.
 //! Reuses `work::rank` (same format, same local respacing) through
 //! [`BoardRanks`], a [`rank::RankStore`] over one board's rows.

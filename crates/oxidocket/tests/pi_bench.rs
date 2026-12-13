@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Timings at 100,000 issues and 300,000 comments, about a tenth of them
 //! holding one to three email addresses (see `crate::pi`), for the report:
 //!

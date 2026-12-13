@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { carryTest, enableWarning, fieldsFor, lastTest, providerBody, providerForm, rememberTest, SECRET_FOR, secretReentry } from './providers.js';
 

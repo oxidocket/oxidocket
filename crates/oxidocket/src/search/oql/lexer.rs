@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OQL tokens. Positions are 0-based offsets in Unicode characters (not bytes),
 //! so they line up with what a user sees in a query editor.
 

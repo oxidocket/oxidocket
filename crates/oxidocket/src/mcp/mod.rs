@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! A built-in Model Context Protocol server at `/mcp`, so an AI agent holding
 //! an API key can search, read, create, edit and delete issues and find
 //! users. See `docs/mcp.md`.

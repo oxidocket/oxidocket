@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Context commands: screens register the actions that make sense while they
 // are showing (the issue list's j/k, the open issue's "change status"), and
 // remove them when they go away. The palette, the keymap and the `?` overlay

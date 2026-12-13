@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Who an `@mention` refers to, per project: only people who can see the
 // project resolve (GET /projects/{key}/mentionable?usernames=…), so a
 // mention of anyone else stays plain text and reveals nothing. Lookups are

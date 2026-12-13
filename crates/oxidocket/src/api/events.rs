@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `GET /events/stream`: Server-Sent Events for the topics a client follows.
 //!
 //! Every topic is authorized when the stream opens and re-checked

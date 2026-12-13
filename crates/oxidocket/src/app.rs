@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Assembles the HTTP application: API, health probes, static UI, and the
 //! cross-cutting middleware stack.
 

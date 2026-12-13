@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # Local development defaults. sqlx::test creates a throwaway database per test
 # using this role (which needs CREATEDB). Override by exporting DATABASE_URL.
 [env]

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Export and import primitives for boards and sprints, mirroring
 //! `work::import`: records are serialised as they are stored (ids, versions,
 //! timestamps, snapshots), so an export → import → export round trip is

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The `?` overlay: keyboard shortcuts from the command registry, the keys
   // of the page you are on (board, backlog, open issue) first.

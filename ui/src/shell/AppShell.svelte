@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Sidebar from './Sidebar.svelte';
   import InstanceNotices from './InstanceNotices.svelte';

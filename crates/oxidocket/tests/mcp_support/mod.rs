@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Helpers for the MCP tests: JSON-RPC over `POST /mcp` with a bearer key.
 #![allow(dead_code, clippy::unwrap_used)]
 

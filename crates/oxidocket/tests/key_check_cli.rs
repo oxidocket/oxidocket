@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The key check runs from the real commands, including the paths that skip
 //! migrations (the Helm app pods).
 #![allow(clippy::unwrap_used)]

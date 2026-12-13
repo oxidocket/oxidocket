@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue comments (Markdown). Authors edit and delete their own; project
 //! admins moderate.
 

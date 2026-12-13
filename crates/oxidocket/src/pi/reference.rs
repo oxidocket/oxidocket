@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The reference syntax: how a stored text points at a `pi_values` row.
 //!
 //! A reference is `OPEN`, the 32 hex digits of the row's UUID each written as

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Ranks stay fixed-width and bounded however issues are moved, and string
 //! order is list order.
 

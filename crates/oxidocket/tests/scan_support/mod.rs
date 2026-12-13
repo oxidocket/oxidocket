@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The raw-database scan shared by the encryption tests: look at every cell
 //! of every text, jsonb, bytea and array column (not the API) for a value.
 #![allow(dead_code, clippy::unwrap_used)]

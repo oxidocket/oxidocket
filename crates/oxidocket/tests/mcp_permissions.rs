@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Who may do what through MCP: the permission matrix (every tool, every role,
 //! with and without the grant), grants as a ceiling on the owner's rights, and
 //! that changes made through MCP are audited, announced and notified like REST.

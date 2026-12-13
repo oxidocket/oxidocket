@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OQL scopes of agile boards: the search feature's
 //! [`agile::filter::OqlEvaluator`](crate::agile::filter::OqlEvaluator).
 //!

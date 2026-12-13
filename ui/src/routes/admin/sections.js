@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The admin console's sections: sub-navigation, breadcrumbs and palette
 // commands all read this list. `optional` sections appear only when the
 // server offers their API (feature-detected from the OpenAPI document).

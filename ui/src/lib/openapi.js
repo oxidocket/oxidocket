@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Helpers for the API explorer: flatten an OpenAPI 3.1 document into
 // operations, resolve refs and synthesise example request bodies.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Reading an uploaded archive once: everything that can be checked without
 //! the database. Every record goes through the same field validators the
 //! import uses (`work::import`), references are resolved inside the archive,

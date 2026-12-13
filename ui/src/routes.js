@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Route table. Each screen is a lazily loaded chunk (route-level code splitting).
 // `public` routes render without the app shell and without a session.
 

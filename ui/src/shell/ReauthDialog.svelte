@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // When the session ends underneath you (expired, revoked elsewhere), sign
   // in again right here: the screen, unsaved text and open panels stay as

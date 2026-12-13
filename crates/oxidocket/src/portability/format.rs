@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Archive format v1: the records (one NDJSON file per entity type), the
 //! manifest, and their canonical encoding. `docs/export-format.md` is the
 //! normative description; keep the two in sync.

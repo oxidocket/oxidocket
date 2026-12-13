@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./api.js', () => ({ api: { get: vi.fn() } }));

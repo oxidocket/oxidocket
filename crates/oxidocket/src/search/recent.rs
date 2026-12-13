@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Recently viewed issues, per user, kept on the server so they follow you
 //! between devices. Recording needs view access (else 404, like every issue
 //! endpoint); reading filters by current access, so an issue in a project

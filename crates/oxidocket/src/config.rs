@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Runtime configuration, read from `OXIDOCKET_*` environment variables.
 //!
 //! Twelve-factor style: everything a container needs is an env var, with safe

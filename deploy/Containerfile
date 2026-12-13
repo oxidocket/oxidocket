@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket container image.
 #
 #   podman build --format docker -f deploy/Containerfile -t oxidocket:dev .

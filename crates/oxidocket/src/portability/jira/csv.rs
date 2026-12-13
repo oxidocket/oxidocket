@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Jira "Export Excel CSV (all fields)". Multi-valued fields repeat their
 //! header (`Labels,Labels`, `Comment,Comment`), so columns are read by
 //! position. Comments look like `23/May/24 2:47 PM;<account id>;<body>`.

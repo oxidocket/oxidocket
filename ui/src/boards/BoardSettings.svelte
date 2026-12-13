@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Board settings (project admins): name, swimlanes, ordering and done
   // cards; which issues the board shows (a filter, or an OQL query); sprint

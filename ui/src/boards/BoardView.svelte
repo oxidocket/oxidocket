@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The board: columns × swimlanes of cards, live, with drag and drop by
   // pointer and keyboard (see dragSurface.svelte.js). Board logic lives in

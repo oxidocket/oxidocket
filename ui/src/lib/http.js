@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // HTTP reason phrases, for statuses whose responses omit one (HTTP/2) and for
 // OpenAPI responses without a description.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Resolve projects and issues from path identifiers and check the caller's
 //! role through `auth::authz`. Anything the caller cannot see is a 404, with
 //! the same message whether or not it exists.

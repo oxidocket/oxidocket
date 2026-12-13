@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The instance key is checked against the database before anything is read
 //! or written with it: a wrong but valid key must not "work" (and quietly
 //! store new data under a second key).

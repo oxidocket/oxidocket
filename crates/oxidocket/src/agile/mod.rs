@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Agile: boards (kanban and scrum), card moves, per-board ranks, sprints and
 //! reports.
 //!

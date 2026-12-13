@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The table view of a chart: every value, no hovering needed.
   /** @type {{ caption: string, columns: string[], rows: Array<Array<string|number>> }} */

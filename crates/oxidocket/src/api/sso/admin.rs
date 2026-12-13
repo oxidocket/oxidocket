@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Identity provider administration. Secrets are write-only: requests may set
 //! (string) or clear (`null`) them, responses only say which are set.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Unsaved edits: leaving the screen (a link, a tab, the palette) asks first,
 // and closing or reloading the page gets the browser's own warning.
 import { confirmAction } from './confirm.svelte.js';

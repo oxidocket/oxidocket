@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! First-run setup and periodic housekeeping.
 
 use std::time::Duration;

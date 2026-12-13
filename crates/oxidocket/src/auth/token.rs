@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Opaque random tokens. Plaintext is shown to the user once; only the
 //! SHA-256 digest is stored, so a database leak does not leak credentials.
 

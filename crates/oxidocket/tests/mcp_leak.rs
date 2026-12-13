@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Building the application must not leak it: the router `/mcp` calls into
 //! must not hold the router that holds it (a reference cycle kept every
 //! router, `AppState` and database pool alive for the life of the process).

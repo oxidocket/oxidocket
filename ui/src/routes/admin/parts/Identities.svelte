@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // External (SSO) identities linked to an account. Rendered only when the
   // server offers /admin/users/{id}/identities (feature-detected).

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Home: what to work on, and the first steps. Pure; see home.test.js.
 
 /**

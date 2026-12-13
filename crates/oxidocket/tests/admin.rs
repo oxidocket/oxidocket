@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Administration: instance settings (live, cached, cross-pod), maintenance
 //! mode, audit browser and export, jobs console, system overview and
 //! doctor, and session administration.

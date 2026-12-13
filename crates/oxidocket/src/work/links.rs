@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue links: blocks / is blocked by, relates to, duplicates / is duplicated
 //! by. Stored once, directed (`relates` once per pair); presented from the
 //! point of view of the issue being viewed.

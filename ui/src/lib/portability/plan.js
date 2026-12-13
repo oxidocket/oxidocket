@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // How an import plan (the dry run of `POST /projects/import`,
 // `/admin/import`, `/projects/import/jira`) is presented: counts, located
 // errors, warnings by risk, the settings diff, what happens to people, the

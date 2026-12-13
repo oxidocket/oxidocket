@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Process-wide graceful-shutdown signal, shared by everything that must wind
 //! down on SIGTERM: job workers stop claiming, long-lived streams end.
 //! It lives in [`crate::state::AppState`], so tests get their own.

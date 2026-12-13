@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Workflow transitions (`GET /projects/{key}/workflow`,
 // `PUT /projects/{key}/workflow/transitions`): which status an issue may move
 // to from which. Unrestricted, any status may move to any other. Pure

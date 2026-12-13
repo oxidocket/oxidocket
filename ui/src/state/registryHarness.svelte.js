@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Test harness for registry.test.js (compiled with runes): a "route" screen
 // whose commands depend on its tab, and a "board" screen inside it.
 import { registerCommands } from './registry.svelte.js';

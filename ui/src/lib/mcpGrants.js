@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // What an API key may do on the `/mcp` endpoint (see docs/mcp.md). The ids are
 // the API's closed enum, in its order. Grants are independent of the REST
 // scopes, and a grant never goes beyond what the key's owner may do.

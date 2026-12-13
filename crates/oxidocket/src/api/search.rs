@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Search API: OQL issue search, validation and autocomplete, the global
 //! quick search, and saved filters. See `docs/oql.md`.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The per-pod cache behind the administrator's email-fragment search: it must
 //! speed repeated searches up, notice every address change through the events
 //! machinery, and never be staler than its hard bound.

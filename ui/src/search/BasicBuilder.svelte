@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Basic search: pick values per field and type words; it writes the OQL.
   // Values come from /search/suggest, so they are exactly what the

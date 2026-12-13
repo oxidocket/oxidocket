@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The MCP tools: their names, descriptions and input schemas (agents read
 //! all of these), and what each does.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Durable background jobs (imports, exports, notifications, LDAP sync, ...).
 //!
 //! * Enqueue inside your transaction with [`enqueue`]; the job becomes

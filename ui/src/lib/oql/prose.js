@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Server messages about OQL are sentence fragments with `code` in
 // backticks ("expected `,` or `)` in the list"). Shown as text plus code.
 

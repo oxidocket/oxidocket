@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Jumping to something on a page that is still loading (a comment deep
 // link): content arriving above it pushes it down after the scroll. Keep it
 // in view until the page settles or the reader scrolls themselves.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The MCP tools that change issues: create and update (names instead of ids,
 //! workflow rules, comments, assignees by name or email).
 #![allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::match_same_arms)]

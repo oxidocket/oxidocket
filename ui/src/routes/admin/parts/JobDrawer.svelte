@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // One background job: what it is, what state it's in and why, its payload,
   // result and last error.

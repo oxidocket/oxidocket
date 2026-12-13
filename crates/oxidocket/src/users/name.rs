@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! A person's names at rest: username, display name and avatar URL, sealed with
 //! the instance key (see [`sealed`](super::sealed)).
 //!

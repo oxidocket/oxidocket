@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability, round 4: text that merely spells `\u0000` travels, archive
 //! users never quietly become local administrators, created users get a
 //! free username, queued jobs do not leak other users' work, and saved

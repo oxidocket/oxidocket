@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Search: OQL issue search, pagination, validation, autocomplete, quick
 //! search, saved filters, and above all that nothing leaks across projects.
 

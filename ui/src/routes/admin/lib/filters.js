@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Console filters live in the URL: shareable, bookmarkable and kept across
 // reloads. A schema describes each filter once; these pure functions convert
 // between the URL query, the filter object and the API's query parameters.

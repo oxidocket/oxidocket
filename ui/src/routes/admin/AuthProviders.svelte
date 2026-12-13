@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Sign-in: password sign-in on or off, and single sign-on providers (LDAP,
   // OpenID Connect, SAML). Feature-detected: servers without SSO show an

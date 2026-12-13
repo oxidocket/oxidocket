@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Single sign-on: LDAP, OpenID Connect and SAML 2.0 identity providers.
 //!
 //! Providers are configured at runtime by administrators (stored in

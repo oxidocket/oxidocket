@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The right to be forgotten: find and erase an email address written in free
 //! text (see `crate::pi`). Administrators only.
 

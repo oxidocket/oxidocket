@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Work tracking domain: projects, members, issue types, workflows, issues,
 //! comments, links, watchers and history.
 //!

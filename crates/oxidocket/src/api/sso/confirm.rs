@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The "Continue as …?" page shown before a SAML login completes.
 //!
 //! Why: a SAML login ends on our origin after a cross-site POST, and an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Ranks for drag-and-drop ordering: fixed-width (12 characters), lowercase
 //! base-36 strings. Because every rank has the same width and the digits are
 //! in ASCII order, plain string comparison orders them (`COLLATE "C"` in

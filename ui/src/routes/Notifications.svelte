@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
   <script>
     // Your inbox: what happened on issues you're involved in, grouped by issue.
     // j/k (or ↓/↑) move between entries, Enter opens one, r marks it read.

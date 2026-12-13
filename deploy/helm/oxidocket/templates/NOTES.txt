@@ -1,3 +1,4 @@
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 OxiDocket {{ .Chart.AppVersion }} is deployed as "{{ include "oxidocket.fullname" . }}" in namespace {{ .Release.Namespace }}.
 {{- if .Values.postgresql.enabled }}
 

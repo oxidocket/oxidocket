@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Human sentences for audit log entries ("alice deactivated bob",
 //! "alice created the board “Roadmap” in WR"). Pure: the caller resolves
 //! names (actor, the user an entry is about, the target, the project).

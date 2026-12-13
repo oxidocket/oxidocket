@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Administration API (`/admin/*`, administrators only) plus the public
 //! `GET /instance` branding endpoint.
 //!

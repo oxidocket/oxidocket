@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The identity-provider identity of an SSO account (`users.external_id`,
 //! `<provider id>:<subject>`) at rest. The subject is whatever the provider
 //! says identifies the person: a SAML `NameID` is often their email address

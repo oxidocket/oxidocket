@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Personal data inside a stored analysis.
 //!
 //! An upload is analysed once and the result is kept in

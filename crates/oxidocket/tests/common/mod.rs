@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared integration-test harness. Every API test goes through the real
 //! router (all middleware included) against a fresh, migrated database:
 //!

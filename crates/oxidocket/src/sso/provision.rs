@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Just-in-time provisioning: map an [`ExternalIdentity`] to an OxiDocket user.
 //!
 //! Users are linked by `(auth_source, external_id)` where `external_id` is

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Staged archives (`portability_chunks`) are sealed at rest: an export or an
 //! upload sits in the database for 24 hours and an instance export carries
 //! every email address, so the stored bytes must tell someone with only the

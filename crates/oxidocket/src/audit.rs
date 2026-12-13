@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Append-only audit trail. Record inside the same transaction as the change.
 //!
 //! **Personal data in an entry.** The log is permanent, so an entry records

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Boards: configuration (kind, columns with WIP limits, scope filter,
 //! swimlanes, ordering) and access control.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // How people get in: the server's sign-in methods for a user, lock-out dry
 // runs, and provider edits that break sign-in until the IdP side matches.
 import { SOURCE_LABELS } from './users.js';

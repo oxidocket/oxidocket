@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `@username` mentions in Markdown. Mentions stay plain text in the stored
 //! Markdown (portable); this finds them. Code spans and fenced code blocks
 //! are skipped, as are e-mail addresses (`a@b.c`) and escaped `\@`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Cursor pagination shared by every list endpoint.
 //!
 //! Request: `?limit=50&cursor=<opaque>`. Response: `{ "items": [...], "next_cursor": "..." | null }`.

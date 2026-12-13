@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Tokenising and interpolating: the database side of `crate::pi`.
 
 use std::{borrow::Cow, collections::HashMap, fmt::Display};

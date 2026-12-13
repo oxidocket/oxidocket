@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The issue side panel (`?issue=KEY-1`), shared by the project's issue
   // list and its boards: you keep your place while reading or editing an

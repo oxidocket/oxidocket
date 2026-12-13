@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Where personal information may live in the database: every `text`,
 //! `varchar`, `jsonb`, `inet`, `bytea` and text-array column of every table,
 //! classified in this one list. A test (`tests/pii_encryption.rs`) compares it

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The second lock: even if the `/mcp` layer let a call through, the normal
 //! `authenticate` of the REST handlers honours the internal `McpGrant` only for
 //! the very token, a grant it still holds and a route that grant covers.

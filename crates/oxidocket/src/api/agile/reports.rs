@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Agile reports (viewers): sprint burndown/burnup, velocity, cumulative
 //! flow and cycle/lead time. All are derived from issue history.
 

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Modal dialog on the native <dialog> element: the browser provides the focus
   // trap, inert background, Escape handling and top layer. Focus returns to the

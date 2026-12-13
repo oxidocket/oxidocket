@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Small chart math: linear scales, clean axis maxima and ticks, SVG paths.
 // Hand-rolled (no chart library): the board reports need a handful of
 // forms, drawn as plain SVG.

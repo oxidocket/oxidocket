@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Why a single sign-on attempt failed, read once from `?sso_error=` (the
   // parameter is then removed from the address bar). Self-contained so the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The instance settings form: server document <-> form model, minimal PATCH
 // bodies, the 409 conflict diff and validation errors per field. Pure, so the
 // tricky parts are unit-tested (settingsForm.test.js).

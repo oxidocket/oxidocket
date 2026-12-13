@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Pick a file by dropping it here or with the button (a real file input,
   // so keyboards and screen readers work as usual).

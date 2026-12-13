@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';

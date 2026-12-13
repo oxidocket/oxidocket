@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! System overview (`GET /admin/system`) and the doctor
 //! (`GET /admin/system/health-checks`).
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Project vocabulary shared by every project screen.
 
 /** Visibility values accepted by the API (`private` | `internal`). */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // @vitest-environment jsdom
 // Sweep the real API description: every operation's request and response
 // schemas list each property once and render. Regenerate the fixture with

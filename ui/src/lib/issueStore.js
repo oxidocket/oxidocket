@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The client's single copy of each issue, shared by lists, the detail view
 // and boards, so an edit anywhere shows everywhere at once.
 //

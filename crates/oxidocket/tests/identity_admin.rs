@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Identity, admin journey: sign-up and first-run discovery, lockout
 //! visibility, forced password changes, per-user tokens and projects, and the
 //! `create-admin` bootstrap.

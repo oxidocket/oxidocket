@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability, round 3: project archives cannot smuggle instance-wide data,
 //! SSO providers arrive disabled with their risks named, settings imports
 //! are validated and shown as a diff, colliding ids are regenerated, failed

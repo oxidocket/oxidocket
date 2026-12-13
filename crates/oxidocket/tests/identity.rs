@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Identity: local login/logout/signup, rate limiting, /me (profile,
 //! preferences, password, tokens, sessions) and user administration.
 

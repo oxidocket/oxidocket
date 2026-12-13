@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Decide who a person in the archive becomes here: the account the
   // importer found, a new inactive placeholder, or another account. For a

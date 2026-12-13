@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Cross-pod coordination. Postgres is the default (and only required)
 //! backend: LISTEN/NOTIFY for events, `SKIP LOCKED` for jobs, advisory locks
 //! for singletons. This keeps a Kubernetes deployment to two moving parts.

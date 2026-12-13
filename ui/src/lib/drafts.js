@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Unsaved Markdown (descriptions, comments) survives a reload, a lost session
 // or a lost connection: it is kept in sessionStorage per user, issue and
 // field until it is saved or discarded.

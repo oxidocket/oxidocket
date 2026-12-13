@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // User-account vocabulary shared by the users screens.
 
 export const SOURCE_LABELS = { local: 'Password', ldap: 'LDAP', oidc: 'OpenID Connect', saml: 'SAML' };

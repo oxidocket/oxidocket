@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Which notifications you get. Each switch saves at once.
   import Skeleton from '../../components/Skeleton.svelte';

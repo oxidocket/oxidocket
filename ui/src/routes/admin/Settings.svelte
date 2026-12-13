@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Instance settings. Saves only what changed, with optimistic concurrency:
   // the ETag goes back as If-Match, and a 409 opens a review of what someone

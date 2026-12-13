@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Import, in three steps: upload (with progress; nothing is imported yet),
   // review the dry run and make the decisions it needs (every change is

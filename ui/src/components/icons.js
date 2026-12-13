@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Inline SVG icon set: 24px grid, 1.75 stroke, round joins. Static, trusted
 // markup only (rendered with {@html}); never put user data here.
 

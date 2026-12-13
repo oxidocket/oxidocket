@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue watchers. Reporters and assignees are added automatically.
 
 use serde_json::json;

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The audit log as a timeline: filters in the URL, keyset paging as you
   // scroll, a human summary per entry with the raw record one click away, and

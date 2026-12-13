@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Board report responses as chart-ready data (tested in charts.test.js).
 // Series ids are stable so colors follow the entity, never its rank.
 

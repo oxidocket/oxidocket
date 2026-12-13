@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Self-registration (POST /auth/signup), linked from the sign-in page only
   // when GET /auth/signup says it is open.

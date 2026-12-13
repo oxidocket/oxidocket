@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // /issues/KEY-123: the issue on its own page.
   import IssueDetail from '../issues/detail/IssueDetail.svelte';

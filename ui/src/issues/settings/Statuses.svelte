@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Workflow statuses: create, rename, recolour, recategorise, reorder, and
   // delete (moving issues to a replacement).

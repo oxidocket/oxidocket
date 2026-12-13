@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+# SPDX-License-Identifier: MPL-2.0
 # frozen_string_literal: true
 
 # The quality gate. Every change must pass this before it is committed/merged.
@@ -9,7 +10,9 @@ ROOT = File.expand_path("..", __dir__)
 fast = ARGV.include?("--fast")
 
 steps = [
-  ["rustfmt", "cargo fmt --all --check"],
+  ["spdx tests", "ruby scripts/spdx_test.rb"],
+  ["spdx headers", "ruby scripts/spdx.rb"],
+  ["rustfmt","cargo fmt --all --check"],
   ["clippy", "cargo clippy --all-targets --locked -- -D warnings"],
   ["rust tests", "cargo test --locked"],
 ]

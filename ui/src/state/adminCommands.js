@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Palette commands for administrators. Palette-only (no key bindings): the
 // global keymap is built before the session loads, so admin-only bindings
 // would never apply. Non-administrators get none of these.

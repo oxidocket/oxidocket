@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Who is in the project and what they can do.
   import Avatar from '../../components/Avatar.svelte';

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! User directory (any signed-in user, for pickers) and administration
 //! (admins only): create, update, deactivate, reset passwords, unlock.
 //!

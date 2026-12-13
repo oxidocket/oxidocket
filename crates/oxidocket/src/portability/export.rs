@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Export: stream a consistent snapshot of some projects (or the instance)
 //! into a `.tar.zst` stored in the chunk table, in bounded memory.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Request extractors that report data errors as 422 problem+json naming the
 //! offending field (`serde_path_to_error` paths, e.g. `changes.priority`), so
 //! clients and the UI can show inline field errors:

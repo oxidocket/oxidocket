@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Session administration: every active browser session across users, and
 //! signing a user out (one session or everywhere).
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Colour names for screen readers and tooltips: "Green #3fb889", not a bare hex.
 
 const PRESETS = {

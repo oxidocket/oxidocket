@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The dry run: combine an upload's [`Analysis`] with the instance's current
 //! state and say exactly what an import would do (counts, conflicts, user
 //! mapping, privileges granted) without writing. [`apply`](super::apply)

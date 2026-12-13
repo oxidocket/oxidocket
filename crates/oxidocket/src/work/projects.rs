@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Projects: create (with default issue types and workflow), read, update and
 //! archive.
 

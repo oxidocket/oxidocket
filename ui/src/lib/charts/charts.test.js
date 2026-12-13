@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { formatTick, linePath, linear, nearestIndex, niceMax, spreadLabels, ticks } from './scale.js';
 import { burndownChart, burnupChart, cfdChart, cycleChart, formatHours, velocityChart } from './reports.js';

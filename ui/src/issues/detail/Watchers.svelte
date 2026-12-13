@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Who gets notified about the issue. Anyone who can see it may watch;
   // members may add other people.

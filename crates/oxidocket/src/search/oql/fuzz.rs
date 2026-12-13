@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Fuzz the OQL front end with random input: lexing, parsing, compiling and
 //! autocomplete must never panic, whatever the text and cursor position.
 

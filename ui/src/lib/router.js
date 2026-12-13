@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // A tiny History-API router. Pure matching logic plus a small controller that
 // owns `popstate` and same-origin link clicks. Reactive state lives in
 // `state/nav.svelte.js`; this module stays framework-free so it is testable.

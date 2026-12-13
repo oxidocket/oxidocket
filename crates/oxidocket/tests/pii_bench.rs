@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Timings at 50,000 users and 100,000 issues, for the report and the docs:
 //! `cargo test --release --test pii_bench -- --ignored --nocapture`
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]

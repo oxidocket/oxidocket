@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Which issues a board shows: a structured filter or an OQL string, plus the
 //! sprint scope of scrum boards. Every board query (view, WIP counts, backlog,
 //! reports) shares one SQL scope clause ([`scoped!`]) bound from a [`Scope`],

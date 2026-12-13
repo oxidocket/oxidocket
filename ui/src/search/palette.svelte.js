@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The command palette's search provider: issues and projects from
 // GET /search?q= as you type, your starred filters, and "search all issues".
 // The palette calls `opened()` when it opens, `request(query)` as you type

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Sprints. Members create and edit future sprints and manage sprint scope;
 //! starting and completing (and editing started sprints) needs the board's
 //! `sprint_manager_role` (default `member`); deleting needs a project admin.

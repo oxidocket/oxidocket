@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The `?` overlay's sections: keys of the page you are on (the board, the
 // backlog, an open issue: commands a screen registers) first, then the
 // global ones. Commands without keys are palette-only and not listed, nor

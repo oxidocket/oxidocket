@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   /** A compact count or tag, e.g. sidebar counts or token scopes. */
   /** @type {{ tone?: 'neutral'|'accent', mono?: boolean, children: import('svelte').Snippet }} */

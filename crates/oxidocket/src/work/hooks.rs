@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Extension points for features built on work tracking (boards, ...), so
 //! `work` never depends on them: they register hooks once per process with
 //! [`install`]. `AppState::new` does this, and every server, worker and test
