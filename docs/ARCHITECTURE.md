@@ -375,7 +375,7 @@ reference in its place; reads interpolate the references back.
 
 ```sh
 export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
-export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"        # required; keep it with the data
+export OXIDOCKET_SECRET_KEY="$(cat ~/.config/oxidocket/dev-secret-key)"   # required; see README "Keep the secret key"
 export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please'   # first run only
 export OXIDOCKET_LOG_FORMAT=pretty OXIDOCKET_UI_DIR=ui/dist
 cargo run -- serve

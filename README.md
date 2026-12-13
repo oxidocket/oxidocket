@@ -135,13 +135,32 @@ check. Release images install the runtime libraries themselves (see
 [docs/deploy.md](docs/deploy.md#2-the-container-image)).
 
 ```sh
+# Generate the secret key once and keep it; every later start reads the same file.
+mkdir -p ~/.config/oxidocket
+[ -f ~/.config/oxidocket/dev-secret-key ] ||
+  (umask 077; openssl rand -base64 32 > ~/.config/oxidocket/dev-secret-key)
+
 export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
-export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"   # required; keep it with the data
+export OXIDOCKET_SECRET_KEY="$(cat ~/.config/oxidocket/dev-secret-key)"   # required
 export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please' OXIDOCKET_LOG_FORMAT=pretty
 cargo run -- serve                 # API on :8080
 npm --prefix ui ci && npm --prefix ui run dev   # UI with hot reload on :5173
+ruby scripts/seed_demo.rb          # optional: demo people, projects, boards and sprints
 ruby scripts/check.rb              # the quality gate: fmt, clippy, tests, UI build, dependency age gate
 ```
+
+**Keep the secret key.** Personal data in the database (email addresses,
+names, sessions, audit entries, addresses in issue text) is encrypted with
+`OXIDOCKET_SECRET_KEY`. On first start the server records which key the
+database uses. After that it refuses to start with any other key. If the key
+is lost, the data can't be decrypted. A fresh `openssl rand` on each start
+therefore cuts you off from your dev database. Keep the key in a file as
+above, or recreate the database (`dropdb oxidocket && createdb -O oxidocket
+oxidocket`) if you want to start over.
+
+If port 8080 is taken, set `OXIDOCKET_LISTEN=127.0.0.1:8088`. Then point the
+UI dev server at it with `OXIDOCKET_API=http://localhost:8088`, and the seed
+script with `--url http://127.0.0.1:8088`.
 
 Without `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`, create the first account with
 `printf '%s' "$PW" | cargo run -- create-admin admin`. The password is read
