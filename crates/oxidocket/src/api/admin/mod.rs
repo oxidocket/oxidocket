@@ -45,7 +45,7 @@ fn admin_entry<'a>(
 }
 
 /// OpenAPI modifier: every write operation can answer 503 in maintenance
-/// mode (see `admin::maintenance`), except the exempt sign-in flows.
+/// mode (see `admin::maintenance`), except the exempt sign-on flows.
 pub struct MaintenanceResponses;
 
 impl utoipa::Modify for MaintenanceResponses {

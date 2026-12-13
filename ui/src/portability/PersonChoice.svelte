@@ -58,7 +58,7 @@
       : person.reason === 'needs_review'
         ? person.emailDiffers
           ? `Matched to ${person.localUsername}, but the email addresses differ: choose whether this is the same person.`
-          : `An account named ${person.localUsername} exists here but signs in differently, so they are not linked automatically: choose whether this is the same person.`
+          : `An account named ${person.localUsername} exists here but signs on differently, so they are not linked automatically: choose whether this is the same person.`
         : person.reason === 'chosen'
           ? 'Your choice for this person:'
           : matched

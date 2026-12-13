@@ -64,6 +64,11 @@ describe('rank', () => {
     expect(r[0].indices).toEqual([]);
   });
 
+  it('matches a hyphenated query on keyword words, as the keywords are split', () => {
+    const r = rank('sign-in', [{ title: 'Go to admin sign-on', keywords: 'sign in sso' }], (i) => i.title, (i) => i.keywords);
+    expect(r.map((x) => x.item.title)).toEqual(['Go to admin sign-on']);
+  });
+
   it('preserves input order for an empty query', () => {
     expect(rank('', items, (i) => i.title).map((x) => x.item)).toEqual(items);
   });

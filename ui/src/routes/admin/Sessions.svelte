@@ -58,7 +58,7 @@
 <div class="adm-head">
   <div>
     <h2>Sessions</h2>
-    <p>Browsers signed in right now, across everyone. Sign one out if a device is lost or you don't recognise it. To sign someone out everywhere, open them in Users.</p>
+    <p>Browsers signed on right now, across everyone. Sign one out if a device is lost or you don't recognize it. To sign someone out everywhere, open them in Users.</p>
   </div>
 </div>
 
@@ -80,7 +80,7 @@
     </EmptyState>
   </div>
 {:else if !pager.state.items.length}
-  <div class="panel"><EmptyState icon="laptop" title="Nobody is signed in">{filters.user ? 'This person has no active sessions.' : 'Sessions appear here as people sign in.'}</EmptyState></div>
+  <div class="panel"><EmptyState icon="laptop" title="Nobody is signed on">{filters.user ? 'This person has no active sessions.' : 'Sessions appear here as people sign on.'}</EmptyState></div>
 {:else}
   <div class="adm-meta"><span>{pager.state.total != null ? `${formatCount(pager.state.total)} active ${pager.state.total === 1 ? 'session' : 'sessions'}` : ''}</span></div>
   <div class="adm-table-wrap">
@@ -91,7 +91,7 @@
           <th scope="col">Person</th>
           <th scope="col">Device</th>
           <th scope="col" class="hide-sm">Last active</th>
-          <th scope="col" class="hide-md">Signed in</th>
+          <th scope="col" class="hide-md">Signed on</th>
           <th scope="col" class="hide-md">Expires</th>
           <th scope="col" class="actions"><span class="visually-hidden">Actions</span></th>
         </tr>
@@ -138,7 +138,7 @@
       {#if target.current}
         This is the session you're using now, so you'll be signed out straight away.
       {:else}
-        {target.user.display_name || target.user.username} will be signed out of {device(target).text}. They can sign in again unless their account is deactivated.
+        {target.user.display_name || target.user.username} will be signed out of {device(target).text}. They can sign on again unless their account is deactivated.
       {/if}
     </p>
   {/if}

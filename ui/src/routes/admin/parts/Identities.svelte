@@ -35,7 +35,7 @@
     if (!Array.isArray(methods)) return null;
     const m = methods.find((x) => x.provider_id === i.provider_id);
     if (!m) return { tone: 'neutral', label: 'Provider is off' };
-    return m.proven ? { tone: 'accent', label: 'Signed in with it' } : { tone: 'warn', label: 'Not used yet' };
+    return m.proven ? { tone: 'accent', label: 'Signed on with it' } : { tone: 'warn', label: 'Not used yet' };
   }
 
   function load() {
@@ -95,7 +95,7 @@
       onchanged({ auth_source: created.kind });
       onsigninmethod();
       linkOpen = false;
-      toast.success(`Linked. ${name} now signs in with ${created.provider_name ?? 'that provider'}.`);
+      toast.success(`Linked. ${name} now signs on with ${created.provider_name ?? 'that provider'}.`);
     } catch (err) {
       // 422: field errors or a refused link (e.g. your own account); 409: it would lock out every admin.
       // Field errors on the two fields show there; anything else (or a refusal) above the form.
@@ -140,7 +140,7 @@
 
 <Dialog open={!!unlinkTarget} onclose={() => (unlinkTarget = null)} size="sm" title="Unlink {unlinkTarget?.provider_name ?? 'this provider'}?">
   <p class="muted">
-    {name} won't be able to sign in with {unlinkTarget?.provider_name ?? 'it'} any more. If the account has no password, they'll have no way to sign in until you reset it.
+    {name} won't be able to sign on with {unlinkTarget?.provider_name ?? 'it'} any more. If the account has no password, they'll have no way to sign on until you reset it.
   </p>
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (unlinkTarget = null)}>Cancel</Button>
@@ -148,10 +148,10 @@
   {/snippet}
 </Dialog>
 
-<Dialog bind:open={linkOpen} title="Link an external identity" description="They'll sign in through the provider from now on. Their password is removed and they're signed out everywhere.">
+<Dialog bind:open={linkOpen} title="Link an external identity" description="They'll sign on through the provider from now on. Their password is removed and they're signed out everywhere.">
   {#if refusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{refusal}</span></div>{/if}
   {#if !providers.length}
-    <p class="muted">No sign-in providers are configured yet.</p>
+    <p class="muted">No sign-on providers are configured yet.</p>
   {:else}
     <form id="link-id" class="form" onsubmit={link} novalidate>
       <Select label="Provider" bind:value={providerId} options={providers.map((p) => ({ value: p.id, label: `${p.name} (${SOURCE_LABELS[p.kind] ?? p.kind})` }))} error={errors.provider_id} />

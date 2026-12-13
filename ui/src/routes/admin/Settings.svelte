@@ -43,7 +43,7 @@
   ];
   const VISIBILITY = [
     { id: 'private', label: 'Members only', body: 'Only project members can see it.' },
-    { id: 'internal', label: 'Everyone signed in', body: 'Anyone with an account here can see it.' },
+    { id: 'internal', label: 'Everyone signed on', body: 'Anyone with an account here can see it.' },
   ];
 
   let base = $state.raw(null);
@@ -297,7 +297,7 @@
     <section class="panel sec" id="branding" aria-labelledby="h-branding">
       <div class="sec-head">
         <h3 id="h-branding">Name and look</h3>
-        <p>How this instance introduces itself on the sign-in page, in the sidebar and in browser tabs.</p>
+        <p>How this instance introduces itself on the sign-on page, in the sidebar and in browser tabs.</p>
       </div>
       <div class="two">
         <div class="stack">
@@ -431,7 +431,7 @@
     <section class="panel sec" id="defaults" aria-labelledby="h-defaults">
       <div class="sec-head">
         <h3 id="h-defaults">Projects and sessions</h3>
-        <p>Defaults for new projects and how long people stay signed in.</p>
+        <p>Defaults for new projects and how long people stay signed on.</p>
       </div>
       <fieldset>
         <legend id="l-vis">New project visibility</legend>
@@ -444,7 +444,7 @@
           <legend id="l-ttl">Session length</legend>
           {@render source(eff.session_ttl_source === 'settings', 'OXIDOCKET_SESSION_TTL_HOURS')}
         </div>
-        <p class="legend-hint">People sign in again after this long. Applies to new sign-ins; currently <strong>{eff.session_ttl_hours} hours</strong> ({Math.round((eff.session_ttl_hours / 24) * 10) / 10} days).</p>
+        <p class="legend-hint">People sign on again after this long. Applies to new sign-ons; currently <strong>{eff.session_ttl_hours} hours</strong> ({Math.round((eff.session_ttl_hours / 24) * 10) / 10} days).</p>
         {@render choices(
           'ttl_source',
           [
@@ -470,7 +470,7 @@
       <div class="sec-head row">
         <div>
           <h3 id="h-maint">Maintenance mode</h3>
-          <p>Pauses changes for everyone except administrators, for upgrades and migrations. Reading and signing in keep working; anyone who tries to save is told when to try again.</p>
+          <p>Pauses changes for everyone except administrators, for upgrades and migrations. Reading and signing on keep working; anyone who tries to save is told when to try again.</p>
         </div>
         <Lozenge tone={base.maintenance.enabled ? 'warn' : 'neutral'}>{base.maintenance.enabled ? 'On' : 'Off'}</Lozenge>
       </div>

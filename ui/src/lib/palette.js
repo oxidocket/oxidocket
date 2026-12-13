@@ -10,7 +10,7 @@ const RECENT_BOOST = 4;
 
 // Words people use for the same thing. When a command's title or keywords
 // contain any entry of a group, the whole group joins its keywords, so
-// "remove" finds Delete and "sign in" finds the SSO settings. Entries may be
+// "remove" finds Delete and "sign on" finds the SSO settings. Entries may be
 // phrases; matching is on whole words, case-insensitively.
 const SYNONYMS = [
   ['create', 'new', 'add', 'make'],
@@ -18,7 +18,7 @@ const SYNONYMS = [
   ['edit', 'change', 'update', 'modify', 'rename'],
   ['settings', 'preferences', 'configure', 'configuration', 'options', 'config'],
   ['members', 'people', 'team', 'users', 'roles', 'permissions'],
-  ['sign in', 'signin', 'sign-in', 'login', 'log in', 'sso', 'single sign-on', 'identity', 'authentication', 'auth'],
+  ['sign on', 'sign-on', 'signon', 'sign in', 'signin', 'sign-in', 'login', 'log in', 'sso', 'single sign-on', 'identity', 'authentication', 'auth'],
   ['sign out', 'signout', 'logout', 'log out'],
   ['statuses', 'status', 'workflow', 'transitions', 'states', 'columns'],
   ['issue', 'ticket', 'bug', 'task', 'story', 'item'],

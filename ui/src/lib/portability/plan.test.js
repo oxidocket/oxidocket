@@ -73,7 +73,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
   expect(rows).toEqual([
     { key: 'banner.message', label: 'Banner message', before: 'No banner', after: '“Welcome”', risky: true },
     { key: 'banner.severity', label: 'Banner severity', before: 'No banner', after: 'Info', risky: true },
-    { key: 'default_project_visibility', label: 'New project visibility', before: 'Members only', after: 'Everyone signed in', risky: false },
+    { key: 'default_project_visibility', label: 'New project visibility', before: 'Members only', after: 'Everyone signed on', risky: false },
     { key: 'future_thing.a_b', label: 'Future thing › a b', before: 'none', after: '1', risky: false },
     { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
     { key: 'session_ttl_hours', label: 'Session length', before: '24 hours', after: '2000 hours', risky: true },
@@ -180,7 +180,7 @@ describe('upload errors', () => {
     expect(uploadErrorText(e(422, { archive: ['the archive is not a valid .tar.zst file: Unknown frame descriptor'] }), 'project')).toBe('The archive is not a valid .tar.zst file: Unknown frame descriptor.');
     expect(uploadErrorText(e(413, null, 'too large'), 'project')).toMatch(/larger than this server accepts/);
     expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
-    expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign in again, then upload the file again.');
+    expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign on again, then upload the file again.');
   });
 });
 
@@ -234,7 +234,7 @@ describe('matched people', () => {
 describe('plain language', () => {
   it('turns API instructions into what to do in the review', () => {
     expect(plainMessage('users.ndjson (root): matches the administrator account root by username: confirm with user_mapping (map it to that account, or "create" a placeholder instead), since the import would attribute work to an administrator')).toBe('Matches the administrator account root by username: choose whether this is the same person, since the import would attribute work to an administrator.');
-    expect(plainMessage('an account named kim exists here but signs in via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs in via ldap, not local: choose whether this is the same person.');
+    expect(plainMessage('an account named kim exists here but signs on via ldap, not local; map this user explicitly with user_mapping (to that account or "create")')).toBe('An account named kim exists here but signs on via ldap, not local: choose whether this is the same person.');
     // Markdown from a banner reads as plain text; notes end as sentences.
     expect(plainMessage('the archived settings show an info banner to every user: “Hello **all**, see `docs`”')).toBe('The archived settings show an info banner to every user: “Hello all, see docs”.');
     expect(plainText('Hello **all**')).toBe('Hello all');

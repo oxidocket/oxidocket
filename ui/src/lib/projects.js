@@ -5,7 +5,7 @@
 /** Visibility values accepted by the API (`private` | `internal`). */
 export const VISIBILITY = {
   private: { label: 'Members only', short: 'Members', icon: 'lock' },
-  internal: { label: 'Everyone signed in', short: 'Signed-in users', icon: 'user' },
+  internal: { label: 'Everyone signed on', short: 'Signed-on users', icon: 'user' },
 };
 
 /** The visibility a new project starts with: the instance setting (`GET /instance`). */

@@ -196,7 +196,7 @@ fn email_encryption(f: &Facts) -> Check {
             Status::Fail,
             "Stored email addresses cannot be read",
             format!(
-                "{} stored email address(es) do not open with this OXIDOCKET_SECRET_KEY: the key was changed, or the rows were damaged. Restore the original key. Those users show no email and cannot sign in by email; an administrator can set a new address (PATCH /users/{{id}}).",
+                "{} stored email address(es) do not open with this OXIDOCKET_SECRET_KEY: the key was changed, or the rows were damaged. Restore the original key. Those users show no email and cannot sign on by email; an administrator can set a new address (PATCH /users/{{id}}).",
                 f.unreadable_emails
             ),
             CONFIG_DOCS,
@@ -216,7 +216,7 @@ fn proxy_hops(f: &Facts) -> Check {
     let id = "trusted_proxy_hops";
     match (f.trusted_proxy_hops, f.forwarded_for_seen) {
         (0, true) => check(id, Status::Warn, "Proxy detected, client IPs not trusted",
-            "Requests arrive with X-Forwarded-For while OXIDOCKET_TRUSTED_PROXY_HOPS is 0. If a proxy or load balancer really is in front of the pods, every client appears to come from it and shares one login rate limit: set the variable to the number of proxies. Clients can send this header themselves, so never raise it without a proxy, or they could spoof their address.", CONFIG_DOCS)
+            "Requests arrive with X-Forwarded-For while OXIDOCKET_TRUSTED_PROXY_HOPS is 0. If a proxy or load balancer really is in front of the pods, every client appears to come from it and shares one sign-on rate limit: set the variable to the number of proxies. Clients can send this header themselves, so never raise it without a proxy, or they could spoof their address.", CONFIG_DOCS)
             .snippet("OXIDOCKET_TRUSTED_PROXY_HOPS=1  # one per proxy in front of the pods"),
         (0, false) => check(id, Status::Ok, "Client IPs read correctly",
             "No proxy detected; client addresses are taken from the connection.", CONFIG_DOCS),

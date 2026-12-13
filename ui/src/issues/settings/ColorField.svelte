@@ -19,8 +19,8 @@
   {#each PRESETS as c (c)}
     <button type="button" role="radio" aria-checked={value === c} aria-label={colorLabel(c)} class="sw" style:--c={c} onclick={() => pick(c)} {@attach tooltip(colorLabel(c))}></button>
   {/each}
-  <label class="custom" {@attach tooltip('Custom colour')}>
-    <span class="visually-hidden">Custom colour</span>
+  <label class="custom" {@attach tooltip('Custom color')}>
+    <span class="visually-hidden">Custom color</span>
     <input type="color" {value} onchange={(e) => pick(e.currentTarget.value)} />
   </label>
 </div>

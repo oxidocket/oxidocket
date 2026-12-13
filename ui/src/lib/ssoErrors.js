@@ -7,18 +7,18 @@
 
 /** @type {Record<string, string>} */
 export const SSO_ERRORS = {
-  idp_unavailable: "We couldn't reach your sign-in provider. Try again in a moment, or ask your administrator to check it.",
-  idp_misconfigured: "This sign-in provider isn't set up correctly yet. Ask your administrator to test it.",
-  idp_denied: 'Sign-in was cancelled or refused at your sign-in provider.',
-  idp_error: "Your sign-in provider's answer couldn't be verified. Try again; if it keeps happening, tell your administrator.",
-  saml_rejected: "Your sign-in provider's answer couldn't be verified. Try again; if it keeps happening, tell your administrator.",
-  saml_replayed: 'That sign-in was already used. Start again.',
-  login_expired: 'That sign-in took too long or was already used. Start again.',
-  login_wrong_browser: 'That sign-in was started in a different browser or tab that has since closed. Start again here.',
-  email_conflict: 'An account with your email address already exists. Ask an administrator to link it to your sign-in provider.',
+  idp_unavailable: "We couldn't reach your sign-on provider. Try again in a moment, or ask your administrator to check it.",
+  idp_misconfigured: "This sign-on provider isn't set up correctly yet. Ask your administrator to test it.",
+  idp_denied: 'Sign-on was canceled or refused at your sign-on provider.',
+  idp_error: "Your sign-on provider's answer couldn't be verified. Try again; if it keeps happening, tell your administrator.",
+  saml_rejected: "Your sign-on provider's answer couldn't be verified. Try again; if it keeps happening, tell your administrator.",
+  saml_replayed: 'That sign-on was already used. Start again.',
+  login_expired: 'That sign-on took too long or was already used. Start again.',
+  login_wrong_browser: 'That sign-on was started in a different browser or tab that has since closed. Start again here.',
+  email_conflict: 'An account with your email address already exists. Ask an administrator to link it to your sign-on provider.',
   not_provisioned: "You don't have an account yet. Ask an administrator to create one for you.",
   account_inactive: 'Your account is deactivated. Ask an administrator to reactivate it.',
-  missing_subject: "Your sign-in provider didn't say who you are. Tell your administrator.",
+  missing_subject: "Your sign-on provider didn't say who you are. Tell your administrator.",
 };
 
 const FALLBACK = "Single sign-on didn't work. Try again, or ask your administrator.";

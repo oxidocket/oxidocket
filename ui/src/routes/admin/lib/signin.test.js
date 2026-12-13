@@ -8,7 +8,7 @@ describe('signInSummary', () => {
     expect(signInSummary({ sign_in_method: 'password', sign_in_methods: [{ method: 'password' }] })).toEqual({ state: 'password', text: 'Password', unproven: [] });
     const sso = signInSummary({ sign_in_method: 'sso', sign_in_methods: [{ method: 'saml', provider_id: 'p', provider_name: 'Acme ADFS', proven: true }] });
     expect(sso).toMatchObject({ state: 'sso', text: 'Acme ADFS (SAML)' });
-    expect(signInSummary({ sign_in_method: 'none', sign_in_methods: [] })).toMatchObject({ state: 'none', text: 'Nothing: no password and no enabled sign-in provider' });
+    expect(signInSummary({ sign_in_method: 'none', sign_in_methods: [] })).toMatchObject({ state: 'none', text: 'Nothing: no password and no enabled sign-on provider' });
   });
 
   it('flags linked identities that have never been used', () => {
@@ -35,7 +35,7 @@ describe('impactVerdict', () => {
   it('validator scenario: an SSO-only admin on a disabled provider and an unreachable LDAP block turning off passwords', () => {
     // The admin's auth_source is "oidc" but the provider is off; LDAP is on but unreachable.
     // Only the server's dry run knows: it says no admin could sign in.
-    expect(impactVerdict({ affected_users: 162, affected_admins: 7, locks_out_all_admins: true })).toMatchObject({ blocked: true, reason: 'No administrator could sign in afterwards.' });
+    expect(impactVerdict({ affected_users: 162, affected_admins: 7, locks_out_all_admins: true })).toMatchObject({ blocked: true, reason: 'No administrator could sign on afterwards.' });
     // And if the dry run itself fails (e.g. the server times out), it's still blocked.
     expect(impactVerdict(Object.assign(new Error('Gateway Timeout'), { status: 504 })).blocked).toBe(true);
   });

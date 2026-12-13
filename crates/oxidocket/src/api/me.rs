@@ -57,7 +57,7 @@ fn require_session(user: &AuthUser) -> ApiResult<()> {
         Ok(())
     } else {
         Err(ApiError::forbidden(
-            "API tokens cannot manage credentials; sign in with a browser session",
+            "API tokens cannot manage credentials; sign on with a browser session",
         ))
     }
 }
@@ -102,7 +102,7 @@ async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
 }
 
 /// The caller as `Me`. A pending "must change password" does not apply to a
-/// session started by an SSO sign-in (it never used the local password).
+/// session started by an SSO sign-on (it never used the local password).
 async fn load_me(state: &AppState, caller: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
     let mut user = users::get(&state.db, &state.config.secret_key, caller.id).await?;
     if user.must_change_password == Some(true)
@@ -129,7 +129,7 @@ fn audit_self<'a>(user: &AuthUser, action: &'a str, data: Value) -> audit::Entry
     }
 }
 
-/// The signed-in user, with preferences.
+/// The signed-on user, with preferences.
 #[utoipa::path(
     get, path = "/me", tag = "me", operation_id = "getMe",
     responses((status = 200, body = Me), (status = 401, body = Problem))
@@ -142,16 +142,16 @@ async fn get_me(
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
-/// Who is signed in, if anyone.
+/// Who is signed on, if anyone.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SessionProbe {
     pub signed_in: bool,
-    /// Present when signed in: the same body as `GET /me`.
+    /// Present when signed on: the same body as `GET /me`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub me: Option<Me>,
 }
 
-/// Whether this browser (or token) is signed in, and as whom. Public: answers
+/// Whether this browser (or token) is signed on, and as whom. Public: answers
 /// 200 for anonymous callers, so clients can check without provoking a 401.
 /// An invalid API token is still rejected.
 #[utoipa::path(
@@ -291,7 +291,7 @@ async fn put_preferences(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ChangePassword {
-    /// Required, except right after signing in with an administrator-issued
+    /// Required, except right after signing on with an administrator-issued
     /// temporary password (see `PROOF_CONDITION`).
     #[serde(default)]
     pub current_password: Option<String>,
@@ -301,21 +301,21 @@ pub struct ChangePassword {
     pub revoke_tokens: bool,
 }
 
-/// Backstop on top of the one-shot marker: a sign-in older than this no
+/// Backstop on top of the one-shot marker: a sign-on older than this no
 /// longer stands in for the current password.
 const PROOF_MAX_AGE_MINUTES: i32 = 5;
 
 /// The session-proof condition, shared by the check and the consume:
 /// `$1` session token hash, `$2` user id, `$3` proof of the current hash.
 ///
-/// During a forced change (`must_change_password`) the person signed in with
+/// During a forced change (`must_change_password`) the person signed on with
 /// the temporary password seconds ago, so asking for it again adds nothing.
-/// That sign-in left a one-shot marker on its session: the SHA-256 of the
+/// That sign-on left a one-shot marker on its session: the SHA-256 of the
 /// password hash it verified (`api::auth::finish_login_checked`, which also
 /// refuses to create the session if the hash was replaced meanwhile). The
 /// marker only counts while it matches the *current* hash (an admin reset in
 /// between invalidates it), on a password (not SSO) session, for a few
-/// minutes, and once. A cookie without it (stolen, or from an SSO sign-in)
+/// minutes, and once. A cookie without it (stolen, or from an SSO sign-on)
 /// must give the current password like any other change.
 const PROOF_CONDITION: &str = "s.token_hash = $1 AND s.user_id = $2 AND NOT s.via_sso
      AND s.proves_password = $3
@@ -371,7 +371,7 @@ async fn swap_password(
     .rows_affected();
     if changed == 0 {
         return Err(ApiError::conflict(
-            "your password was changed meanwhile; sign in again with the new one",
+            "your password was changed meanwhile; sign on again with the new one",
         ));
     }
     Ok(())
@@ -412,7 +412,7 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
 ///
 /// Wrong current passwords are audited and limited per account, separately
 /// from anonymous login failures. `current_password` may be omitted only
-/// during a forced change, once, from the session that just signed in with
+/// during a forced change, once, from the session that just signed on with
 /// the temporary password (within 5 minutes, and only while that password is
 /// still current). The change applies only if the verified password is
 /// still the current one.
@@ -444,7 +444,7 @@ async fn change_password(
             .await?;
     let Some(stored) = stored else {
         return Err(ApiError::conflict(
-            "this account signs in through an identity provider and has no local password",
+            "this account signs on through an identity provider and has no local password",
         ));
     };
     let proven =

@@ -217,7 +217,7 @@ async function upload(path, form, { onProgress, signal } = {}) {
       else reject(failure(xhr.status, data, { get: (k) => xhr.getResponseHeader(k) }, {}));
     };
     xhr.onerror = () => reject(new ApiError(0, { title: 'Network error', detail: 'The upload did not reach the server. Check your connection and try again.' }));
-    xhr.onabort = () => reject(new DOMException('The upload was cancelled', 'AbortError'));
+    xhr.onabort = () => reject(new DOMException('The upload was canceled', 'AbortError'));
     signal?.addEventListener('abort', () => xhr.abort(), { once: true });
     xhr.send(form);
   });

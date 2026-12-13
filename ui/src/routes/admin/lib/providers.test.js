@@ -120,7 +120,7 @@ it('survives blocked storage', () => {
 
   it('warns before enabling an untested or failing provider', () => {
     expect(enableWarning(null)).toMatch(/hasn’t been tested/);
-    expect(enableWarning({ ok: false, message: 'Couldn’t reach it.' })).toBe('Its last test failed, so people may not be able to sign in with it.');
+    expect(enableWarning({ ok: false, message: 'Couldn’t reach it.' })).toBe('Its last test failed, so people may not be able to sign on with it.');
     expect(enableWarning({ ok: true, message: 'fine' })).toBeNull();
   });
 });

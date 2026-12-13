@@ -90,7 +90,7 @@
 <section class="panel card" aria-labelledby="pw-title">
   <h2 id="pw-title">Password</h2>
   {#if managed}
-    <p class="lede">You sign in through your organisation, so your password is managed there.</p>
+    <p class="lede">You sign on through your organization, so your password is managed there.</p>
   {:else}
     <p class="lede">Changing your password signs you out everywhere except this browser.</p>
     <form onsubmit={changePassword} novalidate>
@@ -109,8 +109,8 @@
 </section>
 
 <section class="panel card" aria-labelledby="sessions-title">
-  <h2 id="sessions-title">Where you're signed in</h2>
-  <p class="lede">Sign out of devices you don't recognise or no longer use.</p>
+  <h2 id="sessions-title">Where you're signed on</h2>
+  <p class="lede">Sign out of devices you don't recognize or no longer use.</p>
 
   {#if sessionsStatus === 'loading'}
     <div class="list">{#each { length: 2 } as _}<div class="row"><Skeleton width="36px" height="36px" radius="10px" /><div class="grow"><Skeleton width="40%" /><div style="height:6px"></div><Skeleton width="60%" /></div></div>{/each}</div>
@@ -133,7 +133,7 @@
             </div>
             <div class="when muted">
               <span title={formatDateTime(s.last_seen_at)}>Active {relativeTime(s.last_seen_at)}</span>
-              <span>Signed in {formatDateTime(s.created_at)}</span>
+              <span>Signed on {formatDateTime(s.created_at)}</span>
               {#if s.ip}<span>from <span class="mono">{s.ip}</span></span>{/if}
             </div>
           </div>

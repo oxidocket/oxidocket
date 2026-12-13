@@ -27,7 +27,7 @@
     <div>
       <strong>This server isn't set up yet.</strong>
       <p>
-        There are no accounts, so nobody can sign in. An administrator creates the first one on the server with
+        There are no accounts, so nobody can sign on. An administrator creates the first one on the server with
         <code>oxidocket create-admin &lt;username&gt;</code>, or by starting it with <code>OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD</code> set.
       </p>
     </div>

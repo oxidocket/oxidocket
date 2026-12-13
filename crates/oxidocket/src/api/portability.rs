@@ -190,7 +190,7 @@ async fn export_projects(
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 struct InstanceExportParams {
-    /// Include password hashes so local accounts can sign in after a
+    /// Include password hashes so local accounts can sign on after a
     /// restore. Sensitive: off by default, recorded in the audit log.
     #[serde(default)]
     include_password_hashes: bool,

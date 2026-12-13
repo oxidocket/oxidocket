@@ -37,7 +37,7 @@
   );
 
   // Auth gating: anonymous users go to sign-in (remembering where they were);
-  // signed-in users never see the sign-in screen.
+  // signed-in users never see the sign-on screen.
   $effect(() => {
     if (session.status === 'anon' && !isPublic && nav.route) {
       const next = nav.href === '/' ? '' : `?next=${encodeURIComponent(nav.href)}`;

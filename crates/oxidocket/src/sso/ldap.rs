@@ -284,7 +284,7 @@ pub async fn authenticate(
     if entries.len() > 1 {
         tracing::warn!(
             count = entries.len(),
-            "LDAP user filter matched more than one entry; refusing login"
+            "LDAP user filter matched more than one entry; refusing sign-on"
         );
     }
     let entry = (entries.len() == 1)

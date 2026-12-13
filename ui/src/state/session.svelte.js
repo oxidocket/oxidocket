@@ -160,17 +160,17 @@ export function updateUser(me) {
 onThemePersist((pref) => savePrefs({ theme: pref, picked_theme: true }));
 
 // A 401 on an authenticated call means the session ended (expired, revoked or
-// signed out elsewhere). Drop to the sign-in screen, remembering where we were.
+// signed out elsewhere). Drop to the sign-on screen, remembering where we were.
 //
 // The screen stays as it is: shell/ReauthDialog.svelte asks for the password
 // in a modal, so unsaved work survives. Signing in as someone else goes
-// through the sign-in page instead (endSession).
+// through the sign-on page instead (endSession).
 onUnauthorized(() => {
   if (session.status !== 'authed') return;
   session.expired = true;
 });
 
-/** Leave the expired session for the sign-in page (another account or SSO). */
+/** Leave the expired session for the sign-on page (another account or SSO). */
 export function endSession() {
   session.status = 'anon';
   session.user = null;
@@ -210,7 +210,7 @@ export function verifyIdentity() {
 
 const switchedMessage = () =>
   session.switchedTo
-    ? `This tab is no longer signed in as ${session.user?.display_name || session.user?.username}. Reload to continue as ${session.switchedTo.display_name || session.switchedTo.username}.`
+    ? `This tab is no longer signed on as ${session.user?.display_name || session.user?.username}. Reload to continue as ${session.switchedTo.display_name || session.switchedTo.username}.`
     : null;
 // Never write as someone other than the person this tab shows.
 onBeforeWrite(() => (verifying ? verifying.then(switchedMessage) : switchedMessage()));

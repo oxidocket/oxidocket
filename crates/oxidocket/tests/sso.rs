@@ -1107,7 +1107,7 @@ async fn sso_never_links_by_email_and_admin_links_revoke_local_credentials(pool:
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(who.id, squatter.id, "the linked identity signs in");
+    assert_eq!(who.id, squatter.id, "the linked identity signs on");
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1717,7 +1717,7 @@ async fn unlinking_reports_the_remaining_sign_in_method(pool: PgPool) {
         .assert_status(201);
     // Prove the identity by signing in through it once.
     saml_login(&app, &s, "boss-idp", BOSS).await.unwrap();
-    clear_password(&app, root.id).await; // now only boss (via SSO) can sign in
+    clear_password(&app, root.id).await; // now only boss (via SSO) can sign on
     let res = app
         .delete(&format!(
             "/api/v1/admin/users/{}/identities/{}",

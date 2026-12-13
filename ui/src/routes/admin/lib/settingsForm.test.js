@@ -323,6 +323,6 @@ describe('describeValue', () => {
     expect(describeValue('session_ttl_hours', 24)).toBe('24 hours');
     expect(describeValue('logo_url', null)).toBe('None');
     expect(describeValue('default_project_visibility', 'private')).toBe('Members only');
-    expect(describeValue('default_project_visibility', 'internal')).toBe('Everyone signed in');
+    expect(describeValue('default_project_visibility', 'internal')).toBe('Everyone signed on');
   });
 });

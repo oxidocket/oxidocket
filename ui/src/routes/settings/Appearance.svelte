@@ -34,7 +34,7 @@
 
 <section class="panel card" aria-labelledby="appearance-title">
   <h2 id="appearance-title">Theme</h2>
-  <p class="lede">Changes apply immediately and follow you to every device you sign in on.</p>
+  <p class="lede">Changes apply immediately and follow you to every device you sign on from.</p>
 
   <div class="options" role="radiogroup" aria-labelledby="appearance-title">
     {#each Object.entries(THEME_META) as [pref, m] (pref)}

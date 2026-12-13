@@ -36,7 +36,7 @@ pub enum ApiError {
     Validation(BTreeMap<String, Vec<String>>),
     /// The session belongs to someone other than the user the client shows
     /// (`X-Oxidocket-User`): another tab switched accounts. Nothing was done.
-    #[error("this browser is now signed in as a different user; reload to continue")]
+    #[error("this browser is now signed on as a different user; reload to continue")]
     IdentityChanged,
     /// The account must change its password (an administrator handed one
     /// out) before using anything but the change step.

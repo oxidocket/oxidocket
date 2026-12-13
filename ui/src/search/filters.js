@@ -10,7 +10,7 @@ import { searchHref } from '../lib/oql/url.js';
 export const VISIBILITY = [
   { value: 'private', label: 'Only me' },
   { value: 'project', label: 'People in a project' },
-  { value: 'public', label: 'Everyone signed in' },
+  { value: 'public', label: 'Everyone signed on' },
 ];
 
 const path = (id) => `/filters/${encodeURIComponent(id)}`;

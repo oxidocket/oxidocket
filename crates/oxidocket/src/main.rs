@@ -111,7 +111,7 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
     match bootstrap::create_admin(&pool, &config.secret_key, &username, &password).await {
         Ok(_) => {
             println!(
-                "Created administrator {:?}. Sign in with that username and password.",
+                "Created administrator {:?}. Sign on with that username and password.",
                 username.trim()
             );
             Ok(())

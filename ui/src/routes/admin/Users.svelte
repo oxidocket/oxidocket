@@ -116,7 +116,7 @@
     <Select label="Role" hideLabel value={filters.role} onchange={(e) => setFilter({ role: e.currentTarget.value })} options={[{ value: 'all', label: 'Any role' }, { value: 'admin', label: 'Administrators' }, { value: 'member', label: 'Members' }]} />
   </div>
   <div class="narrow">
-    <Select label="Sign-in" hideLabel value={filters.source} onchange={(e) => setFilter({ source: e.currentTarget.value })} options={[{ value: 'all', label: 'Any sign-in' }, ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label }))]} />
+    <Select label="Sign-on" hideLabel value={filters.source} onchange={(e) => setFilter({ source: e.currentTarget.value })} options={[{ value: 'all', label: 'Any sign-on' }, ...Object.entries(SOURCE_LABELS).map(([value, label]) => ({ value, label }))]} />
   </div>
   {#if isFiltered(filters, SCHEMA)}
     <Button variant="ghost" icon="x" onclick={() => ((q = ''), navigate(PATH, { replace: true }))}>Clear</Button>
@@ -164,8 +164,8 @@
           <th scope="col">Name</th>
           <th scope="col" class="hide-md">Email</th>
           <th scope="col">Access</th>
-          <th scope="col" class="hide-sm">Sign-in</th>
-          <th scope="col" class="hide-sm">Last signed in</th>
+          <th scope="col" class="hide-sm">Sign-on</th>
+          <th scope="col" class="hide-sm">Last signed on</th>
           <th scope="col" class="hide-md">Joined</th>
         </tr>
       </thead>
@@ -186,7 +186,7 @@
               <div class="tags">
                 {#if u.is_admin}<Lozenge tone="accent">Admin</Lozenge>{/if}
                 {#if u.lockout}<span title="{u.lockout.everywhere ? 'Locked out everywhere' : 'Locked out from some addresses'} until {formatDateTime(u.lockout.until)}"><Lozenge tone="warn">Locked out</Lozenge></span>{/if}
-                {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if u.sign_in_method === 'none'}<Lozenge tone="warn">Can't sign in</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
+                {#if !u.is_active}<Lozenge tone="danger">Deactivated</Lozenge>{:else if u.sign_in_method === 'none'}<Lozenge tone="warn">Can't sign on</Lozenge>{:else if !u.is_admin}<span class="muted">Member</span>{/if}
               </div>
             </td>
             <td class="hide-sm nowrap">{SOURCE_LABELS[u.auth_source] ?? u.auth_source}</td>

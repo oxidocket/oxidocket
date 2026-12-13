@@ -152,12 +152,12 @@
 
   function toggleActive() {
     if (!user.is_active) {
-      patchUser({ is_active: true }, `${name} can sign in again`);
+      patchUser({ is_active: true }, `${name} can sign on again`);
       return;
     }
     confirm = {
       title: isSelf ? 'Deactivate your own account?' : `Deactivate ${name}?`,
-      body: `${isSelf ? 'You' : 'They'} will be signed out everywhere and can't sign in until reactivated. Their issues, comments and history stay as they are.`,
+      body: `${isSelf ? 'You' : 'They'} will be signed out everywhere and can't sign on until reactivated. Their issues, comments and history stay as they are.`,
       label: 'Deactivate',
       danger: true,
       focusAfter: '[data-ud="active-toggle"]',
@@ -171,7 +171,7 @@
       await api.post(`/users/${encodeURIComponent(user.id)}/unlock`);
       user = { ...user, lockout: undefined };
       onchanged(user);
-      toast.success(`Cleared failed sign-ins for ${name}. They can sign in now.`);
+      toast.success(`Cleared failed sign-ons for ${name}. They can sign on now.`);
     } catch (e) {
       toast.error(explainUserError(e, 'unlock this account'));
     }
@@ -380,11 +380,11 @@
         <Icon name="alert" size={16} />
         <div>
           {#if local}
-            <span>{name} can't sign in: there's no password on the account and no enabled sign-in provider. Set a password, or link an identity at a provider that's on.</span>
+            <span>{name} can't sign on: there's no password on the account and no enabled sign-on provider. Set a password, or link an identity at a provider that's on.</span>
             <Button size="sm" variant="primary" icon="key" onclick={openReset}>Set a password</Button>
           {:else}
-            <span>{name} can't sign in: their identity is linked to a provider that's off. Turn the provider back on, or unlink the identity below and then set a password.</span>
-            <Button size="sm" href="/admin/auth">Go to sign-in providers</Button>
+            <span>{name} can't sign on: their identity is linked to a provider that's off. Turn the provider back on, or unlink the identity below and then set a password.</span>
+            <Button size="sm" href="/admin/auth">Go to sign-on providers</Button>
           {/if}
         </div>
       </div>
@@ -407,13 +407,13 @@
       {:else}
         <dl class="adm-dl">
           <dt>Email</dt><dd>{user.email ?? '–'}</dd>
-          <dt>Signs in with</dt>
+          <dt>Signs on with</dt>
           <dd>
             {ways ? ways.text : (SOURCE_LABELS[user.auth_source] ?? user.auth_source)}
-            {#if ways?.unproven.length}<span class="adm-sub">Not used yet means they haven't signed in through it, so it isn't counted as a way in.</span>{/if}
+            {#if ways?.unproven.length}<span class="adm-sub">Not used yet means they haven't signed on through it, so it isn't counted as a way in.</span>{/if}
           </dd>
           <dt>Joined</dt><dd>{formatDateTime(user.created_at)}</dd>
-          <dt>Last signed in</dt><dd title={formatDateTime(user.last_login_at)}>{user.last_login_at ? relativeTime(user.last_login_at) : 'Never'}</dd>
+          <dt>Last signed on</dt><dd title={formatDateTime(user.last_login_at)}>{user.last_login_at ? relativeTime(user.last_login_at) : 'Never'}</dd>
           <dt>ID</dt><dd><button type="button" class="copy-id mono" onclick={() => copyText(user.id, 'User ID copied')} title="Copy">{user.id}</button></dd>
         </dl>
       {/if}
@@ -430,19 +430,19 @@
           <Button size="sm" onclick={toggleAdmin}>{user.is_admin ? 'Remove admin' : 'Make admin'}</Button>
         </li>
         <li>
-          <div><strong>{user.is_active ? 'Active' : 'Deactivated'}</strong><p>{user.is_active ? 'Can sign in and work.' : "Can't sign in. Their work stays as it is."}</p></div>
+          <div><strong>{user.is_active ? 'Active' : 'Deactivated'}</strong><p>{user.is_active ? 'Can sign on and work.' : "Can't sign on. Their work stays as it is."}</p></div>
           <Button size="sm" variant={user.is_active ? 'secondary' : 'primary'} onclick={toggleActive} data-ud="active-toggle">{user.is_active ? 'Deactivate' : 'Reactivate'}</Button>
         </li>
       </ul>
     </section>
 
     <section class="adm-block" aria-labelledby="ud-security">
-      <h3 id="ud-security">Sign-in and security</h3>
+      <h3 id="ud-security">Sign-on and security</h3>
       <ul class="acts" role="list">
         <li>
           {#if isSelf}
             <!-- A reset signs the account out everywhere, this browser included: use the normal flow. -->
-            <div><strong>Your password</strong><p>Change it in your own settings, which keeps you signed in here.</p></div>
+            <div><strong>Your password</strong><p>Change it in your own settings, which keeps you signed on here.</p></div>
             <Button size="sm" icon="key" href="/settings/security">Change</Button>
           {:else}
             <div>
@@ -459,7 +459,7 @@
               <p>{lockoutText(user.lockout, formatDateTime)} Unlocking clears the failed attempts.</p>
             </div>
           {:else}
-            <div><strong>Not locked out</strong><p>Too many wrong passwords block sign-in for a while. When that happens you can lift it here.</p></div>
+            <div><strong>Not locked out</strong><p>Too many wrong passwords block sign-on for a while. When that happens you can lift it here.</p></div>
           {/if}
           <Button size="sm" icon="unlock" variant={user.lockout ? 'primary' : 'secondary'} disabled={!user.lockout} onclick={unlock}>Unlock</Button>
         </li>
@@ -471,13 +471,13 @@
     </section>
 
     <section class="adm-block" aria-labelledby="ud-sessions">
-      <h3 id="ud-sessions">Signed in on</h3>
+      <h3 id="ud-sessions">Signed on from</h3>
       {#if sessionsStatus === 'loading'}
         <Skeleton lines={2} />
       {:else if sessionsStatus === 'error'}
         <p class="muted">Sessions didn't load.</p>
       {:else if !sessions.length}
-        <p class="muted">Not signed in anywhere right now.</p>
+        <p class="muted">Not signed on anywhere right now.</p>
       {:else}
         <ul class="sessions" role="list">
           {#each sessions as s (s.id)}
@@ -576,9 +576,9 @@
     <p>
       Ended <strong>{plural(signedOut.sessions_revoked, 'session')}</strong>{#if alsoTokens}{' '}and revoked <strong>{plural(signedOut.tokens_revoked, 'API token')}</strong>{/if}.
     </p>
-    {#if isSelf}<p class="muted">That includes this browser, so you'll be asked to sign in again.</p>{/if}
+    {#if isSelf}<p class="muted">That includes this browser, so you'll be asked to sign on again.</p>{/if}
   {:else}
-    <p class="muted">Every browser session ends straight away{isSelf ? ', including this one' : ''}. They can sign in again unless you also deactivate the account.</p>
+    <p class="muted">Every browser session ends straight away{isSelf ? ', including this one' : ''}. They can sign on again unless you also deactivate the account.</p>
     <label class="check"><input type="checkbox" bind:checked={alsoTokens} /> Also revoke their API tokens</label>
   {/if}
   {#snippet footer()}
@@ -595,11 +595,11 @@
   {#if resetResult?.generated_password}
     <div class="done">
       <SecretReveal secret={resetResult.generated_password} bind:copied />
-      <p class="muted">Signed out of {plural(resetResult.sessions_revoked, 'session')}; {plural(resetResult.tokens_revoked, 'API token')} revoked.{requireChange ? ' They’ll choose their own password when they sign in.' : ''}</p>
+      <p class="muted">Signed out of {plural(resetResult.sessions_revoked, 'session')}; {plural(resetResult.tokens_revoked, 'API token')} revoked.{requireChange ? ' They’ll choose their own password when they sign on.' : ''}</p>
     </div>
   {:else}
     <form id="reset-pw" class="reset" onsubmit={resetPassword} novalidate>
-      <p class="muted">They'll be signed out everywhere, their API tokens are revoked and any sign-in lockout is cleared.</p>
+      <p class="muted">They'll be signed out everywhere, their API tokens are revoked and any sign-on lockout is cleared.</p>
       <div class="choices" role="radiogroup" aria-label="New password">
         <label class="opt" class:on={resetMode === 'generate'}>
           <input type="radio" name="reset-mode" value="generate" bind:group={resetMode} />
@@ -613,7 +613,7 @@
       {#if resetMode === 'set'}
         <Input label="New password" type="password" bind:value={newPassword} error={resetErrors.new_password} autocomplete="new-password" hint="At least {minPassword} characters." />
       {/if}
-      <label class="check"><input type="checkbox" bind:checked={requireChange} /> Ask them to choose a new password when they next sign in</label>
+      <label class="check"><input type="checkbox" bind:checked={requireChange} /> Ask them to choose a new password when they next sign on</label>
     </form>
   {/if}
   {#snippet footer()}

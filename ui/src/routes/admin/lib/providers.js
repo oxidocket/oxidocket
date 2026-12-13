@@ -17,7 +17,7 @@ const FIELDS = {
     { key: 'starttls', label: 'Upgrade ldap:// with StartTLS', type: 'bool', default: false, hint: 'Recommended when not using ldaps://.' },
     { key: 'bind_dn', label: 'Service account DN', placeholder: 'cn=oxidocket,ou=services,dc=example,dc=org', hint: 'Used to search for users. Leave empty to search anonymously.' },
     { key: 'user_base_dn', label: 'User search base', required: true, placeholder: 'ou=people,dc=example,dc=org' },
-    { key: 'user_filter', label: 'User filter', default: '(&(objectClass=person)(uid={username}))', hint: '{username} is replaced by the escaped login name.' },
+    { key: 'user_filter', label: 'User filter', default: '(&(objectClass=person)(uid={username}))', hint: '{username} is replaced by the escaped username.' },
     { key: 'id_attribute', label: 'Unique ID attribute', default: 'entryUUID', hint: 'objectGUID on Active Directory.', advanced: true },
     { key: 'group_base_dn', label: 'Group search base', placeholder: 'ou=groups,dc=example,dc=org', advanced: true },
     { key: 'group_filter', label: 'Group filter', default: '(|(member={dn})(uniqueMember={dn})(memberUid={username}))', advanced: true },
@@ -48,8 +48,8 @@ const MAPPING = [
   { key: 'email', label: 'Email attribute' },
   { key: 'display_name', label: 'Display name attribute' },
   { key: 'groups', label: 'Groups attribute', hint: 'Empty turns group mapping off.' },
-  { key: 'admin_groups', label: 'Administrator groups', type: 'list', default: [], hint: 'One per line. Members become administrators; everyone else loses admin rights at sign-in. Empty: manage admins here.' },
-  { key: 'auto_create', label: 'Create accounts on first sign-in', type: 'bool', default: true },
+  { key: 'admin_groups', label: 'Administrator groups', type: 'list', default: [], hint: 'One per line. Members become administrators; everyone else loses admin rights at sign-on. Empty: manage admins here.' },
+  { key: 'auto_create', label: 'Create accounts on first sign-on', type: 'bool', default: true },
 ];
 
 /** The write-only secret each kind takes. */
@@ -184,9 +184,9 @@ export function runTest(api, p) {
 
 /** Why turning on a provider deserves a second thought, or null after a passing test. */
 export function enableWarning(test) {
-  if (!test) return 'It hasn’t been tested since it was last changed. People may not be able to sign in with it.';
+  if (!test) return 'It hasn’t been tested since it was last changed. People may not be able to sign on with it.';
   // The result itself is shown next to this warning.
-  if (!test.ok) return 'Its last test failed, so people may not be able to sign in with it.';
+  if (!test.ok) return 'Its last test failed, so people may not be able to sign on with it.';
   return null;
 }
 

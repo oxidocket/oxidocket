@@ -139,7 +139,7 @@ pub struct LoginResponse {
 
 /// Start a browser session for an authenticated user and audit the login.
 /// Every SSO flow (LDAP, OIDC, SAML) and signup ends here; a local password
-/// sign-in uses [`finish_login_checked`]. Any existing session cookie on the
+/// sign-on uses [`finish_login_checked`]. Any existing session cookie on the
 /// request is revoked first (session rotation).
 pub async fn finish_login(
     state: &AppState,
@@ -154,10 +154,10 @@ pub async fn finish_login(
         .ok_or(ApiError::Unauthenticated)
 }
 
-/// [`finish_login`] for a local password sign-in that verified
+/// [`finish_login`] for a local password sign-on that verified
 /// `verified_hash`. The session is created in one transaction with a
 /// row lock on the user that re-checks the hash is still current and the
-/// account active, so a sign-in with an old password that was already in
+/// account active, so a sign-on with an old password that was already in
 /// flight when an administrator reset it (or deactivated the account) gets
 /// no session: `Ok(None)`, to be answered with the usual 401. The session
 /// carries the one-shot proof marker of that hash (see `POST /me/password`).
@@ -285,7 +285,7 @@ struct Credentials {
     is_active: bool,
 }
 
-/// Sign in with a username (or email) and password. Sets the session cookie.
+/// Sign on with a username (or email) and password. Sets the session cookie.
 ///
 /// Requires `X-Requested-With: oxidocket`. Wrong usernames and wrong
 /// passwords get the same 401. Repeated failures are slowed down and then
@@ -295,9 +295,9 @@ struct Credentials {
     security(()),
     request_body = LoginRequest,
     responses(
-        (status = 200, body = LoginResponse, description = "Signed in; `oxidocket_session` cookie set"),
+        (status = 200, body = LoginResponse, description = "Signed on; `oxidocket_session` cookie set"),
         (status = 401, body = Problem, description = "Invalid username or password"),
-        (status = 403, body = Problem, description = "Missing CSRF header, or local login is disabled"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or local sign-on is disabled"),
         (status = 429, body = Problem, description = "Too many failed attempts"),
     )
 )]
@@ -313,7 +313,7 @@ async fn login(
     // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
     if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
         return Err(ApiError::forbidden(
-            "username and password login is disabled; use single sign-on",
+            "username and password sign-on is disabled; use single sign-on",
         ));
     }
     // An email signs in under any spelling (case, domain in Unicode or ASCII
@@ -490,7 +490,7 @@ pub struct SignupRequest {
     pub display_name: Option<String>,
 }
 
-/// Create an account and sign in. Only when `OXIDOCKET_ALLOW_SIGNUP` is on.
+/// Create an account and sign on. Only when `OXIDOCKET_ALLOW_SIGNUP` is on.
 ///
 /// Requires `X-Requested-With: oxidocket`. Rate limited per client IP.
 #[utoipa::path(
@@ -498,7 +498,7 @@ pub struct SignupRequest {
     security(()),
     request_body = SignupRequest,
     responses(
-        (status = 201, body = LoginResponse, description = "Account created and signed in"),
+        (status = 201, body = LoginResponse, description = "Account created and signed on"),
         (status = 403, body = Problem, description = "Signup disabled or missing CSRF header"),
         (status = 422, body = Problem, description = "Validation failed"),
         (status = 429, body = Problem, description = "Too many signups from this address"),

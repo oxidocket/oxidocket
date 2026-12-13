@@ -161,7 +161,7 @@ async fn ldap_failures_take_the_same_time_for_known_and_unknown_names() {
         unknown.push(time("nobody-here").await);
     }
     let (k, u) = (median(known), median(unknown));
-    println!("median failed sign-in: known {k:.2} ms, unknown {u:.2} ms");
+    println!("median failed sign-on: known {k:.2} ms, unknown {u:.2} ms");
     assert!(
         (k - u).abs() <= (0.05 * k.max(u)).max(0.3),
         "known {k:.2} ms vs unknown {u:.2} ms"

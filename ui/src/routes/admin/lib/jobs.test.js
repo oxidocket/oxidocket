@@ -21,7 +21,7 @@ describe('jobKind', () => {
 
 describe('job state vocabulary', () => {
   it('has one word per status, the same in filters, stats, rows and the drawer', () => {
-    expect(JOB_STATUSES.map((s) => STATUS_META[s].label)).toEqual(['Waiting', 'Running', 'Failed', 'Done', 'Cancelled']);
+    expect(JOB_STATUSES.map((s) => STATUS_META[s].label)).toEqual(['Waiting', 'Running', 'Failed', 'Done', 'Canceled']);
   });
 });
 

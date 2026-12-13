@@ -79,8 +79,8 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
             "single sign-on providers",
         ),
         ("users.ndjson", with(&|u| u["account"] = json!({ "is_admin": true, "is_active": true, "preferences": {}, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "last_login_at": null })), "account state"),
-        ("users.ndjson", with(&|u| u["auth_source"] = json!("saml")), "sign-in identities"),
-        ("users.ndjson", with(&|u| u["external_id"] = json!("admin@idp")), "sign-in identities"),
+        ("users.ndjson", with(&|u| u["auth_source"] = json!("saml")), "sign-on identities"),
+        ("users.ndjson", with(&|u| u["external_id"] = json!("admin@idp")), "sign-on identities"),
         (
             "saved_filters.ndjson",
             format!(

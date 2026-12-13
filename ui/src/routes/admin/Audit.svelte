@@ -92,7 +92,7 @@
 <div class="adm-head">
   <div>
     <h2>Audit log</h2>
-    <p>Who did what, and when: sign-ins, account changes, settings and every privileged action. Newest first.</p>
+    <p>Who did what, and when: sign-ons, account changes, settings and every privileged action. Newest first.</p>
   </div>
   <div class="adm-actions">
     <Button icon="download" onclick={() => (exportOpen = true)}>Export</Button>
@@ -140,7 +140,7 @@
 {:else if !pager.state.items.length}
   <div class="panel">
     <EmptyState icon="history" title={filtered ? 'Nothing matches these filters' : 'Nothing recorded yet'}>
-      {filtered ? 'Widen the dates or clear a filter.' : 'Sign-ins and changes will appear here as they happen.'}
+      {filtered ? 'Widen the dates or clear a filter.' : 'Sign-ons and changes will appear here as they happen.'}
       {#snippet actions()}{#if filtered}<Button onclick={clearAll}>Clear filters</Button>{/if}{/snippet}
     </EmptyState>
   </div>

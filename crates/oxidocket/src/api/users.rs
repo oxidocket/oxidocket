@@ -46,7 +46,7 @@ pub struct UserSearch {
     pub is_admin: Option<bool>,
     /// Administrators only: `local`, `ldap`, `saml` or `oidc`.
     pub auth_source: Option<String>,
-    /// Administrators only: only users who cannot sign in right now because
+    /// Administrators only: only users who cannot sign on right now because
     /// of failed attempts (`true`), or only the others (`false`).
     pub locked: Option<bool>,
 }
@@ -99,7 +99,7 @@ async fn admin_view(user: User, state: &AppState, viewer: &AuthUser) -> ApiResul
     Ok(one.remove(0))
 }
 
-/// Administrator extras on users: how they sign in and any lockout.
+/// Administrator extras on users: how they sign on and any lockout.
 async fn with_admin_extras(
     users: Vec<User>,
     state: &AppState,
@@ -294,7 +294,7 @@ pub struct CreateUser {
     pub password: Option<String>,
     #[serde(default)]
     pub is_admin: bool,
-    /// Require a password change at the first sign-in. Defaults to `true`
+    /// Require a password change at the first sign-on. Defaults to `true`
     /// for generated passwords and `false` for chosen ones.
     pub must_change_password: Option<bool>,
 }
@@ -383,7 +383,7 @@ pub struct UpdateUser {
     /// `false` deactivates the account and signs out all of its sessions.
     pub is_active: Option<bool>,
     /// Require (or stop requiring) a password change at the next password
-    /// sign-in.
+    /// sign-on.
     pub must_change_password: Option<bool>,
 }
 
@@ -473,7 +473,7 @@ fn admin_entry<'a>(
 pub struct ResetPassword {
     /// Omit to have a strong password generated and returned once.
     pub new_password: Option<String>,
-    /// Require a password change at the next sign-in. Defaults to `true`
+    /// Require a password change at the next sign-on. Defaults to `true`
     /// for generated passwords and `false` for chosen ones.
     pub must_change_password: Option<bool>,
 }
@@ -484,7 +484,7 @@ pub struct ResetPasswordResult {
     pub generated_password: Option<String>,
     pub sessions_revoked: u64,
     pub tokens_revoked: u64,
-    /// Whether they must choose a new password at their next password sign-in.
+    /// Whether they must choose a new password at their next password sign-on.
     pub must_change_password: bool,
 }
 
@@ -521,7 +521,7 @@ async fn reset_password(
     let target = users::get(&state.db, &state.config.secret_key, id).await?;
     if target.auth_source != "local" {
         return Err(ApiError::conflict(format!(
-            "this account signs in through {} and has no local password",
+            "this account signs on through {} and has no local password",
             target.auth_source
         )));
     }

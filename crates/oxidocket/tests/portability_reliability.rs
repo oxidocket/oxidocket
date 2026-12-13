@@ -228,7 +228,7 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
         review["message"]
             .as_str()
             .unwrap()
-            .contains("signs in via ldap"),
+            .contains("signs on via ldap"),
         "{review}"
     );
 

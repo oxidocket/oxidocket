@@ -458,7 +458,7 @@ fn privilege_notices(privileges: &Privileges) -> Vec<Finding> {
             Finding::new(
                 "creates_password_logins",
                 format!(
-                    "This import creates {} that can sign in with passwords from the archive.",
+                    "This import creates {} that can sign on with passwords from the archive.",
                     accounts(privileges.password_logins_created, "active account")
                 ),
             )
@@ -470,7 +470,7 @@ fn privilege_notices(privileges: &Privileges) -> Vec<Finding> {
             Finding::new(
                 "creates_sso_logins",
                 format!(
-                    "This import creates {} that sign in through single sign-on.",
+                    "This import creates {} that sign on through single sign-on.",
                     accounts(privileges.sso_logins_created, "active account")
                 ),
             )
@@ -478,7 +478,7 @@ fn privilege_notices(privileges: &Privileges) -> Vec<Finding> {
         );
     }
     if privileges.replaces_settings {
-        notices.push(Finding::new("replaces_settings", "This import replaces the instance settings (name, banner, sign-up policy, maintenance mode and more) and whether people can sign in with a password."));
+        notices.push(Finding::new("replaces_settings", "This import replaces the instance settings (name, banner, sign-up policy, maintenance mode and more) and whether people can sign on with a password."));
     }
     notices
 }
@@ -772,7 +772,7 @@ async fn plan_users(
             }
             Found::Review(l) => {
                 errors.push(user_finding("needs_review", u, Some("username"), &format!(
-                    "an account named {} exists here but signs in via {}, not {}; map this user explicitly with user_mapping (to that account or \"create\")",
+                    "an account named {} exists here but signs on via {}, not {}; map this user explicitly with user_mapping (to that account or \"create\")",
                     l.username, l.auth_source, source_of(u)
                 )));
                 plans.push(base(UserAction::NeedsReview, l, None));
@@ -1152,7 +1152,7 @@ async fn plan_instance(
             ));
         }
         if mapping.auto_create {
-            risks.push("creates an account for anyone who signs in through it".to_owned());
+            risks.push("creates an account for anyone who signs on through it".to_owned());
         }
         let secret = match &config {
             ProviderConfig::Ldap(c) if c.bind_dn.is_some() => Some("its bind password again"),
@@ -1192,7 +1192,7 @@ async fn plan_instance(
     {
         warnings.push(Finding::new(
             "local_login_kept",
-            "username/password login was switched off in the archive; it stays on here, because the single sign-on providers arrive without their secrets. Enter the secrets, check that SSO sign-in works, then switch local login off under Admin → Authentication (OXIDOCKET_FORCE_LOCAL_LOGIN=1 is the emergency override if you lock yourself out)",
+            "username/password sign-on was switched off in the archive; it stays on here, because the single sign-on providers arrive without their secrets. Enter the secrets, check that SSO sign-on works, then switch local login off under Admin → Authentication (OXIDOCKET_FORCE_LOCAL_LOGIN=1 is the emergency override if you lock yourself out)",
         ));
     }
     Ok(())

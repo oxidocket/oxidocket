@@ -31,7 +31,7 @@
     <header class="page-header">
       <div>
         <h1>Settings</h1>
-        <p>Your profile, how {instance.name} looks, what you’re notified about, and how you sign in.</p>
+        <p>Your profile, how {instance.name} looks, what you’re notified about, and how you sign on.</p>
       </div>
     </header>
     <div class="layout">

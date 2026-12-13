@@ -123,11 +123,11 @@ async fn list_identities(
     Ok(Json(linked(&state, &row).await?))
 }
 
-/// Link an external identity to a user, so they can sign in with that
+/// Link an external identity to a user, so they can sign on with that
 /// provider. A user has at most one external identity. Linking makes the
 /// provider the only way in: the local password is removed and all of the
 /// user's sessions and API tokens are revoked. You cannot link your own
-/// account (422), nor the last administrator who can sign in (409).
+/// account (422), nor the last administrator who can sign on (409).
 #[utoipa::path(
     post, path = "/admin/users/{id}/identities", tag = TAG, operation_id = "linkUserIdentity",
     params(("id" = Uuid, Path, description = "User id")),
@@ -180,8 +180,8 @@ async fn link_identity(
     .await?;
     if row.is_admin && row.is_active && remaining.is_empty() {
         return Err(ApiError::conflict(
-            "linking would leave no administrator who can sign in (this clears the account's \
-             password); make sure another administrator can sign in first",
+            "linking would leave no administrator who can sign on (this clears the account's \
+             password); make sure another administrator can sign on first",
         ));
     }
     let updated = sqlx::query(
@@ -248,9 +248,9 @@ async fn link_identity(
 }
 
 /// Unlink a user's external identity from a provider. The account remains;
-/// `sign_in_method` says whether it can still sign in (`none`: reset its
+/// `sign_in_method` says whether it can still sign on (`none`: reset its
 /// password with `POST /users/{id}/reset-password`). Refused (409) when it
-/// would leave no administrator who can sign in.
+/// would leave no administrator who can sign on.
 #[utoipa::path(
     delete, path = "/admin/users/{id}/identities/{provider_id}", tag = TAG, operation_id = "unlinkUserIdentity",
     params(("id" = Uuid, Path, description = "User id"), ("provider_id" = Uuid, Path, description = "Provider id")),
@@ -309,8 +309,8 @@ async fn unlink_identity(
     let method = guards::sign_in_method(&mut tx, user_id).await?;
     if method == "none" && row.is_admin && row.is_active && remaining.is_empty() {
         return Err(ApiError::conflict(
-            "unlinking would leave no administrator who can sign in; reset this account's \
-             password or make sure another administrator can sign in first",
+            "unlinking would leave no administrator who can sign on; reset this account's \
+             password or make sure another administrator can sign on first",
         ));
     }
     audit::record(
@@ -331,10 +331,10 @@ async fn unlink_identity(
     .await?;
     tx.commit().await?;
     let message = if method == "none" {
-        "The account is unlinked and has no way to sign in. Reset its password \
+        "The account is unlinked and has no way to sign on. Reset its password \
          (POST /users/{id}/reset-password) or link another identity."
     } else {
-        "The account is unlinked and can sign in with its password."
+        "The account is unlinked and can sign on with its password."
     };
     Ok(Json(Unlinked {
         sign_in_method: method.to_owned(),
@@ -345,7 +345,7 @@ async fn unlink_identity(
 /// Result of unlinking an identity.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Unlinked {
-    /// How the account can sign in now: `password` or `none`.
+    /// How the account can sign on now: `password` or `none`.
     pub sign_in_method: String,
     pub message: String,
 }

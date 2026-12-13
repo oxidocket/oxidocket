@@ -8,7 +8,7 @@
   import { copyText } from '../../../lib/clipboard.js';
 
   /** @type {{ secret: string, label?: string, note?: string, copied?: boolean }} */
-  let { secret, label = 'Password', note = 'This is the only time the password is shown. Pass it on over a channel you trust; they can change it after signing in.', copied = $bindable(false) } = $props();
+  let { secret, label = 'Password', note = 'This is the only time the password is shown. Pass it on over a channel you trust; they can change it after signing on.', copied = $bindable(false) } = $props();
 </script>
 
 <div class="reveal">

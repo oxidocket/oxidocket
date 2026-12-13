@@ -3,7 +3,7 @@
 <script>
   // Why a single sign-on attempt failed, read once from `?sso_error=` (the
   // parameter is then removed from the address bar). Self-contained so the
-  // login page only has to place it.
+  // sign-on page only has to place it.
   import Icon from './Icon.svelte';
   import { takeSsoError } from '../lib/ssoErrors.js';
 

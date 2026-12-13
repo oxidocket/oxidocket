@@ -9,7 +9,7 @@ export const STATUS_META = {
   running: { label: 'Running', tone: 'info' },
   succeeded: { label: 'Done', tone: 'accent' },
   failed: { label: 'Failed', tone: 'danger' },
-  cancelled: { label: 'Cancelled', tone: 'warn' },
+  cancelled: { label: 'Canceled', tone: 'warn' },
 };
 
 /** What an administrator may do to a job in this state (mirrors the API's 409 rules). */

@@ -59,7 +59,7 @@ pub async fn setup_required(db: &PgPool) -> Result<bool, ApiError> {
 pub async fn warn_if_setup_required(db: &PgPool) -> Result<(), ApiError> {
     if setup_required(db).await? {
         tracing::warn!(
-            "no user accounts exist yet, so nobody can sign in. Create the first \
+            "no user accounts exist yet, so nobody can sign on. Create the first \
              administrator with `oxidocket create-admin <username>` (the password is \
              read from OXIDOCKET_ADMIN_PASSWORD or standard input), or set \
              OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD and restart"

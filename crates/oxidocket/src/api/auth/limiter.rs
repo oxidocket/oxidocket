@@ -271,7 +271,7 @@ pub async fn admit(
 
 impl Attempt {
     /// Success clears this key's failures *from this address bucket* only.
-    /// Failures from other addresses stay counted, so a real user signing in
+    /// Failures from other addresses stay counted, so a real user signing on
     /// never resets an attacker's lockout or the account-wide count; those
     /// age out with the window. Signups stay counted: the per-address signup
     /// limit counts successes too.
@@ -291,7 +291,7 @@ impl Attempt {
     }
 }
 
-/// Why an account cannot sign in right now (administrators only).
+/// Why an account cannot sign on right now (administrators only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Lockout {
     /// When the last of the blocks lifts on its own (failures age out).
@@ -299,7 +299,7 @@ pub struct Lockout {
     /// `true`: the account-wide ceiling is reached, so no address can sign
     /// in. `false`: blocked only from the address(es) the failures came from.
     pub everywhere: bool,
-    /// Failed sign-ins within the window, from all addresses.
+    /// Failed sign-ons within the window, from all addresses.
     pub failed_attempts: i64,
 }
 
@@ -316,7 +316,7 @@ pub fn window_secs(limits: &LoginLimits) -> i64 {
     i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// Current lockouts of these accounts; accounts that can sign in are absent.
+/// Current lockouts of these accounts; accounts that can sign on are absent.
 ///
 /// A block lifts when the failure that tipped it over leaves the window: for
 /// one address that is its `per_user`-th most recent failure, for the whole
@@ -385,7 +385,7 @@ pub fn locked_condition(id: &str, window: &str, per_user: &str, per_account: &st
     )
 }
 
-/// The 429 for a blocked sign-in. It is identical for every account and for
+/// The 429 for a blocked sign-on. It is identical for every account and for
 /// names that match no account, so it reveals nothing about either.
 pub fn too_many_attempts(limits: &LoginLimits) -> Response {
     let minutes = limits.window.as_secs().div_ceil(60);
@@ -394,7 +394,7 @@ pub fn too_many_attempts(limits: &LoginLimits) -> Response {
         title: "Too Many Requests".into(),
         status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
         detail: Some(format!(
-            "Too many failed sign-in attempts. Wait {minutes} minutes and try again, \
+            "Too many failed sign-on attempts. Wait {minutes} minutes and try again, \
              or ask an administrator to unlock your account."
         )),
         errors: None,

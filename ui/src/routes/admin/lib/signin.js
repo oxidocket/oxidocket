@@ -13,7 +13,7 @@ import { plural } from './text.js';
 export function signInSummary(user) {
   const methods = user?.sign_in_methods;
   if (!Array.isArray(methods) || !user.sign_in_method) return null;
-  if (!methods.length) return { state: 'none', text: 'Nothing: no password and no enabled sign-in provider', unproven: [] };
+  if (!methods.length) return { state: 'none', text: 'Nothing: no password and no enabled sign-on provider', unproven: [] };
   const unproven = [];
   const parts = methods.map((m) => {
     if (m.method === 'password') return 'Password';
@@ -33,7 +33,7 @@ export function impactVerdict(impact) {
     return { blocked: true, affected: null, admins: null, reason: 'We couldn’t check who would be locked out, so this is blocked for now. Try again in a moment.' };
   }
   if (impact.locks_out_all_admins) {
-    return { blocked: true, affected: impact.affected_users, admins: impact.affected_admins, reason: 'No administrator could sign in afterwards.' };
+    return { blocked: true, affected: impact.affected_users, admins: impact.affected_admins, reason: 'No administrator could sign on afterwards.' };
   }
   return { blocked: false, affected: impact.affected_users ?? 0, admins: impact.affected_admins ?? 0, reason: '' };
 }

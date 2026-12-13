@@ -36,7 +36,7 @@
     const formEl = e.currentTarget;
     formError = '';
     errors = newPasswordErrors(next, confirm, min);
-    if (needCurrent && !current) errors.current_password = ['Enter the password you signed in with.'];
+    if (needCurrent && !current) errors.current_password = ['Enter the password you signed on with.'];
     if (Object.keys(errors).length) return focusFirstInvalid(formEl);
     busy = true;
     try {
@@ -49,7 +49,7 @@
         errors = err.fieldErrors;
         if (errors.current_password && !needCurrent) {
           needCurrent = true;
-          errors = { ...errors, current_password: ['You signed in a while ago. Enter the temporary password again to confirm it’s you.'] };
+          errors = { ...errors, current_password: ['You signed on a while ago. Enter the temporary password again to confirm it’s you.'] };
         }
         focusFirstInvalid(formEl);
       } else if (err instanceof ApiError && err.status === 429) {
@@ -75,7 +75,7 @@
     {/if}
     <Button type="submit" variant="primary" size="lg" block loading={busy}>Save and continue</Button>
   </form>
-  <p class="auth-foot">Signed in as <strong>{session.user?.username}</strong> · <button type="button" class="link" onclick={() => logout()}>Sign out</button></p>
+  <p class="auth-foot">Signed on as <strong>{session.user?.username}</strong> · <button type="button" class="link" onclick={() => logout()}>Sign out</button></p>
 </AuthCard>
 
 <style>

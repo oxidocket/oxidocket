@@ -21,11 +21,11 @@ export const ROLE_LABELS = { viewer: 'Viewer', member: 'Member', admin: 'Project
  */
 export function lockoutText(lockout, formatTime) {
   const n = lockout.failed_attempts;
-  const tries = `${n} failed sign-in${n === 1 ? '' : 's'}`;
+  const tries = `${n} failed sign-on${n === 1 ? '' : 's'}`;
   const until = formatTime(lockout.until);
   return lockout.everywhere
-    ? `${tries} from many addresses. Nobody can sign in to this account until ${until}.`
-    : `${tries}. Blocked from the address they came from until ${until}; they can still sign in from elsewhere.`;
+    ? `${tries} from many addresses. Nobody can sign on to this account until ${until}.`
+    : `${tries}. Blocked from the address they came from until ${until}; they can still sign on from elsewhere.`;
 }
 
 /** Explain a refused account change in words an administrator can act on. */

@@ -84,9 +84,9 @@ pub struct NewFlow<'a> {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FlowError {
-    #[error("the login request expired or was already used; please try again")]
+    #[error("the sign-on request expired or was already used; please try again")]
     Expired,
-    #[error("this login was started in a different browser; please try again")]
+    #[error("this sign-on was started in a different browser; please try again")]
     WrongBrowser,
 }
 

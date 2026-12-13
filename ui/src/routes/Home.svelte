@@ -48,7 +48,7 @@
   // What each step's button does.
   const ACTIONS = {
     invite: { action: 'Manage users', href: '/admin/users' },
-    signin: { action: 'Set up sign-in', href: '/admin/auth' },
+    signin: { action: 'Set up sign-on', href: '/admin/auth' },
     branding: { action: 'Edit branding', href: '/admin/settings' },
     project: { action: 'Create project', run: () => run('new-project') },
     shortcuts: { action: 'Show shortcuts', run: () => ((ui.helpOpen = true), savePrefs({ seen_shortcuts: true })) },

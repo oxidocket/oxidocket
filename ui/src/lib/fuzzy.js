@@ -90,7 +90,7 @@ function tight(text, indices) {
  * word-start fuzzy match so the two scales compare.
  */
 export function wordPrefixScore(query, text) {
-  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   if (!tokens.length) return { score: 0, indices: [] };
   const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   let total = 0;

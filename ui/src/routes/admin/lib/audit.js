@@ -48,7 +48,7 @@ const TYPE_NAMES = {
   sprint: 'Sprint',
   saved_filter: 'Filter',
   api_token: 'API token',
-  auth_provider: 'Sign-in provider',
+  auth_provider: 'Sign-on provider',
   issue: 'Issue',
   comment: 'Comment on',
   issue_type: 'Issue type',

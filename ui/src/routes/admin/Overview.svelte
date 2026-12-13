@@ -171,7 +171,7 @@
           <dl>
             <div><dt>Users</dt><dd class="big"><a href="/admin/users">{formatCount(system.counts.users.active)}</a></dd><dd class="sub">active · {formatCount(system.counts.users.inactive)} deactivated</dd></div>
             <div><dt>Administrators</dt><dd class="big"><a href="/admin/users?role=admin">{formatCount(system.counts.users.admins)}</a></dd></div>
-            <div><dt>Signed in now</dt><dd class="big"><a href="/admin/sessions">{formatCount(system.counts.active_sessions)}</a></dd><dd class="sub">{plural(system.counts.active_api_tokens, 'API token')} active</dd></div>
+            <div><dt>Signed on now</dt><dd class="big"><a href="/admin/sessions">{formatCount(system.counts.active_sessions)}</a></dd><dd class="sub">{plural(system.counts.active_api_tokens, 'API token')} active</dd></div>
           </dl>
         </div>
         <div class="group">

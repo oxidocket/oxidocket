@@ -914,7 +914,7 @@ async fn audit_log_browser_filters_resolves_actors_and_paginates(pool: PgPool) {
     );
     assert_eq!(items[1]["action"], "auth.login_failed");
     assert!(items[1]["actor"].is_null());
-    assert_eq!(items[1]["summary"], "Someone failed to sign in as alice");
+    assert_eq!(items[1]["summary"], "Someone failed to sign on as alice");
 
     // Filters: actor (by id or username), action prefix, target, time range.
     let by_id = get(&format!("?actor={}", alice.id)).await;

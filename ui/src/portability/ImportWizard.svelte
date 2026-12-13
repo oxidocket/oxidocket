@@ -100,7 +100,7 @@
       focusHeading();
     } catch (e) {
       if (e?.name === 'AbortError') {
-        uploadNote = 'Upload cancelled.';
+        uploadNote = 'Upload canceled.';
         uploading = false;
         // Back to the button that starts it again.
         tick().then(() => uploadActions?.querySelector('button')?.focus());

@@ -5,7 +5,7 @@
 
 /** @type {import('./lib/router.js').RouteDef[]} */
 export const routes = [
-  { path: '/login', name: 'login', title: 'Sign in', public: true, load: () => import('./routes/Login.svelte') },
+  { path: '/login', name: 'login', title: 'Sign on', public: true, load: () => import('./routes/Login.svelte') },
   { path: '/signup', name: 'signup', title: 'Create account', public: true, load: () => import('./routes/Signup.svelte') },
   { path: '/', name: 'home', title: 'Home', load: () => import('./routes/Home.svelte') },
   { path: '/projects', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },

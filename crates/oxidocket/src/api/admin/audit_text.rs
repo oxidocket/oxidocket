@@ -65,7 +65,7 @@ fn noun(target_type: &str) -> &'static str {
         "sprint" => "sprint",
         "saved_filter" => "filter",
         "api_token" => "API token",
-        "auth_provider" => "sign-in provider",
+        "auth_provider" => "sign-on provider",
         "issue" | "comment" => "issue",
         "issue_type" => "issue type",
         "workflow" => "status",
@@ -150,13 +150,13 @@ fn settings_update(data: &Value) -> String {
 /// Phrases about the account an entry is about (`user`).
 fn about_user(c: &Context<'_>, user: &str) -> Option<String> {
     Some(match c.action {
-        "auth.login_failed" => format!("failed to sign in as {user}"),
+        "auth.login_failed" => format!("failed to sign on as {user}"),
         "user.create" => format!("created the account {user}"),
         "user.update" => user_update(c, user),
         "user.admin_granted" => format!("made {user} an administrator"),
         "user.admin_revoked" => format!("removed {user}'s administrator access"),
         "user.password_reset" => format!("reset {user}'s password"),
-        "user.unlock" => format!("unlocked sign-in for {user}"),
+        "user.unlock" => format!("unlocked sign-on for {user}"),
         "user.sessions_revoke" if c.about_self => "signed out everywhere".into(),
         "user.sessions_revoke" => format!("signed {user} out everywhere"),
         "user.sso_linked" => format!("linked {user} to a single sign-on identity"),
@@ -225,10 +225,10 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         |k| format!("the job {}", quoted(kind_label(k))),
     );
     Some(match c.action {
-        "auth.login" => "signed in".into(),
+        "auth.login" => "signed on".into(),
         "auth.logout" => "signed out".into(),
         "auth.session_revoke" => "signed out one of their other sessions".into(),
-        "auth.sso_refused" => "was refused sign-in through single sign-on".into(),
+        "auth.sso_refused" => "was refused sign-on through single sign-on".into(),
         "user.signup" => "signed up".into(),
         "user.password_change" => "changed their password".into(),
         "user.password_change_failed" => "entered a wrong current password".into(),
@@ -238,14 +238,14 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "instance.settings_update" => settings_update(c.data),
         "auth_settings.update" => {
             match c.data.get("local_login_enabled").and_then(Value::as_bool) {
-                Some(true) => "turned password sign-in on".into(),
-                Some(false) => "turned password sign-in off".into(),
-                None => "changed sign-in settings".into(),
+                Some(true) => "turned password sign-on on".into(),
+                Some(false) => "turned password sign-on off".into(),
+                None => "changed sign-on settings".into(),
             }
         }
-        "auth_provider.create" => format!("added {}", t("sign-in provider")),
-        "auth_provider.update" => format!("changed {}", t("sign-in provider")),
-        "auth_provider.delete" => format!("deleted {}", t("sign-in provider")),
+        "auth_provider.create" => format!("added {}", t("sign-on provider")),
+        "auth_provider.update" => format!("changed {}", t("sign-on provider")),
+        "auth_provider.delete" => format!("deleted {}", t("sign-on provider")),
         "audit.export" => "exported the audit log".into(),
         "job.retry" => format!("retried {job}"),
         "pi.find" => "looked up an email address in free text".into(),
@@ -471,7 +471,7 @@ mod tests {
                 None,
                 &json!({"local_login_enabled": false})
             ),
-            "root turned password sign-in off"
+            "root turned password sign-on off"
         );
         assert_eq!(
             say(
@@ -482,11 +482,11 @@ mod tests {
                 None,
                 &json!({})
             ),
-            "Someone failed to sign in as bob"
+            "Someone failed to sign on as bob"
         );
         assert_eq!(
             say(None, None, "auth.login_failed", None, None, &json!({})),
-            "Someone failed to sign in as an unknown account"
+            "Someone failed to sign on as an unknown account"
         );
     }
 

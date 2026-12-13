@@ -35,7 +35,7 @@
   {#if !importId}
     <section class="card" aria-labelledby="export-h" id="export">
       <h3 id="export-h"><Icon name="server" size={18} />Export the whole instance</h3>
-      <p class="lede">Every user, project, issue and saved filter, the instance settings and the sign-in providers (without their secrets). A logical backup you can restore here or on another server. To export one project, use the Export section of its settings.</p>
+      <p class="lede">Every user, project, issue and saved filter, the instance settings and the sign-on providers (without their secrets). A logical backup you can restore here or on another server. To export one project, use the Export section of its settings.</p>
       <ExportPanel
         storageKey="instance"
         buttonLabel="Export instance"

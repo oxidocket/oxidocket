@@ -194,7 +194,7 @@ async fn rate_limited_logins_explain_themselves_without_enumeration(pool: PgPool
     assert_eq!(known.json["type"], "rate_limited");
     let detail = known.json["detail"].as_str().unwrap();
     assert!(
-        detail.contains("Too many failed sign-in attempts"),
+        detail.contains("Too many failed sign-on attempts"),
         "{detail}"
     );
     assert!(detail.contains("15 minutes"), "{detail}");
