@@ -42,7 +42,7 @@ use crate::{error::Problem, state::AppState};
     info(
         title = "OxiDocket API",
         description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie. AI agents can use the MCP endpoint at `/mcp` (see docs/mcp.md).",
-        license(name = "AGPL-3.0-or-later"),
+        license(name = "MPL-2.0"),
     ),
     modifiers(&Security),
     components(schemas(Problem)),
