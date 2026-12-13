@@ -310,7 +310,7 @@ fn contains_dtd(xml: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"<!doctype"))
 }
 
-const ASSERTION_NS: &[u8] = b"urn:oasis:names:tc:SAML:2.0:assertion";
+const ASSERTION_NS: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
 
 /// Structural check before any signature work: the root must be the one and
 /// only protocol `Response`, and the document must contain exactly one
@@ -334,17 +334,17 @@ fn check_structure(xml: &str) -> Result<(), SamlError> {
             Err(e) => return Err(rejected(format!("malformed XML: {e}"))),
         };
         let ns = match ns {
-            ResolveResult::Bound(n) => n.as_ref().to_vec(),
-            _ => Vec::new(),
+            ResolveResult::Bound(n) => n.as_ref().to_owned(),
+            _ => String::new(),
         };
         match start.local_name().as_ref() {
-            b"Response" if ns == PROTOCOL.as_bytes() => {
+            "Response" if ns == PROTOCOL => {
                 if depth != 0 {
                     return Err(rejected("Response must be the document root"));
                 }
                 responses += 1;
             }
-            b"Assertion" | b"EncryptedAssertion" if ns == ASSERTION_NS => assertions += 1,
+            "Assertion" | "EncryptedAssertion" if ns == ASSERTION_NS => assertions += 1,
             _ if depth == 0 => return Err(rejected("document root is not a SAML Response")),
             _ => {}
         }

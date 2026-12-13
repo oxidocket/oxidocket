@@ -48,7 +48,7 @@ services:
         condition: service_healthy
     environment:
       OXIDOCKET_DATABASE_URL: postgres://oxidocket:oxidocket@postgres:5432/oxidocket
-      OXIDOCKET_SECRET_KEY: ${OXIDOCKET_SECRET_KEY:?set OXIDOCKET_SECRET_KEY (generate one with: openssl rand -base64 32)}
+      OXIDOCKET_SECRET_KEY: "${OXIDOCKET_SECRET_KEY:?set OXIDOCKET_SECRET_KEY (generate one with: openssl rand -base64 32)}"
       OXIDOCKET_PUBLIC_URL: ${OXIDOCKET_PUBLIC_URL:-}
       # Only used while the database has no users. Change it after first login.
       OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD: ${OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD:-change-me-please}
