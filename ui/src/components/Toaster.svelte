@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { flip } from 'svelte/animate';
   import { fly } from 'svelte/transition';

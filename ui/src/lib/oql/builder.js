@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The basic search builder: pick values per field, get OQL. It reads back
 // only OQL it can show faithfully (`fromOql` returns null otherwise, and the
 // page stays in the advanced editor), so switching modes never changes what

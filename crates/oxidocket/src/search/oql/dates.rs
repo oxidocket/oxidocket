@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Date and time values: literals (`2026-01-15`, `"2026-01-15 14:30"`, RFC 3339),
 //! relative offsets (`-7d`, `+2w`, `-3h`) and functions (`now()`,
 //! `startOfWeek(-1w)`, ...). All calendar maths is in UTC and checked, so

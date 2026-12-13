@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Data portability: lossless export and import of projects or the whole
 //! instance as versioned `.tar.zst` archives (see `docs/export-format.md`),
 //! plus importers for Jira exports.
@@ -28,6 +30,7 @@ pub mod format;
 pub mod jira;
 pub mod oql;
 pub mod plan;
+pub mod staged;
 pub mod store;
 pub mod text;
 pub mod write;

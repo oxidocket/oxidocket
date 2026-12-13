@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Ordering for picker options as you type: what you typed exactly wins,
 // then labels that start with it, then labels with a word that starts with
 // it, then fuzzy matches. So "high" picks High (not Highest) and "prog"

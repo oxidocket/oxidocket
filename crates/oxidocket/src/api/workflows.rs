@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Workflows: statuses (ordered, categorised) and transitions.
 
 use axum::{
@@ -162,6 +164,7 @@ async fn delete_status(
     statuses::delete(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         p.id,
         status_id,

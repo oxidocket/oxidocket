@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The board column editor's state: an editable copy of the layout (pure
 // functions, tested), validated like the server and sent in one
 // `PUT /boards/{id}/columns` with `If-Match: "<version>"`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! LDAP authentication: bind as a service account, search for the user,
 //! then bind as the user with the supplied password.
 //!
@@ -282,7 +284,7 @@ pub async fn authenticate(
     if entries.len() > 1 {
         tracing::warn!(
             count = entries.len(),
-            "LDAP user filter matched more than one entry; refusing login"
+            "LDAP user filter matched more than one entry; refusing sign-on"
         );
     }
     let entry = (entries.len() == 1)

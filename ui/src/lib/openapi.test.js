@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { curlFor, exampleFor, fillPath, groupByTag, objectProps, operations, adminOnly, opTitle, plainText, refName, requestExample, resolve, typeLabel } from './openapi.js';
 

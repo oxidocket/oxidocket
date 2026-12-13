@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Archive format v1: the records (one NDJSON file per entity type), the
 //! manifest, and their canonical encoding. `docs/export-format.md` is the
 //! normative description; keep the two in sync.
@@ -571,7 +573,7 @@ pub fn instance_only(record: &Record) -> Option<&'static str> {
         Record::Users(u)
             if u.account.is_some() || u.auth_source.is_some() || u.external_id.is_some() =>
         {
-            Some("account state and sign-in identities of users")
+            Some("account state and sign-on identities of users")
         }
         Record::SavedFilters(f)
             if f.visibility != FilterVisibility::Project || f.project_id.is_none() =>

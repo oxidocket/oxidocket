@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `x-oxidocket-admin: true` marks the operations only instance administrators
 //! may call (their handlers take `AdminUser`). Clients such as the web UI's
 //! command palette rely on it to avoid offering what would be refused, so it

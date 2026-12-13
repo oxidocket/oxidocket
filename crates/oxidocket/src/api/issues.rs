@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issues: list/filter, create, read, update, bulk update, rank, delete and
 //! the activity feed.
 
@@ -129,17 +131,22 @@ async fn build_filter(
         }
         if !others.is_empty() {
             // User ids or usernames; unknown ones are an error, like unknown statuses.
-            let found: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT id, lower(username) FROM users
-              WHERE id::text = ANY($1) OR lower(username) = ANY($1)",
+            let secret = &state.config.secret_key;
+            let bidx_of = |name: &str| crate::users::name::username_index(secret, name).to_vec();
+            let wanted: Vec<Vec<u8>> = others.iter().map(|o| bidx_of(o)).collect();
+            let found: Vec<(Uuid, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT id, username_bidx FROM users
+              WHERE id::text = ANY($1) OR username_bidx = ANY($2)",
             )
             .bind(&others)
+            .bind(&wanted)
             .fetch_all(&state.db)
             .await?;
             if let Some(unknown) = others.iter().find(|o| {
-                !found
-                    .iter()
-                    .any(|(id, name)| id.to_string() == **o || name == *o)
+                let bidx = bidx_of(o);
+                !found.iter().any(|(id, found_bidx)| {
+                    id.to_string() == **o || found_bidx.as_deref() == Some(bidx.as_slice())
+                })
             }) {
                 return Err(ApiError::invalid(
                     "assignee",
@@ -195,7 +202,8 @@ async fn list_issues(
         .is_some_and(|i| split(i).any(|f| f == "description"));
     let filter = build_filter(&state, &user, &p, q).await?;
     let rows = issues::list(
-        &state.db,
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
         p.id,
         &p.key,
         &filter,
@@ -234,7 +242,15 @@ async fn create_issue(
 ) -> ApiResult<(StatusCode, Json<Issue>)> {
     let p = access::active_project(&state.db, &user, &key, ProjectRole::Member).await?;
     let mut tx = state.db.begin().await?;
-    let issue = issues::create(&mut tx, &state.events, user.id, p.id, body).await?;
+    let issue = issues::create(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        user.id,
+        p.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(issue)))
 }
@@ -290,8 +306,16 @@ async fn bulk_update_issues(
         }
     }
     let mut tx = state.db.begin().await?;
-    let updated =
-        issues::bulk_update(&mut tx, &state.events, user.id, p.id, &ids, &body.changes).await?;
+    let updated = issues::bulk_update(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        user.id,
+        p.id,
+        &ids,
+        &body.changes,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(updated))
 }
@@ -308,7 +332,14 @@ async fn get_issue(
     Path(issue_key): Path<String>,
 ) -> ApiResult<Json<Issue>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
-    Ok(Json(issues::get(&state.db, i.id).await?))
+    Ok(Json(
+        issues::get(
+            &mut *state.db.acquire().await?,
+            &state.config.secret_key,
+            i.id,
+        )
+        .await?,
+    ))
 }
 
 /// 409 body of a stale update: the problem plus the issue as it is now, so a
@@ -340,6 +371,7 @@ async fn update_issue(
     let result = issues::update(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         i.id,
         body,
@@ -361,7 +393,12 @@ async fn update_issue(
                     detail: Some(detail),
                     errors: None,
                 },
-                current: issues::get(&state.db, i.id).await?,
+                current: issues::get(
+                    &mut *state.db.acquire().await?,
+                    &state.config.secret_key,
+                    i.id,
+                )
+                .await?,
             };
             let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
             res.headers_mut().insert(
@@ -399,7 +436,14 @@ async fn delete_issue(
         }
     }
     let mut tx = state.db.begin().await?;
-    issues::delete(&mut tx, &state.events, user.id, i.id).await?;
+    issues::delete(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        user.id,
+        i.id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -442,7 +486,14 @@ async fn rank_issue(
         .await?
         .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
     let mut tx = state.db.begin().await?;
-    let issue = issues::rank(&mut tx, &state.events, i.id, make(anchor)).await?;
+    let issue = issues::rank(
+        &mut tx,
+        &state.events,
+        &state.config.secret_key,
+        i.id,
+        make(anchor),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(issue))
 }
@@ -461,7 +512,15 @@ async fn list_activity(
 ) -> ApiResult<Json<Page<Activity>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, String)> = page.after()?;
-    let rows = history::activity(&state.db, Viewer::from(&user), i.id, after, page.limit()).await?;
+    let rows = history::activity(
+        &state.db,
+        &state.config.secret_key,
+        Viewer::from(&user),
+        i.id,
+        after,
+        page.limit(),
+    )
+    .await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |a| {
         (a.at, a.id.clone())
     })))

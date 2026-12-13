@@ -1,6 +1,8 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The centred card on dotted "docket paper" used by the public account
-  // screens (sign-up, the forced password change). Matches the sign-in page.
+  // screens (sign-up, the forced password change). Matches the sign-on page.
   import Logo from './Logo.svelte';
   import { instance } from '../state/instance.svelte.js';
 

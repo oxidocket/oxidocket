@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Your notifications inbox, its settings, and who can be `@mentioned` in a
 //! project. Live updates arrive on your `user:<id>` SSE topic
 //! (`notification.created`, `notifications.read`).
@@ -45,7 +47,15 @@ async fn list_notifications(
     QueryParams(filter): QueryParams<InboxFilter>,
 ) -> ApiResult<Json<Page<Notification>>> {
     let after: Option<Cursor> = page.after()?;
-    let rows = notifications::list(&state.db, user.id, filter.unread, after, page.limit()).await?;
+    let rows = notifications::list(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        user.id,
+        filter.unread,
+        after,
+        page.limit(),
+    )
+    .await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |n| {
         (n.updated_at, n.id)
     })))
@@ -181,7 +191,7 @@ async fn mentionable(
         .as_ref()
         .map_or(limit, |u| u32::try_from(u.len()).unwrap_or(limit).max(1));
     Ok(Json(
-        notifications::mentionable(&state.db, p.id, q.q.as_deref(), usernames.as_deref(), limit)
+        notifications::mentionable(&state, p.id, q.q.as_deref(), usernames.as_deref(), limit)
             .await?,
     ))
 }

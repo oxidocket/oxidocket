@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Public login endpoints for LDAP, OIDC and SAML.
 //!
 //! Browser flows (OIDC, SAML) are top-level navigations: they answer with
@@ -40,7 +42,7 @@ use crate::{
 const TAG: &str = "auth";
 const LOGIN_PAGE: &str = "/login";
 
-/// A sign-in option for the login screen.
+/// A sign-on option for the login screen.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PublicProvider {
     /// `local` or the provider's UUID.
@@ -109,7 +111,8 @@ async fn resolve(
     ident: &ExternalIdentity,
 ) -> ApiResult<Result<Uuid, LoginError>> {
     let mut tx = state.db.begin().await?;
-    let resolved = provision::resolve_user(&mut tx, provider, ident).await?;
+    let resolved =
+        provision::resolve_user(&mut tx, &state.config.secret_key, provider, ident).await?;
     if let Err(e) = &resolved {
         audit::record(
             &mut *tx,
@@ -119,7 +122,10 @@ async fn resolve(
                 target_type: "auth_provider",
                 target_id: provider.id.to_string(),
                 project_id: None,
-                data: json!({ "reason": e.code(), "subject": ident.subject }),
+                data: json!({
+                    "reason": e.code(),
+                    "subject": sso::audit_subject(&state.config.secret_key, &ident.subject),
+                }),
             },
         )
         .await?;
@@ -128,7 +134,7 @@ async fn resolve(
     Ok(resolved)
 }
 
-/// List the sign-in options. Public.
+/// List the sign-on options. Public.
 #[utoipa::path(
     get, path = "/auth/providers", tag = TAG, operation_id = "listLoginProviders",
     security(()),
@@ -161,14 +167,14 @@ async fn list_login_providers(
     Ok(Json(out))
 }
 
-/// Sign in with an LDAP directory account. Same response as `/auth/login`.
+/// Sign on with an LDAP directory account. Same response as `/auth/login`.
 #[utoipa::path(
     post, path = "/auth/ldap/{id}/login", tag = TAG, operation_id = "ldapLogin",
     security(()),
     params(("id" = Uuid, Path, description = "LDAP provider id")),
     request_body = LdapLogin,
     responses(
-        (status = 200, body = LoginResponse, description = "Signed in; sets the session cookie"),
+        (status = 200, body = LoginResponse, description = "Signed on; sets the session cookie"),
         (status = 401, body = Problem, description = "Wrong username or password"),
         (status = 403, body = Problem, description = "Missing CSRF header, or account deactivated / not provisioned"),
         (status = 404, body = Problem), (status = 429, body = Problem)
@@ -199,13 +205,14 @@ async fn ldap_login(
     // Same limiter and keys as local login: a name that belongs to an account
     // counts against that account (so `POST /users/{id}/unlock` clears it),
     // any other name against `name:<login>`.
-    let known: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE lower(username) = $1")
-        .bind(&login)
-        .fetch_optional(&state.db)
-        .await?;
-    let key = known.map_or_else(|| limiter::name_key(&login), limiter::account_key);
+    let known = crate::users::id_by_username(&state.db, &state.config.secret_key, &login).await?;
+    let key = known.map_or_else(
+        || limiter::name_key(&state.config.secret_key, &login),
+        limiter::account_key,
+    );
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Login,
         &key,
@@ -213,7 +220,7 @@ async fn ldap_login(
     )
     .await?
     else {
-        tracing::warn!(ip = ?client.ip, "LDAP login rate limit hit");
+        tracing::warn!("LDAP login rate limit hit");
         return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
     let bind_password = provider.secret(&state.config, BIND_PASSWORD)?;
@@ -232,10 +239,15 @@ async fn ldap_login(
                 Entry {
                     actor_id: None,
                     action: "auth.login_failed",
-                    target_type: "login",
-                    target_id: login,
+                    // Who it was, never what was typed: the account's id, or
+                    // nothing for a name that is not one.
+                    target_type: "user",
+                    target_id: known.map_or_else(|| "unknown".to_owned(), |id| id.to_string()),
                     project_id: None,
-                    data: json!({ "provider_id": id, "method": "ldap", "ip": client.ip }),
+                    data: client.sealed_into(
+                        &state.config.secret_key,
+                        json!({ "provider_id": id, "method": "ldap" }),
+                    ),
                 },
             )
             .await?;
@@ -310,7 +322,7 @@ async fn oidc_login(
     }
 }
 
-/// OpenID Connect redirect URI: validates the response and signs in.
+/// OpenID Connect redirect URI: validates the response and signs on.
 #[utoipa::path(
     get, path = "/auth/oidc/{id}/callback", tag = TAG, operation_id = "oidcCallback",
     security(()),
@@ -496,7 +508,7 @@ pub struct CompleteForm {
 
 /// SAML login, step 2 of 3: in the browser that started the login (the
 /// top-level GET carries the flow cookie), show "Continue as <name>?". The
-/// ticket is not used up; nothing is signed in yet.
+/// ticket is not used up; nothing is signed on yet.
 #[utoipa::path(
     get, path = "/auth/sso/complete", tag = TAG, operation_id = "confirmSsoLogin",
     security(()),
@@ -516,7 +528,7 @@ async fn confirm(
         Ok(t) => t,
         Err(e) => return Ok(fail(e.code())),
     };
-    let user = crate::users::get(&state.db, ticket.user_id).await?;
+    let user = crate::users::get(&state.db, &state.config.secret_key, ticket.user_id).await?;
     let provider = sso::get_provider(&state.db, ticket.provider_id)
         .await?
         .map_or_else(|| "Your identity provider".to_owned(), |p| p.name);
@@ -538,7 +550,7 @@ async fn confirm(
 }
 
 /// SAML login, step 3 of 3: the confirmation form. Same-origin POST only;
-/// uses the ticket up, signs in and redirects into the UI.
+/// uses the ticket up, signs on and redirects into the UI.
 #[utoipa::path(
     post, path = "/auth/sso/complete", tag = TAG, operation_id = "completeSsoLogin",
     security(()),
@@ -585,7 +597,9 @@ async fn complete(
 fn require_same_origin(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         Some(origin) if origin.trim_end_matches('/') != public_origin(&state.config.public_url) => {
-            Err(ApiError::forbidden("cross-origin login completion refused"))
+            Err(ApiError::forbidden(
+                "cross-origin sign-on completion refused",
+            ))
         }
         _ => Ok(()),
     }

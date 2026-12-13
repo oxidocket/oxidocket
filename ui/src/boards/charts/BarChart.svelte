@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Grouped columns per category (velocity: committed and completed per
   // sprint), with an optional average reference line. Hover or arrow keys

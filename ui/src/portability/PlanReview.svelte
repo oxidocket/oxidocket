@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The dry run of an import, for review: what it brings, what blocks it
   // (located by file and line), what deserves a careful look (by risk), the

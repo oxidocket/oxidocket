@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OQL scopes of agile boards: the search feature's
 //! [`agile::filter::OqlEvaluator`](crate::agile::filter::OqlEvaluator).
 //!
@@ -19,7 +21,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use futures_util::future::BoxFuture;
 use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
@@ -35,9 +36,12 @@ use super::{
 };
 use crate::{
     agile::filter::{
-        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, WipScope, priority_name, register_oql_evaluator,
+        MAX_OQL_ISSUES, OqlEvaluator, OqlInfo, People, WipScope, priority_name,
+        register_oql_evaluator,
     },
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    users::directory::Snapshot,
     work::hooks::ProposedValues,
 };
 
@@ -55,11 +59,12 @@ impl OqlEvaluator for BoardOql {
     fn matching<'a>(
         &'a self,
         db: &'a PgPool,
+        people: People<'a>,
         user_id: Uuid,
         project_id: Uuid,
         oql: &'a str,
     ) -> BoxFuture<'a, ApiResult<Vec<Uuid>>> {
-        Box::pin(matching(db.clone(), user_id, project_id, oql.to_owned()))
+        Box::pin(matching(db, people, user_id, project_id, oql.to_owned()))
     }
 
     fn inspect(&self, oql: &str) -> ApiResult<OqlInfo> {
@@ -69,12 +74,13 @@ impl OqlEvaluator for BoardOql {
     fn matching_for_wip<'a>(
         &'a self,
         conn: &'a mut PgConnection,
+        secret: &'a SecretKey,
         project_id: Uuid,
         oql: &'a str,
         scope: WipScope<'a>,
     ) -> BoxFuture<'a, ApiResult<Option<Vec<Uuid>>>> {
         Box::pin(async move {
-            matching_for_wip(conn, project_id, oql, scope)
+            matching_for_wip(conn, secret, project_id, oql, scope)
                 .await
                 .map(Some)
         })
@@ -88,13 +94,8 @@ pub fn install() -> bool {
 
 /// Compile for no particular caller.
 fn compile_unattended(oql: &str) -> Result<(Plan, Sql), OqlError> {
-    compile::check(
-        oql,
-        &Ctx {
-            user_id: Uuid::nil(),
-            now: Utc::now(),
-        },
-    )
+    // Never run: a throwaway key will do.
+    compile::check(oql, &Ctx::new(Uuid::nil(), &SecretKey::from_bytes([0; 32])))
 }
 
 /// Whether `oql` compiles within the budget, and whether it depends on the
@@ -117,18 +118,25 @@ pub fn inspect(oql: &str) -> Result<OqlInfo, OqlError> {
 /// if they cannot see the project); up to [`MAX_OQL_ISSUES`] + 1 in project
 /// rank order. OQL errors are 422s on `filter_oql`.
 pub async fn matching(
-    db: PgPool,
+    db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     project_id: Uuid,
     oql: String,
 ) -> ApiResult<Vec<Uuid>> {
-    let ctx = Ctx {
-        user_id,
-        now: Utc::now(),
-    };
-    let (plan, mut sql) = compile::check(&oql, &ctx)
+    let mut ctx = Ctx::new(user_id, people.key);
+    let mut compiled = compile::check(&oql, &ctx)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
+    if compiled.0.needs_people {
+        // Names are encrypted: match them in the per-pod directory.
+        ctx = ctx.with_people(people.snapshot(db).await?);
+        compiled = compile::check(&oql, &ctx)
+            .map_err(SearchError::oql)
+            .map_err(on_field)?;
+    }
+    let (plan, mut sql) = compiled;
+    let db = db.clone();
     let pool = db.clone();
     guard::run(&pool, user_id, Class::Board, async move {
         let mut tx = guard::timed(&db).await?;
@@ -153,17 +161,49 @@ pub async fn matching(
     .map_err(on_field)
 }
 
+/// The directory of names for a hard-WIP check: this pod's own (shared with
+/// searches and lists, so no second copy is held and a busy project does not
+/// decrypt every user on every change). The hook has no state at hand, so it
+/// finds the directory registered for this database and key; without one (a
+/// bare connection) it reads the names once for this check.
+async fn wip_people(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+) -> ApiResult<std::sync::Arc<Snapshot>> {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *conn)
+        .await?;
+    if let Some(shared) = crate::users::directory::shared(&database, secret) {
+        return shared.snapshot(&mut *conn, secret).await;
+    }
+    Ok(std::sync::Arc::new(
+        crate::users::directory::load_snapshot(conn, secret).await?,
+    ))
+}
+
 /// The board's issues for WIP limits: `project_id`'s issues in `scope`
 /// matching `oql` for no viewer, read through `conn`.
 pub async fn matching_for_wip(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     project_id: Uuid,
     oql: &str,
     scope: WipScope<'_>,
 ) -> ApiResult<Vec<Uuid>> {
-    let (plan, mut sql) = compile_unattended(oql)
+    let mut ctx = Ctx::new(Uuid::nil(), secret);
+    let mut compiled = compile::check(oql, &ctx)
         .map_err(SearchError::oql)
         .map_err(on_field)?;
+    if compiled.0.needs_people {
+        // A person named in the filter: the directory of names is read (and
+        // kept for a few seconds) because a check under the project lock has
+        // no pod directory at hand.
+        ctx = ctx.with_people(wip_people(conn, secret).await?);
+        compiled = compile::check(oql, &ctx)
+            .map_err(SearchError::oql)
+            .map_err(on_field)?;
+    }
+    let (plan, mut sql) = compiled;
     if plan.cost > HARD_WIP_MAX_COST {
         return Err(ApiError::invalid(
             "filter_oql",

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Serde helpers shared by request types.
 
 use serde::{Deserialize, Deserializer};

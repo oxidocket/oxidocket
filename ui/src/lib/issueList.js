@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // A filtered, ordered, paged issue list that stays live. Framework-free:
 // screens (the project list, boards) feed it SSE events and render its
 // snapshots. Items are the shared store's views, so edits anywhere show here.

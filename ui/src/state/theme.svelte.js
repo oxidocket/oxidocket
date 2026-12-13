@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Theme state: applied instantly, cached locally (for the no-flash boot
 // script) and saved to /me/preferences when signed in.
 import { applyTheme, normalize, readCached, watchSystem } from '../lib/theme.js';

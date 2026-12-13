@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A report card: title and subtitle, a legend (two or more series; the
   // key mirrors the mark), and a chart / table switch so every value is

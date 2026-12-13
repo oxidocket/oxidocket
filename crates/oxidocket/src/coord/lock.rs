@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Cluster-wide singletons via transaction-scoped advisory locks.
 
 use sqlx::{PgPool, Postgres, Transaction};

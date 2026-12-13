@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Complete the active sprint: unfinished issues go to the backlog, the
   // next sprint (created if there is none) or another open sprint.

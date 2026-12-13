@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The public HTTP API. **Every** feature is reachable here; the web UI uses
 //! nothing else. All `/api/v1` routes are registered with `utoipa_axum::routes!`,
 //! which puts them in the OpenAPI document automatically (served at
@@ -41,8 +43,8 @@ use crate::{error::Problem, state::AppState};
 #[openapi(
     info(
         title = "OxiDocket API",
-        description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie.",
-        license(name = "AGPL-3.0-or-later"),
+        description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie. AI agents can use the MCP endpoint at `/mcp` (see docs/mcp.md).",
+        license(name = "MPL-2.0"),
     ),
     modifiers(&Security),
     components(schemas(Problem)),

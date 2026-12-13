@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Accessible dropdown menu (WAI-ARIA menu button pattern): arrow keys,
   // Home/End, type-ahead, Escape returns focus to the trigger.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `GET /events/stream`: Server-Sent Events for the topics a client follows.
 //!
 //! Every topic is authorized when the stream opens and re-checked
@@ -133,7 +135,7 @@ impl Credential {
                 .fetch_one(db)
                 .await?
             }
-            Self::Session(raw) => auth::session::lookup(db, raw).await?.is_some(),
+            Self::Session(raw) => auth::session::lookup_user_id(db, raw).await?.is_some(),
         })
     }
 }

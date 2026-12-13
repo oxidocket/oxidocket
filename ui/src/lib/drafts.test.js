@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { beforeEach, describe, expect, it } from 'vitest';
 import { clearAllDrafts, clearBasedDraft, clearDraft, loadBasedDraft, loadDraft, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
 

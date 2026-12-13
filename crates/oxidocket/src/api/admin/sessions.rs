@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Session administration: every active browser session across users, and
 //! signing a user out (one session or everywhere).
 
@@ -17,7 +19,7 @@ use uuid::Uuid;
 use super::{CountedPage, admin_entry};
 use crate::{
     api::{
-        me::{SessionInfo, current_session_hash},
+        me::{SESSION_COLUMNS, SessionInfo, SessionRow, current_session_hash},
         pagination::{Page, PageParams},
     },
     audit,
@@ -38,7 +40,7 @@ pub struct AdminSession {
 #[derive(Debug, sqlx::FromRow)]
 struct Row {
     #[sqlx(flatten)]
-    session: SessionInfo,
+    session: SessionRow,
     user_id: Uuid,
 }
 
@@ -68,14 +70,14 @@ async fn list_sessions(
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<CountedPage<AdminSession>>> {
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip, user_id,
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SESSION_COLUMNS}, user_id,
                 COALESCE(token_hash = $2, false) AS current
            FROM sessions
           WHERE expires_at > now() AND ($1::uuid IS NULL OR user_id = $1)
             AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
           ORDER BY created_at DESC, id DESC LIMIT $5",
-    )
+    )))
     .bind(filter.user_id)
     .bind(current_session_hash(&admin, &jar))
     .bind(after.map(|a| a.0))
@@ -89,16 +91,23 @@ async fn list_sessions(
     .bind(filter.user_id)
     .fetch_one(&state.db)
     .await?;
-    let page = Page::from_rows(rows, page.limit(), |r| (r.session.created_at, r.session.id));
-    let ids: Vec<Uuid> = page.items.iter().map(|r| r.user_id).collect();
-    let refs = users::refs_by_ids(&state.db, &ids).await?;
+    let key = &state.config.secret_key;
+    let page = Page::from_rows(
+        rows.into_iter()
+            .map(|r| (r.user_id, r.session.open(key)))
+            .collect(),
+        page.limit(),
+        |(_, s): &(Uuid, SessionInfo)| (s.created_at, s.id),
+    );
+    let ids: Vec<Uuid> = page.items.iter().map(|(user_id, _)| *user_id).collect();
+    let refs = users::refs_by_ids(&state.db, key, &ids).await?;
     let items = page
         .items
         .into_iter()
-        .filter_map(|r| {
+        .filter_map(|(user_id, session)| {
             Some(AdminSession {
-                user: refs.get(&r.user_id)?.clone(),
-                session: r.session,
+                user: refs.get(&user_id)?.clone(),
+                session,
             })
         })
         .collect();
@@ -179,7 +188,7 @@ async fn sign_out_everywhere(
     Query(params): Query<SignOutParams>,
 ) -> ApiResult<Json<SignOutResult>> {
     let mut tx = state.db.begin().await?;
-    users::get(&mut *tx, id).await?;
+    users::require(&mut *tx, id).await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
     let tokens_revoked = if params.revoke_tokens {
         users::revoke_all_tokens(&mut *tx, id).await?

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Tooltip attachment: `<button {@attach tooltip('Copy')}>`. One shared,
 // fixed-position tooltip element; shown on hover (after a short delay) and on
 // keyboard focus, hidden on Escape. Hover-only content is never essential:

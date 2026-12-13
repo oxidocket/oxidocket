@@ -1,8 +1,10 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // When the session ends underneath you (expired, revoked elsewhere), sign
   // in again right here: the screen, unsaved text and open panels stay as
   // they were, and live updates resume. Other accounts and SSO go through
-  // the sign-in page.
+  // the sign-on page.
   import Dialog from '../components/Dialog.svelte';
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
@@ -32,7 +34,7 @@
       // (no account enumeration), so the message covers both.
       error =
         err instanceof ApiError && err.status === 401
-          ? "That password didn't work. If you're sure it's right, this account may not be able to sign in right now. Contact an administrator."
+          ? "That password didn't work. If you're sure it's right, this account may not be able to sign on right now. Contact an administrator."
           : err.message;
     } finally {
       busy = false;
@@ -56,22 +58,22 @@
   }
 </script>
 
-<Dialog open={open} dismissible={false} title="Sign in again to continue" description="Your session ended. Everything on this screen, including unsaved text, is kept.">
+<Dialog open={open} dismissible={false} title="Sign on again to continue" description="Your session ended. Everything on this screen, including unsaved text, is kept.">
   {#if local}
     <form id="reauth" class="form" onsubmit={submit}>
       <Input label="Account" value="{name} ({session.user?.username})" readonly />
       <Input label="Password" type="password" bind:value={password} {error} autocomplete="current-password" autofocus required />
     </form>
   {:else}
-    <p>You signed in with your organisation's sign-in. Continue there and you'll come back to this page.</p>
+    <p>You signed on with your organization's sign-on. Continue there and you'll come back to this page.</p>
   {/if}
   {#snippet footer()}
-    <Button variant="ghost" onclick={elsewhere}>{local ? 'Use another account' : 'Continue to sign-in'}</Button>
-    {#if local}<Button variant="primary" type="submit" form="reauth" loading={busy} disabled={!password}>Sign in</Button>{/if}
+    <Button variant="ghost" onclick={elsewhere}>{local ? 'Use another account' : 'Continue to sign-on'}</Button>
+    {#if local}<Button variant="primary" type="submit" form="reauth" loading={busy} disabled={!password}>Sign on</Button>{/if}
   {/snippet}
 </Dialog>
 
-<Dialog open={!!switched} dismissible={false} title="You're now signed in as {switchedName}" description="Another tab in this browser signed in with a different account. This page reloads as {switchedName} so nothing is done under the wrong name.">
+<Dialog open={!!switched} dismissible={false} title="You're now signed on as {switchedName}" description="Another tab in this browser signed on with a different account. This page reloads as {switchedName} so nothing is done under the wrong name.">
   {#snippet footer()}
     <Button variant="primary" onclick={() => location.reload()}>Reload now</Button>
   {/snippet}

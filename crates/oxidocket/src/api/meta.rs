@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Server metadata: version and capabilities, for clients and the UI.
 
 use axum::{Json, extract::State};

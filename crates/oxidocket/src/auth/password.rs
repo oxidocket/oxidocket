@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Argon2id password hashing. Hashing is CPU-heavy, so it runs on the
 //! blocking pool to keep the async runtime responsive.
 

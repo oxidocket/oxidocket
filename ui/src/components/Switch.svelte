@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // An on/off switch: a native checkbox (role="switch"), so it is keyboard
   // operable (Space) and announced as on or off.

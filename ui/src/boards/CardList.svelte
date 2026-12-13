@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The cards of one board cell (a column, or a column within a swimlane).
   // Short lists flow naturally: each card is as tall as its content. Long

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! API responses are personal (they depend on the session cookie or token),
 //! so nothing under /api may be stored by browsers or shared caches unless a
 //! handler opts into its own policy.

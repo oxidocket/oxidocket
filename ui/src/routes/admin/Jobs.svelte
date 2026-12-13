@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Background jobs: queue health, a filterable list that refreshes itself,
   // and retry/cancel where the job's state allows it.
@@ -95,7 +97,7 @@
 <div class="adm-head">
   <div>
     <h2>Jobs</h2>
-    <p>Work the server does in the background, like imports and exports. Failed jobs can be retried; waiting ones cancelled.</p>
+    <p>Work the server does in the background, like imports and exports. Failed jobs can be retried; waiting ones canceled.</p>
   </div>
   <div class="adm-actions refresh">
     <label class="auto"><input type="checkbox" bind:checked={auto} /> Auto-refresh</label>

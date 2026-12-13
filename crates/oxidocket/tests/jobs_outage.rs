@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! A job that ends while the database is unreachable has its outcome
 //! recorded as soon as the database is back, not after its lease expires.
 

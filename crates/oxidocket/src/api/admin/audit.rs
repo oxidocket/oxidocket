@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Audit log browser (`GET /admin/audit`) and compliance export
 //! (`GET /admin/audit/export`, NDJSON or CSV, streamed), sharing one filter.
 
@@ -27,7 +29,9 @@ use crate::{
     },
     audit,
     auth::AdminUser,
+    crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
+    pi,
     state::AppState,
     users::{self, FieldErrors, UserRef},
 };
@@ -80,7 +84,7 @@ fn text_filter(errs: &mut FieldErrors, name: &str, v: Option<String>) -> Option<
 }
 
 impl AuditFilter {
-    async fn resolve(self, db: &PgPool) -> ApiResult<Resolved> {
+    async fn resolve(self, db: &PgPool, secret: &SecretKey) -> ApiResult<Resolved> {
         let mut errs = FieldErrors::default();
         let actor = text_filter(&mut errs, "actor", self.actor);
         let action = text_filter(&mut errs, "action", self.action);
@@ -95,10 +99,9 @@ impl AuditFilter {
         let actor_id = match actor {
             None => None,
             Some(key) => Some(
-                users::get_by_key(db, &key)
+                users::id_by_key(db, secret, &key)
                     .await
-                    .map_err(|_| ApiError::invalid("actor", "no such user"))?
-                    .id,
+                    .map_err(|_| ApiError::invalid("actor", "no such user"))?,
             ),
         };
         Ok(Resolved {
@@ -257,9 +260,22 @@ const TARGET_NAMES: [(&str, &str); 10] = [
     ),
 ];
 
+/// The table whose `name` column is free text, for a target type.
+fn pi_table(target_type: &str) -> Option<&'static str> {
+    match target_type {
+        "saved_filter" => Some("saved_filters"),
+        "api_token" => Some("api_tokens"),
+        _ => None,
+    }
+}
+
 /// Current names of the entries' targets (users excluded: they resolve as
 /// subjects), keyed by `(target_type, target_id)`.
-async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, String), String>> {
+async fn target_names(
+    db: &PgPool,
+    key: &SecretKey,
+    rows: &[Row],
+) -> ApiResult<HashMap<(String, String), String>> {
     let mut out = HashMap::new();
     for (kind, sql) in TARGET_NAMES {
         let mut ids: Vec<Uuid> = rows
@@ -272,10 +288,18 @@ async fn target_names(db: &PgPool, rows: &[Row]) -> ApiResult<HashMap<(String, S
         }
         ids.sort_unstable();
         ids.dedup();
-        let found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let mut found: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(&ids)
             .fetch_all(db)
             .await?;
+        // Names that people type are stored tokenised (`crate::pi`).
+        if let Some(table) = pi_table(kind) {
+            let mut batch = pi::Batch::new();
+            for (id, name) in &mut found {
+                batch.text(pi::Owner::new(table, &*id, "name"), name);
+            }
+            batch.resolve(&mut *db.acquire().await?, key).await?;
+        }
         out.extend(
             found
                 .into_iter()
@@ -292,7 +316,7 @@ fn recorded_name(target_type: &str, data: &Value) -> Option<String> {
     if target_type == "project" {
         return Some(format!("{} ({})", field("name")?, field("key")?));
     }
-    ["name", "key", "username"]
+    ["name", "key"]
         .into_iter()
         .find_map(field)
         .map(str::to_owned)
@@ -308,7 +332,12 @@ enum Resolve {
 
 /// Resolve actors, subjects, targets and projects in a few queries and
 /// build API entries.
-async fn entries(db: &PgPool, rows: Vec<Row>, resolve: Resolve) -> ApiResult<Vec<AuditEntry>> {
+async fn entries(
+    db: &PgPool,
+    key: &SecretKey,
+    mut rows: Vec<Row>,
+    resolve: Resolve,
+) -> ApiResult<Vec<AuditEntry>> {
     let full = resolve == Resolve::Full;
     let mut ids: Vec<Uuid> = rows
         .iter()
@@ -317,9 +346,14 @@ async fn entries(db: &PgPool, rows: Vec<Row>, resolve: Resolve) -> ApiResult<Vec
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let refs = users::refs_by_ids(db, &ids).await?;
+    let refs = users::refs_by_ids(db, key, &ids).await?;
+    // Values sealed inside the payloads (an address, a user agent, a rename)
+    // are shown to the administrators who may read the log.
+    for r in &mut rows {
+        audit::open_fields(key, &mut r.data);
+    }
     let names = if full {
-        target_names(db, &rows).await?
+        target_names(db, key, &rows).await?
     } else {
         HashMap::new()
     };
@@ -406,7 +440,7 @@ async fn list_audit(
     QueryParams(filter): QueryParams<AuditFilter>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<AuditEntry>>> {
-    let filter = filter.resolve(&state.db).await?;
+    let filter = filter.resolve(&state.db, &state.config.secret_key).await?;
     let rows = fetch(
         &state.db,
         &filter,
@@ -416,7 +450,13 @@ async fn list_audit(
     .await?;
     let page_rows = Page::from_rows(rows, page.limit(), |r| r.id);
     Ok(Json(Page {
-        items: entries(&state.db, page_rows.items, Resolve::Full).await?,
+        items: entries(
+            &state.db,
+            &state.config.secret_key,
+            page_rows.items,
+            Resolve::Full,
+        )
+        .await?,
         next_cursor: page_rows.next_cursor,
     }))
 }
@@ -516,7 +556,7 @@ async fn export_audit(
     QueryParams(params): QueryParams<ExportParams>,
 ) -> ApiResult<Response> {
     let format = params.format.unwrap_or_default();
-    let filter = filter.resolve(&state.db).await?;
+    let filter = filter.resolve(&state.db, &state.config.secret_key).await?;
     audit::record(
         &state.db,
         admin_entry(
@@ -530,11 +570,12 @@ async fn export_audit(
     .await?;
 
     let db = state.db.clone();
+    let secret = state.config.secret_key.clone();
     let header = matches!(format, ExportFormat::Csv).then(|| Ok(Bytes::from(CSV_HEADER)));
     // State: (cursor, finished). Each step fetches one batch, so no
     // connection or transaction is held for the whole download.
     let batches = futures_util::stream::try_unfold((None::<i64>, false), move |(before, done)| {
-        let (db, filter) = (db.clone(), filter.clone());
+        let (db, filter, secret) = (db.clone(), filter.clone(), secret.clone());
         async move {
             if done {
                 return Ok::<_, ApiError>(None);
@@ -544,7 +585,10 @@ async fn export_audit(
             let Some(last) = rows.last().map(|r| r.id) else {
                 return Ok(None);
             };
-            let chunk = render(format, &entries(&db, rows, Resolve::ActorsOnly).await?);
+            let chunk = render(
+                format,
+                &entries(&db, &secret, rows, Resolve::ActorsOnly).await?,
+            );
             Ok(Some((Bytes::from(chunk), (Some(last), finished))))
         }
     });

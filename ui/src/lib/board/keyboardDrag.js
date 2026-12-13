@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Keyboard moves on the board: pick cards up (space), move the drop slot
 // with the arrow keys, drop (space) or cancel (escape). Pure state; the
 // board screen draws the slot and announces `describeDrop` after each step.

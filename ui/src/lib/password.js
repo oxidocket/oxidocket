@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Password policy and strength feedback shared by every "new password" form
 // (settings, sign-up, the forced change at sign-in, admin resets).
 import { api } from './api.js';

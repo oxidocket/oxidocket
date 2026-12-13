@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A secret shown exactly once (a generated password), with the same
   // warning and copy affordance as new API tokens.
@@ -6,7 +8,7 @@
   import { copyText } from '../../../lib/clipboard.js';
 
   /** @type {{ secret: string, label?: string, note?: string, copied?: boolean }} */
-  let { secret, label = 'Password', note = 'This is the only time the password is shown. Pass it on over a channel you trust; they can change it after signing in.', copied = $bindable(false) } = $props();
+  let { secret, label = 'Password', note = 'This is the only time the password is shown. Pass it on over a channel you trust; they can change it after signing on.', copied = $bindable(false) } = $props();
 </script>
 
 <div class="reveal">

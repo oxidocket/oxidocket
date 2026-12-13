@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! A basic Atlassian Document Format (Jira Cloud REST API v3 bodies) to
 //! Markdown converter: paragraphs, headings, emphasis, code, links, lists,
 //! quotes, panels, rules, tables, mentions and emoji. Other nodes keep their

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The OQL editor: a textarea over a coloured copy of its text, so the
   // caret, selection, undo and IME stay native. Suggestions come from

@@ -1,5 +1,7 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
-  // Self-registration (POST /auth/signup), linked from the sign-in page only
+  // Self-registration (POST /auth/signup), linked from the sign-on page only
   // when GET /auth/signup says it is open.
   import { untrack } from 'svelte';
   import AuthCard from '../components/AuthCard.svelte';
@@ -104,7 +106,7 @@
       <Icon name="info" size={16} />
       <span>{loadFailed ? "Sign-up isn't available right now." : 'This server doesn’t take sign-ups.'} Ask an administrator to create an account for you.</span>
     </p>
-    <Button href="/login" size="lg" block>Back to sign in</Button>
+    <Button href="/login" size="lg" block>Back to sign on</Button>
   {:else}
     <form class="auth-form" onsubmit={submit} novalidate>
       <Input label="Username" bind:value={username} error={errors.username} autocomplete="username" autocapitalize="none" spellcheck="false" maxlength={64} required autofocus hint="Letters, digits, dots, dashes and underscores." />
@@ -117,7 +119,7 @@
         autocomplete="email"
         optional={!domains.length}
         required={domains.length > 0}
-        hint={domains.length ? `Use your address at ${domainsPhrase(domains)}.` : 'You can sign in with it instead of your username.'}
+        hint={domains.length ? `Use your address at ${domainsPhrase(domains)}.` : 'You can sign on with it instead of your username.'}
       />
       <NewPassword bind:value={password} bind:confirm label="Password" {min} errors={{ new_password: errors.password ?? errors.new_password, confirm: errors.confirm }} />
 
@@ -127,6 +129,6 @@
 
       <Button type="submit" variant="primary" size="lg" block loading={busy}>{busy ? 'Creating your account…' : 'Create account'}</Button>
     </form>
-    <p class="auth-foot">Already have an account? <a href="/login">Sign in</a></p>
+    <p class="auth-foot">Already have an account? <a href="/login">Sign on</a></p>
   {/if}
 </AuthCard>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Search: OQL issue search, pagination, validation, autocomplete, quick
 //! search, saved filters, and above all that nothing leaks across projects.
 
@@ -2764,10 +2766,7 @@ async fn text_search_uses_the_trigram_indexes_at_scale(pool: PgPool) {
     assert!(p.contains("issues_summary_trgm_idx"), "{p}");
 
     // OQL text search.
-    let ctx = Ctx {
-        user_id: member,
-        now: chrono::Utc::now(),
-    };
+    let ctx = Ctx::new(member, &app.state.config.secret_key);
     let (compiled, mut sql) =
         check("text ~ \"invoice stale\" ORDER BY updated DESC", &ctx).expect("oql");
     let visible_sql = sql.visible(visible.clone());

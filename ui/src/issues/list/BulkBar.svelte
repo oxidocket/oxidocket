@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Actions for the selected issues: one all-or-nothing bulk update.
   import Icon from '../../components/Icon.svelte';

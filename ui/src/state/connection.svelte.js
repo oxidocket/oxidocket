@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Whether we can reach the server: the browser's online/offline events plus
 // what our own requests see (lib/connection.js has the rules). The shell
 // shows a quiet notice while either says no (shell/ConnectionStatus.svelte).

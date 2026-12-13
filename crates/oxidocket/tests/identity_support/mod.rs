@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared helpers for the identity tests: custom-config apps, logins and
 //! cookies, audit counts.
 #![allow(dead_code)]

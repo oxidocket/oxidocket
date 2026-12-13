@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Active users, for assignee and member pickers (`GET /users?is_active=true`,
 // which any signed-in user may list). Loaded once per session, on demand.
 import { api } from '../lib/api.js';

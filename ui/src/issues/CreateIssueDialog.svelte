@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Fast issue creation: `c` anywhere, or "Create issue" in the palette.
   // Type a summary and press Enter; pick type, status, assignee, priority and

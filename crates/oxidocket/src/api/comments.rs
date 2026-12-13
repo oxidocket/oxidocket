@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue comments (Markdown). Authors edit and delete their own; project
 //! admins moderate.
 
@@ -38,7 +40,14 @@ async fn list_comments(
 ) -> ApiResult<Json<Page<Comment>>> {
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
-    let rows = comments::list(&state.db, i.id, after, page.limit()).await?;
+    let rows = comments::list(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        i.id,
+        after,
+        page.limit(),
+    )
+    .await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |c| {
         (c.created_at, c.id)
     })))
@@ -62,6 +71,7 @@ async fn create_comment(
     let c = comments::create(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         i.project.id,
         i.id,
@@ -80,7 +90,13 @@ async fn own_comment(
     id: Uuid,
 ) -> ApiResult<IssueAccess> {
     let i = access::active_issue(&state.db, user, issue_key, ProjectRole::Viewer).await?;
-    let c = comments::get(&state.db, i.id, id).await?;
+    let c = comments::get(
+        &mut *state.db.acquire().await?,
+        &state.config.secret_key,
+        i.id,
+        id,
+    )
+    .await?;
     let is_author = c.author.is_some_and(|a| a.id == user.id);
     if !is_author && i.project.role < ProjectRole::Admin {
         return Err(ApiError::forbidden(
@@ -108,6 +124,7 @@ async fn update_comment(
     let c = comments::update(
         &mut tx,
         &state.events,
+        &state.config.secret_key,
         user.id,
         i.project.id,
         i.id,

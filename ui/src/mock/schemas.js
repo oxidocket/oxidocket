@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // OpenAPI component schemas for the wave-1 contracts (CONTRACTS.md). Used by
 // the mock to describe itself in /openapi.json.
 

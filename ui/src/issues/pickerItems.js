@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Picker options built from project metadata. Colours come from the API, so
 // only plain hex values pass (safeColor).
 import { safeColor } from '../lib/format.js';

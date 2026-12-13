@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Sign-in: password sign-in on or off, and single sign-on providers (LDAP,
   // OpenID Connect, SAML). Feature-detected: servers without SSO show an
@@ -66,7 +68,7 @@
     authRefusal = '';
     try {
       auth = await api.patch('/admin/auth-settings', { local_login_enabled: enabled });
-      toast.success(enabled ? 'Password sign-in is on' : 'Password sign-in is off. People sign in through your providers.');
+      toast.success(enabled ? 'Password sign-on is on' : 'Password sign-on is off. People sign on through your providers.');
       confirmLocalOff = false;
     } catch (e) {
       authRefusal = sentence(e.message);
@@ -106,7 +108,7 @@
       // Turning it on or off doesn't change what the test checked.
       tests = carryTest(tests, p, updated);
       const n = updated.affected_users;
-      toast.success(enabled ? `${p.name} is on` : `${p.name} is off${n ? `. ${plural(n, 'person', 'people')} can't sign in until it's back on` : ''}.`);
+      toast.success(enabled ? `${p.name} is on` : `${p.name} is off${n ? `. ${plural(n, 'person', 'people')} can't sign on until it's back on` : ''}.`);
       return true;
     } catch (e) {
       if (confirm) confirm = { ...confirm, refusal: sentence(e.message) };
@@ -165,8 +167,8 @@
 
 <div class="adm-head">
   <div>
-    <h2>Sign-in</h2>
-    <p>How people sign in: with a password, through your organisation's single sign-on, or both.</p>
+    <h2>Sign-on</h2>
+    <p>How people sign on: with a password, through your organization's single sign-on, or both.</p>
   </div>
   {#if features.authProviders}
     <div class="adm-actions"><Button variant="primary" icon="plus" onclick={() => openEditor()}>Add provider</Button></div>
@@ -176,21 +178,21 @@
 {#if !features.authProviders}
   <div class="panel">
     <EmptyState icon="chain" title="Single sign-on isn't available on this server">
-      This server doesn't include sign-in providers, so people sign in with a username and password.
+      This server doesn't include sign-on providers, so people sign on with a username and password.
     </EmptyState>
   </div>
 {:else}
   {#if auth}
     <section class="panel local" aria-labelledby="h-local">
       <div>
-        <h3 id="h-local">Password sign-in</h3>
+        <h3 id="h-local">Password sign-on</h3>
         <p class="muted">
           {#if auth.local_login_forced}
             Forced on by <code>OXIDOCKET_FORCE_LOCAL_LOGIN</code>, an emergency switch. Remove it once single sign-on works.
           {:else if auth.local_login_enabled}
-            People who have a password here can sign in with it.
+            People who have a password here can sign on with it.
           {:else}
-            Off: everyone signs in through a provider below.
+            Off: everyone signs on through a provider below.
           {/if}
         </p>
       </div>
@@ -214,7 +216,7 @@
   {:else if !providers.length}
     <div class="panel">
       <EmptyState icon="chain" title="No single sign-on yet">
-        Add your organisation's identity provider so people can sign in with the account they already have.
+        Add your organization's identity provider so people can sign on with the account they already have.
         {#snippet actions()}<Button variant="primary" icon="plus" onclick={() => openEditor()}>Add provider</Button>{/snippet}
       </EmptyState>
     </div>
@@ -270,9 +272,9 @@
   {/snippet}
 </Dialog>
 
-<Dialog bind:open={confirmLocalOff} size="sm" title="Turn off password sign-in?">
-  <p class="muted lead">People will only be able to sign in through {enabledCount ? plural(enabledCount, "enabled provider") : "a provider, and none is enabled"}.</p>
-  <ImpactNote verdict={localVerdict} until="until password sign-in is back on" />
+<Dialog bind:open={confirmLocalOff} size="sm" title="Turn off password sign-on?">
+  <p class="muted lead">People will only be able to sign on through {enabledCount ? plural(enabledCount, "enabled provider") : "a provider, and none is enabled"}.</p>
+  <ImpactNote verdict={localVerdict} until="until password sign-on is back on" />
   {#if authRefusal}<div class="adm-note danger refusal" role="alert"><Icon name="alert" size={16} /><span>{authRefusal}</span></div>{/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirmLocalOff = false)}>Cancel</Button>

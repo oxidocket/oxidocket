@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Import, in three steps: upload (with progress; nothing is imported yet),
   // review the dry run and make the decisions it needs (every change is
@@ -98,7 +100,7 @@
       focusHeading();
     } catch (e) {
       if (e?.name === 'AbortError') {
-        uploadNote = 'Upload cancelled.';
+        uploadNote = 'Upload canceled.';
         uploading = false;
         // Back to the button that starts it again.
         tick().then(() => uploadActions?.querySelector('button')?.focus());

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared helpers for the portability tests: run jobs, export and download,
 //! upload and apply, pack and unpack archives, a second instance, and a
 //! realistic seeded project.

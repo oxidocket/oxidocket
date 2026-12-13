@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Card moves (status + rank + optional lane in one transaction and one
 //! event) and multi-card reordering.
 
@@ -19,6 +21,7 @@ use super::{
 use crate::{
     auth::authz::ProjectRole,
     coord::events::{Event, Events},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
     work::{
         hooks::{Guards, ProposedValues},
@@ -229,11 +232,12 @@ fn rename_fields(e: ApiError) -> ApiError {
 
 async fn card(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     scope: &Scope,
     key: &str,
     id: Uuid,
 ) -> ApiResult<Option<Card>> {
-    Ok(view::cards(conn, scope, key, None, Some(&[id]))
+    Ok(view::cards(conn, secret, scope, key, None, Some(&[id]))
         .await?
         .into_iter()
         .next())
@@ -279,6 +283,7 @@ fn proposed(before: &ProposedValues, changes: &IssueChanges) -> ProposedValues {
 /// Another board's limit is reported first, so the client can name it.
 async fn check_hard(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     board: &Board,
     (before, after): (&ProposedValues, &ProposedValues),
     role: ProjectRole,
@@ -286,6 +291,7 @@ async fn check_hard(
 ) -> Result<Vec<WipViolation>, MoveError> {
     let hard = wip::over_limits(
         conn,
+        secret,
         board.project_id,
         Some(before),
         after,
@@ -360,6 +366,7 @@ async fn stats_after(
 pub async fn move_card(
     conn: &mut PgConnection,
     events: &Events,
+    secret: &SecretKey,
     actor: Uuid,
     role: ProjectRole,
     board_id: Uuid,
@@ -367,17 +374,17 @@ pub async fn move_card(
     oql_ids: Option<Vec<Uuid>>,
     req: MoveCard,
 ) -> Result<Moved, MoveError> {
-    let board = boards::lock(conn, board_id).await?;
+    let board = boards::lock(conn, secret, board_id).await?;
     let project_id = board.project_id;
     let mut scope = Scope::for_board(&board, oql_ids);
-    scope.sprint_ids = view::sprint_scope(conn, &board, req.sprint)
+    scope.sprint_ids = view::sprint_scope(conn, secret, &board, req.sprint)
         .await?
         .map(|s| s.iter().map(|s| s.id).collect());
 
     let issue_id = issues::resolve_in_project(conn, project_id, &req.issue)
         .await?
         .ok_or_else(|| ApiError::invalid("issue", "no such issue in this project"))?;
-    let before = card(conn, &scope, project_key, issue_id)
+    let before = card(conn, secret, &scope, project_key, issue_id)
         .await?
         .ok_or_else(|| ApiError::invalid("issue", "the issue is not on this board"))?;
     let to = board
@@ -416,10 +423,11 @@ pub async fn move_card(
         lane_changes(board.swimlanes, lane, &mut changes)?;
     }
     // WIP limits judge the values after the move (status and lane).
-    let values_before = ProposedValues::of(&issues::get(&mut *conn, issue_id).await?);
+    let values_before = ProposedValues::load(&mut *conn, issue_id).await?;
     let values_after = proposed(&values_before, &changes);
     let overridden = check_hard(
         conn,
+        secret,
         &board,
         (&values_before, &values_after),
         role,
@@ -428,6 +436,7 @@ pub async fn move_card(
     .await?;
     let wip_warning = wip::over_limits(
         conn,
+        secret,
         project_id,
         Some(&values_before),
         &values_after,
@@ -453,9 +462,10 @@ pub async fn move_card(
         },
         ..Enforce::default()
     };
-    let (issue, issue_fields) = issues::apply(conn, events, actor, issue_id, changes, enforce)
-        .await
-        .map_err(rename_fields)?;
+    let (issue, issue_fields) =
+        issues::apply(conn, events, secret, actor, issue_id, changes, enforce)
+            .await
+            .map_err(rename_fields)?;
 
     let mut board_rank_changed = false;
     if board.ordering == Ordering::Board
@@ -479,7 +489,7 @@ pub async fn move_card(
         board_rank_changed = true;
     }
 
-    let after = card(conn, &scope, project_key, issue_id).await?;
+    let after = card(conn, secret, &scope, project_key, issue_id).await?;
     let lane_before = view::lane_of(board.swimlanes, &before);
     let lane_after = after.as_ref().map_or_else(
         || lane_before.clone(),

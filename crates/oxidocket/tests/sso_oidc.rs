@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OIDC login end to end against an in-process mock identity provider
 //! (discovery, JWKS, token endpoint, RS256 ID tokens). The mock accepts an
 //! authorization code any number of times, like a lax IdP would, so the test
@@ -154,10 +156,14 @@ async fn oidc_login_works_and_a_replayed_callback_is_refused(pool: PgPool) {
     res.assert_status(303);
     assert_eq!(res.header("location"), Some("/projects"));
     let session = set_cookie(&res, "oxidocket_session=").unwrap();
-    let who = oxidocket::auth::session::lookup(app.db(), session.split('=').nth(1).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let who = oxidocket::auth::session::lookup(
+        app.db(),
+        &app.state.config.secret_key,
+        session.split('=').nth(1).unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(who.username, "erin");
 
     // Replay: same cookie, same state, same (still accepted by the IdP) code.

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
@@ -128,7 +130,7 @@
         <div class="summary"><Markdown source={selected.summary} empty="No description." compact /></div>
         <div class="chips">
           <Lozenge tone={selected.isPublic ? 'info' : 'neutral'} dot={false}>
-            <Icon name={selected.isPublic ? 'globe' : 'lock'} size={12} />{selected.isPublic ? 'Public' : 'Requires sign-in or token'}
+            <Icon name={selected.isPublic ? 'globe' : 'lock'} size={12} />{selected.isPublic ? 'Public' : 'Requires sign-on or token'}
           </Lozenge>
           <code class="opid">{selected.id}</code>
           {#if selected.deprecated}<Lozenge tone="warn">Deprecated</Lozenge>{/if}

@@ -1,3 +1,4 @@
+{{/* SPDX-License-Identifier: MPL-2.0 */ -}}
 {{/* Names ---------------------------------------------------------------- */}}
 
 {{- define "oxidocket.name" -}}
@@ -99,6 +100,12 @@ app.kubernetes.io/part-of: oxidocket
 {{- end -}}
 
 {{- define "oxidocket.checkStoredSecretKey" -}}
+{{- if .Values.secrets.existingSecret -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace .Values.secrets.existingSecret -}}
+{{- if and $existing $existing.data (not (hasKey $existing.data .Values.secrets.keys.secretKey)) -}}
+{{- fail (printf "\n\nSecret %q has no %q key. OXIDOCKET_SECRET_KEY is required: it encrypts email addresses and stored secrets, and the server will not start without it.\nAdd one generated with  openssl rand -base64 32  (keep it with your database backups). See docs/operations.md.\n" .Values.secrets.existingSecret .Values.secrets.keys.secretKey) -}}
+{{- end -}}
+{{- end -}}
 {{- if or .Values.secrets.existingSecret (not .Values.secrets.secretKey) -}}
 {{- $secret := include "oxidocket.secretName" . -}}
 {{- $stored := include "oxidocket.storedValue" (list . $secret .Values.secrets.keys.secretKey) -}}
@@ -129,7 +136,7 @@ app.kubernetes.io/part-of: oxidocket
 {{- $secret := include "oxidocket.secretName" . -}}
 {{- $keys := .Values.secrets.keys -}}
 {{ include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_DATABASE_URL" "secret" $secret "key" $keys.databaseUrl) }}
-{{ include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_SECRET_KEY" "secret" $secret "key" $keys.secretKey "optional" true) }}
+{{ include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_SECRET_KEY" "secret" $secret "key" $keys.secretKey) }}
 - name: OXIDOCKET_LOG_FORMAT
   value: {{ .Values.config.logFormat | quote }}
 {{- with .Values.config.logLevel }}

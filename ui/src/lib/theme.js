@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Theme preference handling. The preference ("dark" | "light" | "system") is
 // stored server-side in /me/preferences and cached in localStorage so the
 // pre-paint boot script (public/theme-boot.js) can apply it with no flash.

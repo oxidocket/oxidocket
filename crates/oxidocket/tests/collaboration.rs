@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Comments, issue links and watchers.
 
 mod common;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Text typed while an editor is about to open (e.g. the short delay of
 // click-to-edit), so it can be replayed into the editor rather than lost.
 

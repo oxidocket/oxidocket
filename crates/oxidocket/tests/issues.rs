@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issues: keys, CRUD, validation, history, filters, ranking, bulk updates, hierarchy.
 
 mod common;

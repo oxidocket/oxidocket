@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Board URLs, the board you used last (a per-viewer convenience: "Go to
 // board" and the project's Boards button open it), and palette commands
 // for a project's boards.

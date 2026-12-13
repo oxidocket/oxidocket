@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Recently viewed issues, per user, kept on the server so they follow you
 //! between devices. Recording needs view access (else 404, like every issue
 //! endpoint); reading filters by current access, so an issue in a project
@@ -7,6 +9,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
+    crypto::SecretKey,
     error::ApiResult,
     work::issues::{self as work_issues, Issue},
 };
@@ -39,7 +42,7 @@ pub async fn record(db: &PgPool, user: Uuid, issue: Uuid) -> ApiResult<()> {
 }
 
 /// The issues `user` viewed recently and can still see, most recent first.
-pub async fn list(db: &PgPool, user: Uuid, limit: i64) -> ApiResult<Vec<Issue>> {
+pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiResult<Vec<Issue>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.issue_id FROM recent_issues r JOIN issues i ON i.id = r.issue_id
           WHERE r.user_id = $1 AND project_role_of($1, i.project_id) IS NOT NULL
@@ -49,5 +52,5 @@ pub async fn list(db: &PgPool, user: Uuid, limit: i64) -> ApiResult<Vec<Issue>> 
     .bind(limit)
     .fetch_all(db)
     .await?;
-    work_issues::get_many(db, &ids).await
+    work_issues::get_many(&mut *db.acquire().await?, key, &ids).await
 }

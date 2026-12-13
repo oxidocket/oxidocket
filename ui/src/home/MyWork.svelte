@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // "My work": open issues assigned to you, by status, most recently updated
   // first. Every open status shows with its exact count (GET /search/facets);

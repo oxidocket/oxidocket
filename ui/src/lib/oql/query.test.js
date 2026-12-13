@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { draftFor, parseSearchState, searchHref, searchQuery } from './url.js';
 import { ME, NOBODY, emptyBasic, fromOql, toOql } from './builder.js';

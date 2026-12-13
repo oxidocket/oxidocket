@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Identity provider administration. Secrets are write-only: requests may set
 //! (string) or clear (`null`) them, responses only say which are set.
 
@@ -103,7 +105,7 @@ pub struct CreateAuthProvider {
     pub id: Option<Uuid>,
     pub kind: ProviderKind,
     pub name: String,
-    /// Off unless set: test a provider before offering it on the sign-in page.
+    /// Off unless set: test a provider before offering it on the sign-on page.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -417,7 +419,7 @@ async fn checked_new_id(state: &AppState, id: Uuid) -> ApiResult<Uuid> {
     let linked = guards::linked_users(&mut conn, id).await?;
     if linked > 0 {
         return Err(ApiError::conflict(format!(
-            "{} still linked to a deleted provider with this id. Unlink them first (Users → sign-in), or let the server pick a new id.",
+            "{} still linked to a deleted provider with this id. Unlink them first (Users → sign-on), or let the server pick a new id.",
             if linked == 1 {
                 "1 user is".to_owned()
             } else {
@@ -533,7 +535,7 @@ async fn update_provider(
 }
 
 /// Refuse to disable or delete a provider that is the last way any active
-/// administrator can sign in; otherwise return what the change does.
+/// administrator can sign on; otherwise return what the change does.
 async fn refuse_admin_lockout(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
@@ -541,7 +543,7 @@ async fn refuse_admin_lockout(
     let impact = guards::provider_impact(tx, id).await?;
     if impact.locks_out_all_admins {
         return Err(ApiError::conflict(
-            "no administrator could sign in without this provider; enable local login and make \
+            "no administrator could sign on without this provider; enable local sign-on and make \
              sure an administrator has a password, or link an administrator to another provider \
              first",
         ));
@@ -551,7 +553,7 @@ async fn refuse_admin_lockout(
 
 /// What disabling or deleting this provider would do (dry run): how many
 /// active users would be locked out, and whether it is refused because no
-/// administrator could sign in afterwards.
+/// administrator could sign on afterwards.
 #[utoipa::path(
     get, path = "/admin/auth-providers/{id}/impact", tag = TAG, operation_id = "getAuthProviderImpact",
     params(("id" = Uuid, Path, description = "Provider id")),
@@ -575,7 +577,7 @@ async fn provider_impact(
 }
 
 /// Delete an identity provider. Users it created keep their accounts but can
-/// no longer sign in through it.
+/// no longer sign on through it.
 #[utoipa::path(
     delete, path = "/admin/auth-providers/{id}", tag = TAG, operation_id = "deleteAuthProvider",
     params(("id" = Uuid, Path, description = "Provider id")),
@@ -614,7 +616,7 @@ async fn delete_provider(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Refuse changes that would leave no way to sign in at all.
+/// Refuse changes that would leave no way to sign on at all.
 async fn ensure_a_way_to_sign_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     config: &Config,
@@ -632,8 +634,8 @@ async fn ensure_a_way_to_sign_in(
         Ok(())
     } else {
         Err(ApiError::conflict(
-            "local login is disabled and this would leave no enabled sign-in method; \
-             enable local login or another provider first",
+            "local sign-on is disabled and this would leave no enabled sign-on method; \
+             enable local sign-on or another provider first",
         ))
     }
 }
@@ -722,7 +724,7 @@ async fn get_settings(
 
 /// Update instance-wide login settings. Disabling local login requires at
 /// least one enabled identity provider and an administrator who can still
-/// sign in through a proven SSO identity (see `.../impact`);
+/// sign on through a proven SSO identity (see `.../impact`);
 /// `OXIDOCKET_FORCE_LOCAL_LOGIN=1` re-enables it in an emergency.
 #[utoipa::path(
     patch, path = "/admin/auth-settings", tag = TAG, operation_id = "updateAuthSettings",
@@ -741,8 +743,8 @@ async fn update_settings(
             let impact = local_login_impact(&mut tx, false).await?;
             if impact.locks_out_all_admins {
                 return Err(ApiError::conflict(
-                    "no administrator could sign in without local login: an administrator needs a \
-                     linked identity on an enabled provider that has been used to sign in at least \
+                    "no administrator could sign on without local sign-on: an administrator needs a \
+                     linked identity on an enabled provider that has been used to sign on at least \
                      once",
                 ));
             }
@@ -761,7 +763,7 @@ async fn update_settings(
                     .await?;
             if !any_provider {
                 return Err(ApiError::conflict(
-                    "enable at least one identity provider before disabling local login",
+                    "enable at least one identity provider before disabling local sign-on",
                 ));
             }
         }
@@ -839,7 +841,7 @@ pub struct SettingsImpactParams {
 
 /// What changing the local-login switch would do (dry run): how many active
 /// users would lose their only way in, and whether it is refused because no
-/// administrator could sign in afterwards.
+/// administrator could sign on afterwards.
 #[utoipa::path(
     get, path = "/admin/auth-settings/impact", tag = TAG, operation_id = "getAuthSettingsImpact",
     params(SettingsImpactParams),

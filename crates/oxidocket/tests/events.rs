@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Realtime: events published on changes, and the SSE stream.
 
 mod common;

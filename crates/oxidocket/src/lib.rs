@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OxiDocket: open-source, API-first project management.
 //!
 //! See `docs/ARCHITECTURE.md` for the big picture.
@@ -11,12 +13,17 @@ pub mod auth;
 pub mod bootstrap;
 pub mod config;
 pub mod coord;
+pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod healthcheck;
+pub mod mcp;
 pub mod metrics;
 pub mod notifications;
+pub mod pi;
+pub mod pii;
 pub mod portability;
+pub mod sealed_json;
 pub mod search;
 pub mod sso;
 pub mod state;

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 {{- if .Values.redis.enabled }}
 {{- $name := include "oxidocket.redisName" . -}}
 # EVALUATION ONLY: single Redis pod, no persistence, no auth (NetworkPolicy

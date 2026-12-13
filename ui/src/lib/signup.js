@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Self-registration helpers: the allowed-domains rule, checked early so the
 // form can say so before submitting (the server decides; it also handles
 // internationalised domain names).

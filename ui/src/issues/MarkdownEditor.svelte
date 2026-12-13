@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Markdown text with a Write / Preview toggle. ⌘/Ctrl+Enter saves, Esc cancels.
   import Button from '../components/Button.svelte';

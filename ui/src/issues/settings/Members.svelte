@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Who is in the project and what they can do.
   import Avatar from '../../components/Avatar.svelte';
@@ -81,8 +83,8 @@ async function setRole(m, role) {
 async function remove(m) {
   const ok = await confirmAction(
     isMe(m)
-      ? { title: `Leave ${meta.project.name}?`, body: 'You will lose access to its issues unless it is visible to everyone signed in. Another admin would have to restore your access.', confirmLabel: 'Leave project', danger: true }
-      : { title: `Remove ${nameOf(m)}?`, body: `${nameOf(m)} will lose access to ${meta.project.name} unless it is visible to everyone signed in. Issues assigned to them stay assigned.`, confirmLabel: 'Remove', danger: true },
+      ? { title: `Leave ${meta.project.name}?`, body: 'You will lose access to its issues unless it is visible to everyone signed on. Another admin would have to restore your access.', confirmLabel: 'Leave project', danger: true }
+      : { title: `Remove ${nameOf(m)}?`, body: `${nameOf(m)} will lose access to ${meta.project.name} unless it is visible to everyone signed on. Issues assigned to them stay assigned.`, confirmLabel: 'Remove', danger: true },
   );
   if (ok) await run(() => api.delete(`${base}/${m.user.id}`), isMe(m) ? `You left ${meta.project.name}` : `Removed ${nameOf(m)}`);
 }
@@ -92,7 +94,7 @@ async function remove(m) {
 <section class="panel card" aria-labelledby="mem-h">
   <h2 id="mem-h">Members</h2>
   <p class="lede">
-    {meta.project.visibility === 'internal' ? 'Everyone signed in can see this project; members can also change it.' : 'Only members can see this project.'}
+    {meta.project.visibility === 'internal' ? 'Everyone signed on can see this project; members can also change it.' : 'Only members can see this project.'}
     Admins manage these settings; members create, edit and comment on issues; viewers can only read.
   </p>
 

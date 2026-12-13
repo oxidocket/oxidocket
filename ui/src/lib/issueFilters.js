@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Issue list filters: the URL query is the source of truth, so filtered views
 // are shareable and survive reloads. Pure functions; see issueFilters.test.js.
 //

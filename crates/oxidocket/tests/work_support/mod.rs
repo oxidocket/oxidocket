@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared fixtures for the work-tracking tests: a project with one user per role.
 #![allow(dead_code)]
 

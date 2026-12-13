@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The instance announcement strip. Used above every page (shell) and as the
   // live preview in the admin settings. The message is Markdown from an

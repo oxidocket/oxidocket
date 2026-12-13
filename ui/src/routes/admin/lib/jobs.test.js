@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { canCancel, canRetry, jobKind, jobState, JOB_FILTERS, JOB_STATUSES, progressPercent, STATUS_META } from './jobs.js';
 import { apiParams, parseFilters } from './filters.js';
@@ -19,7 +21,7 @@ describe('jobKind', () => {
 
 describe('job state vocabulary', () => {
   it('has one word per status, the same in filters, stats, rows and the drawer', () => {
-    expect(JOB_STATUSES.map((s) => STATUS_META[s].label)).toEqual(['Waiting', 'Running', 'Failed', 'Done', 'Cancelled']);
+    expect(JOB_STATUSES.map((s) => STATUS_META[s].label)).toEqual(['Waiting', 'Running', 'Failed', 'Done', 'Canceled']);
   });
 });
 

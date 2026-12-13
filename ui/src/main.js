@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import './styles/base.css';
 import { mount } from 'svelte';
 import App from './App.svelte';

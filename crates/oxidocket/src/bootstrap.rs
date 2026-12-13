@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! First-run setup and periodic housekeeping.
 
 use std::time::Duration;
@@ -5,10 +7,16 @@ use std::time::Duration;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{audit, auth::password, coord::lock, error::ApiError, users::NewUser};
+use crate::{
+    audit, auth::password, coord::lock, crypto::SecretKey, error::ApiError, users::NewUser,
+};
 
 /// Create the initial `admin` user if the instance has no users yet.
-pub async fn ensure_admin(db: &PgPool, password_plain: &str) -> Result<Option<Uuid>, ApiError> {
+pub async fn ensure_admin(
+    db: &PgPool,
+    key: &SecretKey,
+    password_plain: &str,
+) -> Result<Option<Uuid>, ApiError> {
     let any: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
         .fetch_one(db)
         .await?;
@@ -16,17 +24,25 @@ pub async fn ensure_admin(db: &PgPool, password_plain: &str) -> Result<Option<Uu
         return Ok(None);
     }
     let hash = password::hash(password_plain.to_owned()).await?;
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, is_admin)
-         VALUES ($1, 'admin', 'Administrator', $2, true) ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(hash)
-    .execute(db)
-    .await?;
-    tracing::info!("created bootstrap administrator 'admin'");
-    Ok(Some(id))
+    let created = NewUser {
+        username: "admin".to_owned(),
+        email: None,
+        display_name: Some("Administrator".to_owned()),
+        password_hash: hash,
+        is_admin: true,
+        must_change_password: false,
+    }
+    .insert(db, key)
+    .await;
+    match created {
+        Ok(user) => {
+            tracing::info!("created bootstrap administrator");
+            Ok(Some(user.id))
+        }
+        // Another pod got there first (the username is taken).
+        Err(ApiError::Validation(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// True until the instance has its first account.
@@ -43,7 +59,7 @@ pub async fn setup_required(db: &PgPool) -> Result<bool, ApiError> {
 pub async fn warn_if_setup_required(db: &PgPool) -> Result<(), ApiError> {
     if setup_required(db).await? {
         tracing::warn!(
-            "no user accounts exist yet, so nobody can sign in. Create the first \
+            "no user accounts exist yet, so nobody can sign on. Create the first \
              administrator with `oxidocket create-admin <username>` (the password is \
              read from OXIDOCKET_ADMIN_PASSWORD or standard input), or set \
              OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD and restart"
@@ -57,6 +73,7 @@ pub async fn warn_if_setup_required(db: &PgPool) -> Result<(), ApiError> {
 /// locked out. The name and password must pass the usual validation.
 pub async fn create_admin(
     db: &PgPool,
+    key: &SecretKey,
     username: &str,
     password_plain: &str,
 ) -> Result<Uuid, ApiError> {
@@ -72,7 +89,7 @@ pub async fn create_admin(
         is_admin: true,
         must_change_password: false,
     }
-    .insert(&mut *tx)
+    .insert(&mut *tx, key)
     .await?;
     audit::record(
         &mut *tx,
@@ -82,19 +99,27 @@ pub async fn create_admin(
             target_type: "user",
             target_id: user.id.to_string(),
             project_id: None,
-            data: serde_json::json!({ "username": user.username, "is_admin": true, "via": "cli" }),
+            data: serde_json::json!({ "is_admin": true, "via": "cli" }),
         },
     )
     .await?;
     tx.commit().await?;
-    tracing::info!(username = %user.username, "created administrator");
+    tracing::info!(user_id = %user.id, "created administrator");
     Ok(user.id)
 }
 
-/// Hourly cluster-wide cleanup (one pod wins the lock).
+/// How often the cluster-wide cleanup runs (one pod wins the lock).
+pub const HOUSEKEEPING_PERIOD: Duration = Duration::from_secs(60);
+
+/// Periodic cluster-wide cleanup (one pod wins the lock).
 pub fn spawn_housekeeping(db: PgPool) {
+    spawn_housekeeping_every(db, HOUSEKEEPING_PERIOD);
+}
+
+/// [`spawn_housekeeping`] with its own period (tests use a short one).
+pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut tick = tokio::time::interval(period);
         loop {
             tick.tick().await;
             match lock::try_singleton(&db, "housekeeping").await {
@@ -111,5 +136,5 @@ pub fn spawn_housekeeping(db: PgPool) {
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),
             }
         }
-    });
+    })
 }

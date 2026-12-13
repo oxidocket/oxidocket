@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! OpenID Connect: authorization code flow with PKCE (S256), `state` and
 //! `nonce`, provider discovery, and ID-token validation (signature via the
 //! provider's JWKS, issuer, audience, expiry, nonce) by the `openidconnect`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Plain-language descriptions of issue history entries (`/issues/{key}/activity`).
 // History stores references as the objects they were at the time
 // (`{ name }`, `{ display_name }`, `{ key }`), so names stay as they were.

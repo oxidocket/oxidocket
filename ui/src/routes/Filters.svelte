@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Saved filters: starred, yours, and shared with you. Opening one loads it
   // into search and runs it.

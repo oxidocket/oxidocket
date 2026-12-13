@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // What a sign-in change would do, from the server's dry run (see
   // impactVerdict): blocked (with the reason), or how many people lose their
@@ -17,8 +19,8 @@
 {:else if verdict.affected}
   <p>
     <strong>{plural(verdict.affected, 'person', 'people')}</strong>{verdict.admins ? `, including ${plural(verdict.admins, 'administrator')},` : ''}
-    {verdict.affected === 1 ? 'loses' : 'lose'} their only way to sign in{until ? ` ${until}` : ''}. This includes accounts linked to a provider they haven't signed in through yet.
+    {verdict.affected === 1 ? 'loses' : 'lose'} their only way to sign on{until ? ` ${until}` : ''}. This includes accounts linked to a provider they haven't signed on through yet.
   </p>
 {:else}
-  <p>Nobody loses their way to sign in.</p>
+  <p>Nobody loses their way to sign on.</p>
 {/if}

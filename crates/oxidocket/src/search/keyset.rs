@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Keyset pagination over an arbitrary `ORDER BY`.
 //!
 //! The order is a list of components (some descending, some nullable) plus

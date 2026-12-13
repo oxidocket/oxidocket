@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   /** Placeholder while content loads. `lines` renders a paragraph of bars. */
   /** @type {{ width?: string, height?: string, radius?: string, lines?: number, circle?: boolean }} */

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 apiVersion: v2
 name: oxidocket
 description: OxiDocket, open-source API-first project management. Stateless pods on PostgreSQL.
@@ -8,11 +10,11 @@ kubeVersion: ">=1.27.0-0"
 home: https://github.com/oxidocket/oxidocket
 sources:
   - https://github.com/oxidocket/oxidocket
-icon: https://raw.githubusercontent.com/oxidocket/oxidocket/main/ui/public/logo.svg
+icon: https://raw.githubusercontent.com/oxidocket/oxidocket/main/docs/brand/oxidocket-mark.svg
 keywords:
   - project-management
   - issue-tracker
   - agile
   - kanban
 annotations:
-  artifacthub.io/license: AGPL-3.0-or-later
+  artifacthub.io/license: MPL-2.0

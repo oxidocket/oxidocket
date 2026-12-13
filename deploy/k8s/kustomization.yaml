@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # Plain-manifest install for clusters without Helm:
 #
 #   kubectl create namespace oxidocket

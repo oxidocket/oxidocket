@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `GET/PATCH /admin/settings` and the public `GET /instance`.
 
 use axum::{
@@ -64,7 +66,7 @@ async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSetting
         settings: s.clone(),
         version: stored.version,
         updated_at: stored.updated_at,
-        updated_by: users::get_ref(&state.db, stored.updated_by).await?,
+        updated_by: users::get_ref(&state.db, &state.config.secret_key, stored.updated_by).await?,
     })
 }
 
@@ -281,7 +283,7 @@ pub struct InstanceInfo {
 }
 
 /// Public instance branding: name, logo, banner, signup availability and
-/// maintenance state. No authentication needed. Signed-in clients can
+/// maintenance state. No authentication needed. Signed-on clients can
 /// follow `settings.updated` on the `instance` SSE topic and refetch.
 #[utoipa::path(
     get, path = "/instance", tag = "admin", operation_id = "getInstance",

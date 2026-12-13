@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The OxiDocket mark (single source: docs/brand/oxidocket-mark.svg, copied
   // here by docs/brand/build.rb) with an optional live-text wordmark.

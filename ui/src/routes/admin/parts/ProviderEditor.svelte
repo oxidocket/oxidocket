@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Create or edit a sign-in provider. Secrets are write-only: the form shows
   // whether one is stored and lets you replace or clear it, never its value.
@@ -207,7 +209,7 @@ async function commitSave(body) {
   {/if}
 {/snippet}
 
-<Dialog bind:open size="lg" title={after ? `${after.verb} ${created?.name}` : create ? 'Add a sign-in provider' : `Edit ${current?.name}`} description={create ? 'People will see it as a button (or, for LDAP, a choice) on the sign-in page. It starts off until a test passes.' : undefined}>
+<Dialog bind:open size="lg" title={after ? `${after.verb} ${created?.name}` : create ? 'Add a sign-on provider' : `Edit ${current?.name}`} description={create ? 'People will see it as a button (or, for LDAP, a choice) on the sign-on page. It starts off until a test passes.' : undefined}>
   {#if after}
     <section class="after" aria-labelledby="h-after" aria-busy={!after.test}>
       <h3 id="h-after" class="visually-hidden">Test result</h3>
@@ -215,7 +217,7 @@ async function commitSave(body) {
         <p class="muted testing"><Spinner size={15} /> Testing the connection to your identity provider…</p>
       {:else if after.test.ok}
         <TestNote test={after.test} />
-        <p>{created.name} is saved and off. Turn it on to offer it on the sign-in page.</p>
+        <p>{created.name} is saved and off. Turn it on to offer it on the sign-on page.</p>
       {:else}
         <TestNote test={after.test} />
         <p>{created.name} is saved but stays off, so nobody is sent to a provider that doesn't work. Fix the settings and save again, or check the identity provider's side.</p>
@@ -226,12 +228,12 @@ async function commitSave(body) {
   {/if}
   {#if review}
     <section class="review" aria-labelledby="h-review">
-      <h3 id="h-review">{review.disabling ? `Turn off ${current.name}?` : review.critical.length || review.linked ? 'This change affects sign-in' : `Turn on ${current.name}?`}</h3>
+      <h3 id="h-review">{review.disabling ? `Turn off ${current.name}?` : review.critical.length || review.linked ? 'This change affects sign-on' : `Turn on ${current.name}?`}</h3>
       {#if review.critical.length}
         <div class="adm-note warn" role="note">
           <Icon name="alert" size={16} />
           <span>
-            You changed: {review.critical.join(', ')}. Sign-ins through {current.name} fail until your identity provider uses the same values, so update both
+            You changed: {review.critical.join(', ')}. Sign-ons through {current.name} fail until your identity provider uses the same values, so update both
             sides together.
           </span>
         </div>
@@ -272,11 +274,11 @@ async function commitSave(body) {
     {/if}
 
     <div class="two">
-      <Input label="Name" bind:value={form.name} error={err('name')} placeholder="e.g. Acme SSO" maxlength={100} hint="Shown on the sign-in button." />
-      <Input label="Order" type="number" bind:value={form.position} error={err('position')} hint="Lower comes first on the sign-in page." />
+      <Input label="Name" bind:value={form.name} error={err('name')} placeholder="e.g. Acme SSO" maxlength={100} hint="Shown on the sign-on button." />
+      <Input label="Order" type="number" bind:value={form.position} error={err('position')} hint="Lower comes first on the sign-on page." />
     </div>
 {#if !create}
-  <label class="check"><input type="checkbox" bind:checked={form.enabled} /> <span>Offer it on the sign-in page</span></label>
+  <label class="check"><input type="checkbox" bind:checked={form.enabled} /> <span>Offer it on the sign-on page</span></label>
 {/if}
 
 {#if form.kind !== 'ldap' && urls?.callback_url}

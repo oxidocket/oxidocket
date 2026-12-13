@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { capNesting, defuseEmphasis, renderMarkdown, renderSafely } from './markdown.js';

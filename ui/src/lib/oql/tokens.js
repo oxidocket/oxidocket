@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // OQL tokens for syntax colouring. It follows the server's lexer
 // (search/oql/lexer.rs) for where tokens start and end, and adds enough
 // context to tell fields from values. It never throws: half-typed queries

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Data portability: export projects or the whole instance, and import
 //! OxiDocket archives or Jira exports (dry run first, then apply as a job).
 //! See `docs/data-ownership.md` for the user story and
@@ -38,6 +40,7 @@ use crate::{
         format::{FormatError, Includes, Scope, ScopeKind},
         jira, limits_for,
         plan::{self, ImportOptions, Plan, Upload},
+        staged,
         store::{self, ChannelReader, NewArchive, StoredArchive},
     },
     state::AppState,
@@ -187,7 +190,7 @@ async fn export_projects(
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 struct InstanceExportParams {
-    /// Include password hashes so local accounts can sign in after a
+    /// Include password hashes so local accounts can sign on after a
     /// restore. Sensitive: off by default, recorded in the audit log.
     #[serde(default)]
     include_password_hashes: bool,
@@ -271,7 +274,11 @@ async fn download_export(
         },
     )
     .await?;
-    let mut res = Response::new(Body::from_stream(store::stream(state.db.clone(), id)));
+    let mut res = Response::new(Body::from_stream(store::stream(
+        state.db.clone(),
+        state.config.secret_key.clone(),
+        id,
+    )));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -435,14 +442,6 @@ pub async fn read_upload(
     .await
 }
 
-/// The analysis as `jsonb`. Postgres cannot store NUL in text or `jsonb`;
-/// the analysis reports such characters as errors, and stores them as U+FFFD.
-fn storable(analysis: &Analysis) -> ApiResult<serde_json::Value> {
-    let mut value = serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.into()))?;
-    crate::portability::format::without_nul(&mut value);
-    Ok(value)
-}
-
 /// Hashes everything the analyzer reads (the whole upload).
 struct Hashing<R> {
     inner: R,
@@ -503,7 +502,14 @@ async fn store_upload(
         received += chunk.len() as u64;
         pending.extend_from_slice(&chunk);
         while pending.len() >= CHUNK {
-            store::put_chunk(&mut tx, id, seq, &pending[..CHUNK]).await?;
+            store::put_chunk(
+                &mut tx,
+                &state.config.secret_key,
+                id,
+                seq,
+                &pending[..CHUNK],
+            )
+            .await?;
             pending.drain(..CHUNK);
             seq += 1;
         }
@@ -522,10 +528,10 @@ async fn store_upload(
         return Err(ApiError::invalid("file", "is required").into());
     }
     if !pending.is_empty() {
-        store::put_chunk(&mut tx, id, seq, &pending).await?;
+        store::put_chunk(&mut tx, &state.config.secret_key, id, seq, &pending).await?;
     }
     let mut stored = store::complete(&mut tx, id, received, &sha).await?;
-    let value = storable(&analysis)?;
+    let value = staged::storable(&analysis, &state.config.secret_key, id)?;
     sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
         .bind(id)
         .bind(&value)
@@ -555,11 +561,15 @@ async fn plan_for(
     options: &ImportOptions,
 ) -> ApiResult<Plan> {
     let mut conn = state.db.acquire().await?;
-    Ok(
-        plan::build(&mut conn, Upload::of(stored), analysis, options)
-            .await?
-            .0,
+    Ok(plan::build(
+        &mut conn,
+        &state.config.secret_key,
+        Upload::of(stored),
+        analysis,
+        options,
     )
+    .await?
+    .0)
 }
 
 /// Upload an archive of `scope` and return its dry-run plan.
@@ -659,7 +669,7 @@ async fn import_jira(
     let (stored, mut analysis) =
         store_upload(&state, &admin, body, ScopeKind::Project, source).await?;
     analysis.warnings.splice(0..0, warnings);
-    let value = storable(&analysis)?;
+    let value = staged::storable(&analysis, &state.config.secret_key, stored.id)?;
     sqlx::query("UPDATE portability_archives SET analysis = $2 WHERE id = $1")
         .bind(stored.id)
         .bind(value)
@@ -696,10 +706,7 @@ async fn own_upload(
         .await?
         .filter(|a| a.kind == "upload" && a.created_by == admin.id)
         .ok_or_else(|| ApiError::not_found("import"))?;
-    let analysis = stored
-        .analysis
-        .clone()
-        .and_then(|a| serde_json::from_value(a).ok())
+    let analysis = staged::stored_analysis(&stored, &state.config.secret_key)?
         .ok_or_else(|| ApiError::not_found("import"))?;
     Ok((stored, analysis))
 }
@@ -773,7 +780,14 @@ async fn apply_import(
     {
         return Err(ApiError::conflict("this import is already being applied"));
     }
-    let (plan, _) = plan::build(&mut tx, Upload::of(&stored), &analysis, &options).await?;
+    let (plan, _) = plan::build(
+        &mut tx,
+        &state.config.secret_key,
+        Upload::of(&stored),
+        &analysis,
+        &options,
+    )
+    .await?;
     if let Some(failure) = plan
         .last_failure
         .as_ref()

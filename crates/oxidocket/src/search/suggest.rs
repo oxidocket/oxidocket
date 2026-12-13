@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Autocomplete with values from the database. Values only ever come from
 //! projects the caller can see (users are listed to every signed-in user,
 //! as `GET /users` does).
@@ -14,7 +16,7 @@ use super::{
     },
     prefix_pattern,
 };
-use crate::{error::ApiResult, work::issues::like_pattern};
+use crate::{error::ApiResult, users::directory::People, work::issues::like_pattern};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +53,7 @@ const VALUES_LIMIT: i64 = 15;
 
 pub async fn suggest(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     oql: &str,
     cursor: usize,
@@ -74,7 +77,7 @@ pub async fn suggest(
             .collect();
         let mut tx = guard::timed(db).await?;
         let scope = guard::scope(&mut tx, user_id).await?;
-        suggestions.extend(values(&mut tx, user_id, &scope, source, &ctx.prefix).await?);
+        suggestions.extend(values(&mut tx, people, user_id, &scope, source, &ctx.prefix).await?);
         tx.commit().await?;
         suggestions.extend(keywords);
         suggestions.truncate(MAX_SUGGESTIONS);
@@ -95,6 +98,9 @@ pub async fn suggest(
 struct Labelled {
     label: String,
     detail: Option<String>,
+    /// The issue, for suggestions whose detail is its summary.
+    #[sqlx(default)]
+    issue_id: Option<Uuid>,
 }
 
 /// Values of a field containing `prefix` from the `visible` projects, those
@@ -103,19 +109,18 @@ struct Labelled {
 /// `$3` prefix pattern, `$4` limit, `$5` visible project ids.
 async fn values(
     conn: &mut PgConnection,
+    people: People<'_>,
     user_id: Uuid,
     scope: &guard::Scope,
     source: ValueSource,
     prefix: &str,
 ) -> ApiResult<Vec<Suggestion>> {
     let sql: String = match source {
-        ValueSource::Projects => {
-            "SELECT p.key AS label, p.name AS detail FROM projects p
+        ValueSource::Projects => "SELECT p.key AS label, p.name AS detail FROM projects p
               WHERE p.id = ANY($5)
                 AND CASE WHEN p.id = ANY($5) THEN p.key ILIKE $2 OR p.name ILIKE $2 ELSE false END
               ORDER BY (p.key ILIKE $3 OR p.name ILIKE $3) DESC, p.is_archived, p.key LIMIT $4"
-            .to_owned()
-        }
+            .to_owned(),
         ValueSource::Statuses => {
             "SELECT min(s.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
                FROM statuses s JOIN projects p ON p.id = s.project_id
@@ -123,7 +128,7 @@ async fn values(
                 AND CASE WHEN s.project_id = ANY($5) THEN s.name ILIKE $2 ELSE false END
               GROUP BY lower(s.name)
               ORDER BY bool_or(s.name ILIKE $3) DESC, min(s.position), 1 LIMIT $4"
-            .to_owned()
+                .to_owned()
         }
         ValueSource::Types => {
             "SELECT min(t.name) AS label, 'in ' || string_agg(DISTINCT p.key, ', ') AS detail
@@ -132,33 +137,35 @@ async fn values(
                 AND CASE WHEN t.project_id = ANY($5) THEN t.name ILIKE $2 ELSE false END
               GROUP BY lower(t.name)
               ORDER BY bool_or(t.name ILIKE $3) DESC, min(t.position), 1 LIMIT $4"
-            .to_owned()
+                .to_owned()
         }
         ValueSource::Users => {
-            "SELECT u.username AS label, u.display_name AS detail FROM users u
-              WHERE u.is_active AND (u.username ILIKE $2 OR u.display_name ILIKE $2)
-                AND $1::uuid IS NOT NULL AND cardinality($5::uuid[]) >= 0
-              ORDER BY (u.username ILIKE $3 OR u.display_name ILIKE $3) DESC, lower(u.username) LIMIT $4"
-            .to_owned()
+            // Names are encrypted: the per-pod directory finds and orders
+            // them, the database only says who is active.
+            let ids = people.snapshot(&mut *conn).await?.suggest_users(prefix);
+            let found =
+                crate::users::active_in_order(&mut *conn, people.key, &ids, VALUES_LIMIT).await?;
+            return Ok(found
+                .into_iter()
+                .map(|u| Suggestion::value(&u.username, Some(u.display_name)))
+                .collect());
         }
-        ValueSource::Labels => {
-            "SELECT l.v AS label,
+        ValueSource::Labels => "SELECT l.v AS label,
                     CASE count(*) WHEN 1 THEN '1 issue' ELSE count(*) || ' issues' END AS detail
                FROM issues i CROSS JOIN LATERAL unnest(i.labels) AS l(v)
               WHERE i.project_id = ANY($5)
                 AND CASE WHEN i.project_id = ANY($5) THEN l.v ILIKE $2 ELSE false END
               GROUP BY l.v
               ORDER BY bool_or(l.v ILIKE $3) DESC, count(*) DESC, l.v LIMIT $4"
-            .to_owned()
-        }
+            .to_owned(),
         ValueSource::Issues => {
-            "SELECT p.key || '-' || i.number AS label, i.summary AS detail
+            "SELECT p.key || '-' || i.number AS label, i.summary AS detail, i.id AS issue_id
                FROM issues i JOIN projects p ON p.id = i.project_id
               WHERE i.project_id = ANY($5)
                 AND CASE WHEN i.project_id = ANY($5)
                          THEN p.key || '-' || i.number ILIKE $3 OR i.summary ILIKE $2 ELSE false END
               ORDER BY (p.key || '-' || i.number ILIKE $3) DESC, i.updated_at DESC LIMIT $4"
-            .to_owned()
+                .to_owned()
         }
         // Contributed values: generated here so the visibility guard always
         // applies (see `oql::ext`).
@@ -180,7 +187,18 @@ async fn values(
         .bind(prefix_pattern(prefix))
         .bind(VALUES_LIMIT)
         .bind(&scope.projects);
-    let rows: Vec<Labelled> = query.fetch_all(conn).await.map_err(guard::db_error)?;
+    let mut rows: Vec<Labelled> = query.fetch_all(&mut *conn).await.map_err(guard::db_error)?;
+    // An issue's summary is stored tokenised (`crate::pi`).
+    let mut batch = crate::pi::Batch::new();
+    for r in &mut rows {
+        if let Some(id) = r.issue_id {
+            batch.opt(
+                crate::work::issues::text_owner(id, "summary"),
+                &mut r.detail,
+            );
+        }
+    }
+    batch.resolve(conn, people.key).await?;
     Ok(rows
         .into_iter()
         .map(|r| Suggestion::value(&r.label, r.detail))

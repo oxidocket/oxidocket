@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Following an export or import job (`GET /jobs/{id}`) until it finishes,
 // and saying where it is in words. The jobs API has no live events, so the
 // job is polled: briskly while it runs, more slowly while it waits.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Home: what to work on, and the first steps. Pure; see home.test.js.
 
 /**
@@ -16,8 +18,8 @@ export function setupSteps({ hasProjects, prefs, tokenCount, defaultTheme = 'dar
     ...(admin
       ? [
           { id: 'invite', title: 'Invite your team', body: 'Create accounts, or let people sign up from allowed email domains.', done: (admin.userCount ?? 0) > 1 },
-          { id: 'signin', title: 'Connect sign-in', body: 'Let people use your company accounts: OIDC, SAML or LDAP.', done: (admin.providerCount ?? 0) > 0 },
-          { id: 'branding', title: 'Brand the instance', body: 'Its name and logo appear on the sign-in page and in the sidebar.', done: !!admin.branded },
+          { id: 'signin', title: 'Connect sign-on', body: 'Let people use your company accounts: OIDC, SAML or LDAP.', done: (admin.providerCount ?? 0) > 0 },
+          { id: 'branding', title: 'Brand the instance', body: 'Its name and logo appear on the sign-on page and in the sidebar.', done: !!admin.branded },
         ]
       : []),
     ...(hasProjects ? [] : [{ id: 'project', title: 'Create your first project', body: 'Projects hold issues, boards and sprints. Give it a short key like OXI. If your team already has one, ask an admin to add you.', done: false }]),

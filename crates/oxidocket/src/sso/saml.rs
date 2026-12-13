@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! SAML 2.0 service provider: SP-initiated login with the HTTP-Redirect
 //! binding to the IdP and the HTTP-POST binding back to our ACS.
 //!

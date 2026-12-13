@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The announcement banner's Markdown: the sanitised renderer (markdown.js),
 // minus images, which have no place in a one-line notice above every page
 // (and would load third-party URLs for every visitor).

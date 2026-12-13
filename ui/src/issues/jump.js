@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Opening issues by key, from the palette, links and shortcuts.
 import { nav, navigate } from '../state/nav.svelte.js';
 import { issueUi } from '../state/issueUi.svelte.js';

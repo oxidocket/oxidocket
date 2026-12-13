@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `GET /api/v1/auth/session`: a public "who am I, if anyone?" probe. The web
 //! UI calls it on every page load; answering 200 for anonymous visitors keeps
 //! a 401 out of the browser console, and the signed-in answer carries the same

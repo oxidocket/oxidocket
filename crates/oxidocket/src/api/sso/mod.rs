@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Single sign-on HTTP API.
 //!
 //! * `admin`: `/admin/auth-providers` CRUD + connectivity test, and

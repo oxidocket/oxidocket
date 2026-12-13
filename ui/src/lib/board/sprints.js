@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Sprint facts for the board header and the backlog. Dates are ISO days
 // (`YYYY-MM-DD`); `today` is passed in so tests don't depend on the clock.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Extension point: other modules contribute OQL fields and functions here,
 //! without touching the parser or compiler.
 //!

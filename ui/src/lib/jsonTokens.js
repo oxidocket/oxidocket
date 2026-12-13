@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Split pretty-printed JSON into typed runs for syntax colouring. Rendered as
 // text nodes (never HTML), so response bodies can't inject markup.
 

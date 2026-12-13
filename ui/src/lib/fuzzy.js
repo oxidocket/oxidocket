@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Fuzzy matching for the command palette. A query matches when its characters
 // appear in order in the text. Among all alignments we pick the best one with a
 // small dynamic program, rewarding word starts and contiguous runs and
@@ -88,7 +90,7 @@ function tight(text, indices) {
  * word-start fuzzy match so the two scales compare.
  */
 export function wordPrefixScore(query, text) {
-  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   if (!tokens.length) return { score: 0, indices: [] };
   const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   let total = 0;

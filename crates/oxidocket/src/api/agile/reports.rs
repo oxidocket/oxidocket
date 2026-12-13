@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Agile reports (viewers): sprint burndown/burnup, velocity, cumulative
 //! flow and cycle/lead time. All are derived from issue history.
 
@@ -187,7 +189,14 @@ async fn get_board_velocity(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<VelocityQuery>,
 ) -> ApiResult<Json<Velocity>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let n = q.sprints.unwrap_or(7);
     if !(1..=reports::MAX_VELOCITY_SPRINTS).contains(&n) {
         return Err(ApiError::invalid(
@@ -212,10 +221,17 @@ async fn get_board_cfd(
     Path(id): Path<String>,
     QueryParams(range): QueryParams<Range>,
 ) -> ApiResult<Json<Cfd>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cfd(&state.db, user.id, &b.board, &range, tz).await?,
+        reports::cfd(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
     ))
 }
 
@@ -232,10 +248,17 @@ async fn get_board_cycle_time(
     Path(id): Path<String>,
     QueryParams(range): QueryParams<Range>,
 ) -> ApiResult<Json<CycleTime>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let tz = time_zone(&state, &user, range.tz.as_deref()).await?;
     Ok(Json(
-        reports::cycle_time(&state.db, user.id, &b.board, &range, tz).await?,
+        reports::cycle_time(&state.db, state.people(), user.id, &b.board, &range, tz).await?,
     ))
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Background job status (imports, exports, syncs): poll for progress.
 
 use axum::{
@@ -32,6 +34,7 @@ async fn get_job(
         return Err(ApiError::not_found("job"));
     }
     jobs::explain_wait(&state.db, &state.jobs, &mut job, user.is_admin).await?;
+    job.reveal(&state.config.secret_key);
     Ok(Json(job))
 }
 
@@ -54,11 +57,11 @@ async fn cancel_job(
         )));
     }
     jobs::cancel(&state.db, id).await?;
-    Ok(Json(
-        jobs::get(&state.db, id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("job"))?,
-    ))
+    let mut job = jobs::get(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("job"))?;
+    job.reveal(&state.config.secret_key);
+    Ok(Json(job))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

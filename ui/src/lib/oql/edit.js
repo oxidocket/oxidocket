@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Editing an OQL query: accepting a suggestion, applying a "did you mean"
 // fix. Pure; positions from the server are characters (see offsets.js),
 // returned cursors are UTF-16 indices for the textarea.

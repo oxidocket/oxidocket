@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Shared integration-test harness. Every API test goes through the real
 //! router (all middleware included) against a fresh, migrated database:
 //!
@@ -22,6 +24,7 @@ use oxidocket::{
     auth::{self, token},
     config::Config,
     state::AppState,
+    users::{self, email, external, name},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -53,8 +56,123 @@ impl TestApp {
         Self { state, router }
     }
 
+    /// Deliver events to this pod through Postgres, as `serve` does (needed
+    /// by tests that rely on caches being invalidated by events). Holds one
+    /// connection, so only the tests that need it ask for it.
+    pub async fn listen_for_events(&self) {
+        self.state.events.spawn_listener(self.db().clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
     pub fn db(&self) -> &PgPool {
         &self.state.db
+    }
+
+    /// Set (or clear) a user's email address as the application stores it:
+    /// sealed, with its blind index. Tests must not write the `email` column.
+    pub async fn set_email(&self, id: Uuid, email: Option<&str>) {
+        let stored = email.map(|e| email::seal(&self.state.config.secret_key, id, e));
+        sqlx::query("UPDATE users SET email_ct = $2, email_bidx = $3 WHERE id = $1")
+            .bind(id)
+            .bind(stored.as_ref().map(|s| &s.ct))
+            .bind(stored.as_ref().map(|s| &s.bidx))
+            .execute(self.db())
+            .await
+            .expect("set email");
+        self.state.directory.invalidate();
+    }
+
+    /// Link a user to an identity-provider identity as the application stores
+    /// it (sealed, with its blind index and provider). Tests must not write
+    /// the `external_id` column.
+    pub async fn set_external_id(&self, id: Uuid, auth_source: &str, external_id: &str) {
+        let c = external::seal(&self.state.config.secret_key, id, external_id);
+        sqlx::query(
+            "UPDATE users SET auth_source = $2, external_id_ct = $3, external_id_bidx = $4,
+                external_provider_id = $5 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(auth_source)
+        .bind(&c.stored.ct)
+        .bind(&c.stored.bidx)
+        .bind(c.provider)
+        .execute(self.db())
+        .await
+        .expect("set external id");
+    }
+
+    /// A user's decrypted identity-provider identity (`<provider id>:<subject>`).
+    pub async fn external_id_of(&self, id: Uuid) -> Option<String> {
+        let ct: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT external_id_ct FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(self.db())
+                .await
+                .expect("user");
+        ct.map(|ct| external::open(&self.state.config.secret_key, id, &ct).expect("opens"))
+    }
+
+    /// The id of the user with this username (found through its blind index:
+    /// the `username` column holds a placeholder).
+    pub async fn id_of(&self, username: &str) -> Uuid {
+        users::id_by_username(self.db(), &self.state.config.secret_key, username)
+            .await
+            .expect("query")
+            .unwrap_or_else(|| panic!("no user {username}"))
+    }
+
+    /// Change a user's username as the application stores it (sealed, with
+    /// its blind index). Tests must not write the `username` column.
+    pub async fn set_username(&self, id: Uuid, username: &str) {
+        let current = users::get(self.db(), &self.state.config.secret_key, id)
+            .await
+            .expect("user");
+        self.set_names(id, username, &current.display_name).await;
+    }
+
+    /// Seal a user's username and display name again for the row `id` (after a
+    /// test changed the id itself, which they are bound to).
+    pub async fn set_names(&self, id: Uuid, username: &str, display_name: &str) {
+        let sealed = name::seal(
+            &self.state.config.secret_key,
+            id,
+            username,
+            display_name,
+            None,
+        );
+        sqlx::query(
+            "UPDATE users SET username_ct = $2, username_bidx = $3, display_name_ct = $4 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&sealed.username.ct)
+        .bind(&sealed.username.bidx)
+        .bind(&sealed.display_name)
+        .execute(self.db())
+        .await
+        .expect("set names");
+        self.state.directory.invalidate();
+    }
+
+    /// The address of the newest session, decrypted.
+    pub async fn latest_session_ip(&self) -> Option<String> {
+        let (id, ct): (Uuid, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT id, ip_ct FROM sessions ORDER BY created_at DESC LIMIT 1")
+                .fetch_one(self.db())
+                .await
+                .expect("a session");
+        ct.map(|ct| {
+            auth::session::IP
+                .open(&self.state.config.secret_key, id, &ct)
+                .expect("opens")
+        })
+    }
+
+    /// A user's decrypted email address.
+    pub async fn email_of(&self, id: Uuid) -> Option<String> {
+        users::get(self.db(), &self.state.config.secret_key, id)
+            .await
+            .expect("user")
+            .email
     }
 
     /// Insert an active local user (password `password123!`) with an API token.
@@ -76,14 +194,29 @@ impl TestApp {
         let hash = auth::password::hash("password123!".into())
             .await
             .expect("hash");
+        let stored = email::seal(
+            &self.state.config.secret_key,
+            id,
+            &format!("{username}@example.com"),
+        );
+        let names = name::seal(
+            &self.state.config.secret_key,
+            id,
+            username,
+            &username.to_uppercase(),
+            None,
+        );
         sqlx::query(
-            "INSERT INTO users (id, username, email, display_name, password_hash, is_admin)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                                display_name_ct, password_hash, is_admin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(id)
-        .bind(username)
-        .bind(format!("{username}@example.com"))
-        .bind(username.to_uppercase())
+        .bind(&names.username.ct)
+        .bind(&names.username.bidx)
+        .bind(&stored.ct)
+        .bind(&stored.bidx)
+        .bind(&names.display_name)
         .bind(hash)
         .bind(is_admin)
         .execute(self.db())
@@ -103,9 +236,41 @@ impl TestApp {
         .execute(self.db())
         .await
         .expect("insert token");
+        // Written straight into the table: tell the cached directory.
+        self.state.directory.invalidate();
         TestUser {
             id,
             username: username.to_owned(),
+            token: raw,
+        }
+    }
+
+    /// A new key for an existing user, made for the `/mcp` endpoint only: the
+    /// given grants and (like the API creates it) the `mcp` scope marker, so
+    /// it has no REST access.
+    pub async fn mcp_key(&self, user: &TestUser, grants: &[&str]) -> TestUser {
+        self.key_with(user, &["mcp"], grants).await
+    }
+
+    /// A new key for an existing user with explicit scopes and MCP grants.
+    pub async fn key_with(&self, user: &TestUser, scopes: &[&str], grants: &[&str]) -> TestUser {
+        let raw = token::generate(token::API_TOKEN_PREFIX);
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants)
+             VALUES ($1, $2, 'test-key', $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(user.id)
+        .bind(token::storage_hash(&raw, scopes == ["mcp"]))
+        .bind(&raw[..8])
+        .bind(scopes.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        .bind(grants.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        .execute(self.db())
+        .await
+        .expect("insert key");
+        TestUser {
+            id: user.id,
+            username: user.username.clone(),
             token: raw,
         }
     }

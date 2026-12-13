@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { LEVELS, levelLabel } from '../../lib/issueTypeLevels.js';
   // Issue types: name, icon, colour and hierarchy level (epic above story

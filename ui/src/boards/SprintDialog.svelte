@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Edit a sprint's name, goal and dates, or start it (the same form, with
   // dates required). Starting records the committed scope, so the planned

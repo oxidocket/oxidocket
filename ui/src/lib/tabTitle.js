@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The last final tab title per path, kept for this tab (sessionStorage), so a
 // reload shows the right title from the first frame: public/theme-boot.js
 // reads it before the app loads. Forgotten on sign-out.

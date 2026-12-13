@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Presenting the doctor's checks. The server sends per-status titles, an
 // optional in-app `action` and a `snippet` to copy; the UI only guards the
 // links it renders.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Autocomplete, the pure part: work out what may be typed at the cursor
 //! (a field, an operator, a value of some field, a keyword...) and offer
 //! the suggestions that need no database. `search::suggest` adds values

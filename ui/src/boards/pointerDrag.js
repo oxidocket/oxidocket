@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Pointer dragging for boards and the backlog: mouse and pen start after a
 // few pixels, touch after a long press (a swipe still scrolls). While
 // dragging, areas under the pointer scroll when it nears their edges, and

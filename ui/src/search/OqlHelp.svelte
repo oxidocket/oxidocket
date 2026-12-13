@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // "?" next to the editor: the fields, functions and a few examples, read
   // from /search/suggest so they match this server (contributed fields such

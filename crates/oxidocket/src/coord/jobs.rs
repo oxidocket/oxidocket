@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Durable background jobs (imports, exports, notifications, LDAP sync, ...).
 //!
 //! * Enqueue inside your transaction with [`enqueue`]; the job becomes
@@ -52,6 +54,23 @@ pub struct Job {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+}
+
+impl Job {
+    /// Open the personal values sealed inside this job's result (an import
+    /// names the accounts it created). Call it for whoever may read the job.
+    pub fn reveal(&mut self, key: &crate::crypto::SecretKey) {
+        if self.kind == crate::portability::IMPORT_JOB
+            && let Some(result) = self.result.as_mut()
+            && let Some(import_id) = self
+                .payload
+                .get("import_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+        {
+            crate::portability::apply::reveal_result(key, import_id, result);
+        }
+    }
 }
 
 /// Columns matching [`Job`], for queries that select jobs.
@@ -293,13 +312,15 @@ async fn finish(
                   WHERE id = $1 AND status = 'running' AND locked_by = $3",
         )
         .bind(job.id)
-        .bind(result.clone())
+        .bind(crate::pi::redact_json(result))
         .bind(worker)
         .execute(db)
         .await?,
         Err(err) => {
             let retry = job.attempts < job.max_attempts && !err.is::<Permanent>();
-            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = ?err, "job failed");
+            // The error may quote what it choked on: never log an address.
+            let described = crate::pi::redact(&format!("{err:#}"));
+            tracing::warn!(job = %job.id, kind = %job.kind, retry, error = %described, "job failed");
             // Exponential backoff: 10s, 40s, 90s, ...
             let backoff = 10.0 * f64::from(job.attempts.pow(2));
             sqlx::query(
@@ -311,7 +332,8 @@ async fn finish(
             )
             .bind(job.id)
             .bind(retry)
-            .bind(format!("{err:#}"))
+            // Errors quote what they choke on: never an address.
+            .bind(&described)
             .bind(backoff)
             .bind(worker)
             .execute(db)

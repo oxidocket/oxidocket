@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A colour choice as a row of swatches (radio buttons: arrow keys move
   // between them). `value` is a colour from `colors`, or '' for none chosen.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The signed-in user: profile, UI preferences, password, personal access
 //! tokens and browser sessions.
 //!
@@ -28,8 +30,14 @@ use super::{
 };
 use crate::{
     audit,
-    auth::{AuthUser, Credential, SESSION_COOKIE, bearer, password, session, token},
+    auth::{
+        AuthUser, Credential, SESSION_COOKIE, bearer,
+        grants::{Grant, MCP_ONLY_SCOPE, is_mcp_only},
+        password, session, token,
+    },
+    crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
+    pi,
     state::AppState,
     users::{self, FieldErrors, User, UserChanges},
 };
@@ -49,7 +57,7 @@ fn require_session(user: &AuthUser) -> ApiResult<()> {
         Ok(())
     } else {
         Err(ApiError::forbidden(
-            "API tokens cannot manage credentials; sign in with a browser session",
+            "API tokens cannot manage credentials; sign on with a browser session",
         ))
     }
 }
@@ -94,9 +102,9 @@ async fn load_preferences(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
 }
 
 /// The caller as `Me`. A pending "must change password" does not apply to a
-/// session started by an SSO sign-in (it never used the local password).
+/// session started by an SSO sign-on (it never used the local password).
 async fn load_me(state: &AppState, caller: &AuthUser, jar: &CookieJar) -> ApiResult<Me> {
-    let mut user = users::get(&state.db, caller.id).await?;
+    let mut user = users::get(&state.db, &state.config.secret_key, caller.id).await?;
     if user.must_change_password == Some(true)
         && caller.credential == Credential::Session
         && let Some(cookie) = jar.get(SESSION_COOKIE)
@@ -121,7 +129,7 @@ fn audit_self<'a>(user: &AuthUser, action: &'a str, data: Value) -> audit::Entry
     }
 }
 
-/// The signed-in user, with preferences.
+/// The signed-on user, with preferences.
 #[utoipa::path(
     get, path = "/me", tag = "me", operation_id = "getMe",
     responses((status = 200, body = Me), (status = 401, body = Problem))
@@ -134,16 +142,16 @@ async fn get_me(
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
-/// Who is signed in, if anyone.
+/// Who is signed on, if anyone.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SessionProbe {
     pub signed_in: bool,
-    /// Present when signed in: the same body as `GET /me`.
+    /// Present when signed on: the same body as `GET /me`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub me: Option<Me>,
 }
 
-/// Whether this browser (or token) is signed in, and as whom. Public: answers
+/// Whether this browser (or token) is signed on, and as whom. Public: answers
 /// 200 for anonymous callers, so clients can check without provoking a 401.
 /// An invalid API token is still rejected.
 #[utoipa::path(
@@ -203,13 +211,24 @@ async fn update_me(
     }
     .normalized()?;
     let mut tx = state.db.begin().await?;
-    changes.apply(&mut *tx, user.id).await?;
+    let before = users::get(&mut *tx, &state.config.secret_key, user.id).await?;
+    changes
+        .apply(&mut *tx, &state.config.secret_key, user.id)
+        .await?;
+    if changes.display_name.is_some() || changes.email.is_some() {
+        users::directory::announce_users(&mut *tx, &[user.id]).await?;
+    }
     audit::record(
         &mut *tx,
-        audit_self(&user, "user.update", json!({ "changes": changes })),
+        audit_self(
+            &user,
+            "user.update",
+            changes.audit_data(&state.config.secret_key, &before),
+        ),
     )
     .await?;
     tx.commit().await?;
+    state.directory.changed_users(&[user.id]);
     Ok(Json(load_me(&state, &user, &jar).await?))
 }
 
@@ -272,7 +291,7 @@ async fn put_preferences(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ChangePassword {
-    /// Required, except right after signing in with an administrator-issued
+    /// Required, except right after signing on with an administrator-issued
     /// temporary password (see `PROOF_CONDITION`).
     #[serde(default)]
     pub current_password: Option<String>,
@@ -282,21 +301,21 @@ pub struct ChangePassword {
     pub revoke_tokens: bool,
 }
 
-/// Backstop on top of the one-shot marker: a sign-in older than this no
+/// Backstop on top of the one-shot marker: a sign-on older than this no
 /// longer stands in for the current password.
 const PROOF_MAX_AGE_MINUTES: i32 = 5;
 
 /// The session-proof condition, shared by the check and the consume:
 /// `$1` session token hash, `$2` user id, `$3` proof of the current hash.
 ///
-/// During a forced change (`must_change_password`) the person signed in with
+/// During a forced change (`must_change_password`) the person signed on with
 /// the temporary password seconds ago, so asking for it again adds nothing.
-/// That sign-in left a one-shot marker on its session: the SHA-256 of the
+/// That sign-on left a one-shot marker on its session: the SHA-256 of the
 /// password hash it verified (`api::auth::finish_login_checked`, which also
 /// refuses to create the session if the hash was replaced meanwhile). The
 /// marker only counts while it matches the *current* hash (an admin reset in
 /// between invalidates it), on a password (not SSO) session, for a few
-/// minutes, and once. A cookie without it (stolen, or from an SSO sign-in)
+/// minutes, and once. A cookie without it (stolen, or from an SSO sign-on)
 /// must give the current password like any other change.
 const PROOF_CONDITION: &str = "s.token_hash = $1 AND s.user_id = $2 AND NOT s.via_sso
      AND s.proves_password = $3
@@ -352,7 +371,7 @@ async fn swap_password(
     .rows_affected();
     if changed == 0 {
         return Err(ApiError::conflict(
-            "your password was changed meanwhile; sign in again with the new one",
+            "your password was changed meanwhile; sign on again with the new one",
         ));
     }
     Ok(())
@@ -393,7 +412,7 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
 ///
 /// Wrong current passwords are audited and limited per account, separately
 /// from anonymous login failures. `current_password` may be omitted only
-/// during a forced change, once, from the session that just signed in with
+/// during a forced change, once, from the session that just signed on with
 /// the temporary password (within 5 minutes, and only while that password is
 /// still current). The change applies only if the verified password is
 /// still the current one.
@@ -409,6 +428,7 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
         (status = 429, body = Problem),
     )
 )]
+#[allow(clippy::too_many_lines)]
 async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
@@ -424,7 +444,7 @@ async fn change_password(
             .await?;
     let Some(stored) = stored else {
         return Err(ApiError::conflict(
-            "this account signs in through an identity provider and has no local password",
+            "this account signs on through an identity provider and has no local password",
         ));
     };
     let proven =
@@ -448,6 +468,7 @@ async fn change_password(
     errs.into_result()?;
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Password,
         &limiter::account_key(user.id),
@@ -471,7 +492,10 @@ async fn change_password(
             audit_self(
                 &user,
                 "user.password_change_failed",
-                json!({ "ip": client.ip, "reason": "wrong_current_password" }),
+                client.sealed_into(
+                    &state.config.secret_key,
+                    json!({ "reason": "wrong_current_password" }),
+                ),
             ),
         )
         .await?;
@@ -502,12 +526,14 @@ async fn change_password(
         audit_self(
             &user,
             "user.password_change",
-            json!({
-                "sessions_revoked": sessions_revoked,
-                "tokens_revoked": tokens_revoked,
-                "current_password": if proven { "session" } else { "verified" },
-                "ip": client.ip,
-            }),
+            client.sealed_into(
+                &state.config.secret_key,
+                json!({
+                    "sessions_revoked": sessions_revoked,
+                    "tokens_revoked": tokens_revoked,
+                    "current_password": if proven { "session" } else { "verified" },
+                }),
+            ),
         ),
     )
     .await?;
@@ -526,8 +552,14 @@ pub struct TokenInfo {
     pub name: String,
     /// First characters of the token, to recognise it.
     pub token_prefix: String,
-    /// Effective scopes, with implied ones expanded (`admin` ⇒ `write` ⇒ `read`).
+    /// Effective REST scopes, with implied ones expanded (`admin` ⇒ `write` ⇒
+    /// `read`). `["mcp"]` marks a key made only for the `/mcp` endpoint: it has
+    /// no REST access at all.
     pub scopes: Vec<String>,
+    /// What the key may do on the `/mcp` endpoint (see `docs/mcp.md`). Empty:
+    /// nothing. Independent of `scopes`.
+    #[schema(value_type = Vec<Grant>)]
+    pub mcp_grants: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -555,18 +587,63 @@ pub struct CreateToken {
     #[schema(example = "CI pipeline")]
     pub name: String,
     /// Any of `read`, `write`, `admin`. `admin` requires an administrator.
+    /// May be empty when `mcp_grants` is given: the key then works on `/mcp`
+    /// only and has no REST access.
+    #[serde(default)]
     #[schema(value_type = Vec<TokenScope>, example = json!(["read"]))]
     pub scopes: Vec<String>,
+    /// What the key may do on the `/mcp` endpoint: any of `issues.search`,
+    /// `issues.read`, `issues.create`, `issues.update`, `issues.delete`,
+    /// `users.find`. Grants never imply REST access, and never go beyond what
+    /// the key's owner may do at the time of the call.
+    #[serde(default)]
+    #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
+    pub mcp_grants: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-const TOKEN_COLUMNS: &str = "id, name, token_prefix, scopes, created_at, last_used_at, expires_at";
+const TOKEN_COLUMNS: &str =
+    "id, name, token_prefix, scopes, mcp_grants, created_at, last_used_at, expires_at";
+
+/// Validate requested MCP grants: known values only, deduplicated, in the
+/// canonical order. Creating keys is session-only, so the creator holds every
+/// right; the owner's rights are checked again at each call.
+fn effective_grants(requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+    let unknown: Vec<String> = requested
+        .iter()
+        .filter(|g| Grant::parse(g).is_none())
+        .map(|g| {
+            format!(
+                "unknown grant {g:?}; use any of {}",
+                Grant::ALL.map(Grant::as_str).join(", ")
+            )
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Err(unknown);
+    }
+    Ok(Grant::ALL
+        .into_iter()
+        .filter(|g| requested.iter().any(|r| r == g.as_str()))
+        .map(|g| g.as_str().to_owned())
+        .collect())
+}
 
 /// Validate requested scopes and expand implied ones. A caller can never mint
-/// a token stronger than its own credential.
-fn effective_scopes(user: &AuthUser, requested: &[String]) -> Result<Vec<String>, Vec<String>> {
+/// a token stronger than its own credential. No scopes is fine only for a key
+/// with MCP grants: it is stored as [`MCP_ONLY_SCOPE`], which gives no REST
+/// access (empty scopes would mean full access).
+fn effective_scopes(
+    user: &AuthUser,
+    requested: &[String],
+    has_grants: bool,
+) -> Result<Vec<String>, Vec<String>> {
     if requested.is_empty() {
-        return Err(vec!["choose at least one scope".into()]);
+        return if has_grants {
+            Ok(vec![MCP_ONLY_SCOPE.to_owned()])
+        } else {
+            Err(vec!["choose at least one scope or MCP grant".into()])
+        };
     }
     let mut strongest = 0;
     let mut errs = Vec::new();
@@ -603,12 +680,15 @@ async fn list_tokens(
     user: AuthUser,
     Query(page): Query<PageParams>,
 ) -> ApiResult<Json<Page<TokenInfo>>> {
-    Ok(Json(token_page(&state.db, user.id, &page).await?))
+    Ok(Json(
+        token_page(&state.db, &state.config.secret_key, user.id, &page).await?,
+    ))
 }
 
 /// A page of a user's active tokens, newest first (also the admin view).
 pub(crate) async fn token_page(
     db: &sqlx::PgPool,
+    key: &SecretKey,
     user_id: Uuid,
     page: &PageParams,
 ) -> ApiResult<Page<TokenInfo>> {
@@ -623,25 +703,40 @@ pub(crate) async fn token_page(
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(db)
     .await?;
+    let mut rows = rows;
+    let mut batch = pi::Batch::new();
+    for t in &mut rows {
+        batch.text(token_name_owner(t.id), &mut t.name);
+    }
+    batch.resolve(&mut *db.acquire().await?, key).await?;
     Ok(Page::from_rows(rows, page.limit(), |t| t.id))
+}
+
+fn token_name_owner(id: Uuid) -> pi::Owner {
+    pi::Owner::new("api_tokens", id, "name")
 }
 
 /// One of `owner`'s active tokens, locked for revocation: `(name, hash)`.
 /// 404 when it is not theirs, does not exist or is already revoked.
 pub(crate) async fn lock_token(
     tx: &mut sqlx::PgConnection,
+    key: &SecretKey,
     owner: Uuid,
     id: Uuid,
 ) -> ApiResult<(String, Vec<u8>)> {
-    sqlx::query_as(
+    let (mut name, hash): (String, Vec<u8>) = sqlx::query_as(
         "SELECT name, token_hash FROM api_tokens
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
-    .fetch_optional(tx)
+    .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| ApiError::not_found("token"))
+    .ok_or_else(|| ApiError::not_found("token"))?;
+    let mut batch = pi::Batch::new();
+    batch.text(token_name_owner(id), &mut name);
+    batch.resolve(tx, key).await?;
+    Ok((name, hash))
 }
 
 /// Revoke a token locked with [`lock_token`]: announce it to the owner's
@@ -659,6 +754,11 @@ pub(crate) async fn finish_revoke(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // A revoked token is never shown again: its name goes with it.
+    sqlx::query("DELETE FROM pi_values WHERE owner_table = 'api_tokens' AND owner_id = $1")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
     users::announce_revocation(tx, events, owner, "token.revoked").await?;
     audit::record(
         &mut *tx,
@@ -668,7 +768,8 @@ pub(crate) async fn finish_revoke(
             target_type: "api_token",
             target_id: id.to_string(),
             project_id: None,
-            data: json!({ "name": name, "by": by, "user_id": owner }),
+            // A copy in the permanent log: nothing recoverable.
+            data: json!({ "name": pi::redact(name), "by": by, "user_id": owner }),
         },
     )
     .await?;
@@ -706,10 +807,15 @@ async fn create_token(
     let name = req.name.trim().to_owned();
     let mut errs = FieldErrors::default();
     errs.add("name", users::text_errors(&name, 1, MAX_TOKEN_NAME));
-    let scopes = effective_scopes(&user, &req.scopes).unwrap_or_else(|e| {
-        errs.add("scopes", e);
+    let mcp_grants = effective_grants(&req.mcp_grants).unwrap_or_else(|e| {
+        errs.add("mcp_grants", e);
         Vec::new()
     });
+    let scopes =
+        effective_scopes(&user, &req.scopes, !req.mcp_grants.is_empty()).unwrap_or_else(|e| {
+            errs.add("scopes", e);
+            Vec::new()
+        });
     if req.expires_at.is_some_and(|t| t <= Utc::now()) {
         errs.add("expires_at", ["must be in the future".to_owned()]);
     }
@@ -735,19 +841,31 @@ async fn create_token(
             format!("you already have {MAX_ACTIVE_TOKENS} active tokens; revoke one first"),
         ));
     }
-    let info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TOKEN_COLUMNS}"
+    let token_id = Uuid::now_v7();
+    let stored_name = pi::tokenise(
+        &mut tx,
+        &state.config.secret_key,
+        &token_name_owner(token_id),
+        pi::Scope::None,
+        pi::Mode::New,
+        &name,
+    )
+    .await?;
+    let mut info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, mcp_grants, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {TOKEN_COLUMNS}"
     )))
-    .bind(Uuid::now_v7())
+    .bind(token_id)
     .bind(user.id)
-    .bind(&name)
-    .bind(token::hash(&raw))
+    .bind(&stored_name)
+    .bind(token::storage_hash(&raw, is_mcp_only(&scopes)))
     .bind(&raw[..12])
     .bind(&scopes)
+    .bind(&mcp_grants)
     .bind(req.expires_at)
     .fetch_one(&mut *tx)
     .await?;
+    info.name.clone_from(&name);
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -756,7 +874,10 @@ async fn create_token(
             target_type: "api_token",
             target_id: info.id.to_string(),
             project_id: None,
-            data: json!({ "name": name, "scopes": scopes, "expires_at": req.expires_at }),
+            data: json!({
+                "name": pi::redact(&name), "scopes": scopes, "mcp_grants": mcp_grants,
+                "expires_at": req.expires_at
+            }),
         },
     )
     .await?;
@@ -782,7 +903,7 @@ async fn revoke_token(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (name, hash) = lock_token(&mut tx, user.id, id).await?;
+    let (name, hash) = lock_token(&mut tx, &state.config.secret_key, user.id, id).await?;
     if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
         return Err(ApiError::forbidden(
             "an API token can only revoke itself; use a browser session to revoke other tokens",
@@ -828,7 +949,7 @@ async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> Api
 // Sessions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct SessionInfo {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
@@ -838,6 +959,41 @@ pub struct SessionInfo {
     pub ip: Option<String>,
     /// True for the session making this request.
     pub current: bool,
+}
+
+/// The columns of [`SessionRow`].
+pub const SESSION_COLUMNS: &str = "id, created_at, last_seen_at, expires_at, user_agent_ct, ip_ct";
+
+/// A session as stored: its address and user agent sealed (`*_ct`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct SessionRow {
+    id: Uuid,
+    created_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    user_agent_ct: Option<Vec<u8>>,
+    ip_ct: Option<Vec<u8>>,
+    current: bool,
+}
+
+impl SessionRow {
+    /// Decrypt the address and user agent (here, in the repository layer: no
+    /// other code reads the sealed columns). A value that does not open is
+    /// left out.
+    pub fn open(self, key: &crate::crypto::SecretKey) -> SessionInfo {
+        let opened = |column: &crate::users::sealed::Column, ct: Option<Vec<u8>>| {
+            ct.and_then(|ct| column.open(key, self.id, &ct).ok())
+        };
+        SessionInfo {
+            user_agent: opened(&session::USER_AGENT, self.user_agent_ct),
+            ip: opened(&session::IP, self.ip_ct),
+            id: self.id,
+            created_at: self.created_at,
+            last_seen_at: self.last_seen_at,
+            expires_at: self.expires_at,
+            current: self.current,
+        }
+    }
 }
 
 /// Your active browser sessions, newest first. Browser sessions only.
@@ -859,14 +1015,14 @@ async fn list_sessions(
     // Keyed on (created_at, id), which never change, so pages stay stable
     // while sessions are in use.
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
-    let rows: Vec<SessionInfo> = sqlx::query_as(
-        "SELECT id, created_at, last_seen_at, expires_at, user_agent, ip,
+    let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SESSION_COLUMNS},
                 COALESCE(token_hash = $2, false) AS current
            FROM sessions
           WHERE user_id = $1 AND expires_at > now()
             AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
           ORDER BY created_at DESC, id DESC LIMIT $5",
-    )
+    )))
     .bind(user.id)
     .bind(current_session_hash(&user, &jar))
     .bind(after.map(|a| a.0))
@@ -874,9 +1030,12 @@ async fn list_sessions(
     .bind(i64::from(page.limit()) + 1)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |s| {
-        (s.created_at, s.id)
-    })))
+    let key = &state.config.secret_key;
+    Ok(Json(Page::from_rows(
+        rows.into_iter().map(|r| r.open(key)).collect(),
+        page.limit(),
+        |s: &SessionInfo| (s.created_at, s.id),
+    )))
 }
 
 /// Revoke one of your sessions. Revoking the current one signs you out.
@@ -964,24 +1123,54 @@ mod tests {
     #[test]
     fn scopes_expand_and_cannot_escalate() {
         let user = caller(false, Credential::Session, &[]);
-        assert_eq!(effective_scopes(&user, &req(&["read"])).unwrap(), ["read"]);
         assert_eq!(
-            effective_scopes(&user, &req(&["write"])).unwrap(),
+            effective_scopes(&user, &req(&["read"]), false).unwrap(),
+            ["read"]
+        );
+        assert_eq!(
+            effective_scopes(&user, &req(&["write"]), false).unwrap(),
             ["read", "write"]
         );
-        assert!(effective_scopes(&user, &req(&["admin"])).is_err());
-        assert!(effective_scopes(&user, &req(&[])).is_err());
-        assert!(effective_scopes(&user, &req(&["root"])).is_err());
+        assert!(effective_scopes(&user, &req(&["admin"]), false).is_err());
+        assert!(effective_scopes(&user, &req(&[]), false).is_err());
+        assert!(effective_scopes(&user, &req(&["root"]), false).is_err());
 
         let admin = caller(true, Credential::Session, &[]);
         assert_eq!(
-            effective_scopes(&admin, &req(&["admin"])).unwrap(),
+            effective_scopes(&admin, &req(&["admin"]), false).unwrap(),
             ["read", "write", "admin"]
         );
         // Defence in depth (tokens are refused before this): a weaker
         // credential can never grant a stronger scope.
         let admin_write = caller(true, Credential::ApiToken, &["read", "write"]);
-        assert!(effective_scopes(&admin_write, &req(&["admin"])).is_err());
+        assert!(effective_scopes(&admin_write, &req(&["admin"]), false).is_err());
+    }
+
+    #[test]
+    fn a_key_with_grants_and_no_scopes_gets_the_mcp_only_marker() {
+        let user = caller(false, Credential::Session, &[]);
+        // Never empty scopes, which would mean full REST access.
+        assert_eq!(
+            effective_scopes(&user, &req(&[]), true).unwrap(),
+            [MCP_ONLY_SCOPE]
+        );
+        // Both: the REST scopes stay what was asked.
+        assert_eq!(
+            effective_scopes(&user, &req(&["read"]), true).unwrap(),
+            ["read"]
+        );
+    }
+
+    #[test]
+    fn grants_are_validated_deduplicated_and_ordered() {
+        assert_eq!(
+            effective_grants(&req(&["users.find", "issues.read", "issues.read"])).unwrap(),
+            ["issues.read", "users.find"]
+        );
+        assert_eq!(effective_grants(&req(&[])).unwrap(), Vec::<String>::new());
+        let errs = effective_grants(&req(&["issues.read", "issues.*", "admin"])).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("issues.*"));
     }
 
     #[test]

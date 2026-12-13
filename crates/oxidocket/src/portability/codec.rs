@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Streaming `.tar.zst` codec. Memory stays bounded whatever the archive
 //! size: the writer emits 1 MiB compressed chunks as it goes, and the reader
 //! pulls from any [`Read`] (an upload in flight, the chunk table) and hands

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { fromView } from './model.js';
 import { describeDrop, pickUp, step } from './keyboardDrag.js';

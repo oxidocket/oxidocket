@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Audit log filters and exports.
 import { BASE } from '../../../lib/api.js';
 import { apiParams } from './filters.js';
@@ -46,7 +48,7 @@ const TYPE_NAMES = {
   sprint: 'Sprint',
   saved_filter: 'Filter',
   api_token: 'API token',
-  auth_provider: 'Sign-in provider',
+  auth_provider: 'Sign-on provider',
   issue: 'Issue',
   comment: 'Comment on',
   issue_type: 'Issue type',

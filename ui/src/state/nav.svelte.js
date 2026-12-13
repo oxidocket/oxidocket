@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Reactive router state. Components read `nav`; everything navigates via `navigate`.
 import { createRouter } from '../lib/router.js';
 import { routes } from '../routes.js';

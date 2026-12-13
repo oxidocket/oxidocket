@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Screen-reader announcements for live updates, throttled: a lone change is
 // read as it is; a burst becomes one summary ("4 updates by Ada and Grace"),
 // so a busy project doesn't drown out everything else.

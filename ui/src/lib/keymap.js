@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Global keyboard shortcuts: chords (`mod+k`, where mod is ⌘ on macOS and Ctrl
 // elsewhere) and Gmail-style sequences (`g p`). Bindings are data, so the help
 // overlay and command palette render from the same registry.

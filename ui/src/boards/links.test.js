@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { beforeEach, describe, expect, it } from 'vitest';
 import { boardCommands, boardHref, lastBoard, lastBoardAnywhere, rememberBoard } from './links.js';
 

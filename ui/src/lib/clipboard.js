@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { toast } from '../state/toasts.svelte.js';
 
 /** Copy text and confirm with a toast. Returns whether it worked. */

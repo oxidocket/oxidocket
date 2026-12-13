@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // How an import plan (the dry run of `POST /projects/import`,
 // `/admin/import`, `/projects/import/jira`) is presented: counts, located
 // errors, warnings by risk, the settings diff, what happens to people, the
@@ -39,7 +41,7 @@ const LABELS = {
   saved_filters: 'Saved filters',
   filter_stars: 'Filter stars',
   users: 'People',
-  providers: 'Sign-in providers',
+  providers: 'Sign-on providers',
   settings: 'Instance settings',
 };
 const humanize = (key) => {
@@ -195,7 +197,7 @@ export function decisions(plan, mapping = {}, { base = plan } = {}) {
   };
 }
 
-const MATCHED_BY = { id: 'account id', external_id: 'sign-in identity', email: 'email', username: 'username', override: 'your choice' };
+const MATCHED_BY = { id: 'account id', external_id: 'sign-on identity', email: 'email', username: 'username', override: 'your choice' };
 /** How a person was matched, in words. */
 export const matchedByText = (how) => MATCHED_BY[how] ?? how ?? '';
 
@@ -311,7 +313,7 @@ export function resultRows(result = {}) {
 
 /** Why an upload was refused, as an instruction (the wrong kind of archive points to the right choice). */
 export function uploadErrorText(err, kind) {
-  if (err?.status === 401) return 'Your session expired. Sign in again, then upload the file again.';
+  if (err?.status === 401) return 'Your session expired. Sign on again, then upload the file again.';
   if (err?.status === 413) return 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.';
   const first = err?.fieldErrors ? Object.values(err.fieldErrors).flat()[0] : null;
   const text = first ?? err?.problem?.detail ?? err?.message ?? 'The upload failed.';

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Place a floating element (menu, tooltip) next to an anchor rect, flipping
 // to the opposite side when it would overflow and clamping to the viewport.
 

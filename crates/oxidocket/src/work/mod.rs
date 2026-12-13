@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Work tracking domain: projects, members, issue types, workflows, issues,
 //! comments, links, watchers and history.
 //!
@@ -30,7 +32,6 @@ use uuid::Uuid;
 use crate::{
     coord::events::{Event, Events},
     error::{ApiError, ApiResult},
-    users::UserRef,
 };
 
 /// Collects field validation errors and turns them into a 422.
@@ -102,26 +103,13 @@ impl FieldErrors {
     }
 }
 
-/// A [`UserRef`] from the nullable columns of a `LEFT JOIN users`.
-pub fn user_ref(
-    id: Option<Uuid>,
-    username: Option<String>,
-    display_name: Option<String>,
-    avatar_url: Option<String>,
-) -> Option<UserRef> {
-    Some(UserRef {
-        id: id?,
-        username: username?,
-        display_name: display_name?,
-        avatar_url,
-    })
-}
-
 /// Whether `id` is an existing, active user (leads, members, assignees).
 pub async fn is_active_user(conn: &mut PgConnection, id: Uuid) -> ApiResult<bool> {
-    Ok(crate::users::find(&mut *conn, id)
-        .await?
-        .is_some_and(|u| u.is_active))
+    let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(active.unwrap_or(false))
 }
 
 pub fn project_topic(project_id: Uuid) -> String {

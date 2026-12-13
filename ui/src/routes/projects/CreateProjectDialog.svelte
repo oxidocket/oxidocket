@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Dialog from '../../components/Dialog.svelte';
   import Button from '../../components/Button.svelte';

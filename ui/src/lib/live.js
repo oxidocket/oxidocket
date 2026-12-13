@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Realtime hub over `GET /api/v1/events/stream` (Server-Sent Events).
 //
 // One stream per tab, shared by every screen: consumers subscribe to topics

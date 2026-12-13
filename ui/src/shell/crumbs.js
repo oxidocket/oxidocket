@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Breadcrumbs for the top bar and the document title, derived from the route.
 import { adminCrumbs } from '../routes/admin/sections.js';
 

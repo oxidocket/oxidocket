@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Workflow transitions: either any status may move to any other, or only
   // the moves ticked in a from → to matrix (one list per status on narrow

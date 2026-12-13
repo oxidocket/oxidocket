@@ -4,10 +4,9 @@ Open-source project management. Built in Rust.
 
 ## Development Rules
 
-- Follow TDD and DRY software engineering principles
-- Code must pass the Rust linter
-- Security first
-- Cargo packages and Javascript libraries must be older than a 7-day age gate for security
-- Read `docs/ARCHITECTURE.md` before changing code: conventions, migration ranges, auth, testing
-- Quality gate: `ruby scripts/check.rb` must pass before every commit
-- Never `git add -A` / `git add .`; stage explicit paths (`prompt.md` is a personal scratch file)
+- Write the failing test first. Reuse existing code; do not duplicate it.
+- Follow the security rules in `docs/ARCHITECTURE.md` (Principles, item 3).
+- Add only crates and npm packages that were published at least 7 days ago.
+- Before changing code, read `docs/ARCHITECTURE.md`. It defines the conventions, migration number ranges, auth rules and test rules.
+- Run `ruby scripts/check.rb` before every commit. It must pass (fmt, clippy, tests, UI build, age gate).
+- Stage files by explicit path. Never run `git add -A` or `git add .`.

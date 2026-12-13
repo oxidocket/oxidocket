@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Resolve projects and issues from path identifiers and check the caller's
 //! role through `auth::authz`. Anything the caller cannot see is a 404, with
 //! the same message whether or not it exists.
@@ -93,17 +95,19 @@ pub async fn active_project(
     Ok(p)
 }
 
+/// Whether `key` (any case) has the shape of a project key: 2-10 letters and
+/// digits, starting with a letter.
+pub fn is_project_key(key: &str) -> bool {
+    (2..=10).contains(&key.len())
+        && key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Split `KEY-123` into (`KEY`, 123).
 pub fn parse_issue_key(key: &str) -> Option<(String, i64)> {
     let (project, number) = key.rsplit_once('-')?;
     let number: i64 = number.parse().ok().filter(|n| *n > 0)?;
-    let project = project.to_ascii_uppercase();
-    let valid = (2..=10).contains(&project.len())
-        && project.starts_with(|c: char| c.is_ascii_uppercase())
-        && project
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-    valid.then_some((project, number))
+    is_project_key(project).then(|| (project.to_ascii_uppercase(), number))
 }
 
 #[derive(sqlx::FromRow)]

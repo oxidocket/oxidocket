@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Label + control + hint + error wiring shared by Input, Textarea and Select.
   let uid = $props.id();

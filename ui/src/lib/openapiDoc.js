@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The OpenAPI document, fetched once and shared by the explorer and the palette.
 import { api } from './api.js';
 

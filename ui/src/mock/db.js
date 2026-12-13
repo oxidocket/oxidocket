@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // In-memory mock data, persisted to localStorage so reloads keep state.
 const KEY = 'oxidocket.mock.db';
 // Bump when the seed data or its shape changes; stale saved data is discarded.

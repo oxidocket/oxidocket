@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Markdown comments on issues.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -11,8 +13,10 @@ use super::{FieldErrors, publish_issue, watchers};
 use crate::{
     audit,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::UserRef,
+    pi::{self, Owner},
+    users::{self, UserRef},
 };
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -32,18 +36,25 @@ struct Row {
     id: Uuid,
     issue_id: Uuid,
     author_id: Option<Uuid>,
-    username: Option<String>,
-    display_name: Option<String>,
-    avatar_url: Option<String>,
+    username_ct: Option<Vec<u8>>,
+    display_name_ct: Option<Vec<u8>>,
+    avatar_url_ct: Option<Vec<u8>>,
     body: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
-impl From<Row> for Comment {
-    fn from(r: Row) -> Self {
-        Self {
-            author: super::user_ref(r.author_id, r.username, r.display_name, r.avatar_url),
+impl Row {
+    fn into_comment(self, key: &SecretKey) -> Comment {
+        let r = self;
+        Comment {
+            author: users::user_ref(
+                key,
+                r.author_id,
+                r.username_ct,
+                r.display_name_ct,
+                r.avatar_url_ct,
+            ),
             edited: r.updated_at > r.created_at,
             id: r.id,
             issue_id: r.issue_id,
@@ -54,10 +65,27 @@ impl From<Row> for Comment {
     }
 }
 
+fn body_owner(id: Uuid) -> Owner {
+    Owner::new("comments", id, "body")
+}
+
+/// Put the original text (see `crate::pi`) into these comments: one query.
+pub async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    comments: &mut [Comment],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for c in comments.iter_mut() {
+        batch.text(body_owner(c.id), &mut c.body);
+    }
+    batch.resolve(conn, key).await
+}
+
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT c.id, c.issue_id, c.author_id, u.username, u.display_name, u.avatar_url,
+            "SELECT c.id, c.issue_id, c.author_id, u.username_ct, u.display_name_ct, u.avatar_url_ct,
                     c.body, c.created_at, c.updated_at
                FROM comments c LEFT JOIN users u ON u.id = c.author_id
               WHERE c.issue_id = $1 ",
@@ -67,8 +95,9 @@ macro_rules! select {
 }
 
 /// Comments in time order after the `(created_at, id)` cursor, `limit + 1` rows.
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+pub async fn list(
+    conn: &mut PgConnection,
+    key: &SecretKey,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u32,
@@ -82,20 +111,30 @@ pub async fn list<'e>(
     .bind(at)
     .bind(id)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let mut comments: Vec<Comment> = rows.into_iter().map(|r| r.into_comment(key)).collect();
+    interpolate(conn, key, &mut comments).await?;
+    Ok(comments)
 }
 
 /// A comment of the given issue.
-pub async fn get<'e>(db: impl PgExecutor<'e>, issue_id: Uuid, id: Uuid) -> ApiResult<Comment> {
+pub async fn get(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    issue_id: Uuid,
+    id: Uuid,
+) -> ApiResult<Comment> {
     let row: Row = sqlx::query_as(select!("AND c.id = $2"))
         .bind(issue_id)
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("comment"))?;
-    Ok(row.into())
+    let mut comment = [row.into_comment(key)];
+    interpolate(conn, key, &mut comment).await?;
+    let [comment] = comment;
+    Ok(comment)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -115,6 +154,7 @@ fn validate(body: &str) -> ApiResult<String> {
 pub async fn create(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     issue_id: Uuid,
@@ -122,11 +162,20 @@ pub async fn create(
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
     let id = Uuid::now_v7();
+    let stored = pi::tokenise(
+        conn,
+        key,
+        &body_owner(id),
+        pi::Scope::Project(project_id),
+        pi::Mode::New,
+        &body,
+    )
+    .await?;
     sqlx::query("INSERT INTO comments (id, issue_id, author_id, body) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(issue_id)
         .bind(actor)
-        .bind(&body)
+        .bind(&stored)
         .execute(&mut *conn)
         .await?;
     sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
@@ -134,9 +183,10 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     watchers::add_silently(conn, issue_id, actor).await?;
-    let comment = get(&mut *conn, issue_id, id).await?;
+    let comment = get(&mut *conn, key, issue_id, id).await?;
     crate::notifications::comment_written(
         conn,
+        key,
         actor,
         issue_id,
         id,
@@ -154,7 +204,7 @@ pub async fn create(
         json!({ "issue_id": issue_id, "id": id, "actor_id": actor }),
     )
     .await?;
-    get(&mut *conn, issue_id, id).await
+    get(&mut *conn, key, issue_id, id).await
 }
 
 /// Changes to someone else's comment (by a project admin) go to the audit log.
@@ -166,8 +216,15 @@ async fn audit_moderation(
     id: Uuid,
     action: &str,
 ) -> ApiResult<()> {
-    let comment = get(&mut *conn, issue_id, id).await?;
-    if comment.author.as_ref().is_some_and(|a| a.id == actor) {
+    // Only whose it is matters here, not their name.
+    let author: Option<Uuid> =
+        sqlx::query_scalar("SELECT author_id FROM comments WHERE issue_id = $1 AND id = $2")
+            .bind(issue_id)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| ApiError::not_found("comment"))?;
+    if author == Some(actor) {
         return Ok(());
     }
     audit::record(
@@ -178,16 +235,18 @@ async fn audit_moderation(
             target_type: "comment",
             target_id: id.to_string(),
             project_id: Some(project_id),
-            data: json!({ "issue_id": issue_id, "author_id": comment.author.map(|a| a.id) }),
+            data: json!({ "issue_id": issue_id, "author_id": author }),
         },
     )
     .await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update(
     conn: &mut PgConnection,
     events: &Events,
+    key: &SecretKey,
     actor: Uuid,
     project_id: Uuid,
     issue_id: Uuid,
@@ -195,7 +254,14 @@ pub async fn update(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
-    let before = get(&mut *conn, issue_id, id).await?.body;
+    // The comment row first, as a delete takes it: then its values.
+    sqlx::query("SELECT 1 FROM comments WHERE issue_id = $1 AND id = $2 FOR UPDATE")
+        .bind(issue_id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| ApiError::not_found("comment"))?;
+    let before = get(&mut *conn, key, issue_id, id).await?.body;
     audit_moderation(
         conn,
         actor,
@@ -205,16 +271,26 @@ pub async fn update(
         "comment.moderate_update",
     )
     .await?;
+    let stored = pi::tokenise(
+        conn,
+        key,
+        &body_owner(id),
+        pi::Scope::Project(project_id),
+        pi::Mode::Replace,
+        &body,
+    )
+    .await?;
     sqlx::query(
         "UPDATE comments SET body = $3, updated_at = now() WHERE issue_id = $1 AND id = $2",
     )
     .bind(issue_id)
     .bind(id)
-    .bind(&body)
+    .bind(&stored)
     .execute(&mut *conn)
     .await?;
     crate::notifications::comment_written(
         conn,
+        key,
         actor,
         issue_id,
         id,
@@ -232,7 +308,7 @@ pub async fn update(
         json!({ "issue_id": issue_id, "id": id, "actor_id": actor }),
     )
     .await?;
-    get(&mut *conn, issue_id, id).await
+    get(&mut *conn, key, issue_id, id).await
 }
 
 pub async fn delete(

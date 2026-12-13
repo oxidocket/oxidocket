@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Issue links: blocks / is blocked by, relates to, duplicates / is duplicated
 //! by. Stored once, directed (`relates` once per pair); presented from the
 //! point of view of the issue being viewed.
@@ -5,11 +7,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{history, issues::StatusRef, publish_issue, statuses::StatusCategory};
+use crate::crypto::SecretKey;
 use crate::error::{ApiError, ApiResult};
 use crate::{coord::events::Events, work::projects::Viewer};
 
@@ -138,20 +141,45 @@ macro_rules! select {
     };
 }
 
-pub async fn list<'e>(
-    db: impl PgExecutor<'e>,
+/// Put the original summaries (see `crate::pi`) into the linked issues.
+async fn interpolate(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    links: &mut [Link],
+) -> ApiResult<()> {
+    let mut batch = crate::pi::Batch::new();
+    for l in links.iter_mut() {
+        batch.text(
+            super::issues::text_owner(l.issue.id, "summary"),
+            &mut l.issue.summary,
+        );
+    }
+    batch.resolve(conn, key).await
+}
+
+pub async fn list(
+    conn: &mut PgConnection,
+    key: &SecretKey,
     viewer: Viewer,
     issue_id: Uuid,
 ) -> ApiResult<Vec<Link>> {
     let rows: Vec<Row> = sqlx::query_as(select!("ORDER BY l.created_at, l.id"))
         .bind(issue_id)
         .bind(viewer.user_id)
-        .fetch_all(db)
+        .fetch_all(&mut *conn)
         .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let mut links: Vec<Link> = rows.into_iter().map(Into::into).collect();
+    interpolate(conn, key, &mut links).await?;
+    Ok(links)
 }
 
-async fn get(conn: &mut PgConnection, viewer: Viewer, issue_id: Uuid, id: Uuid) -> ApiResult<Link> {
+async fn get(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    viewer: Viewer,
+    issue_id: Uuid,
+    id: Uuid,
+) -> ApiResult<Link> {
     let row: Row = sqlx::query_as(select!("AND l.id = $3"))
         .bind(issue_id)
         .bind(viewer.user_id)
@@ -159,7 +187,10 @@ async fn get(conn: &mut PgConnection, viewer: Viewer, issue_id: Uuid, id: Uuid) 
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("link"))?;
-    Ok(row.into())
+    let mut link = [Link::from(row)];
+    interpolate(conn, key, &mut link).await?;
+    let [link] = link;
+    Ok(link)
 }
 
 /// One side of a link: (issue id, project id, key).
@@ -206,6 +237,7 @@ async fn record_both(
 
 pub async fn create(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Viewer,
     this: &End,
@@ -269,18 +301,19 @@ pub async fn create(
         other => other,
     })?;
     record_both(conn, events, actor.user_id, this, other, (id, kind), true).await?;
-    get(conn, actor, this.id, id).await
+    get(conn, key, actor, this.id, id).await
 }
 
 /// Delete a link of `this` issue (the caller must be able to see both ends).
 pub async fn delete(
     conn: &mut PgConnection,
+    key: &SecretKey,
     events: &Events,
     actor: Viewer,
     this: &End,
     link_id: Uuid,
 ) -> ApiResult<()> {
-    let link = get(conn, actor, this.id, link_id).await?;
+    let link = get(conn, key, actor, this.id, link_id).await?;
     let other: End = sqlx::query_as::<_, (Uuid, Uuid, String)>(
         "SELECT i.id, i.project_id, p.key || '-' || i.number
            FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = $1",

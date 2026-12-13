@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A due-date field: shows "None" or "Dec 4 · in 3 days" (red when overdue)
   // and opens a calendar with Today, Tomorrow, Next week and Clear. One pick

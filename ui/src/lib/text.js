@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Text hygiene for user-written strings shown in the UI.
 
 // Bidi embedding/override/isolate controls can make "pay folder" read as

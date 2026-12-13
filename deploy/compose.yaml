@@ -1,6 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket for local evaluation and development: PostgreSQL + OxiDocket
 # (+ optional Redis). Works with `podman compose` and `docker compose`.
 #
+#   # Required. Generate it once and keep deploy/.env: a new key cannot read the data.
+#   [ -f deploy/.env ] ||
+#     (umask 077; echo "OXIDOCKET_SECRET_KEY=$(openssl rand -base64 32)" > deploy/.env)
 #   podman compose -f deploy/compose.yaml up -d --build      # or: docker compose ...
 #   open http://localhost:8080   (user: admin, password: see below)
 #
@@ -8,7 +13,9 @@
 # Stop:             podman compose -f deploy/compose.yaml down        (add -v to delete the data)
 #
 # Settings you can override from the environment or a deploy/.env file:
-#   OXIDOCKET_PORT (8080), OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD, OXIDOCKET_PUBLIC_URL,
+#   OXIDOCKET_SECRET_KEY (required: it encrypts email addresses and stored
+#   secrets, so a new key cannot read an existing volume), OXIDOCKET_PORT (8080),
+#   OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD, OXIDOCKET_PUBLIC_URL,
 #   OXIDOCKET_IMAGE (to run a published image instead of building).
 # The port is bound to 127.0.0.1 only. This file is not a production setup:
 # see docs/deploy.md for Kubernetes.
@@ -41,6 +48,7 @@ services:
         condition: service_healthy
     environment:
       OXIDOCKET_DATABASE_URL: postgres://oxidocket:oxidocket@postgres:5432/oxidocket
+      OXIDOCKET_SECRET_KEY: ${OXIDOCKET_SECRET_KEY:?set OXIDOCKET_SECRET_KEY (generate one with: openssl rand -base64 32)}
       OXIDOCKET_PUBLIC_URL: ${OXIDOCKET_PUBLIC_URL:-}
       # Only used while the database has no users. Change it after first login.
       OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD: ${OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD:-change-me-please}

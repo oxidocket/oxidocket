@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Your notifications: the unread count behind the bell (kept live over the
 // `user:<id>` SSE topic) and the inbox list. The server decides who is told
 // what (mentions, assignments, comments, changes and resolution on issues you

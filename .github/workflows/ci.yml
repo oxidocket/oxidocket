@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket CI. Third-party actions are pinned by full commit SHA (the tag is
 # in the trailing comment); Dependabot bumps them after a 7-day cooldown.
 name: CI

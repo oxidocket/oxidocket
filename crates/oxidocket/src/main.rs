@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! `oxidocket` binary.
 //!
 //! ```text
@@ -29,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
             let pool = db::connect(&config)
                 .await
                 .context("connecting to database")?;
-            db::migrate(&pool).await.context("running migrations")?;
+            db::prepare(&pool, &config.secret_key).await?;
             tracing::info!("migrations applied");
             Ok(())
         }
@@ -101,13 +103,15 @@ async fn create_admin(args: Vec<String>) -> anyhow::Result<()> {
     let pool = db::connect(&config)
         .await
         .context("connecting to database")?;
-    if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() != Ok("1") {
-        db::migrate(&pool).await.context("running migrations")?;
+    if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
+        db::verify_key(&pool, &config.secret_key).await?;
+    } else {
+        db::prepare(&pool, &config.secret_key).await?;
     }
-    match bootstrap::create_admin(&pool, &username, &password).await {
+    match bootstrap::create_admin(&pool, &config.secret_key, &username, &password).await {
         Ok(_) => {
             println!(
-                "Created administrator {:?}. Sign in with that username and password.",
+                "Created administrator {:?}. Sign on with that username and password.",
                 username.trim()
             );
             Ok(())
@@ -130,11 +134,13 @@ async fn serve() -> anyhow::Result<()> {
     let pool = db::connect(&config)
         .await
         .context("connecting to database")?;
-    if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() != Ok("1") {
-        db::migrate(&pool).await.context("running migrations")?;
+    if std::env::var("OXIDOCKET_SKIP_MIGRATIONS").as_deref() == Ok("1") {
+        db::verify_key(&pool, &config.secret_key).await?;
+    } else {
+        db::prepare(&pool, &config.secret_key).await?;
     }
     if let Some(pw) = &config.bootstrap_admin_password {
-        bootstrap::ensure_admin(&pool, pw)
+        bootstrap::ensure_admin(&pool, &config.secret_key, pw)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }

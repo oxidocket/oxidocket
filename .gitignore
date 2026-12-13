@@ -44,3 +44,9 @@ ui/dist/
 # Agent worktrees
 .claude/worktrees/
 .playwright-mcp/
+
+# Personal scratch file
+/prompt.md
+
+# Personal task list, kept locally
+/TODO.md

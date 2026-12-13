@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The settings document: types, lenient reading, strict patching,
 //! validation and diffs.
 

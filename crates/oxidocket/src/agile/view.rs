@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The board view: columns → lanes → slim cards with WIP status, in one
 //! round trip. Cards carry ids only; names, avatars and parents are in
 //! `lookups`, once each.
@@ -24,9 +26,16 @@ use super::{
 };
 use crate::{
     api::pagination::encode_cursor,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi,
     users::{self, UserRef},
-    work::{issue_types, issues::Priority, statuses, statuses::StatusCategory},
+    work::{
+        issue_types,
+        issues::{self, Priority},
+        statuses,
+        statuses::StatusCategory,
+    },
 };
 
 pub const DEFAULT_COLUMN_LIMIT: i64 = 200;
@@ -108,6 +117,7 @@ pub fn swimlane_name(kind: Swimlanes) -> &'static str {
 /// Cards in `scope`, in board order.
 pub async fn query_cards(
     conn: &mut PgConnection,
+    key: &SecretKey,
     scope: &Scope,
     project_key: &str,
     q: &CardQuery<'_>,
@@ -148,7 +158,7 @@ pub async fn query_cards(
     .fetch_all(&mut *conn)
     .await?;
     let board_order = scope.rank_board.is_some();
-    Ok(rows
+    let mut cards: Vec<Card> = rows
         .into_iter()
         .map(|r| Card {
             id: r.id,
@@ -169,12 +179,19 @@ pub async fn query_cards(
             sprint_id: r.sprint_id,
             order: (r.board_rank, r.project_rank, r.id),
         })
-        .collect())
+        .collect();
+    let mut batch = pi::Batch::new();
+    for c in &mut cards {
+        batch.text(issues::text_owner(c.id, "summary"), &mut c.summary);
+    }
+    batch.resolve(conn, key).await?;
+    Ok(cards)
 }
 
 /// Cards in `scope`, in board order, optionally only in `status_ids` or `ids`.
 pub async fn cards(
     conn: &mut PgConnection,
+    key: &SecretKey,
     scope: &Scope,
     project_key: &str,
     status_ids: Option<&[Uuid]>,
@@ -185,7 +202,7 @@ pub async fn cards(
         ids,
         ..CardQuery::default()
     };
-    query_cards(conn, scope, project_key, &q).await
+    query_cards(conn, key, scope, project_key, &q).await
 }
 
 /// Number of issues in `scope` with one of `status_ids` (other than
@@ -320,6 +337,7 @@ impl Lookups {
     /// Lookups for `cards`, plus `extra` ids (lane ids) as users and parents.
     pub async fn build(
         conn: &mut PgConnection,
+        key: &SecretKey,
         project_id: Uuid,
         project_key: &str,
         cards: &[Card],
@@ -339,7 +357,7 @@ impl Lookups {
                 .chain(extra.iter().copied())
                 .collect(),
         );
-        let users = users::refs_by_ids(&mut *conn, &user_ids).await?;
+        let users = users::refs_by_ids(&mut *conn, key, &user_ids).await?;
         let parents: Vec<ParentRow> = sqlx::query_as(
             "SELECT id, number, summary, type_id FROM issues
               WHERE project_id = $1 AND id = ANY($2)",
@@ -348,6 +366,12 @@ impl Lookups {
         .bind(&parent_ids)
         .fetch_all(&mut *conn)
         .await?;
+        let mut parents = parents;
+        let mut batch = pi::Batch::new();
+        for p in &mut parents {
+            batch.text(issues::text_owner(p.id, "summary"), &mut p.summary);
+        }
+        batch.resolve(conn, key).await?;
         Ok(Self {
             users: users
                 .into_iter()
@@ -567,6 +591,7 @@ pub struct BoardView {
 /// or the active sprints. Kanban boards have none.
 pub async fn sprint_scope(
     conn: &mut PgConnection,
+    key: &SecretKey,
     board: &Board,
     sprint: Option<Uuid>,
 ) -> ApiResult<Option<Vec<Sprint>>> {
@@ -576,7 +601,7 @@ pub async fn sprint_scope(
             None => Ok(None),
         };
     }
-    let all = sprints::list(&mut *conn, board.id).await?;
+    let all = sprints::list(&mut *conn, key, board.id).await?;
     let shown: Vec<Sprint> = match sprint {
         Some(id) => vec![
             all.into_iter()
@@ -605,11 +630,12 @@ pub struct Prepared {
 /// pool).
 pub async fn prepare(
     conn: &mut PgConnection,
+    key: &SecretKey,
     board: Board,
     (mut scope, filter_applied): (Scope, bool),
     sprint: Option<Uuid>,
 ) -> ApiResult<Prepared> {
-    let sprints = sprint_scope(conn, &board, sprint).await?;
+    let sprints = sprint_scope(conn, key, &board, sprint).await?;
     scope.sprint_ids = sprints.as_ref().map(|s| s.iter().map(|s| s.id).collect());
     Ok(Prepared {
         board,
@@ -645,7 +671,8 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
              SELECT id::text || name || icon || color || level::text || position::text
                FROM issue_types WHERE project_id = $1
              UNION ALL
-             SELECT u.id::text || u.username || u.display_name || COALESCE(u.avatar_url, '')
+             SELECT u.id::text || md5(COALESCE(u.username_ct, ''::bytea) || COALESCE(u.display_name_ct, ''::bytea)
+                                     || COALESCE(u.avatar_url_ct, ''::bytea))
                FROM users u
               WHERE u.id IN (SELECT assignee_id FROM issues WHERE project_id = $1)
              UNION ALL
@@ -663,6 +690,14 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
     .bind(p.board.id)
     .fetch_one(&mut *conn)
     .await?;
+    // Erasing a person's address (`crate::pi`) rewrites no row, but the texts
+    // the view shows change: the count of the project's values is part of it.
+    let values: String = sqlx::query_scalar(
+        "SELECT count(*)::text || ':' || COALESCE(max(id::text), '') FROM pi_values WHERE project_id = $1",
+    )
+    .bind(p.board.project_id)
+    .fetch_one(&mut *conn)
+    .await?;
     // Hidden done issues age out daily.
     let day = p
         .board
@@ -677,6 +712,7 @@ pub async fn etag(conn: &mut PgConnection, p: &Prepared, extra: &str) -> ApiResu
         digest.unwrap_or_default(),
         names.unwrap_or_default(),
         sprints.unwrap_or_default(),
+        values,
         day.unwrap_or_default(),
         p.filter_applied.to_string(),
         extra.to_owned(),
@@ -718,6 +754,7 @@ fn totals(board: &Board, cell_rows: &[CellRow]) -> (Totals, CellTotals) {
 /// cards of each column.
 pub async fn render(
     conn: &mut PgConnection,
+    key: &SecretKey,
     p: Prepared,
     project_key: &str,
     limit: i64,
@@ -739,14 +776,14 @@ pub async fn render(
             limit: Some(limit),
             ..CardQuery::default()
         };
-        columns_cards.push(query_cards(conn, &scope, project_key, &q).await?);
+        columns_cards.push(query_cards(conn, key, &scope, project_key, &q).await?);
     }
     let lane_ids: Vec<Uuid> = cell_rows
         .iter()
         .filter_map(|c| Uuid::try_parse(&c.lane).ok())
         .collect();
     let all: Vec<Card> = columns_cards.iter().flatten().cloned().collect();
-    let lookups = Lookups::build(conn, board.project_id, project_key, &all, &lane_ids).await?;
+    let lookups = Lookups::build(conn, key, board.project_id, project_key, &all, &lane_ids).await?;
 
     let (lane_totals, cell_totals) = totals(&board, &cell_rows);
     let lanes = sort_lanes(
@@ -858,6 +895,7 @@ pub fn column_limit(limit: Option<i64>) -> ApiResult<i64> {
 /// The next cards of one column (optionally one lane), after `cursor`.
 pub async fn column_cards(
     conn: &mut PgConnection,
+    key: &SecretKey,
     p: &Prepared,
     project_key: &str,
     column_id: Uuid,
@@ -882,10 +920,10 @@ pub async fn column_cards(
         limit: Some(limit + 1),
         ..CardQuery::default()
     };
-    let mut items = query_cards(conn, &p.scope, project_key, &query).await?;
+    let mut items = query_cards(conn, key, &p.scope, project_key, &query).await?;
     let more = i64::try_from(items.len()).unwrap_or(i64::MAX) > limit;
     items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    let lookups = Lookups::build(conn, p.board.project_id, project_key, &items, &[]).await?;
+    let lookups = Lookups::build(conn, key, p.board.project_id, project_key, &items, &[]).await?;
     Ok(CardPage {
         next_cursor: more.then(|| items.last().map(Card::cursor)).flatten(),
         items,

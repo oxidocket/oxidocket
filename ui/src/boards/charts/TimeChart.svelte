@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A chart over days: lines (with reference lines such as the ideal
   // burndown), stacked bands (cumulative flow) or points (cycle time).

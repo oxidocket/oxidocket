@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The inserter of an import: records arrive in file order and are written
 //! in the import's one transaction. The bulky entities (issues, comments,
 //! links, watchers, history) are written in batches with multi-row inserts,
@@ -35,7 +37,9 @@ use crate::{
     agile::import::{self as agile_import, AgileData},
     auth::authz::ProjectRole,
     coord::events::Events,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi,
     work::{
         import::{
             self, ImportedChange, ImportedComment, ImportedIssue, ImportedIssueType, ImportedStatus,
@@ -179,6 +183,8 @@ impl Pending {
 pub struct Writer<'a> {
     conn: &'a mut PgConnection,
     events: &'a Events,
+    /// Seals imported email addresses for their new rows.
+    key: &'a SecretKey,
     res: &'a Resolution,
     scope: ScopeKind,
     actor: Uuid,
@@ -208,6 +214,7 @@ impl<'a> Writer<'a> {
     pub fn new(
         conn: &'a mut PgConnection,
         events: &'a Events,
+        key: &'a SecretKey,
         res: &'a Resolution,
         scope: ScopeKind,
         actor: Uuid,
@@ -216,6 +223,7 @@ impl<'a> Writer<'a> {
         Self {
             conn,
             events,
+            key,
             res,
             scope,
             actor,
@@ -371,7 +379,7 @@ impl<'a> Writer<'a> {
             Record::Users(u) => {
                 if let Some(id) = self.res.creates.get(&u.id) {
                     let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
-                    insert_user(conn, &u, *id, name, self.scope).await?;
+                    insert_user(conn, self.key, &u, *id, name, self.scope).await?;
                 }
             }
             Record::Settings(s) => {
@@ -443,7 +451,7 @@ impl<'a> Writer<'a> {
                 }
                 imported.lead_id = user_opt(self.res, p.lead_id);
                 imported.created_by = user_opt(self.res, p.created_by);
-                import::insert_project(conn, imported).await?;
+                import::insert_project(conn, self.key, imported).await?;
             }
             Record::Members(m) => {
                 // Two archive users merged into one account keep the higher role.
@@ -610,12 +618,12 @@ impl<'a> Writer<'a> {
         }
         let first = checked.first().map(|r| (r.0, r.1.clone()));
         self.savepoint().await?;
-        let inserted = IssueColumns::of(&checked).insert(self.conn).await;
+        let inserted = IssueColumns::of(&checked).insert(self.conn, self.key).await;
         let result = self.settle(inserted, first).await;
         if result.is_err() {
             // Name the row: retry one by one through the work team's insert.
             for (at, what, project, issue, _, _) in checked {
-                import::insert_issue(self.conn, self.events, project, issue)
+                import::insert_issue(self.conn, self.key, self.events, project, issue)
                     .await
                     .map_err(at_error(at, &what))?;
             }
@@ -647,18 +655,34 @@ impl<'a> Writer<'a> {
             updated.push(c.updated_at);
         }
         self.savepoint().await?;
-        let inserted = sqlx::query(
+        let mut slots: Vec<pi::Slot<'_>> = id
+            .iter()
+            .zip(&issue)
+            .zip(body.iter_mut())
+            .map(|((id, issue), text)| pi::Slot {
+                owner: pi::Owner::new("comments", id, "body"),
+                scope: pi::Scope::Issue(*issue),
+                text,
+            })
+            .collect();
+        let tokenised = pi::tokenise_new_batch(self.conn, self.key, &mut slots)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()));
+        let inserted = match tokenised {
+            Err(e) => Err(e),
+            Ok(()) => sqlx::query(
             "INSERT INTO comments (id, issue_id, author_id, body, created_at, updated_at)
              SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[])",
         )
         .bind(id).bind(issue).bind(author).bind(body).bind(created).bind(updated)
         .execute(&mut *self.conn)
         .await
-        .map(|_| ());
+        .map(|_| ()),
+        };
         let result = self.settle(inserted, first).await;
         if result.is_err() {
             for (at, what, c) in rows {
-                import::insert_comment(self.conn, c)
+                import::insert_comment(self.conn, self.key, c)
                     .await
                     .map_err(at_error(at, &what))?;
             }
@@ -749,16 +773,19 @@ impl<'a> Writer<'a> {
             actor.push(h.actor_id);
             at.push(h.at);
             field.push(h.field.clone());
-            old.push(h.old.clone());
-            new.push(h.new.clone());
+            old.push(crate::work::history::recorded(&h.field, &h.old));
+            new.push(crate::work::history::recorded(&h.field, &h.new));
         }
         self.savepoint().await?;
+        let prepared = self.tokenise_history(&issue, &mut old, &mut new).await;
         // In file order, so ids (and ties) keep the archive's order.
-        let inserted = sqlx::query(
-            "INSERT INTO issue_history (issue_id, actor_id, at, field, old_value, new_value)
-     SELECT i, a, t, f, o, n
-       FROM unnest($1::uuid[], $2::uuid[], $3::timestamptz[], $4::text[], $5::jsonb[], $6::jsonb[])
-            WITH ORDINALITY AS u(i, a, t, f, o, n, ord)
+        let inserted = match prepared {
+            Err(e) => Err(e),
+            Ok(row_ids) => sqlx::query(
+            "INSERT INTO issue_history (id, issue_id, actor_id, at, field, old_value, new_value)
+     SELECT d, i, a, t, f, o, n
+       FROM unnest($7::int8[], $1::uuid[], $2::uuid[], $3::timestamptz[], $4::text[], $5::jsonb[], $6::jsonb[])
+            WITH ORDINALITY AS u(d, i, a, t, f, o, n, ord)
       ORDER BY ord",
         )
         .bind(issue)
@@ -767,18 +794,47 @@ impl<'a> Writer<'a> {
         .bind(field)
         .bind(old)
         .bind(new)
+        .bind(row_ids)
         .execute(&mut *self.conn)
         .await
-        .map(|_| ());
+        .map(|_| ()),
+        };
         let result = self.settle(inserted, first).await;
         if result.is_err() {
             for (at, what, h) in rows {
-                import::insert_change(self.conn, h)
+                import::insert_change(self.conn, self.key, h)
                     .await
                     .map_err(at_error(at, &what))?;
             }
         }
         result
+    }
+
+    /// Ids for these history rows (ascending, so the archive's order is the
+    /// id order), and their values tokenised for those ids.
+    async fn tokenise_history(
+        &mut self,
+        issue: &[Uuid],
+        old: &mut [Value],
+        new: &mut [Value],
+    ) -> sqlx::Result<Vec<i64>> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT nextval(pg_get_serial_sequence('issue_history', 'id'))
+               FROM generate_series(1, $1::int8) AS g ORDER BY 1",
+        )
+        .bind(i64::try_from(issue.len()).unwrap_or(i64::MAX))
+        .fetch_all(&mut *self.conn)
+        .await?;
+        let mut docs: Vec<(pi::Owner, pi::Scope, &mut Value)> = Vec::with_capacity(ids.len() * 2);
+        for (((id, issue), old), new) in ids.iter().zip(issue).zip(old).zip(new) {
+            let scope = pi::Scope::Issue(*issue);
+            docs.push((pi::Owner::new("issue_history", id, "old_value"), scope, old));
+            docs.push((pi::Owner::new("issue_history", id, "new_value"), scope, new));
+        }
+        pi::tokenise_json_new_batch(self.conn, self.key, &mut docs)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        Ok(ids)
     }
 
     /// After the last issue: the hierarchy (checked in the dry run) and the
@@ -853,7 +909,7 @@ impl<'a> Writer<'a> {
                 b.filter_oql = Some(rekey_oql(q, &self.renamed));
             }
         }
-        agile_import::insert(self.conn, &mapped)
+        agile_import::insert(self.conn, self.key, &mapped)
             .await
             .map_err(|error| ApplyError {
                 error,
@@ -891,30 +947,56 @@ impl<'a> Writer<'a> {
             let mut name = f.name.clone();
             let mut n = 1;
             while sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM saved_filters WHERE owner_id = $1 AND lower(name) = lower($2))",
+                "SELECT EXISTS (SELECT 1 FROM saved_filters WHERE owner_id = $1 AND name_bidx = $2)",
             )
             .bind(owner)
-            .bind(&name)
+            .bind(crate::search::filters::name_index(self.key, &name))
             .fetch_one(&mut *self.conn)
             .await?
             {
                 n += 1;
                 name = format!("{} (imported{})", clip(&f.name), if n > 2 { format!(" {}", n - 1) } else { String::new() });
             }
-            let oql = rekey_oql(&f.oql, &self.renamed);
+            let mut oql = rekey_oql(&f.oql, &self.renamed);
+            let mut description = f.description.clone();
+            let scope = f
+                .project_id
+                .map_or(pi::Scope::None, |p| pi::Scope::Project(self.ids.get(p)));
+            let mut stored_name = name.clone();
+            let mut slots: Vec<pi::Slot<'_>> = [
+                ("name", &mut stored_name),
+                ("description", &mut description),
+                ("oql", &mut oql),
+            ]
+            .into_iter()
+            .map(|(column, text)| pi::Slot {
+                owner: pi::Owner::new("saved_filters", id, column),
+                scope,
+                text,
+            })
+            .collect();
+            pi::tokenise_new_batch(self.conn, self.key, &mut slots)
+                .await
+                .map_err(|e| ApplyError {
+                    error: e,
+                    at: Some((at, what.clone())),
+                })?;
             sqlx::query(
-                "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id,
+                                           created_at, updated_at, name_bidx, name_sort)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .bind(id)
             .bind(owner)
-            .bind(&name)
-            .bind(&f.description)
+            .bind(&stored_name)
+            .bind(&description)
             .bind(&oql)
             .bind(f.visibility)
             .bind(f.project_id.map(|p| self.ids.get(p)))
             .bind(f.created_at)
             .bind(f.updated_at)
+            .bind(crate::search::filters::name_index(self.key, &name))
+            .bind(crate::pi::redact(&name).to_lowercase())
             .execute(&mut *self.conn)
             .await
             .map_err(|e| ApplyError { error: e.into(), at: Some((at, what)) })?;
@@ -985,7 +1067,24 @@ impl IssueColumns {
         }
     }
 
-    async fn insert(self, conn: &mut PgConnection) -> sqlx::Result<()> {
+    /// Tokenise the texts (their addresses go to `pi_values`), then insert.
+    async fn insert(mut self, conn: &mut PgConnection, key: &SecretKey) -> sqlx::Result<()> {
+        let mut slots: Vec<pi::Slot<'_>> = Vec::with_capacity(self.id.len() * 2);
+        for (column, texts) in [
+            ("summary", &mut self.summary),
+            ("description", &mut self.description),
+        ] {
+            for ((id, project), text) in self.id.iter().zip(&self.project).zip(texts.iter_mut()) {
+                slots.push(pi::Slot {
+                    owner: pi::Owner::new("issues", id, column),
+                    scope: pi::Scope::Project(*project),
+                    text,
+                });
+            }
+        }
+        pi::tokenise_new_batch(conn, key, &mut slots)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
         sqlx::query(
             "INSERT INTO issues (id, project_id, number, type_id, status_id, summary, description,
                                  priority, assignee_id, reporter_id, labels, due_date, estimate,
@@ -1056,6 +1155,7 @@ async fn restore_settings(
 /// can never pre-claim someone's login.
 async fn insert_user(
     conn: &mut PgConnection,
+    key: &SecretKey,
     u: &UserRecord,
     id: Uuid,
     username: &str,
@@ -1063,22 +1163,46 @@ async fn insert_user(
 ) -> ApiResult<()> {
     let full = scope == ScopeKind::Instance;
     let account = u.account.as_ref().filter(|_| full);
+    // Sealed for the row it is written to (the id is already chosen).
+    let email = u
+        .email
+        .as_deref()
+        .filter(|_| full)
+        .map(|e| crate::users::email::seal(key, id, e));
+    let external = u
+        .external_id
+        .as_deref()
+        .filter(|_| full)
+        .map(|e| crate::users::external::seal(key, id, e));
+    let names =
+        crate::users::name::seal(key, id, username, &u.display_name, u.avatar_url.as_deref());
     sqlx::query(
-        "INSERT INTO users (id, username, email, display_name, password_hash, auth_source, external_id,
-                            is_admin, is_active, avatar_url, preferences, created_at, updated_at, last_login_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                 COALESCE($12, now()), COALESCE($13, now()), $14)",
+        "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
+                            display_name_ct, avatar_url_ct,
+                            password_hash, auth_source,
+                            external_id_ct, external_id_bidx, external_provider_id,
+                            is_admin, is_active, preferences, created_at, updated_at, last_login_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 COALESCE($16, now()), COALESCE($17, now()), $18)",
     )
     .bind(id)
-    .bind(username)
-    .bind(u.email.as_ref().filter(|_| full))
-    .bind(&u.display_name)
+    .bind(&names.username.ct)
+    .bind(&names.username.bidx)
+    .bind(email.as_ref().map(|s| &s.ct))
+    .bind(email.as_ref().map(|s| &s.bidx))
+    .bind(&names.display_name)
+    .bind(&names.avatar_url)
     .bind(account.and_then(|a| a.password_hash.as_ref()))
-    .bind(if full { u.auth_source.as_deref().unwrap_or("local") } else { "local" })
-    .bind(u.external_id.as_ref().filter(|_| full))
+    .bind(if full {
+        u.auth_source.as_deref().unwrap_or("local")
+    } else {
+        "local"
+    })
+    .bind(external.as_ref().map(|e| &e.stored.ct))
+    .bind(external.as_ref().map(|e| &e.stored.bidx))
+    .bind(external.as_ref().and_then(|e| e.provider))
     .bind(account.is_some_and(|a| a.is_admin))
     .bind(account.is_some_and(|a| a.is_active))
-    .bind(&u.avatar_url)
     .bind(account.map_or_else(|| json!({}), |a| a.preferences.clone()))
     .bind(account.map(|a| a.created_at))
     .bind(account.map(|a| a.updated_at))
@@ -1086,6 +1210,7 @@ async fn insert_user(
     .execute(&mut *conn)
     .await
     .map_err(crate::users::map_unique_violation)?;
+    crate::users::directory::announce_change(&mut *conn).await?;
     Ok(())
 }
 

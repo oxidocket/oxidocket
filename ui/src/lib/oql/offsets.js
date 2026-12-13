@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The OQL API counts positions in characters (Unicode scalar values); the
 // browser's strings and selections count UTF-16 code units. Every position
 // crossing that boundary (error spans, cursor_pos, suggestion ranges) goes

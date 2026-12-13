@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Open SSE streams end on shutdown, so they cannot hold up a graceful stop.
 
 mod common;

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A quiet notice in the top bar while offline or the server can't be
   // reached; failed saves offer Retry in their toast meanwhile.

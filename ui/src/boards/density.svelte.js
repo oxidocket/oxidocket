@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Card density on boards: a per-viewer convenience, remembered in this
 // browser (falls back to comfortable when storage is unavailable).
 

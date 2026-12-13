@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! A basic Jira wiki markup to Markdown converter: headings, emphasis,
 //! monospace, code and noformat blocks, quotes and panels, lists, tables,
 //! links, mentions, images, rules and escapes. Unknown macros pass through as

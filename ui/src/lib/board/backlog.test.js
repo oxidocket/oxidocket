@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it, vi } from 'vitest';
 import { asBoardModel, createBacklogStore, listPoints } from './backlog.js';
 import { pickUp, step } from './keyboardDrag.js';

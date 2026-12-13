@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Lock-out guards for identity linking, provider changes and the local
 //! login switch, plus the per-user sign-in summary admins see.
 //!
@@ -45,7 +47,7 @@ fn can_sign_in_any() -> String {
 }
 
 const JOIN_PROVIDER: &str = "LEFT JOIN auth_providers p
-    ON u.auth_source <> 'local' AND u.external_id LIKE p.id::text || ':%'";
+    ON u.auth_source <> 'local' AND u.external_provider_id = p.id";
 
 async fn lock_admins(conn: &mut PgConnection) -> sqlx::Result<()> {
     sqlx::query("SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR UPDATE")
@@ -136,7 +138,7 @@ pub async fn provider_impact(conn: &mut PgConnection, provider_id: Uuid) -> sqlx
 pub async fn linked_users(conn: &mut PgConnection, provider_id: Uuid) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "SELECT count(*) FROM users
-          WHERE auth_source <> 'local' AND starts_with(external_id, $1::text || ':')",
+          WHERE auth_source <> 'local' AND external_provider_id = $1",
     )
     .bind(provider_id)
     .fetch_one(conn)

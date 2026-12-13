@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! System overview (`GET /admin/system`) and the doctor
 //! (`GET /admin/system/health-checks`).
 //!
@@ -16,7 +18,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::jobs::{JobStats, stats};
 use crate::{
     admin::{
-        doctor::{self, Bootstrap, Check, Facts, SecretKey, Status},
+        doctor::{self, Bootstrap, Check, Facts, Status},
         settings::{self, EffectiveSignup, SignupMode},
     },
     auth::{AdminUser, password},
@@ -185,16 +187,6 @@ async fn counts(db: &PgPool) -> ApiResult<Counts> {
     })
 }
 
-/// Whether `OXIDOCKET_SECRET_KEY` is configured. The configuration is the
-/// one source of truth: a malformed key already stops the server at startup.
-fn secret_key_state(config: &crate::config::Config) -> SecretKey {
-    if config.secret_key.is_some() {
-        SecretKey::Present
-    } else {
-        SecretKey::Missing
-    }
-}
-
 /// Server facts, inventory and queue health for the admin dashboard.
 #[utoipa::path(
     get, path = "/admin/system", tag = "admin", operation_id = "getSystemOverview",
@@ -243,7 +235,8 @@ async fn overview(
             redis_configured: config.redis_url.is_some(),
             metrics_enabled: config.metrics_listen.is_some(),
             metrics_token_configured: config.metrics_token.is_some(),
-            secret_key_configured: secret_key_state(config) == SecretKey::Present,
+            // The key is mandatory (the server does not start without it).
+            secret_key_configured: true,
             sso_providers,
             signup: current.settings.effective_signup(config.allow_signup),
             maintenance_mode: current.settings.maintenance.enabled,
@@ -261,8 +254,9 @@ async fn bootstrap_state(state: &AppState) -> ApiResult<Bootstrap> {
         return Ok(Bootstrap::Unset);
     };
     let hash: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT password_hash FROM users WHERE lower(username) = 'admin' AND is_active",
+        "SELECT password_hash FROM users WHERE username_bidx = $1 AND is_active",
     )
+    .bind(crate::users::name::username_index(&state.config.secret_key, "admin").as_slice())
     .fetch_optional(&state.db)
     .await?;
     let Some(hash) = hash.flatten() else {
@@ -331,7 +325,18 @@ async fn health_checks(
         .is_some_and(|t| Utc::now() - t < Duration::hours(24));
     let facts = Facts {
         public_url: state.config.public_url.clone(),
-        secret_key: secret_key_state(&state.config),
+        unreadable_emails: i64::try_from(
+            crate::users::directory::unreadable_email_ids(db, &state.config.secret_key)
+                .await?
+                .len(),
+        )
+        .unwrap_or(i64::MAX),
+        unreadable_names: i64::try_from(
+            crate::users::directory::unreadable_name_ids(db, &state.config.secret_key)
+                .await?
+                .len(),
+        )
+        .unwrap_or(i64::MAX),
         trusted_proxy_hops: state.config.trusted_proxy_hops,
         forwarded_for_seen: headers.contains_key("x-forwarded-for") || recent,
         active_admins,

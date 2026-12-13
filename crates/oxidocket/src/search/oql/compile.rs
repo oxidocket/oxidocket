@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Compile a parsed query into a SQL predicate over the search aliases (see
 //! [`super::fields`]) plus an ordered list of sort keys.
 //!
@@ -10,6 +12,8 @@
 //! Compilation needs no database: unknown names (a status that does not
 //! exist, a project you cannot see) simply match nothing, so neither
 //! validation nor errors can reveal what exists.
+
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Utc};
 use uuid::Uuid;
@@ -24,13 +28,41 @@ use super::{
         value_error,
     },
 };
-use crate::work::access::parse_issue_key;
+use crate::{
+    crypto::SecretKey,
+    users::{directory::Snapshot, name},
+    work::access::parse_issue_key,
+};
 
-/// The caller and the clock a query is evaluated against.
-#[derive(Debug, Clone, Copy)]
+/// The caller and the clock a query is evaluated against, and what it needs
+/// to name people: the instance key (blind indexes of usernames, decrypting
+/// the people on a result page) and, once loaded, the per-pod directory of
+/// decrypted names (see [`Plan::needs_people`]).
+#[derive(Debug, Clone)]
 pub struct Ctx {
     pub user_id: Uuid,
     pub now: DateTime<Utc>,
+    pub key: SecretKey,
+    pub people: Option<Arc<Snapshot>>,
+}
+
+impl Ctx {
+    /// A context for `user_id` now, without the directory.
+    pub fn new(user_id: Uuid, key: &SecretKey) -> Self {
+        Self {
+            user_id,
+            now: Utc::now(),
+            key: key.clone(),
+            people: None,
+        }
+    }
+
+    /// The same context with the directory of people loaded.
+    #[must_use]
+    pub fn with_people(mut self, people: Arc<Snapshot>) -> Self {
+        self.people = Some(people);
+        self
+    }
 }
 
 /// A bound parameter value.
@@ -44,14 +76,18 @@ pub enum Param {
     Date(NaiveDate),
     UuidArray(Vec<Uuid>),
     TextArray(Vec<String>),
+    IntArray(Vec<i32>),
+    Bytes(Vec<u8>),
 }
 
 impl Param {
-    fn cast(&self) -> &'static str {
+    pub fn cast(&self) -> &'static str {
         match self {
             Self::Uuid(_) => "uuid",
             Self::UuidArray(_) => "uuid[]",
             Self::TextArray(_) => "text[]",
+            Self::IntArray(_) => "int4[]",
+            Self::Bytes(_) => "bytea",
             Self::Text(_) => "text",
             Self::Int(_) => "int8",
             Self::Float(_) => "float8",
@@ -66,13 +102,27 @@ impl Param {
 #[derive(Debug, Clone)]
 pub struct Sql {
     pub params: Vec<Param>,
+    /// The instance key, to find addresses in text through their blind
+    /// index (`crate::pi::search`): without it, text search is plain `ILIKE`.
+    pub key: Option<SecretKey>,
     /// The placeholder of the visible project ids, once bound ([`Sql::visible`]).
     pub visible_projects: Option<String>,
+    /// The placeholders of the people ranked by display name, once bound
+    /// ([`Sql::rank_people`]): what `ORDER BY assignee` sorts by.
+    pub people_ranks: Option<(String, String)>,
+    /// Look an address up row by row (a short list of candidates) rather than
+    /// as one set joined to the rows ([`crate::pi::search::Lookup`]).
+    pub address_by_row: bool,
 }
 
 /// Stands for the visible project ids in compiled SQL until they are bound
 /// ([`Sql::resolve`]); it never comes from user input.
 pub const VISIBLE_PROJECTS: &str = "{{visible_projects}}";
+
+/// Stand for the bound people ids and their display-name ranks in compiled SQL
+/// ([`Sql::resolve`]); they never come from user input.
+pub const RANK_IDS: &str = "{{rank_ids}}";
+pub const RANK_VALUES: &str = "{{rank_values}}";
 
 /// The placeholder of the caller's id.
 pub const USER: &str = "$1::uuid";
@@ -81,8 +131,18 @@ impl Sql {
     pub fn new(user_id: Uuid) -> Self {
         Self {
             params: vec![Param::Uuid(user_id)],
+            key: None,
             visible_projects: None,
+            people_ranks: None,
+            address_by_row: false,
         }
+    }
+
+    /// The same, able to search for addresses written in text.
+    #[must_use]
+    pub fn with_key(mut self, key: &SecretKey) -> Self {
+        self.key = Some(key.clone());
+        self
     }
 
     /// Bind a value; returns its typed placeholder, e.g. `$3::text`.
@@ -108,13 +168,87 @@ impl Sql {
         format!("i.project_id = ANY({ids})")
     }
 
+    /// Bind everyone's id with their rank by display name, for the joins
+    /// that sort by a person (see [`Snapshot::display_ranks`]).
+    pub fn rank_people(&mut self, people: Option<&Snapshot>) {
+        if self.people_ranks.is_some() {
+            return;
+        }
+        let (ids, ranks) = people.map_or((Vec::new(), Vec::new()), |p| {
+            let r = p.display_ranks();
+            (r.ids.clone(), r.ranks.clone())
+        });
+        let ids = self.bind(Param::UuidArray(ids));
+        let ranks = self.bind(Param::IntArray(ranks));
+        self.people_ranks = Some((ids, ranks));
+    }
+
+    /// How many people's ranks are bound (for tests of the restriction).
+    pub fn ranked_people(&self) -> usize {
+        let Some((ids, _)) = &self.people_ranks else {
+            return 0;
+        };
+        let at = ids
+            .trim_start_matches('$')
+            .split(':')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok());
+        match at.and_then(|n| self.params.get(n.checked_sub(1)?)) {
+            Some(Param::UuidArray(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
+    /// Keep the bound ranks of `wanted` people only: a search that sorts by a
+    /// person needs the ranks of the people in its results, not of everyone
+    /// (the cost would grow with the number of users, not of results).
+    pub fn restrict_ranks(&mut self, people: &Snapshot, wanted: &std::collections::HashSet<Uuid>) {
+        let Some((ids, ranks)) = &self.people_ranks else {
+            return;
+        };
+        let at = |placeholder: &str| {
+            placeholder
+                .trim_start_matches('$')
+                .split(':')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+        };
+        let (Some(ids_at), Some(ranks_at)) = (at(ids), at(ranks)) else {
+            return;
+        };
+        let all = people.display_ranks();
+        if wanted.is_empty() {
+            self.params[ids_at] = Param::UuidArray(Vec::new());
+            self.params[ranks_at] = Param::IntArray(Vec::new());
+            return;
+        }
+        let (mut keep_ids, mut keep_ranks) = (Vec::new(), Vec::new());
+        for (id, rank) in all.ids.iter().zip(&all.ranks) {
+            if wanted.contains(id) {
+                keep_ids.push(*id);
+                keep_ranks.push(*rank);
+            }
+        }
+        self.params[ids_at] = Param::UuidArray(keep_ids);
+        self.params[ranks_at] = Param::IntArray(keep_ranks);
+    }
+
     /// Replace [`VISIBLE_PROJECTS`] in compiled SQL by the bound ids (an
-    /// empty list if none were bound).
+    /// empty list if none were bound), and the rank placeholders by theirs.
     pub fn resolve(&self, text: &str) -> String {
+        let (ids, ranks) = self
+            .people_ranks
+            .as_ref()
+            .map_or(("'{}'::uuid[]", "'{}'::int4[]"), |(i, r)| {
+                (i.as_str(), r.as_str())
+            });
         text.replace(
             VISIBLE_PROJECTS,
             self.visible_projects.as_deref().unwrap_or("'{}'::uuid[]"),
         )
+        .replace(RANK_IDS, ids)
+        .replace(RANK_VALUES, ranks)
     }
 }
 
@@ -146,6 +280,10 @@ pub struct Plan {
     /// Projects, statuses and issue types named in the query (not ids, not
     /// `~`): checked against the caller's projects by `search::names`.
     pub names: Vec<NameRef>,
+    /// The query matches or sorts people by name, which needs the directory
+    /// of decrypted names ([`Ctx::people`]): compile again with it loaded
+    /// before running the query.
+    pub needs_people: bool,
 }
 
 /// What a name in a query refers to.
@@ -187,6 +325,7 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         warnings: Vec::new(),
         related_fields: Vec::new(),
         names: Vec::new(),
+        needs_people: false,
     };
     let predicate = q.filter.as_ref().map(|e| c.expr(e)).transpose()?;
     let (order, order_id) = if q.order.is_empty() {
@@ -195,6 +334,13 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
     } else {
         order(&q.order)?
     };
+    if order
+        .iter()
+        .any(|o| o.part.sql.starts_with("an.") || o.part.sql.starts_with("rn."))
+    {
+        c.needs_people = true;
+        c.sql.rank_people(ctx.people.as_deref());
+    }
     Ok(Plan {
         predicate,
         order,
@@ -203,13 +349,14 @@ pub fn compile(q: &Query, ctx: &Ctx, sql: &mut Sql) -> Result<Plan, OqlError> {
         cost: c.cost,
         related_fields: c.related_fields,
         names: c.names,
+        needs_people: c.needs_people,
     })
 }
 
 /// Parse and compile in one step (what validation does).
 pub fn check(oql: &str, ctx: &Ctx) -> Result<(Plan, Sql), OqlError> {
     let q = super::parser::parse(oql)?;
-    let mut sql = Sql::new(ctx.user_id);
+    let mut sql = Sql::new(ctx.user_id).with_key(&ctx.key);
     let plan = compile(&q, ctx, &mut sql)?;
     Ok((plan, sql))
 }
@@ -281,6 +428,7 @@ struct Compiler<'a> {
     warnings: Vec<OqlError>,
     related_fields: Vec<&'static str>,
     names: Vec<NameRef>,
+    needs_people: bool,
 }
 
 /// What a predicate costs, roughly in milliseconds of database time on
@@ -594,13 +742,12 @@ impl Compiler<'_> {
         match field.kind {
             Kind::User { column, alias } => {
                 if op == Op::Contains {
-                    let pattern = self.sql.bind_contains(&literal(field, v)?);
-                    return Ok(guarded(
-                        column,
-                        &format!(
-                            "({alias}.username ILIKE {pattern} OR {alias}.display_name ILIKE {pattern})"
-                        ),
-                    ));
+                    // Names are encrypted: the directory finds who matches.
+                    let text = literal(field, v)?;
+                    let ids = self.people_matching(|p| Ok(p.ids_matching_names(&text)))?;
+                    let ids = self.sql.bind(Param::UuidArray(ids));
+                    let _ = alias;
+                    return Ok(guarded(column, &format!("{column} = ANY({ids})")));
                 }
                 Ok(guarded(column, &self.user_is(field, column, v)?))
             }
@@ -767,10 +914,29 @@ impl Compiler<'_> {
         if let Ok(id) = Uuid::try_parse(&text) {
             return Ok(format!("{column} = {}", self.sql.bind(Param::Uuid(id))));
         }
-        let name = self.sql.bind_text(text);
+        // A username through its blind index, a display name through the directory.
+        let bidx = self.sql.bind(Param::Bytes(
+            name::username_index(&self.ctx.key, &text).to_vec(),
+        ));
+        let ids = self.people_matching(|p| Ok(p.ids_with_display_name(&text)))?;
+        let ids = self.sql.bind(Param::UuidArray(ids));
         Ok(format!(
-            "{column} IN (SELECT u.id FROM users u WHERE lower(u.username) = lower({name}) OR lower(u.display_name) = lower({name}))"
+            "({column} IN (SELECT u.id FROM users u WHERE u.username_bidx = {bidx}) OR {column} = ANY({ids}))"
         ))
+    }
+
+    /// What `find` makes of the directory of people: nothing, and a note that
+    /// the query needs it, while it is not loaded (see [`Plan::needs_people`]).
+    fn people_matching(
+        &mut self,
+        find: impl FnOnce(&Snapshot) -> Result<Vec<Uuid>, OqlError>,
+    ) -> Result<Vec<Uuid>, OqlError> {
+        if let Some(people) = self.ctx.people.as_deref() {
+            find(people)
+        } else {
+            self.needs_people = true;
+            Ok(Vec::new())
+        }
     }
 
     /// A date or time value, within years 1 to 9999 (what the database stores).
@@ -993,6 +1159,11 @@ pub const MAX_WORDS: usize = 8;
 
 /// Every word of `text` appears in one of `columns` (case-insensitive, as a
 /// substring). Uses the trigram indexes. `None` when there are no words.
+///
+/// A word that is an email address is not a substring: the text holds
+/// references, not addresses (`crate::pi`), so it matches the rows that
+/// mention that exact address (through its blind index). The words around it
+/// still match as usual; a fragment of an address matches nothing.
 pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().take(MAX_WORDS).collect();
     if words.is_empty() {
@@ -1001,13 +1172,46 @@ pub fn text_match(sql: &mut Sql, columns: &[&str], text: &str) -> Option<String>
     let terms = words
         .into_iter()
         .map(|w| {
-            let pattern = sql.bind_contains(w);
+            let addresses = sql
+                .key
+                .as_ref()
+                .map(|key| crate::pi::search::indexes(key, w))
+                .unwrap_or_default();
+            if addresses.is_empty() {
+                let pattern = sql.bind_contains(w);
+                return join(
+                    columns
+                        .iter()
+                        .map(|c| format!("{c} ILIKE {pattern}"))
+                        .collect(),
+                    " OR ",
+                );
+            }
             join(
-                columns
-                    .iter()
-                    .map(|c| format!("{c} ILIKE {pattern}"))
+                addresses
+                    .into_iter()
+                    .map(|bidx| {
+                        let bidx = sql.bind(Param::Bytes(bidx));
+                        // The set of hits is limited to the visible projects (the
+                        // placeholder is bound by the time the statement is).
+                        let visible = sql
+                            .visible_projects
+                            .clone()
+                            .unwrap_or_else(|| VISIBLE_PROJECTS.to_owned());
+                        let lookup = if sql.address_by_row {
+                            crate::pi::search::Lookup::Rows
+                        } else {
+                            crate::pi::search::Lookup::Set {
+                                visible: Some(&visible),
+                            }
+                        };
+                        join(
+                            crate::pi::search::mentions_in(columns, &bidx, lookup),
+                            " OR ",
+                        )
+                    })
                     .collect(),
-                " OR ",
+                " AND ",
             )
         })
         .collect();
@@ -1066,12 +1270,43 @@ fn instant_predicate(sql: &mut Sql, column: &str, op: Op, when: When) -> String 
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_people_in_the_results_are_ranked() {
+        use crate::users::directory::Person;
+        let people = Snapshot::new(
+            (1..=4u128)
+                .map(|n| {
+                    Person::new(
+                        Uuid::from_u128(n),
+                        &format!("u{n}"),
+                        &format!("Person {}", 5 - n),
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        let mut sql = Sql::new(Uuid::nil());
+        sql.rank_people(Some(&people));
+        let full = people.display_ranks();
+        let wanted = std::collections::HashSet::from([Uuid::from_u128(1), Uuid::from_u128(3)]);
+        sql.restrict_ranks(&people, &wanted);
+        let (Param::UuidArray(ids), Param::IntArray(ranks)) = (&sql.params[1], &sql.params[2])
+        else {
+            panic!("ranks are bound as arrays");
+        };
+        assert_eq!(ids.len(), 2, "two people, not everyone");
+        for (id, rank) in ids.iter().zip(ranks) {
+            let at = full.ids.iter().position(|i| i == id).unwrap();
+            assert_eq!(*rank, full.ranks[at], "the rank is the one among everyone");
+        }
+    }
+
     fn ctx() -> Ctx {
         Ctx {
-            user_id: Uuid::nil(),
             now: DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
                 .expect("ts")
                 .with_timezone(&Utc),
+            ..Ctx::new(Uuid::nil(), &SecretKey::from_bytes([0; 32]))
         }
     }
 
@@ -1101,10 +1336,15 @@ mod tests {
             let (sql, params) = sql_of(&oql);
             assert!(!sql.contains("DROP"), "{field}: {sql}");
             assert!(!sql.contains('\''), "{field}: no literals in {sql}");
-            assert!(
+            // People are matched through a blind index and the directory:
+            // the text itself is never bound.
+            let person = matches!(field, "assignee" | "reporter" | "watcher");
+            assert_eq!(
                 params
                     .iter()
-                    .any(|p| matches!(p, Param::Text(t) if t.contains("DROP")))
+                    .any(|p| matches!(p, Param::Text(t) if t.contains("DROP"))),
+                !person,
+                "{field}"
             );
         }
     }
@@ -1407,6 +1647,7 @@ mod tests {
             warnings: Vec::new(),
             related_fields: Vec::new(),
             names: Vec::new(),
+            needs_people: false,
         };
         let by_fn = c
             .predicate(&SPRINT, Op::Eq, &value("x = currentsprint()"))

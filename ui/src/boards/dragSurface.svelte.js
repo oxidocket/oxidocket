@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // What the board and the backlog share: card selection, a roving focus
 // cursor, keyboard moves and pointer drags over lists of cards laid out as
 // a board model (columns × lanes → cells; the backlog is one column with a
@@ -112,7 +114,7 @@ export class DragSurface {
     const { mode, ids } = this.drag;
     this.drag = null;
     this.o.release();
-    this.say('Move cancelled.');
+    this.say('Move canceled.');
     if (mode === 'keyboard') this.focusCard(ids[0]);
   };
 
@@ -121,7 +123,7 @@ export class DragSurface {
     if (!d) return;
     this.drag = null;
     this.o.release();
-    if (!d.target) return this.say('Move cancelled.');
+    if (!d.target) return this.say('Move canceled.');
     await this.o.drop(d.ids, d.target, d.mode);
     if (d.mode === 'keyboard') this.focusCard(d.ids[0]);
   };

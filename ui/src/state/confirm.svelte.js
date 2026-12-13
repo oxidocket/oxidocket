@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Ask before an action with side effects people might not expect (granting
 // project access, removing someone, discarding text):
 //

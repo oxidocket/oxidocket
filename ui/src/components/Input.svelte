@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Field from './Field.svelte';
   import Icon from './Icon.svelte';

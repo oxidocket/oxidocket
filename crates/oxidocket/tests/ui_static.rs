@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Static UI serving: SPA fallback and cache headers. Vite emits content-hashed
 //! files under `assets/`, which never change and can be cached forever; the
 //! entry document and unhashed public files must always revalidate so a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The instance settings form: server document <-> form model, minimal PATCH
 // bodies, the 409 conflict diff and validation errors per field. Pure, so the
 // tricky parts are unit-tested (settingsForm.test.js).
@@ -206,7 +208,7 @@ const clip = (s, n = 60) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
 /** Project visibility as the project dialogs say it. */
-export const VISIBILITY_LABELS = { private: 'Members only', internal: 'Everyone signed in' };
+export const VISIBILITY_LABELS = { private: 'Members only', internal: 'Everyone signed on' };
 
 const quoted = (s) => (s ? `“${clip(s)}”` : '');
 const SIGNUP_MODES = { off: 'Off', open: 'Open to anyone', domains: 'Some email domains' };

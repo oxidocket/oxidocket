@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Markdown (API summaries, banner text, server messages) as plain words, for
 // places that show text rather than render it: the palette, plan reviews.
 // Code spans are kept as written (their underscores and asterisks are not

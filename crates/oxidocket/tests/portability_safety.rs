@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability, round 3: project archives cannot smuggle instance-wide data,
 //! SSO providers arrive disabled with their risks named, settings imports
 //! are validated and shown as a diff, colliding ids are regenerated, failed
@@ -77,8 +79,8 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
             "single sign-on providers",
         ),
         ("users.ndjson", with(&|u| u["account"] = json!({ "is_admin": true, "is_active": true, "preferences": {}, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "last_login_at": null })), "account state"),
-        ("users.ndjson", with(&|u| u["auth_source"] = json!("saml")), "sign-in identities"),
-        ("users.ndjson", with(&|u| u["external_id"] = json!("admin@idp")), "sign-in identities"),
+        ("users.ndjson", with(&|u| u["auth_source"] = json!("saml")), "sign-on identities"),
+        ("users.ndjson", with(&|u| u["external_id"] = json!("admin@idp")), "sign-on identities"),
         (
             "saved_filters.ndjson",
             format!(
@@ -141,12 +143,17 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
         .execute(app.db())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, 0, $2)")
-        .bind(Uuid::parse_str(&id).unwrap())
-        .bind(&bytes)
-        .execute(app.db())
-        .await
-        .unwrap();
+    // Stored sealed, as the application would (the swap is of the content).
+    let mut conn = app.db().acquire().await.unwrap();
+    oxidocket::portability::store::put_chunk(
+        &mut conn,
+        &app.state.config.secret_key,
+        Uuid::parse_str(&id).unwrap(),
+        0,
+        &bytes,
+    )
+    .await
+    .unwrap();
     let started = app
         .post(&format!("/api/v1/imports/{id}/apply"))
         .token(&root)
@@ -454,11 +461,8 @@ async fn self_parents_and_admin_matches_are_explained(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
     // An administrator here shares an archived member's email.
-    b.admin("boss").await;
-    sqlx::query("UPDATE users SET email = 'oxi_member@example.com' WHERE username = 'boss'")
-        .execute(b.db())
-        .await
-        .unwrap();
+    let boss = b.admin("boss").await;
+    b.set_email(boss.id, Some("oxi_member@example.com")).await;
     let plan = upload(&b, &importer, "/api/v1/projects/import", repack(&files))
         .await
         .json

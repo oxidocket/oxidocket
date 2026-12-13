@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Search: the OxiDocket Query Language ([`oql`]), issue search with keyset
 //! pagination over any sort order ([`issues`], [`keyset`]), autocomplete
 //! ([`suggest`]), global quick search ([`quick`]) and saved filters

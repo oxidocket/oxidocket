@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { codeSegments, formatBytes, formatDuration, groupByDay, plural } from './text.js';
 import { adminCrumbs, adminSection } from '../sections.js';

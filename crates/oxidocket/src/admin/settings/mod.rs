@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Instance settings: stored in Postgres, editable live, cached per pod.
 //!
 //! * One row in `instance_settings` holds a JSON document plus a `version`

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's home: its issues, filterable and sortable through the URL,

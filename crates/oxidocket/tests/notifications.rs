@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Mentions and notifications: who is told what, bursts, visibility, settings,
 //! the inbox API and live delivery.
 
@@ -574,8 +576,9 @@ async fn a_huge_fan_out_does_not_make_unrelated_streams_resync(pool: PgPool) {
     // 2,000 watchers: far more events in one burst than any one buffer holds.
     sqlx::query(
         "WITH u AS (
-             INSERT INTO users (id, username, display_name)
-             SELECT gen_random_uuid(), 'w' || g, 'Watcher ' || g FROM generate_series(1, 2000) g
+             INSERT INTO users (id, username_ct, username_bidx, display_name_ct)
+             SELECT gen_random_uuid(), convert_to('w' || g, 'UTF8'), convert_to('w' || g, 'UTF8'),
+                    convert_to('Watcher ' || g, 'UTF8') FROM generate_series(1, 2000) g
              RETURNING id)
          INSERT INTO issue_watchers (issue_id, user_id) SELECT $1, id FROM u",
     )

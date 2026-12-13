@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Search errors: an [`ApiError`], or a validation failure that also carries
 //! the structured OQL problem as a problem-details extension:
 //!

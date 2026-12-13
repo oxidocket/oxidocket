@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Archive storage in Postgres: one `portability_archives` row plus 1 MiB
 //! `bytea` chunks, so any pod can serve or import any archive. Archives are
 //! written and read chunk by chunk; nothing holds a whole archive in memory.
@@ -13,7 +15,13 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{CLEANUP_JOB, codec::CHUNK, format::ScopeKind};
-use crate::{coord::jobs::Job, error::ApiResult, state::AppState};
+use crate::{
+    coord::jobs::Job,
+    crypto::SecretKey,
+    error::{ApiError, ApiResult},
+    pi,
+    state::AppState,
+};
 
 /// Metadata of a stored archive.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -61,6 +69,14 @@ pub struct NewArchive<'a> {
 /// Start an archive (replacing any partial copy with the same id, so retried
 /// jobs are idempotent). Add chunks with [`put_chunk`], then [`complete`].
 pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<()> {
+    // The server names archives (`oxidocket-<project key>-<time>.tar.zst`); a
+    // name that holds an address would be personal data in a plain column.
+    if pi::redact(&new.filename) != new.filename {
+        return Err(ApiError::invalid(
+            "filename",
+            "must not contain an email address",
+        ));
+    }
     let expires_at = Utc::now()
         + chrono::Duration::from_std(*super::RETENTION).unwrap_or(chrono::Duration::hours(24));
     sqlx::query("DELETE FROM portability_archives WHERE id = $1")
@@ -85,11 +101,39 @@ pub async fn create(conn: &mut PgConnection, new: NewArchive<'_>) -> ApiResult<(
     Ok(())
 }
 
-pub async fn put_chunk(conn: &mut PgConnection, id: Uuid, seq: i32, data: &[u8]) -> ApiResult<()> {
+/// Archives hold personal data (an instance export carries every email
+/// address), so each chunk is sealed before it is stored. The associated data
+/// names the table, column, archive and position: chunks cannot be swapped,
+/// reordered or moved to another archive. Downloads return the original bytes.
+fn chunk_aad(archive_id: Uuid, seq: i32) -> Vec<u8> {
+    let mut aad = b"portability_chunks.data:".to_vec();
+    aad.extend_from_slice(archive_id.as_bytes());
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad
+}
+
+/// Open a stored chunk of `archive_id` at position `seq`.
+pub fn open_chunk(
+    key: &SecretKey,
+    archive_id: Uuid,
+    seq: i32,
+    sealed: &[u8],
+) -> Result<Vec<u8>, crate::crypto::SecretError> {
+    key.open(&chunk_aad(archive_id, seq), sealed)
+}
+
+pub async fn put_chunk(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    id: Uuid,
+    seq: i32,
+    data: &[u8],
+) -> ApiResult<()> {
+    let sealed = key.seal(&chunk_aad(id, seq), data);
     sqlx::query("INSERT INTO portability_chunks (archive_id, seq, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(seq)
-        .bind(data)
+        .bind(sealed)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -117,13 +161,14 @@ pub async fn complete(
 /// Store a small in-memory archive in one go.
 pub async fn save(
     conn: &mut PgConnection,
+    key: &SecretKey,
     new: NewArchive<'_>,
     bytes: &[u8],
 ) -> ApiResult<StoredArchive> {
     let id = new.id;
     create(conn, new).await?;
     for (seq, chunk) in (0i32..).zip(bytes.chunks(CHUNK)) {
-        put_chunk(conn, id, seq, chunk).await?;
+        put_chunk(conn, key, id, seq, chunk).await?;
     }
     complete(
         conn,
@@ -153,20 +198,30 @@ pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<Option<StoredA
     .await?)
 }
 
-async fn chunk(db: &PgPool, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
-    sqlx::query_scalar("SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2")
-        .bind(id)
-        .bind(seq)
-        .fetch_optional(db)
-        .await
+async fn chunk(db: &PgPool, key: &SecretKey, id: Uuid, seq: i32) -> sqlx::Result<Option<Vec<u8>>> {
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM portability_chunks WHERE archive_id = $1 AND seq = $2",
+    )
+    .bind(id)
+    .bind(seq)
+    .fetch_optional(db)
+    .await?;
+    sealed
+        .map(|s| open_chunk(key, id, seq, &s))
+        .transpose()
+        .map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
 
 /// Stream an archive chunk by chunk (downloads hold one chunk at a time).
-pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Error>> {
+pub fn stream(
+    db: PgPool,
+    key: SecretKey,
+    id: Uuid,
+) -> impl Stream<Item = Result<Bytes, sqlx::Error>> {
     futures_util::stream::try_unfold(0i32, move |seq| {
-        let db = db.clone();
+        let (db, key) = (db.clone(), key.clone());
         async move {
-            Ok(chunk(&db, id, seq)
+            Ok(chunk(&db, &key, id, seq)
                 .await?
                 .map(|d| (Bytes::from(d), seq + 1)))
         }
@@ -178,6 +233,7 @@ pub fn stream(db: PgPool, id: Uuid) -> impl Stream<Item = Result<Bytes, sqlx::Er
 pub struct ChunkReader {
     runtime: tokio::runtime::Handle,
     db: PgPool,
+    key: SecretKey,
     /// The database error that stopped reading, if one did (the codec only
     /// passes a message on).
     cause: ReadCause,
@@ -191,10 +247,11 @@ pub struct ChunkReader {
 pub type ReadCause = std::sync::Arc<std::sync::Mutex<Option<sqlx::Error>>>;
 
 impl ChunkReader {
-    pub fn new(db: PgPool, id: Uuid) -> Self {
+    pub fn new(db: PgPool, key: SecretKey, id: Uuid) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             db,
+            key,
             cause: ReadCause::default(),
             id,
             seq: 0,
@@ -214,7 +271,7 @@ impl Read for ChunkReader {
         if self.pos == self.buf.len() {
             let next = self
                 .runtime
-                .block_on(chunk(&self.db, self.id, self.seq))
+                .block_on(chunk(&self.db, &self.key, self.id, self.seq))
                 .map_err(|e| {
                     let error = io::Error::other(e.to_string());
                     if let Ok(mut cause) = self.cause.lock() {

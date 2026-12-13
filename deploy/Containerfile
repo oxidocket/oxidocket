@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket container image.
 #
 #   podman build --format docker -f deploy/Containerfile -t oxidocket:dev .
@@ -95,7 +97,7 @@ LABEL org.opencontainers.image.title="OxiDocket" \
       org.opencontainers.image.url="https://github.com/oxidocket/oxidocket" \
       org.opencontainers.image.source="https://github.com/oxidocket/oxidocket" \
       org.opencontainers.image.documentation="https://github.com/oxidocket/oxidocket/blob/main/docs/deploy.md" \
-      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.vendor="OxiDocket contributors" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \

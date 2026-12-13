@@ -1,6 +1,6 @@
 # OxiDocket archive format, version 1
 
-This is the normative description of the files OxiDocket writes on export and
+This document defines the files OxiDocket writes on export and
 reads on import. The implementation is `crates/oxidocket/src/portability/`
 (`format.rs` for records, `codec.rs` for the container). For how to use
 exports and imports, see [data-ownership.md](data-ownership.md).
@@ -23,7 +23,7 @@ We chose tar + zstd over zip because:
   cap.
 - **Better compression** for NDJSON than deflate, at a speed that suits
   background jobs.
-- **Ubiquitous tools.** `tar --zstd -xf file.tar.zst` (GNU tar 1.31+), plain
+- **Common tools.** `tar --zstd -xf file.tar.zst` (GNU tar 1.31+), plain
   `tar -xf` on macOS and the BSDs, Windows 11's archive support, or
   `zstd -d` then `tar -xf` anywhere.
 - **Well-known crates:** `tar` (0.4) and `zstd` (0.14, the reference libzstd).
@@ -40,10 +40,11 @@ Writers produce byte-for-byte deterministic tar streams:
 
 `manifest.json` comes first, followed by every entity file in the order of
 the table below. Every entity file is always present, empty when there are
-no records. The tar stream ends with two zero blocks and is compressed with
+no records. The one exception is `notification_settings.ndjson`, which only
+instance archives contain. The tar stream ends with two zero blocks and is compressed with
 zstd level 12 as one frame.
 
-**Determinism, precisely:** exporting the same data produces byte-identical
+**What "deterministic" means here:** exporting the same data produces byte-identical
 *entity files*. The manifest differs only in `created_at`, and the
 compressed `.tar.zst` bytes differ too, because the manifest is part of the
 stream. Compare archives by their members, not by their compressed bytes.
@@ -130,9 +131,9 @@ Field notes:
     `password_hash`, an Argon2 PHC string, appears only when
     `includes.password_hashes` is set.
 - **instance_settings:** `settings` is the administration settings document,
-  normalized with every key present (instance name, banner, sign-up policy,
+  normalized with every key present (instance name, banner, signup policy,
   default theme and visibility, maintenance). `local_login_enabled` is the
-  username/password login switch.
+  username/password sign-on switch.
 - **auth_providers:** single sign-on providers. `config` holds non-secret
   settings only. Secrets (LDAP bind password, OIDC client secret, SAML SP
   private key) are never exported and must be entered again after an import.
@@ -159,39 +160,40 @@ Field notes:
   `{"id": "...", "name": "In Review", "category": "in_progress", "color": "#a855f7"}`.
   Their object keys are in Postgres `jsonb` order, which is canonical.
 
-- **boards, columns, ranks, sprints, sprint issues:** written by the agile
-  team's `agile::import::export_project` for each exported project, in
+- **boards, columns, ranks, sprints, sprint issues:** written by
+  `agile::import::export_project` for each exported project, in
   project key order. Completed sprints keep their snapshot; burndown,
-  velocity and flow reports replay history by id. Copies (new ids) remap the
-  ids inside filters, snapshots and `sprint`/`status` history values, and
-  rewrite the project key in board OQL (see saved filters).
+  velocity and flow reports replay history by id. When an import assigns new
+  ids, it also updates the ids inside filters, snapshots and `sprint`/`status`
+  history values, and it rewrites the project key in board OQL (see saved
+  filters).
 - **saved filters:** project archives carry only filters shared with an
   exported project (`visibility: project`) and their stars; instance archives
-  carry every filter. OQL is checked by the search team's validator on import,
-  project keys in it follow a renamed project (the values of `project`,
-  `key` and `parent` conditions, in any case; quoted text searched in other
-  fields is left alone), and a name that the owner
-  already uses here is imported as `… (imported)`.
+  carry every filter. On import, the OQL is validated.
+  If a project is renamed, its key is updated in the values of `project`,
+  `key` and `parent` conditions, in any letter case. Quoted text searched in
+  other fields is not changed. If the owner already uses the filter's name on
+  this instance, the filter is imported as `… (imported)`.
 
 - **notification settings:** which notifications each person wants (one
   switch per reason; a person without a record gets every kind). Instance
-  archives only: project archives leave the file out entirely. Readers that predate this file ignore it with a warning,
-  losing only these switches, so it did not need a new format version.
+  archives only: project archives leave the file out entirely. Older readers ignore this file with a warning and lose
+  only these settings. For that reason the file did not need a new format
+  version.
 
 **Instance-only data.** A project archive must not contain instance settings,
 SSO providers, users' `account`/`auth_source`/`external_id`, saved filters
-that are not shared with a project, or notification settings. An archive that does is refused on upload
-(422, naming the file and line) and again by the apply, whatever the plan
-said.
+that are not shared with a project, or notification settings. OxiDocket refuses such an archive on upload
+(422, with the file and line) and again at apply, whatever the plan said.
 
 Not exported: sessions, API tokens, the audit log, jobs, pending exports and
-notifications (the inbox). These are operational or ephemeral data of one
-instance, not user data: notifications are a view of recent activity that
-the archived issues, comments and history already hold.
+notifications (the inbox). These are operational or short-lived data of one
+instance, not user data. Notifications only show recent activity, which the
+archived issues, comments and history already contain.
 
 ## Import rules
 
-A reader must, before using any data:
+Before it uses any data, a reader must:
 
 1. **Bound the work.**
    - Refuse uploads over the size limit.
@@ -223,7 +225,7 @@ A reader must, before using any data:
    above) is refused.
 7. **Validate before writing.**
    - Every record passes the same field rules as interactive edits: lengths,
-     colours, icons, labels, keys, estimates.
+     colors, icons, labels, keys, estimates.
    - Every reference resolves inside the archive, within the same project.
    - Ids, numbers, ranks and names are unique.
    - Parents sit higher in the type hierarchy.
@@ -231,15 +233,15 @@ A reader must, before using any data:
    OxiDocket reports each problem with its file, line, record (an issue key,
    project key or username) and field.
 
-A reader may meet member files it does not know, such as future
-`sprints.ndjson`, `boards.ndjson`, `filters.ndjson` or `attachments.ndjson`.
+A reader may meet member files it does not know, such as a future
+`attachments.ndjson`.
 They must still be listed in the manifest. Their hashes are verified, and
 then they are **ignored with a warning** in the dry-run plan.
 
 ## Versioning and upgrades
 
 `format_version` covers the container and every file. Bump it for any change
-that a version 1 reader cannot parse losslessly: a new field, a new file that
+that a version 1 reader cannot read without losing data: a new field, a new file that
 must not be ignored, or a changed meaning.
 
 Each new version adds one step to `format::UPGRADES`, where `UPGRADES[i]`
@@ -259,8 +261,8 @@ Export a project, a set of projects or the whole instance, import it into an
 empty instance, then export again. The entity files come out byte-identical.
 The manifest differs only in `created_at`. Accounts that were **matched** to
 existing local accounts (for example the importing administrator) differ too:
-they take the local account's id and profile, and references to them follow. An
-import never switches local login off (`local_login_enabled`), because SSO
-secrets do not travel.
+they take the local account's id and profile, and references to them are updated to match. An
+import never switches local sign-on off (`local_login_enabled`), because SSO
+secrets are not exported.
 `tests/portability.rs` enforces this for both scopes, including SSO users,
 providers and instance settings.

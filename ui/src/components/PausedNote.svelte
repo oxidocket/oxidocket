@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Next to a disabled save action while maintenance mode pauses writes for
   // this user (see state/instance.svelte.js `writesPaused`).

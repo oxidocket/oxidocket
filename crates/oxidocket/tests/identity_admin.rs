@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Identity, admin journey: sign-up and first-run discovery, lockout
 //! visibility, forced password changes, per-user tokens and projects, and the
 //! `create-admin` bootstrap.
@@ -44,9 +46,14 @@ async fn setup_status_says_only_whether_any_account_exists(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn create_admin_makes_an_administrator_and_refuses_bad_input(pool: PgPool) {
     let app = TestApp::new(pool);
-    let id = bootstrap::create_admin(app.db(), "root", "long enough pass")
-        .await
-        .unwrap();
+    let id = bootstrap::create_admin(
+        app.db(),
+        &app.state.config.secret_key,
+        "root",
+        "long enough pass",
+    )
+    .await
+    .unwrap();
     let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
         .bind(id)
         .fetch_one(app.db())
@@ -65,7 +72,7 @@ async fn create_admin_makes_an_administrator_and_refuses_bad_input(pool: PgPool)
         ("a@b", "long enough pass"),
         ("ops", "short"),
     ] {
-        let err = bootstrap::create_admin(app.db(), name, pw)
+        let err = bootstrap::create_admin(app.db(), &app.state.config.secret_key, name, pw)
             .await
             .unwrap_err();
         assert!(!err.to_string().is_empty(), "{name}");
@@ -187,7 +194,7 @@ async fn rate_limited_logins_explain_themselves_without_enumeration(pool: PgPool
     assert_eq!(known.json["type"], "rate_limited");
     let detail = known.json["detail"].as_str().unwrap();
     assert!(
-        detail.contains("Too many failed sign-in attempts"),
+        detail.contains("Too many failed sign-on attempts"),
         "{detail}"
     );
     assert!(detail.contains("15 minutes"), "{detail}");

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Saved filters: named OQL queries, private, shared with a project's
 //! members or public to the instance, with per-user stars.
 //!
@@ -16,7 +18,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -31,9 +33,11 @@ use super::{
 use crate::{
     audit,
     auth::{AuthUser, authz::ProjectRole},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
-    users::UserRef,
-    work::{FieldErrors, access, user_ref},
+    pi::{self, Owner},
+    users::{UserRef, user_ref},
+    work::{FieldErrors, access},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
@@ -93,7 +97,7 @@ pub struct SavedFilter {
     pub validation: Validation,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// `lower(name)` as the database computes it: the keyset sort key.
+    /// `lower(name)` with addresses redacted (`name_sort`): the keyset sort key.
     #[serde(skip)]
     pub sort_name: String,
     /// The names its query uses, for [`add_name_warnings`].
@@ -109,9 +113,9 @@ struct Row {
     oql: String,
     visibility: FilterVisibility,
     owner_id: Uuid,
-    owner_username: Option<String>,
-    owner_display_name: Option<String>,
-    owner_avatar_url: Option<String>,
+    owner_username_ct: Option<Vec<u8>>,
+    owner_display_name_ct: Option<Vec<u8>>,
+    owner_avatar_url_ct: Option<Vec<u8>>,
     project_id: Option<Uuid>,
     project_key: Option<String>,
     project_name: Option<String>,
@@ -126,8 +130,9 @@ struct Row {
     sort_name: String,
 }
 
-impl From<Row> for SavedFilter {
-    fn from(r: Row) -> Self {
+impl Row {
+    fn into_filter(self, secret: &SecretKey) -> SavedFilter {
+        let r = self;
         let project = match (r.project_id, r.project_key, r.project_name) {
             (Some(id), Some(key), Some(name)) => Some(FilterProject { id, key, name }),
             _ => None,
@@ -136,7 +141,7 @@ impl From<Row> for SavedFilter {
             Ok(plan) => (None, plan.warnings, plan.names),
             Err(e) => (Some(e), Vec::new(), Vec::new()),
         };
-        Self {
+        SavedFilter {
             id: r.id,
             name: r.name,
             description: r.description,
@@ -144,10 +149,11 @@ impl From<Row> for SavedFilter {
             visibility: r.visibility,
             project,
             owner: user_ref(
+                secret,
                 Some(r.owner_id),
-                r.owner_username,
-                r.owner_display_name,
-                r.owner_avatar_url,
+                r.owner_username_ct,
+                r.owner_display_name_ct,
+                r.owner_avatar_url_ct,
             ),
             is_owner: r.owner_id == r.caller,
             starred: r.starred,
@@ -193,8 +199,9 @@ macro_rules! select {
                     CASE WHEN f.visibility = 'project'
                               AND project_role_of(f.owner_id, f.project_id) IS NULL
                          THEN 'private' ELSE f.visibility END AS visibility,
-                    f.owner_id, o.username AS owner_username,
-                    o.display_name AS owner_display_name, o.avatar_url AS owner_avatar_url,
+                    f.owner_id, o.username_ct AS owner_username_ct,
+                    o.display_name_ct AS owner_display_name_ct,
+                    o.avatar_url_ct AS owner_avatar_url_ct,
                     pr.id AS project_id, pr.key AS project_key, pr.name AS project_name,
                     EXISTS (SELECT 1 FROM saved_filter_stars st
                              WHERE st.filter_id = f.id AND st.user_id = $1) AS starred,
@@ -207,7 +214,7 @@ macro_rules! select {
                      OR (pr.id IS NOT NULL AND project_role_of($1, pr.id) = 'admin')) AS can_delete,
                     f.run_count, f.last_run_at,
                     f.created_at, f.updated_at,
-                    $1::uuid AS caller, lower(f.name) AS sort_name
+                    $1::uuid AS caller, f.name_sort AS sort_name
                FROM saved_filters f
                JOIN users o ON o.id = f.owner_id
           LEFT JOIN projects pr ON pr.id = f.project_id AND f.visibility = 'project'
@@ -221,15 +228,43 @@ macro_rules! select {
     };
 }
 
+fn owner(id: Uuid, column: &'static str) -> Owner {
+    Owner::new("saved_filters", id, column)
+}
+
+/// Put the original name, description and query (see `crate::pi`) into the
+/// rows, with one query: the query must be plain before it is parsed.
+async fn interpolate(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    rows: &mut [Row],
+) -> ApiResult<()> {
+    let mut batch = pi::Batch::new();
+    for r in rows.iter_mut() {
+        batch.text(owner(r.id, "name"), &mut r.name);
+        batch.text(owner(r.id, "description"), &mut r.description);
+        batch.text(owner(r.id, "oql"), &mut r.oql);
+    }
+    batch.resolve(conn, secret).await
+}
+
 /// A visible filter, or 404 (also when it exists but is not visible).
-pub async fn get<'e>(db: impl PgExecutor<'e>, caller: Uuid, id: Uuid) -> ApiResult<SavedFilter> {
+pub async fn get(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    caller: Uuid,
+    id: Uuid,
+) -> ApiResult<SavedFilter> {
     let row: Row = sqlx::query_as(select!("AND f.id = $2"))
         .bind(caller)
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| ApiError::not_found("filter"))?;
-    Ok(row.into())
+    let mut rows = [row];
+    interpolate(conn, secret, &mut rows).await?;
+    let [row] = rows;
+    Ok(row.into_filter(secret))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
@@ -246,9 +281,10 @@ pub enum Scope {
     Shared,
 }
 
-/// Visible filters by name, after `(lower(name), id)`, at most `limit + 1`.
+/// Visible filters by name, after `(name_sort, id)`, at most `limit + 1`.
 pub async fn list(
-    db: &PgPool,
+    conn: &mut PgConnection,
+    secret: &SecretKey,
     caller: Uuid,
     scope: Scope,
     q: Option<&str>,
@@ -259,15 +295,26 @@ pub async fn list(
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(crate::work::issues::like_pattern);
+    // An address typed whole is found through its blind index.
+    let address = q
+        .and_then(|q| pi::search::whole_value(secret, q))
+        .map(|(_, bidx)| bidx);
     let (after_name, after_id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(select!(
+    let mut rows: Vec<Row> = sqlx::query_as(select!(
         "AND ($2 <> 'mine' OR f.owner_id = $1)
          AND ($2 <> 'shared' OR f.owner_id <> $1)
          AND ($2 <> 'starred' OR EXISTS (SELECT 1 FROM saved_filter_stars st
                                           WHERE st.filter_id = f.id AND st.user_id = $1))
-         AND ($3::text IS NULL OR f.name ILIKE $3 OR f.description ILIKE $3)
-         AND ($4::text IS NULL OR (lower(f.name), f.id) > ($4, $5::uuid))
-         ORDER BY lower(f.name), f.id LIMIT $6"
+         AND ($3::text IS NULL OR f.name ILIKE $3 OR f.description ILIKE $3
+              OR ($7::bytea IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM pi_values v
+                     WHERE v.owner_table = 'saved_filters' AND v.owner_id = f.id::text
+                       AND v.owner_column IN ('name', 'description')
+                       AND (v.value_bidx = $7
+                            OR EXISTS (SELECT 1 FROM pi_value_aliases a
+                                        WHERE a.value_id = v.id AND a.alias_bidx = $7)))))
+         AND ($4::text IS NULL OR (f.name_sort, f.id) > ($4, $5::uuid))
+         ORDER BY f.name_sort, f.id LIMIT $6"
     ))
     .bind(caller)
     .bind(match scope {
@@ -280,9 +327,11 @@ pub async fn list(
     .bind(after_name)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .bind(address)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    interpolate(conn, secret, &mut rows).await?;
+    Ok(rows.into_iter().map(|r| r.into_filter(secret)).collect())
 }
 
 /// The keyset cursor of a filter in [`list`] order.
@@ -296,10 +345,8 @@ pub fn validate(oql: &str) -> Result<(), OqlError> {
 }
 
 fn plan_of(oql: &str) -> Result<compile::Plan, OqlError> {
-    let ctx = Ctx {
-        user_id: Uuid::nil(),
-        now: Utc::now(),
-    };
+    // Validation never runs the query: a throwaway key will do.
+    let ctx = Ctx::new(Uuid::nil(), &SecretKey::from_bytes([0; 32]));
     compile::check(oql, &ctx).map(|(plan, _)| plan)
 }
 
@@ -467,7 +514,59 @@ async fn prune_stars(conn: &mut PgConnection, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
-pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> SearchResult<SavedFilter> {
+/// What is stored of a filter: its texts tokenised, and the columns that
+/// stand for the name where the text cannot (see migration 0603).
+struct Stored {
+    name: String,
+    description: String,
+    oql: String,
+    name_bidx: Vec<u8>,
+    name_sort: String,
+}
+
+/// The keyed index of a filter name (case-insensitive), unique per owner.
+pub fn name_index(key: &SecretKey, name: &str) -> Vec<u8> {
+    key.mac("saved_filters.name.bidx.v1", name.to_lowercase().as_bytes())
+        .to_vec()
+}
+
+/// The name, description and query of `f` in the form to store: addresses
+/// tokenised for the filter `id`.
+async fn store(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    id: Uuid,
+    f: &Fields,
+    mode: pi::Mode,
+) -> ApiResult<Stored> {
+    // Not scoped to the project: a filter outlives it (it turns private).
+    let scope = pi::Scope::None;
+    let mut out = Vec::with_capacity(3);
+    for (column, text) in [
+        ("name", &f.name),
+        ("description", &f.description),
+        ("oql", &f.oql),
+    ] {
+        out.push(pi::tokenise(conn, secret, &owner(id, column), scope, mode, text).await?);
+    }
+    let oql = out.pop().unwrap_or_default();
+    let description = out.pop().unwrap_or_default();
+    let name = out.pop().unwrap_or_default();
+    Ok(Stored {
+        name_bidx: name_index(secret, &f.name),
+        name_sort: pi::redact(&f.name).to_lowercase(),
+        name,
+        description,
+        oql,
+    })
+}
+
+pub async fn create(
+    db: &PgPool,
+    secret: &SecretKey,
+    user: &AuthUser,
+    new: NewFilter,
+) -> SearchResult<SavedFilter> {
     let f = check(
         db,
         user,
@@ -483,17 +582,21 @@ pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> SearchResul
     .await?;
     let id = Uuid::now_v7();
     let mut tx = db.begin().await?;
+    let stored = store(&mut tx, secret, id, &f, pi::Mode::New).await?;
     sqlx::query(
-        "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO saved_filters (id, owner_id, name, description, oql, visibility, project_id,
+                                    name_bidx, name_sort)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(user.id)
-    .bind(&f.name)
-    .bind(&f.description)
-    .bind(&f.oql)
+    .bind(&stored.name)
+    .bind(&stored.description)
+    .bind(&stored.oql)
     .bind(f.visibility)
     .bind(f.project_id)
+    .bind(&stored.name_bidx)
+    .bind(&stored.name_sort)
     .execute(&mut *tx)
     .await
     .map_err(name_conflict)?;
@@ -502,21 +605,22 @@ pub async fn create(db: &PgPool, user: &AuthUser, new: NewFilter) -> SearchResul
         user.id,
         "filter.create",
         id,
-        json!({ "name": f.name, "visibility": f.visibility }),
+        json!({ "name": pi::redact(&f.name), "visibility": f.visibility }),
     )
     .await?;
-    let filter = get(&mut *tx, user.id, id).await?;
+    let filter = get(&mut tx, secret, user.id, id).await?;
     tx.commit().await?;
     Ok(filter)
 }
 
 pub async fn update(
     db: &PgPool,
+    secret: &SecretKey,
     user: &AuthUser,
     id: Uuid,
     patch: FilterPatch,
 ) -> SearchResult<SavedFilter> {
-    let current = get(db, user.id, id).await?;
+    let current = get(&mut *db.acquire().await?, secret, user.id, id).await?;
     if !current.is_owner {
         return Err(ApiError::forbidden("only the filter's owner can change it").into());
     }
@@ -540,17 +644,26 @@ pub async fn update(
     )
     .await?;
     let mut tx = db.begin().await?;
+    // The filter row first, as a delete takes it: then its values.
+    sqlx::query("SELECT 1 FROM saved_filters WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("filter"))?;
+    let stored = store(&mut tx, secret, id, &f, pi::Mode::Replace).await?;
     sqlx::query(
         "UPDATE saved_filters SET name = $2, description = $3, oql = $4, visibility = $5,
-                project_id = $6, updated_at = now()
+                project_id = $6, name_bidx = $7, name_sort = $8, updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
-    .bind(&f.name)
-    .bind(&f.description)
-    .bind(&f.oql)
+    .bind(&stored.name)
+    .bind(&stored.description)
+    .bind(&stored.oql)
     .bind(f.visibility)
     .bind(f.project_id)
+    .bind(&stored.name_bidx)
+    .bind(&stored.name_sort)
     .execute(&mut *tx)
     .await
     .map_err(name_conflict)?;
@@ -560,18 +673,18 @@ pub async fn update(
         user.id,
         "filter.update",
         id,
-        json!({ "name": f.name, "visibility": f.visibility }),
+        json!({ "name": pi::redact(&f.name), "visibility": f.visibility }),
     )
     .await?;
-    let filter = get(&mut *tx, user.id, id).await?;
+    let filter = get(&mut tx, secret, user.id, id).await?;
     tx.commit().await?;
     Ok(filter)
 }
 
 /// Delete: the owner, a system administrator, or an admin of the project
 /// the filter is shared with.
-pub async fn delete(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<()> {
-    let filter = get(db, user.id, id).await?;
+pub async fn delete(db: &PgPool, secret: &SecretKey, user: &AuthUser, id: Uuid) -> ApiResult<()> {
+    let filter = get(&mut *db.acquire().await?, secret, user.id, id).await?;
     if !filter.can_delete {
         return Err(ApiError::forbidden(
             "only the filter's owner or an admin of its project can delete it",
@@ -587,7 +700,7 @@ pub async fn delete(db: &PgPool, user: &AuthUser, id: Uuid) -> ApiResult<()> {
         user.id,
         "filter.delete",
         id,
-        json!({ "name": filter.name }),
+        json!({ "name": pi::redact(&filter.name) }),
     )
     .await?;
     tx.commit().await?;
@@ -608,11 +721,12 @@ pub async fn record_run(db: &PgPool, id: Uuid) -> ApiResult<()> {
 /// Star (or unstar) a visible filter for the caller. Idempotent.
 pub async fn set_star(
     db: &PgPool,
+    secret: &SecretKey,
     user: &AuthUser,
     id: Uuid,
     starred: bool,
 ) -> ApiResult<SavedFilter> {
-    get(db, user.id, id).await?;
+    get(&mut *db.acquire().await?, secret, user.id, id).await?;
     if starred {
         sqlx::query(
             "INSERT INTO saved_filter_stars (user_id, filter_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -628,5 +742,5 @@ pub async fn set_star(
             .execute(db)
             .await?;
     }
-    get(db, user.id, id).await
+    get(&mut *db.acquire().await?, secret, user.id, id).await
 }

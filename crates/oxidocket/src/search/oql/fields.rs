@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The OQL field and function tables: the single source of truth for the
 //! compiler (allow-listed SQL), error hints, autocomplete and the docs.
 //!
@@ -154,7 +156,7 @@ pub static BUILTIN: &[Field] = &[
             alias: "a",
         },
         nullable: true,
-        sort: &[part("a.display_name", SortType::Text, true)],
+        sort: &[part("an.rank", SortType::Int, true)],
     },
     Field {
         name: "reporter",
@@ -165,7 +167,7 @@ pub static BUILTIN: &[Field] = &[
             alias: "r",
         },
         nullable: true,
-        sort: &[part("r.display_name", SortType::Text, true)],
+        sort: &[part("rn.rank", SortType::Int, true)],
     },
     Field {
         name: "watcher",
@@ -217,7 +219,13 @@ pub static BUILTIN: &[Field] = &[
             columns: &["i.summary"],
         },
         nullable: false,
-        sort: &[part("i.summary", SortType::Text, false)],
+        // Ordered by the text with each address redacted: a sort key (and so a
+        // page cursor) never holds a reference (`crate::pi`).
+        sort: &[part(
+            "regexp_replace(i.summary, '\u{E000}[\u{E010}-\u{E01F}]{32}\u{E001}', '[email]', 'g')",
+            SortType::Text,
+            false,
+        )],
     },
     Field {
         name: "description",

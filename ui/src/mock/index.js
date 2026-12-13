@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Dev-only mock of the wave-1 API contracts (CONTRACTS.md), so the UI can be
 // built and demoed before the identity, SSO and work APIs land. Loaded only
 // when `import.meta.env.DEV && VITE_MOCK === '1'` (see main.js).
@@ -45,7 +47,7 @@ function scenario() {
 const routes = [
   // ---- auth
   {
-    method: 'GET', path: '/auth/providers', tag: 'auth', op: 'listAuthProviders', summary: 'Sign-in methods offered on the login screen. Public.', public: true, response: 'AuthProvider[]',
+    method: 'GET', path: '/auth/providers', tag: 'auth', op: 'listAuthProviders', summary: 'Sign-on methods offered on the sign-on screen. Public.', public: true, response: 'AuthProvider[]',
     handler: ({ mode, fallback }) => {
       if (mode === 'no-sso') throw notFound();
       // With a real identity server, only local sign-in actually works.
@@ -59,11 +61,11 @@ const routes = [
     },
   },
   {
-    method: 'POST', path: '/auth/login', tag: 'auth', op: 'login', summary: 'Sign in with a username or email and password. Rate limited.', public: true, body: 'LoginRequest', response: 'LoginResponse',
+    method: 'POST', path: '/auth/login', tag: 'auth', op: 'login', summary: 'Sign on with a username or email and password. Rate limited.', public: true, body: 'LoginRequest', response: 'LoginResponse',
     handler: ({ db, body }) => passwordLogin(db, body),
   },
   {
-    method: 'POST', path: '/auth/ldap/{id}/login', tag: 'auth', op: 'ldapLogin', summary: 'Sign in against an LDAP directory.', public: true, body: 'LoginRequest', response: 'LoginResponse',
+    method: 'POST', path: '/auth/ldap/{id}/login', tag: 'auth', op: 'ldapLogin', summary: 'Sign on against an LDAP directory.', public: true, body: 'LoginRequest', response: 'LoginResponse',
     handler: ({ db, body }) => passwordLogin(db, body),
   },
   {
@@ -74,13 +76,13 @@ const routes = [
   },
   // ---- me
   {
-    method: 'GET', path: '/auth/session', tag: 'auth', op: 'getSession', summary: 'Whether this browser is signed in, and as whom. Public.', public: true,
+    method: 'GET', path: '/auth/session', tag: 'auth', op: 'getSession', summary: 'Whether this browser is signed on, and as whom. Public.', public: true,
     handler: ({ db }) => {
       const user = db.users.find((u) => u.id === db.currentUser);
       return user ? { signed_in: true, me: me(db, user) } : { signed_in: false };
     },
   },
-  { method: 'GET', path: '/me', tag: 'me', op: 'getMe', summary: 'The signed-in user and their preferences.', response: 'Me', handler: ({ db, user }) => me(db, user) },
+  { method: 'GET', path: '/me', tag: 'me', op: 'getMe', summary: 'The signed-on user and their preferences.', response: 'Me', handler: ({ db, user }) => me(db, user) },
   {
     method: 'PATCH', path: '/me', tag: 'me', op: 'updateMe', summary: 'Update your display name, email or avatar.', body: 'UpdateMe', response: 'Me',
     handler: ({ db, user, body }) => {
@@ -119,7 +121,7 @@ const routes = [
     method: 'POST', path: '/me/tokens', tag: 'tokens', op: 'createToken', summary: 'Create a personal access token. The plaintext token is returned once.', body: 'NewApiToken', response: 'CreatedApiToken', status: 201,
     handler: ({ db, user, body }) => {
       const errors = {};
-      if (!body.name?.trim()) errors.name = ['Give the token a name so you can recognise it later.'];
+      if (!body.name?.trim()) errors.name = ['Give the token a name so you can recognize it later.'];
       if (!Array.isArray(body.scopes) || !body.scopes.length || body.scopes.some((s) => !['read', 'write', 'admin'].includes(s))) errors.scopes = ['Choose at least one scope.'];
       if (body.scopes?.includes('admin') && !user.is_admin) errors.scopes = ['Only administrators can create admin tokens.'];
       if (Object.keys(errors).length) throw invalid(errors);
@@ -144,7 +146,7 @@ const routes = [
     },
   },
   // Provisional: not yet in CONTRACTS.md (proposed to the identity team).
-  { method: 'GET', path: '/me/sessions', tag: 'me', op: 'listSessions', summary: 'Your active sign-in sessions (provisional contract).', response: 'Session[]', handler: ({ db, user }) => db.sessions.filter((s) => s.user_id === user.id).map(stripOwner) },
+  { method: 'GET', path: '/me/sessions', tag: 'me', op: 'listSessions', summary: 'Your active sign-on sessions (provisional contract).', response: 'Session[]', handler: ({ db, user }) => db.sessions.filter((s) => s.user_id === user.id).map(stripOwner) },
   {
     method: 'DELETE', path: '/me/sessions/{id}', tag: 'me', op: 'revokeSession', summary: 'Sign out one of your sessions (provisional contract).', status: 204,
     handler: ({ db, user, params }) => {
@@ -186,7 +188,7 @@ const routes = [
 function passwordLogin(db, body) {
   if (db.failedLogins >= 5) {
     db.failedLogins = 0;
-    throw new Problem(429, 'Too Many Requests', 'Too many sign-in attempts. Wait a minute and try again.');
+    throw new Problem(429, 'Too Many Requests', 'Too many sign-on attempts. Wait a minute and try again.');
   }
   const name = (body?.username ?? '').toLowerCase();
   const user = db.users.find((u) => u.username === name || u.email === name);
@@ -226,7 +228,7 @@ function openapi(base, fallback = false) {
       ...(r.body ? { requestBody: { required: true, content: { 'application/json': { schema: schemaFor(r.body) } } } } : {}),
       responses: {
         [r.status ?? 200]: r.response ? { description: reasonPhrase(r.status ?? 200), content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: reasonPhrase(r.status ?? 200) },
-        ...(r.public ? {} : { 401: { description: 'Not signed in', content: { 'application/json': { schema: ref('Problem') } } } }),
+        ...(r.public ? {} : { 401: { description: 'Not signed on', content: { 'application/json': { schema: ref('Problem') } } } }),
       },
       ...(r.public ? { security: [{}] } : {}),
     };
@@ -319,7 +321,7 @@ export async function installMock({ fallback = false } = {}) {
     }
 
     const user = fallback ? (hit.r.public ? null : await realUser()) : db.users.find((u) => u.id === db.currentUser);
-    if (!hit.r.public && !user) return json(401, { title: 'Unauthorized', status: 401, detail: 'Sign in to continue.' });
+    if (!hit.r.public && !user) return json(401, { title: 'Unauthorized', status: 401, detail: 'Sign on to continue.' });
     const m = hit.regex.exec(path);
     const params = Object.fromEntries(hit.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
     let body;
@@ -341,6 +343,6 @@ export async function installMock({ fallback = false } = {}) {
   console.info(
     fallback
       ? `[mock] Fallback mode: the real server handles ${real.ops.length} operations; missing ones are simulated (scenario: ${mode}).`
-      : `[mock] OxiDocket mock API active (scenario: ${mode}). Sign in as ada / oxidocket.`,
+      : `[mock] OxiDocket mock API active (scenario: ${mode}). Sign on as ada / oxidocket.`,
   );
 }

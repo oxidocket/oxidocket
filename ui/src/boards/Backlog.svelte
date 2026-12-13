@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Sprint planning: the open sprints, then the backlog. Drag issues (or
   // use the keyboard: Space, arrows, Space) into a sprint, between sprints

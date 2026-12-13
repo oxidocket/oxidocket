@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Board reports. One row of filters scopes every chart below it: the time
   // zone the days are counted in, and (scrum) the sprint and the unit, or

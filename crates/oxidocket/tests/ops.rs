@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Operational endpoints: Prometheus metrics (served on a separate listener)
 //! and the container healthcheck probe.
 

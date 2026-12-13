@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Administration API (`/admin/*`, administrators only) plus the public
 //! `GET /instance` branding endpoint.
 //!
@@ -13,6 +15,7 @@
 mod audit;
 mod audit_text;
 mod jobs;
+mod pi;
 mod sessions;
 mod settings;
 mod system;
@@ -42,7 +45,7 @@ fn admin_entry<'a>(
 }
 
 /// OpenAPI modifier: every write operation can answer 503 in maintenance
-/// mode (see `admin::maintenance`), except the exempt sign-in flows.
+/// mode (see `admin::maintenance`), except the exempt sign-on flows.
 pub struct MaintenanceResponses;
 
 impl utoipa::Modify for MaintenanceResponses {
@@ -96,4 +99,5 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(jobs::router())
         .merge(system::router())
         .merge(sessions::router())
+        .merge(pi::router())
 }

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Search and filters for the issue list. Every change goes into the URL
   // (see lib/issueFilters.js), so a filtered view can be shared or bookmarked.

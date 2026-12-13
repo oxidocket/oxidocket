@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Foundation behaviour: probes, errors, auth extractor, CSRF, jobs, events, OpenAPI.
 
 mod common;

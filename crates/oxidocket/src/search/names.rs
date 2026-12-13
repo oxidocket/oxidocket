@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Warnings for names that match nothing: a project, status or issue type
 //! named in a query that none of the caller's projects has (a typo, or a
 //! status renamed since a filter was saved). The query is still valid and

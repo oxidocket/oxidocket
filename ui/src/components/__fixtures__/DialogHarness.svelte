@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Test harness for Dialog.svelte (see Dialog.svelte.test.js): a single-field
   // dialog without a <form>, or a destructive confirmation.

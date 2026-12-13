@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Accessibility helpers for client-side navigation and dialogs.
 
 const FIELD = 'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"]';

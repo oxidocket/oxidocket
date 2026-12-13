@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // WAI-ARIA tabs with roving tabindex and automatic activation. The active
   // panel is rendered by the `panel` snippet. An animated indicator slides

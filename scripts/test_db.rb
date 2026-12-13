@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+# SPDX-License-Identifier: MPL-2.0
 # frozen_string_literal: true
 
 # A private PostgreSQL for tests, one per checkout. sqlx names each per-test

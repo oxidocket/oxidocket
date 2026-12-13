@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Button from '../../components/Button.svelte';
   import Input from '../../components/Input.svelte';
@@ -11,7 +13,7 @@
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused } from '../../state/instance.svelte.js';
 
-  const SOURCE = { local: 'Password sign-in', ldap: 'Directory (LDAP)', oidc: 'Single sign-on (OIDC)', saml: 'Single sign-on (SAML)' };
+  const SOURCE = { local: 'Password sign-on', ldap: 'Directory (LDAP)', oidc: 'Single sign-on (OIDC)', saml: 'Single sign-on (SAML)' };
 
   const initial = () => ({ display_name: session.user?.display_name ?? '', email: session.user?.email ?? '', avatar_url: session.user?.avatar_url ?? '' });
   let form = $state(initial());
@@ -77,7 +79,7 @@
         bind:value={form.email}
         error={errors.email}
         autocomplete="email"
-        hint={managed ? 'Managed by your sign-in provider.' : 'You can sign in with it instead of your username. OxiDocket doesn’t send email.'}
+        hint={managed ? 'Managed by your sign-on provider.' : 'You can sign on with it instead of your username. OxiDocket doesn’t send email.'}
         readonly={managed}
       />
       <Input label="Avatar image URL" type="url" bind:value={form.avatar_url} error={errors.avatar_url} optional placeholder="https://…" hint="Leave empty to use your initials." class="span" />

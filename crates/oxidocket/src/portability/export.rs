@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Export: stream a consistent snapshot of some projects (or the instance)
 //! into a `.tar.zst` stored in the chunk table, in bounded memory.
 //!
@@ -34,8 +36,11 @@ use super::{
 use crate::{
     admin::settings::Settings,
     agile::import::{self as agile_import, AgileData},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pi,
     state::AppState,
+    users,
 };
 
 /// The export job's payload (ids and flags only: it is shown to the requester).
@@ -54,12 +59,12 @@ pub struct ExportJob {
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
-    username: String,
-    display_name: String,
-    email: Option<String>,
-    avatar_url: Option<String>,
+    username_ct: Vec<u8>,
+    display_name_ct: Vec<u8>,
+    email_ct: Option<Vec<u8>>,
+    avatar_url_ct: Option<Vec<u8>>,
     auth_source: String,
-    external_id: Option<String>,
+    external_id_ct: Option<Vec<u8>>,
     is_admin: bool,
     is_active: bool,
     preferences: Value,
@@ -70,16 +75,39 @@ struct UserRow {
 }
 
 impl UserRow {
-    fn into_record(self, req: &ExportJob) -> UserRecord {
+    /// The archive carries the address in plaintext (users own their data; the
+    /// archive is not the database), so it is decrypted here, only when asked for.
+    fn into_record(self, req: &ExportJob, key: &SecretKey) -> ApiResult<UserRecord> {
         let instance = req.scope == ScopeKind::Instance;
-        UserRecord {
+        let names = users::reveal_names(
+            key,
+            &users::name::SealedNames {
+                id: self.id,
+                username_ct: Some(self.username_ct.clone()),
+                display_name_ct: Some(self.display_name_ct.clone()),
+                avatar_url_ct: self.avatar_url_ct.clone(),
+            },
+        )?;
+        let email = match &self.email_ct {
+            Some(ct) if req.include_emails => Some(users::reveal_email(key, self.id, ct)?),
+            _ => None,
+        };
+        let external_id = match &self.external_id_ct {
+            Some(ct) if instance => {
+                Some(crate::users::external::open(key, self.id, ct).map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!("user {}: stored external id: {e}", self.id))
+                })?)
+            }
+            _ => None,
+        };
+        Ok(UserRecord {
             id: self.id,
-            username: self.username,
-            display_name: self.display_name,
-            email: self.email.filter(|_| req.include_emails),
-            avatar_url: self.avatar_url,
+            username: names.username,
+            display_name: names.display_name,
+            email,
+            avatar_url: names.avatar_url,
             auth_source: instance.then_some(self.auth_source),
-            external_id: self.external_id.filter(|_| instance),
+            external_id,
             account: instance.then(|| AccountRecord {
                 is_admin: self.is_admin,
                 is_active: self.is_active,
@@ -89,7 +117,7 @@ impl UserRow {
                 last_login_at: self.last_login_at,
                 password_hash: self.password_hash.filter(|_| req.include_password_hashes),
             }),
-        }
+        })
     }
 }
 
@@ -161,6 +189,7 @@ impl Sink {
 /// The output side of a pass: the sink and (pass 2) the chunk writer.
 struct Out<'a> {
     write: Option<&'a mut PgConnection>,
+    key: &'a SecretKey,
     archive_id: Uuid,
     seq: i32,
     sink: Option<Sink>,
@@ -192,7 +221,7 @@ impl Out<'_> {
     async fn store(&mut self, chunks: Vec<Vec<u8>>) -> ApiResult<()> {
         if let Some(conn) = self.write.as_deref_mut() {
             for c in chunks {
-                store::put_chunk(conn, self.archive_id, self.seq, &c).await?;
+                store::put_chunk(conn, self.key, self.archive_id, self.seq, &c).await?;
                 self.seq += 1;
             }
         }
@@ -219,6 +248,21 @@ where
     T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
     R: Serialize + Weight + Send + 'static,
 {
+    rows_try(read, sql, bind, out, |row| Ok(map(row))).await
+}
+
+/// [`rows`] for a mapping that can fail (decrypting a column).
+async fn rows_try<T, R>(
+    read: &mut PgConnection,
+    sql: String,
+    bind: Option<&[Uuid]>,
+    out: &mut Out<'_>,
+    map: impl Fn(T) -> ApiResult<R>,
+) -> ApiResult<()>
+where
+    T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
+    R: Serialize + Weight + Send + 'static,
+{
     let mut query = sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(sql));
     if let Some(ids) = bind {
         query = query.bind(ids.to_vec());
@@ -226,7 +270,7 @@ where
     let mut stream = query.fetch(&mut *read);
     let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
     while let Some(row) = stream.try_next().await? {
-        let row = map(row);
+        let row = map(row)?;
         bytes += row.weight();
         batch.push(row);
         if batch.len() >= BATCH || bytes >= BATCH_BYTES {
@@ -239,9 +283,50 @@ where
     out.flush(batch).await
 }
 
+/// A record read together with the personal values its texts point at (see
+/// `crate::pi`): the archive carries the texts as written, and a snapshot
+/// export cannot query while it streams, so each row brings its values.
+#[derive(sqlx::FromRow)]
+struct Tokenised<T> {
+    #[sqlx(flatten)]
+    rec: T,
+    pi: Value,
+    pi_owner: String,
+}
+
+impl<T> Tokenised<T> {
+    /// `columns` and `fill` name the texts of the record: `fill` pushes each
+    /// into the batch with `owner(column)`.
+    fn open(
+        mut self,
+        key: &SecretKey,
+        table: &'static str,
+        fill: impl for<'a> FnOnce(&'a mut T, &mut pi::Batch<'a>, &dyn Fn(&'static str) -> pi::Owner),
+    ) -> T {
+        let known = pi::Known::from_json(key, &self.pi);
+        let mut batch = pi::Batch::new();
+        let owner_id = self.pi_owner.clone();
+        fill(&mut self.rec, &mut batch, &|column| {
+            pi::Owner::new(table, &owner_id, column)
+        });
+        batch.apply(&known);
+        self.rec
+    }
+}
+
+/// `SELECT` columns for [`Tokenised`]: the values of row `id` of `table`.
+/// `columns` are its tokenised text columns.
+fn tokens(table: &str, id: &str, columns: &[&str]) -> String {
+    format!(
+        "{}, ({id})::text AS pi_owner",
+        pi::Known::select_sql(table, id, columns)
+    )
+}
+
 /// What to export, fixed at the start of the snapshot.
 struct Plan<'a> {
     req: &'a ExportJob,
+    key: &'a SecretKey,
     projects: Vec<Uuid>,
     users: Vec<Uuid>,
     /// Boards and sprints of the exported projects (read once, in the
@@ -261,11 +346,11 @@ async fn entity(
     let ids = Some(p.projects.as_slice());
     match e {
         Entity::Users => {
-            let sql = "SELECT id, username, display_name, email, avatar_url, auth_source, external_id, is_admin,
+            let sql = "SELECT id, username_ct, display_name_ct, email_ct, avatar_url_ct, auth_source, external_id_ct, is_admin,
                         is_active, preferences, created_at, updated_at, last_login_at, password_hash
                    FROM users WHERE id = ANY($1) ORDER BY id";
-            rows(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
-                r.into_record(p.req)
+            rows_try(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
+                r.into_record(p.req, p.key)
             })
             .await
         }
@@ -296,11 +381,18 @@ async fn entity(
         }
         Entity::Settings | Entity::Providers | Entity::NotificationSettings => Ok(()),
         Entity::Projects => {
-            let sql =
+            let sql = format!(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
-                              transitions_restricted, issue_seq, created_by, created_at, updated_at
-                         FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"";
-            rows(read, sql.to_owned(), ids, out, |r: ProjectRecord| r).await
+                        transitions_restricted, issue_seq, created_by, created_at, updated_at, {}
+                   FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"",
+                tokens("projects", "projects.id", &["description"])
+            );
+            rows(read, sql, ids, out, |r: Tokenised<ProjectRecord>| {
+                r.open(p.key, "projects", |rec, batch, owner| {
+                    batch.text(owner("description"), &mut rec.description);
+                })
+            })
+            .await
         }
         Entity::Members => {
             let sql = "SELECT project_id, user_id, role, added_at FROM project_members
@@ -323,19 +415,33 @@ async fn entity(
             rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
         }
         Entity::Issues => {
-            let sql =
+            let sql = format!(
                 "SELECT id, project_id, number, type_id, status_id, summary, description, priority,
-                              assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
-                              created_at, updated_at, resolved_at
-                         FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number";
-            rows(read, sql.to_owned(), ids, out, |r: IssueRecord| r).await
+                        assignee_id, reporter_id, labels, due_date, estimate, parent_id, rank,
+                        created_at, updated_at, resolved_at, {}
+                   FROM issues WHERE project_id = ANY($1) ORDER BY project_id, number",
+                tokens("issues", "issues.id", &["summary", "description"])
+            );
+            rows(read, sql, ids, out, |r: Tokenised<IssueRecord>| {
+                r.open(p.key, "issues", |rec, batch, owner| {
+                    batch.text(owner("summary"), &mut rec.summary);
+                    batch.text(owner("description"), &mut rec.description);
+                })
+            })
+            .await
         }
         Entity::Comments => {
             let sql = format!(
-                "SELECT id, issue_id, author_id, body, created_at, updated_at FROM comments
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id"
+                "SELECT id, issue_id, author_id, body, created_at, updated_at, {} FROM comments
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, created_at, id",
+                tokens("comments", "comments.id", &["body"])
             );
-            rows(read, sql, ids, out, |r: CommentRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<CommentRecord>| {
+                r.open(p.key, "comments", |rec, batch, owner| {
+                    batch.text(owner("body"), &mut rec.body);
+                })
+            })
+            .await
         }
         Entity::Links => {
             // Both ends must be exported; the rest are counted as dropped.
@@ -354,11 +460,25 @@ async fn entity(
         }
         Entity::History => {
             // Insertion order breaks ties; imports re-insert in file order.
-            let sql = format!(
-                "SELECT issue_id, actor_id, at, field, old_value, new_value FROM issue_history
-                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id"
+            let sql =
+                format!(
+                "SELECT issue_id, actor_id, at, field, old_value, new_value, {} FROM issue_history
+                  WHERE issue_id IN ({ISSUES_OF}) ORDER BY issue_id, at, id",
+                tokens("issue_history", "issue_history.id", &["old_value", "new_value"])
             );
-            rows(read, sql, ids, out, |r: HistoryRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<HistoryRecord>| {
+                r.open(p.key, "issue_history", |rec, batch, owner| {
+                    for (column, value) in [
+                        ("old_value", &mut rec.old_value),
+                        ("new_value", &mut rec.new_value),
+                    ] {
+                        if let Some(value) = value {
+                            batch.json(&owner(column), value);
+                        }
+                    }
+                })
+            })
+            .await
         }
         Entity::Boards => cached(out, &p.agile.boards).await,
         Entity::BoardColumns => cached(out, &p.agile.columns).await,
@@ -367,11 +487,19 @@ async fn entity(
         Entity::SprintIssues => cached(out, &p.agile.sprint_issues).await,
         Entity::SavedFilters => {
             let sql = format!(
-                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at
+                "SELECT id, owner_id, name, description, oql, visibility, project_id, created_at, updated_at, {}
                    FROM saved_filters WHERE {} ORDER BY id",
+                tokens("saved_filters", "saved_filters.id", &["name", "description", "oql"]),
                 filters_where(instance)
             );
-            rows(read, sql, ids, out, |r: SavedFilterRecord| r).await
+            rows(read, sql, ids, out, |r: Tokenised<SavedFilterRecord>| {
+                r.open(p.key, "saved_filters", |rec, batch, owner| {
+                    batch.text(owner("name"), &mut rec.name);
+                    batch.text(owner("description"), &mut rec.description);
+                    batch.text(owner("oql"), &mut rec.oql);
+                })
+            })
+            .await
         }
         Entity::FilterStars => {
             let sql = format!(
@@ -463,7 +591,7 @@ pub async fn run(
     .await?;
     let mut agile = AgileData::default();
     for id in &project_ids {
-        let one = agile_import::export_project(&mut read, *id).await?;
+        let one = agile_import::export_project(&mut read, &state.config.secret_key, *id).await?;
         agile.boards.extend(one.boards);
         agile.columns.extend(one.columns);
         agile.board_ranks.extend(one.board_ranks);
@@ -472,6 +600,7 @@ pub async fn run(
     }
     let plan = Plan {
         req,
+        key: &state.config.secret_key,
         projects: project_ids.clone(),
         users,
         agile,
@@ -488,6 +617,7 @@ pub async fn run(
         .enumerate()
     {
         let mut out = Out {
+            key: &state.config.secret_key,
             write: None,
             archive_id,
             seq: 0,
@@ -556,6 +686,7 @@ pub async fn run(
             .begin(e.file(), entries[e.file()].clone())
             .map_err(io_err)?;
         let mut out = Out {
+            key: &state.config.secret_key,
             write: Some(&mut write),
             archive_id,
             seq,
@@ -574,6 +705,7 @@ pub async fn run(
     super::close_job_connection(read_conn).await;
     let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
     let mut out = Out {
+        key: &state.config.secret_key,
         write: Some(&mut write),
         archive_id,
         seq,

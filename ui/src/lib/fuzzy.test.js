@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { score, rank, highlight, filterList } from './fuzzy.js';
 
@@ -60,6 +62,11 @@ describe('rank', () => {
     const r = rank('pat', items, (i) => i.title, (i) => i.keywords);
     expect(r[0].item.title).toBe('Create API token');
     expect(r[0].indices).toEqual([]);
+  });
+
+  it('matches a hyphenated query on keyword words, as the keywords are split', () => {
+    const r = rank('sign-in', [{ title: 'Go to admin sign-on', keywords: 'sign in sso' }], (i) => i.title, (i) => i.keywords);
+    expect(r.map((x) => x.item.title)).toEqual(['Go to admin sign-on']);
   });
 
   it('preserves input order for an empty query', () => {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Searches are rate limited per user (429 with Retry-After). Rather than
 // showing an error, wait as asked and try again, quietly, a few times.
 

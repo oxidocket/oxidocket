@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Quick search (GET /search?q=) as command-palette sections.
 import { quoteIfNeeded } from './tokens.js';
 

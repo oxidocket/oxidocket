@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Local authentication: login, logout and optional self-registration, plus
 //! the pieces every login flow shares (SSO included): [`ClientInfo`],
 //! [`require_csrf`], the Postgres-backed [`limiter`] and [`finish_login`].
@@ -34,7 +36,7 @@ use crate::{
     auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
-    users::{self, MAX_EMAIL, MAX_PASSWORD, NewUser, User},
+    users::{self, MAX_EMAIL, MAX_PASSWORD, NewUser, User, email},
 };
 
 const MAX_USER_AGENT: usize = 512;
@@ -49,6 +51,24 @@ pub struct ClientInfo {
 }
 
 impl ClientInfo {
+    /// `data` with the address and user agent sealed into it (they identify a
+    /// person; see [`audit::seal_fields`]) for an audit entry.
+    #[must_use]
+    pub fn sealed_into(
+        &self,
+        key: &crate::crypto::SecretKey,
+        data: serde_json::Value,
+    ) -> serde_json::Value {
+        audit::seal_fields(
+            key,
+            data,
+            &[
+                ("ip", self.ip.as_deref()),
+                ("user_agent", self.user_agent.as_deref()),
+            ],
+        )
+    }
+
     fn from_parts(parts: &Parts, trusted_hops: usize) -> Self {
         let peer = parts
             .extensions
@@ -119,7 +139,7 @@ pub struct LoginResponse {
 
 /// Start a browser session for an authenticated user and audit the login.
 /// Every SSO flow (LDAP, OIDC, SAML) and signup ends here; a local password
-/// sign-in uses [`finish_login_checked`]. Any existing session cookie on the
+/// sign-on uses [`finish_login_checked`]. Any existing session cookie on the
 /// request is revoked first (session rotation).
 pub async fn finish_login(
     state: &AppState,
@@ -134,10 +154,10 @@ pub async fn finish_login(
         .ok_or(ApiError::Unauthenticated)
 }
 
-/// [`finish_login`] for a local password sign-in that verified
+/// [`finish_login`] for a local password sign-on that verified
 /// `verified_hash`. The session is created in one transaction with a
 /// row lock on the user that re-checks the hash is still current and the
-/// account active, so a sign-in with an old password that was already in
+/// account active, so a sign-on with an old password that was already in
 /// flight when an administrator reset it (or deactivated the account) gets
 /// no session: `Ok(None)`, to be answered with the usual 401. The session
 /// carries the one-shot proof marker of that hash (see `POST /me/password`).
@@ -213,12 +233,15 @@ async fn start_session(
             target_type: "user",
             target_id: user_id.to_string(),
             project_id: None,
-            data: json!({ "method": method, "provider_id": provider_id, "ip": client.ip }),
+            data: client.sealed_into(
+                &state.config.secret_key,
+                json!({ "method": method, "provider_id": provider_id }),
+            ),
         },
     )
     .await?;
     tx.commit().await?;
-    let mut user = users::get(&state.db, user_id).await?;
+    let mut user = users::get(&state.db, &state.config.secret_key, user_id).await?;
     if provider_id.is_some() {
         user.must_change_password = Some(false);
     }
@@ -262,7 +285,7 @@ struct Credentials {
     is_active: bool,
 }
 
-/// Sign in with a username (or email) and password. Sets the session cookie.
+/// Sign on with a username (or email) and password. Sets the session cookie.
 ///
 /// Requires `X-Requested-With: oxidocket`. Wrong usernames and wrong
 /// passwords get the same 401. Repeated failures are slowed down and then
@@ -272,9 +295,9 @@ struct Credentials {
     security(()),
     request_body = LoginRequest,
     responses(
-        (status = 200, body = LoginResponse, description = "Signed in; `oxidocket_session` cookie set"),
+        (status = 200, body = LoginResponse, description = "Signed on; `oxidocket_session` cookie set"),
         (status = 401, body = Problem, description = "Invalid username or password"),
-        (status = 403, body = Problem, description = "Missing CSRF header, or local login is disabled"),
+        (status = 403, body = Problem, description = "Missing CSRF header, or local sign-on is disabled"),
         (status = 429, body = Problem, description = "Too many failed attempts"),
     )
 )]
@@ -290,11 +313,12 @@ async fn login(
     // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
     if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
         return Err(ApiError::forbidden(
-            "username and password login is disabled; use single sign-on",
+            "username and password sign-on is disabled; use single sign-on",
         ));
     }
-    // An email signs in under any spelling of its domain (stored in ASCII form).
-    let identifier = users::canonical_email(req.username.trim()).to_lowercase();
+    // An email signs in under any spelling (case, domain in Unicode or ASCII
+    // form): `email::normalize` is the one folding used everywhere.
+    let identifier = email::normalize(&req.username);
     if identifier.is_empty()
         || identifier.len() > MAX_EMAIL
         || req.password.len() > MAX_PASSWORD
@@ -304,23 +328,27 @@ async fn login(
         return Ok(invalid_credentials());
     }
 
-    // Usernames cannot contain '@', so the identifier's shape picks the column.
-    let sql = if identifier.contains('@') {
-        "SELECT id, password_hash, is_active FROM users WHERE lower(email) = $1"
+    // Usernames cannot contain '@', so the identifier's shape picks the
+    // column. Emails are found through their blind index.
+    let found: Option<Credentials> = if identifier.contains('@') {
+        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE email_bidx = $1")
+            .bind(email::blind_index(&state.config.secret_key, &identifier).as_slice())
+            .fetch_optional(&state.db)
+            .await?
     } else {
-        "SELECT id, password_hash, is_active FROM users WHERE lower(username) = $1"
+        sqlx::query_as("SELECT id, password_hash, is_active FROM users WHERE username_bidx = $1")
+            .bind(users::name::username_index(&state.config.secret_key, &identifier).as_slice())
+            .fetch_optional(&state.db)
+            .await?
     };
-    let found: Option<Credentials> = sqlx::query_as(sql)
-        .bind(&identifier)
-        .fetch_optional(&state.db)
-        .await?;
     // Username and email of one account share a bucket.
     let key = found.as_ref().map_or_else(
-        || limiter::name_key(&identifier),
+        || limiter::name_key(&state.config.secret_key, &identifier),
         |c| limiter::account_key(c.id),
     );
     let Some(attempt) = limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Login,
         &key,
@@ -328,7 +356,7 @@ async fn login(
     )
     .await?
     else {
-        tracing::warn!(ip = ?client.ip, "login rate limit hit");
+        tracing::warn!("login rate limit hit");
         return Ok(limiter::too_many_attempts(&state.config.login_limits));
     };
 
@@ -354,7 +382,7 @@ async fn login(
                 target_type: "user",
                 target_id: found.map_or_else(|| "unknown".to_owned(), |c| c.id.to_string()),
                 project_id: None,
-                data: json!({ "ip": client.ip, "reason": reason }),
+                data: client.sealed_into(&state.config.secret_key, json!({ "reason": reason })),
             },
         )
         .await?;
@@ -391,16 +419,16 @@ async fn logout(
 ) -> ApiResult<(CookieJar, StatusCode)> {
     require_csrf(&headers)?;
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
-        if let Some(user) = session::lookup(&state.db, cookie.value()).await? {
+        if let Some(user_id) = session::lookup_user_id(&state.db, cookie.value()).await? {
             audit::record(
                 &state.db,
                 audit::Entry {
-                    actor_id: Some(user.id),
+                    actor_id: Some(user_id),
                     action: "auth.logout",
                     target_type: "user",
-                    target_id: user.id.to_string(),
+                    target_id: user_id.to_string(),
                     project_id: None,
-                    data: json!({ "ip": client.ip }),
+                    data: client.sealed_into(&state.config.secret_key, json!({})),
                 },
             )
             .await?;
@@ -462,7 +490,7 @@ pub struct SignupRequest {
     pub display_name: Option<String>,
 }
 
-/// Create an account and sign in. Only when `OXIDOCKET_ALLOW_SIGNUP` is on.
+/// Create an account and sign on. Only when `OXIDOCKET_ALLOW_SIGNUP` is on.
 ///
 /// Requires `X-Requested-With: oxidocket`. Rate limited per client IP.
 #[utoipa::path(
@@ -470,7 +498,7 @@ pub struct SignupRequest {
     security(()),
     request_body = SignupRequest,
     responses(
-        (status = 201, body = LoginResponse, description = "Account created and signed in"),
+        (status = 201, body = LoginResponse, description = "Account created and signed on"),
         (status = 403, body = Problem, description = "Signup disabled or missing CSRF header"),
         (status = 422, body = Problem, description = "Validation failed"),
         (status = 429, body = Problem, description = "Too many signups from this address"),
@@ -499,9 +527,10 @@ async fn signup(
     )?;
     if limiter::admit(
         &state.db,
+        &state.config.secret_key,
         &state.config.login_limits,
         limiter::Kind::Signup,
-        &limiter::name_key(&username),
+        &limiter::name_key(&state.config.secret_key, &username),
         client.ip.as_deref(),
     )
     .await?
@@ -519,8 +548,9 @@ async fn signup(
         is_admin: false,
         must_change_password: false,
     }
-    .insert(&mut *tx)
+    .insert(&mut *tx, &state.config.secret_key)
     .await?;
+    users::directory::announce_users(&mut *tx, &[user.id]).await?;
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -529,11 +559,12 @@ async fn signup(
             target_type: "user",
             target_id: user.id.to_string(),
             project_id: None,
-            data: json!({ "username": user.username, "ip": client.ip }),
+            data: client.sealed_into(&state.config.secret_key, json!({})),
         },
     )
     .await?;
     tx.commit().await?;
+    state.directory.changed_users(&[user.id]);
     let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }

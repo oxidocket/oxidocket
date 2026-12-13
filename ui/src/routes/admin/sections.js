@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The admin console's sections: sub-navigation, breadcrumbs and palette
 // commands all read this list. `optional` sections appear only when the
 // server offers their API (feature-detected from the OpenAPI document).
@@ -8,9 +10,9 @@ export const ADMIN_SECTIONS = [
   { id: 'users', label: 'Users', icon: 'people', keywords: 'accounts people members admins' },
   { id: 'audit', label: 'Audit log', icon: 'history', keywords: 'events history compliance export' },
   { id: 'jobs', label: 'Jobs', icon: 'queue', keywords: 'background queue workers retry' },
-  { id: 'sessions', label: 'Sessions', icon: 'laptop', keywords: 'signed in devices revoke' },
+  { id: 'sessions', label: 'Sessions', icon: 'laptop', keywords: 'signed on signed in devices revoke' },
   { id: 'data', label: 'Import & export', icon: 'download', keywords: 'import export backup restore archive jira migrate data portability' },
-  { id: 'auth', label: 'Sign-in', icon: 'chain', keywords: 'sign in sso single sign-on oidc saml ldap identity provider providers password login authentication', optional: '/api/v1/admin/auth-providers' },
+  { id: 'auth', label: 'Sign-on', icon: 'chain', keywords: 'sign on sign-on sign in sso single sign-on oidc saml ldap identity provider providers password login authentication', optional: '/api/v1/admin/auth-providers' },
 ];
 
 /** @returns {typeof ADMIN_SECTIONS[number] | undefined} */

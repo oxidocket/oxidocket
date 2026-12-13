@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Portability, round 2: precise dry runs, explained and permanent failures,
 //! safe user matching, multi-project exports, id remapping on copies,
 //! privilege review, trailing data, and Jira edge cases.
@@ -28,6 +30,15 @@ fn findings<'a>(plan: &'a Value, list: &str) -> Vec<&'a Value> {
 fn member<'a>(files: &'a mut [(String, Vec<u8>)], name: &str) -> &'a mut Vec<u8> {
     &mut files.iter_mut().find(|(n, _)| n == name).unwrap().1
 }
+
+// (email_ct, auth_source, external_id_ct, is_active, password_hash)
+type Placeholder = (
+    Option<Vec<u8>>,
+    String,
+    Option<Vec<u8>>,
+    bool,
+    Option<String>,
+);
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_dry_run_reports_field_problems_with_their_location(pool: PgPool) {
@@ -195,13 +206,8 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
     let ldap = b.user("oxi_member").await;
-    sqlx::query(
-        "UPDATE users SET auth_source = 'ldap', external_id = 'cn=x', email = NULL WHERE id = $1",
-    )
-    .bind(ldap.id)
-    .execute(b.db())
-    .await
-    .unwrap();
+    b.set_external_id(ldap.id, "ldap", "cn=x").await;
+    b.set_email(ldap.id, None).await;
     let plan = upload(&b, &importer, "/api/v1/projects/import", bytes)
         .await
         .json
@@ -222,7 +228,7 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
         review["message"]
             .as_str()
             .unwrap()
-            .contains("signs in via ldap"),
+            .contains("signs on via ldap"),
         "{review}"
     );
 
@@ -241,8 +247,9 @@ async fn usernames_never_match_across_auth_sources(pool: PgPool) {
     apply_import(&b, &importer, id, options).await;
 
     // Placeholders carry names only: no email, sign-in identity or password.
-    let (email, source, external, active, password): (Option<String>, String, Option<String>, bool, Option<String>) =
-        sqlx::query_as("SELECT email, auth_source, external_id, is_active, password_hash FROM users WHERE username = 'oxi_admin'")
+    let (email, source, external, active, password): Placeholder =
+        sqlx::query_as("SELECT email_ct, auth_source, external_id_ct, is_active, password_hash FROM users WHERE username_bidx = $1")
+            .bind(oxidocket::users::name::username_index(&b.state.config.secret_key, "oxi_admin").as_slice())
             .fetch_one(b.db())
             .await
             .unwrap();

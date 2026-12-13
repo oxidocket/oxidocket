@@ -1,6 +1,6 @@
 # OxiDocket Query Language (OQL)
 
-OQL finds issues. It looks like JQL:
+OQL finds issues. It looks like JQL, the Jira Query Language:
 
 ```
 project = OXI AND status != Done AND assignee = me() ORDER BY priority DESC, created
@@ -15,14 +15,29 @@ The web UI and API clients use the same endpoints (all under `/api/v1`):
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query; returns `{items, next_cursor, warnings, total}` with issues in the list shape of `GET /projects/{key}/issues`. `warnings` lists parts of the query that may not do what you meant (e.g. an ignored `*`). `total` (first page only) is `{count, exact}`: exact up to 10,000, otherwise `{count: 10000, exact: false}` ("10,000+"); null if counting took too long. Only issues you can see are counted. |
-| `GET /search/issues?oql=&limit=&cursor=&include=` | The same, for clients that can only `GET` (e.g. read-only tokens). |
+| `POST /search/issues` `{oql, limit, cursor, include}` | Run a query. Returns `{items, next_cursor, warnings, total}`. |
+| `GET /search/issues?oql=&limit=&cursor=&include=` | The same, for clients that can only `GET` (for example, read-only tokens). |
 | `GET /search/validate?oql=` | `{valid, error: {message, position, length, hint}}` without running the query. |
 | `GET /search/suggest?oql=&cursor_pos=` | Autocomplete for the token at the cursor. |
 | `GET /search?q=` | Quick search (command palette): issues and projects. |
 | `/filters` | Saved filters; see below. |
-| `GET /search/facets?by=status&oql=` | `{items: [{name, category, color, count}], total}`: matches per status, most first (statuses with the same name and category in different projects count together). Only issues you can see count. |
-| `GET /search/recent?limit=`, `POST /search/recent` `{issue}` | Issues you viewed recently (most recent first, up to 20 kept per user, only those you can still see); the issue screens record a view as you open one. Recording an issue you cannot see is a 404. |
+| `GET /search/facets?by=status&oql=` | Matches per status. Returns `{items: [{name, category, color, count}], total}`. |
+| `GET /search/recent?limit=`, `POST /search/recent` `{issue}` | Issues you viewed recently. |
+
+`items` holds issues in the list shape of `GET /projects/{key}/issues`.
+`warnings` lists parts of the query that may not do what you meant (for
+example, an ignored `*`). `total` is on the first page only. It is
+`{count, exact}`: exact up to 10,000, otherwise `{count: 10000, exact: false}`
+("10,000+"). It is null if counting took too long. Only issues you can see
+are counted.
+
+Facets list the statuses with the most matches first. Statuses with the same
+name and category in different projects count together. Only issues you can
+see count.
+
+Recent issues are listed most recent first. Up to 20 are kept per user, and
+only those you can still see are returned. The issue screens record a view
+when you open an issue. Recording an issue you cannot see is a 404.
 
 `include` accepts `description` (left out of results by default). `limit` is
 1 to 200 (default 50). Pass a page's `next_cursor` to get the next page of the
@@ -76,9 +91,9 @@ unassigned issues, exactly like `NOT assignee = alice`.
 |---|---|---|
 | `project` | key or name | `= != IN ~` |
 | `key` (`issue`, `id`) | `OXI-12`; `>`/`<` compare numbers within a project | `= != IN > >= < <=` |
-| `status` | status name, e.g. `"In Progress"` | `= != IN ~` |
+| `status` | status name, for example `"In Progress"` | `= != IN ~` |
 | `category` (`statusCategory`) | `todo`, `in_progress` (or `"in progress"`), `done` | `= != IN` |
-| `type` (`issuetype`) | issue type name, e.g. `Bug` | `= != IN ~` |
+| `type` (`issuetype`) | issue type name, for example `Bug` | `= != IN ~` |
 | `priority` | `lowest` `low` `medium` `high` `highest` | `= != IN > >= < <=` |
 | `assignee` | username, display name, id or `me()`; `~` matches part of a name | `= != IN ~ IS EMPTY` |
 | `reporter` (`creator`) | same as assignee | `= != IN ~ IS EMPTY` |
@@ -99,8 +114,14 @@ unassigned issues, exactly like `NOT assignee = alice`.
 Text search (`text`, `summary`, `description`, and quoted text on its own)
 finds issues containing **every** word, anywhere, ignoring case:
 `text ~ "login timeout"` matches "Timeout on the login page". `%` and `_` are
-ordinary characters. A trailing `*` (`summary ~ log*`, a JQL habit) is
+ordinary characters. A trailing `*` (`summary ~ log*`, common in JQL) is
 ignored, since `~` already matches anywhere; validation reports a warning.
+
+An **email address** in a search (`text ~ "ada@example.com"`, `comment ~`, quick
+search, the `q` of an issue list) is found whole, in any case, wherever an
+issue's summary, description or comment mentions it. A fragment of an address
+(`ada@exam`, `example.com`) finds nothing: addresses are stored sealed, so only
+the exact address can be looked up. Other words around it still match as above.
 
 Matching ignores case (as the database's locale defines upper and lower
 case) but not accents: `cafe` does not find "café", and `ß` does not match
@@ -181,9 +202,9 @@ issue id, so paging is stable.
 Warnings have the same shape. Besides things like an ignored `*`, a query
 that names a project, status or issue type that none of **your** projects
 has gets a warning at that name ("no status named `Reveiw` in the projects
-you can see, so this never matches it"): the query is valid and runs, but
-that condition cannot match, which would otherwise look like an honest "no
-results" (a typo, or a status renamed since a filter was saved). Names are
+you can see, so this never matches it"). The query is valid and runs, but
+that condition can never match. Without the warning, a typo or a renamed
+status would look like a normal empty result. Names are
 compared only with projects you can see, so a name used only in a project
 hidden from you reads exactly like one that does not exist. `/search/validate`
 and the first page of `/search/issues` report them.
@@ -208,44 +229,61 @@ A query has at most 4000 characters, 32 levels of nesting (parentheses,
 `NOT`, function calls), 100 conditions, 200 values per list and 5 sort keys.
 
 **Cost.** Each condition has a cost, roughly the milliseconds it takes on
-50,000 issues: each word of a text search costs 12 in summaries, 36 in
-descriptions (so 48 for `text`) and 26 in comments, and further words of the
-same search a quarter of that; `label ~` 50; user, watcher and parent
-matches 2; `~` on names 2; anything else 1. A query may cost at most 250; more
-is a 422 "too expensive". The most expensive accepted query runs in about a
+50,000 issues:
+
+| Condition | Cost |
+|---|---|
+| one word of a text search in summaries | 12 |
+| one word of a text search in descriptions | 36 |
+| one word of `text` (summary and description) | 48 |
+| one word of a text search in comments | 26 |
+| `label ~` | 50 |
+| user, watcher and parent matches | 2 |
+| `~` on names | 2 |
+| anything else | 1 |
+
+Each further word in the same search costs a quarter of the first word. A
+query may cost at most 250; more is a 422 "too expensive". The most expensive accepted query runs in about a
 third of a second on 50,000 issues.
 
 The cost does not depend on other conditions: `project = X AND ...` makes a
 query return fewer issues, but the text of every visible issue is still
 matched, so it costs the same. Use fewer `~` conditions instead.
 
-**Time.** Search statements are cancelled after 2 seconds (422, "took too
+**Time.** Search statements are canceled after 2 seconds (422, "took too
 long"); operators can change this with `OXIDOCKET_SEARCH_TIMEOUT_MS`.
 
 **Concurrency** (all per server pod; with N pods behind a load balancer,
 multiply by N):
 * Each user may run 2 full searches (issue search, filter runs) and,
   separately, 2 interactive lookups (quick search, autocomplete) at once
-  (`OXIDOCKET_SEARCH_CONCURRENCY`), so a UI running both never collides.
+  (`OXIDOCKET_SEARCH_CONCURRENCY`), so a UI that runs both is never blocked.
 * At most half of the database connection pool (at least 2;
-  `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY`) runs searches at once, so logins
+  `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY`) runs searches at once, so sign-ons
   and every other request always find a connection.
 * A request waits briefly for a slot, then gets `429` with `Retry-After: 1`.
 * A slot is held until the query has finished, even if the client
   disconnects first.
 
+The settings and their ranges are in the
+[configuration reference](operations.md#configuration-reference).
+
 ## Confidentiality
 
 A search only ever returns issues from projects you can see, and errors
-never depend on what exists. Timing is designed not to reveal what hidden
-projects contain either: for anyone who cannot see every project, searches
-run without the trigram and label indexes (whose cost depends on all
-issues' content) and with plans that do not depend on the searched values,
-and every content condition (text, labels, comments, names) is evaluated
-only for issues of projects you can see: hidden issues are skipped by
-project before any of their content is looked at. Their statements are prepared separately from
-those of people who see everything, so a plan cached for an administrator
-is never reused for them. Measured on 50,000 issues (200 interleaved runs each, right after an
+never depend on what exists. Timing is also designed not to reveal what
+hidden projects contain. For anyone who cannot see every project:
+
+* Searches run without the trigram and label indexes, because their cost
+  depends on the content of all issues.
+* Query plans do not depend on the searched values.
+* Content conditions (text, labels, comments, names) are evaluated only for
+  issues in projects you can see. Hidden issues are skipped by project before
+  their content is read.
+* Statements are prepared separately from those of people who see
+  everything, so a plan cached for an administrator is never reused.
+
+Measured on 50,000 issues (200 interleaved runs each, right after an
 administrator ran the same searches), searching for a word, comment word or
 label that occurs 5000 times in a hidden project and one that occurs nowhere
 give overlapping timing distributions (the middle halves overlap, and the
@@ -253,15 +291,18 @@ medians differ by less than 0.3 ms) for `text ~`, `summary ~`, `comment ~`,
 `label =` and quick search; `label ~` and autocomplete (40 runs each) show
 the same within 0.3 ms.
 
-What remains observable is coarse: the number of issues in hidden projects,
-and of rows related to them (such as sprint memberships), affects how long
-some searches take (those rows are visited and skipped by project), as with
-any shared database; their content (text, labels, names, which sprint an
-issue is in) does not. Contributed fields such as `sprint` get the same
-guards: the search generates their SQL (see `oql::ext`). People who can see every project (administrators, members of
-every project) get index-accelerated text search; for everyone else,
-text searches over many issues are somewhat slower (tens of milliseconds
-at 50,000 issues).
+One thing can still be observed: size. The number of issues in hidden
+projects, and of rows related to them (such as sprint memberships), affects
+how long some searches take, as with any shared database. Those rows are
+visited and then skipped by project. Their content (text, labels, names,
+which sprint an issue is in) does not affect timing.
+
+Fields added by other modules, such as `sprint`, get the same guards: the
+search generates their SQL (see `oql::ext`).
+
+People who can see every project (administrators, members of every project)
+get index-accelerated text search. For everyone else, text searches over
+many issues are somewhat slower (tens of milliseconds at 50,000 issues).
 
 ## Autocomplete
 
@@ -289,8 +330,8 @@ and type names, labels in use, project keys, issue keys, and active users.
 
 `GET /search?q=...&limit=10` returns `{query, issues, projects}`, each best
 first. Each issue hit has `matched` (`key`, `summary` or `description`) and a
-`score`. Candidates are gathered in tiers, so a strong match is never crowded
-out by many weak ones:
+`score`. Candidates are gathered in tiers, so a strong match is never hidden
+by many weak ones:
 
 1. an issue key (`OXI-12`) or number (`12`) matches exactly and ranks first
    (a key is looked up, not searched as text);
@@ -300,8 +341,8 @@ out by many weak ones:
 3. summaries or descriptions containing every word, among the 5,000 most
    recently updated issues.
 
-Quick search is for jumping to things; OQL (`text ~ "..."`) searches every
-description.
+Use quick search to open an issue or project fast. OQL (`text ~ "..."`)
+searches every description.
 
 ## Saved filters
 
@@ -309,12 +350,12 @@ description.
 |---|---|
 | `GET /filters?scope=all\|mine\|starred\|shared&q=` | filters you can see, by name |
 | `POST /filters` `{name, description, oql, visibility, project}` | save one (the OQL must be valid) |
-| `GET /filters/{id}`, `PATCH /filters/{id}`, `DELETE /filters/{id}` | read; change (owner); delete (owner, system administrators, and admins of the project it is shared with) |
+| `GET /filters/{id}`, `PATCH /filters/{id}`, `DELETE /filters/{id}` | read; change (owner); delete (owner, instance administrators, and project administrators of the project it is shared with) |
 | `PUT /filters/{id}/star`, `DELETE /filters/{id}/star` | star / unstar (favourites, per user) |
 | `GET /filters/{id}/issues?limit=&cursor=&include=` | run it, as you |
 
 `visibility` is `private` (default; only you), `project` (everyone who can see
-`project`, a key or id) or `public` (every signed-in user). A filter shares a
+the project named in the `project` field, which is a key or id) or `public` (every signed-on user). A filter shares a
 query, never issues: running it applies the runner's access, and `me()` is the
 runner.
 
@@ -336,27 +377,30 @@ and `can_delete`, whether you may delete it.
 ## Boards
 
 An agile board may be scoped by OQL (`filter_oql`). The board then shows the
-issues of its project that match, evaluated for whoever looks at it: their
-access, `me()` is them, and the same cost budget, timeout and limits as a
-search (in its own allowance per user and its own share of the server's
-search capacity, so boards never make searches wait, nor the reverse). OQL never reaches beyond the board's project. A board scope
+issues of its project that match. The query runs as the person who views the
+board: with their access, and `me()` means them. The cost budget, timeout and
+limits are the same as for a search. Boards have their own allowance per user
+and their own share of the server's search capacity, so boards and searches
+never make each other wait. OQL never reaches beyond the board's project. A board scope
 holds at most 10,000 issues, the first in project rank order; the view then
 says `truncated: true`. OQL is checked when a board is saved: invalid or too
 expensive OQL is a 422 on `filter_oql` with `oql_error`.
 
-Hard WIP limits count the board's cards for everyone alike: the board's OQL
-is evaluated for no particular viewer, on the board's project. Every change to
-an issue of a project with such a board (any field, on create, update, bulk
-update, board moves, status replacement and sprint changes) is judged on the
-issue exactly as written, inside the change's transaction: if it would
-overfill a column the change is refused (409) and nothing is saved.
+Hard WIP limits count the board's cards the same way for everyone. The
+board's OQL is evaluated without a viewer, on the board's project. Every
+change to an issue of a project with such a board is checked (any field, on
+create, update, bulk update, board moves, status replacement and sprint
+changes). The check runs inside the change's transaction, on the issue as it
+will be saved. If the change would put a column over its limit, it is
+refused (409) and nothing is saved.
 
 Because that check runs on every change while the project is locked, a board
 with hard limits only accepts OQL that:
 
 * does not depend on who looks (no `me()`, `currentUser()`);
 * does not use fields whose values live outside the issue: `comment`,
-  `watcher`, `sprint`, and any contributed field backed by another table.
+  `watcher`, `sprint`, and any field added by another module that is backed
+  by another table.
   Adding a comment, a watcher or a sprint does not change the issue, so no
   check would see the issue enter the board;
 * costs at most a quarter of the search budget (62); each check may take at
@@ -365,7 +409,7 @@ with hard limits only accepts OQL that:
 Otherwise saving is refused (422 when setting the OQL, 409 when making a
 column hard). Soft limits accept any valid OQL. If a filter cannot be
 checked in time, changes are refused with a 409 of type
-`wip_check_unavailable` naming the board; a project admin should simplify
+`wip_check_unavailable` naming the board; a project administrator should simplify
 its filter.
 
 Two limits of hard WIP on OQL boards:
@@ -373,7 +417,7 @@ Two limits of hard WIP on OQL boards:
 * Configuration changes are not checked. Renaming a status, a type or a
   user, or moving a status to another category, can change which issues an
   OQL filter matches (`status = Review`, `category = done`) and so overfill a
-  column without any refusal; the column then shows `over`. These are admin
+  column without any refusal; the column then shows `over`. These are administrator
   actions, like the board configuration itself.
 * Every change to an issue in a project with a hard-limited OQL board is
   checked, whatever field it touches (any field may affect the match), so

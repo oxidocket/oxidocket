@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Issue type levels (the hierarchy: a parent is one level above), in words.
 // Each names its usual type as an example, except for that type itself.
 

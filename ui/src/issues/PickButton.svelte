@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // A field value that opens a Picker when activated: the sidebar fields,
   // the create dialog and the bulk bar use it. `show()` opens it from a

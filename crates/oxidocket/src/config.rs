@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Runtime configuration, read from `OXIDOCKET_*` environment variables.
 //!
 //! Twelve-factor style: everything a container needs is an env var, with safe
@@ -29,10 +31,12 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
-    /// `OXIDOCKET_SECRET_KEY`: 32 random bytes, base64-encoded (`openssl rand
-    /// -base64 32`). Encrypts stored secrets such as SSO bind passwords and
-    /// client secrets. Required before secrets can be saved or used.
-    pub secret_key: Option<crate::sso::secrets::SecretKey>,
+    /// `OXIDOCKET_SECRET_KEY` (required): 32 random bytes, base64-encoded
+    /// (`openssl rand -base64 32`). Encrypts personal data (email addresses)
+    /// and stored secrets (SSO bind passwords, client secrets) before they
+    /// reach the database, and keys the blind indexes used to look them up.
+    /// Losing it makes that data unreadable: back it up with the database.
+    pub secret_key: crate::crypto::SecretKey,
     /// `OXIDOCKET_FORCE_LOCAL_LOGIN=1`: emergency override that re-enables
     /// username/password login even if an administrator disabled it.
     pub force_local_login: bool,
@@ -171,6 +175,25 @@ impl Config {
         }))
     }
 
+    /// Interpret `OXIDOCKET_SECRET_KEY`. The key is mandatory: without it the
+    /// server could neither read nor write personal data, so it refuses to
+    /// start instead of limping along unencrypted.
+    pub fn secret_key_from(value: Option<&str>) -> Result<crate::crypto::SecretKey, ConfigError> {
+        let v = value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                ConfigError(
+            "OXIDOCKET_SECRET_KEY is required: it encrypts email addresses and stored secrets. \
+             Generate one with `openssl rand -base64 32`, keep it with your database backups, \
+             and set it for every pod"
+                .into(),
+        )
+            })?;
+        v.parse()
+            .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))
+    }
+
     pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
         match value.map(str::trim) {
             None | Some("off" | "false" | "disabled") => Ok(None),
@@ -202,10 +225,7 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
-            secret_key: var("OXIDOCKET_SECRET_KEY")
-                .map(|v| v.parse())
-                .transpose()
-                .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))?,
+            secret_key: Self::secret_key_from(var("OXIDOCKET_SECRET_KEY").as_deref())?,
             force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
@@ -234,7 +254,7 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
-            secret_key: Some(crate::sso::secrets::SecretKey::from_bytes([7; 32])),
+            secret_key: crate::crypto::SecretKey::from_bytes([7; 32]),
             force_local_login: false,
             allow_signup: false,
             trusted_proxy_hops: 0,
@@ -248,5 +268,26 @@ impl Config {
     /// Cookies get the `Secure` flag whenever we are served over HTTPS.
     pub fn secure_cookies(&self) -> bool {
         self.public_url.starts_with("https://")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_secret_key_is_mandatory_and_validated() {
+        let missing = Config::secret_key_from(None).unwrap_err().to_string();
+        assert!(
+            missing.contains("OXIDOCKET_SECRET_KEY is required"),
+            "{missing}"
+        );
+        assert!(missing.contains("openssl rand -base64 32"), "{missing}");
+        assert!(Config::secret_key_from(Some("   ")).is_err());
+        assert!(Config::secret_key_from(Some("not base64!")).is_err());
+        let short = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 16]);
+        assert!(Config::secret_key_from(Some(&short)).is_err());
+        let ok = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 32]);
+        assert!(Config::secret_key_from(Some(&ok)).is_ok());
     }
 }

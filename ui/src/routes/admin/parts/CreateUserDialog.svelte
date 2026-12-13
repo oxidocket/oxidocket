@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Create an account. Leave the password to the server and it generates a
   // strong one, shown here once.
@@ -85,10 +87,10 @@
   }
 </script>
 
-<Dialog bind:open title={created ? `Password for ${created.user.display_name || created.user.username}` : 'Create user'} description={created ? undefined : 'They can change their name, email and password after signing in.'} dismissible={!created}>
+<Dialog bind:open title={created ? `Password for ${created.user.display_name || created.user.username}` : 'Create user'} description={created ? undefined : 'They can change their name, email and password after signing on.'} dismissible={!created}>
   {#if created}
-    <SecretReveal secret={created.password} bind:copied note="This is the only time the password is shown. Send it to them over a channel you trust. {created.user.must_change_password ? 'They’ll choose their own when they first sign in.' : 'They can change it after signing in.'}" />
-    <p class="muted signin">They sign in as <strong class="mono">{created.user.username}</strong>.</p>
+    <SecretReveal secret={created.password} bind:copied note="This is the only time the password is shown. Send it to them over a channel you trust. {created.user.must_change_password ? 'They’ll choose their own when they first sign on.' : 'They can change it after signing on.'}" />
+    <p class="muted signin">They sign on as <strong class="mono">{created.user.username}</strong>.</p>
   {:else}
     <form id="create-user" class="form" onsubmit={submit} {@attach submitOnModEnter} novalidate>
       <Input label="Username" bind:value={username} error={errors.username} autocomplete="off" autocapitalize="none" spellcheck="false" maxlength={64} required autofocus hint="Letters, digits, dots, dashes and underscores." />
@@ -107,7 +109,7 @@
         {:else}
           <p class="muted hint">A strong password is generated and shown to you once.</p>
         {/if}
-        <label class="check"><input type="checkbox" bind:checked={requireChange} /> <span>Ask them to choose a new password when they first sign in</span></label>
+        <label class="check"><input type="checkbox" bind:checked={requireChange} /> <span>Ask them to choose a new password when they first sign on</span></label>
       </fieldset>
       <label class="check"><input type="checkbox" bind:checked={isAdmin} /> <span><strong>Administrator</strong> <span class="muted">Can manage users and server settings.</span></span></label>
     </form>

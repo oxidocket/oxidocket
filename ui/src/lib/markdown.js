@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Safe Markdown rendering. The server stores issue descriptions and comments
 // as raw Markdown (docs/ARCHITECTURE.md), so they are untrusted input.
 // Three layers:

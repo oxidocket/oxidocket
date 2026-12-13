@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Sprints. Members create and edit future sprints and manage sprint scope;
 //! starting and completing (and editing started sprints) needs the board's
 //! `sprint_manager_role` (default `member`); deleting needs a project admin.
@@ -40,7 +42,15 @@ pub(super) async fn sprint_access(
     let board_id = sprints::board_of(&state.db, ident)
         .await?
         .ok_or_else(not_found)?;
-    let b = match boards::access(&state.db, user, &board_id.to_string(), min).await {
+    let b = match boards::access(
+        &state.db,
+        &state.config.secret_key,
+        user,
+        &board_id.to_string(),
+        min,
+    )
+    .await
+    {
         Err(ApiError::NotFound(_)) => return Err(not_found()),
         other => other?,
     };
@@ -49,7 +59,10 @@ pub(super) async fn sprint_access(
     }
     let mut conn = state.db.acquire().await?;
     let id = Uuid::try_parse(ident).map_err(|_| not_found())?;
-    Ok((sprints::get(&mut conn, id).await?, b))
+    Ok((
+        sprints::get(&mut conn, &state.config.secret_key, id).await?,
+        b,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -71,9 +84,16 @@ async fn list_sprints(
     Path(id): Path<String>,
     QueryParams(q): QueryParams<SprintQuery>,
 ) -> ApiResult<Json<Vec<Sprint>>> {
-    let b = boards::access(&state.db, &user, &id, ProjectRole::Viewer).await?;
+    let b = boards::access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Viewer,
+    )
+    .await?;
     let mut conn = state.db.acquire().await?;
-    let mut list = sprints::list(&mut conn, b.board.id).await?;
+    let mut list = sprints::list(&mut conn, &state.config.secret_key, b.board.id).await?;
     if let Some(s) = q.state {
         list.retain(|x| x.state == s);
     }
@@ -93,9 +113,24 @@ async fn create_sprint(
     Path(id): Path<String>,
     JsonBody(body): JsonBody<NewSprint>,
 ) -> ApiResult<(StatusCode, Json<Sprint>)> {
-    let b = boards::active_access(&state.db, &user, &id, ProjectRole::Member).await?;
+    let b = boards::active_access(
+        &state.db,
+        &state.config.secret_key,
+        &user,
+        &id,
+        ProjectRole::Member,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
-    let sprint = sprints::create(&mut tx, &state.events, user.id, &b.board, body).await?;
+    let sprint = sprints::create(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        &b.board,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(sprint)))
 }
@@ -135,7 +170,15 @@ async fn update_sprint(
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
     let actor = (user.id, b.project.role);
-    let sprint = sprints::update(&mut tx, &state.events, actor, s.id, body).await?;
+    let sprint = sprints::update(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        actor,
+        s.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -153,7 +196,14 @@ async fn delete_sprint(
 ) -> ApiResult<StatusCode> {
     let (s, _) = sprint_access(&state, &user, &id, ProjectRole::Admin, true).await?;
     let mut tx = state.db.begin().await?;
-    sprints::delete(&mut tx, &state.events, user.id, s.id).await?;
+    sprints::delete(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        s.id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -176,7 +226,17 @@ async fn start_sprint(
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
     let actor = (user.id, b.project.role);
-    let sprint = sprints::start(&mut tx, &state.events, actor, b.board.id, s.id, body).await?;
+    let sprint = sprints::start(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        &state.config.secret_key,
+        actor,
+        b.board.id,
+        s.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -199,7 +259,16 @@ async fn complete_sprint(
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
     let mut tx = state.db.begin().await?;
     let actor = (user.id, b.project.role);
-    let sprint = sprints::complete(&mut tx, &state.events, actor, b.board.id, s.id, body).await?;
+    let sprint = sprints::complete(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        actor,
+        b.board.id,
+        s.id,
+        body,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }
@@ -235,7 +304,7 @@ async fn add_sprint_issues(
     JsonBody(body): JsonBody<SprintIssues>,
 ) -> ApiResult<Json<Sprint>> {
     let (s, b) = sprint_access(&state, &user, &id, ProjectRole::Member, true).await?;
-    let (oql_ids, _) = filter::oql_ids(&state.db, user.id, &b.board).await?;
+    let (oql_ids, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
     let mut tx = state.db.begin().await?;
     let target = AddTarget {
         board_id: b.board.id,
@@ -245,7 +314,9 @@ async fn add_sprint_issues(
     };
     let sprint = sprints::add_issues_at(
         &mut tx,
+        &state.config.secret_key,
         &state.events,
+        &state.config.secret_key,
         user.id,
         target,
         &body.issues,
@@ -281,7 +352,15 @@ async fn remove_sprint_issues(
     let mut tx = state.db.begin().await?;
     crate::work::lock_project(&mut tx, s.project_id).await?;
     let ids = sprints::resolve_issues(&mut tx, s.project_id, &body.issues).await?;
-    let sprint = sprints::remove_issues(&mut tx, &state.events, user.id, s.id, &ids).await?;
+    let sprint = sprints::remove_issues(
+        &mut tx,
+        &state.config.secret_key,
+        &state.events,
+        user.id,
+        s.id,
+        &ids,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(sprint))
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Admin API helpers shared by the console screens and palette commands.
 import { api, BASE } from '../../../lib/api.js';
 import { loadOpenApi } from '../../../lib/openapiDoc.js';

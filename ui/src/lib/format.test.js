@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 import { describe, expect, it } from 'vitest';
 import { describeAgent, formatCount, formatPoints, hueFor, initials, isSafeUrl, relativeTime, safeColor } from './format.js';
 

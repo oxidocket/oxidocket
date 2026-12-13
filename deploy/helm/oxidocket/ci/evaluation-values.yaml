@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # CI scenario: everything bundled, for a quick evaluation (not production).
 replicaCount: 1
 postgresql:

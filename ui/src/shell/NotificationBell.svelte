@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // The bell in the top bar: unread count (live), opens the inbox.
   import Icon from '../components/Icon.svelte';

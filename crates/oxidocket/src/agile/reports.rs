@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Reports, derived from `issue_history`: sprint burndown/burnup, velocity,
 //! cumulative flow and cycle/lead time. Every report returns chart-ready
 //! series. An imported copy reports correctly once its history ids are
@@ -28,6 +30,7 @@ use super::{
 };
 use crate::{
     error::{ApiError, ApiResult},
+    users::directory::People,
     work::statuses::StatusCategory,
 };
 
@@ -408,7 +411,7 @@ pub struct Velocity {
 /// their snapshots (replayed from history when a snapshot is missing, e.g.
 /// for imported sprints).
 pub async fn velocity(conn: &mut PgConnection, board: &Board, n: u32) -> ApiResult<Velocity> {
-    let mut closed: Vec<Sprint> = sprints::list(conn, board.id)
+    let mut closed: Vec<Sprint> = sprints::list_stored(conn, board.id)
         .await?
         .into_iter()
         .filter(|s| s.state == SprintState::Closed)
@@ -573,13 +576,14 @@ fn column_flows(board: &Board, series: &[FlowSeries], days: usize) -> Vec<Column
 /// name, else the first current status of the same category.
 pub async fn cfd(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<Cfd> {
     let (from, to) = range.resolve(30, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
+    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;
@@ -769,13 +773,14 @@ fn finished(i: &IssueTimes) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>)> {
 
 pub async fn cycle_time(
     db: &PgPool,
+    people: People<'_>,
     user_id: Uuid,
     board: &Board,
     range: &Range,
     tz: Tz,
 ) -> ApiResult<CycleTime> {
     let (from, to) = range.resolve(90, tz)?;
-    let (oql, _) = super::filter::oql_ids(db, user_id, board).await?;
+    let (oql, _) = super::filter::oql_ids(db, people, user_id, board).await?;
     let mut conn = db.acquire().await?;
     let ids = board_issue_ids(&mut conn, board, oql).await?;
     let issues = load(&mut conn, &ids).await?;

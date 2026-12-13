@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Data portability: export, import (dry run and apply), Jira import, and the
 //! acceptance test that matters: export -> import into a fresh database ->
 //! export again gives identical archives.
@@ -102,10 +104,9 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     seed_project(&a, "OPS").await;
     // Instance-wide data: an SSO user, a provider (with a secret that must not
     // travel) and customised settings.
-    sqlx::query("UPDATE users SET auth_source = 'ldap', external_id = 'cn=ops_member,dc=example' WHERE username = 'ops_member'")
-        .execute(a.db())
-        .await
-        .unwrap();
+    let ops_member: uuid::Uuid = a.id_of("ops_member").await;
+    a.set_external_id(ops_member, "ldap", "cn=ops_member,dc=example")
+        .await;
     sqlx::query(
         r#"INSERT INTO auth_providers (id, kind, name, enabled, position, config, secrets, secret_names)
          VALUES ($1, 'oidc', 'Corp SSO', true, 1, '{"issuer_url": "https://id.example", "client_id": "oxi"}', '\x00', '{client_secret}')"#,
@@ -126,8 +127,9 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
     sqlx::query(
         "INSERT INTO notification_settings (user_id, mentioned, assigned, commented, updated, resolved, updated_at)
          SELECT id, false, true, true, false, true, '2026-01-02T03:04:05.123456Z' FROM users
-          WHERE username IN ('ops_member', 'root')",
+          WHERE id = ANY($1)",
     )
+    .bind(vec![ops_member, root_a.id])
     .execute(a.db())
     .await
     .unwrap();
@@ -205,12 +207,19 @@ async fn instance_round_trip_into_a_fresh_instance_is_identical(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(instance_name.as_deref(), Some("Acme Docket"));
-    let muted: Vec<(String, bool, bool)> = sqlx::query_as(
-        "SELECT u.username, s.mentioned, s.updated FROM notification_settings s JOIN users u ON u.id = s.user_id ORDER BY 1",
-    )
-    .fetch_all(b.db())
-    .await
-    .unwrap();
+    let rows: Vec<(Uuid, bool, bool)> =
+        sqlx::query_as("SELECT user_id, mentioned, updated FROM notification_settings")
+            .fetch_all(b.db())
+            .await
+            .unwrap();
+    let mut muted: Vec<(String, bool, bool)> = Vec::new();
+    for (id, mentioned, updated) in rows {
+        let user = oxidocket::users::get(b.db(), &b.state.config.secret_key, id)
+            .await
+            .unwrap();
+        muted.push((user.username, mentioned, updated));
+    }
+    muted.sort();
     assert_eq!(
         muted,
         [
@@ -1073,11 +1082,7 @@ async fn imports_a_jira_project_from_its_json_export(pool: PgPool) {
     let app = TestApp::new(pool);
     let root = app.admin("root").await;
     let bob = app.user("bobby").await;
-    sqlx::query("UPDATE users SET email = 'bob@corp.example' WHERE id = $1")
-        .bind(bob.id)
-        .execute(app.db())
-        .await
-        .unwrap();
+    app.set_email(bob.id, Some("bob@corp.example")).await;
 
     // Multipart upload, as a browser form would send it.
     let mut body = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"search.json\"\r\nContent-Type: application/json\r\n\r\n".to_vec();

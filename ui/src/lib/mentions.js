@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // @mentions in Markdown. They are stored as plain text ("@ada") so the
 // Markdown stays portable; the server notifies mentioned people who can see
 // the project. Here we find them, turn resolved ones into chips in rendered

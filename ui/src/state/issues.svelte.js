@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // The shared issue store (lib/issueStore.js) and the edits every issue screen
 // uses. Edits are optimistic: they show at once, roll back on failure and
 // explain the failure in a toast.

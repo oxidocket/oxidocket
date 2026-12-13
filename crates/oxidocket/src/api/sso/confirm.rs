@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! The "Continue as …?" page shown before a SAML login completes.
 //!
 //! Why: a SAML login ends on our origin after a cross-site POST, and an
@@ -80,7 +82,7 @@ pub fn page(display_name: &str, username: &str, provider: &str, ticket: &str, ta
 <main>
   {MARK}
   <h1>Continue as {display_name}?</h1>
-  <p>{provider} signed you in as <strong>{display_name}</strong> (<strong>{username}</strong>).
+  <p>{provider} signed you on as <strong>{display_name}</strong> (<strong>{username}</strong>).
      If that is not you, cancel.</p>
   <form method="post" action="{COMPLETE_PATH}" class="actions">
     <input type="hidden" name="ticket" value="{ticket}">

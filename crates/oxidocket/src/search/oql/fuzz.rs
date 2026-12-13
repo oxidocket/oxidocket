@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Fuzz the OQL front end with random input: lexing, parsing, compiling and
 //! autocomplete must never panic, whatever the text and cursor position.
 
@@ -5,6 +7,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{compile, lexer, parser, suggest};
+use crate::crypto::SecretKey;
 
 /// A small deterministic PRNG (xorshift64*), so failures are reproducible.
 struct Rng(u64);
@@ -115,8 +118,8 @@ const ALPHABET: &[char] = &[
 
 fn exercise(input: &str) {
     let ctx = compile::Ctx {
-        user_id: Uuid::nil(),
         now: DateTime::<Utc>::MAX_UTC,
+        ..compile::Ctx::new(Uuid::nil(), &SecretKey::from_bytes([0; 32]))
     };
     let _ = lexer::tokenize(input, false);
     let _ = lexer::tokenize(input, true);
@@ -128,7 +131,7 @@ fn exercise(input: &str) {
         input,
         &compile::Ctx {
             now: DateTime::<Utc>::MIN_UTC,
-            ..ctx
+            ..ctx.clone()
         },
     );
     let len = input.chars().count();

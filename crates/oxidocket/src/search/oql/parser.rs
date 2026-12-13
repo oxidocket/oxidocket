@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Recursive-descent parser: tokens to an AST with character spans.
 //!
 //! ```text

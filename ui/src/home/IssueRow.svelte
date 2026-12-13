@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // One issue as a link row on Home: type, key, summary (and status if asked).
   import Lozenge from '../components/Lozenge.svelte';

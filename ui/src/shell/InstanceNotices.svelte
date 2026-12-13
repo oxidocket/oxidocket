@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Instance-wide notices above every signed-in page: the administrators'
   // announcement banner and the maintenance notice. Both update live when an

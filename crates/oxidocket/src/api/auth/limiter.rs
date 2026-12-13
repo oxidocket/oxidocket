@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: MPL-2.0
+
 //! Cluster-safe brute-force limiter backed by the `login_attempts` table.
 //!
 //! **Keys.** Attempts are keyed by account (`user:<uuid>`) whenever the
 //! identifier resolves to one, so a username and an email share one bucket.
-//! Unknown identifiers get `name:<identifier>` and the same treatment, so the
-//! limiter's behaviour does not reveal whether an account exists.
+//! Unknown identifiers get `name:h1:<keyed digest of the identifier>` (never what was typed:
+//! a username or an address is personal data) and the same treatment, so the
+//! limiter's behaviour does not reveal whether an account exists. The `ip` column
+//! holds a keyed digest of the address bucket too (`h1:<hex>`), never the address.
 //!
 //! **Address buckets.** IPv4 clients are counted per address (/32). IPv6
 //! clients are counted per /64, the smallest block a single subscriber is
@@ -70,7 +74,9 @@ use uuid::Uuid;
 
 use crate::{
     config::LoginLimits,
+    crypto::SecretKey,
     error::{ApiResult, Problem},
+    users::email,
 };
 
 /// Delay added to the first attempt past the slow-down threshold; doubles
@@ -105,9 +111,39 @@ pub fn account_key(user_id: Uuid) -> String {
     format!("user:{user_id}")
 }
 
-/// Limiter key for an identifier that matches no account.
-pub fn name_key(identifier: &str) -> String {
-    format!("name:{}", identifier.to_lowercase())
+/// Prefix of every digest stored in `login_attempts` (the hex MAC follows).
+pub const HASHED: &str = "h1:";
+
+/// MAC contexts: each kind of value has its own, so a digest of an address is
+/// never a digest of a typed name.
+const NAME_CONTEXT: &str = "login_attempts.name.v1";
+const IP_CONTEXT: &str = "login_attempts.ip.v1";
+
+fn digest(key: &SecretKey, context: &str, value: &str) -> String {
+    format!(
+        "{HASHED}{}",
+        hex::encode(key.mac(context, value.as_bytes()))
+    )
+}
+
+/// Limiter key for an identifier that matches no account. What was typed (a
+/// username, an email address, anything) is personal data and must not land
+/// in `login_attempts`, so it is keyed by a keyed digest of its lower-cased
+/// form. Equal spellings share a bucket and nobody can read the name back.
+pub fn name_key(key: &SecretKey, identifier: &str) -> String {
+    // An address is folded the way the account lookup folds it (IDNA included).
+    let normalized = if identifier.contains('@') {
+        email::normalize(identifier)
+    } else {
+        identifier.trim().to_lowercase()
+    };
+    format!("name:{}", digest(key, NAME_CONTEXT, &normalized))
+}
+
+/// What the `ip` column holds for an address bucket (see [`ip_bucket`]): a
+/// keyed digest, never the address.
+pub fn ip_digest(key: &SecretKey, bucket: &str) -> String {
+    digest(key, IP_CONTEXT, bucket)
 }
 
 /// The address bucket an attempt is counted under: the IPv4 address itself,
@@ -157,13 +193,14 @@ pub fn delay_for(limits: &LoginLimits, failures: i64) -> Duration {
 /// threshold are delayed before this returns.
 pub async fn admit(
     db: &PgPool,
+    secret: &SecretKey,
     limits: &LoginLimits,
     kind: Kind,
     key: &str,
     ip: Option<&str>,
 ) -> ApiResult<Option<Attempt>> {
     let window = window_secs(limits);
-    let bucket = ip.map(ip_bucket);
+    let bucket = ip.map(|ip| ip_digest(secret, &ip_bucket(ip)));
     let ip = bucket.as_deref();
     let mut tx = db.begin().await?;
     // Always key first, then IP: a fixed order cannot deadlock.
@@ -234,7 +271,7 @@ pub async fn admit(
 
 impl Attempt {
     /// Success clears this key's failures *from this address bucket* only.
-    /// Failures from other addresses stay counted, so a real user signing in
+    /// Failures from other addresses stay counted, so a real user signing on
     /// never resets an attacker's lockout or the account-wide count; those
     /// age out with the window. Signups stay counted: the per-address signup
     /// limit counts successes too.
@@ -254,7 +291,7 @@ impl Attempt {
     }
 }
 
-/// Why an account cannot sign in right now (administrators only).
+/// Why an account cannot sign on right now (administrators only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Lockout {
     /// When the last of the blocks lifts on its own (failures age out).
@@ -262,7 +299,7 @@ pub struct Lockout {
     /// `true`: the account-wide ceiling is reached, so no address can sign
     /// in. `false`: blocked only from the address(es) the failures came from.
     pub everywhere: bool,
-    /// Failed sign-ins within the window, from all addresses.
+    /// Failed sign-ons within the window, from all addresses.
     pub failed_attempts: i64,
 }
 
@@ -279,7 +316,7 @@ pub fn window_secs(limits: &LoginLimits) -> i64 {
     i64::try_from(limits.window.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// Current lockouts of these accounts; accounts that can sign in are absent.
+/// Current lockouts of these accounts; accounts that can sign on are absent.
 ///
 /// A block lifts when the failure that tipped it over leaves the window: for
 /// one address that is its `per_user`-th most recent failure, for the whole
@@ -348,7 +385,7 @@ pub fn locked_condition(id: &str, window: &str, per_user: &str, per_account: &st
     )
 }
 
-/// The 429 for a blocked sign-in. It is identical for every account and for
+/// The 429 for a blocked sign-on. It is identical for every account and for
 /// names that match no account, so it reveals nothing about either.
 pub fn too_many_attempts(limits: &LoginLimits) -> Response {
     let minutes = limits.window.as_secs().div_ceil(60);
@@ -357,7 +394,7 @@ pub fn too_many_attempts(limits: &LoginLimits) -> Response {
         title: "Too Many Requests".into(),
         status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
         detail: Some(format!(
-            "Too many failed sign-in attempts. Wait {minutes} minutes and try again, \
+            "Too many failed sign-on attempts. Wait {minutes} minutes and try again, \
              or ask an administrator to unlock your account."
         )),
         errors: None,
@@ -400,8 +437,37 @@ mod tests {
 
     #[test]
     fn keys() {
-        assert_eq!(name_key("Alice"), "name:alice");
+        let k = SecretKey::from_bytes([5; 32]);
+        let alice = name_key(&k, "Alice");
+        assert!(alice.starts_with("name:h1:"), "{alice}");
+        assert!(!alice.contains("lice"), "{alice}");
+        assert_eq!(alice, name_key(&k, "  alice "));
+        assert_ne!(alice, name_key(&k, "alice2"));
+        assert_ne!(alice, name_key(&SecretKey::from_bytes([6; 32]), "alice"));
+        // An email address never appears in the key, whatever its spelling.
+        let by_email = name_key(&k, "Ada@Example.COM");
+        assert!(by_email.starts_with("name:h1:"), "{by_email}");
+        assert!(!by_email.to_lowercase().contains("ada"));
+        assert_eq!(by_email, name_key(&k, "ada@example.com"));
+        assert_eq!(
+            name_key(&k, "x@bücher.example"),
+            name_key(&k, "X@xn--bcher-kva.example"),
+            "the same folding as the account lookup"
+        );
         assert_eq!(account_key(Uuid::nil()), format!("user:{}", Uuid::nil()));
+        // The address column.
+        let ip = ip_digest(&k, "203.0.113.9");
+        assert!(ip.starts_with("h1:") && !ip.contains("203"), "{ip}");
+        assert_ne!(ip, ip_digest(&k, "203.0.113.10"));
+        // An address and a typed name that read the same never share a digest.
+        assert_ne!(
+            ip_digest(&k, "alice"),
+            name_key(&k, "alice").trim_start_matches("name:")
+        );
+        assert_ne!(
+            ip,
+            ip_digest(&SecretKey::from_bytes([6; 32]), "203.0.113.9")
+        );
     }
 
     #[test]

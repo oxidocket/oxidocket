@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   import Logo from '../components/Logo.svelte';
   import Button from '../components/Button.svelte';
@@ -38,7 +40,7 @@
   const redirects = $derived(providers.filter((p) => (p.kind === 'oidc' || p.kind === 'saml') && isSafeUrl(p.login_url, { allowHttp: true })));
   const ldap = $derived(providers.filter((p) => p.kind === 'ldap'));
   const hasLocal = $derived(!providers.length || providers.some((p) => p.kind === 'local'));
-  const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'Password sign-in' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);
+  const methods = $derived([...(hasLocal ? [{ id: 'local', name: providers.find((p) => p.kind === 'local')?.name ?? 'Password sign-on' }] : []), ...ldap.map((p) => ({ id: p.id, name: p.name }))]);
   const showForm = $derived(methods.length > 0);
 
   $effect(() => {
@@ -81,20 +83,20 @@
   <main class="card">
     <Logo size={34} stamp name={instance.name} src={instance.logo_url} />
     <div class="intro">
-      <h1>Sign in</h1>
+      <h1>Sign on</h1>
       <p>{instance.name === DEFAULT_NAME ? 'Pick up where your team left off.' : `Pick up where your team left off in ${instance.name}.`}</p>
     </div>
 
     {#if instance.banner?.message}<InstanceBanner preview banner={instance.banner} />{/if}
 
     {#if instance.maintenance?.enabled}
-      <div class="notice maint" role="status"><Icon name="wrench" size={16} /> {instance.maintenance.message || 'Maintenance in progress. You can sign in and read; changes are paused for now.'}</div>
+      <div class="notice maint" role="status"><Icon name="wrench" size={16} /> {instance.maintenance.message || 'Maintenance in progress. You can sign on and read; changes are paused for now.'}</div>
     {/if}
 
     <SsoError />
 
     {#if session.expired}
-      <div class="notice" role="status"><Icon name="clock" size={16} /> Your session ended. Sign in again to continue.</div>
+      <div class="notice" role="status"><Icon name="clock" size={16} /> Your session ended. Sign on again to continue.</div>
     {/if}
 
     {#if redirects.length}
@@ -131,7 +133,7 @@
           <p class="error" role="alert"><Icon name="alert" size={16} />{error}</p>
         {/if}
 
-        <Button type="submit" variant="primary" size="lg" block loading={busy}>{busy ? 'Signing in…' : 'Sign in'}</Button>
+        <Button type="submit" variant="primary" size="lg" block loading={busy}>{busy ? 'Signing on…' : 'Sign on'}</Button>
         {#if slowSignIn}<p class="slow" role="status">Still checking. This can take a few seconds.</p>{/if}
       </form>
     {/if}
@@ -139,7 +141,7 @@
     <LoginExtras />
 
     {#if mock}
-      <p class="mock">Development mock: sign in as <code>ada</code> / <code>oxidocket</code>.</p>
+      <p class="mock">Development mock: sign on as <code>ada</code> / <code>oxidocket</code>.</p>
     {/if}
   </main>
 </div>

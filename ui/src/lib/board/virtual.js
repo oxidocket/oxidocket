@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Windowing for long board columns: cards have a fixed height per density,
 // so the rows in view follow from the scroll position alone.
 

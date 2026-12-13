@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MPL-2.0
+
 # OxiDocket Helm chart values. Every key is validated by values.schema.json.
 # Production checklist: set config.publicUrl, provide secrets.existingSecret
 # (or secrets.databaseUrl), enable ingress, and keep postgresql.enabled=false.
@@ -72,8 +74,9 @@ secrets:
   # -- Used only when existingSecret is empty: postgres://user:pass@host:5432/db
   databaseUrl: ""
   # -- OXIDOCKET_SECRET_KEY: 32 random bytes, base64 (`openssl rand -base64 32`).
-  # Encrypts stored SSO credentials. Empty generates one that is kept across
-  # upgrades. Never change it once in use: stored secrets become unreadable.
+  # Required by the server: it encrypts email addresses and stored SSO
+  # credentials. Empty generates one that is kept across upgrades. Never change
+  # it once in use: encrypted data becomes unreadable. Back it up with the database.
   secretKey: ""
   # -- Creates an `admin` account on first start when the database has no users.
   bootstrapAdminPassword: ""

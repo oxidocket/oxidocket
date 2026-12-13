@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
 <script>
   // Search: OQL across every project you can see. The URL holds the query
   // last run (`?oql=`), or a saved filter to run (`?filter=`), the open issue
