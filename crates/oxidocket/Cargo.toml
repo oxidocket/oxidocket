@@ -39,7 +39,7 @@ ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ri
 openidconnect = "4.1"
 openssl = "0.10"
 prometheus-client = "0.26"
-quick-xml = "0.41"
+quick-xml = "0.42"
 rand = "0.10"
 rpassword = "7.5"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
