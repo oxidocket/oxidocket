@@ -137,11 +137,15 @@ impl LdapConfig {
         for cert in super::pem_certificates(pem)? {
             roots.add(cert)?;
         }
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum key
+        // exchange). ring is this project's TLS backend everywhere (sqlx,
+        // ldap3); moving to aws-lc-rs is a separate decision.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         Ok(Some(Arc::new(config)))
     }
 }
