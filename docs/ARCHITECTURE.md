@@ -3,8 +3,8 @@
 OxiDocket is an API-first project manager (issues, workflows, boards, sprints,
 search), written in Rust (axum + sqlx), with PostgreSQL as its only required
 dependency. It is packaged as one stateless container that scales horizontally
-on Kubernetes. The web UI (Svelte 5, plain JavaScript) is a client of the
-public API and has no private back door.
+on Kubernetes. The web UI (Svelte 5, plain JavaScript) uses only the public
+API.
 
 ```
             ┌───────────── Kubernetes ─────────────┐
@@ -24,7 +24,8 @@ public API and has no private back door.
    summary (doc comment) and responses on every operation. The UI uses only
    `ui/src/lib/api.js`.
 2. **Stateless pods.** Sessions, jobs, locks and events all live in Postgres.
-   Any pod can serve any request; SIGTERM drains gracefully.
+   Any pod can serve any request. On SIGTERM a pod finishes its in-flight
+   requests, then exits.
 3. **Security first.** Argon2id passwords. Tokens are stored as SHA-256 only.
    CSRF protection: the session cookie is `SameSite=Lax` and unsafe methods
    must send `X-Requested-With: oxidocket`. Strict CSP with no third-party
@@ -40,7 +41,7 @@ public API and has no private back door.
 4. **Users own their data.** Projects or the whole instance export to a
    versioned, documented archive and import back losslessly. The round-trip
    (export, import, export) must produce identical output.
-5. **Supply-chain hygiene.** Every crate and npm package must be at least 7
+5. **Dependency age gate.** Every crate and npm package must be at least 7
    days old (`ruby scripts/age_gate.rb`). Install npm packages with
    `npm run install:aged -- <pkg>` in `ui/`. For Cargo, add with `cargo add`
    and then run `ruby scripts/age_gate.rb --fix`.
@@ -91,7 +92,8 @@ docs/                    this file, API and admin guides
 - `user: AuthUser` requires authentication. `Option<AuthUser>` allows
   anonymous callers. `admin: AdminUser` requires an administrator; such
   handlers add `extensions(("x-oxidocket-admin" = json!(true)))` to their
-  `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails on drift).
+  `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails if a handler lacks the
+  marker).
 - API keys and MCP: a key may also carry `mcp_grants` (what an agent may do on
   `/mcp`, see `docs/mcp.md`), independent of its REST scopes. Never add
   business logic to `crate::mcp`: a tool names a route from the table in
@@ -103,8 +105,8 @@ docs/                    this file, API and admin guides
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
   `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
-  credential, a different value is refused with 409 `identity_changed`
-  (nothing is done) and the UI offers to reload as the new user. Requests
+  credential, a different value is refused with 409 `identity_changed`. The
+  server changes nothing, and the UI offers to reload as the new user. Requests
   without the header and API tokens are unaffected.
 
 **Database**
@@ -128,48 +130,64 @@ docs/                    this file, API and admin guides
 | 0800–0899 | administration: settings, notifications, webhooks       |
 | 0900–0999 | attachments, custom fields, misc                        |
 
-**Personal data**: anything that identifies a person (username, display name,
-avatar URL, email address, SSO identity, a session's address and user agent)
-is sealed by the application before it is written (`users::sealed`, bound to
-its row) and found through a blind index where it must be (`users::name`,
-`users::email`). Never add a plaintext column for it, never `lower()` or
-`ILIKE` such a value in SQL, and never log it. Read a person as a `UserRef`
-through `users::user_ref` (select the `*_ct` columns with `user_ref_columns!`;
-the key comes from `state.config.secret_key`); match or order by name through
-the per-pod directory (`state.people()`, `users::directory`; a write that changes
-names announces the users it touched with `directory::announce_users` in its
-transaction and calls `state.directory.changed_users` after commit, so pods
-update those entries instead of rescanning); record people in
-audit entries, jobs and history by id, or seal the value (`audit::seal_fields`,
-`sealed_json`). Every text/jsonb/bytea column is classified in `src/pii.rs`, and
-a test fails for an unclassified one.
+**Terms.** *Sealed*: encrypted by the application with the instance key and
+bound to its row. *Tokenized*: text in which each email address is replaced by
+a reference to a sealed value.
+
+**Personal data** is anything that identifies a person: username, display
+name, avatar URL, email address, SSO identity, and a session's client IP
+address and user agent.
+- Seal it in the application before writing it (`users::sealed`, bound to its
+  row). Where it must be looked up, use a blind index (`users::name`,
+  `users::email`).
+- Never add a plaintext column for it. Never use `lower()` or `ILIKE` on it in
+  SQL. Never log it.
+- Read a person as a `UserRef` through `users::user_ref`. Select the `*_ct`
+  columns with `user_ref_columns!`. The key comes from
+  `state.config.secret_key`.
+- To match or sort by name, use the per-pod directory (`state.people()`,
+  `users::directory`).
+- A write that changes names calls `directory::announce_users` in its
+  transaction and `state.directory.changed_users` after commit. Pods then
+  update only those entries instead of rescanning.
+- In audit entries, jobs and history, record people by id, or seal the value
+  (`audit::seal_fields`, `sealed_json`).
+- Every text/jsonb/bytea column is classified in `src/pii.rs`. A test fails
+  for an unclassified one.
 
 **Free text** (summaries, descriptions, comments, history values, project
 descriptions, sprint goals, saved filters, board scopes, token names) goes
-through `crate::pi`: write it with `pi::tokenise` (or `tokenise_in_place`,
-`tokenise_json`, `tokenise_new_batch` for imports), read it by collecting every
-text of a response in a `pi::Batch` and resolving it with one query, and use
-`pi::redact` for diagnostics and audit copies that must carry no address. A new
-free-text column must be classified `Tokenised` (or `Redacted`/`Rejected`) in
-`src/pii.rs`, its owner table needs the `pi_owned_delete` trigger (migration
-0902), and its search needs an owner in `pi::search`. Never store or return
-the stored form of a tokenised text (it holds references, not the original),
-and never `ILIKE` it for an address.
+through `crate::pi`.
+- Write: use `pi::tokenise` (or `tokenise_in_place`, `tokenise_json`, and
+  `tokenise_new_batch` for imports).
+- Read: collect every text of a response in a `pi::Batch` and resolve them all
+  with one query.
+- Diagnostics and audit copies that must carry no address: use `pi::redact`.
+- Never store or return the stored form of a tokenized text (it holds
+  references, not the original). Never `ILIKE` it for an address.
+- A new free-text column needs three things:
+  1. Classify it `Tokenised` (or `Redacted`/`Rejected`) in `src/pii.rs`.
+  2. Add the `pi_owned_delete` trigger to its owner table (migration 0902).
+  3. Give its search an owner in `pi::search`.
 
-**Realtime**: publish an `Event { topic, kind, data }` with
-`state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
-`issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields); the
-UI refetches what it needs. Issue and comment events carry `actor_id` (who
-made the change). To announce one change on several topics, publish
-`event.on_topic(other)` copies: events sharing an `id` must be identical
-apart from `topic` (clients dedupe on `id`). The SSE endpoint must check that the subscriber
-can see each topic. Delivery on a pod is routed by topic
-(`Events::subscribe_topics`): each subscriber has its own bounded buffer, so a
-burst on other topics never makes it lag. In the UI, follow topics through the shared hub in
-`ui/src/state/live.svelte.js` (one stream per tab, reconnects with backoff,
-`resync` after gaps); keep issues in the shared store
-(`ui/src/state/issues.svelte.js`) so edits show on every screen, and use
-`lib/issueList.js` for filtered, live issue lists.
+**Realtime**
+- Server: publish an `Event { topic, kind, data }` with
+  `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
+  `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
+  the UI fetches again what it needs. Issue and comment events carry
+  `actor_id` (who made the change).
+- To announce one change on several topics, publish copies made with
+  `event.on_topic(other)`. Events with the same `id` must differ only in
+  `topic`, because clients drop duplicates by `id`.
+- The SSE endpoint must check that the subscriber can see each topic.
+  Delivery on a pod is routed by topic (`Events::subscribe_topics`). Each
+  subscriber has its own bounded buffer, so a burst on other topics never
+  makes it fall behind.
+- UI: follow topics through the shared hub in `ui/src/state/live.svelte.js`.
+  It opens one stream per tab, reconnects with backoff, and sends `resync`
+  after gaps. Keep issues in the shared store (`ui/src/state/issues.svelte.js`)
+  so edits show on every screen. Use `lib/issueList.js` for filtered, live
+  issue lists.
 
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
 (migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
@@ -183,13 +201,13 @@ Publish the returned changes (other than the moved item) as a `*.reranked`
 event listing `{id, rank}` so clients patch them in place.
 
 **Notifications**: issue and comment writes call `notifications::issue_changed`
-(and friends) in their transaction, which only enqueues a `notifications.fanout`
-job; the job decides who is told (mentions, the new assignee, watchers), never
-the actor, only people who can see the project, and pushes
-`notification.created` on `user:<id>`, folding every event by the same actor
-on an issue into one unread entry. `@mentions` stay plain Markdown text; the
-server and UI parsers share the vectors in
-`crates/oxidocket/tests/fixtures/mentions.json`.
+and related functions in their transaction. That call only enqueues a
+`notifications.fanout` job. The job decides who to notify: mentioned people,
+the new assignee and watchers. It never notifies the actor, and it notifies
+only people who can see the project. It pushes `notification.created` on
+`user:<id>`. Events by the same actor on one issue are merged into one unread
+entry. `@mentions` stay plain Markdown text. The server and UI parsers share
+the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
@@ -199,7 +217,7 @@ idempotent because they are retried with backoff.
 **Testing (TDD)**: write the failing test first. API tests use
 `tests/common::TestApp` through the full router with `#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]`,
 so every test gets its own throwaway database. Cover permissions
-(outsider, viewer, member, admin), validation errors and the happy path.
+(outsider, viewer, member, admin), validation errors and the success case.
 
 **Test database**: sqlx names per-test databases after the test path, so
 parallel checkouts sharing one Postgres collide. Use a private, per-checkout
@@ -216,75 +234,83 @@ clippy `-D warnings` (pedantic), Rust tests, UI tests and build, and the
 dependency age gate. It must pass before every commit.
 
 
-## Personal information in free text (data protection impact)
+## Personal data in free text (data protection impact)
 
 People paste email addresses into issue descriptions, comments and other free
-text. The product rule is that personal information is encrypted by the
-application at rest, so free text is **tokenised**: `crate::pi` finds the
-addresses when text is saved and stores each in `pi_values`, sealed, with a
-reference in its place; reads interpolate the references back.
+text. The product rule is that personal data is encrypted by the application
+at rest, so free text is **tokenized**: `crate::pi` finds the addresses when
+text is saved and stores each in `pi_values`, sealed, with a reference in its
+place. On read, each reference is replaced by its address.
 
-- **What is detected.** Email addresses, in prose, Markdown links and `mailto:`
-  links, inline code, fenced code, quoted headers (`From: Ada <ada@x.org>`),
-  with Unicode local parts and internationalised domains. Not detected:
-  `user@host` (no dot), `pkg@1.0.2` and `pkg@1.0.0-beta` (the last label must be
-  letters), `@scope/pkg`, obfuscated forms (`ada at example dot com`), full-width
-  `@`, and addresses split by formatting. A service address such as
-  `git@github.com:org/repo.git` **is** tokenised (it cannot be told from a
-  person's, and a shared mailbox is personal data too). Other kinds (phone numbers,
-  IBANs, national ids, IP addresses) are one more entry in `pi::detect::DETECTORS`;
-  the schema stores a `kind` and needs no change. Detection scans linearly
-  (no backtracking engine) and is bounded per candidate. It clamps rather than
-  skips: an over-long local part keeps its last 64 characters, leading dots or
-  dashes are dropped, a domain keeps the labels that are well formed, and
-  letters and digits of any script count, combining marks included (Devanagari,
-  Thai, accents written as separate characters); symbols, emoji and
-  punctuation end an address (`📧ada@example.com` is `ada@example.com`).
-  Invisible characters (zero-width space and joiners, the soft hyphen, bidi
-  marks, variation selectors) do not hide an address: it is found as if they
-  were not there, stored with them, and its blind index ignores them. One text
-  may hold at most 500 addresses, every occurrence counted (422 on its field
-  above that: each reference is 102 bytes). An address captured together with
-  a word glued to it is stored whole and also known by the address it really
-  holds (`pi_value_aliases`, a side table with a btree index). `find` and
-  search match that address (`find` marks those places `match: alias`); `erase`
-  deletes them only with `include_aliases: true` (a default erase reports how
-  many it left in `aliases_kept`), because the alias may be another person's
-  address. The forms: a word glued after a dot (`ada@example.com.Thanks`,
-  `.thanks`, `.THANKS`: five letters or more, or capitalised after a lower-case
-  label); a word in another script glued behind the domain
-  (`ada@example.comです`); and a Latin local part glued behind a word in a
-  script written without spaces between words (Han, Hiragana, Katakana,
-  Hangul, Thai, Lao, Khmer, Myanmar: `連絡先はada@example.com`,
-  `请ada@example.com`; at least two characters of tail, so `中x@` is not `x@`,
-  and never for Latin, Greek or Cyrillic names: `Σam@`, `Яna@`, `ünal@` have
-  no alias). What remains, found and erased only as the longer text: a glued
-  word of up to four letters after a dot (`.then`, `.ok`: it reads as a
-  top-level domain); a lower-case word glued without a dot
-  (`ada@example.comthanks`), read as part of the domain; an accented Latin
-  letter glued before the address (`éada@example.com`: it reads as a name);
-  a real address with a long top-level domain (`ada@mail.example.technology`)
-  also reads as `ada@mail.example` (an alias, so only a deliberate
-  `include_aliases` erase takes it); and a word in a script written with spaces
-  glued before the local part (`спросиada@example.com`, Devanagari, Arabic).
-  Kept false positives, which round trip and cost nothing: `logo@2x.png`,
-  `pkg@1.0.0-rc.next`, the `p@host` of `https://u:p@host`.
-- **Purpose and minimisation.** The addresses are kept only so that the text a
+- **What is detected.**
+  - *Detected:* email addresses in prose, Markdown links and `mailto:` links,
+    inline code, fenced code and quoted headers (`From: Ada <ada@x.org>`),
+    with Unicode local parts and internationalized domains. A service address
+    such as `git@github.com:org/repo.git` **is** tokenized, because it cannot
+    be told apart from a person's, and a shared mailbox is personal data too.
+  - *Not detected:* `user@host` (no dot), `pkg@1.0.2` and `pkg@1.0.0-beta`
+    (the last label must be letters), `@scope/pkg`, obfuscated forms
+    (`ada at example dot com`), full-width `@`, and addresses split by
+    formatting.
+  - *Other kinds* (phone numbers, IBANs, national ids, IP addresses) need only
+    one more entry in `pi::detect::DETECTORS`. The schema stores a `kind` and
+    needs no change.
+  - *Scanning:* detection scans linearly (no backtracking engine) and is
+    bounded per candidate.
+  - *Trimming rules:* detection trims an address instead of skipping it. An
+    over-long local part keeps its last 64 characters. Leading dots and dashes
+    are dropped. A domain keeps the labels that are well formed. Letters and
+    digits of any script count, combining marks included (Devanagari, Thai,
+    accents written as separate characters). Symbols, emoji and punctuation
+    end an address (`📧ada@example.com` is `ada@example.com`).
+  - *Invisible characters* (zero-width space and joiners, the soft hyphen,
+    bidi marks, variation selectors) do not hide an address. It is found as if
+    they were not there and stored with them, and its blind index ignores
+    them.
+  - *Limit per text:* one text may hold at most 500 addresses, and every
+    occurrence counts. Above that, the field gets a 422 (each reference is 102
+    bytes).
+  - *Words attached to an address:* sometimes an address is captured together
+    with a word attached to it. OxiDocket stores the whole text and also
+    records the address inside it as an alias (`pi_value_aliases`, a side
+    table with a btree index). `find` and search match the alias (`find`
+    marks those places `match: alias`). `erase` deletes aliases only with
+    `include_aliases: true`, because the alias may be another person's
+    address. A default erase reports how many it left in `aliases_kept`.
+
+    | Form | Example | Result |
+    |---|---|---|
+    | Word of five letters or more after a dot, or capitalized after a lower-case label | `ada@example.com.Thanks`, `.thanks`, `.THANKS` | alias |
+    | Word in another script after the domain | `ada@example.comです` | alias |
+    | Latin local part after a word in a script written without spaces (Han, Hiragana, Katakana, Hangul, Thai, Lao, Khmer, Myanmar); at least two characters of tail, so `中x@` is not `x@` | `連絡先はada@example.com`, `请ada@example.com` | alias |
+    | Latin, Greek or Cyrillic name before the local part | `Σam@`, `Яna@`, `ünal@` | no alias |
+    | Real address with a long top-level domain | `ada@mail.example.technology` | also reads as `ada@mail.example`: an alias, so only an `include_aliases` erase removes it |
+    | Word of up to four letters after a dot (reads as a top-level domain) | `.then`, `.ok` | kept as the longer text |
+    | Lower-case word attached without a dot (reads as part of the domain) | `ada@example.comthanks` | kept as the longer text |
+    | Accented Latin letter before the address (reads as a name) | `éada@example.com` | kept as the longer text |
+    | Word in a script written with spaces, before the local part | `спросиada@example.com`, Devanagari, Arabic | kept as the longer text |
+
+    "Kept as the longer text" means it is found and erased only as the whole
+    longer text.
+  - *Accepted false positives:* `logo@2x.png`, `pkg@1.0.0-rc.next`, and the
+    `p@host` of `https://u:p@host`. They survive a round trip and cost
+    nothing.
+- **Purpose and minimization.** The addresses are kept only so that the text a
   person wrote reads as they wrote it, and so that an exact address can be
   searched (blind index) and erased. Nothing else reads them: no list of
   addresses exists, the log and diagnostics carry `[email]` instead
-  (`pi::redact`), and audit copies of a title are redacted, not tokenised.
+  (`pi::redact`), and audit copies of a title are redacted, not tokenized.
 - **How it is stored.** `pi_values(id, kind, owner_table, owner_id,
   owner_column, value_ct, value_bidx, project_id)`. `value_ct` is the original
   spelling sealed with the instance key; its associated data names the value's
   id, its kind and its owner, so a ciphertext moved to another row, or a row
   pointed at another owner, does not open. `value_bidx` is an HMAC of the
-  normalised address (the same normalisation as `users::email`) under its own
+  normalized address (the same normalization as `users::email`) under its own
   context. A reference is a private-use delimiter pair around the 32 hex digits
   of the id written as private-use characters: no letters or digits, so it
   never collides with Markdown and text search never matches inside one. Every
   private-use opener in incoming text is doubled, so **a client cannot forge a
-  reference**; interpolation additionally resolves a reference only for the
+  reference**. Also, on read a reference is replaced only for the
   owner it was written for, so a reference copied to another row or column
   reads `[removed]`.
 - **Ownership and retention.** Each row and column owns its values. Editing
@@ -302,17 +328,17 @@ reference in its place; reads interpolate the references back.
   an address is written (the first 500 owners, project and issue key, and the
   total; never the text, and the lookup itself is audited);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
-  blind index (crypto-shredding: the references stay and read `[removed]`),
-  returns the count, is idempotent, and audits the counts and the kind, never
-  the address. `find` says per place whether the text holds the address
-  (`match: exact`) or only reads as it (`alias`: a word glued to it, which may
-  be a different person's address); `erase` deletes the exact ones and, with
-  `include_aliases: true`, the aliases too, and reports the aliases it left. Board views include the count of a project's values in their
-  `ETag`, so cached views do not outlive an erasure.
+  blind index. This is crypto-shredding: the encrypted value is deleted, so
+  the references that remain read `[removed]`. Erase returns the count, is
+  idempotent, and audits the counts and the kind, never the address. For
+  aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
+  "Words attached to an address" under "What is detected". Board views
+  include the count of a project's values in their `ETag`, so cached views do
+  not outlive an erasure.
 - **Read surfaces.** REST (issues, comments, activity, links, notifications,
   boards and cards, sprints, projects, filters, tokens, search, suggestions,
   recent issues), MCP tools (they call the REST handlers), exports (archives
-  carry the text as written and import tokenises it again, so
+  carry the text as written and import tokenizes it again, so
   export, import, export is byte for byte the same) and the web UI all show the
   original text to anyone who may read the text. There is no raw-form option and
   no masking.
@@ -321,32 +347,36 @@ reference in its place; reads interpolate the references back.
   blind index; the rest of the text is searched as before (the trigram indexes
   see references, not addresses). A fragment of an address (`ada@exa`,
   `example.com`) finds nothing. Saved filters and boards keep an address
-  literal in their query: it is interpolated before the OQL parser sees it.
-  Each row is looked up through the owner index of `pi_values`, so what a
-  search costs does not depend on how many values of the address exist,
-  including in projects the caller cannot see (a join of the hits to the rows
-  did, and timed out under the generic plans a restricted caller runs).
+  literal in their query: the reference is replaced by the address before the
+  OQL parser sees it. Each row is looked up through the owner index of
+  `pi_values`. So the cost of a search does not depend on how many values of
+  the address exist, even in projects the caller cannot see. (An earlier
+  design joined the hits to the rows. Its cost did depend on that number, and
+  it timed out for restricted callers.)
 - **Names and sort keys.** A saved filter's name is unique per owner through
   a keyed index of the lower-cased name (`name_bidx`, migration 0603), so a
   name holding an address behaves like any other; lists order by `name_sort`
   (the name with addresses redacted). `ORDER BY summary` sorts the summary with
   references replaced by `[email]`. Page cursors therefore never hold a
   reference or an address.
-- **Known gaps.** Usernames in `@mentions` are plain text (not tokenised);
-  obfuscated addresses and other kinds are not detected; the glued forms listed
-  above that cannot be told apart from a domain; `name_bidx` (a keyed hash of a
-  saved filter's whole name, which may include an address) is not rewritten by
-  an erasure, it goes with the filter and identifies nothing without the key
-  and the exact name; key rotation (the key is never changed) and a per-user
-  audit view are separate items.
+- **Known gaps.**
+  - Usernames in `@mentions` are plain text, not tokenized.
+  - Obfuscated addresses and other kinds of personal data are not detected.
+  - Some words attached to an address cannot be told apart from a domain (see
+    "What is detected").
+  - An erasure does not rewrite `name_bidx` (a keyed hash of a saved filter's
+    whole name, which may include an address). It is deleted with the filter,
+    and it identifies nothing without the key and the exact name.
+  - Key rotation is not implemented: the key is never changed.
+  - There is no per-user audit view yet.
 
 ## UI
 
 - Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite.
   There is no CSS framework: the design tokens are CSS custom properties.
-- **Dark theme by default** ("light attracts bugs"). Light theme is
+- **Dark theme by default.** Light theme is
   selectable, saved in the user's preferences, and follows
-  `prefers-color-scheme` only when set to "system". Accent colour is green.
+  `prefers-color-scheme` only when set to "system". Accent color is green.
 - The UI must be keyboard-first: a command palette (`Ctrl/⌘-K`),
   single-key shortcuts and focus-visible styling. It should feel fast through
   optimistic updates and live updates over SSE, and meet WCAG AA contrast in
@@ -356,7 +386,7 @@ reference in its place; reads interpolate the references back.
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is
   shared through `boards/dragSurface.svelte.js`. Charts are hand-drawn SVG
   (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
-  which are validated for colour-vision deficiency in both themes; every
+  which are validated for color-vision deficiency in both themes; every
   chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
@@ -378,10 +408,6 @@ reference in its place; reads interpolate the references back.
 
 ## Running locally
 
-```sh
-export OXIDOCKET_DATABASE_URL=postgres://oxidocket:oxidocket@localhost/oxidocket
-export OXIDOCKET_SECRET_KEY="$(cat ~/.config/oxidocket/dev-secret-key)"   # required; see README "Keep the secret key"
-export OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='change-me-please'   # first run only
-export OXIDOCKET_LOG_FORMAT=pretty OXIDOCKET_UI_DIR=ui/dist
-cargo run -- serve
-```
+Follow [Development](../README.md#development) in the README. To serve the
+built UI from the API server instead of the Vite dev server, run
+`npm --prefix ui run build` and also set `OXIDOCKET_UI_DIR=ui/dist`.

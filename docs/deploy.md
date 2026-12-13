@@ -5,15 +5,15 @@ UI and the background workers all run in it. PostgreSQL 17 is its only
 required dependency. You can run any number of identical pods behind a load
 balancer.
 
-| You want to…                         | Use                                                   |
+| Goal                                 | Command or section                                    |
 |--------------------------------------|-------------------------------------------------------|
 | Try it on a laptop in one command    | [Compose](#1-local-evaluation-with-compose)           |
 | Run it on Kubernetes (recommended)   | [Helm chart](#3-kubernetes-with-helm)                 |
 | Run it on Kubernetes without Helm    | [Plain manifests / kustomize](#4-kubernetes-without-helm) |
-| Build or customise the image         | [The container image](#2-the-container-image)         |
+| Build or customize the image         | [The container image](#2-the-container-image)         |
 
-Day-2 topics (configuration reference, metrics, scaling, backups and
-upgrades) are covered in [operations.md](operations.md).
+For running OxiDocket after installation (configuration, metrics, scaling,
+backups and upgrades), see [operations.md](operations.md).
 
 ---
 
@@ -22,18 +22,19 @@ upgrades) are covered in [operations.md](operations.md).
 Requires Podman (with `podman compose`) or Docker. From the repository root:
 
 ```sh
-export OXIDOCKET_SECRET_KEY="$(openssl rand -base64 32)"   # required; reuse it on every later run
+# Generate the secret key once; Compose reads it from deploy/.env on every start.
+[ -f deploy/.env ] ||
+  (umask 077; echo "OXIDOCKET_SECRET_KEY=$(openssl rand -base64 32)" > deploy/.env)
 podman compose -f deploy/compose.yaml up -d --build     # or: docker compose -f deploy/compose.yaml up -d --build
 ```
 
-The key encrypts email addresses and stored SSO credentials. Keep it (for
-example in `deploy/.env`): with another key the data in the volume is
-unreadable.
+Keep `deploy/.env` (Git ignores it). With a different key, OxiDocket cannot
+read the data in the volume; see [The secret key](operations.md#the-secret-key).
 
-Open <http://localhost:8080> and sign in as **admin** with the password
+Open <http://localhost:8080> and sign on as **admin** with the password
 **change-me-please**. Change it right away.
 
-| Want to…                    | Do                                                                      |
+| Goal                        | Command or section                                                      |
 |-----------------------------|-------------------------------------------------------------------------|
 | Use another port            | `OXIDOCKET_PORT=9000 podman compose -f deploy/compose.yaml up -d`       |
 | Set the first admin password| `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD='…' podman compose … up -d` (first start only) |
@@ -112,20 +113,15 @@ You can also set both without editing the file:
 
 **Base image updates**: every base image is pinned by multi-arch index
 digest. `ruby deploy/scripts/pin_images.rb` re-resolves the digests in the
-Containerfile, `compose.yaml` and the chart values. Add `--check` to only
-report drift. Review the result and let CI rebuild it. This script is the way
-to update the Containerfile: its `FROM` lines take the image from `ARG`s, which
-Dependabot cannot bump. Dependabot covers only `compose.yaml` and the GitHub
+Containerfile, `compose.yaml` and the chart values. Add `--check` to
+report outdated digests without changing files. Review the result and let CI rebuild it. Use this script to
+update the Containerfile. Its `FROM` lines read the image from `ARG`s, and
+Dependabot cannot update those. Dependabot covers only `compose.yaml` and the GitHub
 Actions. Do not adopt a digest younger than 7 days (the dependency age gate).
 
 **Building from source (developers)**: outside the container you need the
-same libraries. On Debian or Ubuntu run
-`sudo apt-get install pkg-config libssl-dev libxml2-dev libxmlsec1-dev libclang-dev clang`.
-On macOS run `brew install libxmlsec1`. The repository's `.cargo/config.toml`
-puts Homebrew's libxml2 ahead of the macOS SDK's older `/usr/lib/libxml2` on
-the link path. Linking both copies crashes at the first SAML signature check,
-so keep that setting. CI installs the Debian packages before
-`scripts/check.rb`.
+same libraries; see [Development](../README.md#development). CI installs the
+Debian packages before `scripts/check.rb`.
 
 ## 3. Kubernetes with Helm
 
@@ -159,7 +155,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 > `redis.enabled`.
 >
 > `helm uninstall` keeps both the database volume and the chart Secret that
-> holds its generated password, so a reinstall picks up the old data. To
+> holds its generated password, so a reinstall reuses the old data. To
 > start fresh, also run
 > `kubectl -n oxidocket delete pvc,secret -l app.kubernetes.io/instance=oxidocket`.
 
@@ -188,14 +184,9 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 
    Rename the keys with `secrets.keys.*` if your secret store uses other names.
 
-   Without `bootstrap-admin-password`, nobody can sign in until you create the
-   first administrator. The server logs a warning while no account exists,
-   and the sign-in page says the instance is not set up yet. Create one once
-   the pods are running (see [The first administrator](operations.md#the-first-administrator)):
-
-   ```sh
-   printf '%s' "$ADMIN_PASSWORD" | kubectl -n oxidocket exec -i deploy/oxidocket -- oxidocket create-admin admin
-   ```
+   Without `bootstrap-admin-password`, nobody can sign on until you create the
+   first administrator with `oxidocket create-admin` once the pods are
+   running; see [The first administrator](operations.md#the-first-administrator).
 3. **Write a values file**:
 
    ```yaml
@@ -243,10 +234,10 @@ production, evaluation and an external database with a chart-managed Secret.
 
 | Resource | Notes |
 |----------|-------|
-| Deployment | Has N replicas, or an HPA. Probes: startup and liveness on `/healthz`, readiness on `/readyz`, which checks the database. Rolling updates use `maxUnavailable: 0`. The `preStop` sleep plus `terminationGracePeriodSeconds` drains pods gracefully. Pods spread across zones and nodes. The pod runs as a non-root UID with a read-only root filesystem, all capabilities dropped, the `RuntimeDefault` seccomp profile and no service account token. |
+| Deployment | N replicas, or an HPA. Probes: startup and liveness on `/healthz`, readiness on `/readyz`, which checks the database. Rolling updates use `maxUnavailable: 0`. The `preStop` sleep plus `terminationGracePeriodSeconds` drains pods gracefully. Pods spread across zones and nodes. The pod runs as a non-root UID with a read-only root filesystem, all capabilities dropped, the `RuntimeDefault` seccomp profile and no service account token. |
 | Migration Job | A `pre-install`/`pre-upgrade` hook that runs `oxidocket migrate`. App pods then start with `OXIDOCKET_SKIP_MIGRATIONS=1`. A failed Job is kept for `kubectl logs`; a successful one is deleted. |
-| Secret | Only created without `existingSecret`. It is always a pre-install/pre-upgrade hook (see below). If you leave `secret-key` empty, the chart generates 32 random bytes (base64) and keeps them across upgrades. The server refuses to start without the key (it encrypts email addresses and SSO credentials), so with `existingSecret` the Secret must contain it; the chart fails when it can see the Secret lacks the key. Back the key up with the database. |
-| Service | Has two: `http` (port 80) for the app, and a separate `-metrics` Service on 9090 that the Ingress never exposes. |
+| Secret | Only created without `existingSecret`. It is always a pre-install/pre-upgrade hook (see below). If you leave `secret-key` empty, the chart generates one and keeps it across upgrades. With `existingSecret`, the Secret must contain the key: the chart fails if it can read the Secret and the key is missing. Back the key up with the database ([The secret key](operations.md#the-secret-key)). |
+| Service | Two Services: `http` (port 80) for the app, and a separate `-metrics` Service on 9090 that the Ingress never exposes. |
 | Ingress | Optional. |
 | HorizontalPodAutoscaler | Optional. Scales on CPU, and optionally on memory. |
 | PodDisruptionBudget | Uses `maxUnavailable: 1`, so it never blocks node drains. |
@@ -263,14 +254,14 @@ chart's own database exists.
 
 **The chart Secret is always a Helm hook.** Without `existingSecret`, the
 chart-managed Secret must exist before the migration hook runs. It is a
-`pre-install`/`pre-upgrade` hook in every mode, so switching
-`migrations.mode`, `postgresql.enabled` or `existingSecret` never moves it
-between hook and release ownership; a move like that would delete it or
-make it collide on upgrade. It also carries `helm.sh/resource-policy: keep`,
+`pre-install`/`pre-upgrade` hook in every mode. So changing
+`migrations.mode`, `postgresql.enabled` or `existingSecret` never changes who
+owns it. A change of owner would delete the Secret or cause a conflict on
+upgrade. It also carries `helm.sh/resource-policy: keep`,
 so an upgrade from a chart version that listed it as an ordinary release
 resource (0.1.0 in app mode) does not delete it. `helm uninstall` therefore
 leaves it behind, together with the generated `secret-key`, and a reinstall
-reuses it. Delete it by hand if you really want it gone:
+reuses it. To remove it, delete it by hand:
 `kubectl delete secret <release>-oxidocket`.
 
 Hook resources are not part of the release manifest. The Secret therefore does
@@ -295,7 +286,7 @@ before anything reaches the cluster.
 
 `deploy/k8s/oxidocket.yaml` holds plain manifests rendered from the chart.
 They use migrations in `app` mode, an existing Secret named `oxidocket`, no
-Ingress and no HPA. Customise them with kustomize:
+Ingress and no HPA. Customize them with kustomize:
 
 ```sh
 kubectl create namespace oxidocket

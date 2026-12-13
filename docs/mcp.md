@@ -1,20 +1,21 @@
 # MCP: let an AI agent work with your issues
 
 OxiDocket has a built-in [Model Context Protocol](https://modelcontextprotocol.io)
-server at **`/mcp`**. An AI agent that holds an API key can search, read,
-create, edit and delete issues and look up users, but **only for the operations
-that key was explicitly granted**, and **never beyond what the key's owner may do
-right now**.
+server at **`/mcp`**. An AI agent that holds an API token can search, read,
+create, edit and delete issues, and look up users. It can use **only the
+operations granted to that token**, and it can **never do more than the token's
+owner may do at that moment**.
 
 * Endpoint: `POST https://<your-instance>/mcp` (MCP "Streamable HTTP",
   stateless: no sessions, any pod can answer; `GET` is `405`).
-* Protocol versions: `2025-11-25`, `2025-06-18` (`2025-03-26` allowed JSON-RPC
-  batches, which are not supported, so it is not offered). A client that asks
-  for another version gets `400` listing the supported ones. (The
-  `2026-07-28` revision, which drops `initialize`, is a follow-up.)
+* Protocol versions: `2025-11-25` and `2025-06-18`. `2025-03-26` is not
+  offered, because it allows JSON-RPC batches and OxiDocket does not support
+  them. A client that asks for another version gets `400` listing the
+  supported ones. The `2026-07-28` revision, which drops `initialize`, is not
+  supported yet.
 * Authentication: `Authorization: Bearer odk_...`. Cookies are ignored.
 
-## 1. Create a key with grants
+## 1. Create an API token with grants
 
 Settings > API tokens > Create token. Besides the REST scopes there is an
 **AI agents (MCP)** section with one checkbox per grant. Or over the API (browser
@@ -38,30 +39,30 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `issues.delete` | `delete_issue` | delete issues |
 | `users.find` | `find_users` | find users by name or email (and name them in assignee fields) |
 
-The key is shown **once**. Treat it like a password and give it an expiry.
+The token is shown **once**. Treat it like a password and give it an expiry.
 
 ### How grants relate to everything else
 
 * **Grants and REST scopes are independent.** The legacy `read`/`write`/`admin`
-  scopes imply nothing on `/mcp` (an old key has no grants: `tools/list` is empty
-  and every call is refused). Grants imply nothing on REST.
-* **A key may have scopes, grants, or both.** A key created with grants and *no*
-  scopes is stored with the scope marker `mcp` and is refused on **every** REST
-  route (reads included): it can only be used on `/mcp`. (Empty scopes would
-  mean "full REST access" for a legacy key, so they are never used for this.)
-* **A grant is a ceiling, checked at every call.** A key granted
-  `issues.delete` whose owner may not delete in that project cannot delete.
-  Remove the owner from a project, deactivate them, or demote an administrator,
-  and the key loses that right at once. Private projects answer "not found" to
+  scopes imply nothing on `/mcp`. An old token has no grants, so `tools/list` is
+  empty and every call is refused. Grants imply nothing on REST.
+* **A token may have scopes, grants, or both.** A token created with grants and
+  *no* scopes is stored with the scope marker `mcp` and is refused on **every**
+  REST route (reads included): it can only be used on `/mcp`. Empty scopes are
+  never used for this, because for a legacy token they mean "full REST access".
+* **A grant is an upper limit.** The owner's own rights are also checked at
+  every call. A token granted `issues.delete` whose owner may not delete in that
+  project cannot delete. Remove the owner from a project, deactivate them, or
+  demote an administrator, and the token loses that right at once. Private projects answer "not found" to
   outsiders, exactly as over REST.
-* **Key storage.** A key with grants and no scopes is stored under a
+* **Token storage.** A token with grants and no scopes is stored under a
   domain-separated digest (`sha256("oxidocket.mcp-only-key.v1:" || key)`), and
-  the one validator (`auth::validate_token`) checks both digests. Keys with REST
+  the one validator (`auth::validate_token`) checks both digests. Tokens with REST
   scopes are stored under the plain digest.
-* Revoked, expired and deactivated-owner keys are refused, as is an owner who
+* Revoked, expired and deactivated-owner tokens are refused, as is an owner who
   must change their password. Each use updates `last_used_at`.
-* Editing the grants of an existing key is not supported yet: create a new key
-  and revoke the old one.
+* Editing the grants of an existing token is not supported yet: create a new
+  token and revoke the old one.
 
 ## 2. Connect an agent
 
@@ -101,12 +102,12 @@ curl -s https://oxi.example.com/mcp -H "$H" -H 'Content-Type: application/json' 
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_issues","arguments":{"text":"login timeout"}}}'
 ```
 
-Browsers' cross-origin requests are refused (`Origin` must be the instance's own
+Cross-origin requests from browsers are refused (`Origin` must be the instance's own
 `OXIDOCKET_PUBLIC_URL`); agents and CLIs send no `Origin` and are unaffected.
 
 ## 3. The tools
 
-`tools/list` shows only the tools the key is granted. Calling any other tool is a
+`tools/list` shows only the tools the token is granted. Calling any other tool is a
 tool error naming the missing grant. Results are JSON text plus
 `structuredContent`; failures are results with `isError: true` and a plain
 message (not found, forbidden, a field error such as `summary: must not be
@@ -137,45 +138,50 @@ name, an email address, or a fragment of a username or display name (at least
 otherwise the error lists up to 10 candidates (username and display name only) so
 the agent can retry with the exact username.
 
-* A key **without** `users.find` can name people only by id or username (it is
+* A token **without** `users.find` can name people only by id or username (it is
   not a user directory).
-* A **complete** email address matches exactly for any key with `users.find`.
-* **Fragments of email addresses** work only when the key's owner is an
-  administrator (the same ceiling as `GET /users`); for anyone else they match
+* A **complete** email address matches exactly for any token with `users.find`.
+* **Fragments of email addresses** work only when the token's owner is an
+  administrator (the same limit as `GET /users`); for anyone else they match
   nobody, so they cannot be used to discover addresses.
 * An address appears in `find_users` results only where the directory rules allow
   it: the owner's own, and every address for an administrator.
 
 ## How it works (for operators and reviewers)
 
-* **One authorization path.** A tool call runs the same REST handler a client
-  would call, in-process, through the finished application router (so project
-  roles, private-project 404s, workflow rules, validation, audit log,
-  events/SSE, notifications and maintenance mode all apply, once). Each tool maps to a fixed
+* **One authorization path.** A tool call runs the same REST handler that a
+  client would call, in-process, through the finished application router. So
+  all of these apply, exactly once: project roles, private-project 404s,
+  workflow rules, validation, the audit log, events/SSE, notifications and
+  maintenance mode. Each tool maps to a fixed
   `(method, route template)` list in `auth::grants`; nothing is built from tool
   arguments, and ids and keys are validated and percent-encoded first.
 * **The inner request is authorized by the normal `authenticate`.** It carries
-  the key's bearer token (re-validated like any request) plus an internal
+  the API token (re-validated like any request) plus an internal
   `McpGrant { token_id, grant }` request extension, which only code in this
   crate can create. `authenticate` accepts it only if the token is the same,
   still holds the grant, and the matched route is one that grant covers. An
-  outside client cannot send an extension, and a grants-only key is refused on
+  outside client cannot send an extension, and a grants-only token is refused on
   every REST route.
 * **Maintenance mode** blocks the write tools like any non-admin write (reads
   keep working: search uses the `GET` form of the search API).
 * **Why not the `rmcp` SDK?** It was evaluated (rmcp 3.12 with default
   features off, `server` + `transport-streamable-http-server`). It fits axum 0.8
-  without a second HTTP stack, but: it adds 11 crates that are not in the
-  lockfile (`schemars`, `jiff`, `sse-stream`, ...), several of which were
-  younger than the 7-day age gate at the time (rmcp itself was 5.7 days old, so
-  it would have to be pinned to an older release); it frames answers as SSE
-  unless configured otherwise and has a session abstraction we would switch
-  off; and a tool list that differs per key, with authorization shared with the
-  REST handlers, means writing a custom handler around it anyway. The subset
-  needed (`initialize`, `notifications/initialized`, `ping`, `tools/list`,
-  `tools/call`) is a few hundred lines (`crates/oxidocket/src/mcp/`), so it is
-  hand-written, with no new dependency.
-* Requests are limited to 256 KiB and 60 seconds; the REST calls of one tool
-  call share 45 seconds (each at most 25), so a slow `update_issue` still
-  reports what it saved. Audit entries do not (yet) say a change came through MCP: they
-  record the key's owner as the actor.
+  without a second HTTP stack. We did not adopt it for three reasons:
+  - It adds 11 crates that are not in the lockfile (`schemars`, `jiff`,
+    `sse-stream`, ...). Several were younger than the 7-day age gate at the
+    time. rmcp itself was 5.7 days old, so it would have to be pinned to an
+    older release.
+  - It frames answers as SSE unless configured otherwise, and it has a session
+    layer we would switch off.
+  - A tool list that differs per token, with authorization shared with the
+    REST handlers, needs a custom handler around it anyway.
+
+  The subset we need (`initialize`, `notifications/initialized`, `ping`,
+  `tools/list`, `tools/call`) is a few hundred lines
+  (`crates/oxidocket/src/mcp/`), so it is written by hand with no new
+  dependency.
+* Requests are limited to 256 KiB and 60 seconds. All REST calls made by one
+  tool call share 45 seconds, and each may take at most 25 seconds. So a slow
+  `update_issue` can still report what it saved. Audit entries do not yet show
+  that a change came through MCP: they record the token's owner as the actor.
