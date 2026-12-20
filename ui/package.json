@@ -11,16 +11,16 @@
     "install:aged": "npm install --before \"$(node -e \"console.log(new Date(Date.now()-8*864e5).toISOString())\")\""
   },
   "devDependencies": {
-    "@fontsource-variable/bricolage-grotesque": "^5.3.1",
+    "@fontsource-variable/bricolage-grotesque": "^5.3.2",
     "@fontsource-variable/hanken-grotesk": "^5.3.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
-    "jsdom": "^31.0.1",
-    "svelte": "^5.60.2",
-    "vite": "^8.4.1",
+    "jsdom": "^31.3.0",
+    "svelte": "^5.61.0",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2"
   },
   "dependencies": {
     "dompurify": "^3.5.1",
-    "marked": "^18.4.0"
+    "marked": "^18.4.1"
   }
 }
