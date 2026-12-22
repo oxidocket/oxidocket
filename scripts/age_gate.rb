@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MPL-2.0
 # frozen_string_literal: true
 
-# Dependency age gate: every crate in Cargo.lock and every package in the UI's
-# package-lock.json must have been published at least MIN_AGE_DAYS ago.
+# Dependency age gate: every crate in Cargo.lock, every package in the UI's
+# package-lock.json and every container image pinned by digest must be at least
+# MIN_AGE_DAYS old. For crates and packages the publish date counts, for images
+# the build date (see PinnedImages::Repository#built_at).
 #
 #   ruby scripts/age_gate.rb            # check, exit 1 on violations
 #   ruby scripts/age_gate.rb --fix      # also downgrade violating crates
@@ -16,6 +18,7 @@ require "net/http"
 require "time"
 require "uri"
 require "fileutils"
+require_relative "pinned_images"
 
 ROOT = File.expand_path("..", __dir__)
 MIN_AGE_DAYS = Integer(ENV.fetch("AGE_GATE_DAYS", "7"))
@@ -39,6 +42,9 @@ class Registry
 
     @cache[url] = fetch(url)
   end
+
+  # A value that never changes, computed only once.
+  def remember(key) = @cache[key] ||= yield
 
   def fetch(url)
     uri = URI(url)
@@ -128,6 +134,18 @@ def check_npm(reg)
   end
 end
 
+# Asks about all images at once, because each needs several requests in a row.
+def check_images(reg, refs = PinnedImages.refs(ROOT))
+  refs.map do |ref|
+    Thread.new do
+      reg.remember(ref.to_s) { PinnedImages::Repository.new(ref.name).built_at(ref.digest).utc.iso8601 }
+    end
+  end.map(&:value).zip(refs).filter_map do |built, ref|
+    built = Time.parse(built)
+    Violation.new("image", ref.to_s, nil, built, nil) if built > CUTOFF
+  end
+end
+
 def fix_cargo(violations)
   violations.select { |v| v.ecosystem == "cargo" && v.suggestion }.each do |v|
     cmd = ["cargo", "update", "-p", "#{v.name}@#{v.version}", "--precise", v.suggestion]
@@ -141,20 +159,20 @@ if $PROGRAM_NAME == __FILE__
   fix = ARGV.include?("--fix")
   violations = []
   begin
-    violations = check_cargo(reg) + check_npm(reg)
+    violations = check_cargo(reg) + check_npm(reg) + check_images(reg)
   ensure
     reg.save
   end
 
   puts "Age gate: cutoff #{CUTOFF.utc.iso8601} (#{MIN_AGE_DAYS} days)"
   if violations.empty?
-    puts "OK: #{cargo_packages.size} crates and all npm packages are old enough."
+    puts "OK: #{cargo_packages.size} crates, all npm packages and #{PinnedImages.refs(ROOT).size} images are old enough."
     exit 0
   end
 
   violations.each do |v|
     hint = v.suggestion ? " -> try #{v.suggestion}" : ""
-    puts "TOO NEW: #{v.ecosystem} #{v.name}@#{v.version} published #{v.published.utc.iso8601}#{hint}"
+    puts "TOO NEW: #{v.ecosystem} #{[v.name, v.version].compact.join('@')} published #{v.published.utc.iso8601}#{hint}"
   end
   fix_cargo(violations) if fix
   exit 1
