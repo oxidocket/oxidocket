@@ -113,11 +113,13 @@ You can also set both without editing the file:
 
 **Base image updates**: every base image is pinned by multi-arch index
 digest. `ruby deploy/scripts/pin_images.rb` re-resolves the digests in the
-Containerfile, `compose.yaml` and the chart values. Add `--check` to
+Containerfile, `compose.yaml`, the chart values, the CI workflow and
+`scripts/test_db.rb`. Add `--check` to
 report outdated digests without changing files. Review the result and let CI rebuild it. Use this script to
 update the Containerfile. Its `FROM` lines read the image from `ARG`s, and
 Dependabot cannot update those. Dependabot covers only `compose.yaml` and the GitHub
-Actions. Do not adopt a digest younger than 7 days (the dependency age gate).
+Actions. Do not adopt a digest younger than 7 days: the dependency age gate
+refuses it.
 
 **Building from source (developers)**: outside the container you need the
 same libraries; see [Development](../README.md#development). CI installs the

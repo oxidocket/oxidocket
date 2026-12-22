@@ -46,8 +46,8 @@ API.
 4. **Users own their data.** Projects or the whole instance export to a
    versioned, documented archive and import back losslessly. The round-trip
    (export, import, export) must produce identical output.
-5. **Dependency age gate.** Every crate and npm package must be at least 7
-   days old (`ruby scripts/age_gate.rb`). Install npm packages with
+5. **Dependency age gate.** Every crate, npm package and pinned container image
+   must be at least 7 days old (`ruby scripts/age_gate.rb`). Install npm packages with
    `npm run install:aged -- <pkg>` in `ui/`. For Cargo, add with `cargo add`
    and then run `ruby scripts/age_gate.rb --fix`.
 
