@@ -179,6 +179,7 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    | `database-url`             | yes      | `OXIDOCKET_DATABASE_URL`             |
    | `secret-key`               | **yes**  | `OXIDOCKET_SECRET_KEY`               |
    | `bootstrap-admin-password` | no       | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` |
+   | `admin-api-key-hash`       | no       | `OXIDOCKET_ADMIN_API_KEY_HASH`       |
    | `redis-url`                | no       | `OXIDOCKET_REDIS_URL`                |
    | `metrics-token`            | no       | `OXIDOCKET_METRICS_TOKEN`            |
 
@@ -186,7 +187,10 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
 
    Without `bootstrap-admin-password`, nobody can sign on until you create the
    first administrator with `oxidocket create-admin` once the pods are
-   running; see [The first administrator](operations.md#the-first-administrator).
+   running; see [The first administrator](operations.md#the-first-administrator). To
+   do it all through the API instead, add `admin-api-key-hash` and follow [Setting up
+   a new instance with only the
+   API](operations.md#setting-up-a-new-instance-with-only-the-api).
 3. **Write a values file**:
 
    ```yaml

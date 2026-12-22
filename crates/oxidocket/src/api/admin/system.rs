@@ -22,6 +22,7 @@ use crate::{
         settings::{self, EffectiveSignup, SignupMode},
     },
     auth::{AdminUser, password},
+    email,
     error::{ApiResult, Problem},
     state::AppState,
 };
@@ -341,6 +342,7 @@ async fn health_checks(
         forwarded_for_seen: headers.contains_key("x-forwarded-for") || recent,
         active_admins,
         bootstrap: bootstrap_state(&state).await?,
+        master_key: state.config.admin_api_key_hash.is_some(),
         oldest_queued_secs: job_stats.oldest_queued_age_seconds,
         expired_leases: job_stats.expired_leases,
         failed_jobs_24h: job_stats.failed_last_24h,
@@ -365,6 +367,7 @@ async fn health_checks(
             .iter()
             .map(|(k, why)| format!("{k}: {why}"))
             .collect(),
+        email: email::current_state(&state).await?,
     };
     let mut checks = doctor::checks(&facts);
     // Worst first; stable within a status.

@@ -1136,7 +1136,7 @@ async fn restore_settings(
     let current = settings::load(&mut *conn, true).await?;
     let patch = archived.as_object().cloned().unwrap_or_default();
     let restored: Settings = current.settings.patched(&patch)?;
-    let saved = settings::save(&mut *conn, &restored, &restored.to_map(), actor).await?;
+    let saved = settings::save(&mut *conn, &restored, &restored.to_map(), Some(actor)).await?;
     events
         .publish(&mut *conn, &settings::updated_event(saved.version))
         .await?;

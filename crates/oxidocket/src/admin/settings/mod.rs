@@ -94,12 +94,13 @@ pub async fn load<'e>(db: impl PgExecutor<'e>, lock: bool) -> sqlx::Result<Store
 
 /// Write the `changed` settings (the keys of [`Settings::diff`]) into the
 /// row, merging rather than replacing. The caller holds the row lock from
-/// [`load`] and audits and publishes in the same transaction.
+/// [`load`] and audits and publishes in the same transaction. `by` is `None`
+/// when no user made the change.
 pub async fn save<'e>(
     db: impl PgExecutor<'e>,
     settings: &Settings,
     changed: &Map<String, Value>,
-    by: Uuid,
+    by: Option<Uuid>,
 ) -> sqlx::Result<Stored> {
     let doc: Map<String, Value> = settings
         .to_map()

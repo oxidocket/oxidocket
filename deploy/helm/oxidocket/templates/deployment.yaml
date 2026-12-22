@@ -110,6 +110,7 @@ spec:
             {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_REDIS_URL" "secret" $secret "key" $keys.redisUrl "optional" true) | nindent 12 }}
             {{- end }}
             {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD" "secret" $secret "key" $keys.bootstrapAdminPassword "optional" true) | nindent 12 }}
+            {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_ADMIN_API_KEY_HASH" "secret" $secret "key" $keys.adminApiKeyHash "optional" true) | nindent 12 }}
             {{- include "oxidocket.secretEnv" (dict "name" "OXIDOCKET_METRICS_TOKEN" "secret" $secret "key" $keys.metricsToken "optional" true) | nindent 12 }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}

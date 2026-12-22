@@ -7,6 +7,8 @@
 
 use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
+use crate::auth::master_key::MasterKeyHash;
+
 #[derive(Clone)]
 pub struct Config {
     /// `OXIDOCKET_DATABASE_URL` (falls back to `DATABASE_URL`).
@@ -31,6 +33,10 @@ pub struct Config {
     /// `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD`: if set and no users exist, an
     /// `admin` account is created on startup with this password.
     pub bootstrap_admin_password: Option<String>,
+    /// `OXIDOCKET_ADMIN_API_KEY_HASH`: SHA-256 (64 lowercase hex characters)
+    /// of the master admin API key; unset, there is no such key. The key
+    /// itself is never configured. See `auth::master_key`.
+    pub admin_api_key_hash: Option<MasterKeyHash>,
     /// `OXIDOCKET_SECRET_KEY` (required): 32 random bytes, base64-encoded
     /// (`openssl rand -base64 32`). Encrypts personal data (email addresses)
     /// and stored secrets (SSO bind passwords, client secrets) before they
@@ -71,6 +77,7 @@ impl fmt::Debug for Config {
             .field("redis_url", &self.redis_url.as_ref().map(|_| "<redacted>"))
             .field("workers", &self.workers)
             .field("log_json", &self.log_json)
+            .field("admin_api_key_hash", &self.admin_api_key_hash)
             .field("force_local_login", &self.force_local_login)
             .field("allow_signup", &self.allow_signup)
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
@@ -151,6 +158,17 @@ pub fn listen_from_env() -> Result<SocketAddr, ConfigError> {
     parse("OXIDOCKET_LISTEN", SocketAddr::from(([0, 0, 0, 0], 8080)))
 }
 
+/// Whether a base URL can only be opened on the machine the server runs on
+/// (`localhost`, a loopback address, or the unspecified address).
+pub fn is_local_url(url: &str) -> bool {
+    match url::Url::parse(url).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
+    }
+}
+
 impl Config {
     /// Interpret `OXIDOCKET_METRICS_LISTEN`: `host:port` enables the listener;
     /// unset, `off`, `false` or `disabled` leaves it off.
@@ -194,6 +212,24 @@ impl Config {
             .map_err(|e| ConfigError(format!("OXIDOCKET_SECRET_KEY: {e}")))
     }
 
+    /// Interpret `OXIDOCKET_ADMIN_API_KEY_HASH`. The error never repeats the
+    /// value: it may be the key itself, pasted by mistake.
+    pub fn admin_api_key_hash_from(
+        value: Option<&str>,
+    ) -> Result<Option<MasterKeyHash>, ConfigError> {
+        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        MasterKeyHash::parse(v).map(Some).ok_or_else(|| {
+            ConfigError(
+                "OXIDOCKET_ADMIN_API_KEY_HASH must be the SHA-256 hash of the key, as 64 \
+                 lowercase hexadecimal characters, not the key itself. Make one with \
+                 `ruby scripts/hash_api_key.rb`"
+                    .into(),
+            )
+        })
+    }
+
     pub fn metrics_listen_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
         match value.map(str::trim) {
             None | Some("off" | "false" | "disabled") => Ok(None),
@@ -225,6 +261,9 @@ impl Config {
             workers: parse("OXIDOCKET_WORKERS", 4)?,
             log_json: var("OXIDOCKET_LOG_FORMAT").is_none_or(|f| f != "pretty"),
             bootstrap_admin_password: var("OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD"),
+            admin_api_key_hash: Self::admin_api_key_hash_from(
+                var("OXIDOCKET_ADMIN_API_KEY_HASH").as_deref(),
+            )?,
             secret_key: Self::secret_key_from(var("OXIDOCKET_SECRET_KEY").as_deref())?,
             force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
@@ -254,6 +293,7 @@ impl Config {
             workers: 1,
             log_json: false,
             bootstrap_admin_password: None,
+            admin_api_key_hash: None,
             secret_key: crate::crypto::SecretKey::from_bytes([7; 32]),
             force_local_login: false,
             allow_signup: false,
@@ -276,6 +316,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_urls_are_recognized() {
+        for local in [
+            "http://localhost:8080",
+            "https://LOCALHOST",
+            "http://oxi.localhost",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://0.0.0.0:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(is_local_url(local), "{local}");
+        }
+        for other in [
+            "https://pm.example.com",
+            "http://10.0.0.5",
+            "https://localhost.example.com",
+        ] {
+            assert!(!is_local_url(other), "{other}");
+        }
+    }
+
+    #[test]
     fn the_secret_key_is_mandatory_and_validated() {
         let missing = Config::secret_key_from(None).unwrap_err().to_string();
         assert!(
@@ -289,5 +351,43 @@ mod tests {
         assert!(Config::secret_key_from(Some(&short)).is_err());
         let ok = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 32]);
         assert!(Config::secret_key_from(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_admin_key_hash_is_refused_without_repeating_it() {
+        let hash = "ab".repeat(32);
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(Config::admin_api_key_hash_from(unset).unwrap().is_none());
+        }
+        // Secrets made from files often end in a newline.
+        for ok in [hash.clone(), format!("{hash}\n")] {
+            assert!(
+                Config::admin_api_key_hash_from(Some(&ok))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let key = format!("odk_{}", "A".repeat(43));
+        for bad in [&key, "nonsense", &hash.to_uppercase(), &hash[..62]] {
+            let error = Config::admin_api_key_hash_from(Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("OXIDOCKET_ADMIN_API_KEY_HASH"), "{error}");
+            assert!(!error.contains(bad), "{error}");
+        }
+    }
+
+    #[test]
+    fn debug_output_does_not_contain_the_admin_key_hash() {
+        let mut config = Config::for_tests("postgres://unused");
+        config.admin_api_key_hash =
+            Config::admin_api_key_hash_from(Some(&"ab".repeat(32))).unwrap();
+        let shown = format!("{config:?}");
+        assert!(
+            shown.contains("admin_api_key_hash: Some(<redacted>)"),
+            "{shown}"
+        );
+        // Neither as text nor as the bytes (0xab is 171).
+        assert!(!shown.contains("abab") && !shown.contains("171"), "{shown}");
     }
 }

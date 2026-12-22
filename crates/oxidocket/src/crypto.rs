@@ -75,6 +75,20 @@ impl SecretKey {
         m.finalize().into_bytes().into()
     }
 
+    /// [`seal`](Self::seal) a value as JSON (a set of named secrets).
+    pub fn seal_json(&self, aad: &[u8], value: &impl serde::Serialize) -> anyhow::Result<Vec<u8>> {
+        Ok(self.seal(aad, &serde_json::to_vec(value)?))
+    }
+
+    /// Open a value sealed with [`seal_json`](Self::seal_json).
+    pub fn open_json<T: serde::de::DeserializeOwned>(
+        &self,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> anyhow::Result<T> {
+        Ok(serde_json::from_slice(&self.open(aad, sealed)?)?)
+    }
+
     /// Decrypt a value produced by [`seal`](Self::seal) with the same `aad`.
     pub fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, SecretError> {
         let (&version, rest) = sealed.split_first().ok_or(SecretError::Corrupt)?;

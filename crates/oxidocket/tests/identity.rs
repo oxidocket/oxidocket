@@ -1570,6 +1570,43 @@ async fn the_last_active_admin_cannot_be_demoted_or_deactivated(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn promoting_an_unknown_user_changes_and_records_nothing(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    app.patch(&format!("/api/v1/users/{}", uuid::Uuid::now_v7()))
+        .token(&root)
+        .json(json!({ "is_admin": true }))
+        .send()
+        .await
+        .assert_status(404);
+    assert_eq!(audit_count(&app, "user.update").await, 0);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn promoting_a_deactivated_user_does_not_reactivate_them(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let bob = app.user("bob").await;
+    let change = async |body: Value| {
+        let path = format!("/api/v1/users/{}", bob.id);
+        let res = app.patch(&path).token(&root).json(body).send().await;
+        res.assert_status(200);
+        res.json
+    };
+    change(json!({ "is_active": false })).await;
+    let promoted = change(json!({ "is_admin": true })).await;
+    assert_eq!(promoted["is_admin"], true);
+    assert_eq!(promoted["is_active"], false);
+    login(&app, "bob", PASSWORD).await.assert_status(401);
+
+    // Once someone reactivates the account, it has the rights.
+    change(json!({ "is_active": true })).await;
+    let signed_on = login(&app, "bob", PASSWORD).await;
+    signed_on.assert_status(200);
+    assert_eq!(signed_on.json["user"]["is_admin"], true);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn admins_reset_passwords(pool: PgPool) {
     let app = TestApp::new(pool);
     let alice = app.user("alice").await;

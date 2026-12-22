@@ -4,13 +4,14 @@ This guide covers running OxiDocket after it is installed. See
 [deploy.md](deploy.md) for installation.
 
 - [Configuration reference](#configuration-reference)
+- [Setting up a new instance with only the API](#setting-up-a-new-instance-with-only-the-api)
 - [Health, probes and graceful shutdown](#health-probes-and-graceful-shutdown)
 - [Metrics](#metrics)
 - [Scaling](#scaling)
 - [Backup and restore](#backup-and-restore)
 - [Personal data at rest](#personal-data-at-rest)
 - [Upgrading](#upgrading)
-- [Administration](#administration)
+- [Administration](#administration) (including [outgoing email](#outgoing-email))
 - [Troubleshooting](#troubleshooting)
 
 ## Configuration reference
@@ -23,17 +24,18 @@ value stops the server at startup with a message that names the variable.
 |----------|---------|-------------|
 | `OXIDOCKET_DATABASE_URL` | **required** | PostgreSQL URL, for example `postgres://user:pass@host:5432/oxidocket?sslmode=require`. Falls back to `DATABASE_URL`. **Secret.** |
 | `OXIDOCKET_LISTEN` | `0.0.0.0:8080` | Address for the UI, the API and the health probes. |
-| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
+| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. [Invitations](#inviting-people) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
 | `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
 | `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
 | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed on. Alternatively use `oxidocket create-admin`; see [The first administrator](#the-first-administrator). **Secret.** |
+| `OXIDOCKET_ADMIN_API_KEY_HASH` | unset | Turns on the master admin API key: the SHA-256 of the key, as 64 lowercase hexadecimal characters. Never set it to the key itself. See [The master admin API key](#the-master-admin-api-key). Chart: `secrets.adminApiKeyHash`. |
 | `OXIDOCKET_ALLOW_SIGNUP` | `false` | Lets users register themselves. Accepts `1/true/yes/on` or `0/false/no/off`; when off, administrators create the accounts. Chart: `config.allowSignup`. |
 | `OXIDOCKET_TRUSTED_PROXY_HOPS` | `0` (chart: `1` when `ingress.enabled`) | The number of reverse proxies (ingress controller, load balancer) in front of the pods that append to `X-Forwarded-For`. OxiDocket reads the client IP address that many entries from the right. `0` ignores the header. **Set it correctly behind a proxy.** If it is too low, all clients seem to share the proxy's IP address, and the per-IP sign-on limit locks everyone out. If it is too high, clients can fake their IP address. Count one per proxy: a cloud load balancer in front of ingress-nginx makes 2. Chart: `config.trustedProxyHops`, where `null` means automatic. |
-| `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed sign-ons allowed per account from one client IP address within the window (IPv6 clients count per /64). After this many failures from all addresses together, each further attempt is delayed. The delay starts at 250 ms and doubles up to 4 s. Also the per-address signup limit and the limit on wrong current passwords at `/me/password`. The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
-| `OXIDOCKET_LOGIN_MAX_PER_IP` | `50` | Failed sign-ons allowed per client IP address (IPv6: per /64) within the window, across all accounts. This depends on `OXIDOCKET_TRUSTED_PROXY_HOPS`. Chart: `config.loginMaxPerIp`. |
+| `OXIDOCKET_LOGIN_MAX_PER_USER` | `10` | Failed sign-ons allowed per account from one client IP address within the window (IPv6 clients count per /64). After this many failures from all addresses together, each further attempt is delayed. The delay starts at 250 ms and doubles up to 4 s. Also the per-address signup limit, the limit on wrong current passwords at `/me/password` and the failed attempts to accept one [invitation](#inviting-people). The limit holds across all pods. Chart: `config.loginMaxPerUser`. |
+| `OXIDOCKET_LOGIN_MAX_PER_IP` | `50` | Failed sign-ons allowed per client IP address (IPv6: per /64) within the window, across all accounts. Also the failed attempts to use an invitation, counted separately. This depends on `OXIDOCKET_TRUSTED_PROXY_HOPS`. Chart: `config.loginMaxPerIp`. |
 | `OXIDOCKET_LOGIN_MAX_PER_ACCOUNT` | `100` | Failed sign-ons per account from all addresses together. At this ceiling the account is **locked** until the window passes; see [Locked-out accounts](#locked-out-accounts). Add it through `extraEnv` in the chart. |
 | `OXIDOCKET_LOGIN_WINDOW_MINUTES` | `15` | The sliding window for all sign-on limits. Chart: `config.loginWindowMinutes`. |
 | `OXIDOCKET_REDIS_URL` | unset | Optional Redis URL. It is accepted and validated, but the current release coordinates entirely through PostgreSQL, so Redis is not needed. **Secret.** |
@@ -75,7 +77,7 @@ migrations and exits · `oxidocket openapi` prints the OpenAPI document ·
 
 A new instance has no accounts. Until the first one exists, the server logs a
 warning at startup and the sign-on page says the instance is not set up yet.
-Create the first administrator in one of two ways:
+Create the first administrator in one of four ways:
 
 - Set `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` before the first start. This
   creates `admin` with that password, and is ignored once any account exists.
@@ -91,11 +93,112 @@ Create the first administrator in one of two ways:
   # Kubernetes:
   printf '%s' "$ADMIN_PASSWORD" | kubectl exec -i deploy/oxidocket -- oxidocket create-admin admin
   ```
+- Call the API with [the master admin API key](#the-master-admin-api-key), which
+  also explains `oxi` and `$OXI`. Without a `password`, the server generates
+  one, returns it once as `generated_password`, and requires a new one at the
+  first sign-on:
+
+  ```sh
+  oxi -X POST -H 'Content-Type: application/json' \
+    -d '{"username": "admin", "is_admin": true}' "$OXI/users"
+  ```
+- Invite a person by email with the master admin API key and promote them, so
+  that they choose their own password. See [Setting up a new instance with only
+  the API](#setting-up-a-new-instance-with-only-the-api).
 
 `create-admin` works at any time, so it also recovers an instance whose
 administrators have all lost access. The name must be new, and the password
 must meet the usual policy (at least 10 characters). The account is audited
 as `user.create` with `"via": "cli"`.
+
+### The master admin API key
+
+The master admin API key administers the instance through the API without a
+user account. Use it to set up an instance from a script, before the first
+account exists. The server knows only the key's hash, so reading its
+environment does not reveal the key.
+
+1. Generate a key and its hash:
+
+   ```sh
+   ruby scripts/hash_api_key.rb --generate
+   ```
+
+   This prints the key (`odk_…`) first and its hash on the last line. The key is
+   not shown again: put it in a password manager.
+
+2. Set `OXIDOCKET_ADMIN_API_KEY_HASH` to the **hash** for every pod, and
+   restart. In the chart, set `secrets.adminApiKeyHash`, or put it in your own
+   Secret under `admin-api-key-hash`.
+3. Send the **key** as a bearer token, always over HTTPS. In bash or zsh, run this
+   line on its own and paste the key. It is not shown and does not get into the
+   shell history:
+
+   ```sh
+   read -rs ADMIN_API_KEY
+   ```
+
+   Then define `oxi`, which the examples in this guide use. It is `curl` with the
+   key, passed so that other users of the machine cannot see it in the process
+   list:
+
+   ```sh
+   OXI=https://oxidocket.example.com/api/v1
+   oxi() { curl -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_API_KEY") "$@"; }
+
+   oxi "$OXI/admin/settings"
+   ```
+
+The key can also [make a user an administrator](#inviting-people), invited or not.
+
+**What it can do.** The key works on the administrator operations, which the
+OpenAPI document marks with `x-oxidocket-admin`, and during maintenance mode.
+Everything else answers `403`:
+
+- Operations for signed-on users, such as projects, issues, live updates and
+  `/mcp`. This includes `GET /users` and `GET /users/{id}`, so take a user's id
+  from the response that created the account, from `accepted_user_id` of their
+  [invitation](#inviting-people), or from the audit log.
+- Exports and imports, because each belongs to the administrator who started it.
+  Use an administrator's own API key.
+
+The key cannot demote or deactivate the last active administrator. Its changes
+are in the audit log without an actor and with `"via": "master_key"`.
+
+**Rotate** it by generating a new key, replacing the hash and restarting every
+pod. The old key stops working on a pod when that pod restarts. **Remove** it by
+unsetting the variable and restarting. If you manage the Secret yourself, restart
+with `kubectl rollout restart deploy/oxidocket`: pods read a Secret only when
+they start. If the key leaks, rotate or remove it at once, then look for
+`"via": "master_key"` in the audit log export.
+
+### Setting up a new instance with only the API
+
+This is the whole way from an empty instance to its first administrator, without
+a bootstrap password. The linked sections have the commands and the details.
+
+1. [Generate the master admin API key](#the-master-admin-api-key) and keep it in a
+   password manager.
+2. Set `OXIDOCKET_ADMIN_API_KEY_HASH` to its hash and `OXIDOCKET_PUBLIC_URL` to the
+   address people open, then start (or restart) every pod.
+3. Define `$OXI` and `oxi` in your shell as shown in [the same
+   section](#the-master-admin-api-key). `GET /admin/settings` shows that the key
+   works.
+4. Set up email with [SendGrid](#sendgrid) or [Amazon SES](#amazon-ses).
+5. [Send a test message](#testing-the-settings) to yourself. Continue when it answers
+   `"ok": true` and the message has arrived.
+6. [Invite](#inviting-people) the future administrator, and wait until they have
+   followed the link and the invitation's `state` is `accepted`.
+7. [Promote them](#inviting-people): `PATCH /users/<accepted_user_id>` with
+   `{"is_admin": true}`. It takes effect at once, also where they are already
+   signed on.
+8. Check the [audit log](#administration), `GET /admin/audit`. It lists the email
+   settings, the test message, the invitation and the promotion, each with
+   `"via": "master_key"`, and the person accepting and signing on. It does not list
+   steps 1 to 3 or the delivery of the invitation, which the invitation itself shows.
+
+From then on that person can administer the instance. If you no longer need the
+master key, [remove it](#the-master-admin-api-key).
 
 ## Health, probes and graceful shutdown
 
@@ -186,8 +289,8 @@ upload, plus the job's heartbeat). The pool connects only while jobs run and
 closes idle connections after a minute.
 
 A job that fails because the database is busy or unreachable is queued again
-and retried later (after 10 s, 40 s, 90 s, …, up to its attempt limit), not
-failed for good. If the database is still down when the job ends, the worker
+and retried later (after 10 s, 40 s, 90 s, …, up to its attempt limit: 3 attempts
+for most jobs, 31 for [invitation emails](#inviting-people)), not failed for good. If the database is still down when the job ends, the worker
 keeps trying to record that (after 0.5 s, then doubling up to 30 s) and does so
 as soon as the database is back. It gives up after the job's 5-minute lease, or
 at shutdown; the job is then re-queued when the lease expires.
@@ -285,7 +388,9 @@ identity-provider identity of SSO accounts (`users.external_id_ct`: a SAML
 `NameID` is often an email address and an LDAP subject a distinguished name),
 usernames, display names and avatar URLs (`users.username_ct`,
 `display_name_ct`, `avatar_url_ct`), the client IP address and user agent of every session
-(`sessions.ip_ct`, `user_agent_ct`), the personal values in audit payloads and
+(`sessions.ip_ct`, `user_agent_ct`), the sender of outgoing email
+(`email_settings.from_address_ct`, `from_name_ct`, `reply_to_ct`), the addresses of
+invitations (`invitations.email_ct`), the personal values in audit payloads and
 import results, and the staged export and import archives. Email addresses that
 people write into free text (descriptions, comments, history, filter queries,
 token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
@@ -299,7 +404,7 @@ without a class.
   a version byte so a keyring can be added later.
 - **Finding an account.** Sign-on by email, signup and SSO account matching need
   exact lookups, and uniqueness needs to compare email addresses. For that the row
-  also stores `email_bidx`, a keyed HMAC-SHA-256 of the normalized address
+  (like that of an invitation) also stores `email_bidx`, a keyed HMAC-SHA-256 of the normalized address
   (lower-cased, domain in IDNA form; this is Unicode lower-casing, not full case
   folding, so for example the Greek `ας` and `ασ` stay different addresses). Without `OXIDOCKET_SECRET_KEY` it reveals
   nothing, but equal addresses have equal indexes, so someone holding the
@@ -345,8 +450,8 @@ keep it in a Secret, and back it up together with the database. The chart
 generates one if you leave it empty.
 
 - **What it protects.** It encrypts the personal data above and the stored
-  SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys), and
-  it keys the blind indexes.
+  SSO credentials (LDAP bind passwords, OIDC client secrets, SAML keys) and email
+  provider credentials, and it keys the blind indexes.
 - **Never change it.** The first start records a check value of the key in
   the database (`instance_key_check`). Every later start (`serve`, `migrate`,
   `create-admin`, also with `OXIDOCKET_SKIP_MIGRATIONS=1`) compares it and
@@ -359,7 +464,8 @@ generates one if you leave it empty.
   address again. Values sealed before stay unreadable: the health check
   *Stored email addresses cannot be read* counts them, users show no email
   until an administrator sets a new address with `PATCH /users/{id}`, and SSO
-  providers need their secrets entered again (see [sso.md](sso.md#server-configuration)).
+  providers need their secrets entered again (see [sso.md](sso.md#server-configuration)), and so do the
+  [email settings](#outgoing-email).
 - **Chart upgrades.** Chart 0.1.0 generated an incompatible key. Chart 0.2.0
   refuses to upgrade until you replace it.
 
@@ -373,17 +479,27 @@ changes for users. The database holds no readable address (a database dump shows
 references and ciphertext). The design, what is and is not detected and the
 known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-data-protection-impact).
 
-- **Right to be forgotten.** Administrators find and erase an address:
+- **Right to be forgotten.** Administrators find and erase an address (for `oxi`
+  and `$OXI`, see [The master admin API key](#the-master-admin-api-key)):
 
   ```sh
-  curl -sX POST $URL/api/v1/admin/pi/find -H "Authorization: Bearer $TOKEN" \
+  oxi -s -X POST "$OXI/admin/pi/find" \
        -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
-  # {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
-  #   "owner_id":"...","owner_column":"description","project_key":"OXI",
-  #   "issue_key":"OXI-12","match":"exact"}, ...]}
-  curl -sX POST $URL/api/v1/admin/pi/erase -H "Authorization: Bearer $TOKEN" \
+  ```
+
+  ```json
+  {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
+    "owner_id":"...","owner_column":"description","project_key":"OXI",
+    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1}
+  ```
+
+  ```sh
+  oxi -s -X POST "$OXI/admin/pi/erase" \
        -H 'content-type: application/json' -d '{"email": "ada@example.com"}'
-  # {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1}
+  ```
+
+  ```json
+  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1}
   ```
 
   `match` is `exact` where the text holds the address and `alias` where it holds
@@ -395,11 +511,13 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
 
   Erasing deletes the stored values (the address is gone for good: backups
   taken before the call still hold it, as with any erasure), and every text that
-  mentioned it reads `[removed]`. It is idempotent and matches the address in
+  mentioned it reads `[removed]`. The [invitations](#inviting-people) sent to the
+  address are deleted too, in any state (`invitations` is their number), and a
+  link that is still open stops working. Erasing is idempotent and matches the address in
   any case. The audit log records that a lookup or an erasure happened, its
   kind and count, never the address. A lookup lists at most 500 places (and
-  the total). It does not touch the account of a user with that address:
-  deactivate or delete the user separately.
+  the total). It does not touch the account of a user with that address, also
+  one created with an invitation: deactivate or delete the user separately.
 - **Archives** carry the text as written (users own their data); an archive
   made before an erasure still contains the address.
 - **Cost.** Reading a page of issues or comments costs one extra query to
@@ -575,7 +693,8 @@ Compose: `podman compose -f deploy/compose.yaml up -d --build`.
 
 Administrators manage the running instance through `/api/v1/admin/*`
 (admin accounts only; an API token needs the `admin` scope, which
-`POST /me/tokens` grants together with `read` and `write`). Settings edits
+`POST /me/tokens` grants together with `read` and `write`), or with
+[the master admin API key](#the-master-admin-api-key). Settings edits
 carry optimistic concurrency: send the `ETag` from `GET /admin/settings`
 back as `If-Match`, and a `409` with the current document means someone
 else saved first.
@@ -607,7 +726,7 @@ Each client IP address (IPv6: each /64) gets `OXIDOCKET_LOGIN_MAX_PER_USER` (10)
 signup attempts per window, successful or not. Sign-on itself does not leak:
 every failure gets the same answer, and so does a lockout. If account names
 or email addresses are sensitive for you, keep signup `off` and create
-accounts as an administrator (invite-only). `domains` mode does **not** help
+accounts as an administrator or [invite people](#inviting-people). `domains` mode does **not** help
 here: addresses are not verified, so anyone can type an allowed address and
 probe usernames the same way.
 
@@ -616,7 +735,8 @@ with `503` and a `Retry-After` header (from `expected_end_at`, else 5
 minutes); the problem `detail` is your message followed by "Try again in
 about N minutes." Reads keep working. These writes stay open for everyone:
 
-- everything under `/api/v1/auth/` except `POST /auth/signup` (signing on
+- everything under `/api/v1/auth/` except creating an account with
+  `POST /auth/signup` or `POST /auth/invitations/accept` (signing on
   and out, so an administrator can always get in to switch it off);
 - `PUT /api/v1/me/preferences` (personal UI preferences such as the theme).
 
@@ -627,9 +747,256 @@ with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and
 
 **Health checks**: `GET /admin/system/health-checks` runs named checks (HTTPS
 public URL, secret key, proxy hops, number of administrators, bootstrap
-password, stuck or failed jobs, migrations, maintenance mode, signup policy)
+password, master admin API key, stuck or failed jobs, migrations, maintenance
+mode, signup policy, email)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
+
+### Inviting people
+
+An administrator, or the [master admin API key](#the-master-admin-api-key)
+before any account exists, invites a person by email address. The person gets a
+link, opens it, chooses a username, display name and password, and is signed on.
+Invitations work with signup `off`. They need:
+
+- [outgoing email](#outgoing-email), set up and enabled;
+- `OXIDOCKET_PUBLIC_URL` with the address people open. Unset, or with
+  `localhost`, the link would lead to the reader's own machine;
+- the web UI, which shows the page behind the link. The image includes it;
+- username and password sign-on. If it is turned off, people use
+  [single sign-on](sso.md) instead, which by default creates their account the
+  first time.
+
+If email, the public URL or password sign-on is missing, inviting answers `409`
+and says which. For `oxi` and `$OXI`, see [The master admin API
+key](#the-master-admin-api-key).
+
+**Invite.** The response has the id of the invitation:
+
+```sh
+oxi -X POST -H 'Content-Type: application/json' \
+  -d '{"email": "ada@example.com"}' "$OXI/admin/invitations"
+```
+
+**Follow up.** See whether one was sent and accepted, or list those still open:
+
+```sh
+oxi "$OXI/admin/invitations/<invitation id>"
+```
+
+```sh
+oxi "$OXI/admin/invitations?state=pending"
+```
+
+**Send it again** with a new link:
+
+```sh
+oxi -X POST "$OXI/admin/invitations/<invitation id>/resend"
+```
+
+**Withdraw it:**
+
+```sh
+oxi -X POST "$OXI/admin/invitations/<invitation id>/revoke"
+```
+
+**Make them an administrator.** An invitation never grants that, not even to the
+first account of an instance. Once `state` is `accepted`, `accepted_user_id` is
+the id of the account. The request is the same for any other user id:
+
+```sh
+oxi -X PATCH -H 'Content-Type: application/json' \
+  -d '{"is_admin": true}' "$OXI/users/<accepted_user_id>"
+```
+
+As soon as someone has accepted, `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` no longer
+creates an account, because the instance has a user.
+
+**States.** `pending`, `accepted`, `expired` (after 7 days) and `revoked`.
+Resending starts a new 7 days, also for an expired invitation, and ends the
+earlier link. An address has one account or one pending invitation: inviting it
+again answers `409` with the id of the existing one. A new invitation revokes an
+expired one of the same address. Invitations are deleted 90 days after they were
+accepted, revoked or expired; the audit log keeps who joined. To remove an
+address sooner, [erase it](#free-text-and-erasure).
+
+**Delivery.** `delivery.status` is `queued`, `retrying`, `sent`, `failed` or
+`skipped` (when its turn came, the invitation was no longer pending, or the
+address had an account by then).
+Temporary failures are repeated for about 26 hours, so that a daily quota
+can reset. If the third attempt or a later one gets no answer (a timeout or a
+broken connection), the sending ends, because the message may have arrived.
+`error` says what to do. Fix the cause, then resend. `sent` means that the
+provider accepted the message, not that it arrived.
+
+**The link** is worth an account, so treat it like a password. It works once. Its
+token follows a `#`, which browsers do not send to servers, so it is not in access
+logs; the database has only its hash. A link that cannot be used gets the same
+answer whatever the reason, also when the address got an account in the
+meantime. During maintenance mode accepting answers `503` and the invitation
+stays usable. Creating, resending and revoking are in the audit log as
+`invitation.*`, accepting as `user.signup` with the `invitation_id`.
+
+### Outgoing email
+
+OxiDocket sends email through **SendGrid** or **Amazon SES**, over their HTTPS
+APIs (outbound port 443; there is no SMTP). Email is optional and off until
+an administrator sets it up through the API; there are no environment
+variables for it. A change takes effect with the next message, on every pod.
+
+| Request | Effect |
+|---------|--------|
+| `GET /admin/email` | The settings. Secrets are never returned; `secrets_set` names the ones that are stored. |
+| `PATCH /admin/email` | Set up or change. Fields you leave out keep their value; `config` is replaced as a whole. |
+| `POST /admin/email/test` | Send a test message to `{"to": "you@example.com"}`, also while email is turned off. |
+| `DELETE /admin/email` | Remove the settings and the credentials. |
+
+Common fields: `provider` (`sendgrid` or `ses`), `from_address`, and optionally
+`from_name`, `reply_to` and `enabled` (default `true`; `false` pauses
+email). In `secrets`, a string sets a value, `null` clears it, and a name you
+leave out keeps it. Send the `ETag` back as `If-Match` to be told (`409`) if someone
+else changed the settings in the meantime; load them again and repeat your edit.
+
+The provider must have verified the from address or its domain. Set up the
+SPF, DKIM and DMARC records it asks for, or messages end up in spam. Click and
+open tracking are switched off for every message, so links are not rewritten.
+
+For `oxi` and `$OXI` in the examples, see [The master admin API
+key](#the-master-admin-api-key). Those that set up a provider read its secret
+without showing it and send it on standard input, so that it gets neither into the
+shell history nor into the process list. Run each `read` line on its own and paste
+the secret.
+
+#### SendGrid
+
+1. Verify the sender: *Settings > Sender Authentication* (a domain, or a
+   single sender for a trial).
+2. Create a key that can only send: *Settings > API Keys > Create API Key*,
+   choose the restricted (custom) access level and grant only **Mail Send**
+   (scope `mail.send`). OxiDocket needs no other permission.
+3. Store it:
+
+```sh
+read -rs SENDGRID_API_KEY
+```
+
+```sh
+oxi -X PATCH -H 'Content-Type: application/json' -d @- "$OXI/admin/email" <<JSON
+{
+  "provider": "sendgrid",
+  "from_address": "oxidocket@example.com",
+  "from_name": "OxiDocket",
+  "secrets": { "api_key": "$SENDGRID_API_KEY" }
+}
+JSON
+unset SENDGRID_API_KEY
+```
+
+For **EU data residency** you need a SendGrid subuser created in the EU region,
+with an EU dedicated IP address. Authenticate the sending domain **for that
+subuser** with *Make domain EU-pinned* in the advanced settings, also if it is
+already authenticated for global sending, and add the DNS records it shows. Then
+add `"config": {"data_residency": "eu"}` and use an API key of that subuser (see
+[SendGrid's guide](https://www.twilio.com/docs/sendgrid/data-residency) for
+the plan it needs). A key works only in its own region, so changing
+`data_residency` requires entering the key again.
+
+#### Amazon SES
+
+1. In the SES console, **in the region you will use**, verify the domain or
+   address you send from.
+2. New accounts are in the **sandbox**: they send only to verified addresses,
+   200 messages a day. Request production access for the same region.
+3. Create an IAM user for OxiDocket with this policy and no other, and create
+   an access key for it:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "ses:SendEmail",
+    "Resource": [
+      "arn:aws:ses:eu-west-1:111122223333:identity/example.com",
+      "arn:aws:ses:eu-west-1:111122223333:configuration-set/oxidocket"
+    ],
+    "Condition": { "StringEquals": { "ses:FromAddress": "oxidocket@example.com" } }
+  }]
+}
+```
+
+   Leave out the `configuration-set` line if you do not use one. If you
+   verified a single address and not its domain, the identity is that address:
+   `identity/oxidocket@example.com`. In AWS GovCloud (US), ARNs start with
+   `arn:aws-us-gov:` instead of `arn:aws:`. AWS
+   [notes](https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html)
+   that the sandbox can get in the way of such policies: if a test is refused with
+   `not_permitted` there, try again once you have production access.
+
+4. Store the key:
+
+```sh
+read -rs SES_SECRET_KEY
+```
+
+```sh
+oxi -X PATCH -H 'Content-Type: application/json' -d @- "$OXI/admin/email" <<JSON
+{
+  "provider": "ses",
+  "from_address": "oxidocket@example.com",
+  "config": { "region": "eu-west-1", "access_key_id": "AKIA...", "configuration_set": "oxidocket" },
+  "secrets": { "secret_access_key": "$SES_SECRET_KEY" }
+}
+JSON
+unset SES_SECRET_KEY
+```
+
+Replace `AKIA...` with your access key id, which is not secret.
+`configuration_set` is optional. Temporary credentials (`ASIA...`) also need
+the secret `session_token`, read in the same way; they expire, and OxiDocket does
+not renew them.
+Changing `access_key_id` requires entering its secrets again; a stored
+`session_token` is dropped when the new key is a permanent one (`AKIA...`). Regions of the
+AWS China and isolated partitions are not supported.
+
+#### Testing the settings
+
+```sh
+oxi -X POST -H 'Content-Type: application/json' \
+  -d '{"to": "you@example.com"}' "$OXI/admin/email/test"
+```
+
+`"ok": true` means that the provider accepted the message. Check that it arrives,
+and not in spam. Before email is set up, the test answers `409`
+(`email_not_configured`).
+
+#### When a message is not sent
+
+`POST /admin/email/test` answers 200 with `ok: false`, a `message` that says what
+to do, a stable `code` and `retryable`. The codes you are most likely to see:
+
+| `code` | Meaning |
+|--------|---------|
+| `bad_credentials`, `expired_credentials` | The provider refused the key, or the session token expired. |
+| `ip_not_allowed` | SendGrid's IP Access Management does not list the server's outbound address. |
+| `not_permitted` | The key is valid but may not send this: check Mail Send (SendGrid) or the IAM policy (SES). |
+| `unverified_sender` | The provider has not verified the from address (SES: in this region). |
+| `sandbox` | The SES account is in the sandbox and the recipient is not verified. |
+| `throttled`, `quota_exceeded` | Sending too fast, or the account's quota is used up. |
+| `unreachable` | No connection. Check egress on port 443, and the SES region. |
+| `no_answer` | The provider did not answer in time, or the connection broke. The message may have been sent. |
+
+The test sends once. [Invitations](#inviting-people), which are sent in the
+background, repeat the temporary failures (`retryable: true`) with increasing
+delays for about 26 hours. After `no_answer`, which can mean that the message was
+accepted, they stop at the third attempt, so a person gets at most three copies.
+Bounces show up only in the provider's console.
+
+The addresses and credentials are encrypted ([Personal data at
+rest](#personal-data-at-rest)). The audit log records which settings changed and the
+outcome of tests, never an address or a secret, and the provider's own error
+text is not logged, because it can quote addresses. Exports do not contain
+the email settings.
 
 ## Troubleshooting
 

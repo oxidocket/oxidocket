@@ -26,6 +26,10 @@ pub struct AppState {
     /// display name and email address: fragment search and name ordering
     /// (see `users::directory`).
     pub directory: Arc<crate::users::directory::UserDirectory>,
+    /// Base URL of the server that stands in for the email provider. Only in
+    /// test builds, where no real provider is ever called (see `crate::email`).
+    #[cfg(feature = "testing")]
+    pub email_stub: Arc<std::sync::OnceLock<String>>,
 }
 
 impl AppState {
@@ -59,6 +63,8 @@ impl AppState {
             jobs: Arc::new(crate::app::job_registry()),
             metrics: Arc::default(),
             shutdown: crate::coord::shutdown::Shutdown::default(),
+            #[cfg(feature = "testing")]
+            email_stub: Arc::default(),
         }
     }
 }

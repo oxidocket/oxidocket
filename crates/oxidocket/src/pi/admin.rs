@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The right to be forgotten: find and erase every stored occurrence of one
-//! value, by its blind index.
+//! value, by its blind index. For an email address that includes the
+//! invitations sent to it.
 //!
 //! Erasing deletes the `pi_values` rows (crypto-shredding: the original is
 //! gone, every text that pointed at it reads `[removed]`), without rewriting
@@ -13,14 +14,37 @@ use utoipa::ToSchema;
 
 use crate::{
     crypto::SecretKey,
+    email,
     error::{ApiError, ApiResult},
+    invitations, users,
 };
 
-/// The kind of value a request names, and its blind index. The text must be
-/// exactly one value (an email address).
-fn lookup(key: &SecretKey, field: &str, text: &str) -> ApiResult<(&'static str, Vec<u8>)> {
-    super::search::whole_value(key, text)
-        .ok_or_else(|| ApiError::invalid(field, "must be one email address"))
+/// What a request names.
+struct Named {
+    kind: &'static str,
+    /// Its blind index as a value in free text.
+    bidx: Vec<u8>,
+    /// Its blind index as the address of an account or an invitation.
+    address_bidx: [u8; 32],
+}
+
+/// The text must be exactly one value (an email address). An address that is
+/// never recognized in free text (`sales&co@example.com`) can still have an
+/// invitation.
+fn lookup(key: &SecretKey, field: &str, text: &str) -> ApiResult<Named> {
+    let address = users::canonical_email(text.trim());
+    let (kind, bidx) = super::search::whole_value(key, text)
+        .or_else(|| {
+            let valid = email::address_errors(&address).is_empty();
+            let bidx = super::detect::blind_index(key, "email", &address).filter(|_| valid)?;
+            Some(("email", bidx.to_vec()))
+        })
+        .ok_or_else(|| ApiError::invalid(field, "must be one email address"))?;
+    Ok(Named {
+        kind,
+        bidx,
+        address_bidx: users::email::blind_index(key, &address),
+    })
 }
 
 /// Where a value is written.
@@ -66,12 +90,18 @@ pub struct Found {
     pub aliases: i64,
     /// The first [`MAX_LISTED`] places, exact ones first.
     pub owners: Vec<Occurrence>,
+    /// Invitations sent to the address.
+    pub invitations: i64,
 }
 
 /// Every place `email` is written, for review before erasing: the kind
 /// found, how many places there are, and the first [`MAX_LISTED`] of them.
 pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiResult<Found> {
-    let (kind, bidx) = lookup(key, "email", email)?;
+    let Named {
+        kind,
+        bidx,
+        address_bidx,
+    } = lookup(key, "email", email)?;
     let owners = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{HITS}
          SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
@@ -104,11 +134,16 @@ pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiR
     .bind(kind)
     .fetch_one(&mut *conn)
     .await?;
+    let invitations = sqlx::query_scalar("SELECT count(*) FROM invitations WHERE email_bidx = $1")
+        .bind(address_bidx.as_slice())
+        .fetch_one(&mut *conn)
+        .await?;
     Ok(Found {
         kind,
         exact,
         aliases,
         owners,
+        invitations,
     })
 }
 
@@ -121,19 +156,26 @@ pub struct Erased {
     pub aliases: u64,
     /// Values only known by the address, left alone (see [`find`]).
     pub aliases_kept: i64,
+    /// Invitations sent to the address, deleted.
+    pub invitations: u64,
 }
 
-/// Delete every stored value that is `email`, and with `include_aliases` the
-/// values that are only known by it (an address with a word glued to it: it
-/// may be a different person's, so they are left unless asked for). Erasing
-/// twice is fine.
+/// Delete the invitations of `email` and every stored value that is it, and
+/// with `include_aliases` the values that are only known by it (an address with
+/// a word glued to it: it may be a different person's, so they are left unless
+/// asked for). Erasing twice is fine.
 pub async fn erase(
     conn: &mut PgConnection,
     key: &SecretKey,
     email: &str,
     include_aliases: bool,
 ) -> ApiResult<Erased> {
-    let (kind, bidx) = lookup(key, "email", email)?;
+    let Named {
+        kind,
+        bidx,
+        address_bidx,
+    } = lookup(key, "email", email)?;
+    let invitations = invitations::erase(conn, &address_bidx).await?;
     let exact = sqlx::query("DELETE FROM pi_values WHERE value_bidx = $1 AND kind = $2")
         .bind(&bidx)
         .bind(kind)
@@ -169,5 +211,6 @@ pub async fn erase(
         exact,
         aliases,
         aliases_kept,
+        invitations,
     })
 }

@@ -91,13 +91,15 @@
             "databaseUrl": {"type": "string", "minLength": 1},
             "secretKey": {"type": "string", "minLength": 1},
             "bootstrapAdminPassword": {"type": "string", "minLength": 1},
+            "adminApiKeyHash": {"type": "string", "minLength": 1},
             "redisUrl": {"type": "string", "minLength": 1},
             "metricsToken": {"type": "string", "minLength": 1}
           }
         },
         "databaseUrl": {"type": "string", "pattern": "^((postgres|postgresql)://.+)?$"},
         "secretKey": {"type": "string", "description": "Empty, or 32 random bytes base64-encoded (openssl rand -base64 32)", "pattern": "^([A-Za-z0-9+/]{43}=)?$"},
-        "bootstrapAdminPassword": {"type": "string"}
+        "bootstrapAdminPassword": {"type": "string"},
+        "adminApiKeyHash": {"type": "string", "description": "Empty, or the SHA-256 of the master admin API key in lowercase hex (ruby scripts/hash_api_key.rb)", "pattern": "^([0-9a-f]{64})?$"}
       }
     },
     "migrations": {

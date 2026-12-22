@@ -9,32 +9,16 @@
 mod common;
 
 use axum::http::Method;
-use common::TestApp;
+use common::{TestApp, fill_path};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-const ANY_ID: &str = "01936f7e-4c2a-7d10-9b3e-5a4f2c1d0e8b";
 const ADMIN_REQUIRED: &str = "administrator privileges required";
 
 /// Operations a probe must not call: the event stream never completes, and
 /// signing out would turn every later answer into a 401.
 fn skipped(path: &str) -> bool {
     path.ends_with("/events/stream") || path.ends_with("/auth/logout")
-}
-
-fn fill(path: &str) -> String {
-    let mut out = String::new();
-    let mut rest = path;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let end = rest[start..]
-            .find('}')
-            .map_or(rest.len(), |e| start + e + 1);
-        out.push_str(ANY_ID);
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -56,7 +40,9 @@ async fn the_admin_marker_matches_what_the_server_enforces(pool: PgPool) {
             };
             // A fresh session per call: no probe can disturb the next.
             let cookie = app.session(&mia).await;
-            let mut req = app.request(method.clone(), &fill(path)).session(&cookie);
+            let mut req = app
+                .request(method.clone(), &fill_path(path))
+                .session(&cookie);
             if method != Method::GET && method != Method::DELETE {
                 req = req.json(json!({}));
             }

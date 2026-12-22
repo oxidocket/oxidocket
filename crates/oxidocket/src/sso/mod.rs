@@ -184,68 +184,71 @@ pub enum ProviderConfig {
     Saml(saml::SamlConfig),
 }
 
+/// Serde errors become field errors on the offending input
+/// (`config.issuer_url`, `config.mapping.groups`, …). Serde stops at
+/// the first one, so the offending key is dropped and parsing retried
+/// to report every bad setting at once.
+pub fn config_from_value<T: serde::de::DeserializeOwned>(
+    mut v: serde_json::Value,
+) -> Result<T, ApiError> {
+    let mut errors = Errors::default();
+    for _ in 0..32 {
+        let e = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
+            Ok(parsed) if errors.0.is_empty() => return Ok(parsed),
+            Ok(_) => break,
+            Err(e) => e,
+        };
+        let path = e.path().to_string();
+        let raw = e.inner().to_string();
+        let mut segments: Vec<String> = if path == "." || path.is_empty() {
+            Vec::new()
+        } else {
+            path.split('.').map(str::to_owned).collect()
+        };
+        let quoted = |prefix: &str| {
+            raw.strip_prefix(prefix)
+                .and_then(|r| r.split_once('`'))
+                .map(|(name, _)| name.to_owned())
+        };
+        let message = if let Some(name) = quoted("missing field `") {
+            segments.push(name);
+            "is required".to_owned()
+        } else if let Some(name) = quoted("unknown field `") {
+            if segments.last() != Some(&name) {
+                segments.push(name);
+            }
+            "is not a setting for this kind of provider".to_owned()
+        } else if segments.last().is_some_and(|k| k == "timeout_seconds") {
+            "must be between 1 and 120".to_owned()
+        } else {
+            crate::api::body::plain_message(&raw)
+        };
+        errors.add(&segments.join("."), message);
+        // Drop the offending key and try again; stop if it can't be.
+        let Some((last, parents)) = segments.split_last() else {
+            break;
+        };
+        let parent = parents
+            .iter()
+            .try_fold(&mut v, |node, key| node.get_mut(key.as_str()));
+        if parent
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|o| o.remove(last.as_str()))
+            .is_none()
+        {
+            break;
+        }
+    }
+    Err(errors
+        .into_result()
+        .err()
+        .unwrap_or_else(|| ApiError::invalid("config", "is not valid")))
+}
+
 impl ProviderConfig {
     /// Parse, normalise (apply defaults) and validate `value` for `kind`.
     /// Validation errors are keyed `config.<field>`.
     pub fn parse(kind: ProviderKind, value: serde_json::Value) -> Result<Self, ApiError> {
-        /// Serde errors become field errors on the offending input
-        /// (`config.issuer_url`, `config.mapping.groups`, …). Serde stops at
-        /// the first one, so the offending key is dropped and parsing retried
-        /// to report every bad setting at once.
-        fn de<T: serde::de::DeserializeOwned>(mut v: serde_json::Value) -> Result<T, ApiError> {
-            let mut errors = Errors::default();
-            for _ in 0..32 {
-                let e = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
-                    Ok(parsed) if errors.0.is_empty() => return Ok(parsed),
-                    Ok(_) => break,
-                    Err(e) => e,
-                };
-                let path = e.path().to_string();
-                let raw = e.inner().to_string();
-                let mut segments: Vec<String> = if path == "." || path.is_empty() {
-                    Vec::new()
-                } else {
-                    path.split('.').map(str::to_owned).collect()
-                };
-                let quoted = |prefix: &str| {
-                    raw.strip_prefix(prefix)
-                        .and_then(|r| r.split_once('`'))
-                        .map(|(name, _)| name.to_owned())
-                };
-                let message = if let Some(name) = quoted("missing field `") {
-                    segments.push(name);
-                    "is required".to_owned()
-                } else if let Some(name) = quoted("unknown field `") {
-                    if segments.last() != Some(&name) {
-                        segments.push(name);
-                    }
-                    "is not a setting for this kind of provider".to_owned()
-                } else if segments.last().is_some_and(|k| k == "timeout_seconds") {
-                    "must be between 1 and 120".to_owned()
-                } else {
-                    crate::api::body::plain_message(&raw)
-                };
-                errors.add(&segments.join("."), message);
-                // Drop the offending key and try again; stop if it can't be.
-                let Some((last, parents)) = segments.split_last() else {
-                    break;
-                };
-                let parent = parents
-                    .iter()
-                    .try_fold(&mut v, |node, key| node.get_mut(key.as_str()));
-                if parent
-                    .and_then(serde_json::Value::as_object_mut)
-                    .and_then(|o| o.remove(last.as_str()))
-                    .is_none()
-                {
-                    break;
-                }
-            }
-            Err(errors
-                .into_result()
-                .err()
-                .unwrap_or_else(|| ApiError::invalid("config", "is not valid")))
-        }
         // Report every missing required setting at once, before serde stops
         // at the first one.
         let Some(object) = value.as_object() else {
@@ -270,9 +273,15 @@ impl ProviderConfig {
             missing.into_result()?;
         }
         let config = match kind {
-            ProviderKind::Ldap => Self::Ldap(de::<ldap::LdapConfig>(value)?.normalized()),
-            ProviderKind::Oidc => Self::Oidc(de::<oidc::OidcConfig>(value)?.normalized()),
-            ProviderKind::Saml => Self::Saml(de::<saml::SamlConfig>(value)?.normalized()),
+            ProviderKind::Ldap => {
+                Self::Ldap(config_from_value::<ldap::LdapConfig>(value)?.normalized())
+            }
+            ProviderKind::Oidc => {
+                Self::Oidc(config_from_value::<oidc::OidcConfig>(value)?.normalized())
+            }
+            ProviderKind::Saml => {
+                Self::Saml(config_from_value::<saml::SamlConfig>(value)?.normalized())
+            }
         };
         let mut errors = Errors::default();
         match &config {
@@ -512,11 +521,10 @@ impl Provider {
         let Some(sealed) = &self.sealed_secrets else {
             return Ok(Secrets::new());
         };
-        let plain = config
+        config
             .secret_key
-            .open(&Self::secrets_aad(self.id), sealed)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("provider {}: {e}", self.id)))?;
-        serde_json::from_slice(&plain).map_err(|e| ApiError::Internal(e.into()))
+            .open_json(&Self::secrets_aad(self.id), sealed)
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("provider {}: {e}", self.id)))
     }
 
     pub fn secret(&self, config: &Config, name: &str) -> Result<Option<String>, ApiError> {
@@ -532,8 +540,11 @@ impl Provider {
         if secrets.is_empty() {
             return Ok(None);
         }
-        let plain = serde_json::to_vec(secrets).map_err(|e| ApiError::Internal(e.into()))?;
-        Ok(Some(config.secret_key.seal(&Self::secrets_aad(id), &plain)))
+        Ok(Some(
+            config
+                .secret_key
+                .seal_json(&Self::secrets_aad(id), secrets)?,
+        ))
     }
 
     /// OIDC redirect URI to register at the identity provider.
@@ -703,14 +714,17 @@ pub fn certificate_fingerprints(pem: &str) -> Vec<String> {
         .collect()
 }
 
-/// The one outbound HTTP client for identity providers (OIDC discovery,
-/// token exchange, SAML reachability checks). It never follows redirects,
-/// which would open it to SSRF, and times out after 10 seconds.
+/// The one outbound HTTP client, for identity providers (OIDC discovery,
+/// token exchange, SAML reachability checks) and email providers. It never
+/// follows redirects, which would open it to SSRF, and times out after 10
+/// seconds. Connecting has its own, shorter limit, so that a connection that
+/// was never made (`is_connect()`) is told from a missing answer.
 pub fn http_client() -> &'static openidconnect::reqwest::Client {
     use openidconnect::reqwest;
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("static reqwest client configuration is valid")

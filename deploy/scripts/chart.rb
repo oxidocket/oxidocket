@@ -39,6 +39,8 @@ MUST_FAIL = {
   "short secret key" => ["secrets.secretKey=short", "secrets.databaseUrl=postgres://x"],
   "hex secret key (48 bytes once base64-decoded)" =>
     ["secrets.secretKey=#{'ab' * 32}", "secrets.databaseUrl=postgres://x"],
+  "admin API key instead of its hash" =>
+    ["secrets.adminApiKeyHash=odk_#{'A' * 43}", "secrets.databaseUrl=postgres://x"],
   "privileged container" => ["securityContext.privileged=true", "secrets.databaseUrl=postgres://x"],
   "added capabilities" => ["securityContext.capabilities.add[0]=NET_ADMIN", "secrets.databaseUrl=postgres://x"],
   "writable root filesystem" => ["securityContext.readOnlyRootFilesystem=false", "secrets.databaseUrl=postgres://x"],

@@ -79,27 +79,33 @@ export function loadSession() {
   return sessionLoad;
 }
 
+/** Send what makes the server sign this browser on, then become that user. */
+async function signOnWith(path, body) {
+  await api.post(path, body, { auth: false });
+  adopt(await api.get('/me', { auth: false }));
+  sync?.announce('signin', session.user.id);
+}
+
 /**
  * @param {string} username
  * @param {string} password
  * @param {string|null} [ldapProvider] id of an LDAP provider, or null for local accounts
  */
 export async function login(username, password, ldapProvider = null) {
-  const path = ldapProvider ? `/auth/ldap/${encodeURIComponent(ldapProvider)}/login` : '/auth/login';
-  await api.post(path, { username, password }, { auth: false });
-  adopt(await api.get('/me', { auth: false }));
-  sync?.announce('signin', session.user.id);
+  await signOnWith(ldapProvider ? `/auth/ldap/${encodeURIComponent(ldapProvider)}/login` : '/auth/login', { username, password });
 }
 
 /**
  * Create an account (self-registration) and sign in as it.
  * @param {{ username: string, password: string, email?: string|null, display_name?: string|null }} body
  */
-export async function signup(body) {
-  await api.post('/auth/signup', body, { auth: false });
-  adopt(await api.get('/me', { auth: false }));
-  sync?.announce('signin', session.user.id);
-}
+export const signup = (body) => signOnWith('/auth/signup', body);
+
+/**
+ * Create the account an invitation is for, and sign in as it.
+ * @param {{ token: string, username: string, password: string, display_name?: string|null }} body
+ */
+export const acceptInvitation = (body) => signOnWith('/auth/invitations/accept', body);
 
 /** After the forced change at sign-in: the account may use everything again. */
 export function passwordChanged() {

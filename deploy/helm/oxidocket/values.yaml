@@ -69,6 +69,7 @@ secrets:
     databaseUrl: database-url
     secretKey: secret-key
     bootstrapAdminPassword: bootstrap-admin-password
+    adminApiKeyHash: admin-api-key-hash
     redisUrl: redis-url
     metricsToken: metrics-token
   # -- Used only when existingSecret is empty: postgres://user:pass@host:5432/db
@@ -80,6 +81,11 @@ secrets:
   secretKey: ""
   # -- Creates an `admin` account on first start when the database has no users.
   bootstrapAdminPassword: ""
+  # -- Hash of the master admin API key, which administers the instance through
+  # the API without an account. Make both with
+  # `ruby scripts/hash_api_key.rb --generate`; never put the key itself here.
+  # See docs/operations.md, "The master admin API key".
+  adminApiKeyHash: ""
 
 migrations:
   # -- `job`: a pre-install/pre-upgrade hook Job runs `oxidocket migrate` and

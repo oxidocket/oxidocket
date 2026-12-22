@@ -40,6 +40,9 @@
 //! **Signups** count every attempt per address bucket against `per_user`.
 //! **Password changes** (authenticated) have their own per-account `per_user`
 //! bucket, so anonymous login failures never block a signed-in user.
+//! **Invitations** count failures only, so a whole office can accept from one
+//! address: `per_user` per token (trying usernames against one invitation) and
+//! `per_ip` per address bucket (trying tokens).
 //!
 //! **Known, low-severity oracle.** Because a username and its email share a
 //! bucket, an anonymous caller can test whether an email belongs to a given
@@ -94,6 +97,7 @@ pub enum Kind {
     Login,
     Signup,
     Password,
+    Invitation,
 }
 
 impl Kind {
@@ -102,6 +106,7 @@ impl Kind {
             Self::Login => "login",
             Self::Signup => "signup",
             Self::Password => "password",
+            Self::Invitation => "invitation",
         }
     }
 }
@@ -238,6 +243,9 @@ pub async fn admit(
         }
         Kind::Signup => counts.ip_total >= per_user,
         Kind::Password => counts.key_total >= per_user,
+        Kind::Invitation => {
+            counts.key_total >= per_user || counts.ip_total >= i64::from(limits.per_ip)
+        }
     };
     if over {
         return Ok(None); // dropping the transaction releases the locks

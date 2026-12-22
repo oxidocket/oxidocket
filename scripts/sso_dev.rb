@@ -34,6 +34,7 @@ require "net/http"
 require "openssl"
 require "fileutils"
 require "uri"
+require_relative "hash_api_key"
 
 ROOT = File.expand_path("..", __dir__)
 DIR = ENV.fetch("SSO_DEV_DIR", File.join(ROOT, "target", "sso-dev"))
@@ -367,8 +368,8 @@ end
 # server stores it).
 def mint_token
   db = DEV_DB
-  raw = "odk_#{[Random.urandom(32)].pack('m0').tr('+/', '-_').delete('=')}"
-  hash = OpenSSL::Digest::SHA256.hexdigest(raw)
+  raw = HashApiKey.generate
+  hash = HashApiKey.digest(raw)
   sql = "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix) " \
         "SELECT gen_random_uuid(), id, 'sso-dev', decode('#{hash}', 'hex'), '#{raw[0, 8]}' " \
         "FROM users WHERE username = 'admin'"

@@ -14,35 +14,18 @@
 
 mod audit;
 mod audit_text;
+mod email;
+mod invitations;
 mod jobs;
 mod pi;
 mod sessions;
 mod settings;
 mod system;
 
-use serde_json::Value;
 use utoipa_axum::router::OpenApiRouter;
 
 pub use super::pagination::CountedPage;
-use crate::{auth::AdminUser, state::AppState};
-
-/// An audit entry for an administrator's action.
-fn admin_entry<'a>(
-    admin: &AdminUser,
-    action: &'a str,
-    target_type: &'a str,
-    target_id: &impl ToString,
-    data: Value,
-) -> crate::audit::Entry<'a> {
-    crate::audit::Entry {
-        actor_id: Some(admin.id),
-        action,
-        target_type,
-        target_id: target_id.to_string(),
-        project_id: None,
-        data,
-    }
-}
+use crate::state::AppState;
 
 /// OpenAPI modifier: every write operation can answer 503 in maintenance
 /// mode (see `admin::maintenance`), except the exempt sign-on flows.
@@ -96,6 +79,8 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(settings::router())
         .merge(audit::router())
+        .merge(email::router())
+        .merge(invitations::router())
         .merge(jobs::router())
         .merge(system::router())
         .merge(sessions::router())

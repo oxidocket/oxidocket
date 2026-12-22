@@ -68,8 +68,22 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("boards", "ordering", Class::NotPii),
     ("boards", "sprint_manager_role", Class::NotPii),
     ("comments", "body", Class::Tokenised),
+    ("email_settings", "provider", Class::NotPii),
+    // The sender's addresses are sealed even when they look like
+    // `noreply@example.com`: nothing stops an administrator from entering a
+    // person's address or name, and a shared mailbox is personal data too.
+    ("email_settings", "from_address_ct", Class::Sealed),
+    ("email_settings", "from_name_ct", Class::Sealed),
+    ("email_settings", "reply_to_ct", Class::Sealed),
+    // Region, AWS access key id (an account identifier), configuration set.
+    ("email_settings", "config", Class::NotPii),
+    ("email_settings", "secrets", Class::Sealed),
+    ("email_settings", "secret_names", Class::NotPii),
     ("instance_key_check", "value", Class::Hashed),
     ("instance_settings", "settings", Class::NotPii),
+    ("invitations", "email_ct", Class::Sealed),
+    ("invitations", "email_bidx", Class::BlindIndex),
+    ("invitations", "token_hash", Class::Hashed),
     ("issue_history", "field", Class::NotPii),
     ("issue_history", "old_value", Class::Tokenised),
     ("issue_history", "new_value", Class::Tokenised),

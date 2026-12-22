@@ -15,6 +15,8 @@
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::email::EmailState;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -76,6 +78,7 @@ pub enum Bootstrap {
 
 /// Everything the checks look at.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent facts, not a state
 pub struct Facts {
     pub public_url: String,
     /// Users whose encrypted address does not open with this instance's key.
@@ -87,6 +90,8 @@ pub struct Facts {
     pub forwarded_for_seen: bool,
     pub active_admins: i64,
     pub bootstrap: Bootstrap,
+    /// `OXIDOCKET_ADMIN_API_KEY_HASH` is set.
+    pub master_key: bool,
     pub oldest_queued_secs: f64,
     pub expired_leases: i64,
     pub failed_jobs_24h: i64,
@@ -101,6 +106,7 @@ pub struct Facts {
     pub signup_open_to_anyone: bool,
     /// Stored settings that could not be used (`key: reason`).
     pub settings_problems: Vec<String>,
+    pub email: EmailState,
 }
 
 /// Queue waits above these are suspicious / alarming.
@@ -126,10 +132,13 @@ fn check(
 }
 
 const CONFIG_DOCS: &str = "operations.md#configuration-reference";
+const MASTER_KEY_DOCS: &str = "operations.md#the-master-admin-api-key";
 const ADMIN_DOCS: &str = "operations.md#administration";
 const JOBS_DOCS: &str = "operations.md#metrics";
 const UPGRADE_DOCS: &str = "operations.md#upgrading";
+const EMAIL_DOCS: &str = "operations.md#outgoing-email";
 const LOCKOUT_DOCS: &str = "operations.md#locked-out-accounts";
+const FIRST_ADMIN_DOCS: &str = "operations.md#the-first-administrator";
 
 fn list(v: &[i64]) -> String {
     v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
@@ -151,14 +160,14 @@ fn jobs_href(status: &str, kind: Option<&str>) -> String {
 
 fn public_url(f: &Facts) -> Check {
     let https = f.public_url.starts_with("https://");
-    let local = f.public_url.contains("://localhost") || f.public_url.contains("://127.0.0.1");
+    let local = crate::config::is_local_url(&f.public_url);
     let id = "public_url_https";
     let fix = "OXIDOCKET_PUBLIC_URL=https://oxidocket.example.com";
     match (https, local) {
         (true, _) => check(id, Status::Ok, "Public URL uses HTTPS",
             format!("OXIDOCKET_PUBLIC_URL is {}.", f.public_url), CONFIG_DOCS),
         (false, true) => check(id, Status::Warn, "Public URL is plain HTTP (local only)",
-            format!("OXIDOCKET_PUBLIC_URL is {}. Fine for local development; in production set it to the https:// address users open, or session cookies are sent without the Secure flag.", f.public_url), CONFIG_DOCS)
+            format!("OXIDOCKET_PUBLIC_URL is {}. Fine for local development; in production set it to the https:// address users open, or session cookies are sent without the Secure flag and nobody can be invited by email.", f.public_url), CONFIG_DOCS)
             .snippet(fix),
         (false, false) => check(id, Status::Fail, "Public URL isn't HTTPS",
             format!("OXIDOCKET_PUBLIC_URL is {}. Serve OxiDocket over TLS and set the https:// URL, or session cookies travel unencrypted.", f.public_url), CONFIG_DOCS)
@@ -231,13 +240,36 @@ fn proxy_hops(f: &Facts) -> Check {
 fn admins(f: &Facts) -> Check {
     match f.active_admins {
         n if n <= 0 => check("admins", Status::Fail, "No active administrator",
-            "There is no active administrator.", LOCKOUT_DOCS)
+            "There is no active administrator.", FIRST_ADMIN_DOCS)
             .action("Promote someone", "/admin/users"),
         1 => check("admins", Status::Warn, "Only one administrator",
             "If that account is locked out or its owner leaves, nobody can administer the instance. Promote a second person.", LOCKOUT_DOCS)
             .action("Promote someone", "/admin/users"),
         n => check("admins", Status::Ok, format!("{n} administrators"),
             format!("{n} active administrators."), LOCKOUT_DOCS),
+    }
+}
+
+/// Never a warning (the key is a supported way to automate), but every
+/// administrator can see that it exists.
+fn master_key(f: &Facts) -> Check {
+    let id = "master_admin_key";
+    if f.master_key {
+        check(
+            id,
+            Status::Ok,
+            "Master admin API key in use",
+            "OXIDOCKET_ADMIN_API_KEY_HASH is set: whoever holds that key can administer this instance without an account. Remove the variable when the key is no longer needed.",
+            MASTER_KEY_DOCS,
+        )
+    } else {
+        check(
+            id,
+            Status::Ok,
+            "No master admin API key",
+            "OXIDOCKET_ADMIN_API_KEY_HASH is not set.",
+            MASTER_KEY_DOCS,
+        )
     }
 }
 
@@ -441,6 +473,33 @@ fn signup(f: &Facts) -> Check {
     }
 }
 
+/// Email is optional, so leaving it out is not a problem.
+fn email(f: &Facts) -> Check {
+    let (status, title, hint) = match f.email {
+        EmailState::NotConfigured => (
+            Status::Ok,
+            "Email not set up",
+            "OxiDocket sends no email. To set it up, use PATCH /admin/email.",
+        ),
+        EmailState::Disabled => (
+            Status::Ok,
+            "Email turned off",
+            "Email is set up but turned off (`enabled` in PATCH /admin/email).",
+        ),
+        EmailState::Unreadable => (
+            Status::Fail,
+            "Stored email settings cannot be read",
+            "The addresses or credentials do not open with this OXIDOCKET_SECRET_KEY, so no email is sent. Restore the original key, or enter them again with PATCH /admin/email.",
+        ),
+        EmailState::Ready => (
+            Status::Ok,
+            "Email set up",
+            "Check that messages go out with POST /admin/email/test.",
+        ),
+    };
+    check("email", status, title, hint, EMAIL_DOCS)
+}
+
 pub fn checks(f: &Facts) -> Vec<Check> {
     vec![
         public_url(f),
@@ -449,6 +508,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         proxy_hops(f),
         admins(f),
         bootstrap(f),
+        master_key(f),
         jobs_stuck(f),
         jobs_unhandled(f),
         settings_readable(f),
@@ -456,6 +516,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         migrations(f),
         maintenance(f),
         signup(f),
+        email(f),
     ]
 }
 
@@ -479,6 +540,7 @@ mod tests {
             forwarded_for_seen: true,
             active_admins: 2,
             bootstrap: Bootstrap::Unset,
+            master_key: false,
             oldest_queued_secs: 0.0,
             expired_leases: 0,
             failed_jobs_24h: 0,
@@ -489,6 +551,7 @@ mod tests {
             maintenance: false,
             signup_open_to_anyone: false,
             settings_problems: vec![],
+            email: EmailState::Ready,
         }
     }
 
@@ -526,6 +589,7 @@ mod tests {
         for (id, title) in [
             ("admins", "2 administrators"),
             ("bootstrap_password", "Bootstrap password retired"),
+            ("master_admin_key", "No master admin API key"),
             ("public_url_https", "Public URL uses HTTPS"),
             ("email_encryption", "Email addresses encrypted"),
             ("personal_data_encryption", "Names and sessions encrypted"),
@@ -537,9 +601,20 @@ mod tests {
             ("migrations", "Database schema up to date"),
             ("maintenance_mode", "Maintenance mode off"),
             ("signup_policy", "Sign-up restricted"),
+            ("email", "Email set up"),
         ] {
             assert_eq!(seen(&f, id), ok(title), "{id}");
         }
+    }
+
+    #[test]
+    fn a_master_key_is_visible_to_every_administrator() {
+        let mut f = healthy();
+        f.master_key = true;
+        assert_eq!(
+            seen(&f, "master_admin_key"),
+            ok("Master admin API key in use")
+        );
     }
 
     #[test]
@@ -597,6 +672,10 @@ mod tests {
         assert_eq!(
             seen(&f, "admins"),
             bad(Fail, "No active administrator", Some("/admin/users"))
+        );
+        assert_eq!(
+            get(&f, "admins").docs,
+            "operations.md#the-first-administrator"
         );
 
         f.bootstrap = Bootstrap::StillInUse;
@@ -693,6 +772,16 @@ mod tests {
         assert_eq!(
             seen(&f, "signup_policy"),
             bad(Warn, "Anyone can sign up", Some("/admin/settings#signup"))
+        );
+
+        f.email = EmailState::NotConfigured;
+        assert_eq!(seen(&f, "email"), ok("Email not set up"));
+        f.email = EmailState::Disabled;
+        assert_eq!(seen(&f, "email"), ok("Email turned off"));
+        f.email = EmailState::Unreadable;
+        assert_eq!(
+            seen(&f, "email"),
+            bad(Fail, "Stored email settings cannot be read", None)
         );
 
         // Docs are relative anchors for the UI to join onto `docs_url`.

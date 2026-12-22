@@ -15,7 +15,8 @@
 # Settings you can override from the environment or a deploy/.env file:
 #   OXIDOCKET_SECRET_KEY (required: it encrypts email addresses and stored
 #   secrets, so a new key cannot read an existing volume), OXIDOCKET_PORT (8080),
-#   OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD, OXIDOCKET_PUBLIC_URL,
+#   OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD, OXIDOCKET_ADMIN_API_KEY_HASH,
+#   OXIDOCKET_PUBLIC_URL,
 #   OXIDOCKET_IMAGE (to run a published image instead of building).
 # The port is bound to 127.0.0.1 only. This file is not a production setup:
 # see docs/deploy.md for Kubernetes.
@@ -52,6 +53,8 @@ services:
       OXIDOCKET_PUBLIC_URL: ${OXIDOCKET_PUBLIC_URL:-}
       # Only used while the database has no users. Change it after first login.
       OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD: ${OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD:-change-me-please}
+      # Optional: the hash of a master admin API key (docs/operations.md).
+      OXIDOCKET_ADMIN_API_KEY_HASH: ${OXIDOCKET_ADMIN_API_KEY_HASH:-}
       OXIDOCKET_REDIS_URL: ${OXIDOCKET_REDIS_URL:-}
       OXIDOCKET_LOG_FORMAT: ${OXIDOCKET_LOG_FORMAT:-pretty}
     ports:

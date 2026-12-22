@@ -21,7 +21,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::{admin_entry, audit_text};
+use super::audit_text;
 use crate::{
     api::{
         body::QueryParams,
@@ -559,8 +559,7 @@ async fn export_audit(
     let filter = filter.resolve(&state.db, &state.config.secret_key).await?;
     audit::record(
         &state.db,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "audit.export",
             "audit_log",
             &"export",

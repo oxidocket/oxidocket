@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -56,13 +56,20 @@ pub async fn setup_required(db: &PgPool) -> Result<bool, ApiError> {
 
 /// Log how to create the first administrator when there is none, so a first
 /// boot without `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` is not a silent dead end.
-pub async fn warn_if_setup_required(db: &PgPool) -> Result<(), ApiError> {
+/// With a master admin API key (`master_key`) there are two more ways.
+pub async fn warn_if_setup_required(db: &PgPool, master_key: bool) -> Result<(), ApiError> {
     if setup_required(db).await? {
+        let or_api = if master_key {
+            ", or use the master admin API key: create it with POST /api/v1/users, or invite \
+             someone by email and promote them"
+        } else {
+            ""
+        };
         tracing::warn!(
             "no user accounts exist yet, so nobody can sign on. Create the first \
              administrator with `oxidocket create-admin <username>` (the password is \
              read from OXIDOCKET_ADMIN_PASSWORD or standard input), or set \
-             OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD and restart"
+             OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD and restart{or_api}"
         );
     }
     Ok(())
@@ -129,6 +136,15 @@ pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::Jo
                         .await;
                     if let Err(e) = res {
                         tracing::warn!(error = %e, "session cleanup failed");
+                    }
+                    // In its own savepoint, so a failure keeps the session cleanup.
+                    let pruned = async {
+                        let mut savepoint = tx.begin().await?;
+                        crate::invitations::prune(&mut *savepoint).await?;
+                        savepoint.commit().await
+                    };
+                    if let Err(e) = pruned.await {
+                        tracing::warn!(error = %e, "invitation cleanup failed");
                     }
                     let _ = tx.commit().await;
                 }

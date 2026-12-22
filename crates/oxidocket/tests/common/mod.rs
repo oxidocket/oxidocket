@@ -31,6 +31,25 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+const ANY_ID: &str = "01936f7e-4c2a-7d10-9b3e-5a4f2c1d0e8b";
+
+/// A documented path with every `{parameter}` replaced by an id nothing has,
+/// to call each operation of the OpenAPI document.
+pub fn fill_path(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find('}')
+            .map_or(rest.len(), |e| start + e + 1);
+        out.push_str(ANY_ID);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub router: Router,
@@ -42,6 +61,17 @@ pub struct TestUser {
     pub id: Uuid,
     pub username: String,
     pub token: String,
+}
+
+/// An app whose operator set the hash of the returned key.
+pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
+    let key = token::generate(token::API_TOKEN_PREFIX);
+    let mut config = Config::for_tests("postgres://unused");
+    // Nobody can be invited to a server on localhost.
+    config.public_url = "https://oxi.example".into();
+    config.admin_api_key_hash =
+        Config::admin_api_key_hash_from(Some(&hex::encode(token::hash(&key)))).expect("a hash");
+    (TestApp::with_config(pool, config), key)
 }
 
 impl TestApp {
@@ -66,6 +96,25 @@ impl TestApp {
 
     pub fn db(&self) -> &PgPool {
         &self.state.db
+    }
+
+    /// Wait until a statement of this test's database waits for a lock.
+    pub async fn someone_waits_for_a_lock(&self) {
+        let waiting = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(self.db())
+            .await
+            .expect("pg_stat_activity is readable")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+            .await
+            .expect("nobody waited for a lock");
     }
 
     /// Set (or clear) a user's email address as the application stores it:
@@ -321,6 +370,11 @@ impl RequestBuilder<'_> {
             .builder
             .header(header::AUTHORIZATION, format!("Bearer {}", user.token));
         self
+    }
+
+    /// Authenticate with a raw bearer key that belongs to no test user.
+    pub fn bearer(self, key: &str) -> Self {
+        self.header("authorization", &format!("Bearer {key}"))
     }
 
     /// Authenticate with a session cookie, including the CSRF header the UI sends.

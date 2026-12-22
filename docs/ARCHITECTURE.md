@@ -27,6 +27,11 @@ API.
    Any pod can serve any request. On SIGTERM a pod finishes its in-flight
    requests, then exits.
 3. **Security first.** Argon2id passwords. Tokens are stored as SHA-256 only.
+   The two differ on purpose. People choose passwords, so guessing them must be
+   slow and each needs a salt. Nobody chooses a token: it is random, or derived
+   from a secret key, so it cannot be guessed however fast the hash is, and an
+   unsalted digest can be found with one indexed lookup. Never use SHA-256 alone
+   for a secret that a person chose.
    CSRF protection: the session cookie is `SameSite=Lax` and unsafe methods
    must send `X-Requested-With: oxidocket`. Strict CSP with no third-party
    scripts. Private projects return 404 to outsiders. Every privileged change
@@ -59,13 +64,15 @@ crates/oxidocket/
     state.rs             AppState { db, config, events, jobs }
     audit.rs             audit::record(tx, Entry { .. })
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
+    email/               outgoing email: email::send, SendGrid and SES clients, SigV4
+    invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
 deploy/                  Containerfile, Kubernetes manifests / Helm chart
-scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb
+scripts/                 check.rb (quality gate), age_gate.rb, spdx.rb, hash_api_key.rb
 docs/                    this file, API and admin guides
 ```
 
@@ -90,9 +97,14 @@ docs/                    this file, API and admin guides
 
 **Auth in handlers**
 - `user: AuthUser` requires authentication. `Option<AuthUser>` allows
-  anonymous callers. `admin: AdminUser` requires an administrator; such
-  handlers add `extensions(("x-oxidocket-admin" = json!(true)))` to their
-  `#[utoipa::path]` so clients can tell (`tests/admin_marker.rs` fails if a handler lacks the
+  anonymous callers. `admin: AdminUser` requires an administrator, or the
+  operator's master admin API key (`auth::master_key`), which has no user id:
+  audit with `admin.actor().entry(..)` and store `admin.actor().user_id()` (an
+  `Option`). Only where the work must belong to a user, take
+  `admin: AdminAccount` instead, which refuses that key with 403 (and list the
+  operation in `tests/master_key.rs`). Handlers that take either add
+  `extensions(("x-oxidocket-admin" = json!(true)))` to their `#[utoipa::path]`
+  so clients can tell (`tests/admin_marker.rs` fails if a handler lacks the
   marker).
 - API keys and MCP: a key may also carry `mcp_grants` (what an agent may do on
   `/mcp`, see `docs/mcp.md`), independent of its REST scopes. Never add
@@ -329,9 +341,11 @@ place. On read, each reference is replaced by its address.
   total; never the text, and the lookup itself is audited);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
   blind index. This is crypto-shredding: the encrypted value is deleted, so
-  the references that remain read `[removed]`. Erase returns the count, is
-  idempotent, and audits the counts and the kind, never the address. For
-  aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
+  the references that remain read `[removed]`. Both also cover the
+  invitations sent to the address (found by `invitations.email_bidx`, in any
+  state): `find` counts them and `erase` deletes them, reported as
+  `invitations`. Erase returns the counts, is idempotent, and audits the counts
+  and the kind, never the address. For aliases (`match: exact` versus `match: alias`, and `include_aliases`), see
   "Words attached to an address" under "What is detected". Board views
   include the count of a project's values in their `ETag`, so cached views do
   not outlive an erasure.

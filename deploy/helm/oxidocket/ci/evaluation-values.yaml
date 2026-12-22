@@ -8,6 +8,8 @@ redis:
   enabled: true
 secrets:
   bootstrapAdminPassword: change-me-please
+  # A placeholder that matches no known key, so it lets nobody in.
+  adminApiKeyHash: "0000000000000000000000000000000000000000000000000000000000000000"
 networkPolicy:
   egress:
     restrict: true

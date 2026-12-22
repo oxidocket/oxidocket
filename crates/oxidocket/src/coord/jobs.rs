@@ -152,6 +152,14 @@ impl JobRegistry {
     }
 }
 
+/// How often a job is tried unless [`enqueue_with_attempts`] says otherwise.
+const DEFAULT_ATTEMPTS: i32 = 3;
+
+/// Seconds to wait after the `attempts`th failure: 10, 40, 90, 160, ...
+fn backoff_secs(attempts: i32) -> f64 {
+    10.0 * f64::from(attempts).powi(2)
+}
+
 /// Queue a job. Pass a transaction to make it atomic with your change.
 pub async fn enqueue<'e>(
     db: impl PgExecutor<'e>,
@@ -159,15 +167,30 @@ pub async fn enqueue<'e>(
     payload: Value,
     created_by: Option<Uuid>,
 ) -> sqlx::Result<Uuid> {
+    enqueue_with_attempts(db, kind, payload, created_by, DEFAULT_ATTEMPTS).await
+}
+
+/// [`enqueue`] for work that depends on someone else's service, which can be
+/// away for longer than a few minutes. The waits grow with each attempt, so
+/// 10 attempts take about 50 minutes and 31 about 26 hours.
+pub async fn enqueue_with_attempts<'e>(
+    db: impl PgExecutor<'e>,
+    kind: &str,
+    payload: Value,
+    created_by: Option<Uuid>,
+    max_attempts: i32,
+) -> sqlx::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by) VALUES ($1, $2, $3, $4))
-         SELECT pg_notify($5, '')",
+        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by, max_attempts)
+                    VALUES ($1, $2, $3, $4, $5))
+         SELECT pg_notify($6, '')",
     )
     .bind(id)
     .bind(kind)
     .bind(payload)
     .bind(created_by)
+    .bind(max_attempts)
     .bind(CHANNEL)
     .execute(db)
     .await?;
@@ -321,8 +344,6 @@ async fn finish(
             // The error may quote what it choked on: never log an address.
             let described = crate::pi::redact(&format!("{err:#}"));
             tracing::warn!(job = %job.id, kind = %job.kind, retry, error = %described, "job failed");
-            // Exponential backoff: 10s, 40s, 90s, ...
-            let backoff = 10.0 * f64::from(job.attempts.pow(2));
             sqlx::query(
                 "UPDATE jobs SET status = CASE WHEN $2 THEN 'queued' ELSE 'failed' END,
                         last_error = $3, run_at = now() + make_interval(secs => $4),
@@ -334,7 +355,7 @@ async fn finish(
             .bind(retry)
             // Errors quote what they choke on: never an address.
             .bind(&described)
-            .bind(backoff)
+            .bind(backoff_secs(job.attempts))
             .bind(worker)
             .execute(db)
             .await?
@@ -460,6 +481,15 @@ pub async fn drain(workers: Vec<JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempts_are_spread_as_documented() {
+        let total = |attempts: i32| (1..attempts).map(backoff_secs).sum::<f64>();
+        let near = |secs: f64, documented: f64| (secs - documented).abs() < 1.0;
+        assert!(near(total(DEFAULT_ATTEMPTS), 50.0));
+        assert!(near(total(10) / 60.0, 47.5));
+        assert!(near(total(31) / 3600.0, 26.3));
+    }
 
     #[test]
     fn recording_backs_off_to_thirty_seconds() {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The right to be forgotten: find and erase an email address written in free
-//! text (see `crate::pi`). Administrators only.
+//! text (see `crate::pi`) or invited. Administrators only.
 
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,6 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::admin_entry;
 use crate::{
     api::body::JsonBody,
     audit,
@@ -55,6 +54,9 @@ pub struct PiFound {
     /// Where, at most the first 500 (never the text around it, and the value
     /// itself is not repeated).
     pub owners: Vec<Occurrence>,
+    /// How many invitations were sent to the address, in any state (not part
+    /// of `count`).
+    pub invitations: i64,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -70,10 +72,14 @@ pub struct PiErased {
     /// Values that only read as the address and were left alone (find them,
     /// then erase again with `include_aliases` if they are the same person).
     pub aliases_kept: i64,
+    /// How many invitations of the address were deleted, in any state (not
+    /// part of `erased`). The link of a pending one stops working.
+    pub invitations: u64,
 }
 
 /// Where an email address is written in free text (summaries, descriptions,
-/// comments, history, ...), for review before erasing it.
+/// comments, history, ...), for review before erasing it, and how many
+/// invitations were sent to it.
 #[utoipa::path(
     post, path = "/admin/pi/find", tag = "admin", operation_id = "findPersonalInformation",
     request_body = PiRequest,
@@ -94,12 +100,12 @@ async fn find(
     // Looking someone up is itself recorded (the count, never the address).
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "pi.find",
             "pi",
             &kind,
-            json!({ "kind": kind, "found": count, "exact": found.exact, "aliases": found.aliases }),
+            json!({ "kind": kind, "found": count, "exact": found.exact, "aliases": found.aliases,
+                "invitations": found.invitations }),
         ),
     )
     .await?;
@@ -110,13 +116,14 @@ async fn find(
         exact: found.exact,
         aliases: found.aliases,
         owners: found.owners,
+        invitations: found.invitations,
     }))
 }
 
 /// Erase an email address from free text everywhere (crypto-shredding): the
 /// stored values are deleted, so every text that mentioned it reads
-/// `[removed]`. Idempotent. The audit log records the count and the kind,
-/// never the address.
+/// `[removed]`. The invitations sent to it are deleted too. Idempotent. The
+/// audit log records the counts and the kind, never the address.
 #[utoipa::path(
     post, path = "/admin/pi/erase", tag = "admin", operation_id = "erasePersonalInformation",
     request_body = PiEraseRequest,
@@ -142,8 +149,7 @@ async fn erase(
     let (kind, erased) = (done.kind, done.exact + done.aliases);
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "pi.erase",
             "pi",
             &kind,
@@ -153,6 +159,7 @@ async fn erase(
                 "exact": done.exact,
                 "aliases": done.aliases,
                 "aliases_kept": done.aliases_kept,
+                "invitations": done.invitations,
                 "include_aliases": body.include_aliases,
             }),
         ),
@@ -165,6 +172,7 @@ async fn erase(
         exact: done.exact,
         aliases: done.aliases,
         aliases_kept: done.aliases_kept,
+        invitations: done.invitations,
     }))
 }
 

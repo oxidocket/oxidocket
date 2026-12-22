@@ -180,7 +180,7 @@ async fn serve(
     let Some(raw) = auth::bearer(headers).filter(|t| !t.is_empty()) else {
         return Err(unauthorized());
     };
-    let ident = match auth::validate_token(&state.db, &state.config.secret_key, raw, true).await {
+    let ident = match auth::validate_token(state, raw, true).await {
         Ok(ident) => ident,
         Err(ApiError::Unauthenticated) => return Err(unauthorized()),
         Err(e) => return Err(e.into_response()),

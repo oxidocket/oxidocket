@@ -26,6 +26,7 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::{PgConnection, Postgres, Transaction};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -130,6 +131,7 @@ pub fn require_csrf(headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
+pub mod invitations;
 pub mod limiter;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -248,6 +250,11 @@ async fn start_session(
     Ok(Some((jar.add(cookie), LoginResponse { user })))
 }
 
+/// The refusal while an administrator has turned password sign-on off.
+fn password_sign_on_disabled() -> ApiError {
+    ApiError::forbidden("username and password sign-on is disabled; use single sign-on")
+}
+
 /// The one response for every failed credential check.
 pub fn invalid_credentials() -> Response {
     let body = Problem {
@@ -312,9 +319,7 @@ async fn login(
     // An administrator may turn local accounts off in favour of SSO
     // (`OXIDOCKET_FORCE_LOCAL_LOGIN=1` always re-enables them).
     if !crate::sso::local_login_enabled(&state.db, &state.config).await? {
-        return Err(ApiError::forbidden(
-            "username and password sign-on is disabled; use single sign-on",
-        ));
+        return Err(password_sign_on_disabled());
     }
     // An email signs in under any spelling (case, domain in Unicode or ASCII
     // form): `email::normalize` is the one folding used everywhere.
@@ -540,15 +545,43 @@ async fn signup(
     }
     let password_hash = password::hash(req.password).await?;
     let mut tx = state.db.begin().await?;
-    let user = NewUser {
+    let new = SelfMade {
         username,
         email,
         display_name: req.display_name,
         password_hash,
+    };
+    let user_id = register(&mut tx, &state, &client, new, json!({})).await?;
+    welcome(&state, tx, jar, &client, user_id, "signup").await
+}
+
+/// An account its owner creates: never an administrator.
+struct SelfMade {
+    username: String,
+    email: Option<String>,
+    display_name: Option<String>,
+    password_hash: String,
+}
+
+/// Create the (validated) account of someone who registers, announce it and
+/// audit it as `user.signup` with `data`. Finish with [`welcome`].
+async fn register(
+    tx: &mut PgConnection,
+    state: &AppState,
+    client: &ClientInfo,
+    new: SelfMade,
+    data: serde_json::Value,
+) -> ApiResult<Uuid> {
+    let key = &state.config.secret_key;
+    let user = NewUser {
+        username: new.username,
+        email: new.email,
+        display_name: new.display_name,
+        password_hash: new.password_hash,
         is_admin: false,
         must_change_password: false,
     }
-    .insert(&mut *tx, &state.config.secret_key)
+    .insert(&mut *tx, key)
     .await?;
     users::directory::announce_users(&mut *tx, &[user.id]).await?;
     audit::record(
@@ -559,13 +592,25 @@ async fn signup(
             target_type: "user",
             target_id: user.id.to_string(),
             project_id: None,
-            data: client.sealed_into(&state.config.secret_key, json!({})),
+            data: client.sealed_into(key, data),
         },
     )
     .await?;
+    Ok(user.id)
+}
+
+/// Commit what [`register`] did and sign the new user on.
+async fn welcome(
+    state: &AppState,
+    tx: Transaction<'_, Postgres>,
+    jar: CookieJar,
+    client: &ClientInfo,
+    user_id: Uuid,
+    method: &str,
+) -> ApiResult<(StatusCode, CookieJar, Json<LoginResponse>)> {
     tx.commit().await?;
-    state.directory.changed_users(&[user.id]);
-    let (jar, body) = finish_login(&state, jar, &client, user.id, "signup", None).await?;
+    state.directory.changed_users(&[user_id]);
+    let (jar, body) = finish_login(state, jar, client, user_id, method, None).await?;
     Ok((StatusCode::CREATED, jar, Json(body)))
 }
 
@@ -575,6 +620,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(logout))
         .routes(routes!(signup_settings, signup))
         .routes(routes!(setup_status))
+        .merge(invitations::router())
 }
 
 #[cfg(test)]

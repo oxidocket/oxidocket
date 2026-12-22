@@ -7,6 +7,7 @@
 export const routes = [
   { path: '/login', name: 'login', title: 'Sign on', public: true, load: () => import('./routes/Login.svelte') },
   { path: '/signup', name: 'signup', title: 'Create account', public: true, load: () => import('./routes/Signup.svelte') },
+  { path: '/invite', name: 'invite', title: 'Accept invitation', public: true, load: () => import('./routes/Invite.svelte') },
   { path: '/', name: 'home', title: 'Home', load: () => import('./routes/Home.svelte') },
   { path: '/projects', name: 'projects', title: 'Projects', load: () => import('./routes/Projects.svelte') },
   { path: '/projects/:key', name: 'project', title: 'Project', load: () => import('./routes/Project.svelte') },

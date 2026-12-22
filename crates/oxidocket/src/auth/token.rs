@@ -11,8 +11,20 @@ pub const API_TOKEN_PREFIX: &str = "odk_";
 
 /// 256 bits of OS randomness, URL-safe base64, with the given prefix.
 pub fn generate(prefix: &str) -> String {
-    let bytes: [u8; 32] = rand::random();
+    from_bytes(prefix, rand::random())
+}
+
+/// The text of a token: the prefix, then the bytes in URL-safe base64.
+pub fn from_bytes(prefix: &str, bytes: [u8; 32]) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Does `text` have the exact form of a key made by [`generate`] with
+/// [`API_TOKEN_PREFIX`]: the prefix, then 32 bytes in canonical base64?
+pub fn is_well_formed(text: &str) -> bool {
+    text.strip_prefix(API_TOKEN_PREFIX)
+        .and_then(|random| URL_SAFE_NO_PAD.decode(random).ok())
+        .is_some_and(|bytes| bytes.len() == 32)
 }
 
 pub fn hash(token: &str) -> Vec<u8> {
@@ -65,5 +77,16 @@ mod tests {
         assert_eq!(storage_hash(&a, false), hash(&a));
         assert_eq!(storage_hash(&a, true), hash_mcp_only(&a));
         assert_eq!(lookup_hashes(&a), [hash(&a), hash_mcp_only(&a)]);
+    }
+
+    /// The same pair is pinned in `scripts/hash_api_key_test.rb`, so the hash
+    /// the script prints is the one the server computes.
+    #[test]
+    fn hash_matches_the_vector_shared_with_the_hashing_script() {
+        let key = format!("{API_TOKEN_PREFIX}{}", "A".repeat(43));
+        assert_eq!(
+            hex::encode(hash(&key)),
+            "21d600ad0d69ab9e4f668c2dcfc979147bc170d159e7729f6b6260b994cf0cd2"
+        );
     }
 }

@@ -27,6 +27,52 @@ pub struct Entry<'a> {
     pub data: Value,
 }
 
+/// Who made an administrator's change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    User(Uuid),
+    /// The master admin API key (`auth::master_key`), which is no user.
+    MasterKey,
+}
+
+/// The payload member that says how a change without a user was made.
+pub const VIA_FIELD: &str = "via";
+/// [`VIA_FIELD`] of the changes made with the master admin API key.
+pub const VIA_MASTER_KEY: &str = "master_key";
+
+impl Actor {
+    /// The user, for nullable "who did it" columns.
+    pub fn user_id(self) -> Option<Uuid> {
+        match self {
+            Self::User(id) => Some(id),
+            Self::MasterKey => None,
+        }
+    }
+
+    /// An audit entry by this actor, outside any project. `data` must be a
+    /// JSON object. A change by the master key has no `actor_id` and carries
+    /// `"via": "master_key"`.
+    pub fn entry<'a>(
+        self,
+        action: &'a str,
+        target_type: &'a str,
+        target_id: &impl ToString,
+        mut data: Value,
+    ) -> Entry<'a> {
+        if self == Self::MasterKey {
+            data[VIA_FIELD] = json!(VIA_MASTER_KEY);
+        }
+        Entry {
+            actor_id: self.user_id(),
+            action,
+            target_type,
+            target_id: target_id.to_string(),
+            project_id: None,
+            data,
+        }
+    }
+}
+
 pub async fn record<'e>(db: impl PgExecutor<'e>, e: Entry<'_>) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO audit_log (actor_id, action, target_type, target_id, project_id, data)

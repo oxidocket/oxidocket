@@ -93,25 +93,19 @@ struct FilterArgs {
     per_account: i64,
 }
 
-/// One user with the administrator extras (for create/update responses).
-async fn admin_view(user: User, state: &AppState, viewer: &AuthUser) -> ApiResult<User> {
-    let mut one = with_admin_extras(vec![user], state, viewer).await?;
+/// One user as administrators see them.
+async fn admin_view(user: User, state: &AppState) -> ApiResult<User> {
+    let mut one = with_admin_extras(vec![user], state).await?;
     Ok(one.remove(0))
 }
 
-/// Administrator extras on users: how they sign on and any lockout.
-async fn with_admin_extras(
-    users: Vec<User>,
-    state: &AppState,
-    viewer: &AuthUser,
-) -> ApiResult<Vec<User>> {
-    let mut users = User::with_sign_in_methods(users, &state.db, viewer).await?;
-    if viewer.is_admin {
-        let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
-        let mut locks = limiter::lockouts(&state.db, &state.config.login_limits, &ids).await?;
-        for u in &mut users {
-            u.lockout = locks.remove(&u.id);
-        }
+/// What only administrators may see: how users sign on and any lockout.
+async fn with_admin_extras(users: Vec<User>, state: &AppState) -> ApiResult<Vec<User>> {
+    let mut users = User::with_sign_in_methods(users, &state.db).await?;
+    let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
+    let mut locks = limiter::lockouts(&state.db, &state.config.login_limits, &ids).await?;
+    for u in &mut users {
+        u.lockout = locks.remove(&u.id);
     }
     Ok(users)
 }
@@ -263,7 +257,9 @@ async fn list_users(
         page.limit(),
         |u: &User| (u.username.to_lowercase(), u.id),
     );
-    page.items = with_admin_extras(page.items, &state, &user).await?;
+    if user.is_admin {
+        page.items = with_admin_extras(page.items, &state).await?;
+    }
     Ok(Json(CountedPage::new(page, total)))
 }
 
@@ -278,10 +274,13 @@ async fn get_user(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<User>> {
-    let found = users::get_by_key(&state.db, &state.config.secret_key, &key)
+    let mut found = users::get_by_key(&state.db, &state.config.secret_key, &key)
         .await?
         .visible_to(&user, &state.config.secret_key);
-    Ok(Json(admin_view(found, &state, &user).await?))
+    if user.is_admin {
+        found = admin_view(found, &state).await?;
+    }
+    Ok(Json(found))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -349,10 +348,10 @@ async fn create_user(
     users::directory::announce_users(&mut *tx, &[user.id]).await?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "user.create",
-            user.id,
+            "user",
+            &user.id,
             json!({ "is_admin": user.is_admin }),
         ),
     )
@@ -360,7 +359,7 @@ async fn create_user(
     tx.commit().await?;
     state.directory.changed_users(&[user.id]);
     // The same admin view as GET /users/{id}.
-    let user = admin_view(user, &state, &admin).await?;
+    let user = admin_view(user, &state).await?;
     Ok((
         StatusCode::CREATED,
         Json(UserWithPassword {
@@ -447,26 +446,14 @@ async fn update_user(
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
     }
-    audit::record(&mut *tx, admin_entry(&admin, "user.update", id, data)).await?;
+    audit::record(
+        &mut *tx,
+        admin.actor().entry("user.update", "user", &id, data),
+    )
+    .await?;
     tx.commit().await?;
     state.directory.changed_users(&[id]);
-    Ok(Json(admin_view(after, &state, &admin).await?))
-}
-
-fn admin_entry<'a>(
-    admin: &AdminUser,
-    action: &'a str,
-    target: Uuid,
-    data: serde_json::Value,
-) -> audit::Entry<'a> {
-    audit::Entry {
-        actor_id: Some(admin.id),
-        action,
-        target_type: "user",
-        target_id: target.to_string(),
-        project_id: None,
-        data,
-    }
+    Ok(Json(admin_view(after, &state).await?))
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -545,10 +532,10 @@ async fn reset_password(
     let attempts_cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "user.password_reset",
-            id,
+            "user",
+            &id,
             json!({
                 "generated": password.generated.is_some(),
                 "must_change_password": must_change,
@@ -588,10 +575,10 @@ async fn unlock_user(
     let cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "user.unlock",
-            id,
+            "user",
+            &id,
             json!({ "login_attempts_cleared": cleared }),
         ),
     )
@@ -643,7 +630,7 @@ async fn revoke_user_token(
         &mut tx,
         &state.events,
         id,
-        admin.id,
+        admin.actor(),
         token_id,
         &name,
         "admin",

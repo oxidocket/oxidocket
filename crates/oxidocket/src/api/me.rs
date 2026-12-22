@@ -565,7 +565,8 @@ pub struct TokenInfo {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+// Not `Debug`: it holds the raw key.
+#[derive(Serialize, ToSchema)]
 pub struct CreatedToken {
     /// The secret (`odk_...`). Shown once; store it now.
     pub token: String,
@@ -745,7 +746,7 @@ pub(crate) async fn finish_revoke(
     tx: &mut sqlx::PgConnection,
     events: &crate::coord::events::Events,
     owner: Uuid,
-    actor: Uuid,
+    actor: audit::Actor,
     id: Uuid,
     name: &str,
     by: &str,
@@ -762,15 +763,13 @@ pub(crate) async fn finish_revoke(
     users::announce_revocation(tx, events, owner, "token.revoked").await?;
     audit::record(
         &mut *tx,
-        audit::Entry {
-            actor_id: Some(actor),
-            action: "token.revoke",
-            target_type: "api_token",
-            target_id: id.to_string(),
-            project_id: None,
+        actor.entry(
+            "token.revoke",
+            "api_token",
+            &id,
             // A copy in the permanent log: nothing recoverable.
-            data: json!({ "name": pi::redact(name), "by": by, "user_id": owner }),
-        },
+            json!({ "name": pi::redact(name), "by": by, "user_id": owner }),
+        ),
     )
     .await?;
     Ok(())
@@ -914,7 +913,16 @@ async fn revoke_token(
     } else {
         "self"
     };
-    finish_revoke(&mut tx, &state.events, user.id, user.id, id, &name, by).await?;
+    finish_revoke(
+        &mut tx,
+        &state.events,
+        user.id,
+        audit::Actor::User(user.id),
+        id,
+        &name,
+        by,
+    )
+    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
