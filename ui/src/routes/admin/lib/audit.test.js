@@ -78,5 +78,6 @@ describe('actorName', () => {
     expect(actorName({ actor: { username: 'ada', display_name: 'Ada' } })).toBe('Ada');
     expect(actorName({ actor: null, actor_id: 'x' })).toBe('A deleted user');
     expect(actorName({ actor: null, actor_id: null })).toBe('Someone signed out');
+    expect(actorName({ actor: null, actor_id: null, data: { via: 'master_key' } })).toBe('The master admin API key');
   });
 });

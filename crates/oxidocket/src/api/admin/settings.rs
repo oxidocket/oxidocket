@@ -14,7 +14,6 @@ use serde_json::{Map, Value, json};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::admin_entry;
 use crate::{
     admin::settings::{
         self, Banner, EffectiveSignup, Maintenance, Settings, Source, Stored, Theme, Visibility,
@@ -75,7 +74,7 @@ fn etag(version: i64) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{version}\"")).unwrap_or(HeaderValue::from_static("\"0\""))
 }
 
-fn respond(status: StatusCode, version: i64, body: &impl Serialize) -> Response {
+pub(super) fn respond(status: StatusCode, version: i64, body: &impl Serialize) -> Response {
     let mut res = (status, Json(body)).into_response();
     res.headers_mut().insert(header::ETAG, etag(version));
     res
@@ -94,12 +93,17 @@ fn expected_version(headers: &HeaderMap, patch: &mut Map<String, Value>) -> ApiR
             )
         })?),
     };
+    Ok(if_match(headers)?.or(from_body))
+}
+
+/// The version in `If-Match: "<version>"`; `None` without the header or for `*`.
+pub(super) fn if_match(headers: &HeaderMap) -> ApiResult<Option<i64>> {
     let Some(raw) = headers.get(header::IF_MATCH) else {
-        return Ok(from_body);
+        return Ok(None);
     };
     let raw = raw.to_str().unwrap_or_default().trim();
     if raw == "*" {
-        return Ok(from_body);
+        return Ok(None);
     }
     raw.trim_start_matches("W/")
         .strip_prefix('"')
@@ -227,11 +231,10 @@ async fn update_settings(
             &admin_view(&state, &before).await?,
         ));
     }
-    let stored = settings::save(&mut *tx, &next, &changes, admin.id).await?;
+    let stored = settings::save(&mut *tx, &next, &changes, admin.actor().user_id()).await?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "instance.settings_update",
             "instance",
             &"settings",

@@ -19,7 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
-    audit::{self, Entry},
+    audit,
     auth::AdminUser,
     error::{ApiError, ApiResult, Problem},
     sso::{self, ProviderKind, guards, provision::external_id},
@@ -145,7 +145,7 @@ async fn link_identity(
     Path(user_id): Path<Uuid>,
     Json(body): Json<LinkIdentity>,
 ) -> ApiResult<(StatusCode, Json<LinkedIdentity>)> {
-    if user_id == admin.id {
+    if admin.actor() == audit::Actor::User(user_id) {
         // A typo here would clear the caller's own password and sessions.
         return Err(ApiError::invalid(
             "id",
@@ -217,13 +217,11 @@ async fn link_identity(
     crate::users::announce_revocation(&mut tx, &state.events, user_id, "token.revoked").await?;
     audit::record(
         &mut *tx,
-        Entry {
-            actor_id: Some(admin.id),
-            action: "user.sso_linked",
-            target_type: "user",
-            target_id: user_id.to_string(),
-            project_id: None,
-            data: json!({
+        admin.actor().entry(
+            "user.sso_linked",
+            "user",
+            &user_id,
+            json!({
                 "provider_id": provider.id,
                 "provider": provider.name,
                 "subject": sso::audit_subject(&state.config.secret_key, subject),
@@ -232,7 +230,7 @@ async fn link_identity(
                 "sessions_revoked": sessions_revoked,
                 "tokens_revoked": tokens_revoked,
             }),
-        },
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -315,18 +313,16 @@ async fn unlink_identity(
     }
     audit::record(
         &mut *tx,
-        Entry {
-            actor_id: Some(admin.id),
-            action: "user.sso_unlinked",
-            target_type: "user",
-            target_id: user_id.to_string(),
-            project_id: None,
-            data: json!({
+        admin.actor().entry(
+            "user.sso_unlinked",
+            "user",
+            &user_id,
+            json!({
                 "provider_id": provider_id,
                 "subject": sso::audit_subject(&state.config.secret_key, &subject),
                 "sign_in_method": method,
             }),
-        },
+        ),
     )
     .await?;
     tx.commit().await?;

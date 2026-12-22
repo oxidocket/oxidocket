@@ -10,7 +10,7 @@ OxiDocket {{ .Chart.AppVersion }} is deployed as "{{ include "oxidocket.fullname
 
   NOTE: the bundled Redis is for evaluation only (no persistence).
 {{- end }}
-{{- if and .Values.secrets.existingSecret (or .Values.secrets.databaseUrl .Values.secrets.secretKey .Values.secrets.bootstrapAdminPassword .Values.metrics.token .Values.redis.url) }}
+{{- if and .Values.secrets.existingSecret (or .Values.secrets.databaseUrl .Values.secrets.secretKey .Values.secrets.bootstrapAdminPassword .Values.secrets.adminApiKeyHash .Values.metrics.token .Values.redis.url) }}
 
   NOTE: secrets.existingSecret is set, so secrets.* values, metrics.token and
   redis.url are ignored. Put those keys in Secret "{{ .Values.secrets.existingSecret }}".

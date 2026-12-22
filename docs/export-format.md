@@ -186,8 +186,8 @@ SSO providers, users' `account`/`auth_source`/`external_id`, saved filters
 that are not shared with a project, or notification settings. OxiDocket refuses such an archive on upload
 (422, with the file and line) and again at apply, whatever the plan said.
 
-Not exported: sessions, API tokens, the audit log, jobs, pending exports and
-notifications (the inbox). These are operational or short-lived data of one
+Not exported: sessions, API tokens, the audit log, jobs, pending exports,
+the outgoing email settings, invitations and notifications (the inbox). These are operational or short-lived data of one
 instance, not user data. Notifications only show recent activity, which the
 archived issues, comments and history already contain.
 

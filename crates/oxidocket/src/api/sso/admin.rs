@@ -18,8 +18,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
-    api::body::{JsonBody, QueryParams},
-    audit::{self, Entry},
+    api::{
+        body::{JsonBody, QueryParams},
+        secrets::{self, SecretChanges, both},
+    },
+    audit,
     auth::AdminUser,
     config::Config,
     error::{ApiError, ApiResult, Problem},
@@ -30,6 +33,7 @@ use crate::{
         saml::{self, SP_PRIVATE_KEY},
     },
     state::AppState,
+    work::FieldErrors,
 };
 
 const TAG: &str = "auth-providers";
@@ -172,75 +176,17 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
     Ok(name.to_owned())
 }
 
-/// Combine two results, merging field errors when both are validation failures.
-fn both<A, B>(a: ApiResult<A>, b: ApiResult<B>) -> ApiResult<(A, B)> {
-    match (a, b) {
-        (Ok(a), Ok(b)) => Ok((a, b)),
-        (Err(ApiError::Validation(mut x)), Err(ApiError::Validation(y))) => {
-            for (k, v) in y {
-                x.entry(k).or_default().extend(v);
-            }
-            Err(ApiError::Validation(x))
-        }
-        (Err(e), _) | (_, Err(e)) => Err(e),
-    }
-}
-
-/// Only the secrets `kind` knows may be sent.
-fn check_secret_names(
-    kind: ProviderKind,
-    secrets: &BTreeMap<String, Option<String>>,
-) -> ApiResult<()> {
-    let errors: BTreeMap<String, Vec<String>> = secrets
-        .keys()
-        .filter(|n| !kind.secret_names().contains(&n.as_str()))
-        .map(|n| {
-            (
-                format!("secrets.{n}"),
-                vec![format!(
-                    "unknown secret for {} providers (allowed: {})",
-                    kind.as_str(),
-                    kind.secret_names().join(", ")
-                )],
-            )
-        })
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ApiError::Validation(errors))
-    }
-}
-
 /// Apply secret changes to `current` and check them against `config`.
 fn merge_secrets(
     config: &ProviderConfig,
     mut current: Secrets,
-    changes: BTreeMap<String, Option<String>>,
+    changes: SecretChanges,
 ) -> Result<Secrets, ApiError> {
-    let mut errors = BTreeMap::<String, Vec<String>>::new();
-    for (name, value) in changes {
-        match value {
-            Some(v) if v.is_empty() => {
-                errors
-                    .entry(format!("secrets.{name}"))
-                    .or_default()
-                    .push("must not be empty (use null to clear)".into());
-            }
-            Some(v) => {
-                current.insert(name, v);
-            }
-            None => {
-                current.remove(&name);
-            }
-        }
-    }
+    let mut errors = FieldErrors::default();
+    secrets::apply(&mut current, changes, &mut errors);
     let mut require = |field: &str, why: &str| {
         if !current.contains_key(field) {
-            errors
-                .entry(format!("secrets.{field}"))
-                .or_default()
-                .push(why.into());
+            errors.add(&format!("secrets.{field}"), why);
         }
     };
     match config {
@@ -256,16 +202,13 @@ fn merge_secrets(
         && let Some(pem) = current.get(SP_PRIVATE_KEY)
         && openssl::pkey::PKey::private_key_from_pem(pem.as_bytes()).is_err()
     {
-        errors
-            .entry(format!("secrets.{SP_PRIVATE_KEY}"))
-            .or_default()
-            .push("must be a PEM private key".into());
+        errors.add(
+            &format!("secrets.{SP_PRIVATE_KEY}"),
+            "must be a PEM private key",
+        );
     }
-    if errors.is_empty() {
-        Ok(current)
-    } else {
-        Err(ApiError::Validation(errors))
-    }
+    errors.finish()?;
+    Ok(current)
 }
 
 /// Secrets the request must re-enter (a string) or clear (`null`):
@@ -278,44 +221,21 @@ fn require_resupplied_secrets(
     state: &AppState,
     current: &Provider,
     new_config: &ProviderConfig,
-    changes: &BTreeMap<String, Option<String>>,
+    changes: &SecretChanges,
 ) -> ApiResult<()> {
-    let mut errors = BTreeMap::<String, Vec<String>>::new();
-    if let Some((secret, fields)) = current.config.secret_rebind(new_config)
-        && current.secret_names.iter().any(|n| n == secret)
-        && !changes.contains_key(secret)
-    {
-        errors
-            .entry(format!("secrets.{secret}"))
-            .or_default()
-            .push(format!(
-                "must be re-entered because {} changed",
-                fields
-                    .iter()
-                    .map(|f| sso::setting_label(f))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-    }
-    if let Err(e) = current.secrets(&state.config) {
+    let (secret, fields) = current.config.secret_rebind(new_config).unwrap_or_default();
+    let labels: Vec<&str> = fields.iter().map(|f| sso::setting_label(f)).collect();
+    let readable = current.secrets(&state.config);
+    if let Err(e) = &readable {
         tracing::warn!(provider = %current.id, error = %e, "stored provider secrets are unreadable");
-        for name in current
-            .secret_names
-            .iter()
-            .filter(|n| !changes.contains_key(*n))
-        {
-            errors.entry(format!("secrets.{name}")).or_default().push(
-                "the stored value cannot be decrypted (was OXIDOCKET_SECRET_KEY changed?); \
-                 re-enter it, or send null to clear it"
-                    .into(),
-            );
-        }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ApiError::Validation(errors))
-    }
+    secrets::require_resupplied(
+        &current.secret_names,
+        changes,
+        &[secret],
+        &labels,
+        readable.is_ok(),
+    )
 }
 
 async fn load(state: &AppState, id: Uuid) -> ApiResult<Provider> {
@@ -363,7 +283,7 @@ async fn create_provider(
             validate_name(&body.name),
             ProviderConfig::parse(body.kind, body.config),
         ),
-        check_secret_names(body.kind, &body.secrets),
+        secrets::check_names(body.kind.as_str(), body.kind.secret_names(), &body.secrets),
     )?;
     let secrets = merge_secrets(&config, Secrets::new(), body.secrets)?;
     let id = match body.id {
@@ -390,14 +310,17 @@ async fn create_provider(
     .await?;
     audit::record(
         &mut *tx,
-        Entry {
-            actor_id: Some(admin.id),
-            action: "auth_provider.create",
-            target_type: "auth_provider",
-            target_id: id.to_string(),
-            project_id: None,
-            data: json!({ "kind": body.kind, "name": name, "enabled": body.enabled, "secrets_set": names }),
-        },
+        admin.actor().entry(
+            "auth_provider.create",
+            "auth_provider",
+            &id,
+            json!({
+                "kind": body.kind,
+                "name": name,
+                "enabled": body.enabled,
+                "secrets_set": names,
+            }),
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -474,7 +397,11 @@ async fn update_provider(
                 |v| ProviderConfig::parse(current.kind, v),
             ),
         ),
-        check_secret_names(current.kind, &body.secrets),
+        secrets::check_names(
+            current.kind.as_str(),
+            current.kind.secret_names(),
+            &body.secrets,
+        ),
     )?;
     let secrets_changed: Vec<String> = body.secrets.keys().cloned().collect();
     require_resupplied_secrets(&state, &current, &config, &body.secrets)?;
@@ -511,20 +438,18 @@ async fn update_provider(
     ensure_a_way_to_sign_in(&mut tx, &state.config).await?;
     audit::record(
         &mut *tx,
-        Entry {
-            actor_id: Some(admin.id),
-            action: "auth_provider.update",
-            target_type: "auth_provider",
-            target_id: id.to_string(),
-            project_id: None,
-            data: json!({
+        admin.actor().entry(
+            "auth_provider.update",
+            "auth_provider",
+            &id,
+            json!({
                 "name": name,
                 "enabled": body.enabled,
                 "position": body.position,
                 "config_changes": current.config.audit_diff(&config),
                 "secrets_changed": secrets_changed,
             }),
-        },
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -601,14 +526,12 @@ async fn delete_provider(
     ensure_a_way_to_sign_in(&mut tx, &state.config).await?;
     audit::record(
         &mut *tx,
-        Entry {
-            actor_id: Some(admin.id),
-            action: "auth_provider.delete",
-            target_type: "auth_provider",
-            target_id: id.to_string(),
-            project_id: None,
-            data: json!({ "kind": p.kind, "name": p.name }),
-        },
+        admin.actor().entry(
+            "auth_provider.delete",
+            "auth_provider",
+            &id,
+            json!({ "kind": p.kind, "name": p.name }),
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -769,14 +692,12 @@ async fn update_settings(
         }
         audit::record(
             &mut *tx,
-            Entry {
-                actor_id: Some(admin.id),
-                action: "auth_settings.update",
-                target_type: "auth_settings",
-                target_id: "local_login".into(),
-                project_id: None,
-                data: json!({ "local_login_enabled": enabled }),
-            },
+            admin.actor().entry(
+                "auth_settings.update",
+                "auth_settings",
+                &"local_login",
+                json!({ "local_login_enabled": enabled }),
+            ),
         )
         .await?;
         tx.commit().await?;

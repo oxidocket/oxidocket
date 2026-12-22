@@ -6,6 +6,9 @@
 //! * `Authorization: Bearer odk_...` — personal access tokens (API clients, CLI).
 //! * `oxidocket_session` cookie — browser sessions, issued by the login flows.
 //!
+//! Administrator endpoints ([`AdminUser`]) also accept the operator's
+//! [`master_key`], which belongs to no user.
+//!
 //! Cookie-authenticated requests with unsafe methods must carry the
 //! `X-Requested-With: oxidocket` header. Browsers cannot attach custom headers
 //! cross-origin without a CORS preflight (which we never grant), so this blocks
@@ -16,6 +19,7 @@
 
 pub mod authz;
 pub mod grants;
+pub mod master_key;
 pub mod password;
 pub mod session;
 pub mod token;
@@ -28,7 +32,7 @@ use axum_extra::extract::CookieJar;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{audit::Actor, error::ApiError, state::AppState};
 
 pub const SESSION_COOKIE: &str = "oxidocket_session";
 pub const CSRF_HEADER: &str = "x-requested-with";
@@ -124,13 +128,14 @@ macro_rules! token_columns {
 /// Validate a raw bearer token. With `touch` the use is recorded
 /// (`last_used_at`); the in-process calls of one `/mcp` request do not, since
 /// the request itself already did. A presented but invalid token is an
-/// error, never a silent anonymous fallback.
+/// error, never a silent anonymous fallback. The master admin API key is
+/// refused here (403), before the database is asked: it has no user.
 pub async fn validate_token(
-    db: &sqlx::PgPool,
-    key: &crate::crypto::SecretKey,
+    state: &AppState,
     raw: &str,
     touch: bool,
 ) -> Result<TokenIdentity, ApiError> {
+    master_key::refuse(state, raw)?;
     let sql = if touch {
         concat!(
             "UPDATE api_tokens t SET last_used_at = now() FROM users u WHERE ",
@@ -148,12 +153,12 @@ pub async fn validate_token(
     };
     let row: Option<Row> = sqlx::query_as(sql)
         .bind(token::lookup_hashes(raw))
-        .fetch_optional(db)
+        .fetch_optional(&state.db)
         .await?;
     let Some(row) = row else {
         return Err(ApiError::Unauthenticated);
     };
-    let names = crate::users::open_names(key, &row.names);
+    let names = crate::users::open_names(&state.config.secret_key, &row.names);
     Ok(TokenIdentity {
         token_id: row.token_id,
         user: AuthUser {
@@ -248,7 +253,7 @@ fn require_password_changed(parts: &Parts, must_change: bool) -> Result<(), ApiE
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<Option<AuthUser>, ApiError> {
     if let Some(raw) = bearer(&parts.headers) {
         let internal = parts.extensions.get::<grants::McpGrant>().is_some();
-        let ident = validate_token(&state.db, &state.config.secret_key, raw, !internal).await?;
+        let ident = validate_token(state, raw, !internal).await?;
         require_password_changed(parts, ident.must_change_password)?;
         if let Some(mcp) = parts.extensions.get::<grants::McpGrant>() {
             return ident.into_mcp_caller(mcp, parts).map(Some);
@@ -334,11 +339,14 @@ impl OptionalFromRequestParts<AppState> for AuthUser {
     }
 }
 
-/// Extractor that requires an administrator (and, for tokens, the `admin` scope).
+/// Extractor for endpoints that need an administrator's own account, because
+/// what they do belongs to a user (uploads and exports). Requires an
+/// administrator (and, for tokens, the `admin` scope); the master admin API
+/// key gets a 403. Prefer [`AdminUser`].
 #[derive(Debug, Clone)]
-pub struct AdminUser(pub AuthUser);
+pub struct AdminAccount(pub AuthUser);
 
-impl FromRequestParts<AppState> for AdminUser {
+impl FromRequestParts<AppState> for AdminAccount {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -355,9 +363,53 @@ impl FromRequestParts<AppState> for AdminUser {
     }
 }
 
-impl std::ops::Deref for AdminUser {
+impl std::ops::Deref for AdminAccount {
     type Target = AuthUser;
     fn deref(&self) -> &AuthUser {
         &self.0
+    }
+}
+
+/// Extractor that requires administrator rights: an administrator (see
+/// [`AdminAccount`]) or the master admin API key ([`master_key`]).
+///
+/// It does not deref to a user, since there may be none. Write audit entries
+/// with `admin.actor().entry(..)`, which records either kind of caller.
+#[derive(Debug, Clone)]
+pub enum AdminUser {
+    User(AuthUser),
+    MasterKey,
+}
+
+impl AdminUser {
+    /// Who to record as the author of a change.
+    pub fn actor(&self) -> Actor {
+        match self {
+            Self::User(user) => Actor::User(user.id),
+            Self::MasterKey => Actor::MasterKey,
+        }
+    }
+
+    /// The administrator's account, if the caller has one.
+    pub fn user(&self) -> Option<&AuthUser> {
+        match self {
+            Self::User(user) => Some(user),
+            Self::MasterKey => None,
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if bearer(&parts.headers).is_some_and(|raw| master_key::is_master_key(state, raw)) {
+            return Ok(Self::MasterKey);
+        }
+        let AdminAccount(user) = AdminAccount::from_request_parts(parts, state).await?;
+        Ok(Self::User(user))
     }
 }

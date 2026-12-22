@@ -7,10 +7,11 @@
 use serde_json::{Map, Value};
 
 use super::jobs::kind_label;
+use crate::audit::{VIA_FIELD, VIA_MASTER_KEY};
 
 /// Everything a sentence may mention, already resolved to display text.
 pub struct Context<'a> {
-    /// The actor's username, `None` for anonymous events.
+    /// The actor's username, `None` when it was no (known) user.
     pub actor: Option<&'a str>,
     /// Username of the user the entry is about, if any.
     pub subject: Option<&'a str>,
@@ -70,6 +71,7 @@ fn noun(target_type: &str) -> &'static str {
         "issue_type" => "issue type",
         "workflow" => "status",
         "user" => "account",
+        "invitation" => "invitation",
         _ => "item",
     }
 }
@@ -229,7 +231,11 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "auth.logout" => "signed out".into(),
         "auth.session_revoke" => "signed out one of their other sessions".into(),
         "auth.sso_refused" => "was refused sign-on through single sign-on".into(),
+        "user.signup" if c.data.get("invitation_id").is_some() => "accepted an invitation".into(),
         "user.signup" => "signed up".into(),
+        "invitation.create" => "invited someone by email".into(),
+        "invitation.resend" => "sent an invitation again".into(),
+        "invitation.revoke" => "revoked an invitation".into(),
         "user.password_change" => "changed their password".into(),
         "user.password_change_failed" => "entered a wrong current password".into(),
         "token.create" => format!("created {}", t("API token")),
@@ -246,12 +252,22 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "auth_provider.create" => format!("added {}", t("sign-on provider")),
         "auth_provider.update" => format!("changed {}", t("sign-on provider")),
         "auth_provider.delete" => format!("deleted {}", t("sign-on provider")),
+        "email.update" => "changed the email settings".into(),
+        "email.delete" => "removed the email settings".into(),
+        "email.test" => match c.data.get("ok").and_then(Value::as_bool) {
+            Some(false) => "tried to send a test email".into(),
+            _ => "sent a test email".into(),
+        },
         "audit.export" => "exported the audit log".into(),
         "job.retry" => format!("retried {job}"),
-        "pi.find" => "looked up an email address in free text".into(),
+        "pi.find" => "looked up an email address".into(),
         "pi.erase" => {
-            let n = c.data.get("erased").and_then(Value::as_u64).unwrap_or(0);
-            format!("erased an email address from free text ({n} stored value(s))")
+            let n = |k: &str| c.data.get(k).and_then(Value::as_u64).unwrap_or(0);
+            format!(
+                "erased an email address ({} stored value(s) in free text, {} invitation(s))",
+                n("erased"),
+                n("invitations")
+            )
         }
         "job.cancel" => format!("cancelled {job}"),
         "filter.create" => format!("saved {}", t("filter")),
@@ -265,6 +281,15 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "export.download" => "downloaded an export".into(),
         _ => return None,
     })
+}
+
+/// Who did it when no user is known.
+fn no_user(data: &Value) -> &'static str {
+    if data.get(VIA_FIELD).and_then(Value::as_str) == Some(VIA_MASTER_KEY) {
+        "The master admin API key"
+    } else {
+        "Someone"
+    }
 }
 
 /// The full sentence: who, then what.
@@ -281,7 +306,7 @@ pub fn summarize(c: &Context<'_>) -> String {
                 the(noun(c.target_type), c.target)
             )
         });
-    format!("{} {what}", c.actor.unwrap_or("Someone"))
+    format!("{} {what}", c.actor.unwrap_or_else(|| no_user(c.data)))
 }
 
 #[cfg(test)]
@@ -474,6 +499,14 @@ mod tests {
             "root turned password sign-on off"
         );
         assert_eq!(
+            say(root, None, "email.update", None, None, &json!({})),
+            "root changed the email settings"
+        );
+        assert_eq!(
+            say(root, None, "email.test", None, None, &json!({"ok": false})),
+            "root tried to send a test email"
+        );
+        assert_eq!(
             say(
                 None,
                 Some("bob"),
@@ -487,6 +520,21 @@ mod tests {
         assert_eq!(
             say(None, None, "auth.login_failed", None, None, &json!({})),
             "Someone failed to sign on as an unknown account"
+        );
+    }
+
+    #[test]
+    fn changes_by_the_master_key_say_so() {
+        let data = json!({"changes": {"is_admin": true}, "via": "master_key"});
+        assert_eq!(
+            say(None, Some("jane.doe"), "user.update", None, None, &data),
+            "The master admin API key made jane.doe an administrator"
+        );
+        // Accounts from the command line are not the key's doing.
+        let cli = json!({"is_admin": true, "via": "cli"});
+        assert_eq!(
+            say(None, Some("root"), "user.create", None, None, &cli),
+            "Someone created the account root"
         );
     }
 

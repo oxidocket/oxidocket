@@ -145,7 +145,7 @@ async fn serve() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
-    bootstrap::warn_if_setup_required(&pool)
+    bootstrap::warn_if_setup_required(&pool, config.admin_api_key_hash.is_some())
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 

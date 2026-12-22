@@ -54,6 +54,7 @@ const TYPE_NAMES = {
   issue_type: 'Issue type',
   workflow: 'Status',
   session: 'Session',
+  invitation: 'Invitation',
   job: 'Job',
   import: 'Import',
   export: 'Export',
@@ -67,7 +68,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const midSentence = (kind) => (/^[A-Z]{2}/.test(kind) ? kind : kind.charAt(0).toLowerCase() + kind.slice(1));
 
 // One-of-a-kind targets: [chip, as a sentence's object].
-const SINGLETONS = { instance: ['Instance settings', 'the instance settings'], audit_log: ['Audit log', 'the audit log'] };
+const SINGLETONS = { instance: ['Instance settings', 'the instance settings'], audit_log: ['Audit log', 'the audit log'], email_settings: ['Email settings', 'the email settings'] };
 
 /** A target type as a noun mid-sentence ("status", "API token", "account"). */
 function noun(type) {
@@ -110,5 +111,6 @@ export function targetTitle(e) {
 /** The actor's name for display: a user, or who acted when no user did. */
 export function actorName(entry) {
   if (entry.actor) return entry.actor.display_name || entry.actor.username;
+  if (entry.data?.via === 'master_key') return 'The master admin API key';
   return entry.actor_id ? 'A deleted user' : 'Someone signed out';
 }

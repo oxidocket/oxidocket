@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Maintenance mode: while it is on, API writes from anyone but an
-//! administrator (with the `admin` scope, for API tokens) get `503` with a
+//! administrator (whoever `AdminUser` accepts) get `503` with a
 //! problem body and `Retry-After`. Reads keep working.
 //!
 //! Writes that stay open for everyone (see [`is_exempt`]):
-//! * everything under `/api/v1/auth/` except `POST /auth/signup`: signing
-//!   in and out, so an administrator can always get in to switch it off;
+//! * everything under `/api/v1/auth/` that creates no account (see
+//!   [`CREATES_ACCOUNT`]): signing in and out, so an administrator can always
+//!   get in to switch it off;
 //! * `PUT /api/v1/me/preferences`: personal UI preferences such as the theme;
 //! * reads that use `POST` (long queries), declared by their owners in
 //!   [`crate::search::READ_ONLY_POSTS`].
@@ -16,7 +17,7 @@
 
 use axum::{
     Json,
-    extract::{OptionalFromRequestParts, Request, State},
+    extract::{FromRequestParts, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -25,7 +26,7 @@ use chrono::Utc;
 
 use super::settings::{self, Maintenance};
 use crate::{
-    auth::{AuthUser, is_safe},
+    auth::{AdminUser, is_safe},
     error::Problem,
     state::AppState,
 };
@@ -35,9 +36,13 @@ pub const DEFAULT_RETRY_AFTER_SECS: i64 = 300;
 const DEFAULT_MESSAGE: &str =
     "OxiDocket is undergoing maintenance. Changes are paused; you can keep reading";
 
+/// The anonymous operations that create an account. They wait like any other
+/// change; an invitation stays usable meanwhile.
+const CREATES_ACCOUNT: [&str; 2] = ["/api/v1/auth/signup", "/api/v1/auth/invitations/accept"];
+
 /// Writes that maintenance mode never blocks (see the module docs).
 pub fn is_exempt(method: &Method, path: &str) -> bool {
-    (path.starts_with("/api/v1/auth/") && path != "/api/v1/auth/signup")
+    (path.starts_with("/api/v1/auth/") && !CREATES_ACCOUNT.contains(&path))
         || (method == Method::PUT && path == "/api/v1/me/preferences")
         || (method == Method::POST && crate::search::READ_ONLY_POSTS.contains(&path))
 }
@@ -105,12 +110,10 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     let (mut parts, body) = req.into_parts();
     // Caches the user in the request extensions, so handlers do not
     // authenticate a second time.
-    let caller =
-        <AuthUser as OptionalFromRequestParts<AppState>>::from_request_parts(&mut parts, &state)
-            .await;
-    // The same test as `AdminUser`: an administrator, and for API tokens the
-    // `admin` scope.
-    if matches!(caller, Ok(Some(ref u)) if u.is_admin && u.has_scope("admin")) {
+    if AdminUser::from_request_parts(&mut parts, &state)
+        .await
+        .is_ok()
+    {
         return next.run(Request::from_parts(parts, body)).await;
     }
     unavailable(&maintenance)
@@ -125,6 +128,8 @@ mod tests {
         assert!(is_exempt(&Method::POST, "/api/v1/auth/login"));
         assert!(is_exempt(&Method::POST, "/api/v1/auth/ldap/x/login"));
         assert!(!is_exempt(&Method::POST, "/api/v1/auth/signup"));
+        assert!(!is_exempt(&Method::POST, "/api/v1/auth/invitations/accept"));
+        assert!(is_exempt(&Method::POST, "/api/v1/auth/invitations/lookup"));
         assert!(!is_exempt(&Method::POST, "/api/v1/users"));
         assert!(is_exempt(&Method::PUT, "/api/v1/me/preferences"));
         assert!(!is_exempt(&Method::PATCH, "/api/v1/me"));

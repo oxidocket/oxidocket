@@ -16,7 +16,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::{CountedPage, admin_entry};
+use super::CountedPage;
 use crate::{
     api::{
         me::{SESSION_COLUMNS, SessionInfo, SessionRow, current_session_hash},
@@ -79,7 +79,7 @@ async fn list_sessions(
           ORDER BY created_at DESC, id DESC LIMIT $5",
     )))
     .bind(filter.user_id)
-    .bind(current_session_hash(&admin, &jar))
+    .bind(admin.user().and_then(|u| current_session_hash(u, &jar)))
     .bind(after.map(|a| a.0))
     .bind(after.map(|a| a.1))
     .bind(i64::from(page.limit()) + 1)
@@ -143,8 +143,7 @@ async fn revoke_session(
         .ok_or_else(|| ApiError::not_found("session"))?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "session.revoke",
             "session",
             &id,
@@ -197,8 +196,7 @@ async fn sign_out_everywhere(
     };
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "user.sessions_revoke",
             "user",
             &id,

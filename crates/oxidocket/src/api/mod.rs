@@ -26,6 +26,7 @@ pub mod pagination;
 pub mod portability;
 pub mod projects;
 pub mod search;
+pub(crate) mod secrets;
 pub mod serde_util;
 pub mod sso;
 pub mod users;
@@ -43,7 +44,7 @@ use crate::{error::Problem, state::AppState};
 #[openapi(
     info(
         title = "OxiDocket API",
-        description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie. AI agents can use the MCP endpoint at `/mcp` (see docs/mcp.md).",
+        description = "Everything OxiDocket can do, over HTTP. Authenticate with a personal access token (`Authorization: Bearer odk_...`) or a browser session cookie. Administrator operations (`x-oxidocket-admin`) also accept the operator's master admin API key, except those that need a user account (403). AI agents can use the MCP endpoint at `/mcp` (see docs/mcp.md).",
         license(name = "MPL-2.0"),
     ),
     modifiers(&Security),

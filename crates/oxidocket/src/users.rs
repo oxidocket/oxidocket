@@ -266,16 +266,9 @@ impl UserRow {
 }
 
 impl User {
-    /// Fill in `sign_in_method(s)` for administrators (no-op for others):
-    /// they reveal authentication details.
-    pub async fn with_sign_in_methods(
-        users: Vec<Self>,
-        db: &sqlx::PgPool,
-        viewer: &AuthUser,
-    ) -> ApiResult<Vec<Self>> {
-        if !viewer.is_admin {
-            return Ok(users);
-        }
+    /// Fill in `sign_in_method(s)`. They reveal authentication details: only for
+    /// responses to administrators.
+    pub async fn with_sign_in_methods(users: Vec<Self>, db: &sqlx::PgPool) -> ApiResult<Vec<Self>> {
         let ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
         let mut methods = crate::sso::guards::sign_in_methods(db, &ids).await?;
         Ok(users

@@ -26,7 +26,7 @@ use crate::{
     api::body::{JsonBody, QueryParams},
     audit,
     auth::{
-        AdminUser, AuthUser,
+        AdminAccount, AuthUser,
         authz::{self, ProjectRole},
     },
     coord::jobs,
@@ -48,6 +48,9 @@ use crate::{
 };
 
 const TAG: &str = "portability";
+/// Uploads and exports belong to the administrator who made them.
+const NEEDS_ACCOUNT: &str =
+    "Not an administrator, or the master admin API key (this needs a user account)";
 
 /// An export or import job was queued.
 #[derive(Debug, Serialize, ToSchema)]
@@ -201,12 +204,12 @@ struct InstanceExportParams {
 #[utoipa::path(
     post, path = "/admin/export", tag = TAG, operation_id = "exportInstance",
     params(InstanceExportParams),
-    responses((status = 202, body = JobStarted), (status = 403, body = Problem)),
+    responses((status = 202, body = JobStarted), (status = 403, body = Problem, description = NEEDS_ACCOUNT)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn export_instance(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     QueryParams(params): QueryParams<InstanceExportParams>,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
     let req = ExportJob {
@@ -596,12 +599,12 @@ async fn upload_archive(
 #[utoipa::path(
     post, path = "/projects/import", tag = TAG, operation_id = "uploadProjectImport",
     request_body(content = Vec<u8>, content_type = "multipart/form-data", description = "The archive, as a `file` field (or the raw body)"),
-    responses((status = 201, body = Plan), (status = 403, body = Problem), (status = 413, body = Problem), (status = 422, body = Problem)),
+    responses((status = 201, body = Plan), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 413, body = Problem), (status = 422, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn import_project(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
     upload_archive(&state, &admin, req, ScopeKind::Project).await
@@ -627,12 +630,12 @@ pub struct JiraParams {
     post, path = "/projects/import/jira", tag = TAG, operation_id = "uploadJiraImport",
     params(JiraParams),
     request_body(content = Vec<u8>, content_type = "multipart/form-data", description = "The Jira export, as a `file` field (or the raw body)"),
-    responses((status = 201, body = Plan), (status = 403, body = Problem), (status = 413, body = Problem), (status = 422, body = Problem)),
+    responses((status = 201, body = Plan), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 413, body = Problem), (status = 422, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn import_jira(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     QueryParams(params): QueryParams<JiraParams>,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
@@ -685,12 +688,12 @@ async fn import_jira(
 #[utoipa::path(
     post, path = "/admin/import", tag = TAG, operation_id = "uploadInstanceImport",
     request_body(content = Vec<u8>, content_type = "multipart/form-data", description = "The archive, as a `file` field (or the raw body)"),
-    responses((status = 201, body = Plan), (status = 403, body = Problem), (status = 413, body = Problem), (status = 422, body = Problem)),
+    responses((status = 201, body = Plan), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 413, body = Problem), (status = 422, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn import_instance(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     req: Request,
 ) -> Result<(StatusCode, Json<Plan>), UploadError> {
     upload_archive(&state, &admin, req, ScopeKind::Instance).await
@@ -699,7 +702,7 @@ async fn import_instance(
 /// An upload of the caller (an administrator) with its analysis, or 404.
 async fn own_upload(
     state: &AppState,
-    admin: &AdminUser,
+    admin: &AdminAccount,
     id: Uuid,
 ) -> ApiResult<(StoredArchive, Analysis)> {
     let stored = store::get(&state.db, id)
@@ -716,12 +719,12 @@ async fn own_upload(
 #[utoipa::path(
     get, path = "/imports/{id}", tag = TAG, operation_id = "getImport",
     params(("id" = Uuid, Path, description = "Import id")),
-    responses((status = 200, body = Plan), (status = 404, body = Problem)),
+    responses((status = 200, body = Plan), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 404, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn get_import(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Plan>> {
     let (stored, analysis) = own_upload(&state, &admin, id).await?;
@@ -736,12 +739,12 @@ async fn get_import(
     post, path = "/imports/{id}/plan", tag = TAG, operation_id = "planImport",
     params(("id" = Uuid, Path, description = "Import id")),
     request_body = ImportOptions,
-    responses((status = 200, body = Plan), (status = 404, body = Problem), (status = 422, body = Problem)),
+    responses((status = 200, body = Plan), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 404, body = Problem), (status = 422, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn plan_import(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     Path(id): Path<Uuid>,
     JsonBody(options): JsonBody<ImportOptions>,
 ) -> ApiResult<Json<Plan>> {
@@ -756,12 +759,12 @@ async fn plan_import(
     post, path = "/imports/{id}/apply", tag = TAG, operation_id = "applyImport",
     params(("id" = Uuid, Path, description = "Import id")),
     request_body = ImportOptions,
-    responses((status = 202, body = JobStarted), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem)),
+    responses((status = 202, body = JobStarted), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn apply_import(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     Path(id): Path<Uuid>,
     JsonBody(options): JsonBody<ImportOptions>,
 ) -> ApiResult<(StatusCode, Json<JobStarted>)> {
@@ -839,12 +842,12 @@ async fn apply_import(
 #[utoipa::path(
     delete, path = "/imports/{id}", tag = TAG, operation_id = "deleteImport",
     params(("id" = Uuid, Path, description = "Import id")),
-    responses((status = 204), (status = 404, body = Problem)),
+    responses((status = 204), (status = 403, body = Problem, description = NEEDS_ACCOUNT), (status = 404, body = Problem)),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
 async fn delete_import(
     State(state): State<AppState>,
-    admin: AdminUser,
+    admin: AdminAccount,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     store::get(&state.db, id)

@@ -9,6 +9,7 @@
 //   | slow (1.5s latency) | down (server unreachable) | reset (reseed data)
 //
 // Sign in as ada / oxidocket (admin) or any seeded user with the same password.
+// Accept an invitation at /invite#<anything>; /invite#expired is refused.
 
 import { compile } from '../lib/router.js';
 import { BASE } from '../lib/api.js';
@@ -72,6 +73,26 @@ const routes = [
     method: 'POST', path: '/auth/logout', tag: 'auth', op: 'logout', summary: 'Sign out and clear the session cookie.', public: true, status: 204,
     handler: ({ db }) => {
       db.currentUser = null;
+    },
+  },
+  {
+    method: 'POST', path: '/auth/invitations/lookup', tag: 'auth', op: 'lookUpInvitation', summary: 'Look up an invitation by the token of its link. Public.', public: true, body: 'InvitationToken', response: 'OpenInvitation',
+    handler: ({ body }) => ({ email: invitedAs(body), expires_at: new Date(Date.now() + 7 * 864e5).toISOString(), password_min_length: 10 }),
+  },
+  {
+    method: 'POST', path: '/auth/invitations/accept', tag: 'auth', op: 'acceptInvitation', summary: 'Accept an invitation: create the account and sign on.', public: true, body: 'AcceptInvitation', response: 'LoginResponse', status: 201,
+    handler: ({ db, body }) => {
+      const email = invitedAs(body);
+      const username = String(body.username ?? '').trim();
+      if (db.users.some((u) => u.username === username.toLowerCase())) throw invalid({ username: ['is already taken'] });
+      const at = new Date().toISOString();
+      const user = {
+        id: id(), username, email, display_name: body.display_name || username, avatar_url: null, is_admin: false, is_active: true,
+        auth_source: 'local', created_at: at, last_login_at: at, password: body.password,
+      };
+      db.users.push(user);
+      db.currentUser = user.id;
+      return { user: publicUser(user) };
     },
   },
   // ---- me
@@ -184,6 +205,12 @@ const routes = [
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
 ];
+
+/** The address a mock invitation is for. */
+function invitedAs({ token } = {}) {
+  if (!token || token === 'expired') throw notFound();
+  return 'new.colleague@example.com';
+}
 
 function passwordLogin(db, body) {
   if (db.failedLogins >= 5) {

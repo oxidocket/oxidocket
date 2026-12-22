@@ -15,7 +15,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use super::{CountedPage, admin_entry};
+use super::CountedPage;
 use crate::{
     api::pagination::{Page, PageParams},
     audit,
@@ -104,6 +104,7 @@ pub fn kind_label(kind: &str) -> &str {
         "portability.import" => "Import",
         crate::portability::CLEANUP_JOB => "Clean up expired archives",
         "export.project" => "Project export",
+        crate::invitations::JOB => "Invitation email",
         other => other,
     }
 }
@@ -396,8 +397,7 @@ async fn retry_job(
         .await?;
     audit::record(
         &mut *tx,
-        admin_entry(
-            &admin,
+        admin.actor().entry(
             "job.retry",
             "job",
             &id,
@@ -455,7 +455,9 @@ async fn cancel_job(
         .await?;
     audit::record(
         &mut *tx,
-        admin_entry(&admin, "job.cancel", "job", &id, json!({ "kind": kind })),
+        admin
+            .actor()
+            .entry("job.cancel", "job", &id, json!({ "kind": kind })),
     )
     .await?;
     tx.commit().await?;
