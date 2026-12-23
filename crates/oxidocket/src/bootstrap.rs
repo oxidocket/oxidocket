@@ -8,7 +8,8 @@ use sqlx::{Connection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    audit, auth::password, coord::lock, crypto::SecretKey, error::ApiError, users::NewUser,
+    audit, auth::password, coord::lock, crypto::SecretKey, error::ApiError, state::AppState,
+    users::NewUser,
 };
 
 /// Create the initial `admin` user if the instance has no users yet.
@@ -119,17 +120,17 @@ pub async fn create_admin(
 pub const HOUSEKEEPING_PERIOD: Duration = Duration::from_secs(60);
 
 /// Periodic cluster-wide cleanup (one pod wins the lock).
-pub fn spawn_housekeeping(db: PgPool) {
-    spawn_housekeeping_every(db, HOUSEKEEPING_PERIOD);
+pub fn spawn_housekeeping(state: AppState) {
+    spawn_housekeeping_every(state, HOUSEKEEPING_PERIOD);
 }
 
 /// [`spawn_housekeeping`] with its own period (tests use a short one).
-pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::JoinHandle<()> {
+pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(period);
         loop {
             tick.tick().await;
-            match lock::try_singleton(&db, "housekeeping").await {
+            match lock::try_singleton(&state.db, "housekeeping").await {
                 Ok(Some(mut tx)) => {
                     let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
                         .execute(&mut *tx)
@@ -141,10 +142,20 @@ pub fn spawn_housekeeping_every(db: PgPool, period: Duration) -> tokio::task::Jo
                     let pruned = async {
                         let mut savepoint = tx.begin().await?;
                         crate::invitations::prune(&mut *savepoint).await?;
+                        crate::token_warnings::prune(&mut *savepoint).await?;
                         savepoint.commit().await
                     };
                     if let Err(e) = pruned.await {
-                        tracing::warn!(error = %e, "invitation cleanup failed");
+                        tracing::warn!(error = %e, "invitation and job cleanup failed");
+                    }
+                    let warned = async {
+                        let mut savepoint = tx.begin().await?;
+                        crate::token_warnings::queue_due(&state, &mut savepoint).await?;
+                        savepoint.commit().await?;
+                        anyhow::Ok(())
+                    };
+                    if let Err(e) = warned.await {
+                        tracing::warn!(error = %e, "queueing token expiry emails failed");
                     }
                     let _ = tx.commit().await;
                 }

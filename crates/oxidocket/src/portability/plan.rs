@@ -19,6 +19,8 @@ use super::{
     format::{ScopeKind, UserRecord},
 };
 use crate::{
+    admin::settings::{self, Lock},
+    auth::token_policy,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, email, external},
@@ -1026,7 +1028,7 @@ async fn plan_settings(
     let Some(record) = &analysis.settings else {
         return Ok(serde_json::Map::new());
     };
-    let current = crate::admin::settings::load(&mut *conn, false).await?;
+    let current = settings::load(&mut *conn, Lock::None).await?;
     let patch = record.settings.as_object().cloned().unwrap_or_default();
     let restored = match current.settings.patched(&patch) {
         Ok(s) => s,
@@ -1065,6 +1067,24 @@ async fn plan_settings(
                 h / 24
             ),
         );
+    }
+    if let Some(max) = restored.max_token_lifetime_days
+        && current.settings.max_token_lifetime_days != Some(max)
+    {
+        let over = token_policy::over_limit(&mut *conn, max).await?.tokens;
+        if over > 0 {
+            let tokens = if over == 1 {
+                "1 API token here is".to_owned()
+            } else {
+                format!("{over} API tokens here are")
+            };
+            note(
+                "tokens_over_maximum",
+                format!(
+                    "the archived settings limit API tokens to {max} days: {tokens} over that. The import leaves them as they are; to end them, use the maximum token lifetime in the instance settings afterwards"
+                ),
+            );
+        }
     }
     if let Some(banner) = &restored.banner {
         use crate::admin::settings::Severity;

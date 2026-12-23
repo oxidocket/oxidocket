@@ -39,7 +39,16 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `issues.delete` | `delete_issue` | delete issues |
 | `users.find` | `find_users` | find users by name or email (and name them in assignee fields) |
 
-The token is shown **once**. Treat it like a password and give it an expiry.
+The token is shown **once**. Treat it like a password and give it an expiry
+(`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
+lifetime](operations.md#maximum-api-token-lifetime) for tokens, and then an expiry is
+required. `GET /api/v1/me/token-policy` says so:
+`{"max_lifetime_days": 90}`, or `null` for no maximum.
+
+You can change the expiry later in a browser session (`PATCH
+/api/v1/me/tokens/{id}` with `expires_at`), within the maximum counted from the
+token's creation. An expired token cannot be revived. If email is set up, you get a
+message in the week before a token expires.
 
 ### How grants relate to everything else
 

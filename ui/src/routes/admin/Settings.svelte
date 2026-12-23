@@ -6,6 +6,7 @@
   // else changed (reload theirs, or save yours on top).
   import Button from '../../components/Button.svelte';
   import Dialog from '../../components/Dialog.svelte';
+  import DialogError from '../../components/DialogError.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
   import Icon from '../../components/Icon.svelte';
   import Input from '../../components/Input.svelte';
@@ -14,16 +15,23 @@
   import Lozenge from '../../components/Lozenge.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import InstanceBanner from '../../components/InstanceBanner.svelte';
+  import { pageMain } from '../../lib/a11y.js';
   import { ApiError } from '../../lib/api.js';
-  import { focusFirstInvalid, submitOnModEnter } from '../../lib/forms.js';
+  import { firstInvalid, focusFirstInvalid, keepFocus, submitOnModEnter } from '../../lib/forms.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
+  import { errorText } from '../../state/issues.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
+  import { confirmAction } from '../../state/confirm.svelte.js';
+  import { loadTokens } from '../../state/tokens.svelte.js';
   import { loadInstance } from '../../state/instance.svelte.js';
   import { live } from '../../state/live.svelte.js';
   import { THEME_META } from '../../state/theme.svelte.js';
-  import { conflictOf, fetchSettings, saveSettings, setMaintenance } from './lib/adminApi.js';
-  import { conflictRows, currentErrors, fieldErrors, hiddenFieldErrors, isoToLocal, localErrors, maintenanceChange, mergePatch, rebaseForm, toForm, toPatch } from './lib/settingsForm.js';
+  import { conflictOf, fetchSettings, previewTokenPolicy, saveSettings, setMaintenance } from './lib/adminApi.js';
+  import { chooseMaximum, conflictRows, currentErrors, fieldErrors, hiddenFieldErrors, isoToLocal, localErrors, maintenanceChange, mustDecide, rebaseForm, toForm, toPatch, tokenActionErrors } from './lib/settingsForm.js';
+  import { applyMaximum, openMaximum, saveForm } from './lib/settingsSave.js';
+  import { changedText, overText } from './lib/tokenPolicy.js';
+  import { LIFETIMES, lifetimeText } from '../../lib/tokenExpiry.js';
   import { tick, untrack } from 'svelte';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
@@ -46,6 +54,13 @@
     { id: 'internal', label: 'Everyone signed on', body: 'Anyone with an account here can see it.' },
   ];
 
+  const MAXIMUMS = [{ id: 'none', label: 'No maximum', body: 'Tokens may never expire.' }, ...LIFETIMES.map((d) => ({ id: String(d), label: lifetimeText(d) }))];
+  const ENFORCE = [
+    { id: 'expire_now', label: 'Expire them now', body: 'They stop working at once.' },
+    { id: 'grace', label: 'Give a grace period', body: 'They stop working after some days, or at their own maximum if that is later.' },
+  ];
+  const EXISTING = [...ENFORCE, { id: 'keep', label: 'Leave them alone', body: 'They work until their own expiry, if they have one.' }];
+
   let base = $state.raw(null);
   let etag = $state('');
   /** @type {any} */ let form = $state(null);
@@ -61,6 +76,7 @@
     form = toForm(r.settings);
     errors = { byField: {}, other: [] };
     changedElsewhere = false;
+    previewRev++;
   }
 
   async function load() {
@@ -82,7 +98,7 @@
   const shownErrors = $derived(form ? currentErrors(errors.byField, rejected, form) : errors.byField);
   const err = (path) => shownErrors[path];
   // Errors with no visible field to sit on (unknown keys, hidden sections) go in a summary.
-  const unplaced = $derived(form ? [...errors.other, ...hiddenFieldErrors(shownErrors, form)] : errors.other);
+  const unplaced = $derived(form ? [...errors.other, ...hiddenFieldErrors(shownErrors, form, base)] : errors.other);
 
   // Someone else saved meanwhile: refresh silently, or flag it if we have edits.
   $effect(() =>
@@ -125,7 +141,7 @@
     e?.preventDefault();
     if (!dirty || saving) return;
     // What the browser can check (same rules as the server) needs no round trip.
-    const local = localErrors(form);
+    const local = localErrors(form, base);
     if (Object.keys(local).length) {
       errors = fieldErrors(local);
       rejected = $state.snapshot(form);
@@ -139,31 +155,52 @@
       maintConfirm = { from: 'form', on: change === 'on' };
       return;
     }
-    await commit(patch, etag);
+    await submit();
   }
 
-  async function commit(body, ifMatch, { quiet = false } = {}) {
-    saving = true;
+  /** What `saveForm` and `applyMaximum` do their work with. */
+  function steps(busy) {
+    const from = document.activeElement;
+    return { preview: previewTokenPolicy, save: saveSettings, busy, confirm: (question) => confirmAction({ ...question, returnFocus: () => from }) };
+  }
+  const UNCOUNTED = "Nothing was changed: the number of affected API tokens didn't load.";
+  /** What went wrong, in words. Nothing for a 401: the session ended, and the app takes you to sign-in. */
+  const failure = (e, before = '') => (e?.status === 401 ? '' : [before, errorText(e)].filter(Boolean).join(' '));
+
+  /** Every save of the form, from the save bar, the maintenance dialog or the conflict review. */
+  async function submit({ over = { settings: base, etag }, quiet = false } = {}) {
+    const restoreFocus = keepFocus();
+    conflictError = '';
+    // A toast would be behind the backdrop of the conflict review.
+    const report = (message) => (conflict ? (conflictError = message) : message && toast.error(message));
     try {
-      adopt(await saveSettings(body, ifMatch));
+      const r = await saveForm(form, { settings: base, etag }, over, steps((on) => (saving = on)));
+      if (r.status === 'review') await reviewMaximum();
+      else if (r.status === 'uncounted') report(failure(r.error, UNCOUNTED));
+      if (r.status !== 'saved') return;
+      const before = maximum;
+      adopt(r);
       conflict = null;
-      if (!quiet) toast.success('Settings saved. Everyone sees them within seconds.');
+      const done = changedText(r.action, r.tokensChanged);
+      if (!quiet) toast.success(['Settings saved. Everyone sees them within seconds.', done].filter(Boolean).join(' '));
+      else if (done) toast.success(done);
+      if (maximum !== before) loadTokens({ force: true });
       loadInstance({ force: true });
     } catch (e) {
       const c = conflictOf(e);
       if (c) {
-        conflict = { ...c, rows: conflictRows(base, c.settings, form) };
+        const rows = conflictRows(base, c.settings, form);
+        reviewed = false;
+        if (rows.length) conflict = { ...c, rows };
+        else nothingLeft(c);
       } else if (e instanceof ApiError && e.status === 422) {
         conflict = null;
         errors = fieldErrors(e.fieldErrors);
         rejected = $state.snapshot(form);
         focusFirstInvalid(formEl);
-      } else if (e?.status !== 401) {
-        // (A 401 means the session ended: the app takes you to sign-in, no toast needed.)
-        toast.error(e.message);
-      }
+      } else report(failure(e));
     } finally {
-      saving = false;
+      restoreFocus();
     }
   }
 
@@ -175,13 +212,111 @@
   // ---- 409 review
   /** @type {{ settings: any, etag: string, rows: any[] } | null} */
   let conflict = $state(null);
+  let conflictError = $state('');
+  /** The review ended with a request to check the maximum. */
+  let reviewed = false;
+  const checkedMaximum = () => formEl?.querySelector('input[name="max_token_lifetime"]:checked');
+  // The save button that led to the review was disabled then, so it didn't keep the focus.
+  const afterReview = () => firstInvalid(formEl) ?? (reviewed ? checkedMaximum() : dirty ? formEl?.querySelector('.savebar [type="submit"]') : pageMain());
   function takeTheirs() {
     adopt({ settings: conflict.settings, etag: conflict.etag });
     conflict = null;
     toast.info('Loaded the latest settings. Your unsaved changes were discarded.');
   }
   // Your changes merged field by field onto theirs, so nothing only they changed is lost.
-  const overwrite = () => commit(mergePatch(base, conflict.settings, form), conflict.etag);
+  const overwrite = () => submit({ over: conflict });
+  /** Continue on a newer document, keeping the unsaved edits. */
+  function rebase(r) {
+    const next = rebaseForm(form, base, r.settings);
+    base = r.settings;
+    etag = r.etag;
+    form = next;
+    changedElsewhere = false;
+    previewRev++;
+  }
+  /** They saved the very same changes: no question to ask. */
+  function nothingLeft(r) {
+    const decided = deciding;
+    rebase(r);
+    errors = { byField: {}, other: [] };
+    conflict = null;
+    toast.info(`There was nothing left to save: another administrator saved the same settings meanwhile.${decided ? ' Existing API tokens were not changed.' : ''}`);
+  }
+  // What you decided about existing tokens was for another maximum: ask again.
+  async function reviewMaximum() {
+    rebase(conflict);
+    errors = fieldErrors(localErrors(form, base));
+    rejected = $state.snapshot(form);
+    await tick();
+    reviewed = true;
+    document.getElementById('tokens')?.scrollIntoView({ block: 'start' });
+    conflict = null;
+    toast.info(
+      dirty
+        ? 'Not saved yet: the maximum API token lifetime was changed meanwhile. Check it, then save again.'
+        : 'There was nothing left to save: the maximum API token lifetime is already what you chose. Existing tokens were not changed.',
+    );
+  }
+
+  // ---- the maximum API token lifetime and the tokens over it
+  const maximum = $derived(base?.max_token_lifetime_days ?? null);
+  const deciding = $derived(!!form && mustDecide(form, base));
+  const inForce = $derived(!!form && maximum !== null && form.max_token_lifetime === String(maximum));
+  const previewDays = $derived(deciding || inForce ? Number(form.max_token_lifetime) : null);
+  /** @type {{ status: 'loading'|'ready'|'error', tokens?: number, owners?: number }} */
+  let preview = $state.raw({ status: 'loading' });
+  let previewRev = $state(0);
+  $effect(() => {
+    void previewRev;
+    if (!previewDays) return;
+    let stale = false;
+    const show = (p) => !stale && (preview = p);
+    show({ status: 'loading' });
+    previewTokenPolicy(previewDays).then(
+      (p) => show({ ...p, status: 'ready' }),
+      () => show({ status: 'error' }),
+    );
+    return () => (stale = true);
+  });
+
+  // Apply the maximum in force later, to tokens that were kept or have a grace
+  // period. An action of its own: unsaved edits stay in the form.
+  /** @type {ReturnType<typeof openMaximum> | null} */
+  let enforce = $state(null);
+  let enforceErrors = $state({});
+  let enforcing = $state(false);
+  let enforceError = $state('');
+  function openEnforce() {
+    enforceErrors = {};
+    enforceError = '';
+    enforce = openMaximum({ settings: base, etag }, preview);
+  }
+  async function applyNow(e) {
+    e.preventDefault();
+    const dialogForm = e.currentTarget;
+    enforceError = '';
+    enforceErrors = tokenActionErrors(enforce.decision);
+    if (Object.keys(enforceErrors).length) return focusFirstInvalid(dialogForm);
+    const restoreFocus = keepFocus();
+    try {
+      const r = await applyMaximum(enforce, steps((on) => (enforcing = on)));
+      if (r.status === 'uncounted') enforceError = failure(r.error, UNCOUNTED);
+      if (r.status !== 'saved') return;
+      enforce = null;
+      saved(`Maximum API token lifetime of ${lifetimeText(r.settings.max_token_lifetime_days)}`, { verb: 'applied', detail: changedText(r.action, r.tokensChanged) });
+      previewRev++;
+      loadTokens({ force: true });
+    } catch (e) {
+      const c = conflictOf(e);
+      if (c) {
+        rebase(c);
+        enforce = null;
+        toast.info('Nothing was changed: another administrator saved settings meanwhile. Check the maximum, then try again.');
+      } else enforceError = failure(e);
+    } finally {
+      restoreFocus();
+    }
+  }
 
   // ---- maintenance on/off, from the palette or the form: always confirmed
   /** @type {{ from: 'palette'|'form', on: boolean } | null} */
@@ -199,17 +334,11 @@
     toggling = true;
     try {
       if (from === 'form') {
-        await commit(patch, etag, { quiet: true });
+        await submit({ quiet: true });
         if (!dirty) maintDone(on);
       } else {
         // Only maintenance changes; any unsaved edits stay in the form.
-        const before = base;
-        const r = await setMaintenance(on);
-        const edited = form;
-        base = r.settings;
-        etag = r.etag;
-        form = rebaseForm(edited, before, r.settings);
-        changedElsewhere = false;
+        rebase(await setMaintenance(on));
         maintDone(on);
         loadInstance({ force: true });
       }
@@ -242,8 +371,8 @@
   {/if}
 {/snippet}
 
-{#snippet choices(name, items, get, set, labelledby)}
-  <div class="choices" role="radiogroup" aria-labelledby={labelledby}>
+{#snippet choices(name, items, get, set, labelledby, errorId = undefined)}
+  <div class="choices" class:four={items.length === 4} role="radiogroup" aria-labelledby={labelledby} aria-invalid={errorId ? true : undefined} aria-describedby={errorId}>
     {#each items as c (c.id)}
       <label class="choice" class:on={get() === c.id}>
         <input type="radio" {name} value={c.id} checked={get() === c.id} onchange={() => set(c.id)} />
@@ -256,6 +385,17 @@
 
 {#snippet fieldError(path)}
   {#if err(path)}<p class="ferr" role="alert">{err(path).join(' ')}</p>{/if}
+{/snippet}
+
+{#snippet existingTokens(name, items, decision, errs, labelledby)}
+  {@const missing = errs['existing_tokens.action']}
+  {@render choices(name, items, () => decision.action, (v) => (decision.action = v), labelledby, missing && `${name}-err`)}
+  {#if missing}<p class="ferr" role="alert" id="{name}-err">{missing.join(' ')}</p>{/if}
+  {#if decision.action === 'grace'}
+    <div class="ttl">
+      <Input label="Days" type="number" inputmode="numeric" min={1} max={365} bind:value={decision.days} error={errs['existing_tokens.days']} hint="1 to 365, from now. No token gets more time than it has." class="narrow-field" />
+    </div>
+  {/if}
 {/snippet}
 
 <div class="adm-head">
@@ -465,6 +605,45 @@
       </fieldset>
     </section>
 
+    <!-- API tokens -->
+    <section class="panel sec" id="tokens" aria-labelledby="h-tokens">
+      <div class="sec-head">
+        <h3 id="h-tokens">API tokens</h3>
+        <p>How long the API tokens people create may last, MCP keys included.</p>
+      </div>
+      <fieldset>
+        <legend id="l-max">Maximum lifetime</legend>
+        <p class="legend-hint">Counts from the creation of a token. A longer maximum doesn't extend tokens that exist.</p>
+        {@render choices('max_token_lifetime', MAXIMUMS, () => form.max_token_lifetime, (v) => chooseMaximum(form, v), 'l-max')}
+        {@render fieldError('max_token_lifetime_days')}
+      </fieldset>
+      {#if previewDays}
+        <div class="over">
+          <p role="status">
+            {#if preview.status === 'loading'}
+              Counting the API tokens over this maximum…
+            {:else if preview.status === 'error'}
+              The number of API tokens over this maximum didn't load.
+            {:else}
+              {overText(preview, previewDays)}
+              {#if inForce && preview.tokens}Left alone earlier, or in a grace period.{/if}
+            {/if}
+          </p>
+          {#if preview.status === 'error'}
+            <Button size="sm" icon="refresh" onclick={() => previewRev++}>Try again</Button>
+          {:else if inForce && preview.tokens}
+            <Button size="sm" onclick={openEnforce}>Apply the maximum…</Button>
+          {/if}
+        </div>
+      {/if}
+      {#if deciding}
+        <fieldset class="indent">
+          <legend id="l-existing">What happens to existing tokens over the maximum?</legend>
+          {@render existingTokens('existing_tokens', EXISTING, form.existing_tokens, shownErrors, 'l-existing')}
+        </fieldset>
+      {/if}
+    </section>
+
     <!-- Maintenance -->
     <section class="panel sec maint" class:on={form.maintenance.enabled} id="maintenance" aria-labelledby="h-maint">
       <div class="sec-head row">
@@ -510,7 +689,7 @@
   </form>
 {/if}
 
-<Dialog open={!!conflict} onclose={() => (conflict = null)} title="Someone else changed these settings" size="lg" description="Another administrator saved while you were editing. Review the differences, then keep theirs or save yours on top.">
+<Dialog open={!!conflict} onclose={() => (conflict = null)} returnFocus={afterReview} title="Someone else changed these settings" size="lg" description="Another administrator saved while you were editing. Review the differences, then keep theirs or save yours on top.">
   {#if conflict}
     <div class="adm-table-wrap">
       <table class="adm-table diff">
@@ -531,11 +710,30 @@
       {#if conflict.settings.updated_by}Saved by {conflict.settings.updated_by.display_name || conflict.settings.updated_by.username} {relativeTime(conflict.settings.updated_at)}.{/if}
       Saving yours only replaces the settings you changed; anything only they changed is kept.
     </p>
+    <DialogError message={conflictError} />
   {/if}
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (conflict = null)}>Keep editing</Button>
     <Button onclick={takeTheirs}>Discard mine, load theirs</Button>
     <Button variant="primary" loading={saving} onclick={overwrite}>Save mine on top</Button>
+  {/snippet}
+</Dialog>
+
+<!-- Once applied, the button that opened it may be gone. -->
+<Dialog open={!!enforce} onclose={() => (enforce = null)} returnFocus={() => formEl?.querySelector('.over button') ?? checkedMaximum()} title="Apply the maximum to existing tokens" description={enforce?.about}>
+  {#if enforce}
+    <form id="enforce" class="enforce" onsubmit={applyNow} novalidate>
+      <fieldset>
+        <legend id="l-enforce">What happens to them?</legend>
+        {@render existingTokens('enforce_tokens', ENFORCE, enforce.decision, enforceErrors, 'l-enforce')}
+      </fieldset>
+      {#if dirty}<p class="muted also">This happens now. Your other unsaved edits stay in the form.</p>{/if}
+      <DialogError message={enforceError} />
+    </form>
+  {/if}
+  {#snippet footer()}
+    <Button variant="ghost" onclick={() => (enforce = null)}>Cancel</Button>
+    <Button variant="primary" type="submit" form="enforce" loading={enforcing}>Apply</Button>
   {/snippet}
 </Dialog>
 
@@ -569,6 +767,15 @@
     display: grid;
     gap: var(--space-4);
     padding-bottom: var(--space-12);
+  }
+  form.enforce {
+    padding-bottom: 0;
+  }
+  .over {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
   }
   .sec {
     display: grid;
@@ -642,6 +849,9 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: var(--space-2);
+  }
+  .choices.four {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   }
   .choice {
     position: relative;

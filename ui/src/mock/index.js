@@ -9,6 +9,10 @@
 //   | slow (1.5s latency) | down (server unreachable) | reset (reseed data)
 //
 // Sign in as ada / oxidocket (admin) or any seeded user with the same password.
+// Another administrator's change, from the console:
+//   oxidocketMock.saveSettings({ max_token_lifetime_days: 30, existing_tokens: { action: 'keep' } })
+// The next token write answers 503, as when the settings are being changed:
+//   oxidocketMock.overload()
 // Accept an invitation at /invite#<anything>; /invite#expired is refused.
 
 import { compile } from '../lib/router.js';
@@ -19,10 +23,33 @@ import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
 const SCENARIO_KEY = 'oxidocket.mock.scenario';
 
+/** The open event streams. Only changes of the settings and of tokens are published. */
+const streams = new Set();
+const sse = (event, data) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+const publish = (topic, kind, data) => {
+  const event = sse(kind, { id: id(), topic, kind, data });
+  streams.forEach((s) => s.enqueue(event));
+};
+/** Tell the owners of tokens that something changed. */
+const tellOwners = (owners, kind) => new Set(owners).forEach((user) => publish(`user:${user}`, kind, {}));
+function eventStream(signal) {
+  let stream;
+  const body = new ReadableStream({
+    start(controller) {
+      stream = controller;
+      streams.add(stream);
+      stream.enqueue(sse('ready', {}));
+      signal?.addEventListener('abort', () => streams.delete(stream) && stream.error(signal.reason));
+    },
+    cancel: () => void streams.delete(stream),
+  });
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+}
+
 class Problem extends Error {
-  constructor(status, title, detail, errors) {
+  constructor(status, title, detail, errors, more = {}) {
     super(detail ?? title);
-    this.body = { type: 'about:blank', title, status, detail, ...(errors ? { errors } : {}) };
+    this.body = { type: 'about:blank', title, status, detail, ...(errors ? { errors } : {}), ...more };
   }
 }
 const invalid = (errors) => new Problem(422, 'Validation failed', 'Some fields need attention.', errors);
@@ -43,7 +70,8 @@ function scenario() {
 /**
  * Route table. `body`/`response` name schemas for the generated OpenAPI doc.
  * @type {Array<{ method: string, path: string, tag: string, op: string, summary: string, public?: boolean,
- *   body?: string, response?: string, status?: number, query?: string[], handler: (ctx: any) => any }>}
+ *   body?: string, response?: string, status?: number, query?: string[], etag?: (result: any) => string,
+ *   handler: (ctx: any) => any }>}
  */
 const routes = [
   // ---- auth
@@ -145,9 +173,11 @@ const routes = [
       if (!body.name?.trim()) errors.name = ['Give the token a name so you can recognize it later.'];
       if (!Array.isArray(body.scopes) || !body.scopes.length || body.scopes.some((s) => !['read', 'write', 'admin'].includes(s))) errors.scopes = ['Choose at least one scope.'];
       if (body.scopes?.includes('admin') && !user.is_admin) errors.scopes = ['Only administrators can create admin tokens.'];
+      const at = Date.now();
+      const expires_at = expiryFor(db, { created_at: at, expires_at: at }, body.expires_at ?? null, at, errors);
       if (Object.keys(errors).length) throw invalid(errors);
       const secret = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'[b % 57]).join('');
-      const token = { id: id(), user_id: user.id, name: body.name.trim(), token_prefix: `odk_${secret.slice(0, 4)}`, scopes: body.scopes, created_at: new Date().toISOString(), last_used_at: null, expires_at: body.expires_at ?? null };
+      const token = { id: id(), user_id: user.id, name: body.name.trim(), token_prefix: `odk_${secret.slice(0, 4)}`, scopes: body.scopes, created_at: new Date(at).toISOString(), last_used_at: null, expires_at };
       db.tokens.push(token);
       return { ...stripOwner(token), token: `odk_${secret}` };
     },
@@ -156,6 +186,7 @@ const routes = [
     method: 'DELETE', path: '/me/tokens', tag: 'tokens', op: 'revokeAllTokens', summary: 'Revoke all of your tokens. Browser sessions only.', status: 204,
     handler: ({ db, user }) => {
       db.tokens = db.tokens.filter((t) => t.user_id !== user.id);
+      tellOwners([user.id], 'token.revoked');
     },
   },
   {
@@ -164,8 +195,26 @@ const routes = [
       const before = db.tokens.length;
       db.tokens = db.tokens.filter((t) => !(t.id === params.id && t.user_id === user.id));
       if (db.tokens.length === before) throw notFound();
+      tellOwners([user.id], 'token.revoked');
     },
   },
+  {
+    method: 'PATCH', path: '/me/tokens/{id}', tag: 'tokens', op: 'updateToken', summary: 'Change when a personal access token expires. Browser sessions only.', body: 'UpdateApiToken', response: 'ApiToken',
+    handler: ({ db, user, params, body }) => {
+      const token = db.tokens.find((t) => t.id === params.id && t.user_id === user.id);
+      if (!token) throw notFound();
+      const now = Date.now();
+      if (token.expires_at && Date.parse(token.expires_at) <= now) throw new Problem(409, 'Conflict', 'this token has expired and cannot be used again; create a new one', undefined, { type: 'token_expired' });
+      if (!('expires_at' in body)) return stripOwner(token);
+      const errors = {};
+      const expires_at = expiryFor(db, token, body.expires_at, now, errors);
+      if (Object.keys(errors).length) throw invalid(errors);
+      if (expires_at !== token.expires_at) tellOwners([user.id], 'token.updated');
+      token.expires_at = expires_at;
+      return stripOwner(token);
+    },
+  },
+  { method: 'GET', path: '/me/token-policy', tag: 'tokens', op: 'getTokenPolicy', summary: 'The rules for the expiry of your API tokens.', response: 'TokenPolicy', handler: ({ db }) => ({ max_lifetime_days: db.settings.max_token_lifetime_days }) },
   // Provisional: not yet in CONTRACTS.md (proposed to the identity team).
   { method: 'GET', path: '/me/sessions', tag: 'me', op: 'listSessions', summary: 'Your active sign-on sessions (provisional contract).', response: 'Session[]', handler: ({ db, user }) => db.sessions.filter((s) => s.user_id === user.id).map(stripOwner) },
   {
@@ -204,7 +253,93 @@ const routes = [
     },
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
+  // ---- admin: the settings, and what a maximum token lifetime affects
+  { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
+  {
+    method: 'PATCH', path: '/admin/settings', tag: 'admin', op: 'updateInstanceSettings', summary: 'Change instance settings. Administrators only.', etag: settingsEtag,
+    handler: ({ db, user, body, headers }) => {
+      adminOnly(user);
+      const { existing_tokens: action, ...patch } = body;
+      const { settings } = db;
+      if (headers['If-Match'] && headers['If-Match'] !== settingsEtag(settings)) {
+        throw new Problem(409, 'Conflict', 'The settings were changed meanwhile.', undefined, { type: 'version_conflict', current: settingsView(db) });
+      }
+      const before = settings.max_token_lifetime_days;
+      const max = 'max_token_lifetime_days' in patch ? patch.max_token_lifetime_days : before;
+      if (max !== null && ![30, 90, 365].includes(max)) throw invalid({ max_token_lifetime_days: ['must be 30, 90 or 365 (days), or null for no maximum'] });
+      if (max !== null && (before === null || max < before) && !action) throw invalid({ existing_tokens: ['is required when the maximum gets shorter'] });
+      if (action && max === null) throw invalid({ existing_tokens: ['needs a maximum'] });
+      if (action?.action === 'grace' && !(action.days >= 1 && action.days <= 365)) throw invalid({ 'existing_tokens.days': ['must be between 1 and 365'] });
+      const changed = Object.keys(patch).filter((k) => JSON.stringify(patch[k]) !== JSON.stringify(settings[k]));
+      if (changed.length) {
+        Object.assign(settings, patch, { version: settings.version + 1, updated_at: new Date().toISOString(), updated_by: userRef(user) });
+        publish('instance', 'settings.updated', { version: settings.version });
+      }
+      return { ...settingsView(db), ...(action ? { tokens_changed: endTokens(db, max, action) } : {}) };
+    },
+  },
+  {
+    method: 'GET', path: '/admin/token-policy/preview', tag: 'admin', op: 'previewTokenPolicy', summary: 'How many API tokens are over a maximum lifetime. Administrators only.', response: 'TokenPolicyPreview', query: ['max_lifetime_days'],
+    handler: ({ db, user, query }) => {
+      adminOnly(user);
+      const max = Number(query.max_lifetime_days);
+      if (![30, 90, 365].includes(max)) throw invalid({ max_lifetime_days: ['must be 30, 90 or 365'] });
+      const over = overLimit(db, max);
+      return { max_lifetime_days: max, tokens: over.length, owners: new Set(over.map((t) => t.user_id)).size };
+    },
+  },
 ];
+
+const adminOnly = (user) => {
+  if (!user.is_admin) throw new Problem(403, 'Forbidden', 'Administrators only.');
+};
+function settingsEtag(s) {
+  return `"${s.version}"`;
+}
+const settingsView = ({ settings: s }) => ({
+  ...s,
+  effective: {
+    signup: { ...(s.signup ?? { mode: 'off', allowed_domains: [] }), enabled: !!s.signup && s.signup.mode !== 'off', source: s.signup ? 'settings' : 'environment' },
+    session_ttl_hours: s.session_ttl_hours ?? 336,
+    session_ttl_source: s.session_ttl_hours ? 'settings' : 'environment',
+    banner_active: !!s.banner && !(Date.parse(s.banner.expires_at) <= Date.now()),
+  },
+});
+
+// The server's expiry rules (crates/oxidocket/src/auth/token_policy.rs),
+// written out here so the screens are tried against them, not against their
+// own idea of them.
+const DAY = 864e5;
+const limitOf = (token, max) => new Date(token.created_at).getTime() + max * DAY;
+/** The expiry to store for a token; adds to `errors` when the one asked for is refused. */
+function expiryFor(db, token, requested, now, errors) {
+  const max = db.settings.max_token_lifetime_days;
+  const refuse = (message) => ((errors.expires_at = [message]), null);
+  if (requested == null) return max === null ? null : refuse(`is required: API tokens can last at most ${max} days on this instance`);
+  const at = Date.parse(requested);
+  if (at <= now) return refuse('must be in the future');
+  if (max === null) return new Date(at).toISOString();
+  const limit = limitOf(token, max);
+  if (limit > now && at <= limit + 5 * 60_000) return new Date(Math.min(at, limit)).toISOString();
+  if (token.expires_at === null || at <= new Date(token.expires_at).getTime()) return new Date(at).toISOString();
+  const latest = new Date(Math.max(limit, new Date(token.expires_at).getTime())).toISOString().replace(/\.\d+/, '');
+  return refuse(`must be no later than ${latest}: API tokens can last at most ${max} days from their creation on this instance. Create a new token instead`);
+}
+const overLimit = (db, max) =>
+  db.tokens.filter((t) => t.expires_at === null || (Date.parse(t.expires_at) > Date.now() && Date.parse(t.expires_at) > limitOf(t, max)));
+/** Do `existing_tokens` to the tokens over the maximum; returns how many changed. */
+function endTokens(db, max, { action, days }) {
+  if (action === 'keep') return 0;
+  const now = Date.now();
+  const changed = overLimit(db, max).filter((t) => {
+    const end = action === 'expire_now' ? now : Math.max(limitOf(t, max), now + days * DAY);
+    if (t.expires_at !== null && Date.parse(t.expires_at) <= end) return false;
+    t.expires_at = new Date(end).toISOString();
+    return true;
+  });
+  tellOwners(changed.map((t) => t.user_id), action === 'expire_now' ? 'token.revoked' : 'token.updated');
+  return changed.length;
+}
 
 /** The address a mock invitation is for. */
 function invitedAs({ token } = {}) {
@@ -268,10 +403,10 @@ function openapi(base, fallback = false) {
   };
 }
 
-const json = (status, body) =>
+const json = (status, body, headers = {}) =>
   new Response(body === undefined || status === 204 ? null : JSON.stringify(body), {
     status,
-    headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json' },
+    headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json', ...headers },
   });
 
 /** Matchers for every operation the real server documents. */
@@ -337,6 +472,7 @@ export async function installMock({ fallback = false } = {}) {
         .catch(() => null);
       return json(200, openapi(baseDoc, fallback));
     }
+    if (path === '/events/stream' && !fallback) return eventStream(init.signal);
     const hit = matchers.find((m) => m.r.method === method && m.regex.test(path));
     if (!hit) {
       const sameMethodPath = matchers.some((m) => m.regex.test(path));
@@ -345,6 +481,11 @@ export async function installMock({ fallback = false } = {}) {
     }
     if (method !== 'GET' && (init.headers?.['X-Requested-With'] ?? init.headers?.['x-requested-with']) !== 'oxidocket') {
       return json(403, { title: 'Forbidden', status: 403, detail: 'Missing X-Requested-With header (CSRF protection).' });
+    }
+
+    if (overloaded > 0 && method !== 'GET' && /^\/me\/tokens\b/.test(path)) {
+      overloaded--;
+      return json(503, { type: 'overloaded', title: 'Service Unavailable', status: 503, detail: 'the server is busy; retry shortly' }, { 'retry-after': '5' });
     }
 
     const user = fallback ? (hit.r.public ? null : await realUser()) : db.users.find((u) => u.id === db.currentUser);
@@ -358,14 +499,25 @@ export async function installMock({ fallback = false } = {}) {
       return json(400, { title: 'Bad Request', status: 400, detail: 'The request body is not valid JSON.' });
     }
     try {
-      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), mode, fallback });
+      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), headers: init.headers ?? {}, mode, fallback });
       save(mode, db);
-      return json(hit.r.status ?? 200, result);
+      return json(hit.r.status ?? 200, result, hit.r.etag ? { etag: hit.r.etag(result) } : {});
     } catch (e) {
       save(mode, db);
       if (e instanceof Problem) return json(e.body.status, e.body);
       throw e;
     }
+  };
+  let overloaded = 0;
+  window.oxidocketMock = {
+    overload(times = 1) {
+      overloaded = times;
+    },
+    saveSettings(body) {
+      const { handler } = routes.find((r) => r.op === 'updateInstanceSettings');
+      handler({ db, user: { ...db.users.find((u) => u.id !== db.currentUser), is_admin: true }, body, headers: {} });
+      save(mode, db);
+    },
   };
   console.info(
     fallback

@@ -7,7 +7,7 @@
   // the control that changed state; Safari doesn't focus clicked buttons, so
   // the opener can be something unrelated).
   import IconButton from './IconButton.svelte';
-  import { dialogFocusTarget, primaryAction } from '../lib/a11y.js';
+  import { dialogFocusTarget, giveFocus, primaryAction } from '../lib/a11y.js';
 
   let uid = $props.id();
 
@@ -58,8 +58,7 @@
   function handleClose() {
     open = false;
     onclose?.();
-    const target = returnFocus?.() ?? opener;
-    if (target?.isConnected) target.focus({ preventScroll: true });
+    giveFocus(returnFocus?.() ?? opener);
     opener = null;
   }
 
@@ -182,6 +181,10 @@
     padding: var(--space-4) var(--space-6);
     border-top: 1px solid var(--border);
     background: var(--surface-2);
+  }
+  /* Three or more buttons can be wider than a phone. */
+  footer:has(> :global(.btn ~ .btn ~ .btn)) {
+    flex-wrap: wrap;
   }
   @keyframes rise {
     from {

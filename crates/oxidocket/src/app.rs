@@ -32,9 +32,13 @@ pub fn job_registry() -> JobRegistry {
     let mut reg = JobRegistry::default();
     // JOB HANDLERS (one per line): reg.register("kind", feature::handler);
     crate::portability::register_jobs(&mut reg);
-    // One at a time: a provider that hangs must not hold every worker.
+    // One email of a kind at a time, so a provider that hangs holds at most two
+    // workers of a pod (of four, unless configured). Not one lane for both:
+    // warnings can be many, and someone who was just invited is waiting.
     reg.register(crate::invitations::JOB, crate::invitations::run_job)
-        .limit(&[crate::invitations::JOB], 1);
+        .register(crate::token_warnings::JOB, crate::token_warnings::run_job)
+        .limit(&[crate::invitations::JOB], 1)
+        .limit(&[crate::token_warnings::JOB], 1);
     reg.register(crate::notifications::JOB, crate::notifications::run_job);
     reg
 }

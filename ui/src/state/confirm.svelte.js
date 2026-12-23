@@ -10,17 +10,22 @@
 export const confirmState = $state({
   /** @type {null | { title: string, body: string, confirmLabel: string, cancelLabel: string, danger: boolean }} */
   request: null,
+  /** @type {undefined | (() => HTMLElement | null | undefined)} Read when the dialog has closed, after `request` is gone. */
+  returnFocus: undefined,
 });
 
 let settle = null;
 
 /**
- * @param {{ title: string, body?: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean }} opts
+ * `returnFocus` names what gets focus afterward, when the button that led
+ * here was disabled meanwhile (it lost focus, so the dialog can't know it).
+ * @param {{ title: string, body?: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean, returnFocus?: () => HTMLElement | null | undefined }} opts
  * @returns {Promise<boolean>}
  */
-export function confirmAction({ title, body = '', confirmLabel = 'Continue', cancelLabel = 'Cancel', danger = false }) {
+export function confirmAction({ title, body = '', confirmLabel = 'Continue', cancelLabel = 'Cancel', danger = false, returnFocus }) {
   settle?.(false);
   confirmState.request = { title, body, confirmLabel, cancelLabel, danger };
+  confirmState.returnFocus = returnFocus;
   return new Promise((resolve) => (settle = resolve));
 }
 

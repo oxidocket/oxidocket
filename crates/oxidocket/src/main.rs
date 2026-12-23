@@ -154,7 +154,7 @@ async fn serve() -> anyhow::Result<()> {
     let state = AppState::new(pool.clone(), config);
     state.events.spawn_listener(pool.clone());
     let workers = jobs::spawn_workers(&state, worker_count);
-    bootstrap::spawn_housekeeping(pool);
+    bootstrap::spawn_housekeeping(state.clone());
     metrics::spawn_server(&state)
         .await
         .context("starting metrics listener")?;

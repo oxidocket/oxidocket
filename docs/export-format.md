@@ -132,7 +132,8 @@ Field notes:
     `includes.password_hashes` is set.
 - **instance_settings:** `settings` is the administration settings document,
   normalized with every key present (instance name, banner, signup policy,
-  default theme and visibility, maintenance). `local_login_enabled` is the
+  default theme and visibility, session and maximum API token lifetime,
+  maintenance). `local_login_enabled` is the
   username/password sign-on switch.
 - **auth_providers:** single sign-on providers. `config` holds non-secret
   settings only. Secrets (LDAP bind password, OIDC client secret, SAML SP

@@ -24,7 +24,7 @@ value stops the server at startup with a message that names the variable.
 |----------|---------|-------------|
 | `OXIDOCKET_DATABASE_URL` | **required** | PostgreSQL URL, for example `postgres://user:pass@host:5432/oxidocket?sslmode=require`. Falls back to `DATABASE_URL`. **Secret.** |
 | `OXIDOCKET_LISTEN` | `0.0.0.0:8080` | Address for the UI, the API and the health probes. |
-| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. [Invitations](#inviting-people) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
+| `OXIDOCKET_PUBLIC_URL` | `http://localhost:<listen port>` | The external base URL, used for SSO callbacks and links. [Invitations](#inviting-people) and [token expiry emails](#maximum-api-token-lifetime) need one that is not this machine. With an `https://` URL, session cookies are marked `Secure`. **Set this in production.** |
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
@@ -290,7 +290,7 @@ closes idle connections after a minute.
 
 A job that fails because the database is busy or unreachable is queued again
 and retried later (after 10 s, 40 s, 90 s, …, up to its attempt limit: 3 attempts
-for most jobs, 31 for [invitation emails](#inviting-people)), not failed for good. If the database is still down when the job ends, the worker
+for most jobs, 31 for [invitation](#inviting-people) and [token expiry](#maximum-api-token-lifetime) emails), not failed for good. If the database is still down when the job ends, the worker
 keeps trying to record that (after 0.5 s, then doubling up to 30 s) and does so
 as soon as the database is back. It gives up after the job's 5-minute lease, or
 at shutdown; the job is then re-queued when the lease expires.
@@ -704,7 +704,8 @@ and take effect on every pod within seconds, without a redeploy: instance
 name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
-lifetime and maintenance mode. `GET /instance` is public and gives the sign-on
+lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime) and
+maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
 settings override environment variables when set, and fall back to them when
@@ -751,6 +752,72 @@ password, master admin API key, stuck or failed jobs, migrations, maintenance
 mode, signup policy, email)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
+
+### Maximum API token lifetime
+
+`max_token_lifetime_days` limits how long an API token may live after its
+creation: `30`, `90` or `365` days (of 24 hours), or `null`, the default, for no
+maximum. It covers every token people create, also those for `/mcp` only. It
+does **not** cover [the master admin API key](#the-master-admin-api-key), which
+the operator sets and rotates.
+
+With a maximum, a new token needs an expiry within it. People can change the
+expiry of their own tokens, but not beyond the maximum: to go on for longer, they
+create a new token. An expired token never works again.
+
+**Existing tokens.** When you set a maximum, or a shorter one, you must say what
+happens to the tokens over it, in `existing_tokens`:
+
+| `existing_tokens` | Tokens over the maximum |
+|-------------------|-------------------------|
+| `{"action": "expire_now"}` | stop working at once |
+| `{"action": "grace", "days": 14}` | stop working in 14 days (1 to 365), or at the end of their own maximum if that is later; one that expires sooner anyway keeps its expiry |
+| `{"action": "keep"}` | keep their expiry, even if they have none |
+
+Tokens within the maximum never change, and a longer maximum, or none, extends
+no token. To see how many tokens and people a maximum would affect, ask first:
+
+```sh
+oxi "$OXI/admin/token-policy/preview?max_lifetime_days=90"
+```
+
+```sh
+oxi -X PATCH -H 'Content-Type: application/json' \
+  -d '{"max_token_lifetime_days": 90, "existing_tokens": {"action": "grace", "days": 14}}' \
+  "$OXI/admin/settings"
+```
+
+The response says how many tokens changed (`tokens_changed`), and so does the audit
+log. If you chose `keep`, you can decide again later: send
+`existing_tokens` alone, and it applies the maximum in force. The preview with that
+maximum shows how many tokens are still over it.
+
+**Restoring an instance archive** also restores its maximum, and keeps the tokens
+that exist here. The import plan warns how many are over it. From the moment the
+import restores the settings until it ends, creating a token or changing its
+expiry answers `503` (`overloaded`, with `Retry-After`) after about a second: try
+again when the import is done. Everything else about tokens keeps working.
+
+**Emails before tokens expire.** With or without a maximum, people get an email about their
+tokens that expire within 7 days: one message for all of them, once for
+each token and expiry. Tokens made for 7 days or less are left out. Nobody gets more than
+one of these emails in 24 hours, whatever they do with their tokens or their address. The
+one exception is a provider that delivers a message but answers with an error: OxiDocket
+takes that as not sent and tries again.
+A token that becomes due in that time waits for the next email. If it expires
+first, only the notice in the web UI warns about it. This needs
+[outgoing email](#outgoing-email) and an `OXIDOCKET_PUBLIC_URL` that is not `localhost`; until both are set up, nothing is
+sent and nothing is lost. The message names the tokens (the first ten; it counts the others)
+and links to the page that manages them. `/admin/jobs?kind=tokens.expiry_warning` lists the jobs. A failed or
+canceled one is repeated after a day, or after an hour if a token has less than two
+days left. The exception is a provider that takes the message and does not
+answer. The message may have arrived, so it counts as the email of that day: the
+job fails, and there is another try 24 hours later. A person can get a copy on
+each of those days, or none. A pod that stops while sending has the same effect.
+Finished jobs are deleted after a week. Warnings are sent one at a time on each pod,
+apart from invitations, which do not wait for them unless `OXIDOCKET_WORKERS` is `1`. An email provider that
+hangs can therefore hold two workers per pod, about 10 seconds for each message, so with
+`OXIDOCKET_WORKERS` at `2` other jobs may wait too.
 
 ### Inviting people
 

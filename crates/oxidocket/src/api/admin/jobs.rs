@@ -105,6 +105,7 @@ pub fn kind_label(kind: &str) -> &str {
         crate::portability::CLEANUP_JOB => "Clean up expired archives",
         "export.project" => "Project export",
         crate::invitations::JOB => "Invitation email",
+        crate::token_warnings::JOB => "API token expiry email",
         other => other,
     }
 }
@@ -373,16 +374,19 @@ async fn retry_job(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<AdminJob>> {
     let mut tx = state.db.begin().await?;
-    // Attempts restart at 0 (`finish` retries only while attempts < max).
+    // Attempts restart at 0 (`finish` retries only while attempts < max), also
+    // those that an email provider did not answer.
     // The old error is cleared from the job and kept in the audit log.
     let previous: Option<(String, String, Option<String>, i32)> = sqlx::query_as(
         "UPDATE jobs j SET status = 'queued', attempts = 0, progress = 0, run_at = now(),
+                payload = CASE jsonb_typeof(j.payload) WHEN 'object' THEN j.payload - $2 ELSE j.payload END,
                 finished_at = NULL, locked_by = NULL, locked_until = NULL, last_error = NULL
            FROM (SELECT id, status, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
           WHERE j.id = old.id AND old.status IN ('failed', 'cancelled')
       RETURNING old.status, j.kind, old.last_error, old.attempts",
     )
     .bind(id)
+    .bind(crate::email::UNANSWERED)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((previous, kind, last_error, attempts)) = previous else {

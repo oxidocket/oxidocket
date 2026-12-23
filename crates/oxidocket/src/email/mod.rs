@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     admin::settings::is_domain,
+    config::{self, Config},
     crypto::{SecretError, SecretKey},
     error::{ApiError, ApiResult},
     sso::{self, Errors, Secrets},
@@ -396,6 +397,56 @@ pub struct Message<'a> {
     pub html: Option<&'a str>,
 }
 
+/// A composed message, for whoever it goes to.
+pub struct Mail {
+    pub subject: String,
+    pub text: String,
+    pub html: String,
+}
+
+impl Mail {
+    pub fn to<'a>(&'a self, address: &'a str) -> Message<'a> {
+        Message {
+            to: address,
+            subject: &self.subject,
+            text: &self.text,
+            html: Some(&self.html),
+        }
+    }
+}
+
+/// Escape text for HTML. `&apos;` is XML; some mail programs show it as it is.
+pub fn escape_html(text: &str) -> String {
+    quick_xml::escape::escape(text).replace("&apos;", "&#39;")
+}
+
+/// An HTML message around `body`.
+pub fn html_page(body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><body style=\"font-family:sans-serif;line-height:1.5\">\n\
+         {body}</body></html>\n"
+    )
+}
+
+/// A time as messages say it: "January 5, 2026 at 09:07 UTC".
+pub fn moment(at: DateTime<Utc>) -> String {
+    at.format("%B %-d, %Y at %H:%M UTC").to_string()
+}
+
+/// The address of the page at `path` for a link in a message, or why it would
+/// not work for the person who gets it.
+pub fn page(config: &Config, path: &str) -> Result<String, String> {
+    let base = &config.public_url;
+    let web = url::Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if !web || config::is_local_url(base) {
+        return Err(format!(
+            "OXIDOCKET_PUBLIC_URL is {base}, so the link in the email would not work for the \
+             person who gets it. Set it to the address people open, and restart"
+        ));
+    }
+    Ok(format!("{base}{path}"))
+}
+
 /// A message with its sender, ready for a provider.
 struct Envelope<'a> {
     from: &'a str,
@@ -566,6 +617,40 @@ impl SendError {
             }
         }
     }
+}
+
+/// How often a job tries to send a message: for about 26 hours, so that a
+/// daily sending quota can reset.
+pub const SEND_ATTEMPTS: i32 = 31;
+/// After this many sends without an answer, a job gives up. The message may have
+/// arrived each time, so a person gets at most this many copies. (Two
+/// repetitions, within a minute, are enough for a dropped connection.)
+pub const UNANSWERED_ATTEMPTS: i32 = 3;
+/// The member of a job's payload that counts them. Attempts that the provider
+/// refused for now sent nothing, so they do not count.
+pub const UNANSWERED: &str = "unanswered";
+
+/// How a job that sent a message ends: it is done, tries again later, or fails.
+pub async fn finish_job(
+    db: &sqlx::PgPool,
+    job: Uuid,
+    sent: Result<(), SendError>,
+) -> anyhow::Result<()> {
+    if sent == Err(SendError::Retryable(Failure::NoAnswer)) {
+        let unanswered: i32 = sqlx::query_scalar(
+            "UPDATE jobs SET payload = payload || jsonb_build_object(
+                    $2::text, COALESCE((payload ->> $2)::int, 0) + 1)
+              WHERE id = $1 RETURNING (payload ->> $2)::int",
+        )
+        .bind(job)
+        .bind(UNANSWERED)
+        .fetch_one(db)
+        .await?;
+        if unanswered >= UNANSWERED_ATTEMPTS {
+            return Err(crate::coord::jobs::Permanent(Failure::NoAnswer.hint().into()).into());
+        }
+    }
+    sent.map_err(SendError::into_job_error)
 }
 
 /// Send a message with the configuration in force. `Ok` means the provider
@@ -819,6 +904,37 @@ mod tests {
             let job = error.into_job_error();
             assert_eq!(job.is::<Permanent>(), permanent, "{text}");
             assert_eq!(job.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn html_special_characters_are_escaped() {
+        assert_eq!(
+            escape_html(r#"<a href="x">Bob's &apos;</a>"#),
+            "&lt;a href=&quot;x&quot;&gt;Bob&#39;s &amp;apos;&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn links_lead_only_to_an_address_others_can_open() {
+        let page = |url: &str| {
+            let mut config = Config::for_tests("postgres://unused");
+            config.public_url = url.into();
+            super::page(&config, "/invite")
+        };
+        assert_eq!(
+            page("https://x.example").as_deref(),
+            Ok("https://x.example/invite")
+        );
+        assert!(page("http://10.0.0.5:8080").is_ok());
+        for bad in [
+            "http://localhost:8080",
+            "x.example",
+            "ftp://x.example",
+            "http://",
+            "",
+        ] {
+            assert!(page(bad).is_err(), "{bad}");
         }
     }
 }

@@ -167,6 +167,11 @@ impl From<sqlx::Error> for ApiError {
                 tracing::warn!("database pool exhausted");
                 Self::Overloaded
             }
+            // 55P03: `lock_timeout` ran out. Only waits that can be long have one.
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03") => {
+                tracing::warn!("gave up waiting for a database lock");
+                Self::Overloaded
+            }
             sqlx::Error::Database(db) if db.is_unique_violation() => {
                 Self::Conflict("a resource with that identifier already exists".into())
             }

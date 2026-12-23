@@ -50,7 +50,7 @@ const JOIN_PROVIDER: &str = "LEFT JOIN auth_providers p
     ON u.auth_source <> 'local' AND u.external_provider_id = p.id";
 
 async fn lock_admins(conn: &mut PgConnection) -> sqlx::Result<()> {
-    sqlx::query("SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR UPDATE")
+    sqlx::query("SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE")
         .execute(conn)
         .await?;
     Ok(())

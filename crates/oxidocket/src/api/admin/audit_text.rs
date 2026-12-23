@@ -35,6 +35,7 @@ fn setting(key: &str) -> &str {
         "signup" => "sign-up",
         "default_project_visibility" => "new project visibility",
         "session_ttl_hours" => "session length",
+        "max_token_lifetime_days" => "maximum API token lifetime",
         "maintenance" => "maintenance mode",
         other => other,
     }
@@ -142,10 +143,37 @@ fn settings_update(data: &Value) -> String {
     let keys: Vec<&str> = changes(data)
         .map(|ch| ch.keys().map(|k| setting(k)).collect())
         .unwrap_or_default();
-    if keys.is_empty() {
+    let mut parts = Vec::new();
+    if !keys.is_empty() {
+        parts.push(format!("changed the instance {}", and_list(&keys)));
+    }
+    parts.extend(data.get("existing_tokens").map(existing_tokens));
+    if parts.is_empty() {
         "changed instance settings".into()
     } else {
-        format!("changed the instance {}", and_list(&keys))
+        parts.join(" and ")
+    }
+}
+
+/// What an administrator did to the tokens over the maximum lifetime.
+fn existing_tokens(done: &Value) -> String {
+    let n = done.get("tokens_changed").and_then(Value::as_i64);
+    let tokens = match n.unwrap_or_default() {
+        1 => "1 API token".to_owned(),
+        n => format!("{n} API tokens"),
+    };
+    match done.get("action").and_then(Value::as_str) {
+        Some("expire_now") => format!("expired {tokens} over the maximum lifetime"),
+        Some("grace") => {
+            let days = done.get("days").and_then(Value::as_i64).unwrap_or_default();
+            let days = if days == 1 {
+                "1 day".to_owned()
+            } else {
+                format!("{days} days")
+            };
+            format!("gave {tokens} over the maximum lifetime a grace period of {days}")
+        }
+        _ => "kept the API tokens over the maximum lifetime".into(),
     }
 }
 
@@ -239,6 +267,7 @@ fn about_instance(c: &Context<'_>) -> Option<String> {
         "user.password_change" => "changed their password".into(),
         "user.password_change_failed" => "entered a wrong current password".into(),
         "token.create" => format!("created {}", t("API token")),
+        "token.update" => format!("changed when {} expires", t("API token")),
         "token.revoke" => format!("revoked {}", t("API token")),
         "token.revoke_all" => "revoked all their API tokens".into(),
         "instance.settings_update" => settings_update(c.data),
@@ -464,6 +493,22 @@ mod tests {
                 &json!({"changes": {"instance_name": {}, "signup": {}}})
             ),
             "root changed the instance name and sign-up"
+        );
+        let tokens = |changes: Value, done: Value| {
+            let data = json!({ "changes": changes, "existing_tokens": done });
+            say(root, None, "instance.settings_update", None, None, &data)
+        };
+        assert_eq!(
+            tokens(
+                json!({"max_token_lifetime_days": {}}),
+                json!({"action": "grace", "days": 30, "tokens_changed": 1})
+            ),
+            "root changed the instance maximum API token lifetime and gave 1 API token over the \
+             maximum lifetime a grace period of 30 days"
+        );
+        assert_eq!(
+            tokens(json!({}), json!({"action": "keep", "tokens_changed": 0})),
+            "root kept the API tokens over the maximum lifetime"
         );
         assert_eq!(
             say(

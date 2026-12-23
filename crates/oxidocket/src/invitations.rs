@@ -14,7 +14,6 @@
 //!   (a crash, a cancellation in the jobs console) shows.
 
 use chrono::{DateTime, Utc};
-use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgExecutor};
@@ -24,10 +23,10 @@ use uuid::Uuid;
 use crate::{
     admin::settings,
     auth::token,
-    config::{self, Config},
+    config::Config,
     coord::jobs::{self, Job, Permanent},
     crypto::SecretKey,
-    email::{self, Failure, Message, SendError},
+    email::{self, Mail, escape_html},
     state::AppState,
     users::sealed::Column,
 };
@@ -38,12 +37,6 @@ pub const JOB: &str = "invitations.send";
 pub const VALID_DAYS: i32 = 7;
 /// How long a finished one is kept for administrators to look at.
 const KEEP_DAYS: i32 = 90;
-/// About 26 hours of trying, so that a daily sending quota can reset.
-const ATTEMPTS: i32 = 31;
-/// From this attempt on, a missing answer ends the sending. The message may have
-/// arrived each time, so a person gets at most this many copies. (Two
-/// repetitions, within a minute, are enough for a dropped connection.)
-const UNANSWERED_ATTEMPTS: i32 = 3;
 
 const TOKEN_PREFIX: &str = "odi_";
 const TOKEN_CONTEXT: &str = "invitations.token.v1";
@@ -198,22 +191,14 @@ pub async fn queue_send(
     })?;
     Ok(QueuedSend {
         token_hash: token::hash(&token_of(key, id, generation)),
-        job_id: jobs::enqueue_with_attempts(tx, JOB, payload, by, ATTEMPTS).await?,
+        job_id: jobs::enqueue_with_attempts(tx, JOB, payload, by, email::SEND_ATTEMPTS).await?,
     })
 }
 
 /// The page that accepts invitations, or why a link to it would not work for
 /// the person who gets it.
 pub fn accept_page(config: &Config) -> Result<String, String> {
-    let base = &config.public_url;
-    let web = url::Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-    if !web || config::is_local_url(base) {
-        return Err(format!(
-            "OXIDOCKET_PUBLIC_URL is {base}, so the link in the email would not work for the \
-             person you invite. Set it to the address people open, and restart"
-        ));
-    }
-    Ok(format!("{base}/invite"))
+    email::page(config, "/invite")
 }
 
 /// Job handler: send the invitation, unless it was accepted, revoked or sent
@@ -245,41 +230,15 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let link = format!("{page}#{}", token_of(key, id, generation));
     let settings = settings::current(&state).await?;
     let mail = compose(&settings.settings.instance_name, &link, expires_at);
-    let message = Message {
-        to: &to,
-        subject: &mail.subject,
-        text: &mail.text,
-        html: Some(&mail.html),
-    };
-    outcome(email::send(&state, &message).await, job.attempts)
-}
-
-/// How the job ends after its `attempt`th try.
-fn outcome(sent: Result<(), SendError>, attempt: i32) -> anyhow::Result<Value> {
-    match sent {
-        Ok(()) => Ok(json!({ "sent": true })),
-        Err(e @ SendError::Retryable(Failure::NoAnswer)) if attempt >= UNANSWERED_ATTEMPTS => {
-            Err(Permanent(e.to_string()).into())
-        }
-        Err(e) => Err(e.into_job_error()),
-    }
-}
-
-/// Escape text for HTML. `&apos;` is XML; some mail programs show it as it is.
-fn escape_html(text: &str) -> String {
-    escape(text).replace("&apos;", "&#39;")
-}
-
-struct Mail {
-    subject: String,
-    text: String,
-    html: String,
+    let sent = email::send(&state, &mail.to(&to)).await;
+    email::finish_job(&state.db, job.id, sent).await?;
+    Ok(json!({ "sent": true }))
 }
 
 /// The message. `instance` is an administrator's free text, so it is escaped
 /// in the HTML like everything else.
 fn compose(instance: &str, link: &str, expires_at: DateTime<Utc>) -> Mail {
-    let until = expires_at.format("%B %-d, %Y at %H:%M UTC");
+    let until = email::moment(expires_at);
     let subject = format!("You are invited to {instance}");
     let text = format!(
         "You are invited to {instance}.\n\n\
@@ -289,16 +248,14 @@ fn compose(instance: &str, link: &str, expires_at: DateTime<Utc>) -> Mail {
          If you did not expect this invitation, you can ignore this message.\n"
     );
     let (name, href) = (escape_html(instance), escape_html(link));
-    let html = format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><body style=\"font-family:sans-serif;line-height:1.5\">\n\
-         <p>You are invited to <strong>{name}</strong>.</p>\n\
+    let html = email::html_page(&format!(
+        "<p>You are invited to <strong>{name}</strong>.</p>\n\
          <p><a href=\"{href}\">Create your account</a></p>\n\
          <p>If the link does not open, copy this address into your browser:<br>{href}</p>\n\
          <p>The link works once, until {until}. Don't forward it: whoever opens it can create \
          the account.</p>\n\
-         <p>If you did not expect this invitation, you can ignore this message.</p>\n\
-         </body></html>\n"
-    );
+         <p>If you did not expect this invitation, you can ignore this message.</p>\n"
+    ));
     Mail {
         subject,
         text,
@@ -337,48 +294,5 @@ mod tests {
         assert!(mail.text.contains("until January 5, 2026 at 09:07 UTC"));
         assert!(mail.html.contains("A&amp;B &quot;&lt;b&gt;&quot;"));
         assert!(!mail.html.contains("<b>"));
-    }
-
-    #[test]
-    fn html_special_characters_are_escaped() {
-        assert_eq!(
-            escape_html(r#"<a href="x">Bob's &apos;</a>"#),
-            "&lt;a href=&quot;x&quot;&gt;Bob&#39;s &amp;apos;&lt;/a&gt;"
-        );
-    }
-
-    #[test]
-    fn a_message_that_may_have_arrived_is_repeated_less_often() {
-        let ends = |failure, attempt| {
-            outcome(Err(SendError::Retryable(failure)), attempt)
-                .unwrap_err()
-                .is::<Permanent>()
-        };
-        assert!(!ends(Failure::NoAnswer, 2));
-        assert!(ends(Failure::NoAnswer, 3));
-        assert!(!ends(Failure::Throttled, 30));
-    }
-
-    #[test]
-    fn links_lead_only_to_an_address_others_can_open() {
-        let page = |url: &str| {
-            let mut config = Config::for_tests("postgres://unused");
-            config.public_url = url.into();
-            accept_page(&config)
-        };
-        assert_eq!(
-            page("https://x.example").as_deref(),
-            Ok("https://x.example/invite")
-        );
-        assert!(page("http://10.0.0.5:8080").is_ok());
-        for bad in [
-            "http://localhost:8080",
-            "x.example",
-            "ftp://x.example",
-            "http://",
-            "",
-        ] {
-            assert!(page(bad).is_err(), "{bad}");
-        }
     }
 }

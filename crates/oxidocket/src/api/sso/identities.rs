@@ -213,7 +213,7 @@ async fn link_identity(
     // tokens must not survive the link).
     // Same helpers as deactivation, so open event streams are told too.
     let sessions_revoked = crate::auth::session::destroy_all_for_user(&mut *tx, user_id).await?;
-    let tokens_revoked = crate::users::revoke_all_tokens(&mut *tx, user_id).await?;
+    let tokens_revoked = crate::users::revoke_all_tokens(&mut tx, user_id).await?;
     crate::users::announce_revocation(&mut tx, &state.events, user_id, "token.revoked").await?;
     audit::record(
         &mut *tx,
@@ -278,7 +278,7 @@ async fn unlink_identity(
     // (sealed in the database) before clearing the link.
     let current: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT external_id_ct FROM users
-      WHERE id = $1 AND auth_source <> 'local' AND external_provider_id = $2 FOR UPDATE",
+      WHERE id = $1 AND auth_source <> 'local' AND external_provider_id = $2 FOR NO KEY UPDATE",
     )
     .bind(user_id)
     .bind(provider_id)

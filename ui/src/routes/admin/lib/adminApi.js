@@ -14,12 +14,17 @@ export async function fetchSettings() {
 
 /**
  * `PATCH /admin/settings` with `If-Match`. A 409 means someone else saved
- * first: `conflictOf(err)` gives their document and its ETag.
+ * first: `conflictOf(err)` gives their document and its ETag. `tokensChanged` is
+ * there only if the patch had `existing_tokens`.
  */
 export async function saveSettings(patch, etag) {
   const { data, etag: next } = await api.patch('/admin/settings', patch, { full: true, headers: { 'If-Match': etag } });
-  return { settings: data, etag: etagOf(next, data) };
+  const { tokens_changed: tokensChanged, ...settings } = data;
+  return { settings, etag: etagOf(next, data), tokensChanged };
 }
+
+/** How many API tokens, of how many people, are over a maximum lifetime: `{ tokens, owners }`. */
+export const previewTokenPolicy = (days) => api.get(`/admin/token-policy/preview?max_lifetime_days=${days}`);
 
 /** The current document from a version conflict, or null for any other error. */
 export function conflictOf(err) {

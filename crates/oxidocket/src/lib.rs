@@ -30,5 +30,6 @@ pub mod search;
 pub mod sso;
 pub mod state;
 pub mod telemetry;
+pub mod token_warnings;
 pub mod users;
 pub mod work;

@@ -29,11 +29,13 @@ use super::{
     pagination::{Page, PageParams},
 };
 use crate::{
+    admin::settings,
     audit,
     auth::{
         AuthUser, Credential, SESSION_COOKIE, bearer,
         grants::{Grant, MCP_ONLY_SCOPE, is_mcp_only},
         password, session, token,
+        token_policy::{self, Lifetime},
     },
     crypto::SecretKey,
     error::{ApiError, ApiResult, Problem},
@@ -356,6 +358,11 @@ async fn swap_password(
     new_hash: String,
     proven: bool,
 ) -> ApiResult<()> {
+    // Before the session: see the lock order in docs/ARCHITECTURE.md.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     if proven && !consume_session_proof(tx, user, jar, stored).await? {
         return Err(ApiError::invalid("current_password", "is required"));
     }
@@ -517,7 +524,7 @@ async fn change_password(
     .rows_affected();
     let tokens_revoked = if req.revoke_tokens {
         users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
-        users::revoke_all_tokens(&mut *tx, user.id).await?
+        users::revoke_all_tokens(&mut tx, user.id).await?
     } else {
         0
     };
@@ -600,7 +607,27 @@ pub struct CreateToken {
     #[serde(default)]
     #[schema(value_type = Vec<Grant>, example = json!(["issues.search", "issues.read"]))]
     pub mcp_grants: Vec<String>,
+    /// When the token stops working. Required, and at most the maximum after
+    /// now, if the instance has one (`GET /me/token-policy`).
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateToken {
+    /// When the token stops working; `null` for never. With a maximum
+    /// lifetime (`GET /me/token-policy`) it must be set, and be at most the
+    /// maximum after `created_at` or no later than it is now.
+    #[serde(default, deserialize_with = "crate::api::serde_util::double_option")]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
+}
+
+/// The rules for the expiry of API tokens.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TokenPolicy {
+    /// The longest a token may live after its creation, in days (of 24
+    /// hours). `null`: no maximum, and tokens need no expiry.
+    pub max_lifetime_days: Option<u32>,
 }
 
 const TOKEN_COLUMNS: &str =
@@ -713,20 +740,28 @@ pub(crate) async fn token_page(
     Ok(Page::from_rows(rows, page.limit(), |t| t.id))
 }
 
-fn token_name_owner(id: Uuid) -> pi::Owner {
+pub(crate) fn token_name_owner(id: Uuid) -> pi::Owner {
     pi::Owner::new("api_tokens", id, "name")
 }
 
-/// One of `owner`'s active tokens, locked for revocation: `(name, hash)`.
-/// 404 when it is not theirs, does not exist or is already revoked.
+/// A token locked with [`lock_token`].
+pub(crate) struct LockedToken {
+    pub name: String,
+    hash: Vec<u8>,
+    lifetime: Lifetime,
+}
+
+/// One of `owner`'s tokens that was not revoked, locked for a change. 404
+/// when it is not theirs, does not exist or is already revoked.
 pub(crate) async fn lock_token(
     tx: &mut sqlx::PgConnection,
     key: &SecretKey,
     owner: Uuid,
     id: Uuid,
-) -> ApiResult<(String, Vec<u8>)> {
-    let (mut name, hash): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT name, token_hash FROM api_tokens
+) -> ApiResult<LockedToken> {
+    type Row = (String, Vec<u8>, DateTime<Utc>, Option<DateTime<Utc>>);
+    let (mut name, hash, created_at, expires_at): Row = sqlx::query_as(
+        "SELECT name, token_hash, created_at, expires_at FROM api_tokens
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE",
     )
     .bind(id)
@@ -737,7 +772,14 @@ pub(crate) async fn lock_token(
     let mut batch = pi::Batch::new();
     batch.text(token_name_owner(id), &mut name);
     batch.resolve(tx, key).await?;
-    Ok((name, hash))
+    Ok(LockedToken {
+        name,
+        hash,
+        lifetime: Lifetime {
+            created_at,
+            expires_at,
+        },
+    })
 }
 
 /// Revoke a token locked with [`lock_token`]: announce it to the owner's
@@ -775,6 +817,31 @@ pub(crate) async fn finish_revoke(
     Ok(())
 }
 
+/// The maximum token lifetime in days, fixed until the transaction ends.
+/// Call it before locking anything else (see [`settings::Lock`]).
+async fn max_token_lifetime(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+) -> ApiResult<Option<u32>> {
+    let stored = settings::hold(tx, state.config.settings_wait).await?;
+    Ok(stored.settings.max_token_lifetime_days)
+}
+
+/// The rules for the expiry of your API tokens.
+#[utoipa::path(
+    get, path = "/me/token-policy", tag = "me", operation_id = "getTokenPolicy",
+    responses((status = 200, body = TokenPolicy), (status = 401, body = Problem))
+)]
+async fn get_token_policy(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> ApiResult<Json<TokenPolicy>> {
+    let stored = settings::current(&state).await?;
+    Ok(Json(TokenPolicy {
+        max_lifetime_days: stored.settings.max_token_lifetime_days,
+    }))
+}
+
 /// Create a personal access token. The plaintext is in the response only.
 /// Browser sessions only: tokens cannot mint tokens.
 #[utoipa::path(
@@ -784,6 +851,9 @@ pub(crate) async fn finish_revoke(
         (status = 201, body = CreatedToken), (status = 401, body = Problem),
         (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
         (status = 422, body = Problem),
+        (status = 503, body = Problem,
+         description = "The settings are being changed or restored (`overloaded`), or maintenance mode is on: try again",
+         headers(("Retry-After" = i64, description = "Seconds to wait"))),
     )
 )]
 async fn create_token(
@@ -815,22 +885,29 @@ async fn create_token(
             errs.add("scopes", e);
             Vec::new()
         });
-    if req.expires_at.is_some_and(|t| t <= Utc::now()) {
-        errs.add("expires_at", ["must be in the future".to_owned()]);
-    }
+    let mut tx = state.db.begin().await?;
+    let max = max_token_lifetime(&state, &mut tx).await?;
+    // What `created_at` will be.
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let expires_at = token_policy::for_new(max, now, req.expires_at).unwrap_or_else(|e| {
+        errs.add("expires_at", [e]);
+        None
+    });
     errs.into_result()?;
 
     let raw = token::generate(token::API_TOKEN_PREFIX);
-    let mut tx = state.db.begin().await?;
     // Serialise token creation per user so the cap holds under concurrency.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+    // Not FOR UPDATE: this holds the settings (docs/ARCHITECTURE.md, Database).
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
         .bind(user.id)
         .execute(&mut *tx)
         .await?;
-    let active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL
-            AND (expires_at IS NULL OR expires_at > now())",
-    )
+    let active: i64 = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM api_tokens t WHERE t.user_id = $1 AND ",
+        token_policy::active!()
+    ))
     .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
@@ -861,7 +938,7 @@ async fn create_token(
     .bind(&raw[..12])
     .bind(&scopes)
     .bind(&mcp_grants)
-    .bind(req.expires_at)
+    .bind(expires_at)
     .fetch_one(&mut *tx)
     .await?;
     info.name.clone_from(&name);
@@ -875,13 +952,84 @@ async fn create_token(
             project_id: None,
             data: json!({
                 "name": pi::redact(&name), "scopes": scopes, "mcp_grants": mcp_grants,
-                "expires_at": req.expires_at
+                "expires_at": expires_at
             }),
         },
     )
     .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(CreatedToken { token: raw, info })))
+}
+
+/// Change when one of your tokens expires. Browser sessions only. An expired
+/// token stays expired. If the instance has a maximum lifetime, it counts from
+/// the token's creation: to go on for longer, create a new token.
+#[utoipa::path(
+    patch, path = "/me/tokens/{id}", tag = "me", operation_id = "updateToken",
+    params(("id" = Uuid, Path, description = "Token id")),
+    request_body = UpdateToken,
+    responses(
+        (status = 200, body = TokenInfo), (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 404, body = Problem, description = "Not your token, or revoked"),
+        (status = 409, body = Problem, description = "The token has expired (`token_expired`)"),
+        (status = 422, body = Problem),
+        (status = 503, body = Problem,
+         description = "The settings are being changed or restored (`overloaded`), or maintenance mode is on: try again",
+         headers(("Retry-After" = i64, description = "Seconds to wait"))),
+    )
+)]
+async fn update_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+    JsonBody(req): JsonBody<UpdateToken>,
+) -> ApiResult<Json<TokenInfo>> {
+    require_session(&user)?;
+    let mut tx = state.db.begin().await?;
+    let max = max_token_lifetime(&state, &mut tx).await?;
+    let LockedToken { name, lifetime, .. } =
+        lock_token(&mut tx, &state.config.secret_key, user.id, id).await?;
+    // Not `now()`: the token may have been expired while this waited.
+    let now = token_policy::clock(&mut *tx).await?;
+    let before = lifetime.expires_at;
+    if before.is_some_and(|t| t <= now) {
+        return Err(ApiError::ConflictOf(
+            "token_expired",
+            "this token has expired and cannot be used again; create a new one".into(),
+        ));
+    }
+    let after = match req.expires_at {
+        None => before,
+        Some(requested) => token_policy::for_existing(max, lifetime, now, requested)
+            .map_err(|e| ApiError::invalid("expires_at", e))?,
+    };
+    let mut info: TokenInfo = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE api_tokens SET expires_at = $2 WHERE id = $1 RETURNING {TOKEN_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(after)
+    .fetch_one(&mut *tx)
+    .await?;
+    if after != before {
+        audit::record(
+            &mut *tx,
+            audit::Actor::User(user.id).entry(
+                "token.update",
+                "api_token",
+                &id,
+                json!({
+                    "name": pi::redact(&name),
+                    "changes": { "expires_at": { "before": before, "after": after } },
+                }),
+            ),
+        )
+        .await?;
+        users::announce_token_updates(&mut tx, &state.events, vec![user.id]).await?;
+    }
+    tx.commit().await?;
+    info.name = name;
+    Ok(Json(info))
 }
 
 /// Revoke one of your tokens. With a browser session any of your tokens;
@@ -902,8 +1050,10 @@ async fn revoke_token(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (name, hash) = lock_token(&mut tx, &state.config.secret_key, user.id, id).await?;
-    if user.credential == Credential::ApiToken && bearer(&headers).map(token::hash) != Some(hash) {
+    let locked = lock_token(&mut tx, &state.config.secret_key, user.id, id).await?;
+    if user.credential == Credential::ApiToken
+        && bearer(&headers).map(token::hash) != Some(locked.hash)
+    {
         return Err(ApiError::forbidden(
             "an API token can only revoke itself; use a browser session to revoke other tokens",
         ));
@@ -919,7 +1069,7 @@ async fn revoke_token(
         user.id,
         audit::Actor::User(user.id),
         id,
-        &name,
+        &locked.name,
         by,
     )
     .await?;
@@ -938,7 +1088,7 @@ async fn revoke_token(
 async fn revoke_all_tokens(State(state): State<AppState>, user: AuthUser) -> ApiResult<StatusCode> {
     require_session(&user)?;
     let mut tx = state.db.begin().await?;
-    let revoked = users::revoke_all_tokens(&mut *tx, user.id).await?;
+    let revoked = users::revoke_all_tokens(&mut tx, user.id).await?;
     users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
     audit::record(
         &mut *tx,
@@ -1104,7 +1254,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_preferences, put_preferences))
         .routes(routes!(change_password))
         .routes(routes!(list_tokens, create_token, revoke_all_tokens))
-        .routes(routes!(revoke_token))
+        .routes(routes!(get_token_policy))
+        .routes(routes!(update_token, revoke_token))
         .routes(routes!(list_sessions))
         .routes(routes!(revoke_session))
 }

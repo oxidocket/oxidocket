@@ -126,11 +126,11 @@ impl Credential {
     async fn is_valid(&self, db: &PgPool) -> ApiResult<bool> {
         Ok(match self {
             Self::Token(hash) => {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE token_hash = $1
-                                   AND revoked_at IS NULL
-                                   AND (expires_at IS NULL OR expires_at > now()))",
-                )
+                sqlx::query_scalar(concat!(
+                    "SELECT EXISTS (SELECT 1 FROM api_tokens t WHERE t.token_hash = $1 AND ",
+                    auth::token_policy::active!(),
+                    ")"
+                ))
                 .bind(hash)
                 .fetch_one(db)
                 .await?

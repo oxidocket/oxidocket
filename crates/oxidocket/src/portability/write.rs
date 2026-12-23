@@ -33,7 +33,7 @@ use super::{
     text::{rekey_references, rewrite_mentions},
 };
 use crate::{
-    admin::settings::{self, Settings},
+    admin::settings::{self, Lock, Settings},
     agile::import::{self as agile_import, AgileData},
     auth::authz::ProjectRole,
     coord::events::Events,
@@ -1125,7 +1125,9 @@ impl IssueColumns {
 
 /// Restore the instance settings through the settings save path (so other
 /// pods refresh their cache), validated by the settings rules (the dry run
-/// already reported problems as errors).
+/// already reported problems as errors). API tokens over a restored maximum
+/// lifetime keep their expiry (the plan counts them). Before this, an import
+/// locks no existing user (`settings::Lock` has the order).
 async fn restore_settings(
     conn: &mut PgConnection,
     events: &Events,
@@ -1133,7 +1135,7 @@ async fn restore_settings(
     local_login_enabled: bool,
     actor: Uuid,
 ) -> ApiResult<()> {
-    let current = settings::load(&mut *conn, true).await?;
+    let current = settings::load(&mut *conn, Lock::Update).await?;
     let patch = archived.as_object().cloned().unwrap_or_default();
     let restored: Settings = current.settings.patched(&patch)?;
     let saved = settings::save(&mut *conn, &restored, &restored.to_map(), Some(actor)).await?;

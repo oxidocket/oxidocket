@@ -74,6 +74,19 @@ pub fn app_with_key(pool: PgPool) -> (TestApp, String) {
     (TestApp::with_config(pool, config), key)
 }
 
+/// The test's database with connections of its own. The pools that
+/// `sqlx::test` hands out share 20 connections in each test binary, so tests
+/// that hold one while they wait for another can wait for each other. Close it
+/// at the end, or the database cannot be deleted.
+pub async fn own_pool(pool: PgPool) -> PgPool {
+    let options = pool.connect_options().as_ref().clone();
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .expect("a pool")
+}
+
 impl TestApp {
     pub fn new(pool: PgPool) -> Self {
         Self::with_config(pool, Config::for_tests("postgres://unused"))
@@ -100,14 +113,20 @@ impl TestApp {
 
     /// Wait until a statement of this test's database waits for a lock.
     pub async fn someone_waits_for_a_lock(&self) {
+        self.waiting_for_a_lock(1).await;
+    }
+
+    /// Wait until `n` statements of this test's database wait for a lock.
+    pub async fn waiting_for_a_lock(&self, n: i64) {
         let waiting = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                  WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
             )
             .fetch_one(self.db())
             .await
             .expect("pg_stat_activity is readable")
+                < n
             {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

@@ -961,7 +961,14 @@ impl UserChanges {
 
 /// Revoke every active API token of a user (admin reset, deactivation, or
 /// "sign out everywhere"). Returns how many were revoked.
-pub async fn revoke_all_tokens<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> ApiResult<u64> {
+pub async fn revoke_all_tokens(conn: &mut sqlx::PgConnection, user_id: Uuid) -> ApiResult<u64> {
+    // By id, like everyone who locks several tokens (docs/ARCHITECTURE.md).
+    sqlx::query(
+        "SELECT 1 FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
     // A revoked token is never shown again: its name (tokenised, `crate::pi`)
     // goes with it.
     let revoked: i64 = sqlx::query_scalar(
@@ -974,7 +981,7 @@ pub async fn revoke_all_tokens<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> Ap
          SELECT count(*) FROM revoked",
     )
     .bind(user_id)
-    .fetch_one(db)
+    .fetch_one(conn)
     .await?;
     Ok(u64::try_from(revoked).unwrap_or_default())
 }
@@ -988,12 +995,46 @@ pub async fn announce_revocation(
     user_id: Uuid,
     kind: &str,
 ) -> ApiResult<()> {
-    let event = crate::coord::events::Event::new(
-        format!("user:{user_id}"),
-        kind,
-        serde_json::json!({ "user_id": user_id }),
-    );
-    events.publish(&mut *conn, &event).await?;
+    announce_revocations(conn, events, vec![user_id], kind).await
+}
+
+/// [`announce_revocation`] for several users (repetitions are told once).
+pub async fn announce_revocations(
+    conn: &mut sqlx::PgConnection,
+    events: &crate::coord::events::Events,
+    user_ids: Vec<Uuid>,
+    kind: &str,
+) -> ApiResult<()> {
+    let data = |id| serde_json::json!({ "user_id": id });
+    announce(conn, events, user_ids, kind, data).await
+}
+
+/// Tell the open tabs of `user_ids` that some of their tokens have another
+/// expiry (`token.updated` on `user:<id>`; delivered on commit).
+pub async fn announce_token_updates(
+    conn: &mut sqlx::PgConnection,
+    events: &crate::coord::events::Events,
+    user_ids: Vec<Uuid>,
+) -> ApiResult<()> {
+    let data = |_| serde_json::json!({});
+    announce(conn, events, user_ids, "token.updated", data).await
+}
+
+/// One `kind` event for each of `user_ids`, on their own topic.
+async fn announce(
+    conn: &mut sqlx::PgConnection,
+    events: &crate::coord::events::Events,
+    mut user_ids: Vec<Uuid>,
+    kind: &str,
+    data: impl Fn(Uuid) -> serde_json::Value,
+) -> ApiResult<()> {
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let told: Vec<_> = user_ids
+        .iter()
+        .map(|id| crate::coord::events::Event::new(format!("user:{id}"), kind, data(*id)))
+        .collect();
+    events.publish_many(&mut *conn, &told).await?;
     Ok(())
 }
 
