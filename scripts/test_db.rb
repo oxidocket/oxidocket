@@ -27,7 +27,7 @@ NAME = "oxidocket-testdb-#{KEY[0, 10]}"
 # range, so the URL names 127.0.0.1: `localhost` can also mean ::1, where nothing
 # listens and a connection can, rarely, reach itself.
 PORT = Integer(ENV.fetch("TEST_DB_PORT", (56_000 + (KEY[0, 8].to_i(16) % 1000)).to_s))
-IMAGE = "docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
+IMAGE = "docker.io/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
 URL = "postgres://oxidocket:oxidocket@127.0.0.1:#{PORT}/oxidocket"
 ENGINE = ENV.fetch("CONTAINER_ENGINE") { system("command -v podman >/dev/null") ? "podman" : "docker" }
 
