@@ -200,6 +200,12 @@ export function localErrors(f, base) {
   const add = (path, messages) => messages.length && (out[path] = messages);
   if (f.banner_on) add('banner.message', markdownErrors(f.banner.message, MAX_BANNER));
   if (f.maintenance.message.trim()) add('maintenance.message', markdownErrors(f.maintenance.message, MAX_MAINTENANCE_MESSAGE));
+  const file = number(f.max_attachment_mib);
+  const project = number(f.max_project_attachments_mib);
+  if (file > project && project >= 1) {
+    if ('max_attachment_mib' in toPatch(f, base)) add('max_attachment_mib', [`must not be more than the space per project (${project})`]);
+    else add('max_project_attachments_mib', [`must be at least the size of the largest file (${file})`]);
+  }
   if (mustDecide(f, base)) Object.assign(out, tokenActionErrors(f.existing_tokens));
   return out;
 }
@@ -227,6 +233,9 @@ function fieldValue(f, path) {
     'signup.allowed_domains': f.signup.domains,
     session_ttl_hours: [f.ttl_source, f.session_ttl_hours],
     max_token_lifetime_days: f.max_token_lifetime,
+    // Each is checked against the other.
+    max_attachment_mib: [f.max_attachment_mib, f.max_project_attachments_mib],
+    max_project_attachments_mib: [f.max_project_attachments_mib, f.max_attachment_mib],
     'existing_tokens.action': [f.max_token_lifetime, f.existing_tokens.action],
     'existing_tokens.days': [f.max_token_lifetime, f.existing_tokens],
     'maintenance.enabled': f.maintenance.enabled,

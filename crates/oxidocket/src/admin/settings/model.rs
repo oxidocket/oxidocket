@@ -473,22 +473,7 @@ impl Settings {
                 token_policy::days_error(days),
             );
         }
-        for (key, value, max) in [
-            (
-                "max_attachment_mib",
-                self.max_attachment_mib,
-                MAX_ATTACHMENT_MIB,
-            ),
-            (
-                "max_project_attachments_mib",
-                self.max_project_attachments_mib,
-                MAX_PROJECT_ATTACHMENTS_MIB,
-            ),
-        ] {
-            if !(1..=max).contains(&value) {
-                add(&mut errs, key, [format!("must be between 1 and {max}")]);
-            }
-        }
+        self.attachment_problems(changed, &mut errs);
         let m = &self.maintenance;
         if let Some(msg) = &m.message {
             add(
@@ -511,6 +496,40 @@ impl Settings {
     pub fn session_ttl(&self, env: std::time::Duration) -> std::time::Duration {
         self.session_ttl_hours
             .map_or(env, |h| std::time::Duration::from_hours(u64::from(h)))
+    }
+
+    fn attachment_problems(&self, changed: &dyn Fn(&str) -> bool, errs: &mut Errors) {
+        for (key, value, max) in [
+            (
+                "max_attachment_mib",
+                self.max_attachment_mib,
+                MAX_ATTACHMENT_MIB,
+            ),
+            (
+                "max_project_attachments_mib",
+                self.max_project_attachments_mib,
+                MAX_PROJECT_ATTACHMENTS_MIB,
+            ),
+        ] {
+            if !(1..=max).contains(&value) {
+                add(errs, key, [format!("must be between 1 and {max}")]);
+            }
+        }
+        let (file, project) = (self.max_attachment_mib, self.max_project_attachments_mib);
+        if (1..=MAX_ATTACHMENT_MIB).contains(&file) && project >= 1 && file > project {
+            let (key, message) = if changed("max_attachment_mib") {
+                (
+                    "max_attachment_mib",
+                    format!("must not be more than the space per project ({project})"),
+                )
+            } else {
+                (
+                    "max_project_attachments_mib",
+                    format!("must be at least the size of the largest file ({file})"),
+                )
+            };
+            add(errs, key, [message]);
+        }
     }
 
     /// The largest file people can attach, in bytes.
@@ -573,7 +592,7 @@ mod tests {
             "session_ttl_hours": 0,
             "max_token_lifetime_days": 31,
             "max_attachment_mib": 0,
-            "max_project_attachments_mib": 7,
+            "max_project_attachments_mib": 70,
             "signup": { "mode": "domains", "allowed_domains": [] },
         }));
         assert_eq!(s.instance_name, "Acme");
@@ -581,7 +600,7 @@ mod tests {
         assert_eq!(s.session_ttl_hours, None, "invalid values are not trusted");
         assert_eq!(s.max_token_lifetime_days, None);
         assert_eq!(s.max_attachment_bytes(), 25 << 20);
-        assert_eq!(s.max_project_attachments_bytes(), 7 << 20);
+        assert_eq!(s.max_project_attachments_bytes(), 70 << 20);
         assert!(s.signup.is_none());
         let keys: Vec<&String> = problems.keys().collect();
         assert_eq!(
@@ -661,6 +680,14 @@ mod tests {
             (
                 json!({"max_project_attachments_mib": 1_048_577}),
                 "max_project_attachments_mib",
+            ),
+            (
+                json!({"max_project_attachments_mib": 24}),
+                "max_project_attachments_mib",
+            ),
+            (
+                json!({"max_attachment_mib": 21, "max_project_attachments_mib": 20}),
+                "max_attachment_mib",
             ),
             (
                 json!({"banner": {"message": "x", "severity": "info", "expires_at": "2000-01-01T00:00:00Z"}}),

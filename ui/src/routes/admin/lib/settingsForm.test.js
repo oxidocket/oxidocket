@@ -132,6 +132,17 @@ describe('the attachment limits', () => {
     expect(toPatch(f, base)).toEqual({ max_attachment_mib: '', max_project_attachments_mib: '1.5' });
   });
 
+  it('refuses a file larger than the space per project, on the field that changed', () => {
+    const f = toForm(base);
+    expect(localErrors(f, base)).toEqual({});
+    f.max_project_attachments_mib = 24;
+    expect(localErrors(f, base)).toEqual({ max_project_attachments_mib: ['must be at least the size of the largest file (25)'] });
+    f.max_attachment_mib = 26;
+    expect(localErrors(f, base)).toEqual({ max_attachment_mib: ['must not be more than the space per project (24)'] });
+    f.max_attachment_mib = 24;
+    expect(localErrors(f, base)).toEqual({});
+  });
+
   it('shows errors on their field until it changes, and says the unit', () => {
     const f = toForm(base);
     const { byField, other } = fieldErrors({ max_attachment_mib: ['must be between 1 and 1024'] });

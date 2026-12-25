@@ -169,7 +169,7 @@ pub struct SettingsPatch {
     session_ttl_hours: Option<u32>,
     /// 30, 90 or 365.
     max_token_lifetime_days: Option<u32>,
-    /// 1 to 1024.
+    /// 1 to 1024, and not more than `max_project_attachments_mib`.
     max_attachment_mib: Option<u32>,
     /// 1 to 1048576.
     max_project_attachments_mib: Option<u32>,

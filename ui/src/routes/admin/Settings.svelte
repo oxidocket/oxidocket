@@ -651,7 +651,7 @@
         <p>How much people can attach to issues and comments. The files are stored in the database, so its backups grow with them. A lower limit deletes nothing.</p>
       </div>
       <div class="two">
-        <Input label="Largest file (MiB)" type="number" inputmode="numeric" min={1} max={1024} bind:value={form.max_attachment_mib} error={err('max_attachment_mib')} hint="1 to 1024 MiB (1 GiB)." class="narrow-field" />
+        <Input label="Largest file (MiB)" type="number" inputmode="numeric" min={1} max={1024} bind:value={form.max_attachment_mib} error={err('max_attachment_mib')} hint="1 to 1024 MiB (1 GiB), and not more than the space per project." class="narrow-field" />
         <Input label="Space per project (MiB)" type="number" inputmode="numeric" min={1} max={1048576} bind:value={form.max_project_attachments_mib} error={err('max_project_attachments_mib')} hint="1 to 1048576 MiB (1 TiB). 1024 MiB is 1 GiB." class="narrow-field" />
       </div>
     </section>
