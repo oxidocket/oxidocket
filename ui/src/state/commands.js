@@ -9,6 +9,7 @@ import { setTheme, theme, THEME_META } from './theme.svelte.js';
 import { logout, session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
+import { hasTickets } from '../lib/projects.js';
 import { contextCommands } from './registry.svelte.js';
 import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
@@ -21,6 +22,9 @@ import { markAllRead, notifications } from './notifications.svelte.js';
  */
 
 const go = (href) => () => navigate(href);
+
+/** The listed project with this key. */
+const listed = (key) => projects.items.find((p) => p.key === key);
 
 /** The board of the project in view (the last one used there), else the last board used anywhere. */
 function goToBoard() {
@@ -43,7 +47,11 @@ export function baseCommands() {
     { id: 'go-projects', title: 'Go to projects', group: 'Navigation', icon: 'projects', keys: 'g p', run: go('/projects') },
     { id: 'go-search', title: 'Go to search', group: 'Navigation', icon: 'search', keys: 'g /', keywords: 'oql query find issues advanced', run: go('/search') },
     { id: 'go-filters', title: 'Go to filters', group: 'Navigation', icon: 'filter', keys: 'g f', keywords: 'saved searches starred queries', run: go('/filters') },
-    { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', run: goToBoard },
+    // Without tickets there are no boards here to offer; `g b` still explains why.
+    (() => {
+      const offered = hasTickets(listed(issueUi.contextProject));
+      return { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', palette: offered, help: offered, run: goToBoard };
+    })(),
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? `${notifications.unread} unread` : undefined, run: go('/notifications') },
     { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
@@ -116,19 +124,20 @@ export const projectCommand = (p) => ({
  */
 function currentProjectCommands() {
   const key = issueUi.contextProject;
-  const p = key && projects.items.find((x) => x.key === key);
+  const p = key && listed(key);
   if (!p || !(p.my_role === 'admin' || session.user?.is_admin)) return [];
   const base = `/projects/${encodeURIComponent(p.key)}/settings`;
   const at = (id, title, icon, href, keywords) => ({ id, title, group: 'This project', icon, hint: p.name, keywords: `project ${p.key} ${keywords}`, run: go(href) });
+  const tickets = hasTickets(p);
   // One per settings tab, named like the tab, so "workflow" or "statuses"
   // lands here rather than in the admin console.
   return [
-    { ...at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility archive export'), hint: p.key },
-    at('project-workflow', 'Project settings: Workflow', 'arrow-right', `${base}/workflow`, 'workflow transitions flow moves'),
-    at('project-statuses', 'Project settings: Statuses', 'layers', `${base}/statuses`, 'statuses status columns states'),
+    { ...at('project-settings', `${p.name} settings`, 'settings', base, 'details name description visibility tickets pages areas archive export'), hint: p.key },
+    tickets && at('project-workflow', 'Project settings: Workflow', 'arrow-right', `${base}/workflow`, 'workflow transitions flow moves'),
+    tickets && at('project-statuses', 'Project settings: Statuses', 'layers', `${base}/statuses`, 'statuses status columns states'),
     at('project-members', 'Project settings: Members', 'users', `${base}/members`, 'members people team roles access invite'),
-    at('project-types', 'Project settings: Issue types', 'ticket', `${base}/types`, 'issue types bug task story epic'),
-  ];
+    tickets && at('project-types', 'Project settings: Issue types', 'ticket', `${base}/types`, 'issue types bug task story epic'),
+  ].filter(Boolean);
 }
 
 /** Commands for the palette: base and context actions, the project in view, plus one entry per project. */

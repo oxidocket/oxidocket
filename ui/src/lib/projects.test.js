@@ -25,6 +25,10 @@ describe('newProjectBody', () => {
     expect(newProjectBody({ name: ' Payments ', key: 'PAY ', description: '   ', visibility: 'private', color: '#3fb889' })).toEqual({ name: 'Payments', key: 'PAY', visibility: 'private', color: '#3fb889' });
     expect(newProjectBody({ name: 'P', key: 'PA', description: ' Card payments ' }).description).toBe('Card payments');
   });
+
+  it('says which areas the project has', () => {
+    expect(newProjectBody({ name: 'P', key: 'PA', tickets: false, pages: true })).toEqual({ name: 'P', key: 'PA', tickets_enabled: false, pages_enabled: true });
+  });
 });
 
 describe('defaultVisibility', () => {

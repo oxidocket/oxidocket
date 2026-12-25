@@ -3,6 +3,7 @@
 <script>
   // Save a query as a filter, or rename and share an existing one.
   import Dialog from '../components/Dialog.svelte';
+  import { hasTickets } from '../lib/projects.js';
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
   import Textarea from '../components/Textarea.svelte';
@@ -36,7 +37,7 @@
 
   const projectOptions = $derived([
     { value: '', label: 'Choose a project' },
-    ...projects.items.filter((p) => !p.is_archived || p.key === form.project).map((p) => ({ value: p.key, label: `${p.name} (${p.key})` })),
+    ...projects.items.filter((p) => (hasTickets(p) && !p.is_archived) || p.key === form.project).map((p) => ({ value: p.key, label: `${p.name} (${p.key})` })),
   ]);
 
   async function submit(e) {

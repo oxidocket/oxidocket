@@ -29,7 +29,7 @@
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
   const active = $derived(projects.items.filter((p) => !p.is_archived));
   const visible = $derived(active.slice(0, MAX_PROJECTS));
-  // The project in view lists its boards beneath it.
+  // The project in view lists its boards beneath it (none while its tickets are off).
   const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings']);
   const activeKey = $derived(PROJECT_ROUTES.has(nav.route?.name) && nav.params?.key ? String(nav.params.key).toUpperCase() : null);
   const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);

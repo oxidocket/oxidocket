@@ -3,12 +3,12 @@
 <script>
   // An on/off switch: a native checkbox (role="switch"), so it is keyboard
   // operable (Space) and announced as on or off.
-  /** @type {{ checked?: boolean, disabled?: boolean, onchange?: (checked: boolean) => void, children: import('svelte').Snippet }} */
-  let { checked = $bindable(false), disabled = false, onchange, children } = $props();
+  /** @type {{ checked?: boolean, disabled?: boolean, describedby?: string, onchange?: (checked: boolean) => void, children: import('svelte').Snippet }} */
+  let { checked = $bindable(false), disabled = false, describedby, onchange, children } = $props();
 </script>
 
 <label class="switch" class:disabled>
-  <input type="checkbox" role="switch" bind:checked {disabled} onchange={() => onchange?.(checked)} />
+  <input type="checkbox" role="switch" bind:checked {disabled} aria-describedby={describedby} onchange={() => onchange?.(checked)} />
   <span class="track" aria-hidden="true"></span>
   <span>{@render children()}</span>
 </label>

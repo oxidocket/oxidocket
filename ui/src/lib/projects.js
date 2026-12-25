@@ -31,9 +31,15 @@ export const MISSING_PROJECT = 'Check the key in the address, or ask a project a
 
 export const ROLE_LABEL = { admin: 'Admin', member: 'Member', viewer: 'Viewer' };
 
+/** Whether a project has tickets (issues, boards, sprints). While they are off, nothing offers them. */
+export const hasTickets = (project) => project?.tickets_enabled !== false;
+
+/** Whether you can create issues in a project: a member of an active one that has tickets. */
+export const canCreateIssues = (project) => hasTickets(project) && !project.is_archived && ['member', 'admin'].includes(project.my_role);
+
 /** The body for `POST /projects`: trimmed, with empty optional text left out. */
-export function newProjectBody({ name, key, description = '', visibility, color }) {
-  const body = { name: name.trim(), key: key.trim(), visibility, color };
+export function newProjectBody({ name, key, description = '', visibility, color, tickets, pages }) {
+  const body = { name: name.trim(), key: key.trim(), visibility, color, tickets_enabled: tickets, pages_enabled: pages };
   const text = description.trim();
   if (text) body.description = text;
   return Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));

@@ -34,6 +34,7 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
+  import TicketsOff from './projects/TicketsOff.svelte';
   import { tooltip } from '../lib/tooltip.js';
   import { boardCommands, boardHref, lastBoard } from '../boards/links.js';
 
@@ -51,6 +52,7 @@
   // project or member data reloaded (live edits, reconnects).
   const projectKey = $derived(meta.key);
   const projectId = $derived(project?.id ?? null);
+  const ticketsOn = $derived(meta.ticketsOn);
   const me = $derived(session.user?.id ?? null);
 
   let snap = $state.raw({ items: [], status: 'loading', error: null, loadingMore: false, hasMore: false, highlights: new Map(), outOfFilter: new Set() });
@@ -71,7 +73,7 @@
 
   // A deep link to an issue: ask for it first, before everything else on
   // the page (the panel joins this request).
-  if (nav.query.issue) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
+  if (nav.query.issue && untrack(() => meta.ticketsOn)) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
 
   $effect(() => {
     meta.load();
@@ -92,6 +94,7 @@
   // Build the list for the current filters. It loads at once, in parallel
   // with the project details; a resync later refreshes it in place.
   $effect(() => {
+    if (!ticketsOn) return;
     const f = JSON.parse(filterKey);
     const l = createIssueList({
       api,
@@ -162,6 +165,7 @@
   // List shortcuts. Field shortcuts act on the active row; the open issue's
   // panel registers the same ids afterwards and takes over while it's open.
   $effect(() => {
+    if (!ticketsOn) return;
     const group = 'Issue list';
     // With a selection, field shortcuts change every selected issue.
     const onRow = (field) => () => (selected.size && meta.canEdit ? bulkBar?.show(field) : openKey ? null : table?.editActive(field));
@@ -251,22 +255,25 @@
         {#if writesPaused()}
           <PausedNote />
         {:else if !meta.canEdit}
-          <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: issues here are read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
+          <p class="readonly-note"><Icon name="eye" size={14} />{project.is_archived ? 'Archived: everything here is read-only.' : 'You can view this project but not change it. Ask an admin to make you a member.'}</p>
         {/if}
       </div>
       <div class="actions">
-        {#if meta.boards?.length || meta.isAdmin}
+        {#if ticketsOn && (meta.boards?.length || meta.isAdmin)}
           <Button variant="secondary" icon="board" href={boardHref(project.key, meta.boards?.some((b) => b.id === lastBoard(project.key)) ? lastBoard(project.key) : undefined)} {@attach tooltip('Open board', { shortcut: 'G B' })}>Boards</Button>
         {/if}
         {#if meta.isAdmin}
           <IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />
         {/if}
-        {#if meta.canEdit}
+        {#if ticketsOn && meta.canEdit}
           <Button variant="primary" icon="plus" onclick={() => openCreateIssue({ projectKey: project.key })} {@attach tooltip('Create issue', { shortcut: 'C' })}>Create issue</Button>
         {/if}
       </div>
     </header>
 
+    {#if !ticketsOn}
+    <div class="panel"><TicketsOff projectKey={project.key} name={project.name} isAdmin={meta.isAdmin} level={2} /></div>
+    {:else}
     <FilterBar bind:this={filterBar} {filters} {meta} onchange={setFilters} />
 
     <div class="meta-row">
@@ -327,15 +334,16 @@
         label="Issues in {project.name}"
       />
     {/if}
+    {/if}
   {/if}
 </div>
 
 <!-- The panel loads its issue alongside the project details, not after them. -->
-{#if openKey && meta.status !== 'missing' && meta.status !== 'error'}
+{#if openKey && ticketsOn && meta.status !== 'missing' && meta.status !== 'error'}
   <IssuePanel issueKey={openKey} onclose={closePanel} />
 {/if}
 
-{#if selectedKeys.length && meta.canEdit}
+{#if selectedKeys.length && ticketsOn && meta.canEdit}
   <BulkBar bind:this={bulkBar} keys={selectedKeys} {meta} onclear={() => (selected = new Set())} />
 {/if}
 </div>

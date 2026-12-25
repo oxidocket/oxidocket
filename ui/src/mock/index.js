@@ -245,14 +245,25 @@ const routes = [
       if (!/^[A-Z][A-Z0-9]{1,9}$/.test(key)) errors.key = ['Use 2–10 capital letters or digits, starting with a letter.'];
       else if (db.projects.some((p) => p.key === key)) errors.key = ['is already in use'];
       if (!body.name?.trim()) errors.name = ['Enter a project name.'];
+      Object.assign(errors, areaErrors(body, {}));
       if (Object.keys(errors).length) throw invalid(errors);
       const at = new Date().toISOString();
-      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, created_at: at, updated_at: at, my_role: 'admin' };
+      const p = { id: id(), key, name: body.name.trim(), description: body.description?.trim() ?? '', lead: userRef(user), visibility: body.visibility ?? 'private', color: body.color ?? null, icon: null, is_archived: false, tickets_enabled: body.tickets_enabled ?? true, pages_enabled: body.pages_enabled ?? true, created_at: at, updated_at: at, my_role: 'admin' };
       db.projects.push(p);
       return p;
     },
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
+  {
+    method: 'PATCH', path: '/projects/{key}', tag: 'projects', op: 'updateProject', summary: 'Update a project. Project admins only.', body: 'ProjectPatch', response: 'Project',
+    handler: ({ db, params, body }) => {
+      const p = findProject(db, params.key);
+      if (p.my_role !== 'admin') throw new Problem(403, 'Forbidden', 'this action requires the Admin role in the project');
+      const errors = areaErrors(body, p);
+      if (Object.keys(errors).length) throw invalid(errors);
+      return Object.assign(p, body, { updated_at: new Date().toISOString() });
+    },
+  },
   // ---- admin: the settings, and what a maximum token lifetime affects
   { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
   {
@@ -367,6 +378,12 @@ function passwordLogin(db, body) {
 const prefs = (db, user) => db.prefs[user.id] ?? { theme: 'dark' };
 const me = (db, user) => ({ ...publicUser(user), preferences: prefs(db, user) });
 const stripOwner = ({ user_id: _u, ...rest }) => rest;
+/** As the server: an error on each field that would switch the last area off. */
+function areaErrors(body, now) {
+  const fields = ['tickets_enabled', 'pages_enabled'];
+  if (fields.some((f) => body[f] ?? now[f] ?? true)) return {};
+  return Object.fromEntries(fields.filter((f) => body[f] === false).map((f) => [f, ['a project needs tickets or pages: leave one of them on']]));
+}
 function findProject(db, key) {
   const p = db.projects.find((x) => x.key === key || x.id === key);
   if (!p) throw notFound();

@@ -8,6 +8,7 @@
   import Button from '../../components/Button.svelte';
   import Dialog from '../../components/Dialog.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
+  import TicketsOff from '../../routes/projects/TicketsOff.svelte';
   import IconButton from '../../components/IconButton.svelte';
   import Menu from '../../components/Menu.svelte';
   import Icon from '../../components/Icon.svelte';
@@ -107,7 +108,7 @@
       })
       .catch((e) => {
         if (key !== issueKey) return;
-        status = e?.status === 404 ? 'missing' : 'error';
+        status = notFoundStatus(e, 'missing');
         error = e?.message ?? '';
       });
   });
@@ -214,12 +215,15 @@
     });
   });
 
+  /** What a failed load means: tickets switched off, `absent` (a 404), or an error. */
+  const notFoundStatus = (e, absent) => (e?.problem?.type === 'tickets_disabled' ? 'off' : e?.status === 404 ? absent : 'error');
+
   /** The stream stopped (access changed): is the issue still there for us? */
   function revalidate(key) {
     issueStore.refresh(key).catch(async (e) => {
       if (e?.status !== 404) return;
       await meta.load({ force: true });
-      gone(meta.status === 'missing' ? 'noaccess' : 'deleted');
+      gone(meta.status === 'missing' ? 'noaccess' : notFoundStatus(e, 'deleted'));
     });
   }
 
@@ -426,6 +430,8 @@ function keepMine() {
       <div style="height:24px"></div>
       <Skeleton lines={5} />
     </div>
+  {:else if status === 'off'}
+    <div class="pad"><TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} /></div>
   {:else if ['deleted', 'noaccess', 'missing', 'error'].includes(status)}
     {@const gone = {
       deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it. Any unsaved text is kept in this tab until you close it.' },

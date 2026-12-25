@@ -17,6 +17,7 @@
   import { DEFAULT_NAME, instance } from '../state/instance.svelte.js';
   import MyWork from '../home/MyWork.svelte';
   import StarredFilters from '../home/StarredFilters.svelte';
+  import { canCreateIssues } from '../lib/projects.js';
   import RecentIssues from '../home/RecentIssues.svelte';
 
   const hour = new Date().getHours();
@@ -59,8 +60,8 @@
   const steps = $derived(
     setupSteps({ hasProjects: active.length > 0, prefs: session.prefs, tokenCount, defaultTheme: instance.default_theme, admin }).map((s) => ({ ...s, ...ACTIONS[s.id] })),
   );
-  // Can you create issues anywhere (member or admin of an active project)?
-  const canCreate = $derived(active.some((p) => ['member', 'admin'].includes(p.my_role)));
+  // Can you create issues anywhere (member or admin of an active project with tickets)?
+  const canCreate = $derived(projects.items.some(canCreateIssues));
   const doneCount = $derived(steps.filter((s) => s.done).length);
   // Shown once projects are known (the steps depend on them), until done or hidden.
   const showSetup = $derived(projects.status === 'ready' && !session.prefs.onboarding_dismissed && doneCount < steps.length);

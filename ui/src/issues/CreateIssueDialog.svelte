@@ -18,6 +18,7 @@
   import { api, ApiError } from '../lib/api.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { pickCreateProject } from '../lib/home.js';
+  import { canCreateIssues } from '../lib/projects.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
   import { confirmAction, confirmState } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -50,7 +51,7 @@
   /** @type {HTMLInputElement} */ let summaryInput = $state();
 
   const meta = $derived(projectKey ? projectMeta(projectKey) : null);
-  const creatable = $derived(projects.items.filter((p) => !p.is_archived && ['member', 'admin'].includes(p.my_role)));
+  const creatable = $derived(projects.items.filter(canCreateIssues));
   const type = $derived(meta?.types.find((t) => t.id === typeId));
   const status = $derived(meta?.statuses.find((s) => s.id === statusId));
   const assignee = $derived(assigneeId ? (meta?.user(assigneeId) ?? null) : null);
