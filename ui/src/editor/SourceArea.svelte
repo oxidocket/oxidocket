@@ -3,6 +3,7 @@
 <script>
   // Markdown as text: the editor's source mode.
   import { insertMention } from '../lib/mentions.js';
+  import { keepEnds } from './keepSource.js';
   import MentionList from './MentionList.svelte';
   import { MentionSuggest } from './mentionSuggest.svelte.js';
 
@@ -27,15 +28,14 @@
     },
   });
 
-  // A textarea turns every line end into `\n`. Give a text that came with
-  // `\r\n` its own back, so an edit does not touch every line.
-  const crlf = (text) => /\r\n/.test(text) && !/(?<!\r)\n/.test(text);
-  let windows = crlf(value);
+  // A textarea turns every line end into `\n`. Give each line of a text that
+  // came with others its own back.
+  let ended = value;
   $effect(() => {
-    if (value.includes('\n')) windows = crlf(value);
+    if (/[\r\n]/.test(value)) ended = value;
   });
   function write(text) {
-    value = windows ? text.replace(/\r?\n/g, '\r\n') : text;
+    value = keepEnds(ended, text);
   }
 
   // Grow with the text, up to a comfortable height.

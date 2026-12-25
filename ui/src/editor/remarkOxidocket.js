@@ -14,18 +14,15 @@ import { $remark } from '@milkdown/utils';
 import { gfmStrikethroughFromMarkdown, gfmStrikethroughToMarkdown } from 'mdast-util-gfm-strikethrough';
 import { gfmTableFromMarkdown, gfmTableToMarkdown } from 'mdast-util-gfm-table';
 import { gfmTaskListItemFromMarkdown, gfmTaskListItemToMarkdown } from 'mdast-util-gfm-task-list-item';
-import { gfmAutolinkLiteral } from 'micromark-extension-gfm-autolink-literal';
 import { gfmStrikethrough } from 'micromark-extension-gfm-strikethrough';
 import { gfmTable } from 'micromark-extension-gfm-table';
 import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item';
 import { defaultHandlers } from 'mdast-util-to-markdown';
 import { visit } from 'unist-util-visit';
+import { bareLinks, isBareLink, trimBack } from '../lib/bareLinks.js';
+import { mapDenseDelimiters } from '../lib/denseText.js';
 import { looksLikeBlock, parseAroundBlocks, writeBlock } from '../lib/layoutBlocks.js';
-
-/** URLs and addresses as people type them: written as they are, never escaped. */
-export const BARE_LINK = /(?:https?:\/\/|www\.)[^\s<]+|[\p{L}\p{N}\p{M}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/giu;
-
-const WHOLE_LINK = new RegExp(`^(?:${BARE_LINK.source})$`, 'iu');
+import { literalUrl, literalUrlFromMarkdown } from './literalUrl.js';
 
 /**
  * A link whose text is its address, as people type it. Never `<…>`: the server
@@ -34,7 +31,7 @@ const WHOLE_LINK = new RegExp(`^(?:${BARE_LINK.source})$`, 'iu');
 function writeLink(node, parent, state, info) {
   const text = node.children.length === 1 && node.children[0].type === 'text' ? node.children[0].value : '';
   const alone = !/[\p{L}\p{N}_/@.-]$/u.test(info.before) && /^(?:$|[\s.,;:!?)])/.test(info.after);
-  if (alone && !node.title && WHOLE_LINK.test(text) && [text, `mailto:${text}`].includes(node.url)) return text;
+  if (alone && !node.title && isBareLink(text) && [text, `mailto:${text}`].includes(node.url)) return text;
   const { resourceLink } = state.options;
   state.options.resourceLink = true;
   try {
@@ -46,22 +43,23 @@ function writeLink(node, parent, state, info) {
 writeLink.peek = () => '[';
 
 /** Spaces at the edges of a line mean nothing in Markdown; the serializer would keep them as `&#x20;`. */
-const trimEdges = (text) => text.replace(/[ \t]*(?<!\\)&#x(?:20|9);$/gm, '').replace(/^&#x(?:20|9);[ \t]*/gm, '');
+function trimEdges(text) {
+  if (!text.includes('&#x')) return text;
+  return text
+    .split('\n')
+    .map((line) => {
+      const tail = /(?<!\\)&#x(?:20|9);$/.exec(line);
+      return (tail ? line.slice(0, trimBack(line, tail.index, ' \t')) : line).replace(/^&#x(?:20|9);[ \t]*/, '');
+    })
+    .join('\n');
+}
 
 const FLOW = new Set(['root', 'blockquote', 'listItem']);
 
 // ---- reading -----------------------------------------------------------
 
-const literalsFromMarkdown = {
-  enter: {
-    literalAutolink(token) {
-      this.enter({ type: 'text', value: this.sliceSerialize(token) }, token);
-    },
-  },
+const escapesFromMarkdown = {
   exit: {
-    literalAutolink(token) {
-      this.exit(token);
-    },
     characterEscapeValue(token) {
       const value = this.sliceSerialize(token);
       const text = this.stack.pop();
@@ -96,6 +94,47 @@ function placeAt(node, position) {
   return node;
 }
 
+/**
+ * Parse with the delimiters of absurdly dense paragraphs taken for ordinary
+ * characters, as the reading view does. Stand-ins of the same length keep every
+ * offset true.
+ */
+function parseDense(parse) {
+  return (text, file) => {
+    const standIn = new Map();
+    let next = 0xe100;
+    const masked = mapDenseDelimiters(text, (c) => {
+      while (!standIn.has(c)) {
+        const free = String.fromCharCode(next++);
+        if (!text.includes(free)) standIn.set(c, free);
+      }
+      return standIn.get(c);
+    });
+    const tree = parse(masked, file);
+    if (!standIn.size) return tree;
+    const real = new Map([...standIn].map(([c, free]) => [free, c]));
+    const stands = new RegExp(`[${[...real.keys()].join('')}]`, 'g');
+    visit(tree, (node) => {
+      for (const key of ['value', 'url', 'alt', 'title', 'label', 'identifier', 'lang', 'meta']) {
+        if (typeof node[key] === 'string') node[key] = node[key].replace(stands, (free) => real.get(free));
+      }
+    });
+    return tree;
+  };
+}
+
+/** Each row as wide as the widest, as the editor needs them: text in a cell too many is not lost. */
+function squareTables(tree) {
+  visit(tree, 'table', (table) => {
+    const width = Math.max(...table.children.map((row) => row.children.length));
+    for (const row of table.children) while (row.children.length < width) row.children.push({ type: 'tableCell', children: [] });
+    if (table.align) while (table.align.length < width) table.align.push(null);
+  });
+}
+
+/** `[label]` in a text, as definitions are found by it. */
+const labelOf = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase().toUpperCase();
+
 /** A parser that knows layout blocks, around `parse` (remark's own). */
 function layoutParser(parse) {
   const read = (source, file, columns) => {
@@ -110,10 +149,19 @@ function layoutParser(parse) {
       { columns },
     );
     const { tree, breaks } = parsed;
+    // What each definition says, for keepDefinitions; its position may not last.
+    visit(tree, 'definition', (n) => {
+      n.markdown ??= source.slice(n.position.start.offset, n.position.end.offset);
+    });
     if (blocks.length) {
-      const definitions = tree.children.filter((n) => n.type === 'definition').map((n) => source.slice(n.position.start.offset, n.position.end.offset));
+      const definitions = new Map();
+      for (const n of tree.children) if (n.type === 'definition' && !definitions.has(labelOf(n.label))) definitions.set(labelOf(n.label), n.markdown);
       const inner = (text) => {
-        const root = read(`${text}\n\n${definitions.join('\n')}`, file, false);
+        // Lend it the definitions it may use, and no more: there can be thousands.
+        const lent = new Set();
+        for (const [, label] of text.matchAll(/\[((?:\\[^]|[^\\[\]])+)\]/g)) lent.add(definitions.get(labelOf(label)));
+        lent.delete(undefined);
+        const root = read([text, '', ...lent].join('\n'), file, false);
         // Only the text itself, not the definitions lent to it.
         return root.children.filter((n) => n.position.start.offset < text.length);
       };
@@ -130,6 +178,7 @@ function layoutParser(parse) {
   };
   return (source, file) => {
     const tree = read(source, file, true);
+    squareTables(tree);
     wrapHtml(tree);
     return tree;
   };
@@ -227,9 +276,15 @@ function toMarkdownExtension(reader) {
       },
     ],
     /** Milkdown's text handler, leaving bare URLs and addresses alone. */
-    text: (write) => (node, parent, state, info) => {
+    text: (write) => function text(node, parent, state, info) {
       tune(state);
       const value = node.value ?? '';
+      // Only what was raw HTML has line ends in it.
+      const lines = value.split(/\n+/);
+      if (lines.length > 1) {
+        const edges = (i) => ({ before: i ? '\n' : info.before, after: i < lines.length - 1 ? '\n' : info.after });
+        return lines.map((line, i) => text({ ...node, value: line }, parent, state, { ...info, ...edges(i) })).join('\n');
+      }
       let out = '';
       let at = 0;
       const piece = (from, to) => {
@@ -238,10 +293,10 @@ function toMarkdownExtension(reader) {
         const after = to < value.length ? value[to] : info.after;
         out += write({ ...node, value: value.slice(from, to) }, parent, state, { ...info, before, after });
       };
-      for (const m of value.matchAll(BARE_LINK)) {
-        piece(at, m.index);
-        out += m[0];
-        at = m.index + m[0].length;
+      for (const { start, end } of bareLinks(value)) {
+        piece(at, start);
+        out += value.slice(start, end);
+        at = end;
       }
       piece(at, value.length);
       return at || out ? out : write(node, parent, state, info);
@@ -260,10 +315,10 @@ export function oxidocketMarkdown() {
     () =>
       function () {
         const data = this.data();
-        push(data, 'micromarkExtensions', gfmAutolinkLiteral(), gfmStrikethrough(), gfmTable(), gfmTaskListItem());
-        push(data, 'fromMarkdownExtensions', gfmStrikethroughFromMarkdown(), gfmTableFromMarkdown(), gfmTaskListItemFromMarkdown(), literalsFromMarkdown);
+        push(data, 'micromarkExtensions', literalUrl, gfmStrikethrough(), gfmTable(), gfmTaskListItem());
+        push(data, 'fromMarkdownExtensions', gfmStrikethroughFromMarkdown(), gfmTableFromMarkdown(), gfmTaskListItemFromMarkdown(), literalUrlFromMarkdown, escapesFromMarkdown);
         push(data, 'toMarkdownExtensions', gfmStrikethroughToMarkdown(), gfmTableToMarkdown({ tablePipeAlign: false }), ...writer.extensions);
-        const parse = layoutParser(this.parser);
+        const parse = layoutParser(parseDense(this.parser));
         this.parser = (source, file) => {
           reader.definitions ||= /^ {0,3}\[[^\]]+\]:/m.test(source);
           return parse(String(source), file);

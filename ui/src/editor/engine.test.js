@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
+import { expectLinear } from '../lib/testing.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
@@ -56,13 +57,57 @@ describe('text nobody touched', () => {
     expect(onchange).not.toHaveBeenCalled();
   });
 
-  it.each(Object.entries(TEXTS).filter(([, t]) => t && !t.includes('\r')))('stays beside an edit: %s', async (_, text) => {
+  it.each(Object.entries(TEXTS).filter(([, t]) => t))('stays beside an edit: %s', async (_, text) => {
     const { rich } = await mount(`${text.trimEnd()}\n\nLast words\n`);
     rich.focus();
     rich.insertText('!');
     const out = rich.getMarkdown();
     expect(out.startsWith(text.trimEnd())).toBe(true);
     expect(out.trimEnd().endsWith('Last words!')).toBe(true);
+  });
+
+  it.each(vectors.cases.filter((v) => v.markdown).map((v) => [v.name, v.markdown]))('means the same with Windows line ends, also beside an edit: %s', async (_, text) => {
+    const windows = `${text.trimEnd()}\n\nLast words\n`.replaceAll('\n', '\r\n');
+    const { rich, root } = await mount(windows);
+    const blocks = (el) => [...el.querySelectorAll('[data-layout], .md-figure, .md-file, .md-table, .md-columns')].map((b) => b.className || b.dataset.layout);
+    expect(blocks(root)).toEqual(blocks((await mount(windows.replaceAll('\r', ''))).root));
+    expect(rich.getMarkdown()).toBe(windows);
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(windows.replace('Last words', 'Last words!'));
+  });
+  it('keeps the line ends of every line when they are mixed', async () => {
+    const text = 'One\r\ntwo\n\n* a\r\n* b\n\r\n:::figure\r\n![x](/a.png)\n:::\r\n\nLast\r\n';
+    const { rich } = await mount(text);
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(text.replace('Last', 'Last!'));
+  });
+  it.each([
+    ['at the end', 'Intro\n\n[//]: # (Generated, see OXI-1)', 'Intro!\n\n[//]: # (Generated, see OXI-1)'],
+    ['at the end, with a line end', 'Intro\n\n[a]: /x\n[b]: /y\n', 'Intro!\n\n[a]: /x\n[b]: /y\n'],
+    ['at the start', '[//]: # (first)\n\nIntro', '[//]: # (first)\n\nIntro!'],
+    ['in the middle', 'One\n\n[a]: /x "T"\n\nIntro', 'One\n\n[a]: /x "T"\n\nIntro!'],
+    ['in a list item', 'Intro\n\n- a\n\n  [a]: /x\n', null],
+    ['in a quote', '> q\n>\n> [a]: /x\n> "T"\n\nIntro', null],
+    ['in a column', '::::columns\n:::column\nq\n\n[a]: /x\n:::\n:::column\nr\n:::\n::::\n\nIntro', null],
+  ])('keeps a link definition nothing uses: %s', async (_, text, after) => {
+    const { rich } = await mount(text);
+    let at = -1;
+    rich.view.state.doc.descendants((node, pos) => void (node.isText && node.text === 'Intro' && (at = pos + 5)));
+    rich.view.dispatch(rich.view.state.tr.insertText('!', at));
+    expect(rich.getMarkdown()).toBe(after ?? text.replace('Intro', 'Intro!'));
+  });
+  it('keeps a definition whose own block was edited', async () => {
+    const { rich } = await mount('> quote\n>\n> [a]: /x\n\nEnd');
+    rich.view.dispatch(rich.view.state.tr.insertText('!', 7));
+    expect(rich.getMarkdown()).toMatch(/!/);
+    expect(rich.getMarkdown()).toMatch(/^(> )?\[a\]: \/x$/m);
+  });
+  it('is empty once everything is deleted', async () => {
+    const { rich } = await mount('Intro\n\n[a]: /x');
+    rich.view.dispatch(rich.view.state.tr.delete(0, rich.view.state.doc.content.size));
+    expect(rich.getMarkdown()).toBe('');
   });
 
   it('is replaced from outside without a trace', async () => {
@@ -157,6 +202,60 @@ describe('what is typed', () => {
     const code = await mount('```\n@ad\n```');
     code.rich.focus();
     expect(code.rich.textBeforeCaret()).toBeNull();
+  });
+});
+
+describe('text made to be slow', () => {
+  it.each([
+    ['a word', 'a'],
+    ['words with underscores', 'b_a'],
+    ['dots', 'a.'],
+    ['spaces', '  a'],
+    ['a bare URL with punctuation', 'www.a!!!'],
+  ])('opens, takes keys and is written in time that grows with its length: %s', async (_, unit) => {
+    await expectLinear(
+      (n) => unit.repeat(n / unit.length),
+      async (text) => {
+        const { rich } = await mount(text);
+        rich.focus();
+        rich.insertText('x');
+        rich.getMarkdown();
+        open.pop().destroy();
+      },
+      4_000,
+    );
+  });
+  it('reads absurdly many delimiters as the reading view does, and keeps them', async () => {
+    const text = `${'*a* '.repeat(200)}\n\n*b*\n`;
+    const { rich, root } = await mount(text);
+    expect(root.querySelectorAll('em').length).toBe(1);
+    expect(root.textContent).toContain('*a* *a*');
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(text.replace('*b*', '*b!*'));
+  });
+});
+
+describe('HTML, which is text here', () => {
+  const retype = async (text, typed) => {
+    for (const char of typed) {
+      const { rich } = await mount(text);
+      rich.focus();
+      rich.insertText(char);
+      text = rich.getMarkdown();
+    }
+    return text;
+  };
+  it.each([
+    ['a comment over several lines', 'A\n\n<!-- a\n\nb -->'],
+    ['a script', '<script>\n\nx\n</script>'],
+  ])('is written back as it was after typing behind it: %s', async (_, text) => {
+    expect(await retype(text, '!?x')).toBe(`${text}!?x`);
+  });
+  it('has no character codes for line ends when it is no longer HTML', async () => {
+    const { rich } = await mount('<!-- a\n\nb -->');
+    rich.view.dispatch(rich.view.state.tr.delete(11, 14));
+    expect(rich.getMarkdown().trimEnd()).toBe('\\<!-- a\nb');
   });
 });
 

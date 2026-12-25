@@ -187,6 +187,19 @@ describe('RichEditor', () => {
     expect(heard).not.toHaveBeenCalled();
   });
 
+  it('opens a text that is too large as source, and says so', async () => {
+    const at = show('word\n'.repeat(5001));
+    await pause(50);
+    expect(surface()).toBeNull();
+    expect(document.querySelector('textarea').value).toBe(at.value);
+    expect(document.body.textContent).toContain('too large for the rich editor');
+    at.set('short');
+    document.querySelector('button[aria-label="Try the rich editor again"]').click();
+    expect((await ready()).textContent).toBe('short');
+    at.set('word\n'.repeat(5001));
+    expect(surface()).toBeNull();
+    expect(document.querySelector('textarea').value).toBe(at.value);
+  });
   it('names its error', async () => {
     show('x', { error: 'is too long' });
     const text = await ready();

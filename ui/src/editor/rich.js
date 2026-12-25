@@ -33,10 +33,11 @@ import { deleteColumn, deleteRow, deleteTable, isInTable } from '@milkdown/prose
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
+import { bareLinks, trimBack } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
-import { BARE_LINK } from './remarkOxidocket.js';
+import { plainEnds } from './keepSource.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
@@ -90,17 +91,29 @@ const taskRule = $inputRule(
     }),
 );
 
+/** The bare links and possible mentions in a text node: `[start, end]`, `[start, end, name]`. Nodes never change. */
+const readings = new WeakMap();
+function readText(node) {
+  let read = readings.get(node);
+  if (read) return read;
+  const links = [];
+  if (!node.marks.some((m) => m.type.name === 'link')) {
+    for (const { start, end } of bareLinks(node.text)) links.push([start, trimBack(node.text, end, '.,:;!?\'")]*_~')]);
+  }
+  const people = findMentions(node.text).map(({ start, name }) => [start, start + 1 + name.length, name.toLowerCase()]);
+  read = { links, people };
+  readings.set(node, read);
+  return read;
+}
+
 /** Bare links look like links, and mentions of people who are found like chips. */
 const decorate = (doc, lookup) => {
   const found = [];
   doc.descendants((node, pos, parent) => {
     if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
-    if (!node.marks.some((m) => m.type.name === 'link')) {
-      for (const m of node.text.matchAll(BARE_LINK)) found.push(Decoration.inline(pos + m.index, pos + m.index + m[0].replace(/[.,:;!?'")\]*_~]+$/, '').length, { class: 'bare-link' }));
-    }
-    for (const { start, name } of findMentions(node.text)) {
-      if (lookup(name.toLowerCase())) found.push(Decoration.inline(pos + start, pos + start + 1 + name.length, { class: 'mention' }));
-    }
+    const { links, people } = readText(node);
+    for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link' }));
+    for (const [from, to, name] of people) if (lookup(name)) found.push(Decoration.inline(pos + from, pos + to, { class: 'mention' }));
   });
   return DecorationSet.create(doc, found);
 };
@@ -135,7 +148,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   const parse = (text) => engine.ctx.get(parserCtx)(text);
   /** Text as Markdown. Paragraphs at its ends join the text around it; a list or a table stays whole. */
   const markdownSlice = (text) => {
-    const { content } = parse(text.replace(/\r\n?/g, '\n'));
+    const { content } = parse(plainEnds(text));
     const open = (node) => (node.type.name === 'paragraph' ? 1 : 0);
     return new Slice(content, open(content.firstChild), open(content.lastChild));
   };
