@@ -64,6 +64,8 @@
 }
 .ProseMirror .bare-link {
   color: var(--accent);
+  text-decoration: underline 1px color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
 }
 /* A caret between two blocks, where there is no text. */
 .ProseMirror-gapcursor {

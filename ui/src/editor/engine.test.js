@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import { undo } from '@milkdown/prose/history';
-import { TextSelection } from '@milkdown/prose/state';
+import { AllSelection, TextSelection } from '@milkdown/prose/state';
 import { expectLinear } from '../lib/testing.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
@@ -207,6 +207,42 @@ describe('what is typed', () => {
   });
 });
 
+describe('the clipboard', () => {
+  const paste = ({ view }, text, more = {}) => {
+    const e = new Event('paste', { bubbles: true, cancelable: true });
+    e.clipboardData = { getData: (type) => ({ 'text/plain': text, ...more })[type] ?? '', files: [], types: ['text/plain'] };
+    view.dom.dispatchEvent(e);
+  };
+  const select = ({ view }, from, to) => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)));
+  it('links the selected text to a pasted address', async () => {
+    const { rich } = await mount('see here now');
+    select(rich, 5, 9);
+    paste(rich, 'https://example.com/a');
+    expect(rich.getMarkdown()).toBe('see [here](https://example.com/a) now');
+  });
+  it('does not link it to an address that is not what it says', async () => {
+    const { rich } = await mount('see here now');
+    select(rich, 5, 9);
+    paste(rich, 'https://good.example@evil.example/');
+    expect(rich.getMarkdown()).not.toContain('](');
+  });
+  it('gives Markdown to other programs', async () => {
+    const { rich } = await mount('One **two** three\n\n- a\n- b\n');
+    const copied = () => rich.view.serializeForClipboard(rich.view.state.selection.content()).text;
+    select(rich, 1, 8);
+    expect(copied()).toBe('One **two**');
+    rich.view.dispatch(rich.view.state.tr.setSelection(new AllSelection(rich.view.state.doc)));
+    expect(copied()).toBe('One **two** three\n\n- a\n- b');
+  });
+  it('reads pasted text as Markdown and keeps the spaces around part of a line', async () => {
+    const { rich } = await mount('One');
+    rich.focus();
+    paste(rich, ' **two** ');
+    paste(rich, 'three');
+    expect(rich.getMarkdown()).toBe('One **two** three');
+  });
+});
+
 describe('text made to be slow', () => {
   it.each([
     ['a word', 'a'],
@@ -284,6 +320,14 @@ describe('tables', () => {
   ])('keeps the saved sort on its column when %s', async (_, cell, actions, opening) => {
     expect((await after(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`, cell, ...actions)).split('\n')[0]).toBe(opening);
   });
+  it('keeps the spelling of the rows nobody touched', async () => {
+    const text = '|a    |  b|\n|-----|--:|\n|one  |  1|\n|two  | 22|\n|three|333|\n';
+    const { rich } = await mount(text);
+    let at = 0;
+    rich.view.state.doc.descendants((node, pos) => void (node.text === '22' && (at = pos)));
+    rich.view.dispatch(rich.view.state.tr.insertText('x', at));
+    expect(rich.getMarkdown()).toBe(text.replace('|two  | 22|', '| two | x22 |'));
+  });
   it('is one step to undo', async () => {
     const { rich } = await mount(TABLE);
     rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 4)));
@@ -343,6 +387,11 @@ describe('safety', () => {
     const { root, rich } = await mount(`![a](</${trick}/evil.example/1.png>) [b](</${trick}/evil.example/x>)\n\n:::figure\n![a](</${trick}/evil.example/2.png>)\n:::\n`);
     rich.view.pasteHTML('<p><a href="/\t/evil.example/y">c</a><img src="/\t/evil.example/3.png"></p>');
     expect(root.querySelector('img[src], a[href]')).toBeNull();
+  });
+  it('makes no link of a pasted one to an unsafe address', async () => {
+    const { rich } = await mount('');
+    rich.view.pasteHTML('<p><a href="javascript:alert(1)">a</a> <a href="https://user@evil.example/">b</a> <a href="/ok">c</a></p>');
+    expect(rich.getMarkdown().trim()).toBe('a b [c](/ok)');
   });
   it('makes no link to an unsafe address', async () => {
     const { root, rich } = await mount('[x](javascript:alert(1)) [y](data:text/html,1)\n');

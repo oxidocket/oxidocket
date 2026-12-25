@@ -26,7 +26,7 @@ import {
 } from '@milkdown/preset-gfm';
 import { gapCursor } from '@milkdown/prose/gapcursor';
 import { InputRule } from '@milkdown/prose/inputrules';
-import { Slice } from '@milkdown/prose/model';
+import { Fragment, Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
 import { isInTable } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
@@ -148,7 +148,15 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   const parse = (text) => engine.ctx.get(parserCtx)(text);
   /** Text as Markdown. Paragraphs at its ends join the text around it; a list or a table stays whole. */
   const markdownSlice = (text) => {
-    const { content } = parse(plainEnds(text));
+    const source = plainEnds(text);
+    let { content } = parse(source);
+    // Part of a line keeps the spaces at its ends.
+    if (content.childCount === 1 && content.firstChild.type.name === 'paragraph' && !source.includes('\n')) {
+      const space = (s) => (s ? Fragment.from(engine.view.state.schema.text(s)) : Fragment.empty);
+      const { firstChild: line } = content;
+      const inside = space(source.slice(0, source.length - source.trimStart().length)).append(line.content).append(space(source.slice(source.trimEnd().length)));
+      content = Fragment.from(line.copy(inside));
+    }
     const open = (node) => (node.type.name === 'paragraph' ? 1 : 0);
     return new Slice(content, open(content.firstChild), open(content.lastChild));
   };
