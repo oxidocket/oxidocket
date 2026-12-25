@@ -11,6 +11,7 @@ pub mod app;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;
+pub mod chunks;
 pub mod config;
 pub mod coord;
 pub mod crypto;
