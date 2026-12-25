@@ -226,7 +226,7 @@
       const outside = x < box.left - 40 || x > box.right + 40;
       const row = Math.max(0, Math.min(rows.length - 1, Math.floor(at)));
       const part = at < 0 ? 0 : at >= rows.length ? 1 : at - row;
-      const target = outside ? null : dropAt(store.tree, rows, drag.id, { row, part, depth: depthAt(x - box.left - EDGE_PAD) });
+      const target = outside ? null : dropAt(store.tree, rows, drag.id, { row, part, depth: depthAt(x - box.left - EDGE_PAD, !outline) });
       drag = { ...drag, x, y, target };
       hoverOpen(target?.inside ?? '');
     },
@@ -306,9 +306,9 @@
       aria-expanded={row.parent ? row.expanded : undefined}
       aria-selected={node.id === currentId}
       aria-current={node.id === currentId ? 'page' : undefined}
-      aria-label={node.title}
+      aria-label={outline ? `${node.title}, ${relativeTime(node.updated_at)}` : node.title}
       style:top="{i * rowHeight}px"
-      style:--indent="{indentOf(row.depth)}px"
+      style:--indent="{indentOf(row.depth, !outline)}px"
       onkeydown={(e) => onKey(e, row)}
       onclick={(e) => onClick(e, node)}
       onfocus={() => (focusId = node.id)}
@@ -338,7 +338,7 @@
     </div>
   {/each}
   {#if drag?.target?.line}
-    <div class="drop-line" style:top="{drag.target.line.row * rowHeight}px" style:left="{indentOf(drag.target.line.depth) + EDGE_PAD - 4}px"></div>
+    <div class="drop-line" style:top="{drag.target.line.row * rowHeight}px" style:left="{indentOf(drag.target.line.depth, !outline) + EDGE_PAD - 4}px"></div>
   {/if}
 </div>
 

@@ -130,7 +130,7 @@
         </div>
         <div class="actions">
           <Button size="sm" loading={busy === p.id} disabled={!home.canEdit} aria-label="Restore {p.title}" onclick={() => restore(p)}>Restore</Button>
-          {#if home.isAdmin}<Button size="sm" variant="ghost" disabled={!home.canEdit || busy === p.id} aria-label="Delete {p.title} for good" onclick={() => destroy(p)}>Delete for good</Button>{/if}
+          {#if home.isAdmin}<Button size="sm" variant="ghost" disabled={!home.canEdit || busy === p.id} aria-label="Delete for good: {p.title}" onclick={() => destroy(p)}>Delete for good</Button>{/if}
         </div>
       </li>
     {/each}

@@ -123,8 +123,9 @@ describe('dropping with a pointer', () => {
 
 describe('indentation', () => {
   it('gets smaller in deep trees, and leads back to the level', () => {
-    expect([1, 2, 7, 8, 20].map(indentOf)).toEqual([0, 16, 96, 101, 161]);
-    for (let d = 1; d <= 20; d++) expect(depthAt(indentOf(d) + 2)).toBe(d);
+    expect([1, 2, 7, 8, 20].map((d) => indentOf(d))).toEqual([0, 16, 96, 101, 161]);
+    expect(indentOf(20, true)).toBeLessThan(115);
+    for (const narrow of [true, false]) for (let d = 1; d <= 20; d++) expect(depthAt(indentOf(d, narrow) + 2, narrow)).toBe(d);
     expect(depthAt(-40)).toBe(1);
     expect(depthAt(5000)).toBe(20);
   });

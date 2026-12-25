@@ -147,17 +147,22 @@ export function applyMove(nodes, tree, id, { parent, index }) {
   return nodes.map((n) => (n.id === id ? { ...n, parent_id: parent, rank: before ? `${before.rank}~` : '' } : n));
 }
 
-// Levels stand 16px apart, but deep ones only 5px, so a title never runs out of room.
-const STEP = 16;
+// How far levels stand apart, in px: the first ones clearly, deep ones only a
+// little, so a title never runs out of room. The sidebar has less of it.
 const FULL_STEPS = 6;
-const SMALL_STEP = 5;
+const WIDE = [16, 5];
+const NARROW = [12, 3];
 /** How far a row of this level stands from the edge, in px. */
-export const indentOf = (depth) => STEP * Math.min(depth - 1, FULL_STEPS) + SMALL_STEP * Math.max(0, depth - 1 - FULL_STEPS);
+export function indentOf(depth, narrow = false) {
+  const [step, small] = narrow ? NARROW : WIDE;
+  return step * Math.min(depth - 1, FULL_STEPS) + small * Math.max(0, depth - 1 - FULL_STEPS);
+}
 /** The level a point this far from the edge is on. */
-export const depthAt = (x) => {
-  const full = STEP * FULL_STEPS;
-  return Math.max(1, Math.min(MAX_DEPTH, 1 + Math.floor(x <= full ? x / STEP : FULL_STEPS + (x - full) / SMALL_STEP)));
-};
+export function depthAt(x, narrow = false) {
+  let depth = 1;
+  while (depth < MAX_DEPTH && indentOf(depth + 1, narrow) <= x) depth++;
+  return depth;
+}
 
 // The parts of a row where a drop goes before and after it; between them it goes inside.
 const EDGE = 0.28;

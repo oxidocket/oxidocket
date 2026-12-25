@@ -249,10 +249,10 @@
   </div>
 
   {#if both.length}
-    <ConflictNote {by} bind:open={showTheirs} onkeep={() => resolve([])} ontake={() => resolve(both)}>
+    <div class="conflict-note"><ConflictNote {by} bind:open={showTheirs} onkeep={() => resolve([])} ontake={() => resolve(both)}>
       {#if both.includes('title')}<p class="their-title">{theirs.title}</p>{/if}
       {#if both.includes('body')}<PageText source={theirs.body} project={home.project} links={false} />{/if}
-    </ConflictNote>
+    </ConflictNote></div>
   {:else if restored}
     <p class="restored" role="status"><Icon name="refresh" size={14} />Restored your unsaved draft. <Button size="sm" variant="ghost" onclick={startOver}>Discard it</Button></p>
   {/if}
@@ -356,6 +356,9 @@
     margin: 0 0 var(--space-3);
     color: var(--text-muted);
     font-size: var(--text-sm);
+  }
+  .conflict-note {
+    margin-bottom: var(--space-5);
   }
   .their-title {
     margin: 0;

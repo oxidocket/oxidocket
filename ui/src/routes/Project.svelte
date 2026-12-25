@@ -406,6 +406,9 @@
     align-items: center;
     gap: var(--space-2);
   }
+  .actions :global(.icon-btn) {
+    flex: none;
+  }
   .live {
     width: 8px;
     height: 8px;

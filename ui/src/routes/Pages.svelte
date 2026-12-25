@@ -137,7 +137,7 @@
       </EmptyState>
     </div>
   {:else if status === 'off'}
-    <div class="panel"><AreaOff area="pages" projectKey={key ?? params.key ?? ''} name={meta?.project?.name} isAdmin={meta?.isAdmin} /></div>
+    <div class="panel"><AreaOff area="pages" projectKey={key ?? params.key ?? ''} name={meta?.project?.name ?? key ?? 'this project'} isAdmin={meta?.isAdmin} /></div>
   {:else if status === 'error'}
     <div class="panel">
       <EmptyState level={1} icon="alert" title={one ? 'This page didn’t load' : 'The pages didn’t load'}>
