@@ -9,7 +9,6 @@
   import IconButton from '../components/IconButton.svelte';
   import Menu from '../components/Menu.svelte';
   import PausedNote from '../components/PausedNote.svelte';
-  import { loadBasedDraft } from '../lib/drafts.js';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { buildPath, pagesHref } from '../lib/pages/paths.js';
   import { childrenOf } from '../lib/pages/tree.js';
@@ -19,6 +18,7 @@
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
   import Contents from './Contents.svelte';
+  import KeptDraft from './KeptDraft.svelte';
   import PageText from './PageText.svelte';
   import TrashedNote from './TrashedNote.svelte';
 
@@ -36,7 +36,8 @@
   const trail = $derived(page.ancestors.map((a, i) => ({ id: a.id, title: a.title, href: pathOf(page.ancestors.slice(0, i + 1)) })));
   const children = $derived(page.deleted_at ? [] : childrenOf(home.store.tree, page.id));
   const name = $derived(page.updated_by ? page.updated_by.display_name || page.updated_by.username : 'Someone');
-  const kept = $derived(home.mayWrite ? loadBasedDraft(page.short_id, 'page') : null);
+  /** Why what someone wrote here can't be saved now. */
+  const why = $derived(page.deleted_at ? 'The page is in the trash.' : home.archived ? 'The project is archived.' : !home.mayWrite ? 'You can only read this page now.' : 'Changes are paused for maintenance.');
 
   const edit = () => navigate(`${page.path}?view=edit`);
   const history = () => navigate(`${page.path}?view=history`);
@@ -132,15 +133,13 @@
           {#if canEdit}<Button icon="pencil" onclick={edit} {@attach tooltip('Edit page', { shortcut: 'E' })}>Edit</Button>{/if}
         </div>
       </div>
-      <h1 id="page-title" tabindex="-1">{page.title}</h1>
+      <h1 id="page-title" tabindex="-1" dir="auto">{page.title}</h1>
       <p class="by">
         <Avatar user={page.updated_by} size={20} decorative />
         <span>{name} {page.version > 1 ? 'changed this' : 'wrote this'} <time datetime={page.updated_at} title={formatDateTime(page.updated_at)}>{relativeTime(page.updated_at)}</time></span>
       </p>
       {#if writesPaused()}<PausedNote />{/if}
-      {#if kept}
-        <p class="kept"><Icon name="refresh" size={14} />{canEdit ? 'You have unsaved changes to this page.' : 'Your unsaved changes are kept in this tab.'}{#if canEdit}<a href="{page.path}?view=edit">Continue editing</a>{/if}</p>
-      {/if}
+      <KeptDraft draft={page.short_id} {why} href={canEdit ? `${page.path}?view=edit` : ''} />
     </header>
 
     {#if long}
@@ -261,8 +260,7 @@
     background: var(--surface-2);
     color: var(--text);
   }
-  .by,
-  .kept {
+  .by {
     display: flex;
     align-items: center;
     gap: var(--space-2);

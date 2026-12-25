@@ -7,7 +7,7 @@ import { projectMeta } from '../state/projectMeta.svelte.js';
 
 /**
  * @typedef {{ base: import('../lib/pages/paths.js').Base, ref: string, name: string, store: any,
- *             canEdit: boolean, mayWrite: boolean, isAdmin: boolean, project: string }} Home
+ *             canEdit: boolean, mayWrite: boolean, archived: boolean, isAdmin: boolean, project: string }} Home
  *   `ref`: the project as the API takes it; `canEdit`: may change pages now;
  *   `mayWrite`: also while writes are paused; `project`: its key, for mentions
  */
@@ -22,6 +22,7 @@ export function projectHome(key) {
     store: pageTree(meta.key),
     canEdit: meta.canEdit,
     mayWrite: meta.canContribute,
+    archived: !!meta.project?.is_archived,
     isAdmin: meta.isAdmin,
     project: meta.key,
   };

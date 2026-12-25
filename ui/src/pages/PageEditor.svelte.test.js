@@ -3,7 +3,8 @@
 // @vitest-environment jsdom
 // Writing a page: nothing typed is lost, and nobody's change is overwritten unseen.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { writeText } from './__fixtures__/writing.js';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), list: vi.fn(async () => []) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
@@ -13,6 +14,7 @@ const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
 const { setDraftOwner } = await import('../lib/drafts.js');
 const { navigate } = await import('../state/nav.svelte.js');
+const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { default: PageEditor } = await import('./PageEditor.svelte');
@@ -93,6 +95,113 @@ describe('saving', () => {
   });
 });
 
+/** A server that answers when told to. */
+function slow(call) {
+  let answer;
+  call.mockImplementationOnce((_, body) => new Promise((ok, no) => (answer = { with: (p) => ok(p), refuse: no, body })));
+  return { asked: () => vi.waitFor(() => answer ?? Promise.reject(new Error('not asked'))) };
+}
+describe('writing on while it is being saved', () => {
+  it('stays, with what is newer still unsaved, and saves that next', async () => {
+    edit();
+    const first = slow(api.patch);
+    retitle('Set up');
+    await writeText('one ');
+    cmdEnter();
+    const saving = await first.asked();
+    retitle('Set up the ');
+    await writeText('two ');
+    saving.with(page({ version: 2, title: 'Set up', body: saving.body.body }));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Set up saved. What you wrote since then is not saved yet.'));
+    flushSync();
+    expect(navigate).not.toHaveBeenCalled();
+    // The space at the end of a title is still being typed.
+    expect(field().value).toBe('Set up the ');
+    expect(document.body.textContent).not.toContain('changed this while');
+    // It is kept, too, on top of what was saved.
+    stop();
+    edit();
+    expect(field().value).toBe('Set up the ');
+    api.patch.mockImplementation(async (_, body) => page({ ...body, version: 3 }));
+    cmdEnter();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalled());
+    expect(api.patch.mock.lastCall[1]).toMatchObject({ version: 2, title: 'Set up the', body: expect.stringMatching(/two[^]*one|one[^]*two/) });
+  });
+  it('takes what others changed in the field you left alone', async () => {
+    edit();
+    const first = slow(api.patch);
+    await writeText('one ');
+    cmdEnter();
+    const saving = await first.asked();
+    await writeText('two ');
+    saving.with(page({ version: 3, title: 'Their title', body: saving.body.body }));
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Their title')));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+  it('creates a new page once, and goes on with that page', async () => {
+    start();
+    const first = slow(api.post);
+    retitle('Plan');
+    cmdEnter();
+    (await first.asked(), retitle('Plan B'));
+    (await first.asked()).with(page({ id: 'n', short_id: 'n2345678', title: 'Plan', body: '', path: '/projects/E/pages/plan-n2345678' }));
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('form').getAttribute('aria-label')).toBe('Edit page')));
+    expect(navigate).not.toHaveBeenCalled();
+    api.patch.mockImplementation(async (_, body) => page({ id: 'n', short_id: 'n2345678', ...body, version: 2, path: '/projects/E/pages/plan-b-n2345678' }));
+    cmdEnter();
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/projects/E/pages/plan-b-n2345678', expect.anything()));
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(api.patch).toHaveBeenCalledWith('/pages/n', { version: 1, title: 'Plan B' });
+    // Nothing is left for the next new page.
+    stop();
+    start();
+    expect(field().value).toBe('');
+  });
+  it('leaves without a question when the screen went away meanwhile, and forgets the draft', async () => {
+    edit();
+    const first = slow(api.patch);
+    retitle('Set up');
+    cmdEnter();
+    const saving = await first.asked();
+    stop();
+    saving.with(page({ version: 2, title: 'Set up' }));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Set up saved'));
+    expect(navigate).not.toHaveBeenCalled();
+    edit();
+    expect(document.body.textContent).not.toContain('Restored');
+  });
+  it('keeps the draft when it could not be saved after all', async () => {
+    edit();
+    const first = slow(api.patch);
+    retitle('Mine');
+    cmdEnter();
+    const saving = await first.asked();
+    stop();
+    saving.refuse(new ApiError(409, { type: 'conflict', status: 409, current: page({ version: 2, title: 'Theirs' }) }));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toMatch(/wasn't saved: someone else changed it too/));
+    edit();
+    expect(field().value).toBe('Mine');
+  });
+});
+it('Cancel asks only when there is something to lose', async () => {
+  edit();
+  await writeText('last words ');
+  button('Cancel').click();
+  expect(confirmState.request?.title).toBe('Discard your changes?');
+  answerConfirm(false);
+  await tick();
+  expect(navigate).not.toHaveBeenCalled();
+  button('Cancel').click();
+  answerConfirm(true);
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalled());
+  stop();
+  edit();
+  expect(document.body.textContent).not.toContain('Restored');
+  navigate.mockClear();
+  button('Cancel').click();
+  expect(navigate).toHaveBeenCalled();
+});
+
 describe('drafts', () => {
   it('stay when the project has no room for more text', async () => {
     api.patch.mockRejectedValue(new ApiError(409, { type: 'page_text_quota_exceeded', status: 409, detail: 'the pages of this project have reached 2 GiB of text' }));
@@ -113,9 +222,14 @@ describe('drafts', () => {
     edit();
     expect(field().value).toBe('Half a tit');
     await shows('Restored your unsaved draft.');
+    // It can't be undone, so it asks, like Cancel does.
     button('Discard it').click();
-    flushSync();
-    expect(field().value).toBe('Install');
+    answerConfirm(false);
+    await tick();
+    expect(field().value).toBe('Half a tit');
+    button('Discard it').click();
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Install')));
     stop();
     edit();
     expect(document.body.textContent).not.toContain('Restored');

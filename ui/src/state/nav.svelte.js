@@ -14,11 +14,11 @@ export const nav = $state({
 });
 
 /** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
-export const page = $state({ title: '', /** the project a screen belongs to, by name */ project: '', /** and by key, where the address doesn't say */ projectKey: '', /** the screen found nothing (titled "Not found") */ missing: false });
+export const page = $state({ title: '', /** the project a screen belongs to, by name */ project: '', /** and by key, where the address doesn't say */ projectKey: '', /** the screen found nothing (titled "Not found") */ missing: false, /** which of its views a screen shows, where the address may ask for another */ view: /** @type {string|null} */ (null) });
 
 const router = createRouter(routes, {
   onChange: (loc) => {
-    if (loc.path !== nav.path && !loc.corrected) Object.assign(page, { title: '', project: '', projectKey: '', missing: false });
+    if (loc.path !== nav.path && !loc.corrected) Object.assign(page, { title: '', project: '', projectKey: '', missing: false, view: null });
     Object.assign(nav, loc);
   },
   guard: (href) => leaveGuard?.(href) ?? true,

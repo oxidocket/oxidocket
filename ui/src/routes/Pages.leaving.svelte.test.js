@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// @vitest-environment jsdom
+// Every way out of the editor: nobody loses text, and nobody is left guessing.
+// Each case writes into the title and the text and leaves at once, before the
+// editor has handed its last words over.
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { modelModals } from '../components/__fixtures__/modal.js';
+import { fakeLayout } from '../editor/testing.js';
+import { writeText } from '../pages/__fixtures__/writing.js';
+
+const listeners = new Set();
+vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }));
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
+
+const { api, ApiError } = await import('../lib/api.js');
+const { setDraftOwner } = await import('../lib/drafts.js');
+const { crumbsFor } = await import('../shell/crumbs.js');
+const { confirmState, answerConfirm } = await import('../state/confirm.svelte.js');
+const { instance } = await import('../state/instance.svelte.js');
+const { nav, navigate, page: shellPage } = await import('../state/nav.svelte.js');
+const { session } = await import('../state/session.svelte.js');
+const { default: Pages } = await import('./Pages.svelte');
+
+const grace = { id: 'g', username: 'grace', display_name: 'Grace Hopper' };
+const gone = (type = 'not_found') => { throw new ApiError(404, { type, status: 404, detail: 'not found' }); };
+let project;
+let other;
+let page;
+let answer;
+let component;
+let n = 0;
+
+beforeAll(() => {
+  modelModals();
+  globalThis.scrollTo = vi.fn();
+});
+beforeEach(() => {
+  fakeLayout();
+  sessionStorage.clear();
+  localStorage.clear();
+  setDraftOwner('me');
+  session.status = 'authed';
+  session.user = { id: 'me', username: 'me', display_name: 'Me' };
+  Object.assign(shellPage, { title: '', project: '', projectKey: '', missing: false });
+  const base = { description: '', visibility: 'private', is_archived: false, my_role: 'member', tickets_enabled: false, pages_enabled: true };
+  project = { ...base, id: 'p1', key: `L${++n}`, name: 'Handbook' };
+  other = { ...base, id: 'p2', key: `M${n}`, name: 'Library' };
+  page = { id: 'x', short_id: 'x2345678', slug: 'install', version: 1, title: 'Install', body: 'Old text', path: `/projects/${project.key}/pages/install-x2345678`, project: { id: 'p1', key: project.key }, ancestors: [], updated_by: grace, updated_at: '2026-01-01T00:00:00Z', deleted_at: null };
+  answer = () => page;
+  api.list.mockImplementation(async () => [{ ...project }]);
+  api.get.mockImplementation(async (path) => {
+    if (path.startsWith('/pages/')) return structuredClone(answer());
+    const key = /^\/projects\/(\w+)$/.exec(path)?.[1];
+    if (key) return { ...(key === other.key ? other : project) };
+    return [];
+  });
+});
+afterEach(() => {
+  leave();
+  instance.maintenance = null;
+  session.expired = false;
+  vi.clearAllMocks();
+});
+function leave() {
+  if (component) unmount(component);
+  component = null;
+  document.body.innerHTML = '';
+}
+function open(path, params, query) {
+  history.replaceState(null, '', path + '?' + new URLSearchParams(query));
+  Object.assign(nav, { route: { name: 'page' }, path, params, query, corrected: false });
+  component = mount(Pages, { target: document.body, props: { params, query } });
+}
+const edit = () => open(page.path, { key: project.key, path: 'install-x2345678' }, { view: 'edit' });
+const writeNew = () => open(`/projects/${project.key}/pages`, { key: project.key }, { view: 'new' });
+const emit = (kind, data = {}) => [...listeners].forEach((f) => f({ kind, data: { page_id: 'x', actor_id: 'g', ...data } }));
+const text = () => (flushSync(), document.body.textContent.replace(/\s+/g, ' '));
+const shows = (t) => vi.waitFor(() => expect(text()).toContain(t), { timeout: 4000 });
+const button = (name) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === name);
+const field = () => document.querySelector('textarea.title');
+async function write() {
+  await vi.waitFor(() => (flushSync(), expect(field()).not.toBeNull()), { timeout: 4000 });
+  field().value = 'My title';
+  field().dispatchEvent(new Event('input', { bubbles: true }));
+  await writeText(' my last words');
+}
+
+/** [what happens, how, what the screen says about it] */
+const LOST = [
+  ['you become a viewer', () => ((project.my_role = 'viewer'), emit('member.updated')), 'You can only read this page now'],
+  ['the project is archived', () => ((project.is_archived = true), emit('project.updated')), 'The project is archived'],
+  ['the page moves to a project you can only read', () => ((other.my_role = 'viewer'), (page = { ...page, project: { id: 'p2', key: other.key }, path: `/projects/${other.key}/pages/install-x2345678` }), emit('page.moved')), 'You can only read this page now'],
+  ['the page moves where you cannot follow', () => ((answer = gone), emit('page.moved')), 'You can’t see this page any more'],
+  ['the page goes to the trash', () => ((page = { ...page, deleted_at: '2026-01-02T00:00:00Z' }), emit('page.deleted')), 'The page is in the trash'],
+  ['the page is deleted for good', () => ((answer = gone), emit('page.deleted')), 'deleted this page'],
+  ['your access ends', () => ((answer = gone), emit('revoked')), 'You can’t see this page any more'],
+  ['pages are switched off', () => ((project.pages_enabled = false), (answer = () => gone('pages_disabled')), emit('project.updated')), 'Pages are off'],
+];
+describe.each(LOST)('when %s', (_, happens, says) => {
+  it('says so, and lets you read and copy what you wrote', async () => {
+    const copied = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: copied } });
+    edit();
+    await write();
+    happens();
+    await shows('What you wrote is kept in this tab');
+    expect(text()).toContain(says);
+    expect(field()).toBeNull();
+    expect(text()).toContain('My title');
+    expect(text()).toContain('my last words');
+    button('Copy').click();
+    await vi.waitFor(() => expect(copied).toHaveBeenCalled());
+    expect(copied.mock.calls[0][0]).toMatch(/^My title\n\n(?=[^]*Old text)[^]*my last words/);
+    // The tab and the breadcrumb no longer say that you are editing.
+    expect(crumbsFor(nav, shellPage).at(-1).label).not.toBe('Edit');
+    vi.unstubAllGlobals();
+  });
+});
+it('still has it after a reload of a page that is gone', async () => {
+  edit();
+  await write();
+  answer = gone;
+  emit('revoked');
+  await shows('What you wrote is kept in this tab');
+  leave();
+  edit();
+  await shows('This page isn’t here');
+  expect(text()).toContain('my last words');
+});
+it('lets go of it when you say so', async () => {
+  edit();
+  await write();
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await shows('What you wrote is kept in this tab');
+  button('Discard').click();
+  expect(confirmState.request.title).toMatch(/Discard/);
+  answerConfirm(false);
+  await Promise.resolve();
+  expect(text()).toContain('my last words');
+  button('Discard').click();
+  answerConfirm(true);
+  await vi.waitFor(() => expect(text()).not.toContain('my last words'));
+  leave();
+  edit();
+  await shows('Old text');
+  expect(text()).not.toContain('kept in this tab');
+});
+it('goes on writing when you may again', async () => {
+  edit();
+  await write();
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await shows('What you wrote is kept in this tab');
+  project.my_role = 'member';
+  emit('member.updated');
+  await shows('Restored your unsaved draft.');
+  expect(field().value).toBe('My title');
+});
+it('does the same for a page that is not created yet', async () => {
+  writeNew();
+  await write();
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await shows('What you wrote is kept in this tab');
+  expect(text()).toContain('my last words');
+  expect(crumbsFor(nav, shellPage).at(-1).label).toBe('Pages');
+});
+
+describe('the editor stays, with your text and the caret in it', () => {
+  it('while the page moves to another project you write in', async () => {
+    edit();
+    await write();
+    const was = field();
+    page = { ...page, project: { id: 'p2', key: other.key }, path: `/projects/${other.key}/pages/install-x2345678` };
+    emit('page.moved');
+    await vi.waitFor(() => (flushSync(), expect(shellPage.projectKey).toBe(other.key)));
+    expect(field()).toBe(was);
+    expect(text()).toContain('my last words');
+  });
+  it('while writes are paused', async () => {
+    edit();
+    await write();
+    instance.maintenance = { enabled: true };
+    flushSync();
+    expect(field().value).toBe('My title');
+    expect(button('Save').disabled).toBe(true);
+    expect(text()).toContain('my last words');
+  });
+  it('when the session ends, and it can be saved after signing on again', async () => {
+    edit();
+    await write();
+    api.patch.mockRejectedValueOnce(new ApiError(401, { type: 'unauthorized', status: 401, detail: 'session ended' }));
+    button('Save').click();
+    session.expired = true;
+    await vi.waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => (flushSync(), expect(button('Save').disabled).toBe(false)));
+    expect(text()).toContain('my last words');
+    session.expired = false;
+    api.patch.mockImplementation(async (_, body) => ({ ...page, ...body, version: 2 }));
+    button('Save').click();
+    await vi.waitFor(() => expect(api.patch).toHaveBeenCalledTimes(2));
+    expect(api.patch.mock.lastCall[1]).toMatchObject({ version: 1, title: 'My title', body: expect.stringContaining('my last words') });
+  });
+  it('when the project cannot be asked about for a moment', async () => {
+    edit();
+    await write();
+    const was = field();
+    const get = api.get.getMockImplementation();
+    api.get.mockImplementation(async (path) => { if (path.startsWith('/projects/')) throw new ApiError(502, { status: 502 }); return get(path); });
+    emit('resync');
+    await new Promise((done) => setTimeout(done, 20));
+    flushSync();
+    expect(field()).toBe(was);
+  });
+});
+
+it('asks before you leave, also about words the editor has not handed over yet', async () => {
+  edit();
+  await vi.waitFor(() => (flushSync(), expect(field()).not.toBeNull()));
+  await writeText(' my last words');
+  navigate('/projects');
+  expect(confirmState.request?.title).toBe('Leave without saving?');
+  answerConfirm(false);
+  const closing = new Event('beforeunload', { cancelable: true });
+  dispatchEvent(closing);
+  expect(closing.defaultPrevented).toBe(true);
+});
+it('says when the page on the screen may be out of date', async () => {
+  open(page.path, { key: project.key, path: 'install-x2345678' }, {});
+  await shows('Old text');
+  answer = () => { throw new ApiError(403, { status: 403, detail: 'no' }); };
+  emit('resync');
+  await shows('This page may be out of date');
+  answer = () => ({ ...page, version: 2, body: 'New text' });
+  button('Try now').click();
+  await shows('New text');
+  expect(text()).not.toContain('may be out of date');
+});
+it('keeps everything when the tab reloads or the browser closes it', async () => {
+  edit();
+  await write();
+  dispatchEvent(new Event('pagehide'));
+  // Nothing runs after this: what is stored now is what is left.
+  const stored = Object.values({ ...sessionStorage }).join('\n');
+  expect(stored).toContain('my last words');
+  expect(stored).toContain('My title');
+});
