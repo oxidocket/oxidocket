@@ -70,7 +70,7 @@ function scenario() {
 /**
  * Route table. `body`/`response` name schemas for the generated OpenAPI doc.
  * @type {Array<{ method: string, path: string, tag: string, op: string, summary: string, public?: boolean,
- *   body?: string, response?: string, status?: number, query?: string[], etag?: (result: any) => string,
+ *   body?: string, binary?: boolean, response?: string, status?: number, query?: string[], etag?: (result: any) => string,
  *   handler: (ctx: any) => any }>}
  */
 const routes = [
@@ -253,6 +253,50 @@ const routes = [
     },
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
+  // ---- attachments: who refers to a file is not simulated, so everyone signed on can read all of them
+  {
+    method: 'POST', path: '/projects/{key}/attachments', tag: 'attachments', op: 'uploadAttachment', summary: 'Upload a file. The body is the file; its name is in Content-Disposition or ?name=.', response: 'Attachment', status: 201, query: ['name'], binary: true,
+    handler: async ({ db, user, params, query, headers, body }) => {
+      const project = findProject(db, params.key);
+      const sent = new Headers(headers).get('content-disposition') ?? '';
+      const encoded = /filename\*=UTF-8''([^;]+)/i.exec(sent)?.[1];
+      const name = query.name ?? (encoded ? decodeURIComponent(encoded) : /filename="?([^";]+)/i.exec(sent)?.[1]);
+      if (!name) throw invalid({ name: ['is required, in Content-Disposition or as ?name='] });
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      if (!bytes.length) throw invalid({ file: ['is empty'] });
+      const usage = attachmentUsage(db, project);
+      if (bytes.length > usage.max_file_bytes) throw new Problem(413, 'Payload Too Large', `the file is larger than the limit of ${db.settings.max_attachment_mib} MiB`, undefined, { type: 'payload_too_large' });
+      if (usage.bytes + bytes.length > usage.max_bytes) throw new Problem(409, 'Conflict', 'The project has no room for this file.', undefined, { type: 'attachment_quota_exceeded' });
+      const media_type = mediaType(bytes);
+      const file = {
+        id: id(), project_id: project.id, name, media_type, size_bytes: bytes.length,
+        sha256: [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''),
+        inline: media_type.startsWith('image/'), uploaded_by: userRef(user), created_at: new Date().toISOString(),
+      };
+      file.content_url = `${BASE}/attachments/${file.id}/content`;
+      db.attachments.push(file);
+      contents.set(file.id, bytes);
+      return file;
+    },
+  },
+  { method: 'GET', path: '/projects/{key}/attachments/usage', tag: 'attachments', op: 'getAttachmentUsage', summary: "The space a project's attachments take, and the limits.", response: 'AttachmentUsage', handler: ({ db, params }) => attachmentUsage(db, findProject(db, params.key)) },
+  { method: 'GET', path: '/attachments/{id}', tag: 'attachments', op: 'getAttachment', summary: 'An attachment without its content.', response: 'Attachment', handler: ({ db, params }) => findAttachment(db, params.id) },
+  {
+    method: 'GET', path: '/attachments/{id}/content', tag: 'attachments', op: 'getAttachmentContent', summary: 'The content of an attachment. The mock keeps it until the page is reloaded.',
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      if (!contents.has(file.id)) throw notFound();
+      return new Response(contents.get(file.id), { headers: { 'content-type': file.media_type, etag: `"${file.sha256}"` } });
+    },
+  },
+  {
+    method: 'DELETE', path: '/attachments/{id}', tag: 'attachments', op: 'deleteAttachment', summary: 'Delete an attachment.', status: 204,
+    handler: ({ db, params }) => {
+      const file = findAttachment(db, params.id);
+      db.attachments.splice(db.attachments.indexOf(file), 1);
+      contents.delete(file.id);
+    },
+  },
   // ---- admin: the settings, and what a maximum token lifetime affects
   { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
   {
@@ -270,6 +314,9 @@ const routes = [
       if (max !== null && (before === null || max < before) && !action) throw invalid({ existing_tokens: ['is required when the maximum gets shorter'] });
       if (action && max === null) throw invalid({ existing_tokens: ['needs a maximum'] });
       if (action?.action === 'grace' && !(action.days >= 1 && action.days <= 365)) throw invalid({ 'existing_tokens.days': ['must be between 1 and 365'] });
+      for (const [key, most] of [['max_attachment_mib', 1024], ['max_project_attachments_mib', 1024 * 1024]]) {
+        if (key in patch && !(Number.isInteger(patch[key]) && patch[key] >= 1 && patch[key] <= most)) throw invalid({ [key]: [`must be between 1 and ${most}`] });
+      }
       const changed = Object.keys(patch).filter((k) => JSON.stringify(patch[k]) !== JSON.stringify(settings[k]));
       if (changed.length) {
         Object.assign(settings, patch, { version: settings.version + 1, updated_at: new Date().toISOString(), updated_by: userRef(user) });
@@ -373,6 +420,28 @@ function findProject(db, key) {
   return p;
 }
 
+/** The bytes of the attachments. Only here: they would not fit in localStorage. */
+const contents = new Map();
+function findAttachment(db, key) {
+  const file = db.attachments.find((a) => a.id === key);
+  if (!file) throw notFound();
+  return file;
+}
+function attachmentUsage(db, project) {
+  const files = db.attachments.filter((a) => a.project_id === project.id);
+  return { files: files.length, bytes: files.reduce((sum, a) => sum + a.size_bytes, 0), max_bytes: db.settings.max_project_attachments_mib * 2 ** 20, max_file_bytes: db.settings.max_attachment_mib * 2 ** 20 };
+}
+/** As the server: from the content, never from the name. */
+function mediaType(bytes) {
+  const head = String.fromCharCode(...bytes.slice(0, 12));
+  if (head.startsWith('\x89PNG')) return 'image/png';
+  if (head.startsWith('\xFF\xD8\xFF')) return 'image/jpeg';
+  if (head.startsWith('GIF8')) return 'image/gif';
+  if (/^RIFF.{4}WEBP/s.test(head)) return 'image/webp';
+  if (head.startsWith('%PDF-')) return 'application/pdf';
+  return bytes.includes(0) ? 'application/octet-stream' : 'text/plain';
+}
+
 function openapi(base, fallback = false) {
   const paths = { ...(base?.paths ?? {}) };
   const schemaFor = (name) => (name.endsWith('[]') ? { type: 'array', items: ref(name.slice(0, -2)) } : ref(name));
@@ -387,6 +456,7 @@ function openapi(base, fallback = false) {
       summary: r.summary,
       operationId: r.op,
       ...(params.length ? { parameters: params } : {}),
+      ...(r.binary ? { requestBody: { required: true, content: { 'application/octet-stream': {} } } } : {}),
       ...(r.body ? { requestBody: { required: true, content: { 'application/json': { schema: schemaFor(r.body) } } } } : {}),
       responses: {
         [r.status ?? 200]: r.response ? { description: reasonPhrase(r.status ?? 200), content: { 'application/json': { schema: schemaFor(r.response) } } } : { description: reasonPhrase(r.status ?? 200) },
@@ -494,13 +564,14 @@ export async function installMock({ fallback = false } = {}) {
     const params = Object.fromEntries(hit.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
     let body;
     try {
-      body = init.body ? JSON.parse(init.body) : undefined;
+      body = init.body && !hit.r.binary ? JSON.parse(init.body) : init.body;
     } catch {
       return json(400, { title: 'Bad Request', status: 400, detail: 'The request body is not valid JSON.' });
     }
     try {
-      const result = hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), headers: init.headers ?? {}, mode, fallback });
+      const result = await hit.r.handler({ db, user, params, body: body ?? {}, query: Object.fromEntries(url.searchParams), headers: init.headers ?? {}, mode, fallback });
       save(mode, db);
+      if (result instanceof Response) return result;
       return json(hit.r.status ?? 200, result, hit.r.etag ? { etag: hit.r.etag(result) } : {});
     } catch (e) {
       save(mode, db);

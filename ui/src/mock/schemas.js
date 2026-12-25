@@ -54,6 +54,11 @@ export const schemas = {
   TokenPolicyPreview: obj({ max_lifetime_days: { type: 'integer' }, tokens: { type: 'integer' }, owners: { type: 'integer' } }),
   CreatedApiToken: { allOf: [ref('ApiToken'), obj({ token: { ...str, description: 'Plaintext token. Shown once.' } })] },
   Session: obj({ id: str, created_at: time, last_seen_at: time, expires_at: time, user_agent: nullable(str), ip: nullable(str), current: { type: 'boolean' } }),
+  Attachment: obj({
+    id: uuid, project_id: uuid, name: str, media_type: { ...str, description: 'Found from the content.' }, size_bytes: { type: 'integer' }, sha256: str,
+    inline: { type: 'boolean', description: 'An image that browsers may show.' }, content_url: str, uploaded_by: { oneOf: [ref('UserRef'), { type: 'null' }] }, created_at: time,
+  }),
+  AttachmentUsage: obj({ files: { type: 'integer' }, bytes: { type: 'integer' }, max_bytes: { type: 'integer' }, max_file_bytes: { type: 'integer' } }),
   Project: obj({
     id: uuid,
     key: { ...str, example: 'OXI' },

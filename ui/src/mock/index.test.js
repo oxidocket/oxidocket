@@ -23,6 +23,23 @@ afterAll(() => {
 });
 
 describe('the mock API', () => {
+  it('keeps attachments, with a type from their content and within the limits', async () => {
+    const upload = (bytes, headers = {}) => window.fetch('/api/v1/projects/OXI/attachments', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket', ...headers }, body: bytes });
+    const named = { 'Content-Disposition': "attachment; filename*=UTF-8''%C3%A9.html" };
+    const res = await upload(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 0xff]), named);
+    expect(res.status).toBe(201);
+    const file = await res.json();
+    expect(file).toMatchObject({ name: 'é.html', media_type: 'image/png', inline: true, size_bytes: 6 });
+    const content = await window.fetch(file.content_url);
+    expect([content.headers.get('content-type'), (await content.arrayBuffer()).byteLength]).toEqual(['image/png', 6]);
+    expect((await call('GET', '/projects/OXI/attachments/usage')).body).toEqual({ files: 1, bytes: 6, max_bytes: 5 * 2 ** 30, max_file_bytes: 25 * 2 ** 20 });
+    expect((await upload(new Uint8Array([1]))).status).toBe(422);
+    window.oxidocketMock.saveSettings({ max_attachment_mib: 1 });
+    expect((await upload(new Uint8Array(2 ** 20 + 1), named)).status).toBe(413);
+    expect((await window.fetch(`/api/v1/attachments/${file.id}`, { method: 'DELETE', headers: { 'X-Requested-With': 'oxidocket' } })).status).toBe(204);
+    expect((await call('GET', `/attachments/${file.id}`)).status).toBe(404);
+  });
+
   it('leaves the expiry of a token alone when a change does not mention it', async () => {
     const token = (await call('GET', '/me/tokens')).body.find((t) => t.expires_at && Date.parse(t.expires_at) > Date.now());
     const kept = await call('PATCH', `/me/tokens/${token.id}`, {});
