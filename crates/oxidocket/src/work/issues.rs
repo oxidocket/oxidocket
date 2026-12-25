@@ -15,7 +15,7 @@ use super::{
     statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
-    audit,
+    attachments, audit,
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -529,6 +529,7 @@ pub(super) struct IssueRecord {
 pub(super) async fn insert_record(
     conn: &mut PgConnection,
     key: &SecretKey,
+    by: attachments::By,
     r: &IssueRecord,
 ) -> ApiResult<()> {
     let (mut summary, mut description) = (r.summary.clone(), r.description.clone());
@@ -581,6 +582,8 @@ pub(super) async fn insert_record(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    let owner = attachments::Owner::Issue(r.id);
+    attachments::sync_refs(conn, r.project_id, owner, by, &[&r.description]).await?;
     Ok(())
 }
 
@@ -718,6 +721,7 @@ pub async fn create(
     insert_record(
         conn,
         key,
+        attachments::By::User(actor),
         &IssueRecord {
             id,
             project_id,
@@ -1146,6 +1150,13 @@ pub async fn apply(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    if description.is_some() {
+        let (owner, by) = (
+            attachments::Owner::Issue(issue_id),
+            attachments::By::User(actor),
+        );
+        attachments::sync_refs(conn, before.project_id, owner, by, &[&v.description]).await?;
+    }
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
     }

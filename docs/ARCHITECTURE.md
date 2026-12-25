@@ -67,6 +67,8 @@ crates/oxidocket/
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
+    attachments/         files in a project: upload, references, access, cleanup (see Attachments)
+    chunks.rs            sealed 1 MiB chunks of large content (archives, attachments)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
@@ -132,7 +134,9 @@ docs/                    this file, API and admin guides
   order: the settings row; people (the active administrators by id, if it needs
   them, and then the person it changes); that person's sessions; `api_tokens`
   rows (by id). A new row that refers to a token locks it too, so insert several
-  in the order of the token ids.
+  in the order of the token ids. Attachments come last: after the row whose
+  text refers to them and its `pi` values, by id, and then the
+  `attachment_usage` row of the project, which a trigger locks.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
@@ -192,6 +196,29 @@ through `crate::pi`.
   1. Classify it `Tokenised` (or `Redacted`/`Rejected`) in `src/pii.rs`.
   2. Add the `pi_owned_delete` trigger to its owner table (migration 0902).
   3. Give its search an owner in `pi::search`.
+
+**Attachments** (`crate::attachments`) are files in a project. Issue
+descriptions and comments refer to them by path
+(`/api/v1/attachments/<id>/content`).
+- Whatever writes such a text calls `attachments::sync_refs` in the same
+  transaction, with the text as written. The recorded references decide who can
+  read a file, and keep it from the cleanup.
+- Whoever can read something live that refers to a file can read the file.
+  While nothing refers to it, only its uploader can. Every other answer is the
+  same 404. The `live_ref!` macro is the one place that says what "live" is.
+- A reference counts only if the file is in the same project and its writer
+  uploaded it, or if something live refers to it already. So knowing an id
+  gives no access and keeps nothing.
+- A new kind of owner needs a variant of `attachments::Owner`, a branch in
+  `live_ref!`, the `attachment_refs_owned_delete` trigger on its table
+  (migration 0903) and calls to `sync_refs`.
+- Uploads and downloads hold one chunk in memory, and neither a transaction nor
+  a connection while the client sends or receives. An upload reserves its space
+  in the project first, so the quota holds for parallel uploads.
+- The type comes from the first bytes, never from the name or a header. The
+  server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
+  are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
+- File names are personal data: sealed, and never logged or audited.
 
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with

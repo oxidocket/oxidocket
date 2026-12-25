@@ -8,6 +8,7 @@ pub mod admin;
 pub mod agile;
 pub mod api;
 pub mod app;
+pub mod attachments;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;

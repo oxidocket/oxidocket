@@ -148,6 +148,9 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                     if let Err(e) = pruned.await {
                         tracing::warn!(error = %e, "invitation and job cleanup failed");
                     }
+                    if let Err(e) = crate::attachments::housekeeping(&mut tx).await {
+                        tracing::warn!(error = %e, "attachment cleanup failed");
+                    }
                     let warned = async {
                         let mut savepoint = tx.begin().await?;
                         crate::token_warnings::queue_due(&state, &mut savepoint).await?;

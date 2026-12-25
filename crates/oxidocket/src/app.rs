@@ -39,6 +39,10 @@ pub fn job_registry() -> JobRegistry {
         .register(crate::token_warnings::JOB, crate::token_warnings::run_job)
         .limit(&[crate::invitations::JOB], 1)
         .limit(&[crate::token_warnings::JOB], 1);
+    reg.register(
+        crate::attachments::CLEANUP_JOB,
+        crate::attachments::run_cleanup_job,
+    );
     reg.register(crate::notifications::JOB, crate::notifications::run_job);
     reg
 }
@@ -130,17 +134,19 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     ))
 }
 
-/// Requests get 60 seconds; archive uploads, which stream large bodies,
-/// get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+/// Requests get 60 seconds; archive and attachment uploads, which stream
+/// large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
 async fn request_timeout(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let limit = if api::portability::is_upload(req.method(), req.uri().path()) {
-        crate::portability::upload_timeout()
-    } else {
-        Duration::from_secs(60)
-    };
+    let (method, path) = (req.method(), req.uri().path());
+    let limit =
+        if api::portability::is_upload(method, path) || api::attachments::is_upload(method, path) {
+            crate::portability::upload_timeout()
+        } else {
+            Duration::from_secs(60)
+        };
     tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| {

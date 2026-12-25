@@ -42,6 +42,11 @@ pub enum ApiError {
     /// out) before using anything but the change step.
     #[error("you must change your password before continuing")]
     PasswordChangeRequired,
+    /// A body over the limit.
+    #[error("{0}")]
+    TooLarge(String),
+    #[error("the resource has no such bytes")]
+    RangeNotSatisfiable,
     #[error("too many requests")]
     RateLimited,
     /// The server is temporarily out of capacity (e.g. DB pool exhausted).
@@ -79,6 +84,8 @@ impl ApiError {
             }
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -96,6 +103,8 @@ impl ApiError {
             Self::PasswordChangeRequired => "password_change_required",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_failed",
+            Self::TooLarge(_) => "payload_too_large",
+            Self::RangeNotSatisfiable => "range_not_satisfiable",
             Self::RateLimited => "rate_limited",
             Self::Overloaded => "overloaded",
             Self::Internal(_) => "internal",

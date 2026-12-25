@@ -341,26 +341,10 @@ impl IntoResponse for UploadError {
     fn into_response(self) -> Response {
         match self {
             Self::Api(e) => e.into_response(),
-            Self::TooLarge(limit) => {
-                let mut res = (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(Problem {
-                        kind: "payload_too_large".into(),
-                        title: "Payload Too Large".into(),
-                        status: 413,
-                        detail: Some(format!(
-                            "the upload is larger than the {limit}-byte limit for this kind of import"
-                        )),
-                        errors: None,
-                    }),
-                )
-                    .into_response();
-                res.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/problem+json"),
-                );
-                res
-            }
+            Self::TooLarge(limit) => ApiError::TooLarge(format!(
+                "the upload is larger than the {limit}-byte limit for this kind of import"
+            ))
+            .into_response(),
         }
     }
 }

@@ -11,9 +11,11 @@
 
 pub mod admin;
 pub mod agile;
+pub mod attachments;
 pub mod auth;
 pub mod body;
 pub mod comments;
+pub mod conditional;
 pub mod events;
 pub mod issue_types;
 pub mod issues;
@@ -83,6 +85,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(jobs::router())
         .merge(admin::router())
         .merge(agile::router())
+        .merge(attachments::router())
         .merge(auth::router())
         .merge(comments::router())
         .merge(events::router())

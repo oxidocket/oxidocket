@@ -704,8 +704,8 @@ and take effect on every pod within seconds, without a redeploy: instance
 name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
-lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime) and
-maintenance mode. `GET /instance` is public and gives the sign-on
+lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), the
+[attachment limits](#attachments) and maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
 settings override environment variables when set, and fall back to them when
@@ -752,6 +752,35 @@ password, master admin API key, stuck or failed jobs, migrations, maintenance
 mode, signup policy, email)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
+
+### Attachments
+
+People can attach files to issues and comments. Two instance settings limit
+them:
+
+| Setting | Default | Range | Limits |
+|---------|---------|-------|--------|
+| `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
+
+A lower limit deletes nothing: it only refuses new files. Each person can send
+4 files at a time.
+
+- **Storage.** The files are encrypted with
+  [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
+  and its backups grow with them, and encrypted content does not compress. An
+  [application export](#2-application-export-portability) does not contain them
+  yet.
+- **Cleanup.** A file that no text has referred to for 30 days is deleted. A
+  job (`attachments.cleanup`) looks for them every hour. Uploads that never
+  finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
+- **Ingress.** Your proxy must accept bodies as large as the largest file, and
+  should pass them on without buffering. The ingress-nginx annotations are in
+  [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least
+  `max_attachment_mib`.
+- **Scanning.** OxiDocket does not scan files for malware. It finds the type of
+  a file from its content and lets browsers show only images; anything else is
+  a download.
 
 ### Maximum API token lifetime
 

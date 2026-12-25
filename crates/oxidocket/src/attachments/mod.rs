@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Attachments: files in a project that issue descriptions and comments show
+//! or link to by path (`/api/v1/attachments/<id>/content`).
+//!
+//! * **Storage** ([`store`]): sealed chunks in Postgres. Uploads and downloads
+//!   hold one chunk in memory and no database connection while the client
+//!   sends or receives. An upload reserves its space first, so the project's
+//!   quota holds for parallel uploads.
+//! * **References** ([`sync_refs`]): every save of a text records which
+//!   attachments of the same project it refers to.
+//! * **Access** ([`store::readable`]): who can read something live that refers
+//!   to an attachment can read it. Until something does, only its uploader can.
+//! * **Cleanup** ([`run_cleanup_job`]): a job deletes files that nothing has
+//!   referred to for 30 days. Housekeeping removes uploads that never finished.
+//!
+//! The server never decodes or unpacks a file. The [`media`] type comes from
+//! its first bytes, the [`name`] is personal data and sealed.
+
+pub mod media;
+pub mod name;
+pub mod store;
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+use crate::{
+    coord::jobs::{self, Job},
+    state::AppState,
+};
+
+pub const CLEANUP_JOB: &str = "attachments.cleanup";
+
+/// The path of an attachment, before its id.
+const PATH: &str = "/api/v1/attachments/";
+
+/// A row whose text can refer to attachments. A new kind needs:
+/// 1. a branch in [`live_ref!`], which says when it can be read;
+/// 2. the `attachment_refs_owned_delete` trigger on its table (migration 0903);
+/// 3. a call to [`sync_refs`] wherever its text is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Issue(Uuid),
+    Comment(Uuid),
+}
+
+impl Owner {
+    fn parts(self) -> (&'static str, Uuid) {
+        match self {
+            Self::Issue(id) => ("issues", id),
+            Self::Comment(id) => ("comments", id),
+        }
+    }
+}
+
+/// SQL: something live refers to attachment `a`, and everyone who can see the
+/// project of `a` can read it. The one place that knows what owners are.
+macro_rules! live_ref {
+    () => {
+        "EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id AND CASE r.owner_table
+            WHEN 'issues' THEN EXISTS (
+                SELECT 1 FROM issues i WHERE i.id = r.owner_id AND i.project_id = a.project_id)
+            WHEN 'comments' THEN EXISTS (
+                SELECT 1 FROM comments c JOIN issues i ON i.id = c.issue_id
+                 WHERE c.id = r.owner_id AND i.project_id = a.project_id)
+            ELSE false END)"
+    };
+}
+pub(crate) use live_ref;
+
+/// Who writes a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    User(Uuid),
+    /// An import, which writes new rows only and brings the files itself.
+    Import,
+}
+
+/// Whether `text` may refer to an attachment: a cheap first look.
+pub fn mentioned(text: &str) -> bool {
+    text.contains(PATH)
+}
+
+/// The attachments `texts` refer to.
+fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
+    texts
+        .iter()
+        .flat_map(|text| text.split(PATH).skip(1))
+        .filter_map(|after| {
+            let (id, rest) = after.split_at_checked(36)?;
+            let ends = !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
+            Uuid::try_parse(id).ok().filter(|_| ends)
+        })
+        .collect()
+}
+
+/// Record which attachments the `texts` of `owner` refer to now, replacing
+/// what was recorded. Call it in the transaction that writes the texts, after
+/// the owner's row is written or locked, with the texts as people wrote them.
+///
+/// A new reference counts only for an attachment of the same project that the
+/// writer uploaded or that something live already refers to. So writing down
+/// the id of someone's unused upload neither gives access to it nor keeps it.
+pub async fn sync_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    owner: Owner,
+    by: By,
+    texts: &[&str],
+) -> sqlx::Result<()> {
+    let wanted: Vec<Uuid> = referenced(texts).into_iter().collect();
+    if wanted.is_empty() && by == By::Import {
+        return Ok(());
+    }
+    let (table, id) = owner.parts();
+    sqlx::query(
+        "DELETE FROM attachment_refs
+          WHERE owner_table = $1 AND owner_id = $2 AND attachment_id <> ALL($3)",
+    )
+    .bind(table)
+    .bind(id)
+    .bind(&wanted)
+    .execute(&mut *conn)
+    .await?;
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    // Locked in the order of their ids, against a deletion in progress.
+    let new: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT a.id FROM attachments a
+          WHERE a.id = ANY($1) AND a.project_id = $2 AND a.state = 'ready'
+            AND ($3 OR a.uploaded_by = $4 OR ",
+        live_ref!(),
+        ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
+                              AND own.owner_table = $5 AND own.owner_id = $6)
+          ORDER BY a.id FOR KEY SHARE OF a"
+    ))
+    .bind(&wanted)
+    .bind(project_id)
+    .bind(by == By::Import)
+    .bind(match by {
+        By::User(user) => Some(user),
+        By::Import => None,
+    })
+    .bind(table)
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if new.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE attachments SET unused_since = NULL WHERE id IN (
+             SELECT id FROM attachments WHERE id = ANY($1) AND unused_since IS NOT NULL
+              ORDER BY id FOR NO KEY UPDATE)",
+    )
+    .bind(&new)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO attachment_refs (attachment_id, owner_table, owner_id)
+         SELECT id, $2, $3 FROM unnest($1::uuid[]) AS u(id) ON CONFLICT DO NOTHING",
+    )
+    .bind(&new)
+    .bind(table)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Housekeeping, each minute on one pod: remove uploads that never finished,
+/// and queue the cleanup job once an hour.
+pub async fn housekeeping(conn: &mut PgConnection) -> sqlx::Result<()> {
+    let mut savepoint = conn.begin().await?;
+    store::remove_abandoned(&mut savepoint).await?;
+    jobs::prune(&mut *savepoint, CLEANUP_JOB, &["succeeded", "failed"]).await?;
+    let due: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1
+                               AND (status IN ('queued', 'running')
+                                    OR created_at > now() - interval '1 hour'))",
+    )
+    .bind(CLEANUP_JOB)
+    .fetch_one(&mut *savepoint)
+    .await?;
+    if due {
+        jobs::enqueue(&mut *savepoint, CLEANUP_JOB, json!({}), None).await?;
+    }
+    savepoint.commit().await
+}
+
+/// Job handler: delete the files that nothing has referred to for 30 days.
+pub async fn run_cleanup_job(state: AppState, job: Job) -> anyhow::Result<Value> {
+    store::mark_unused(&state.db).await?;
+    let mut deleted = 0;
+    loop {
+        let batch = store::expired(&state.db).await?;
+        if batch.is_empty() || state.shutdown.is_triggered() {
+            return Ok(json!({ "deleted": deleted }));
+        }
+        for id in batch {
+            deleted += store::remove_expired(&state.db, id).await?;
+        }
+        jobs::set_progress(&state.db, job.id, 0.5).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_are_exact_paths_with_an_id() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let found = |text: &str| referenced(&[text]).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            found(&format!(
+                "![x]({PATH}{b}/content) [y]({PATH}{a}/content \"t\") {PATH}{a}"
+            )),
+            [a, b]
+        );
+        assert_eq!(
+            referenced(&[&format!("{PATH}{a}"), &format!("{PATH}{b}")]).len(),
+            2
+        );
+        for no in [
+            format!("{a}"),
+            format!("/api/v1/attachment/{a}"),
+            format!("{PATH}{a}0"),
+            format!("{PATH}{a}-1"),
+            format!("{PATH}{}", a.simple()),
+            format!("{PATH}{{{a}}}"),
+            format!("{PATH}é{a}"),
+            PATH.to_owned(),
+        ] {
+            assert_eq!(found(&no), Vec::<Uuid>::new(), "{no}");
+        }
+    }
+}
