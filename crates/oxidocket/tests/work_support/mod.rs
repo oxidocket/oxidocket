@@ -224,19 +224,28 @@ pub async fn open(
 /// Start the NOTIFY listener and wait until it relays events.
 pub async fn listen(app: &TestApp) {
     app.state.events.spawn_listener(app.db().clone());
+    caught_up(app).await;
+}
+
+/// Wait until everything published so far was relayed. Otherwise a stream that
+/// is opened now may still get what happened before.
+pub async fn caught_up(app: &TestApp) {
     let mut rx = app.state.events.subscribe();
-    let probe = Event::new("probe:0", "probe", json!({}));
+    let topic = format!("probe:{}", uuid::Uuid::now_v7());
+    let probe = Event::new(&topic, "probe", json!({}));
     for _ in 0..100 {
         app.state
             .events
             .publish(app.db(), &probe)
             .await
             .expect("publish");
-        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
-            && ev.kind == "probe"
+        let relayed = async { while rx.recv().await.is_ok_and(|ev| ev.topic != topic) {} };
+        if tokio::time::timeout(Duration::from_millis(100), relayed)
+            .await
+            .is_ok()
         {
             return;
         }
     }
-    panic!("event listener did not start");
+    panic!("the event listener does not relay");
 }
