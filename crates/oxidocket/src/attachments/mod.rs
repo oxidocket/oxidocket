@@ -11,6 +11,8 @@
 //!   attachments of the same project it refers to.
 //! * **Access** ([`store::readable`]): who can read something live that refers
 //!   to an attachment can read it. Until something does, only its uploader can.
+//!   Project administrators can list and delete what nothing refers to, but not
+//!   read it or its name ([`store::unused`]).
 //! * **Cleanup** ([`run_cleanup_job`]): a job deletes files that nothing has
 //!   referred to for 30 days. Housekeeping removes uploads that never finished.
 //!
@@ -116,6 +118,24 @@ pub async fn sync_refs(
         return Ok(());
     }
     let (table, id) = owner.parts();
+    // Before any reference is touched, the files of the old and the new ones,
+    // by id: see the lock order in docs/ARCHITECTURE.md.
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM attachments
+          WHERE (id = ANY($1) AND project_id = $2)
+             OR id IN (SELECT attachment_id FROM attachment_refs
+                        WHERE owner_table = $3 AND owner_id = $4)
+          ORDER BY id FOR KEY SHARE",
+    )
+    .bind(&wanted)
+    .bind(project_id)
+    .bind(table)
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if locked.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
         "DELETE FROM attachment_refs
           WHERE owner_table = $1 AND owner_id = $2 AND attachment_id <> ALL($3)",
@@ -125,18 +145,13 @@ pub async fn sync_refs(
     .bind(&wanted)
     .execute(&mut *conn)
     .await?;
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    // Locked in the order of their ids, against a deletion in progress.
     let new: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
-          WHERE a.id = ANY($1) AND a.project_id = $2 AND a.state = 'ready'
+          WHERE a.id = ANY($1) AND a.id = ANY($7) AND a.project_id = $2 AND a.state = 'ready'
             AND ($3 OR a.uploaded_by = $4 OR ",
         live_ref!(),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
-                              AND own.owner_table = $5 AND own.owner_id = $6)
-          ORDER BY a.id FOR KEY SHARE OF a"
+                              AND own.owner_table = $5 AND own.owner_id = $6)"
     ))
     .bind(&wanted)
     .bind(project_id)
@@ -147,6 +162,7 @@ pub async fn sync_refs(
     })
     .bind(table)
     .bind(id)
+    .bind(&locked)
     .fetch_all(&mut *conn)
     .await?;
     if new.is_empty() {

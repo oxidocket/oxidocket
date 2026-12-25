@@ -64,6 +64,13 @@ struct Row {
     uploader_avatar_url_ct: Option<Vec<u8>>,
 }
 
+/// SQL: nothing refers to attachment `a`.
+macro_rules! unreferenced {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)"
+    };
+}
+
 /// The attachment `id`, if `user` may read it: they see its project, and
 /// something live there refers to it, or nothing at all does and it is theirs.
 pub async fn readable(
@@ -79,8 +86,9 @@ pub async fn readable(
           WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
             AND (",
         live_ref!(),
-        " OR (a.uploaded_by = $2
-                 AND NOT EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)))"
+        " OR (a.uploaded_by = $2 AND ",
+        unreferenced!(),
+        "))"
     ))
     .bind(id)
     .bind(user)
@@ -129,6 +137,13 @@ pub async fn usage(db: impl PgExecutor<'_>, project_id: Uuid) -> sqlx::Result<(i
     Ok(used.unwrap_or_default())
 }
 
+/// The files of all projects.
+pub async fn total(db: impl PgExecutor<'_>) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COALESCE(sum(files), 0)::bigint FROM attachment_usage")
+        .fetch_one(db)
+        .await
+}
+
 /// An upload in progress. Its row holds the space it needs in the project.
 /// Dropped before [`finish`](Self::finish) succeeds, whatever the reason, it
 /// is removed; if the pod dies, [`remove_abandoned`] does that later.
@@ -138,8 +153,19 @@ pub struct Upload {
     finished: bool,
 }
 
-/// Start an upload of at most `size` bytes. Fails if the project would hold
-/// more than `quota`, or `user` already sends [`MAX_PARALLEL`] files.
+/// How much space files may take, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Quota {
+    /// All files of a project.
+    pub project: u64,
+    /// The files of one person in a project that nothing refers to, uploads
+    /// in progress included. So nobody can fill a project with files that its
+    /// other members do not see.
+    pub unused: u64,
+}
+
+/// Start an upload of at most `size` bytes. Fails if it would exceed a
+/// `quota`, or `user` already sends [`MAX_PARALLEL`] files.
 pub async fn begin(
     db: &PgPool,
     key: &SecretKey,
@@ -147,11 +173,11 @@ pub async fn begin(
     user: Uuid,
     name: &str,
     size: u64,
-    quota: u64,
+    quota: Quota,
 ) -> ApiResult<Upload> {
     let id = Uuid::now_v7();
     let mut tx = db.begin().await?;
-    // One at a time per person, so the count below is right.
+    // One at a time per person, so that the count and the sum below are right.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('attachments.upload:' || $1, 0))")
         .bind(user.to_string())
         .execute(&mut *tx)
@@ -176,15 +202,33 @@ pub async fn begin(
     .bind(i64::try_from(size).map_err(anyhow::Error::from)?)
     .execute(&mut *tx)
     .await?;
+    let unused: i64 = sqlx::query_scalar(concat!(
+        "SELECT COALESCE(sum(a.size_bytes), 0)::bigint FROM attachments a
+          WHERE a.project_id = $1 AND a.uploaded_by = $2 AND ",
+        unreferenced!()
+    ))
+    .bind(project_id)
+    .bind(user)
+    .fetch_one(&mut *tx)
+    .await?;
+    if unused.unsigned_abs() > quota.unused {
+        return Err(ApiError::ConflictOf(
+            "unused_quota_exceeded",
+            format!(
+                "you have too many files in this project that no text refers to (at most {} MiB); use or delete some first",
+                quota.unused >> 20
+            ),
+        ));
+    }
     // The insert added the file to the project's usage and locked that row:
     // uploads that start at the same moment see each other here.
     let (_, bytes) = usage(&mut *tx, project_id).await?;
-    if bytes.unsigned_abs() > quota {
+    if bytes.unsigned_abs() > quota.project {
         return Err(ApiError::ConflictOf(
             "attachment_quota_exceeded",
             format!(
                 "the project's attachments may take {} MiB, and this file does not fit",
-                quota >> 20
+                quota.project >> 20
             ),
         ));
     }
@@ -253,8 +297,10 @@ impl Drop for Upload {
 pub(super) async fn remove_abandoned(conn: &mut PgConnection) -> sqlx::Result<()> {
     let limit = crate::portability::upload_timeout() + Duration::from_mins(1);
     sqlx::query(
-        "DELETE FROM attachments
-          WHERE state = 'uploading' AND created_at < now() - make_interval(secs => $1)",
+        "DELETE FROM attachments WHERE id IN (
+             SELECT id FROM attachments
+              WHERE state = 'uploading' AND created_at < now() - make_interval(secs => $1)
+              ORDER BY id FOR UPDATE SKIP LOCKED)",
     )
     .bind(limit.as_secs_f64())
     .execute(conn)
@@ -281,12 +327,12 @@ pub(super) async fn mark_unused(db: &PgPool) -> sqlx::Result<()> {
 
 /// Some files that nothing has referred to for [`KEEP_UNUSED`].
 pub(super) async fn expired(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM attachments a
-          WHERE state = 'ready' AND unused_since < now() - make_interval(secs => $1)
-            AND NOT EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)
-          LIMIT 100",
-    )
+    sqlx::query_scalar(concat!(
+        "SELECT a.id FROM attachments a
+          WHERE a.state = 'ready' AND a.unused_since < now() - make_interval(secs => $1) AND ",
+        unreferenced!(),
+        " LIMIT 100"
+    ))
     .bind(KEEP_UNUSED.as_secs_f64())
     .fetch_all(db)
     .await
@@ -307,13 +353,114 @@ pub(super) async fn remove_expired(db: &PgPool, id: Uuid) -> sqlx::Result<u64> {
     Ok(removed.rows_affected())
 }
 
-/// Lock an attachment for its deletion. Returns whether anything refers to it.
-pub async fn lock(conn: &mut PgConnection, id: Uuid) -> ApiResult<bool> {
-    sqlx::query("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| ApiError::not_found("attachment"))?;
+/// A file that nothing refers to: enough to decide whether to delete it. Its
+/// name is not here, because nobody but its uploader may read the file.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnusedAttachment {
+    pub id: Uuid,
+    pub size_bytes: i64,
+    pub uploaded_by: Option<UserRef>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The files of a project that nothing refers to, oldest first: at most
+/// `limit`, after the id `after`. For the administrators of the project.
+pub async fn unused(
+    db: impl PgExecutor<'_>,
+    key: &SecretKey,
+    project_id: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
+) -> sqlx::Result<Vec<UnusedAttachment>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        size_bytes: i64,
+        created_at: DateTime<Utc>,
+        uploader_id: Option<Uuid>,
+        uploader_username_ct: Option<Vec<u8>>,
+        uploader_display_name_ct: Option<Vec<u8>>,
+        uploader_avatar_url_ct: Option<Vec<u8>>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT a.id, a.size_bytes, a.created_at, ",
+        crate::user_ref_columns!("u", "uploader"),
+        "  FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
+          WHERE a.project_id = $1 AND a.state = 'ready' AND ($2::uuid IS NULL OR a.id > $2) AND ",
+        unreferenced!(),
+        " ORDER BY a.id LIMIT $3"
+    ))
+    .bind(project_id)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| UnusedAttachment {
+            uploaded_by: users::user_ref(
+                key,
+                r.uploader_id,
+                r.uploader_username_ct,
+                r.uploader_display_name_ct,
+                r.uploader_avatar_url_ct,
+            ),
+            id: r.id,
+            size_bytes: r.size_bytes,
+            created_at: r.created_at,
+        })
+        .collect())
+}
+
+/// What a deletion has to know about a file.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Known {
+    pub project_id: Uuid,
+    pub uploaded_by: Option<Uuid>,
+    pub media_type: String,
+    pub size_bytes: i64,
+}
+
+/// The attachment `id`, if `user` may know of it: they may read it, or they
+/// administer its project and nothing refers to it (see [`unused`]).
+pub async fn known(db: &PgPool, key: &SecretKey, user: Uuid, id: Uuid) -> ApiResult<Known> {
+    let unused = sqlx::query_as(concat!(
+        "SELECT a.project_id, a.uploaded_by, a.media_type, a.size_bytes FROM attachments a
+          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) = 'admin' AND ",
+        unreferenced!()
+    ))
+    .bind(id)
+    .bind(user)
+    .fetch_optional(db)
+    .await?;
+    if let Some(file) = unused {
+        return Ok(file);
+    }
+    let file = readable(db, key, user, id).await?;
+    Ok(Known {
+        project_id: file.project_id,
+        uploaded_by: file.uploaded_by.map(|u| u.id),
+        media_type: file.media_type,
+        size_bytes: file.size_bytes,
+    })
+}
+
+/// Lock an attachment for its deletion, after its project, which the audit
+/// entry refers to. Returns whether anything refers to the attachment.
+pub async fn lock(conn: &mut PgConnection, project_id: Uuid, id: Uuid) -> ApiResult<bool> {
+    for (sql, id) in [
+        (
+            "SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE",
+            project_id,
+        ),
+        ("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE", id),
+    ] {
+        sqlx::query(sql)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| ApiError::not_found("attachment"))?;
+    }
     Ok(
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM attachment_refs WHERE attachment_id = $1)",

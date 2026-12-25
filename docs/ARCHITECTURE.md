@@ -134,9 +134,21 @@ docs/                    this file, API and admin guides
   order: the settings row; people (the active administrators by id, if it needs
   them, and then the person it changes); that person's sessions; `api_tokens`
   rows (by id). A new row that refers to a token locks it too, so insert several
-  in the order of the token ids. Attachments come last: after the row whose
-  text refers to them and its `pi` values, by id, and then the
-  `attachment_usage` row of the project, which a trigger locks.
+  in the order of the token ids. Attachments come last: after
+  the project row, the row whose text refers to the files and its `pi` values
+  come the `attachments` rows by id, their `attachment_refs`, and the
+  `attachment_usage` row of the project.
+- **References to attachments.** Whatever adds or removes `attachment_refs` rows
+  first locks the files they point to, by id, `FOR KEY SHARE`. `sync_refs` does,
+  and so does the `attachment_refs_owned_delete` trigger, for single deletes and
+  cascades alike. A deletion of a file locks it `FOR UPDATE`, so once it has the
+  file nobody else holds a reference to it, and it never waits for one. It takes
+  one file at a time; a project's deletion takes all of its files by id
+  (`attachments_lock` trigger). A deletion that writes an audit entry locks the
+  project `FOR KEY SHARE` before the file. `tests/attachment_locks.rs` checks
+  this. Nothing in the application deletes a project yet. Whatever does so first
+  needs the edits and deletions of issues and comments to lock the project
+  before the issue, which not all of them do today.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
@@ -218,7 +230,11 @@ descriptions and comments refer to them by path
 - The type comes from the first bytes, never from the name or a header. The
   server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
   are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
-- File names are personal data: sealed, and never logged or audited.
+- File names are personal data: sealed, and never logged or audited. Finding
+  and erasing an address does not cover them (see "Known gaps").
+- The files of one person in a project that nothing refers to may take 10 times
+  the largest file. Project administrators can list such files, without names,
+  and delete them, but not read them.
 
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
@@ -412,6 +428,10 @@ place. On read, each reference is replaced by its address.
   references replaced by `[email]`. Page cursors therefore never hold a
   reference or an address.
 - **Known gaps.**
+  - Names and contents of attachments are sealed, but not searched: `find` and
+    `erase` do not cover them, and report the number of attachments as
+    `attachments_not_searched`. An administrator deletes the file instead (see
+    [operations.md](operations.md#free-text-and-erasure)).
   - Usernames in `@mentions` are plain text, not tokenized.
   - Obfuscated addresses and other kinds of personal data are not detected.
   - Some words attached to an address cannot be told apart from a domain (see

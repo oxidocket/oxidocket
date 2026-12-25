@@ -490,7 +490,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```json
   {"kind":"email","count":3,"exact":2,"aliases":1,"owners":[{"owner_table":"issues",
     "owner_id":"...","owner_column":"description","project_key":"OXI",
-    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1}
+    "issue_key":"OXI-12","match":"exact"}, ...],"invitations":1,
+    "attachments_not_searched":12}
   ```
 
   ```sh
@@ -499,7 +500,8 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   ```
 
   ```json
-  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1}
+  {"kind":"email","erased":2,"exact":2,"aliases":0,"aliases_kept":1,"invitations":1,
+    "attachments_not_searched":12}
   ```
 
   `match` is `exact` where the text holds the address and `alias` where it holds
@@ -509,15 +511,24 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   aliases (it reports how many in `aliases_kept`); review them in `find`, and
   erase again with `"include_aliases": true` when they are the same person.
 
-  Erasing deletes the stored values (the address is gone for good: backups
-  taken before the call still hold it, as with any erasure), and every text that
-  mentioned it reads `[removed]`. The [invitations](#inviting-people) sent to the
+  Erasing deletes the stored values (the address is gone from these texts for
+  good: backups taken before the call still hold it, as with any erasure), and
+  every text that mentioned it reads `[removed]`. The [invitations](#inviting-people) sent to the
   address are deleted too, in any state (`invitations` is their number), and a
   link that is still open stops working. Erasing is idempotent and matches the address in
   any case. The audit log records that a lookup or an erasure happened, its
   kind and count, never the address. A lookup lists at most 500 places (and
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
+- **Attachments are not covered.** Neither the names nor the contents of
+  [attached files](#attachments) are searched or erased;
+  `attachments_not_searched` says how many there are. To remove an address from
+  them, ask the person which files it is in, or look through the issues that
+  `find` lists, and delete those files: `DELETE /api/v1/attachments/<id>`, with
+  the id from the link in the text. That deletes the name and the content.
+  Files that no text refers to go by themselves after 30 days; a project
+  administrator can delete them sooner (see [Attachments](#attachments)). As
+  with texts, earlier backups still hold them.
 - **Archives** carry the text as written (users own their data); an archive
   made before an erasure still contains the address.
 - **Cost.** Reading a page of issues or comments costs one extra query to
@@ -763,8 +774,10 @@ them:
 | `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
 | `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
 
-A lower limit deletes nothing: it only refuses new files. Each person can send
-4 files at a time.
+A lower limit deletes nothing: it only refuses new files. The first limit cannot
+be more than the second. Each person can send 4 files at a time, and the files
+of one person in one project that no text refers to can take at most 10 times
+`max_attachment_mib`.
 
 - **Storage.** The files are encrypted with
   [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
@@ -774,6 +787,10 @@ A lower limit deletes nothing: it only refuses new files. Each person can send
 - **Cleanup.** A file that no text has referred to for 30 days is deleted. A
   job (`attachments.cleanup`) looks for them every hour. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
+- **Unused files** can be read only by the person who uploaded them. Project
+  administrators see their size, uploader and date with
+  `GET /api/v1/projects/<KEY>/attachments/unused`, and can delete them with
+  `DELETE /api/v1/attachments/<id>`.
 - **Ingress.** Your proxy must accept bodies as large as the largest file, and
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least

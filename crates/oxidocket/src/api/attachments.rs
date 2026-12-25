@@ -25,10 +25,11 @@ use crate::{
     api::{
         body::QueryParams,
         conditional::{self, Part},
+        pagination::{Page, PageParams},
     },
     attachments::{
         media, name,
-        store::{self, Attachment},
+        store::{self, Attachment, UnusedAttachment},
     },
     audit,
     auth::{AuthUser, authz::ProjectRole},
@@ -42,6 +43,9 @@ const TAG: &str = "attachments";
 /// How long an upload may pause. Its place among the uploads of its sender,
 /// and the space reserved for it, are free again after that.
 const IDLE: Duration = Duration::from_secs(30);
+/// The unused files of one person in a project may take as much as this many
+/// of the largest allowed size.
+const UNUSED_FILES: u64 = 10;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -63,18 +67,17 @@ pub struct AttachmentUsage {
     pub max_file_bytes: u64,
 }
 
-/// The next piece of an upload; an error if none comes for `idle`.
+/// The next piece of an upload; an error if none comes for [`IDLE`].
 async fn next_piece<E: std::fmt::Display>(
     body: &mut (impl Stream<Item = Result<Bytes, E>> + Unpin),
-    idle: Duration,
 ) -> ApiResult<Option<Bytes>> {
-    match tokio::time::timeout(idle, body.next()).await {
+    match tokio::time::timeout(IDLE, body.next()).await {
         Ok(piece) => piece
             .transpose()
             .map_err(|e| ApiError::bad_request(format!("the upload failed: {e}"))),
         Err(_) => Err(ApiError::bad_request(format!(
             "the upload stopped for {} seconds",
-            idle.as_secs()
+            IDLE.as_secs()
         ))),
     }
 }
@@ -97,7 +100,7 @@ async fn next_piece<E: std::fmt::Display>(
         (status = 201, body = Attachment),
         (status = 403, body = Problem),
         (status = 404, body = Problem),
-        (status = 409, body = Problem, description = "`attachment_quota_exceeded`: the project has no room for it; or the project is archived"),
+        (status = 409, body = Problem, description = "`attachment_quota_exceeded`: the project has no room for it; `unused_quota_exceeded`: your files in the project that nothing refers to would take more than 10 times the largest file; or the project is archived"),
         (status = 413, body = Problem, description = "Larger than a file may be"),
         (status = 422, body = Problem, description = "No name, no content, or a multipart form"),
         (status = 429, body = Problem, description = "You already have 4 uploads in progress"),
@@ -146,7 +149,10 @@ async fn upload_attachment(
         user.id,
         &name::clean(&name),
         reserved,
-        limits.settings.max_project_attachments_bytes(),
+        store::Quota {
+            project: limits.settings.max_project_attachments_bytes(),
+            unused: UNUSED_FILES * max,
+        },
     )
     .await?;
 
@@ -156,7 +162,7 @@ async fn upload_attachment(
     let mut hash = Sha256::new();
     let mut size = 0u64;
     let mut media_type = None;
-    while let Some(mut piece) = next_piece(&mut body, IDLE).await? {
+    while let Some(mut piece) = next_piece(&mut body).await? {
         size += piece.len() as u64;
         if size > reserved {
             return Err(too_large());
@@ -212,6 +218,37 @@ async fn attachment_usage(
         max_bytes: limits.settings.max_project_attachments_bytes(),
         max_file_bytes: limits.settings.max_attachment_bytes(),
     }))
+}
+
+/// The files of a project that no text refers to, oldest first (project
+/// administrators). Only their uploaders can read them, so the names are not
+/// here, but you can delete them.
+#[utoipa::path(
+    get, path = "/projects/{key}/attachments/unused", tag = TAG, operation_id = "listUnusedAttachments",
+    params(("key" = String, Path, description = "Project key or id"), PageParams),
+    responses(
+        (status = 200, body = Page<UnusedAttachment>),
+        (status = 403, body = Problem),
+        (status = 404, body = Problem),
+    )
+)]
+async fn unused_attachments(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(key): Path<String>,
+    QueryParams(page): QueryParams<PageParams>,
+) -> ApiResult<Json<Page<UnusedAttachment>>> {
+    let project = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let limit = page.limit();
+    let rows = store::unused(
+        &state.db,
+        &state.config.secret_key,
+        project.id,
+        page.after()?,
+        i64::from(limit) + 1,
+    )
+    .await?;
+    Ok(Json(Page::from_rows(rows, limit, |f| f.id)))
 }
 
 /// An attachment without its content. You can read it if you can read
@@ -326,8 +363,9 @@ fn value(text: &str) -> ApiResult<HeaderValue> {
     Ok(HeaderValue::from_str(text).map_err(anyhow::Error::from)?)
 }
 
-/// Delete an attachment: your own while nothing refers to it, any that you
-/// can read as an administrator of the project. Texts that refer to it stay
+/// Delete an attachment: your own while nothing refers to it; as an
+/// administrator of the project any that you can read, and those that nothing
+/// refers to. Texts that refer to it stay
 /// as they are.
 #[utoipa::path(
     delete, path = "/attachments/{id}", tag = TAG, operation_id = "deleteAttachment",
@@ -344,7 +382,7 @@ async fn delete_attachment(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let file = store::readable(&state.db, &state.config.secret_key, user.id, id).await?;
+    let file = store::known(&state.db, &state.config.secret_key, user.id, id).await?;
     let project = access::active_project(
         &state.db,
         &user,
@@ -352,11 +390,10 @@ async fn delete_attachment(
         ProjectRole::Member,
     )
     .await?;
-    let uploader = file.uploaded_by.map(|u| u.id);
     let mut tx = state.db.begin().await?;
-    let in_use = store::lock(&mut tx, id).await?;
+    let in_use = store::lock(&mut tx, project.id, id).await?;
     if project.role < ProjectRole::Admin {
-        if uploader != Some(user.id) {
+        if file.uploaded_by != Some(user.id) {
             return Err(ApiError::forbidden(
                 "only the uploader or a project admin can delete this file",
             ));
@@ -379,7 +416,7 @@ async fn delete_attachment(
             project_id: Some(project.id),
             // Never the name: it can be personal, and the log is permanent.
             data: json!({
-                "uploaded_by": uploader,
+                "uploaded_by": file.uploaded_by,
                 "media_type": file.media_type,
                 "size_bytes": file.size_bytes,
                 "in_use": in_use,
@@ -404,6 +441,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(upload_attachment))
         .routes(routes!(attachment_usage))
+        .routes(routes!(unused_attachments))
         .routes(routes!(get_attachment, delete_attachment))
         .routes(routes!(attachment_content))
 }
@@ -414,15 +452,15 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_upload_that_pauses_too_long_ends() {
-        let idle = Duration::from_millis(50);
         let quick = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"x"))]);
         let mut body = Box::pin(quick.chain(stream::pending()));
-        assert_eq!(next_piece(&mut body, idle).await.unwrap().unwrap(), "x");
-        let waiting = tokio::time::timeout(IDLE, next_piece(&mut body, idle));
-        let error = waiting.await.expect("it waits forever").unwrap_err();
-        assert!(error.to_string().starts_with("the upload stopped"));
+        assert_eq!(next_piece(&mut body).await.unwrap().unwrap(), "x");
+        let started = tokio::time::Instant::now();
+        let error = next_piece(&mut body).await.unwrap_err();
+        assert_eq!(error.to_string(), "the upload stopped for 30 seconds");
+        assert_eq!(started.elapsed().as_secs(), 30);
     }
 
     #[test]

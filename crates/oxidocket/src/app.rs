@@ -134,19 +134,22 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     ))
 }
 
-/// Requests get 60 seconds; archive and attachment uploads, which stream
-/// large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+/// How long a request may take: 60 seconds; archive and attachment uploads,
+/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
+fn time_limit(method: &axum::http::Method, path: &str) -> Duration {
+    if api::portability::is_upload(method, path) || api::attachments::is_upload(method, path) {
+        crate::portability::upload_timeout()
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// Cut off a request after its [`time_limit`].
 async fn request_timeout(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let (method, path) = (req.method(), req.uri().path());
-    let limit =
-        if api::portability::is_upload(method, path) || api::attachments::is_upload(method, path) {
-            crate::portability::upload_timeout()
-        } else {
-            Duration::from_secs(60)
-        };
+    let limit = time_limit(req.method(), req.uri().path());
     tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| {
@@ -273,6 +276,24 @@ fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_get_more_time_than_other_requests() {
+        use axum::http::Method;
+        let upload = crate::portability::upload_timeout();
+        assert!(upload > Duration::from_secs(60));
+        for (method, path, limit) in [
+            (Method::POST, "/api/v1/projects/OXI/attachments", upload),
+            (Method::POST, "/api/v1/projects/import", upload),
+            (
+                Method::GET,
+                "/api/v1/projects/OXI/attachments/usage",
+                Duration::from_secs(60),
+            ),
+        ] {
+            assert_eq!(time_limit(&method, path), limit, "{path}");
+        }
+    }
 
     #[test]
     fn usernames_do_not_reach_the_logs() {

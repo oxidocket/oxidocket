@@ -565,6 +565,98 @@ async fn the_quota_holds_for_uploads_at_the_same_time(pool: PgPool) {
     assert_eq!(count(app.db(), "attachments").await, 3);
 }
 
+/// Make every upload that starts pause between the checks and its commit, so
+/// that uploads at the same time meet there.
+async fn widen_the_race(app: &TestApp) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END $$;
+         CREATE TRIGGER pause BEFORE INSERT ON attachments FOR EACH ROW EXECUTE FUNCTION pause();",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nobody_gets_more_than_four_uploads_by_starting_them_at_once(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "FOU").await;
+    widen_the_race(&app).await;
+    let (mut senders, mut uploads) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        let (tx, body) = slow_body();
+        senders.push(tx);
+        uploads.push(
+            uploading(&app, &t.member, "FOU")
+                .header("content-disposition", "a; filename=a")
+                .header("content-length", "1")
+                .body("", body)
+                .send(),
+        );
+    }
+    // Nobody finishes before all have been let in or refused.
+    let feeding = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for tx in senders {
+            let _ = tx.send(Ok(Bytes::from_static(b"x"))).await;
+        }
+    };
+    let (results, ()) = tokio::join!(join_all(uploads), feeding);
+    let with = |s: u16| results.iter().filter(|r| r.status == s).count();
+    assert_eq!((with(201), with(429)), (4, 4));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unused_files_cannot_fill_a_project(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SQU").await;
+    let root = app.admin("root").await;
+    set(&app, &root, json!({ "max_attachment_mib": 1 })).await;
+    let whole = vec![1u8; CHUNK];
+    let send = |user: &TestUser, key: &str| {
+        uploading(&app, user, key)
+            .header("content-disposition", "a; filename=a")
+            .header("content-length", &CHUNK.to_string())
+            .body("", whole.clone())
+            .send()
+    };
+    let mut files = Vec::new();
+    for _ in 0..8 {
+        files.push(upload(&app, &t.member, "SQU", "a", &whole).await);
+    }
+    // Room for two more, for four that start at the same moment.
+    widen_the_race(&app).await;
+    let results = join_all((0..4).map(|_| send(&t.member, "SQU"))).await;
+    let with = |s: u16| results.iter().filter(|r| r.status == s).count();
+    assert_eq!((with(201), with(409)), (2, 2));
+    let refused = results.iter().find(|r| r.status == 409).unwrap();
+    assert_eq!(refused.json["type"], "unused_quota_exceeded");
+
+    // It is one person's limit in one project.
+    send(&t.admin, "SQU").await.assert_status(201);
+    create_project(&app, &t.member, "SQV").await;
+    send(&t.member, "SQV").await.assert_status(201);
+    // A file that is used does not count, and neither does a deleted one.
+    send(&t.member, "SQU").await.assert_status(409);
+    let issue = work_support::issue(&app, &t.member, "SQU", "x").await;
+    comment(
+        &app,
+        &t.member,
+        issue["key"].as_str().unwrap(),
+        &image(&files[0]),
+    )
+    .await;
+    send(&t.member, "SQU").await.assert_status(201);
+    send(&t.member, "SQU").await.assert_status(409);
+    app.delete(&format!("/api/v1/attachments/{}", id(&files[1])))
+        .token(&t.member)
+        .send()
+        .await
+        .assert_status(204);
+    send(&t.member, "SQU").await.assert_status(201);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn slow_uploads_hold_no_connection_and_no_lock(pool: PgPool) {
     let options = pool.connect_options().as_ref().clone();
@@ -680,8 +772,27 @@ async fn unfinished_uploads_leave_nothing(pool: PgPool) {
 async fn access_lost_during_an_upload_ends_it(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "LOS").await;
+    let member = format!("/api/v1/projects/LOS/members/{}", t.member.id);
+    lose_access(
+        &app,
+        &t,
+        403,
+        app.patch(&member).json(json!({ "role": "viewer" })),
+    )
+    .await;
+    app.patch(&member)
+        .token(&t.admin)
+        .json(json!({ "role": "member" }))
+        .send()
+        .await
+        .assert_status(200);
+    lose_access(&app, &t, 404, app.delete(&member)).await;
+}
+
+/// `change` happens while the member uploads: the upload ends with `status`.
+async fn lose_access(app: &TestApp, t: &Team, status: u16, change: RequestBuilder<'_>) {
     let (tx, body) = slow_body();
-    let sending = uploading(&app, &t.member, "LOS")
+    let sending = uploading(app, &t.member, "LOS")
         .header("content-disposition", "a; filename=a")
         .body("", body)
         .send();
@@ -690,16 +801,13 @@ async fn access_lost_during_an_upload_ends_it(pool: PgPool) {
         while count(app.db(), "attachments").await == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        app.delete(&format!("/api/v1/projects/LOS/members/{}", t.member.id))
-            .token(&t.admin)
-            .send()
-            .await
-            .assert_status(204);
+        let changed = change.token(&t.admin).send().await;
+        assert!(changed.status.is_success(), "{}", changed.text());
         drop(tx);
     };
     let (res, ()) = tokio::join!(sending, removed);
-    res.assert_status(404);
-    settled(&app).await;
+    res.assert_status(status);
+    settled(app).await;
     assert_eq!(count(app.db(), "attachments").await, 0);
 }
 
@@ -833,6 +941,10 @@ async fn a_file_without_access_looks_like_no_file(pool: PgPool) {
                 (&t.admin, id(&file)),
                 (&t.member, &unfinished),
             ] {
+                // Administrators may delete a file they cannot read.
+                if method == Method::DELETE && user.id == t.admin.id {
+                    continue;
+                }
                 assert_eq!(
                     comparable(ask(user, id).await),
                     missing,
@@ -961,7 +1073,7 @@ async fn a_text_saved_while_its_file_is_deleted_is_still_saved(pool: PgPool) {
     let mut deleting = app.db().begin().await.unwrap();
     let file_id: Uuid = id(&file).parse().unwrap();
     assert!(
-        !attachments::store::lock(&mut deleting, file_id)
+        !attachments::store::lock(&mut deleting, t.id().parse().unwrap(), file_id)
             .await
             .unwrap()
     );
@@ -1041,6 +1153,105 @@ async fn unused_files_are_deleted_after_thirty_days(pool: PgPool) {
     assert!(chrono::Utc::now() - lost_at < chrono::TimeDelta::minutes(1));
 }
 
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_used_again_during_its_cleanup_is_kept(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "KEP").await;
+    let project: Uuid = t.id().parse().unwrap();
+    let file = upload(&app, &t.member, "KEP", "a.png", PNG).await;
+    sqlx::query("UPDATE attachments SET unused_since = now() - interval '31 days'")
+        .execute(app.db())
+        .await
+        .unwrap();
+    let mut conn = app.db().acquire().await.unwrap();
+    attachments::housekeeping(&mut conn).await.unwrap();
+    drop(conn);
+    // The job finds the file and waits for the text that is being saved.
+    let mut saving = app.db().begin().await.unwrap();
+    let owner = attachments::Owner::Comment(Uuid::now_v7());
+    let by = attachments::By::User(t.member.id);
+    attachments::sync_refs(&mut saving, project, owner, by, &[&image(&file)])
+        .await
+        .unwrap();
+    let saved = async {
+        app.someone_waits_for_a_lock().await;
+        saving.commit().await.unwrap();
+    };
+    tokio::join!(run_jobs(&app), saved);
+    let left = "attachments WHERE unused_since IS NULL";
+    assert_eq!(count(app.db(), left).await, 1);
+    assert_eq!(count(app.db(), "attachment_chunks").await, 1);
+    assert_eq!(count(app.db(), "attachment_refs").await, 1);
+    drop(app);
+    own.close().await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn project_admins_manage_unused_files_without_reading_them(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "UNU").await;
+    let path = "/api/v1/projects/UNU/attachments/unused";
+    let mut files = Vec::new();
+    for _ in 0..4 {
+        files.push(upload(&app, &t.member, "UNU", "ada@example.com.png", PNG).await);
+    }
+    let issue = work_support::issue(&app, &t.member, "UNU", "x").await;
+    let key = issue["key"].as_str().unwrap();
+    comment(&app, &t.member, key, &image(&files[0])).await;
+    sqlx::query("UPDATE attachments SET state = 'uploading' WHERE id = $1::uuid")
+        .bind(id(&files[1]))
+        .execute(app.db())
+        .await
+        .unwrap();
+    create_project(&app, &t.admin, "UNV").await;
+    upload(&app, &t.admin, "UNV", "elsewhere", PNG).await;
+
+    let list = |user: &TestUser, query: &str| app.get(&format!("{path}{query}")).token(user).send();
+    list(&t.member, "").await.assert_status(403);
+    list(&t.viewer, "").await.assert_status(403);
+    list(&t.outsider, "").await.assert_status(404);
+    let res = list(&t.admin, "").await;
+    res.assert_status(200);
+    let expected: Vec<Value> = files[2..]
+        .iter()
+        .map(|f| {
+            json!({ "id": f["id"], "size_bytes": f["size_bytes"],
+                "uploaded_by": f["uploaded_by"], "created_at": f["created_at"] })
+        })
+        .collect();
+    assert_eq!(
+        res.json["items"],
+        json!(expected),
+        "nothing but these fields"
+    );
+    let first = list(&t.admin, "?limit=1").await;
+    assert_eq!(first.json["items"], json!(expected[..1]));
+    let cursor = first.json["next_cursor"].as_str().unwrap();
+    let second = list(&t.admin, &format!("?limit=1&cursor={cursor}")).await;
+    assert_eq!(second.json["items"], json!(expected[1..]));
+    assert_eq!(second.json["next_cursor"], Value::Null);
+
+    // The administrator may delete it, but still not read it.
+    let unused = &files[2];
+    assert_eq!(status(&app, &t.admin, unused).await, 404);
+    let other = app.user("other").await;
+    add_member(&app, "UNU", &t.admin, &other, "member").await;
+    let elsewhere = app.user("elsewhere").await;
+    create_project(&app, &elsewhere, "UNW").await;
+    let delete = |user: &TestUser| {
+        app.delete(&format!("/api/v1/attachments/{}", id(unused)))
+            .token(user)
+            .send()
+    };
+    for user in [&other, &t.viewer, &t.outsider, &elsewhere] {
+        delete(user).await.assert_status(404);
+    }
+    delete(&t.admin).await.assert_status(204);
+    let left = list(&t.admin, "").await;
+    assert_eq!(left.json["items"], json!(expected[1..]));
+}
+
 // ------------------------------------------------------- privacy and imports
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1072,6 +1283,29 @@ async fn names_reach_no_log_and_no_error(pool: PgPool) {
     let text = logs.text();
     assert!(text.contains("/api/v1/projects/LOG/attachments"));
     assert!(!text.contains("ada@"), "{text}");
+}
+
+/// Finding and erasing an address does not reach into files. It says so.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn erasing_an_address_reports_the_files_it_leaves(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "ERA").await;
+    let root = app.admin("root").await;
+    let address = "ada@example.com";
+    for _ in 0..2 {
+        upload(&app, &t.member, "ERA", address, address.as_bytes()).await;
+    }
+    for (what, found) in [("find", "count"), ("erase", "erased")] {
+        let res = app
+            .post(&format!("/api/v1/admin/pi/{what}"))
+            .token(&root)
+            .json(json!({ "email": address }))
+            .send()
+            .await;
+        res.assert_status(200);
+        assert_eq!(res.json[found], 0);
+        assert_eq!(res.json["attachments_not_searched"], 2, "{what}");
+    }
 }
 
 /// Archives do not carry files yet, so the files of the imported project are

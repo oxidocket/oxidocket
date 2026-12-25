@@ -16,7 +16,7 @@ CREATE TABLE attachments (
     unused_since    timestamptz DEFAULT now(),
     state           text NOT NULL DEFAULT 'uploading' CHECK (state IN ('uploading', 'ready'))
 );
-CREATE INDEX attachments_project_idx ON attachments (project_id);
+CREATE INDEX attachments_project_idx ON attachments (project_id, uploaded_by);
 CREATE INDEX attachments_uploading_idx ON attachments (uploaded_by) WHERE state = 'uploading';
 CREATE INDEX attachments_unused_idx ON attachments (unused_since) WHERE unused_since IS NOT NULL;
 
@@ -39,8 +39,14 @@ CREATE TABLE attachment_refs (
 );
 CREATE INDEX attachment_refs_owner_idx ON attachment_refs (owner_table, owner_id);
 
+-- Whoever removes or adds references locks the files first. So once a deletion
+-- has a file, nobody else holds a reference to it, and it never waits for one.
 CREATE FUNCTION attachment_refs_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM 1 FROM attachments
+      WHERE id IN (SELECT r.attachment_id FROM attachment_refs r JOIN deleted d ON r.owner_id = d.id
+                    WHERE r.owner_table = TG_TABLE_NAME)
+      ORDER BY id FOR KEY SHARE;
     DELETE FROM attachment_refs r
           USING deleted d
           WHERE r.owner_table = TG_TABLE_NAME AND r.owner_id = d.id;
@@ -51,6 +57,16 @@ CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON issues
     REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION attachment_refs_delete_owned();
 CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON comments
     REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION attachment_refs_delete_owned();
+
+-- A project's files go with it, by id: the order in which texts lock them.
+CREATE FUNCTION attachments_lock_of_project() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM 1 FROM attachments WHERE project_id = OLD.id ORDER BY id FOR UPDATE;
+    RETURN OLD;
+END
+$$;
+CREATE TRIGGER attachments_lock BEFORE DELETE ON projects
+    FOR EACH ROW EXECUTE FUNCTION attachments_lock_of_project();
 
 -- The space each project uses, uploads in progress included. Kept by a
 -- trigger, so it is right whatever adds or removes files. Adding a file locks
