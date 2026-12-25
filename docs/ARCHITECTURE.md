@@ -454,6 +454,13 @@ place. On read, each reference is replaced by its address.
   the pages belong to. Trash, history and editing are `?view=` in the address,
   so no title can collide with them. `state/pageTrees.svelte.js` holds the
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
+  When the editor has to close (access, trash, move, switched off),
+  `KeptDraft.svelte` shows what was written, to read and copy.
+- The router returns to the reading position on Back, on every screen
+  (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
+  once it is there, and does not scroll while `returningToPlace()`.
+- State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
+  a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is
