@@ -58,6 +58,8 @@ export const schemas = {
     id: uuid, project_id: uuid, name: str, media_type: { ...str, description: 'Found from the content.' }, size_bytes: { type: 'integer' }, sha256: str,
     inline: { type: 'boolean', description: 'An image that browsers may show.' }, content_url: str, uploaded_by: { oneOf: [ref('UserRef'), { type: 'null' }] }, created_at: time,
   }),
+  UnusedAttachment: obj({ id: uuid, size_bytes: { type: 'integer' }, uploaded_by: { oneOf: [ref('UserRef'), { type: 'null' }] }, created_at: time }),
+  UnusedAttachmentPage: obj({ items: { type: 'array', items: ref('UnusedAttachment') }, next_cursor: nullable(str) }),
   AttachmentUsage: obj({ files: { type: 'integer' }, bytes: { type: 'integer' }, max_bytes: { type: 'integer' }, max_file_bytes: { type: 'integer' } }),
   Project: obj({
     id: uuid,

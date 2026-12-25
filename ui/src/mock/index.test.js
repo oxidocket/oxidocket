@@ -33,6 +33,8 @@ describe('the mock API', () => {
     const content = await window.fetch(file.content_url);
     expect([content.headers.get('content-type'), (await content.arrayBuffer()).byteLength]).toEqual(['image/png', 6]);
     expect((await call('GET', '/projects/OXI/attachments/usage')).body).toEqual({ files: 1, bytes: 6, max_bytes: 5 * 2 ** 30, max_file_bytes: 25 * 2 ** 20 });
+    const { id, size_bytes, uploaded_by, created_at } = file;
+    expect((await call('GET', '/projects/OXI/attachments/unused')).body.items).toEqual([{ id, size_bytes, uploaded_by, created_at }]);
     expect((await upload(new Uint8Array([1]))).status).toBe(422);
     window.oxidocketMock.saveSettings({ max_attachment_mib: 1 });
     expect((await upload(new Uint8Array(2 ** 20 + 1), named)).status).toBe(413);

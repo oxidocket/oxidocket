@@ -253,7 +253,7 @@ const routes = [
     },
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
-  // ---- attachments: who refers to a file is not simulated, so everyone signed on can read all of them
+  // ---- attachments: who refers to a file is not simulated, so all of them are unused, and everyone signed on can read them
   {
     method: 'POST', path: '/projects/{key}/attachments', tag: 'attachments', op: 'uploadAttachment', summary: 'Upload a file. The body is the file; its name is in Content-Disposition or ?name=.', response: 'Attachment', status: 201, query: ['name'], binary: true,
     handler: async ({ db, user, params, query, headers, body }) => {
@@ -267,6 +267,8 @@ const routes = [
       const usage = attachmentUsage(db, project);
       if (bytes.length > usage.max_file_bytes) throw new Problem(413, 'Payload Too Large', `the file is larger than the limit of ${db.settings.max_attachment_mib} MiB`, undefined, { type: 'payload_too_large' });
       if (usage.bytes + bytes.length > usage.max_bytes) throw new Problem(409, 'Conflict', 'The project has no room for this file.', undefined, { type: 'attachment_quota_exceeded' });
+      const unused = db.attachments.filter((a) => a.project_id === project.id && a.uploaded_by.id === user.id).reduce((sum, a) => sum + a.size_bytes, bytes.length);
+      if (unused > 10 * usage.max_file_bytes) throw new Problem(409, 'Conflict', 'You have too many files in this project that no text refers to.', undefined, { type: 'unused_quota_exceeded' });
       const media_type = mediaType(bytes);
       const file = {
         id: id(), project_id: project.id, name, media_type, size_bytes: bytes.length,
@@ -280,6 +282,14 @@ const routes = [
     },
   },
   { method: 'GET', path: '/projects/{key}/attachments/usage', tag: 'attachments', op: 'getAttachmentUsage', summary: "The space a project's attachments take, and the limits.", response: 'AttachmentUsage', handler: ({ db, params }) => attachmentUsage(db, findProject(db, params.key)) },
+  {
+    method: 'GET', path: '/projects/{key}/attachments/unused', tag: 'attachments', op: 'listUnusedAttachments', summary: 'The files of a project that no text refers to. Project administrators.', response: 'UnusedAttachmentPage', query: ['limit', 'cursor'],
+    handler: ({ db, params }) => {
+      const project = findProject(db, params.key);
+      if (project.my_role !== 'admin') throw new Problem(403, 'Forbidden', 'Project administrators only.');
+      return { items: db.attachments.filter((a) => a.project_id === project.id).map(({ id, size_bytes, uploaded_by, created_at }) => ({ id, size_bytes, uploaded_by, created_at })), next_cursor: null };
+    },
+  },
   { method: 'GET', path: '/attachments/{id}', tag: 'attachments', op: 'getAttachment', summary: 'An attachment without its content.', response: 'Attachment', handler: ({ db, params }) => findAttachment(db, params.id) },
   {
     method: 'GET', path: '/attachments/{id}/content', tag: 'attachments', op: 'getAttachmentContent', summary: 'The content of an attachment. The mock keeps it until the page is reloaded.',
@@ -317,6 +327,8 @@ const routes = [
       for (const [key, most] of [['max_attachment_mib', 1024], ['max_project_attachments_mib', 1024 * 1024]]) {
         if (key in patch && !(Number.isInteger(patch[key]) && patch[key] >= 1 && patch[key] <= most)) throw invalid({ [key]: [`must be between 1 and ${most}`] });
       }
+      const { max_attachment_mib: file, max_project_attachments_mib: space } = { ...settings, ...patch };
+      if (file > space) throw invalid('max_attachment_mib' in patch ? { max_attachment_mib: [`must not be more than the space per project (${space})`] } : { max_project_attachments_mib: [`must be at least the size of the largest file (${file})`] });
       const changed = Object.keys(patch).filter((k) => JSON.stringify(patch[k]) !== JSON.stringify(settings[k]));
       if (changed.length) {
         Object.assign(settings, patch, { version: settings.version + 1, updated_at: new Date().toISOString(), updated_by: userRef(user) });
