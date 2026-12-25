@@ -11,6 +11,7 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 
 const { api, ApiError } = await import('../lib/api.js');
 const { default: ProjectSettings } = await import('./ProjectSettings.svelte');
+const { toasts } = await import('../state/toasts.svelte.js');
 const { default: Board } = await import('./Board.svelte');
 const { default: Project } = await import('./Project.svelte');
 const { default: Issue } = await import('./Issue.svelte');
@@ -19,6 +20,7 @@ let project;
 let component;
 let n = 0;
 beforeEach(() => {
+  toasts.items = [];
   project = { id: 'p', key: `S${++n}`, name: 'Handbook', description: '', visibility: 'private', is_archived: false, my_role: 'admin', tickets_enabled: true, pages_enabled: true };
   api.list.mockImplementation(async () => [{ ...project }]);
   api.get.mockImplementation(async (path) => {
@@ -55,6 +57,41 @@ describe('the area switches', () => {
     expect(document.activeElement).toBe(area('Tickets'));
     expect(area('Pages').disabled).toBe(true);
     expect(document.getElementById(area('Pages').getAttribute('aria-describedby')).textContent).toContain('Turn on tickets first');
+  });
+
+  it('can be undone from the confirmation', async () => {
+    open(ProjectSettings);
+    await shows('Tickets and pages');
+    area('Tickets').click();
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Tickets turned off. Nothing was deleted.'));
+    await toasts.items.at(-1).action.run();
+    expect(api.patch).toHaveBeenLastCalledWith(`/projects/${project.key}`, { tickets_enabled: true });
+    await vi.waitFor(() => expect(tabs()).toContain('Workflow'));
+    expect(area('Tickets').checked).toBe(true);
+  });
+
+  it('keep what is typed in the details, and take what others change', async () => {
+    open(ProjectSettings);
+    await shows('Tickets and pages');
+    const type = (el, value) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+    const name = document.querySelector('form input');
+    const description = document.querySelector('form textarea');
+    type(name, 'Half a na');
+    // Meanwhile someone else wrote a description.
+    project.description = 'By someone else';
+    area('Tickets').click();
+    await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members']));
+    flushSync();
+    expect(name.value).toBe('Half a na');
+    expect(description.value).toBe('By someone else');
+    // Saved: the form shows what the server kept.
+    type(name, ' Manual ');
+    document.querySelector('form').requestSubmit();
+    await vi.waitFor(() => expect(name.value).toBe('Manual'));
   });
 
   it('go back and say why when the server refuses', async () => {
