@@ -76,34 +76,49 @@ fn mentions(prose: &str, names: &HashMap<String, &str>, out: &mut String) {
 
 /// One pass over `prose`: every `KEY-12` is looked up once.
 fn issue_keys(prose: &str, keys: &HashMap<&str, &str>, out: &mut String) {
-    let mut i = 0;
     let mut copied = 0;
-    while i < prose.len() {
-        let rest = &prose[i..];
-        let Some(c) = rest.chars().next() else { break };
-        if !key_char(c) {
-            i += c.len_utf8();
-            continue;
-        }
-        // A word starts here (the character before is not a key character).
-        let word = rest.len() - rest.trim_start_matches(key_char).len();
-        let after = &rest[word..];
-        let digits = after
-            .strip_prefix('-')
-            .map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
-        let whole = digits > 0
-            && after[1 + digits..]
-                .chars()
-                .next()
-                .is_none_or(|c| !key_char(c));
-        if whole && let Some(new) = keys.get(&rest[..word]) {
-            out.push_str(&prose[copied..i]);
+    for (from, key) in issue_key_words(prose) {
+        let project = key.split_once('-').map_or(key, |(project, _)| project);
+        if let Some(new) = keys.get(project) {
+            out.push_str(&prose[copied..from]);
             out.push_str(new);
-            copied = i + word;
+            copied = from + project.len();
         }
-        i += word + if whole { 1 + digits } else { 0 };
     }
     out.push_str(&prose[copied..]);
+}
+
+/// Every whole word of the shape `KEY-12` in `prose`, with its position.
+/// `KEY` is any run of key characters; the caller decides whether it is one.
+pub(crate) fn issue_key_words(prose: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < prose.len() {
+            let rest = &prose[i..];
+            let c = rest.chars().next()?;
+            if !key_char(c) {
+                i += c.len_utf8();
+                continue;
+            }
+            // A word starts here (the character before is not a key character).
+            let from = i;
+            let word = rest.len() - rest.trim_start_matches(key_char).len();
+            let after = &rest[word..];
+            let digits = after
+                .strip_prefix('-')
+                .map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
+            let whole = digits > 0
+                && after[1 + digits..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !key_char(c));
+            i += word + if whole { 1 + digits } else { 0 };
+            if whole {
+                return Some((from, &prose[from..i]));
+            }
+        }
+        None
+    })
 }
 
 /// Leading whitespace in columns (a tab advances to the next multiple of 4)
@@ -286,12 +301,43 @@ fn fence_open(body: &str) -> Option<(char, usize)> {
         .find(|(c, n)| *n >= 3 && !(*c == '`' && body[*n..].contains('`')))
 }
 
-/// Apply `f` to the prose of a Markdown text (see the module docs). Each
-/// line is matched against the open blockquotes and list items first, as
-/// GFM does; whether it is code is then decided inside them.
+/// Apply `f` to the prose of a Markdown text (see the module docs).
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prose = String::new();
+    let flush = |prose: &mut String, out: &mut String| {
+        inline(&std::mem::take(prose), |piece| match piece {
+            Piece::Prose(text) => f(text, out),
+            Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
+        });
+    };
+    lines(text, |line, place| {
+        if place == Place::Code {
+            flush(&mut prose, &mut out);
+            out.push_str(line);
+        } else {
+            prose.push_str(line);
+        }
+    });
+    flush(&mut prose, &mut out);
+    out
+}
+
+/// Where a line of Markdown stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// In a code block, its fences included.
+    Code,
+    /// Prose inside a blockquote or a list item.
+    Nested,
+    /// Prose outside any container.
+    Top,
+}
+
+/// Call `each` with every line of `text` (line end included) and where it
+/// stands. Each line is matched against the open blockquotes and list items
+/// first, as GFM does; whether it is code is then decided inside them.
+pub(crate) fn lines<'a>(text: &'a str, mut each: impl FnMut(&'a str, Place)) {
     let mut stack: Vec<Container> = Vec::new();
     let mut fence: Option<Fence> = None;
     let (mut after_blank, mut indented, mut paragraph) = (true, false, false);
@@ -345,55 +391,68 @@ fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
         };
         after_blank = c.blank();
         paragraph = !code && !after_blank;
-        if code {
-            inline(&std::mem::take(&mut prose), &f, &mut out);
-            out.push_str(line);
+        let place = if code {
+            Place::Code
+        } else if matched == 0 && (lazy || stack.is_empty()) {
+            Place::Top
         } else {
-            prose.push_str(line);
-        }
+            Place::Nested
+        };
+        each(line, place);
     }
-    inline(&prose, &f, &mut out);
-    out
 }
 
-/// Apply `f` to `prose` outside its code spans, link destinations,
-/// autolinks, bare URLs and link reference definitions.
-fn inline(prose: &str, f: &impl Fn(&str, &mut String), out: &mut String) {
+/// A stretch of inline Markdown.
+#[derive(Clone, Copy)]
+pub(crate) enum Piece<'a> {
+    Prose(&'a str),
+    /// A code span with its backticks.
+    Code(&'a str),
+    /// An autolink or a bare URL.
+    Link(&'a str),
+    /// Where a link goes: `(…)` after its text, or what follows `[label]:`.
+    Target(&'a str),
+}
+
+/// Split `prose` into its code spans, link targets, autolinks and bare URLs,
+/// and the prose between them. Together the pieces are all of `prose`.
+pub(crate) fn inline<'a>(prose: &'a str, mut each: impl FnMut(Piece<'a>)) {
+    type Kind<'a> = fn(&'a str) -> Piece<'a>;
     let bytes = prose.as_bytes();
     let (mut start, mut i) = (0, 0);
-    let keep = |from: usize, to: usize, start: &mut usize, out: &mut String| {
-        f(&prose[*start..from], out);
-        out.push_str(&prose[from..to]);
-        *start = to;
-    };
     while i < bytes.len() {
         let line_start = i == 0 || bytes[i - 1] == b'\n';
-        let protected = if line_start {
-            reference_definition(&prose[i..]).map(|(from, to)| (i + from, i + to))
+        let special: Option<(usize, usize, Kind<'a>)> = if line_start {
+            reference_definition(&prose[i..])
+                .map(|(from, to)| (i + from, i + to, Piece::Target as Kind<'a>))
         } else {
             None
         }
         .or_else(|| match bytes[i] {
-            b'`' => code_span(bytes, i),
-            b'<' => autolink(&prose[i..]).map(|n| (i, i + n)),
-            b'(' if i > 0 && bytes[i - 1] == b']' => destination(bytes, i),
+            b'`' => code_span(bytes, i).map(|(from, to)| (from, to, Piece::Code as Kind<'a>)),
+            b'<' => autolink(&prose[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
+            b'(' if i > 0 && bytes[i - 1] == b']' => {
+                destination(bytes, i).map(|(from, to)| (from, to, Piece::Target as Kind<'a>))
+            }
             b'h' | b'H' | b'w' | b'W'
                 if i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric() =>
             {
-                bare_url(&prose[i..]).map(|n| (i, i + n))
+                bare_url(&prose[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>))
             }
             _ => None,
         });
-        match protected {
-            Some((from, to)) => {
-                keep(from, to, &mut start, out);
+        match special {
+            Some((from, to, kind)) => {
+                each(Piece::Prose(&prose[start..from]));
+                each(kind(&prose[from..to]));
+                start = to;
                 i = to;
             }
             None if bytes[i] == b'`' => i += bytes[i..].iter().take_while(|b| **b == b'`').count(),
             None => i += prose[i..].chars().next().map_or(1, char::len_utf8),
         }
     }
-    f(&prose[start..], out);
+    each(Piece::Prose(&prose[start..]));
 }
 
 /// A code span starting at `i`: a run of backticks up to the next run of

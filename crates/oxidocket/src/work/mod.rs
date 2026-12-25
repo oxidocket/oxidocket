@@ -17,6 +17,7 @@ pub mod import;
 pub mod issue_types;
 pub mod issues;
 pub mod links;
+pub mod markdown_refs;
 pub mod members;
 pub mod projects;
 pub mod rank;
