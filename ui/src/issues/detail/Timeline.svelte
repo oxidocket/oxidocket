@@ -156,15 +156,21 @@ $effect(() => {
     if (!text.trim()) return;
     saving = true;
     const before = items;
+    const at = key;
     items = items.map((x) => (x.id === a.id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
     stopEdit(a.id);
     try {
       await api.patch(`${base}/comments/${a.id}`, { body: text });
     } catch (e) {
+      failToast(`Your edit wasn't saved`, e);
+      // On another issue by now: it waits as a draft.
+      if (key !== at) return saveDraft(at, `comment-${a.id}`, text);
       items = before;
+      // What is being written in another comment belongs to that one.
+      commentEditor?.flush();
+      editFor = at;
       editing = a.id;
       editText = text;
-      failToast(`Your edit wasn't saved`, e);
     } finally {
       saving = false;
     }
@@ -223,7 +229,7 @@ $effect(() => {
                 {/if}
               </div>
               {#if editing === a.id}
-                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={() => editText, (text) => editing === a?.id && (editText = text)} ondraft={(text) => editing === a?.id && keepEdit(text)} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={editText} ondraft={keepEdit} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
                 <Markdown project={issue.project_key} source={a.body} compact />
               {/if}

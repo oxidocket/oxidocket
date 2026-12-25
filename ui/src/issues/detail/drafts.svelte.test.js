@@ -32,9 +32,10 @@ function answer(path) {
   if (path === '/projects/OXI') return { id: 'p1', key: 'OXI', name: 'Oxi', my_role: 'member', is_archived: false };
   return [];
 }
+let refusal;
 vi.mock(import('../../lib/api.js'), async (original) => {
   const actual = await original();
-  return { ...actual, api: { ...actual.api, get: vi.fn(async (path) => structuredClone(answer(path))) } };
+  return { ...actual, api: { ...actual.api, get: vi.fn(async (path) => structuredClone(answer(path))), patch: vi.fn(() => refusal.promise) } };
 });
 
 beforeAll(() => {
@@ -158,4 +159,37 @@ it.each([['ready', 'paste'], ['with a letter only the browser has yet', 'dom'], 
   expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Another');
   expect(loadDraft(keys[0], `comment-${comment.id}`)).toMatch(how === 'load' ? /L$/ : /LAST$/);
   expect(loadDraft(keys[0], `comment-${other.id}`) ?? 'Another').toBe('Another');
+});
+
+const press = (id, name) => [...document.getElementById(`comment-${id}`).querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim().startsWith(name)).click();
+
+it('keeps both edits when a comment cannot be saved while the next one is edited', async () => {
+  refusal = Promise.withResolvers();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${other.id}`)).not.toBeNull(), { timeout: 4000 });
+  press(comment.id, 'Edit');
+  (await writer('Edit comment'))(' FIRST');
+  press(comment.id, 'Save');
+  flushSync();
+  press(other.id, 'Edit');
+  (await writer('Edit comment'))(' SECOND');
+  refusal.reject(new Error('offline'));
+  await vi.waitFor(() => expect(document.querySelector(`#comment-${comment.id} .editor`)).not.toBeNull());
+  await writer('Edit comment');
+  expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Mine FIRST');
+  await new Promise((done) => setTimeout(done, 250));
+  expect(loadDraft(keys[0], `comment-${comment.id}`)).toBe('Mine FIRST');
+  expect(loadDraft(keys[0], `comment-${other.id}`)).toBe('Another SECOND');
+});
+
+it('keeps an edit that could not be saved with its own issue', async () => {
+  refusal = Promise.withResolvers();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${comment.id}`)).not.toBeNull(), { timeout: 4000 });
+  press(comment.id, 'Edit');
+  (await writer('Edit comment'))(' FIRST');
+  press(comment.id, 'Save');
+  props.issueKey = keys[1];
+  await vi.waitFor(() => expect(document.body.textContent).toContain(`Summary of ${keys[1]}`));
+  refusal.reject(new Error('offline'));
+  await vi.waitFor(() => expect(loadDraft(keys[0], `comment-${comment.id}`)).toBe('Mine FIRST'));
+  expect(document.getElementById(`comment-${comment.id}`)).toBeNull();
 });
