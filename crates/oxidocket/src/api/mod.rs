@@ -24,6 +24,7 @@ pub mod links;
 pub mod me;
 pub mod meta;
 pub mod notifications;
+pub mod pages;
 pub mod pagination;
 pub mod portability;
 pub mod projects;
@@ -94,6 +95,7 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(links::router())
         .merge(me::router())
         .merge(notifications::router())
+        .merge(pages::router())
         .merge(portability::router())
         .merge(projects::router())
         .merge(search::router())

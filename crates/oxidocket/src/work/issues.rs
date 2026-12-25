@@ -355,7 +355,7 @@ async fn check_assignee(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    match access::role_of(&mut *conn, user_id, project_id).await? {
+    match access::ticket_role_of(&mut *conn, user_id, project_id).await? {
         Some(role) if role >= ProjectRole::Member => {}
         _ => errors.add("assignee_id", "must be an active member of the project"),
     }
@@ -1237,86 +1237,19 @@ pub async fn bulk_update(
 
 pub type Placement = rank::Placement<Uuid>;
 
+static RANKED: rank::Ranked = rank::Ranked {
+    table: "issues",
+    list: "project_id",
+    constraint: "issues_rank_key",
+};
+
 /// A project's issues as a [`rank::RankStore`]. Use inside a transaction that
 /// holds the project lock.
-pub struct ProjectRanks<'c> {
-    pub conn: &'c mut PgConnection,
-    pub project_id: Uuid,
-}
-
-impl rank::RankStore for ProjectRanks<'_> {
-    type Id = Uuid;
-
-    async fn rank_of(&mut self, id: Uuid) -> ApiResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT rank FROM issues WHERE id = $1 AND project_id = $2")
-                .bind(id)
-                .bind(self.project_id)
-                .fetch_optional(&mut *self.conn)
-                .await?,
-        )
-    }
-
-    async fn below(
-        &mut self,
-        rank: &str,
-        exclude: Uuid,
-        limit: usize,
-    ) -> ApiResult<Vec<(Uuid, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank < $2 AND id <> $3
-              ORDER BY rank DESC LIMIT $4",
-        )
-        .bind(self.project_id)
-        .bind(rank)
-        .bind(exclude)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&mut *self.conn)
-        .await?)
-    }
-
-    async fn above(
-        &mut self,
-        rank: &str,
-        exclude: Uuid,
-        limit: usize,
-    ) -> ApiResult<Vec<(Uuid, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT id, rank FROM issues WHERE project_id = $1 AND rank > $2 AND id <> $3
-              ORDER BY rank LIMIT $4",
-        )
-        .bind(self.project_id)
-        .bind(rank)
-        .bind(exclude)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&mut *self.conn)
-        .await?)
-    }
-
-    async fn write(&mut self, ranks: &[(Uuid, String)]) -> ApiResult<()> {
-        let (ids, values): (Vec<Uuid>, Vec<String>) = ranks.iter().cloned().unzip();
-        // Respacing may move a value from one row to its neighbour.
-        if ranks.len() > 1 {
-            sqlx::query("SET CONSTRAINTS issues_rank_key DEFERRED")
-                .execute(&mut *self.conn)
-                .await?;
-        }
-        sqlx::query(
-            "UPDATE issues i SET rank = x.rank
-               FROM unnest($1::uuid[], $2::text[]) AS x(id, rank)
-              WHERE i.id = x.id AND i.project_id = $3",
-        )
-        .bind(&ids)
-        .bind(&values)
-        .bind(self.project_id)
-        .execute(&mut *self.conn)
-        .await?;
-        if ranks.len() > 1 {
-            sqlx::query("SET CONSTRAINTS issues_rank_key IMMEDIATE")
-                .execute(&mut *self.conn)
-                .await?;
-        }
-        Ok(())
+pub fn project_ranks(conn: &mut PgConnection, project_id: Uuid) -> rank::RankedRows<'_> {
+    rank::RankedRows {
+        conn,
+        of: &RANKED,
+        list: project_id,
     }
 }
 
@@ -1378,10 +1311,7 @@ pub async fn rebalance(
             .await?;
     let ranks = rank::spread(ids.len());
     let changes: Vec<(Uuid, String)> = ids.into_iter().zip(ranks).collect();
-    let mut store = ProjectRanks {
-        conn: &mut *conn,
-        project_id,
-    };
+    let mut store = project_ranks(conn, project_id);
     rank::RankStore::write(&mut store, &changes).await?;
     publish_reranked(conn, events, project_id, None, &changes).await
 }
@@ -1399,10 +1329,7 @@ async fn place(
         Placement::Before(_) => "before",
         Placement::After(_) => "after",
     };
-    let mut store = ProjectRanks {
-        conn: &mut *conn,
-        project_id,
-    };
+    let mut store = project_ranks(conn, project_id);
     let changes = rank::place(&mut store, issue_id, placement)
         .await
         .map_err(|e| match e {

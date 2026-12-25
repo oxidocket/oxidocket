@@ -752,6 +752,14 @@ about N minutes." Reads keep working. These writes stay open for everyone:
   and out, so an administrator can always get in to switch it off);
 - `PUT /api/v1/me/preferences` (personal UI preferences such as the theme).
 
+**What administrators see in the audit log.** The log covers every project,
+also those an administrator is not a member of and those whose tickets or pages
+are turned off. An entry names what it is about: a project by its name and key,
+an issue by its key, and a board, sprint, status, issue type or saved filter by
+its name. Entries about deleted issues keep the summary (with email addresses
+removed). Turning tickets off hides them in the project, but not here. A page is
+only named by its short id: its title, address and text are never in the log.
+
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
 with retry, cancel and `/admin/jobs/stats`; `/admin/sessions` and

@@ -227,7 +227,7 @@ async fn unknown_names(
     guard::run(&state.db, user, Class::Interactive, async move {
         let mut tx = guard::timed(&db).await?;
         let scope = guard::scope(&mut tx, user).await?;
-        let found = names::unknown(&mut tx, &scope.projects, &refs).await?;
+        let found = names::unknown(&mut tx, &scope, &refs).await?;
         tx.commit().await?;
         Ok(found)
     })

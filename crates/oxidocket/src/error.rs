@@ -24,6 +24,10 @@ pub enum ApiError {
     Forbidden(String),
     #[error("{0} not found")]
     NotFound(String),
+    /// A 404 with its own problem `type` (e.g. `tickets_disabled`). It says
+    /// that something exists: only for callers who may know.
+    #[error("{1}")]
+    NotFoundOf(&'static str, String),
     #[error("{0}")]
     Conflict(String),
     /// A 409 with its own problem `type` (e.g. `wip_check_unavailable`).
@@ -78,7 +82,7 @@ impl ApiError {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::PasswordChangeRequired => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::NotFound(_) | Self::NotFoundOf(..) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::ConflictOf(..) | Self::IdentityChanged => {
                 StatusCode::CONFLICT
             }
@@ -98,7 +102,7 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
-            Self::ConflictOf(kind, _) => kind,
+            Self::ConflictOf(kind, _) | Self::NotFoundOf(kind, _) => kind,
             Self::IdentityChanged => "identity_changed",
             Self::PasswordChangeRequired => "password_change_required",
             Self::BadRequest(_) => "bad_request",
@@ -125,6 +129,29 @@ pub struct Problem {
     /// Present for `validation_failed`: field -> messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// A [`Problem`], or one with more members, as `application/problem+json`.
+pub fn problem_response(status: StatusCode, body: &impl Serialize) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    res
+}
+
+impl Problem {
+    /// The problem of a stale edit, whose response also has what is stored now.
+    pub fn stale(detail: &str) -> Self {
+        Self {
+            kind: "conflict".to_owned(),
+            title: "Conflict".to_owned(),
+            status: StatusCode::CONFLICT.as_u16(),
+            detail: Some(detail.to_owned()),
+            errors: None,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -154,11 +181,7 @@ impl IntoResponse for ApiError {
             detail,
             errors,
         };
-        let mut res = (status, Json(body)).into_response();
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
+        let mut res = problem_response(status, &body);
         if overloaded {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -248,12 +271,7 @@ pub async fn problem_json_errors(
         },
         errors: None,
     };
-    let mut res = (status, Json(body)).into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
-    res
+    problem_response(status, &body)
 }
 
 #[cfg(test)]

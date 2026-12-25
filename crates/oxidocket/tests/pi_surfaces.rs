@@ -41,6 +41,8 @@ pub struct Addresses {
     pub mcp: &'static str,
     pub mentioned: &'static str,
     pub job: &'static str,
+    pub page_title: &'static str,
+    pub page_body: &'static str,
 }
 
 pub const A: Addresses = Addresses {
@@ -59,6 +61,8 @@ pub const A: Addresses = Addresses {
     mcp: "Mcp.pi7q@zz-pi-test.example",
     mentioned: "Mentioned.pi7q@zz-pi-test.example",
     job: "Job.pi7q@zz-pi-test.example",
+    page_title: "PageTitle.pi7q@zz-pi-test.example",
+    page_body: "PageBody.pi7q@zz-pi-test.example",
 };
 
 impl Addresses {
@@ -79,6 +83,8 @@ impl Addresses {
             self.mcp,
             self.mentioned,
             self.job,
+            self.page_title,
+            self.page_body,
         ]
     }
 }
@@ -97,6 +103,7 @@ pub struct Fx {
     pub kanban_id: String,
     pub sprint_id: String,
     pub filter_id: String,
+    pub page_id: String,
 }
 
 pub async fn fixture(pool: PgPool) -> Fx {
@@ -197,6 +204,25 @@ pub async fn fixture(pool: PgPool) -> Fx {
     filter.assert_status(201);
     let filter_id = filter.json["id"].as_str().unwrap().to_owned();
 
+    // A page (its slug is made of the title), and one below it.
+    let page = app
+        .post("/api/v1/projects/PIT/pages")
+        .token(member)
+        .json(json!({
+            "title": format!("Ask {}", A.page_title),
+            "body": format!("or {}", A.page_body)
+        }))
+        .send()
+        .await;
+    page.assert_status(201);
+    let page_id = page.json["id"].as_str().unwrap().to_owned();
+    app.post("/api/v1/projects/PIT/pages")
+        .token(member)
+        .json(json!({ "title": "Below", "parent_id": page_id }))
+        .send()
+        .await
+        .assert_status(201);
+
     // A token name (browser sessions only).
     let cookie = app.session(member).await;
     app.post("/api/v1/me/tokens")
@@ -266,6 +292,7 @@ pub async fn fixture(pool: PgPool) -> Fx {
         kanban_id,
         sprint_id,
         filter_id,
+        page_id,
     }
 }
 
@@ -415,6 +442,26 @@ async fn every_surface_shows_the_original_text(pool: PgPool) {
             .await
             .contains(A.filter_name)
     );
+    // Pages: the page, its version, and its title in the tree and the trash.
+    let page = format!("/api/v1/pages/{}", fx.page_id);
+    for path in [page.clone(), format!("{page}/versions/1")] {
+        let shown = body_of(app, member, &path).await;
+        for a in [A.page_title, A.page_body] {
+            assert!(shown.contains(a), "{path} shows {a}: {shown}");
+        }
+    }
+    let versions = format!("{page}/versions");
+    for path in ["/api/v1/projects/PIT/pages", versions.as_str()] {
+        let shown = body_of(app, member, path).await;
+        assert!(shown.contains(A.page_title), "{path}: {shown}");
+    }
+    app.delete(&page)
+        .token(member)
+        .send()
+        .await
+        .assert_status(204);
+    let trash = body_of(app, member, "/api/v1/projects/PIT/pages/trash").await;
+    assert!(trash.contains(A.page_title), "{trash}");
     // Tokens.
     let cookie = app.session(member).await;
     let tokens = app.get("/api/v1/me/tokens").session(&cookie).send().await;
@@ -1582,6 +1629,10 @@ async fn an_erased_address_reads_removed_on_every_surface(pool: PgPool) {
         (true, format!("/api/v1/boards/{}/backlog", fx.board_id)),
         (true, "/api/v1/notifications".to_owned()),
         (false, format!("/api/v1/filters/{}", fx.filter_id)),
+        (false, format!("/api/v1/pages/{}", fx.page_id)),
+        (false, format!("/api/v1/pages/{}/versions", fx.page_id)),
+        (false, format!("/api/v1/pages/{}/versions/1", fx.page_id)),
+        (false, "/api/v1/projects/PIT/pages".to_owned()),
         (
             false,
             "/api/v1/search/issues?oql=project%20%3D%20PIT".to_owned(),

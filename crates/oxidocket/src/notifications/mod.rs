@@ -23,7 +23,8 @@
 //! one unread entry until it is read.
 //!
 //! **Reading.** Every query only returns notifications whose project the
-//! user can still see (`project_role_of`), so losing access hides them.
+//! user can still see (`ticket_role_of`), so losing access,
+//! or switching the project's tickets off, hides them.
 //! New and changed entries are pushed on the user's `user:<id>` SSE topic.
 
 pub mod mentions;
@@ -357,7 +358,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
         "SELECT u.id, COALESCE(s.mentioned, true), COALESCE(s.assigned, true),
                 COALESCE(s.commented, true), COALESCE(s.updated, true), COALESCE(s.resolved, true)
            FROM users u LEFT JOIN notification_settings s ON s.user_id = u.id
-          WHERE u.id = ANY($1) AND u.is_active AND project_role_of(u.id, $2) IS NOT NULL
+          WHERE u.id = ANY($1) AND u.is_active AND ticket_role_of(u.id, $2) IS NOT NULL
           ORDER BY u.id",
     )
     .bind(&ids)
@@ -394,7 +395,7 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
     let unread: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT n.user_id, count(*) FROM notifications n
           WHERE n.user_id = ANY($1) AND n.read_at IS NULL
-            AND project_role_of(n.user_id, n.project_id) IS NOT NULL
+            AND ticket_role_of(n.user_id, n.project_id) IS NOT NULL
           GROUP BY n.user_id",
     )
     .bind(&users)
@@ -572,7 +573,7 @@ pub async fn list(
            JOIN projects p ON p.id = n.project_id
       LEFT JOIN users a ON a.id = n.actor_id
           WHERE n.user_id = $1
-            AND project_role_of($1, n.project_id) IS NOT NULL
+            AND ticket_role_of($1, n.project_id) IS NOT NULL
             AND (NOT $2 OR n.read_at IS NULL)
             AND ($3::timestamptz IS NULL OR (n.updated_at, n.id) < ($3, $4))
           ORDER BY n.updated_at DESC, n.id DESC
@@ -602,7 +603,7 @@ pub async fn unread_count<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::R
     sqlx::query_scalar(
         "SELECT count(*) FROM notifications n
           WHERE n.user_id = $1 AND n.read_at IS NULL
-            AND project_role_of($1, n.project_id) IS NOT NULL",
+            AND ticket_role_of($1, n.project_id) IS NOT NULL",
     )
     .bind(user_id)
     .fetch_one(db)
@@ -621,7 +622,7 @@ pub async fn mark_read(
         "UPDATE notifications n SET read_at = now()
           WHERE n.user_id = $1 AND n.read_at IS NULL
             AND ($2::uuid[] IS NULL OR n.id = ANY($2))
-            AND project_role_of($1, n.project_id) IS NOT NULL",
+            AND ticket_role_of($1, n.project_id) IS NOT NULL",
     )
     .bind(user_id)
     .bind(ids)

@@ -213,7 +213,7 @@ fn subject_id(r: &Row) -> Option<Uuid> {
 
 /// Display names for targets, by target type: one query per type present.
 /// `(type, SQL)`; each query takes the ids as `$1` and returns `(id, name)`.
-const TARGET_NAMES: [(&str, &str); 10] = [
+const TARGET_NAMES: [(&str, &str); 11] = [
     (
         "project",
         "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1)",
@@ -257,6 +257,12 @@ const TARGET_NAMES: [(&str, &str); 10] = [
         "SELECT c.id::text, p.key || '-' || i.number FROM comments c
            JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id
           WHERE c.id = ANY($1)",
+    ),
+    // Not its title: administrators read this log, also about pages that they
+    // cannot open.
+    (
+        "page",
+        "SELECT id::text, short_id FROM pages WHERE id = ANY($1)",
     ),
 ];
 
@@ -316,7 +322,7 @@ fn recorded_name(target_type: &str, data: &Value) -> Option<String> {
     if target_type == "project" {
         return Some(format!("{} ({})", field("name")?, field("key")?));
     }
-    ["name", "key"]
+    ["name", "key", "short_id"]
         .into_iter()
         .find_map(field)
         .map(str::to_owned)

@@ -44,6 +44,7 @@ pub fn job_registry() -> JobRegistry {
         crate::attachments::run_cleanup_job,
     );
     reg.register(crate::notifications::JOB, crate::notifications::run_job);
+    reg.register(crate::pages::trash::JOB, crate::pages::trash::run_job);
     reg
 }
 
@@ -241,9 +242,21 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 
 /// The path as it may be logged: a username in `/users/{id or username}` is
 /// personal data, so anything there that is not an id becomes `:username`.
+/// The address of a page (served to a browser that opens it) holds the titles
+/// of private pages, and that of a personal space also a username.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
-    const PREFIX: &str = "/api/v1/users/";
-    let Some(rest) = path.strip_prefix(PREFIX) else {
+    const USERS: &str = "/api/v1/users/";
+    if path.starts_with("/u/") {
+        return "/u/:path".into();
+    }
+    if let Some((project, page)) = path
+        .strip_prefix("/projects/")
+        .and_then(|rest| rest.split_once("/pages/"))
+        && !page.is_empty()
+    {
+        return format!("/projects/{project}/pages/:path").into();
+    }
+    let Some(rest) = path.strip_prefix(USERS) else {
         return path.into();
     };
     let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
@@ -251,9 +264,9 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         return path.into();
     }
     if tail.is_empty() {
-        format!("{PREFIX}:username").into()
+        format!("{USERS}:username").into()
     } else {
-        format!("{PREFIX}:username/{tail}").into()
+        format!("{USERS}:username/{tail}").into()
     }
 }
 
@@ -313,6 +326,26 @@ mod tests {
             loggable_path("/api/v1/projects/OXI"),
             "/api/v1/projects/OXI"
         );
+    }
+
+    #[test]
+    fn titles_of_pages_do_not_reach_the_logs() {
+        for (path, logged) in [
+            (
+                "/projects/OXI/pages/layoffs/plan-k7m2qx9a",
+                "/projects/OXI/pages/:path",
+            ),
+            ("/u/ada/diary-k7m2qx9a", "/u/:path"),
+            ("/u/ada", "/u/:path"),
+            ("/p/k7m2qx9a", "/p/k7m2qx9a"),
+            ("/projects/OXI/pages", "/projects/OXI/pages"),
+            (
+                "/api/v1/projects/OXI/pages/trash",
+                "/api/v1/projects/OXI/pages/trash",
+            ),
+        ] {
+            assert_eq!(loggable_path(path), logged);
+        }
     }
 
     #[test]

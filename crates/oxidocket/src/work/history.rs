@@ -252,7 +252,7 @@ pub async fn activity(
                  SELECT 1 FROM issues o
                   WHERE o.id = (COALESCE(NULLIF(h.new_value, 'null'::jsonb), h.old_value)
                                 ->> 'issue_id')::uuid
-                    AND project_role_of($5, o.project_id) IS NOT NULL))
+                    AND ticket_role_of($5, o.project_id) IS NOT NULL))
       UNION ALL
          SELECT 'comment', c.id::text, c.created_at, c.author_id,
                 u.username_ct, u.display_name_ct, u.avatar_url_ct,

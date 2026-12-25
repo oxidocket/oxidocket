@@ -45,7 +45,7 @@ async fn list_boards(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Board>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let ids = boards::list(&state.db, p.id).await?;
     let mut conn = state.db.acquire().await?;
     let mut out = Vec::with_capacity(ids.len());
@@ -71,7 +71,7 @@ async fn create_board(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewBoard>,
 ) -> Result<(StatusCode, Json<Board>), SearchError> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let oql = body.filter_oql.clone();
     let mut tx = state.db.begin().await?;
     let board = boards::create(

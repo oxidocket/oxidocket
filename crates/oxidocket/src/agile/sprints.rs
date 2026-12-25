@@ -1063,7 +1063,7 @@ pub async fn sprint_ids(
         "SELECT s.id FROM sprints s
           WHERE s.state = ANY($3)
             AND ($2::uuid IS NULL OR s.project_id = $2)
-            AND project_role_of($1, s.project_id) IS NOT NULL
+            AND ticket_role_of($1, s.project_id) IS NOT NULL
           ORDER BY s.started_at NULLS LAST, s.number, s.id",
     )
     .bind(user_id)

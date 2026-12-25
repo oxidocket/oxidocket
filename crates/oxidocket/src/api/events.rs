@@ -20,7 +20,7 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::error::RecvError;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -31,8 +31,12 @@ use crate::{
         self, AuthUser,
         authz::{self, ProjectRole},
     },
-    coord::{events::Event, shutdown::Shutdown},
+    coord::{
+        events::{Event, Events, Subscriber},
+        shutdown::Shutdown,
+    },
     error::{ApiError, ApiResult, Problem},
+    pages,
     state::AppState,
     work::access,
 };
@@ -44,8 +48,8 @@ const MAX_TOPICS: usize = 100;
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct StreamParams {
-    /// Comma-separated topics: `project:<id>`, `issue:<id>`, `user:<your id>`,
-    /// `instance` (instance settings changed: refetch `GET /instance`).
+    /// Comma-separated topics: `project:<id>`, `issue:<id>`, `page:<id>`,
+    /// `user:<your id>`, `instance` (instance settings changed: refetch `GET /instance`).
     topics: String,
 }
 
@@ -68,7 +72,7 @@ fn parse_topics(raw: &str) -> ApiResult<Vec<(String, Uuid)>> {
             .then(|| (INSTANCE.to_owned(), Uuid::nil()))
             .or_else(|| {
                 t.split_once(':')
-                    .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "user"))
+                    .filter(|(kind, _)| matches!(*kind, "project" | "issue" | "page" | "user"))
                     .and_then(|(kind, id)| Some((kind.to_owned(), Uuid::try_parse(id).ok()?)))
             });
         let Some(topic) = parsed else {
@@ -98,6 +102,12 @@ async fn authorize(db: &PgPool, user: &AuthUser, kind: &str, id: Uuid) -> ApiRes
         "issue" => access::issue(db, user, &id.to_string(), ProjectRole::Viewer)
             .await
             .map(drop),
+        "page" => {
+            let mut conn = db.acquire().await?;
+            pages::access::page(&mut conn, user.id, &id.to_string(), ProjectRole::Viewer)
+                .await
+                .map(drop)
+        }
         _ if id == user.id => Ok(()),
         _ => Err(ApiError::not_found("topic")),
     }
@@ -141,14 +151,25 @@ impl Credential {
 }
 
 /// Events that can change who may see what: re-check access at once.
-const ACCESS_EVENTS: [&str; 6] = [
+const ACCESS_EVENTS: [&str; 7] = [
     "member.removed",
     "member.updated",
     "project.updated",
     "issue.deleted",
+    // To the trash, which viewers cannot see, or for good.
+    "page.deleted",
     "token.revoked",
     "session.revoked",
 ];
+
+/// A page moved to another project, with other members. (Moves in a project
+/// are frequent and change nobody's access.)
+fn left_project(ev: &Event) -> bool {
+    ev.kind == "page.moved"
+        && ev.data["fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| f == "project"))
+}
 
 async fn authorize_all(db: &PgPool, user: &AuthUser, topics: &[(String, Uuid)]) -> ApiResult<()> {
     let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
@@ -174,10 +195,31 @@ fn sse_event(kind: &str, data: &serde_json::Value) -> SseEvent {
     SseEvent::default().event(kind).data(data.to_string())
 }
 
+/// The topics of the followed projects, and of the projects that the followed
+/// issues and pages are in.
+async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSet<String>> {
+    let ids_of = |kind: &str| -> Vec<Uuid> {
+        let of_kind = topics.iter().filter(|(k, _)| k == kind);
+        of_kind.map(|(_, id)| *id).collect()
+    };
+    let found: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT project_id FROM issues WHERE id = ANY($1)
+         UNION SELECT project_id FROM pages WHERE id = ANY($2)",
+    )
+    .bind(ids_of("issue"))
+    .bind(ids_of("page"))
+    .fetch_all(db)
+    .await?;
+    let projects = found.into_iter().chain(ids_of("project"));
+    Ok(projects.map(|id| format!("project:{id}")).collect())
+}
+
 struct Subscription {
-    rx: broadcast::Receiver<Event>,
+    events: Events,
+    from: Subscriber,
     /// `project:<id>` of every followed project and of every followed issue's
-    /// project: their access changes (e.g. going private) re-check at once.
+    /// and page's project: their access changes (e.g. going private) re-check at once.
+    /// Followed pages can move to another one: see [`Self::watch`].
     watched_projects: HashSet<String>,
     /// Ends the stream on SIGTERM, so open streams do not hold up graceful
     /// shutdown (clients reconnect to another pod).
@@ -195,11 +237,35 @@ impl Subscription {
     /// Could `ev` change what this subscriber may see? (A membership change
     /// of this user anywhere, or an access-relevant change on a followed topic.)
     fn affects_access(&self, ev: &Event) -> bool {
-        ACCESS_EVENTS.contains(&ev.kind.as_str())
+        (ACCESS_EVENTS.contains(&ev.kind.as_str()) || left_project(ev))
             && (self.watched_projects.contains(&ev.topic)
                 || self.topics.contains(&ev.topic)
                 || ev.topic == format!("user:{}", self.user.id)
                 || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
+    }
+
+    /// Watch the projects that the followed issues and pages are in now. Look
+    /// again after subscribing: a page may have moved on before.
+    async fn watch(&mut self) -> ApiResult<()> {
+        loop {
+            let now = projects_of(&self.db, &self.parsed).await?;
+            if now == self.watched_projects {
+                return Ok(());
+            }
+            // The topics delivered, plus those only watched for access changes
+            // (these projects, and our own `user:` topic).
+            let own = format!("user:{}", self.user.id);
+            let all = self.topics.iter().chain(&now).cloned().chain([own]);
+            self.events.set_topics(&self.from, all);
+            self.watched_projects = now;
+        }
+    }
+
+    /// Whether the user can see every topic. What changes that from now on is
+    /// noticed, as the projects are watched before.
+    async fn authorize(&mut self) -> ApiResult<()> {
+        self.watch().await?;
+        authorize_all(&self.db, &self.user, &self.parsed).await
     }
 
     /// Still allowed? Otherwise the `revoked` event that ends the stream.
@@ -209,7 +275,7 @@ impl Subscription {
             None => true,
         };
         let result = if credential_ok {
-            authorize_all(&self.db, &self.user, &self.parsed).await
+            self.authorize().await
         } else {
             Err(ApiError::Unauthenticated)
         };
@@ -233,7 +299,7 @@ impl Subscription {
                     self.done = true;
                     return Some((Ok(sse_event("shutdown", &json!({}))), self));
                 }
-                msg = self.rx.recv() => match msg {
+                msg = self.from.rx.recv() => match msg {
                     Ok(ev) => {
                         if self.affects_access(&ev)
                             && let Some(revoked) = self.still_allowed().await
@@ -246,6 +312,10 @@ impl Subscription {
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
+                        // One of them may have been about access.
+                        if let Some(revoked) = self.still_allowed().await {
+                            return Some((Ok(revoked), self));
+                        }
                         let data = json!({ "missed": missed });
                         return Some((Ok(sse_event("resync", &data)), self));
                     }
@@ -281,40 +351,15 @@ async fn stream_events(
     QueryParams(params): QueryParams<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
-    authorize_all(&state.db, &user, &parsed).await?;
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
-    let issue_ids: Vec<Uuid> = parsed
-        .iter()
-        .filter(|(k, _)| k == "issue")
-        .map(|(_, id)| *id)
-        .collect();
-    let mut watched_projects: HashSet<String> =
-        sqlx::query_scalar::<_, Uuid>("SELECT DISTINCT project_id FROM issues WHERE id = ANY($1)")
-            .bind(&issue_ids)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .map(|id| format!("project:{id}"))
-            .collect();
-    watched_projects.extend(topics.iter().filter(|t| t.starts_with("project:")).cloned());
-    // Subscribe before replying so nothing published after `ready` is missed:
-    // to the topics delivered, plus those only watched for access changes
-    // (the projects of followed issues, and our own `user:` topic).
-    let own = format!("user:{}", user.id);
-    let rx = state.events.subscribe_topics(
-        topics
-            .iter()
-            .chain(watched_projects.iter())
-            .cloned()
-            .chain(std::iter::once(own)),
-    );
-    let ready = sse_event("ready", &json!({ "topics": topics }));
+    let own = [format!("user:{}", user.id)];
     let mut recheck = tokio::time::interval(RECHECK);
     recheck.reset(); // the first tick would fire immediately
-    let sub = Subscription {
-        rx,
+    let mut sub = Subscription {
+        events: state.events.clone(),
+        from: state.events.subscriber(own.iter().chain(&topics).cloned()),
         shutdown: state.shutdown.clone(),
-        watched_projects,
+        watched_projects: HashSet::new(),
         topics,
         parsed,
         db: state.db.clone(),
@@ -323,6 +368,9 @@ async fn stream_events(
         recheck,
         done: false,
     };
+    // Before replying, so nothing published after `ready` is missed.
+    sub.authorize().await?;
+    let ready = sse_event("ready", &json!({ "topics": sub.topics }));
     let stream =
         stream::once(async move { Ok(ready) }).chain(stream::unfold(sub, Subscription::next));
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(HEARTBEAT).text("heartbeat")))

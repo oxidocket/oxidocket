@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
+  import { untrack } from 'svelte';
   import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's boards: `/projects/KEY/boards` opens the last board you
   // used (or the first); `/projects/KEY/boards/ID/:tab` shows one board's
@@ -35,6 +36,7 @@
   import { nav, navigate, page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
+  import TicketsOff from './projects/TicketsOff.svelte';
 
   /** @type {{ params: { key: string, board?: string, tab?: string } }} */
   let { params } = $props();
@@ -58,7 +60,7 @@
   const openKey = $derived(nav.query.issue ? String(nav.query.issue).toUpperCase() : null);
   const sprintParam = $derived(nav.query.sprint ? String(nav.query.sprint) : null);
 
-  if (nav.query.issue) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
+  if (nav.query.issue && untrack(() => meta.ticketsOn)) issueStore.refresh(String(nav.query.issue).toUpperCase()).catch(() => {});
 
   $effect(() => {
     meta.load();
@@ -174,6 +176,8 @@
       {meta.error}
       {#snippet actions()}<Button icon="refresh" onclick={() => meta.load({ force: true })}>Try again</Button>{/snippet}
     </EmptyState>
+  {:else if project && !meta.ticketsOn}
+    <TicketsOff projectKey={project.key} name={project.name} isAdmin={meta.isAdmin} />
   {:else if project && boards && !boards.length}
     <EmptyState level={1} icon="board" title="No boards in {project.name} yet">
       Boards show the project's issues as cards in columns. Kanban boards follow the flow of work; Scrum boards plan it into sprints.

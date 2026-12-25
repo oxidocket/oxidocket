@@ -26,7 +26,7 @@ use crate::{
     work::{
         hooks::{Guards, ProposedValues},
         issue_topic,
-        issues::{self, Enforce, IssueChanges, Priority, ProjectRanks, RankPlacement},
+        issues::{self, Enforce, IssueChanges, Priority, RankPlacement},
         lock_project,
         rank::{self, Placement, RankStore},
         statuses,
@@ -665,10 +665,7 @@ pub async fn place_ranks(
 ) -> ApiResult<Vec<(Uuid, String)>> {
     let changes = match board.ordering {
         Ordering::Project => {
-            let mut store = ProjectRanks {
-                conn: &mut *conn,
-                project_id: board.project_id,
-            };
+            let mut store = issues::project_ranks(conn, board.project_id);
             place_all(&mut store, ids, first).await?
         }
         Ordering::Board => {

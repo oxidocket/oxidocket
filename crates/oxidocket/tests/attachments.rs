@@ -422,6 +422,35 @@ async fn only_members_upload_and_only_to_active_projects(pool: PgPool) {
     assert_eq!(count(app.db(), "attachments").await, 4);
 }
 
+/// Files belong to the project, not to its tickets or its pages.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_project_with_either_area_has_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "ARE").await;
+    for (tickets, pages) in [(true, false), (false, true)] {
+        let areas = json!({ "tickets_enabled": tickets, "pages_enabled": pages });
+        app.patch("/api/v1/projects/ARE")
+            .token(&t.admin)
+            .json(areas)
+            .send()
+            .await
+            .assert_status(200);
+        let file = upload(&app, &t.member, "ARE", "a", b"a file").await;
+        assert_eq!(usage(&app, &t.viewer, "ARE").await["files"], 1);
+        app.get("/api/v1/projects/ARE/attachments/unused")
+            .token(&t.member)
+            .send()
+            .await
+            .assert_status(200);
+        assert_eq!(status(&app, &t.member, &file).await, 200);
+        app.delete(&format!("/api/v1/attachments/{}", id(&file)))
+            .token(&t.member)
+            .send()
+            .await
+            .assert_status(204);
+    }
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_file_needs_a_name_and_content(pool: PgPool) {
     let app = TestApp::new(pool);

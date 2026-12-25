@@ -24,6 +24,8 @@ pub mod invitations;
 pub mod mcp;
 pub mod metrics;
 pub mod notifications;
+pub mod pages;
+pub mod percent;
 pub mod pi;
 pub mod pii;
 pub mod portability;

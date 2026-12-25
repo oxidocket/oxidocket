@@ -1,0 +1,338 @@
+{
+  "about": "Shared by the Rust and JavaScript tests of page addresses. A slug keeps the characters of /[\\p{L}\\p{N}\\p{Mn}\\p{Mc}]/u, lowercased; every run of others is one hyphen; lengths count code points. Email addresses are replaced on the server only, so entries with one are marked `server`.",
+  "slugs": [
+    {
+      "title": "Install",
+      "slug": "install"
+    },
+    {
+      "title": "Install on Kubernetes (v1.30)",
+      "slug": "install-on-kubernetes-v1-30"
+    },
+    {
+      "title": "  --Hello,   world!--  ",
+      "slug": "hello-world"
+    },
+    {
+      "title": "snake_case and/or",
+      "slug": "snake-case-and-or"
+    },
+    {
+      "title": "Café Zürich",
+      "slug": "café-zürich"
+    },
+    {
+      "title": "Café",
+      "slug": "café"
+    },
+    {
+      "title": "見出し 2",
+      "slug": "見出し-2"
+    },
+    {
+      "title": "हिन्दी पृष्ठ",
+      "slug": "हिन्दी-पृष्ठ"
+    },
+    {
+      "title": "İstanbul",
+      "slug": "i̇stanbul"
+    },
+    {
+      "title": "ΟΔΟΣ ΣΟΦΟΣ",
+      "slug": "οδος-σοφος"
+    },
+    {
+      "title": "½ price Ⅳ",
+      "slug": "½-price-ⅳ"
+    },
+    {
+      "title": "1⃣ first",
+      "slug": "1-first"
+    },
+    {
+      "title": "🚀 Launch 🚀 plan",
+      "slug": "launch-plan"
+    },
+    {
+      "title": "🚀",
+      "slug": "untitled"
+    },
+    {
+      "title": "...",
+      "slug": "untitled"
+    },
+    {
+      "title": "",
+      "slug": "untitled"
+    },
+    {
+      "title": "Release 23456789",
+      "slug": "release-23456789"
+    },
+    {
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bc",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bc",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b"
+    },
+    {
+      "title": "Ask ada@example.com first",
+      "slug": "ask-email-first",
+      "server": true
+    },
+    {
+      "title": "ada@example.com",
+      "slug": "email",
+      "server": true
+    }
+  ],
+  "free": [
+    {
+      "slug": "install",
+      "taken": [],
+      "free": "install"
+    },
+    {
+      "slug": "install",
+      "taken": [
+        "install"
+      ],
+      "free": "install-2"
+    },
+    {
+      "slug": "install",
+      "taken": [
+        "install",
+        "install-2",
+        "install-4"
+      ],
+      "free": "install-3"
+    },
+    {
+      "slug": "install",
+      "taken": [
+        "install-2"
+      ],
+      "free": "install"
+    },
+    {
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "taken": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "free": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
+    },
+    {
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bc",
+      "taken": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bc"
+      ],
+      "free": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2"
+    }
+  ],
+  "paths": [
+    {
+      "project": "OXI",
+      "slugs": [
+        "install"
+      ],
+      "short_id": "k7m2qx9a",
+      "path": "/projects/OXI/pages/install-k7m2qx9a"
+    },
+    {
+      "project": "OXI",
+      "slugs": [
+        "guides",
+        "admin",
+        "install-2"
+      ],
+      "short_id": "k7m2qx9a",
+      "path": "/projects/OXI/pages/guides/admin/install-2-k7m2qx9a"
+    },
+    {
+      "project": "OXI",
+      "slugs": [
+        "café",
+        "見"
+      ],
+      "short_id": "23456789",
+      "path": "/projects/OXI/pages/caf%C3%A9/%E8%A6%8B-23456789"
+    },
+    {
+      "space": "ada.l",
+      "slugs": [
+        "notes"
+      ],
+      "short_id": "abcdefg2",
+      "path": "/u/ada.l/notes-abcdefg2"
+    },
+    {
+      "space": "zoë b",
+      "slugs": [
+        "notes",
+        "today"
+      ],
+      "short_id": "abcdefg2",
+      "path": "/u/zo%C3%AB%20b/notes/today-abcdefg2"
+    }
+  ],
+  "read": [
+    {
+      "path": "/p/k7m2qx9a",
+      "permanent": "k7m2qx9a"
+    },
+    {
+      "path": "/p/k7m2qx9a/",
+      "permanent": "k7m2qx9a"
+    },
+    {
+      "path": "/projects/OXI/pages/café/install",
+      "project": "OXI",
+      "slugs": [
+        "café",
+        "install"
+      ]
+    },
+    {
+      "path": "/projects/OXI/pages/caf%c3%a9/install/",
+      "project": "OXI",
+      "slugs": [
+        "café",
+        "install"
+      ]
+    },
+    {
+      "path": "/u/ada/notes",
+      "space": "ada",
+      "slugs": [
+        "notes"
+      ]
+    },
+    {
+      "path": "/projects/OXI/pages/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a",
+      "project": "OXI",
+      "slugs": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ]
+    },
+    {
+      "path": "",
+      "none": true
+    },
+    {
+      "path": "/",
+      "none": true
+    },
+    {
+      "path": "p/k7m2qx9a",
+      "none": true
+    },
+    {
+      "path": "/p/",
+      "none": true
+    },
+    {
+      "path": "/p/short",
+      "none": true
+    },
+    {
+      "path": "/p/k7m2qx9l",
+      "none": true
+    },
+    {
+      "path": "/p/abcdefgh",
+      "none": true
+    },
+    {
+      "path": "/p/k7m2qx9a/more",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/pages",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/pages/",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/boards/x",
+      "none": true
+    },
+    {
+      "path": "/u/ada",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/pages/%ff",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/pages/%2",
+      "none": true
+    },
+    {
+      "path": "/projects/OXI/pages/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a",
+      "none": true
+    }
+  ],
+  "last_segments": [
+    {
+      "segment": "install-k7m2qx9a",
+      "slug": "install",
+      "short_id": "k7m2qx9a"
+    },
+    {
+      "segment": "install-2-k7m2qx9a",
+      "slug": "install-2",
+      "short_id": "k7m2qx9a"
+    },
+    {
+      "segment": "install"
+    },
+    {
+      "segment": "-k7m2qx9a"
+    },
+    {
+      "segment": "k7m2qx9a"
+    },
+    {
+      "segment": "self-hosting"
+    },
+    {
+      "segment": "read-abcdefgh"
+    },
+    {
+      "segment": "install-K7M2QX9A"
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import { projects } from './projects.svelte.js';
 import { toast } from './toasts.svelte.js';
 import { writesPaused, WRITES_PAUSED } from './instance.svelte.js';
 import { nav } from './nav.svelte.js';
+import { canCreateIssues, hasTickets } from '../lib/projects.js';
 
 // Screens that belong to one project (and set `contextProject`).
 const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue']);
@@ -31,8 +32,6 @@ export const issueUi = $state({
   lastProject: readLast(),
 });
 
-const canContribute = (p) => !p.is_archived && ['member', 'admin'].includes(p.my_role);
-
 /**
  * Why creating an issue (in project `key`, or anywhere) isn't possible, or
  * null when it is. The single source for every path that offers creation:
@@ -41,10 +40,11 @@ const canContribute = (p) => !p.is_archived && ['member', 'admin'].includes(p.my
 export function createIssueRefusal(key) {
   // In a project you can only view, say so rather than offering another project.
   const here = key && projects.items.find((p) => p.key === key);
-  if (here && !canContribute(here)) {
+  if (here && !hasTickets(here)) return `Tickets are off in ${here.name}, so it takes no issues.`;
+  if (here && !canCreateIssues(here)) {
     return here.is_archived ? `${here.name} is archived, so it takes no new issues.` : `You can't create issues in ${here.name}: you can only view it.`;
   }
-  if (projects.status === 'ready' && !projects.items.some(canContribute)) {
+  if (projects.status === 'ready' && !projects.items.some(canCreateIssues)) {
     return "You can't create issues yet: you aren't a member of any project.";
   }
   return null;

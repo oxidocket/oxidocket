@@ -7,10 +7,20 @@
 import { api } from '../lib/api.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
-import { loadProjects } from './projects.svelte.js';
+import { loadProjects, projects } from './projects.svelte.js';
+import { hasTickets } from '../lib/projects.js';
 import { writesPaused } from './instance.svelte.js';
 
 const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
+
+const NO_WORKFLOW = { statuses: [], transitions: [], restricted: false };
+
+/** What a ticket request answers, or null when the project's tickets are off. */
+const orNothing = (request) =>
+  request.catch((e) => {
+    if (e?.problem?.type === 'tickets_disabled') return null;
+    throw e;
+  });
 
 class ProjectMeta {
   key = '';
@@ -42,6 +52,14 @@ class ProjectMeta {
   get canContribute() {
     return !!this.project && !this.project.is_archived && (ROLE_RANK[this.role] ?? 0) >= ROLE_RANK.member;
   }
+  /**
+   * Whether the project has tickets. Before it is loaded, the project list
+   * says; unknown counts as yes, and a request that turns out to be refused
+   * with `tickets_disabled` counts as nothing there.
+   */
+  get ticketsOn() {
+    return hasTickets(this.project ?? projects.items.find((p) => p.key === this.key));
+  }
   get isAdmin() {
     return this.role === 'admin';
   }
@@ -71,13 +89,12 @@ class ProjectMeta {
     if (this.status === 'ready' && !force) return Promise.resolve();
     if (this.status !== 'ready') this.status = 'loading';
     const k = encodeURIComponent(this.key);
-    this.#loading = Promise.all([
-      api.get(`/projects/${k}`),
-      api.get(`/projects/${k}/workflow`),
-      api.get(`/projects/${k}/issue-types`),
-      api.get(`/projects/${k}/members`),
-    ])
-      .then(([project, workflow, types, members]) => {
+    const tickets = () => orNothing(Promise.all([api.get(`/projects/${k}/workflow`), api.get(`/projects/${k}/issue-types`)]));
+    this.#loading = Promise.all([api.get(`/projects/${k}`), api.get(`/projects/${k}/members`), this.ticketsOn ? tickets() : null])
+      .then(async ([project, members, early]) => {
+        const [workflow, types] = (hasTickets(project) && (early ?? (await tickets()))) || [NO_WORKFLOW, []];
+        // Switched on or off since: what we know of the boards is out of date.
+        if (hasTickets(this.project) !== hasTickets(project)) this.boards = null;
         this.project = project;
         this.#adoptWorkflow(workflow);
         this.types = types;
@@ -116,16 +133,23 @@ class ProjectMeta {
     this.members = await api.get(`/projects/${encodeURIComponent(this.key)}/members`);
   }
   async reloadProject() {
-    this.project = await api.get(`/projects/${encodeURIComponent(this.key)}`);
+    const project = await api.get(`/projects/${encodeURIComponent(this.key)}`);
+    if (hasTickets(project) === hasTickets(this.project)) {
+      this.project = project;
+      return;
+    }
+    // Tickets were switched on or off, and with them the workflow, the boards
+    // and what the sidebar and the palette offer.
+    await Promise.all([this.load({ force: true }), loadProjects({ force: true })]);
   }
 
   #boardsLoading = null;
-  /** Load the project's boards (concurrent calls share one request). */
+  /** Load the project's boards (concurrent calls share one request); none while its tickets are off. */
   loadBoards({ force = false } = {}) {
-    if (this.boards && !force) return Promise.resolve(this.boards);
-    this.#boardsLoading ??= api
-      .get(`/projects/${encodeURIComponent(this.key)}/boards`)
-      .then((b) => (this.boards = b))
+    if (this.boards && !(force && this.ticketsOn)) return Promise.resolve(this.boards);
+    if (!this.ticketsOn) return Promise.resolve((this.boards = []));
+    this.#boardsLoading ??= orNothing(api.get(`/projects/${encodeURIComponent(this.key)}/boards`))
+      .then((b) => (this.boards = b ?? []))
       .finally(() => (this.#boardsLoading = null));
     return this.#boardsLoading;
   }
@@ -164,7 +188,7 @@ class ProjectMeta {
       else if (kind.startsWith('issue_type.') || kind.startsWith('type.')) this.reloadTypes().catch(() => {});
       else if (kind === 'project.updated') this.reloadProject().catch(() => {});
       // Board names and kinds show in the sidebar, palette and switcher.
-      if (this.boards && ['resync', 'board.created', 'board.updated', 'board.deleted'].includes(kind)) this.loadBoards({ force: true }).catch(() => {});
+      if (this.boards && this.ticketsOn && ['resync', 'board.created', 'board.updated', 'board.deleted'].includes(kind)) this.loadBoards({ force: true }).catch(() => {});
     });
   }
 

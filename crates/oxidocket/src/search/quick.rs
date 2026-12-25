@@ -94,7 +94,7 @@ pub async fn search(
     }
     let mut tx = guard::timed(db).await?;
     let scope = guard::scope(&mut tx, user_id).await?;
-    if scope.is_empty() {
+    if scope.all_projects.is_empty() {
         return Ok(QuickResults {
             query: q,
             issues: Vec::new(),
@@ -281,7 +281,7 @@ async fn projects(
          ) x
          ORDER BY score DESC, key LIMIT $5",
     )))
-    .bind(&scope.projects)
+    .bind(&scope.all_projects)
     .bind(q)
     .bind(&anywhere)
     .bind(&prefix)

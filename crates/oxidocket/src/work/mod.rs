@@ -141,8 +141,7 @@ pub async fn publish_project(
     Ok(())
 }
 
-/// Publish an issue event on both the issue's and its project's topics, as
-/// one change with one `id` (clients following both see it once).
+/// Publish an issue event on both the issue's and its project's topics.
 pub async fn publish_issue(
     conn: &mut PgConnection,
     events: &Events,
@@ -151,7 +150,21 @@ pub async fn publish_issue(
     kind: &str,
     data: Value,
 ) -> ApiResult<()> {
-    let event = Event::new(issue_topic(issue_id), kind, data);
+    publish_item(conn, events, issue_topic(issue_id), project_id, kind, data).await
+}
+
+/// Publish an event about something in a project on both its own and the
+/// project's topics, as one change with one `id` (clients following both see
+/// it once).
+pub async fn publish_item(
+    conn: &mut PgConnection,
+    events: &Events,
+    topic: String,
+    project_id: Uuid,
+    kind: &str,
+    data: Value,
+) -> ApiResult<()> {
+    let event = Event::new(topic, kind, data);
     events.publish(&mut *conn, &event).await?;
     events
         .publish(&mut *conn, &event.on_topic(project_topic(project_id)))
