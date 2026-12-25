@@ -2,6 +2,7 @@
 
 //! Read, create and edit pages.
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,6 +16,7 @@ use super::{
     tree,
 };
 use crate::{
+    attachments::{self, Owner as Files},
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -309,6 +311,11 @@ pub(super) async fn save_text(
     .bind(VERSION_DAYS)
     .execute(&mut *w.conn)
     .await?;
+    let author = w.actor.context("a person saves a page")?;
+    for owner in [Files::Page(page_id), Files::PageVersion(version_id)] {
+        let by = attachments::By::User(author);
+        attachments::sync_refs(w.conn, project_id, owner, by, &[text.body]).await?;
+    }
     tree::check_text(w.conn, project_id).await
 }
 

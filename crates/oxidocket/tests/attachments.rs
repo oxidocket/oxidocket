@@ -4,6 +4,7 @@
 //! name can do, and that slow, parallel or broken uploads cost little.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+mod attachment_support;
 mod common;
 mod portability_support;
 mod scan_support;
@@ -11,6 +12,7 @@ mod work_support;
 
 use std::time::Duration;
 
+use attachment_support::count;
 use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
 use futures_util::{StreamExt, future::join_all};
@@ -82,13 +84,6 @@ async fn comment(app: &TestApp, user: &TestUser, issue: &str, body: &str) -> Str
         .await;
     res.assert_status(201);
     res.json["id"].as_str().unwrap().to_owned()
-}
-
-async fn count(db: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
-        .fetch_one(db)
-        .await
-        .unwrap()
 }
 
 async fn usage(app: &TestApp, user: &TestUser, key: &str) -> Value {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Attachments: files in a project that issue descriptions and comments show
-//! or link to by path (`/api/v1/attachments/<id>/content`).
+//! Attachments: files in a project that issue descriptions, comments and pages
+//! show or link to by path (`/api/v1/attachments/<id>/content`) or in a
+//! `::file[Report.pdf]{ref=<id>}` line.
 //!
 //! * **Storage** ([`store`]): sealed chunks in Postgres. Uploads and downloads
 //!   hold one chunk in memory and no database connection while the client
@@ -13,6 +14,9 @@
 //!   to an attachment can read it. Until something does, only its uploader can.
 //!   Project administrators can list and delete what nothing refers to, but not
 //!   read it or its name ([`store::unused`]).
+//!   So a file is in one of three states for a person: readable; used, but only
+//!   where they cannot look (the trash, for a viewer; an area that is off, for
+//!   everyone), which is a 404 and keeps the file; or unused.
 //! * **Cleanup** ([`run_cleanup_job`]): a job deletes files that nothing has
 //!   referred to for 30 days. Housekeeping removes uploads that never finished.
 //!
@@ -38,15 +42,22 @@ pub const CLEANUP_JOB: &str = "attachments.cleanup";
 
 /// The path of an attachment, before its id.
 const PATH: &str = "/api/v1/attachments/";
+/// The start of a line that shows a file: `::file[Name]{ref=<id>}`.
+const FILE_BLOCK: &str = "::file";
 
 /// A row whose text can refer to attachments. A new kind needs:
 /// 1. a branch in [`live_ref!`], which says when it can be read;
-/// 2. the `attachment_refs_owned_delete` trigger on its table (migration 0903);
+/// 2. the `attachment_refs_owned_delete` trigger on its table (migrations 0903
+///    and 1004);
 /// 3. a call to [`sync_refs`] wherever its text is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
     Issue(Uuid),
     Comment(Uuid),
+    /// A page as it is now, in the trash or not.
+    Page(Uuid),
+    /// A saved version of a page, the current one included.
+    PageVersion(Uuid),
 }
 
 impl Owner {
@@ -54,21 +65,38 @@ impl Owner {
         match self {
             Self::Issue(id) => ("issues", id),
             Self::Comment(id) => ("comments", id),
+            Self::Page(id) => ("pages", id),
+            Self::PageVersion(id) => ("page_versions", id),
         }
     }
 }
 
-/// SQL: something live refers to attachment `a`, and everyone who can see the
-/// project of `a` can read it. The one place that knows what owners are.
+/// SQL: something that the user `$user` (a parameter, `"$2"`) can read refers
+/// to attachment `a`. The one place that knows what owners are and who reads
+/// them, as `work::access` and `pages::access` decide it: nobody while the
+/// area is off, and only members what is in the trash. Versions are read by
+/// whoever reads their page.
 macro_rules! live_ref {
-    () => {
-        "EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id AND CASE r.owner_table
-            WHEN 'issues' THEN EXISTS (
-                SELECT 1 FROM issues i WHERE i.id = r.owner_id AND i.project_id = a.project_id)
-            WHEN 'comments' THEN EXISTS (
-                SELECT 1 FROM comments c JOIN issues i ON i.id = c.issue_id
-                 WHERE c.id = r.owner_id AND i.project_id = a.project_id)
-            ELSE false END)"
+    ($user:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM attachment_refs r,
+                 LATERAL (SELECT ticket_role_of(", $user, ", a.project_id) AS tickets,
+                                 page_role_of(", $user, ", a.project_id) AS pages OFFSET 0) role
+              WHERE r.attachment_id = a.id AND CASE r.owner_table
+                WHEN 'issues' THEN role.tickets IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM issues i WHERE i.id = r.owner_id AND i.project_id = a.project_id)
+                WHEN 'comments' THEN role.tickets IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM comments c JOIN issues i ON i.id = c.issue_id
+                     WHERE c.id = r.owner_id AND i.project_id = a.project_id)
+                WHEN 'pages' THEN role.pages IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM pages g WHERE g.id = r.owner_id AND g.project_id = a.project_id
+                       AND (g.deleted_at IS NULL OR role.pages <> 'viewer'))
+                WHEN 'page_versions' THEN role.pages IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM page_versions v JOIN pages g ON g.id = v.page_id
+                     WHERE v.id = r.owner_id AND g.project_id = a.project_id
+                       AND (g.deleted_at IS NULL OR role.pages <> 'viewer'))
+                ELSE false END)"
+        )
     };
 }
 pub(crate) use live_ref;
@@ -83,20 +111,30 @@ pub enum By {
 
 /// Whether `text` may refer to an attachment: a cheap first look.
 pub fn mentioned(text: &str) -> bool {
-    text.contains(PATH)
+    text.contains(PATH) || text.contains(FILE_BLOCK)
 }
 
-/// The attachments `texts` refer to.
+/// The attachments `texts` refer to: every id after the path, and after
+/// `ref=` in a line with a file block. The raw text decides, not what Markdown
+/// makes of it: a reference that is missed loses the file, one too many (in
+/// code, or in a block that is not valid) only keeps it.
 fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
-    texts
-        .iter()
-        .flat_map(|text| text.split(PATH).skip(1))
-        .filter_map(|after| {
-            let (id, rest) = after.split_at_checked(36)?;
-            let ends = !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
-            Uuid::try_parse(id).ok().filter(|_| ends)
+    fn after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = Uuid> {
+        text.split(marker).skip(1).filter_map(|rest| {
+            let id = rest.trim_start_matches(['"', '\'']).get(..36)?;
+            Uuid::try_parse(id).ok()
         })
-        .collect()
+    }
+    let mut ids = BTreeSet::new();
+    for text in texts {
+        ids.extend(after(text, PATH));
+        for line in text.split(['\n', '\r']) {
+            if let Some((_, block)) = line.split_once(FILE_BLOCK) {
+                ids.extend(after(block, "ref="));
+            }
+        }
+    }
+    ids
 }
 
 /// Record which attachments the `texts` of `owner` refer to now, replacing
@@ -104,7 +142,7 @@ fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
 /// the owner's row is written or locked, with the texts as people wrote them.
 ///
 /// A new reference counts only for an attachment of the same project that the
-/// writer uploaded or that something live already refers to. So writing down
+/// writer uploaded or that something they can read already refers to. So writing down
 /// the id of someone's unused upload neither gives access to it nor keeps it.
 pub async fn sync_refs(
     conn: &mut PgConnection,
@@ -149,7 +187,7 @@ pub async fn sync_refs(
         "SELECT a.id FROM attachments a
           WHERE a.id = ANY($1) AND a.id = ANY($7) AND a.project_id = $2 AND a.state = 'ready'
             AND ($3 OR a.uploaded_by = $4 OR ",
-        live_ref!(),
+        live_ref!("$4"),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
                               AND own.owner_table = $5 AND own.owner_id = $6)"
     ))
@@ -228,28 +266,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn references_are_exact_paths_with_an_id() {
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    fn a_reference_is_an_id_after_the_path_or_in_a_file_line() {
+        let (a, b) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
         let found = |text: &str| referenced(&[text]).into_iter().collect::<Vec<_>>();
+        for text in [
+            format!("![x]({PATH}{b}/content) [y]({PATH}{a}/content \"t\") {PATH}{a}"),
+            // The raw text counts: code, broken blocks, any case, any attributes.
+            format!("```\n{PATH}{a}\n```\n`{PATH}{b}`x"),
+            format!("::file[R.pdf]{{ref={a}}}\r\n::file[S.pdf]{{view=card ref={b} width=50}}"),
+            format!("    ::file[R.pdf]{{ref=\"{a}\"\n> - :::file{{ref={b} ref={a}"),
+            format!("{PATH}{a}/content ::file{{ref={b}")
+                .to_uppercase()
+                .replace("/API/V1/ATTACHMENTS/", PATH)
+                .replace("::FILE{REF=", "::file{ref="),
+        ] {
+            assert_eq!(found(&text), [a, b], "{text}");
+            assert!(mentioned(&text));
+        }
         assert_eq!(
-            found(&format!(
-                "![x]({PATH}{b}/content) [y]({PATH}{a}/content \"t\") {PATH}{a}"
-            )),
-            [a, b]
-        );
-        assert_eq!(
-            referenced(&[&format!("{PATH}{a}"), &format!("{PATH}{b}")]).len(),
+            referenced(&[&format!("{PATH}{a}"), &format!("::file[]{{ref={b}}}")]).len(),
             2
         );
         for no in [
             format!("{a}"),
             format!("/api/v1/attachment/{a}"),
-            format!("{PATH}{a}0"),
-            format!("{PATH}{a}-1"),
             format!("{PATH}{}", a.simple()),
             format!("{PATH}{{{a}}}"),
             format!("{PATH}é{a}"),
+            format!("{PATH}{}é", &a.to_string()[..35]),
             PATH.to_owned(),
+            // Only on the line of the block.
+            format!("ref={a}"),
+            format!("::file[x]\n{{ref={a}}}"),
+            format!("{{ref={a}}} ::file[x]"),
         ] {
             assert_eq!(found(&no), Vec::<Uuid>::new(), "{no}");
         }

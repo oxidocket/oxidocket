@@ -71,12 +71,14 @@ macro_rules! unreferenced {
     };
 }
 
-/// SQL: user `$2`, who sees the project of attachment `a`, can read it.
+/// SQL: user `$2`, who sees the project of attachment `a`, can read it. A file
+/// that is used only where they cannot look is not readable, not even for its
+/// uploader, and not unused either.
 macro_rules! readable {
     () => {
         concat!(
             "(",
-            live_ref!(),
+            live_ref!("$2"),
             " OR (a.uploaded_by = $2 AND ",
             unreferenced!(),
             "))"
@@ -85,7 +87,8 @@ macro_rules! readable {
 }
 
 /// The attachment `id`, if `user` may read it: they see its project, and
-/// something live there refers to it, or nothing at all does and it is theirs.
+/// something there that they can read refers to it, or nothing at all does and
+/// it is theirs.
 pub async fn readable(
     db: impl PgExecutor<'_>,
     key: &SecretKey,

@@ -7,55 +7,19 @@
 //! another order, one of the two would end in a deadlock.
 #![allow(clippy::unwrap_used)]
 
+mod attachment_support;
 mod common;
 mod work_support;
 
 use std::time::Duration;
 
-use common::{TestApp, TestUser, own_pool};
+use attachment_support::{comment, count, link, upload};
+use common::{TestApp, own_pool};
 use oxidocket::attachments::{self, By, Owner};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use work_support::{Team, issue, team};
-
-async fn upload(app: &TestApp, user: &TestUser, key: &str) -> Uuid {
-    let res = app
-        .post(&format!("/api/v1/projects/{key}/attachments?name=a"))
-        .token(user)
-        .body("", "a file")
-        .send()
-        .await;
-    res.assert_status(201);
-    id(&res.json)
-}
-
-fn id(resource: &Value) -> Uuid {
-    resource["id"].as_str().unwrap().parse().unwrap()
-}
-
-fn link(file: Uuid) -> String {
-    format!("[a](/api/v1/attachments/{file}/content)")
-}
-
-async fn comment(app: &TestApp, user: &TestUser, issue: &Value, body: &str) -> Uuid {
-    let key = issue["key"].as_str().unwrap();
-    let res = app
-        .post(&format!("/api/v1/issues/{key}/comments"))
-        .token(user)
-        .json(json!({ "body": body }))
-        .send()
-        .await;
-    res.assert_status(201);
-    id(&res.json)
-}
-
-async fn count(db: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
-        .fetch_one(db)
-        .await
-        .unwrap()
-}
 
 /// How a transaction gives up the reference of a comment.
 #[derive(Debug, Clone, Copy)]
