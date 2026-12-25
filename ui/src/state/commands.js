@@ -6,7 +6,8 @@ import { navigate } from './nav.svelte.js';
 import { adminCommands } from './adminCommands.js';
 import { ui, toggleSidebar } from './ui.svelte.js';
 import { setTheme, theme, THEME_META } from './theme.svelte.js';
-import { logout, session } from './session.svelte.js';
+import { session } from './session.svelte.js';
+import { signOut } from './signOut.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
 import { hasPages, hasTickets } from '../lib/projects.js';
@@ -112,7 +113,7 @@ export function baseCommands() {
       hint: theme.pref === pref ? 'Current' : undefined,
       run: () => setTheme(pref),
     })),
-    { id: 'sign-out', title: 'Sign out', group: 'Account', icon: 'log-out', keywords: 'logout log out', run: () => logout().then(() => navigate('/login')) },
+    { id: 'sign-out', title: 'Sign out', group: 'Account', icon: 'log-out', keywords: 'logout log out', run: () => signOut('/login') },
     ...adminCommands(),
   ];
 }

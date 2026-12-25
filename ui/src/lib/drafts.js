@@ -22,17 +22,25 @@ function storage() {
   }
 }
 
+/** The names of the stored entries with this beginning. */
+function stored(prefix) {
+  const s = storage();
+  return Array.from({ length: s?.length ?? 0 }, (_, i) => s.key(i)).filter((k) => k?.startsWith(prefix));
+}
+
+/** Whether anything unsaved is kept in this tab, for any screen. */
+export function hasDrafts() {
+  try {
+    return !!owner && stored(`${PREFIX}${owner}.`).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Remove every draft in this tab (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
-    const s = storage();
-    if (!s) return;
-    const doomed = [];
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k?.startsWith(PREFIX)) doomed.push(k);
-    }
-    doomed.forEach((k) => s.removeItem(k));
+    stored(PREFIX).forEach((k) => storage()?.removeItem(k));
   } catch {
     /* nothing stored */
   }

@@ -33,6 +33,7 @@
   import { changedText, overText } from './lib/tokenPolicy.js';
   import { LIFETIMES, lifetimeText } from '../../lib/tokenExpiry.js';
   import { tick, untrack } from 'svelte';
+  import { watchUnsaved } from '../../state/leaveGuard.js';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -129,7 +130,8 @@
       leaving = href;
       return false;
     });
-    return () => (removeEventListener('beforeunload', warn), stop());
+    const forget = watchUnsaved(() => true);
+    return () => (removeEventListener('beforeunload', warn), forget(), stop());
   });
   function leaveAnyway() {
     const href = leaving;

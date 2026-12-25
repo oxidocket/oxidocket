@@ -21,7 +21,7 @@ const router = createRouter(routes, {
     if (loc.path !== nav.path && !loc.corrected) Object.assign(page, { title: '', project: '', projectKey: '', missing: false, view: null });
     Object.assign(nav, loc);
   },
-  guard: (href) => leaveGuard?.(href) ?? true,
+  guard: (href) => [...leaveGuards].every((may) => may(href)),
 });
 
 /** @param {string} href @param {{ replace?: boolean, scroll?: boolean, force?: boolean, backIf?: (from: string) => boolean }} [opts] */
@@ -34,15 +34,15 @@ export const contentReady = () => router.memory?.ready();
 /** Whether Back is returning to a place on this screen, so nothing else should scroll. */
 export const returningToPlace = () => !!router.memory?.holding();
 
-let leaveGuard = null;
+const leaveGuards = new Set();
 /**
  * A screen with unsaved edits vetoes leaving: `fn(href)` returns false to
  * stay (and asks the user); continue with `navigate(href, { force: true })`.
  * Returns a function that removes the guard.
  */
 export function setLeaveGuard(fn) {
-  leaveGuard = fn;
-  return () => leaveGuard === fn && (leaveGuard = null);
+  leaveGuards.add(fn);
+  return () => leaveGuards.delete(fn);
 }
 
 /** Is `href` the current section? Used for nav highlighting. */
