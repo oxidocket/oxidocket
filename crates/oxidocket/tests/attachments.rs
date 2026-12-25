@@ -798,6 +798,41 @@ async fn unfinished_uploads_leave_nothing(pool: PgPool) {
     assert_eq!(usage(&app, &t.member, "GON").await["bytes"], 5);
 }
 
+/// A request can be cut off just when its upload became a file: cleaning up
+/// after the request must leave the file alone.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_upload_that_became_a_file_is_not_removed(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "CUT").await;
+    let quota = attachments::store::Quota {
+        project: 100,
+        unused: 100,
+    };
+    let key = &app.state.config.secret_key;
+    let project = t.id().parse().unwrap();
+    let upload = attachments::store::begin(app.db(), key, project, t.member.id, "a", 5, quota)
+        .await
+        .unwrap();
+    let mut finishing = app.db().begin().await.unwrap();
+    sqlx::query("UPDATE attachments SET state = 'ready' WHERE id = $1")
+        .bind(upload.id)
+        .execute(&mut *finishing)
+        .await
+        .unwrap();
+    drop(upload);
+    app.someone_waits_for_a_lock().await;
+    finishing.commit().await.unwrap();
+    let removing = "pg_stat_activity WHERE datname = current_database() AND state = 'active'
+                        AND query LIKE 'DELETE FROM attachments%'";
+    while count(app.db(), removing).await > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(app.db(), "attachments").await, 1);
+    drop(app);
+    own.close().await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn access_lost_during_an_upload_ends_it(pool: PgPool) {
     let app = TestApp::new(pool);
