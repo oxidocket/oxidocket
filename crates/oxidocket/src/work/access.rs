@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Resolve projects and issues from path identifiers and check the caller's
-//! role through `auth::authz`. Anything the caller cannot see is a 404, with
-//! the same message whether or not it exists.
+//! role. Anything the caller cannot see is a 404, with the same message
+//! whether or not it exists.
+//!
+//! This is also the one place that hides a project's tickets while they are
+//! off: here for a single resource, and in the SQL function `ticket_role_of`
+//! for queries over many projects.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::{
-        AuthUser,
-        authz::{self, ProjectRole},
-    },
+    auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult},
 };
 
 /// A project the caller may access, with their effective role.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ProjectAccess {
     pub id: Uuid,
     pub key: String,
     pub is_archived: bool,
+    pub tickets_enabled: bool,
+    pub pages_enabled: bool,
     pub role: ProjectRole,
 }
 
@@ -35,6 +38,19 @@ impl ProjectAccess {
             Ok(())
         }
     }
+
+    /// 404 `tickets_disabled` while the project's tickets are off. Only for
+    /// someone who can see the project, as this value proves.
+    pub fn ensure_tickets(&self) -> ApiResult<()> {
+        if self.tickets_enabled {
+            Ok(())
+        } else {
+            Err(ApiError::NotFoundOf(
+                "tickets_disabled",
+                "tickets are turned off in this project".into(),
+            ))
+        }
+    }
 }
 
 /// An issue the caller may access.
@@ -45,52 +61,81 @@ pub struct IssueAccess {
     pub project: ProjectAccess,
 }
 
-#[derive(sqlx::FromRow)]
-struct ProjectRow {
-    id: Uuid,
-    key: String,
-    is_archived: bool,
+/// The project with this key (case-insensitive) or UUID, or `None` if the
+/// user cannot see it. Says nothing about its areas.
+pub async fn find_project(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: Uuid,
+    ident: &str,
+) -> ApiResult<Option<ProjectAccess>> {
+    macro_rules! select {
+        ($where:literal) => {
+            concat!(
+                "SELECT * FROM (
+                     SELECT id, key, is_archived, tickets_enabled, pages_enabled,
+                            project_role_of($1, id) AS role
+                       FROM projects WHERE ",
+                $where,
+                ") p WHERE role IS NOT NULL"
+            )
+        };
+    }
+    Ok(match Uuid::try_parse(ident) {
+        Ok(id) => {
+            sqlx::query_as(select!("id = $2"))
+                .bind(user_id)
+                .bind(id)
+                .fetch_optional(db)
+                .await?
+        }
+        Err(_) => {
+            sqlx::query_as(select!("key = $2"))
+                .bind(user_id)
+                .bind(ident.to_ascii_uppercase())
+                .fetch_optional(db)
+                .await?
+        }
+    })
 }
 
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
+/// For the project itself (settings, members, exports); its tickets are
+/// behind [`ticket_project`].
 pub async fn project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let row: Option<ProjectRow> = match Uuid::try_parse(ident) {
-        Ok(id) => {
-            sqlx::query_as("SELECT id, key, is_archived FROM projects WHERE id = $1")
-                .bind(id)
-                .fetch_optional(db)
-                .await?
-        }
-        Err(_) => {
-            sqlx::query_as("SELECT id, key, is_archived FROM projects WHERE key = $1")
-                .bind(ident.to_ascii_uppercase())
-                .fetch_optional(db)
-                .await?
-        }
-    };
-    let row = row.ok_or_else(|| ApiError::not_found("project"))?;
-    let role = authz::require_project_role(db, user, row.id, min).await?;
-    Ok(ProjectAccess {
-        id: row.id,
-        key: row.key,
-        is_archived: row.is_archived,
-        role,
-    })
+    let p = find_project(db, user.id, ident)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    p.role.require(min)?;
+    Ok(p)
 }
 
-/// Same as [`project`] for writes to project content: also rejects archived projects.
-pub async fn active_project(
+/// Same as [`project`] for everything that belongs to its tickets (issues,
+/// boards, issue types, workflow): also requires that they are on.
+pub async fn ticket_project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = project(db, user, ident, min).await?;
+    let p = project(db, user, ident, ProjectRole::Viewer).await?;
+    p.ensure_tickets()?;
+    p.role.require(min)?;
+    Ok(p)
+}
+
+/// Same as [`ticket_project`] for writes: also rejects archived projects.
+pub async fn active_ticket_project(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    let p = ticket_project(db, user, ident, min).await?;
     p.ensure_active()?;
     Ok(p)
 }
@@ -115,8 +160,6 @@ struct IssueRow {
     id: Uuid,
     number: i64,
     project_id: Uuid,
-    project_key: String,
-    is_archived: bool,
 }
 
 /// Resolve an issue id without any permission check (`None` if absent).
@@ -128,7 +171,7 @@ async fn lookup_issue(db: &PgPool, ident: &str) -> ApiResult<Option<IssueRow>> {
     macro_rules! select {
         ($where:literal) => {
             concat!(
-                "SELECT i.id, i.number, i.project_id, p.key AS project_key, p.is_archived
+                "SELECT i.id, i.number, i.project_id
                    FROM issues i JOIN projects p ON p.id = i.project_id WHERE ",
                 $where
             )
@@ -150,29 +193,25 @@ async fn lookup_issue(db: &PgPool, ident: &str) -> ApiResult<Option<IssueRow>> {
     })
 }
 
-/// Look up an issue by key (`KEY-12`) or UUID and require `min` in its project.
+/// Look up an issue by key (`KEY-12`) or UUID and require `min` in its
+/// project, whose tickets must be on.
 pub async fn issue(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<IssueAccess> {
-    let row = lookup_issue(db, ident)
+    let not_found = || ApiError::not_found("issue");
+    let row = lookup_issue(db, ident).await?.ok_or_else(not_found)?;
+    let project = find_project(db, user.id, &row.project_id.to_string())
         .await?
-        .ok_or_else(|| ApiError::not_found("issue"))?;
-    let role = match authz::require_project_role(db, user, row.project_id, min).await {
-        Err(ApiError::NotFound(_)) => return Err(ApiError::not_found("issue")),
-        other => other?,
-    };
+        .ok_or_else(not_found)?;
+    project.ensure_tickets()?;
+    project.role.require(min)?;
     Ok(IssueAccess {
         id: row.id,
-        key: format!("{}-{}", row.project_key, row.number),
-        project: ProjectAccess {
-            id: row.project_id,
-            key: row.project_key,
-            is_archived: row.is_archived,
-            role,
-        },
+        key: format!("{}-{}", project.key, row.number),
+        project,
     })
 }
 
@@ -188,13 +227,14 @@ pub async fn active_issue(
     Ok(i)
 }
 
-/// The role a given (other) user has in a project, as `authz` would compute it.
-pub async fn role_of(
+/// The role a given (other) user has as far as a project's tickets go:
+/// `None` also while they are off.
+pub async fn ticket_role_of(
     db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
     project_id: Uuid,
 ) -> ApiResult<Option<ProjectRole>> {
-    Ok(sqlx::query_scalar("SELECT project_role_of($1, $2)")
+    Ok(sqlx::query_scalar("SELECT ticket_role_of($1, $2)")
         .bind(user_id)
         .bind(project_id)
         .fetch_one(db)

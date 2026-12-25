@@ -184,7 +184,7 @@ async fn list_issues(
     QueryParams(q): QueryParams<IssueQuery>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<Issue>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let order = q.order.unwrap_or_default();
     if let Some(unknown) = q
         .include
@@ -240,7 +240,7 @@ async fn create_issue(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewIssue>,
 ) -> ApiResult<(StatusCode, Json<Issue>)> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Member).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Member).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::create(
         &mut tx,
@@ -278,7 +278,7 @@ async fn bulk_update_issues(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<BulkUpdate>,
 ) -> ApiResult<Json<Vec<Issue>>> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Member).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Member).await?;
     if body.issues.is_empty() || body.issues.len() > MAX_BULK {
         return Err(ApiError::invalid(
             "issues",

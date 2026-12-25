@@ -45,7 +45,7 @@ pub async fn record(db: &PgPool, user: Uuid, issue: Uuid) -> ApiResult<()> {
 pub async fn list(db: &PgPool, key: &SecretKey, user: Uuid, limit: i64) -> ApiResult<Vec<Issue>> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT r.issue_id FROM recent_issues r JOIN issues i ON i.id = r.issue_id
-          WHERE r.user_id = $1 AND project_role_of($1, i.project_id) IS NOT NULL
+          WHERE r.user_id = $1 AND ticket_role_of($1, i.project_id) IS NOT NULL
           ORDER BY r.viewed_at DESC, r.issue_id LIMIT $2",
     )
     .bind(user)

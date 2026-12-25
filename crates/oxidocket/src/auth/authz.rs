@@ -26,6 +26,19 @@ pub enum ProjectRole {
     Admin,
 }
 
+impl ProjectRole {
+    /// 403 unless this role is at least `min`.
+    pub fn require(self, min: Self) -> ApiResult<()> {
+        if self >= min {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(format!(
+                "this action requires the {min:?} role in the project"
+            )))
+        }
+    }
+}
+
 /// The caller's effective role in a project, or `None` if they cannot see it.
 /// The rule lives in one place, the SQL function `project_role_of` (migration
 /// 0301), which queries embedding visibility checks reuse too.
@@ -48,13 +61,11 @@ pub async fn require_project_role(
     project_id: Uuid,
     min: ProjectRole,
 ) -> ApiResult<ProjectRole> {
-    match project_role(db, user, project_id).await? {
-        None => Err(ApiError::not_found("project")),
-        Some(role) if role >= min => Ok(role),
-        Some(_) => Err(ApiError::forbidden(format!(
-            "this action requires the {min:?} role in the project"
-        ))),
-    }
+    let role = project_role(db, user, project_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    role.require(min)?;
+    Ok(role)
 }
 
 /// IDs of every project the caller can see.

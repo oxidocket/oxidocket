@@ -42,7 +42,7 @@ async fn list_issue_types(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<IssueType>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::ticket_project(&state.db, &user, &key, ProjectRole::Viewer).await?;
     Ok(Json(issue_types::list(&state.db, p.id).await?))
 }
 
@@ -59,7 +59,7 @@ async fn create_issue_type(
     Path(key): Path<String>,
     JsonBody(body): JsonBody<NewIssueType>,
 ) -> ApiResult<(StatusCode, Json<IssueType>)> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let t = issue_types::create(&mut tx, &state.events, user.id, p.id, body).await?;
     tx.commit().await?;
@@ -79,7 +79,7 @@ async fn update_issue_type(
     Path((key, type_id)): Path<(String, Uuid)>,
     JsonBody(body): JsonBody<IssueTypePatch>,
 ) -> ApiResult<Json<IssueType>> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     let t = issue_types::update(&mut tx, &state.events, user.id, p.id, type_id, body).await?;
     tx.commit().await?;
@@ -98,7 +98,7 @@ async fn delete_issue_type(
     Path((key, type_id)): Path<(String, Uuid)>,
     QueryParams(q): QueryParams<Replacement>,
 ) -> ApiResult<StatusCode> {
-    let p = access::active_project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let p = access::active_ticket_project(&state.db, &user, &key, ProjectRole::Admin).await?;
     let mut tx = state.db.begin().await?;
     issue_types::delete(
         &mut tx,

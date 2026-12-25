@@ -313,7 +313,7 @@ pub async fn access(
         .fetch_optional(db)
         .await?
         .ok_or_else(not_found)?;
-    let project = match access::project(db, user, &project_id.to_string(), min).await {
+    let project = match access::ticket_project(db, user, &project_id.to_string(), min).await {
         Err(ApiError::NotFound(_)) => return Err(not_found()),
         other => other?,
     };

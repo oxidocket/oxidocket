@@ -112,9 +112,16 @@ docs/                    this file, API and admin guides
   business logic to `crate::mcp`: a tool names a route from the table in
   `auth::grants` and the REST handler decides. A key with grants and no scopes
   is stored with the scope `mcp` and is refused on every REST route.
-- Project access: `auth::authz::require_project_role(&db, &user, project_id, ProjectRole::Member)`.
-  Use `Viewer` for reads, `Member` for issue edits, and `Admin` for project
-  settings.
+- Project access: `work::access`. `access::project` is for the project itself
+  (settings, members, exports), `access::ticket_project` and `access::issue`
+  for its tickets. Use `Viewer` for reads, `Member` for edits, and `Admin` for
+  project settings.
+- Areas: a project has tickets, pages or both (`tickets_enabled`,
+  `pages_enabled`). An area that is off is hidden and kept. Someone who can see
+  the project gets 404 `tickets_disabled` or `pages_disabled`; everyone else
+  gets the ordinary 404. Lists, searches and notifications leave its content
+  out. Exports include it. `tests/project_areas.rs` calls every operation with
+  a ticket tag, so a new one is covered without being listed.
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
   `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
@@ -152,6 +159,7 @@ docs/                    this file, API and admin guides
 | 0700–0799 | import/export                                           |
 | 0800–0899 | administration: settings, notifications, webhooks       |
 | 0900–0999 | attachments, custom fields, misc                        |
+| 1000–1099 | pages and spaces                                        |
 
 **Terms.** *Sealed*: encrypted by the application with the instance key and
 bound to its row. *Tokenized*: text in which each email address is replaced by
@@ -215,6 +223,9 @@ through `crate::pi`.
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
 (migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
+A query that shows ticket content of several projects uses `ticket_role_of`
+instead (migration 1000): the same role, but NULL while the tickets are off.
+`page_role_of` does this for pages.
 
 **Ranks**: orderable things (issues; boards later) use `work::rank`:
 fixed-width base-36 strings that sort with plain string comparison. Implement

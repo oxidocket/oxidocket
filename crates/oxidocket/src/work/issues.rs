@@ -355,7 +355,7 @@ async fn check_assignee(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    match access::role_of(&mut *conn, user_id, project_id).await? {
+    match access::ticket_role_of(&mut *conn, user_id, project_id).await? {
         Some(role) if role >= ProjectRole::Member => {}
         _ => errors.add("assignee_id", "must be an active member of the project"),
     }

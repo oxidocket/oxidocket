@@ -33,6 +33,10 @@
 //!   cannot change the plan, and the statements are prepared apart from
 //!   unrestricted callers' ([`SCOPED_MARKER`]), so no cached plan is shared.
 //!
+//! A project whose tickets are off is left out of the results like a hidden
+//! one, but does not by itself make a caller restricted: its content is out
+//! of the way, not secret from the people who can see the project.
+//!
 //! What remains observable is the number of issues in hidden projects
 //! (rows are still visited and discarded by project), not their content.
 
@@ -206,7 +210,12 @@ pub const SCOPED_MARKER: &str = "/* oxidocket:scoped */ ";
 /// The caller's visible projects and how their statements must run.
 #[derive(Debug, Clone)]
 pub struct Scope {
+    /// Projects whose tickets the caller can see: all that a search of
+    /// ticket content may read.
     pub projects: Vec<Uuid>,
+    /// Every project the caller can see, also those without tickets: for
+    /// finding projects themselves.
+    pub all_projects: Vec<Uuid>,
     /// The caller cannot see every project.
     pub restricted: bool,
 }
@@ -221,6 +230,7 @@ impl Scope {
         }
     }
 
+    /// No tickets to search.
     pub fn is_empty(&self) -> bool {
         self.projects.is_empty()
     }
@@ -230,15 +240,16 @@ impl Scope {
 /// nothing about hidden projects' content can influence the work (see the
 /// module docs). Run every later statement through [`Scope::sql`].
 pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
-    let (projects, all): (Vec<Uuid>, i64) = sqlx::query_as(
-        "SELECT COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
+    let (projects, all_projects, all): (Vec<Uuid>, Vec<Uuid>, i64) = sqlx::query_as(
+        "SELECT COALESCE(array_agg(p.id) FILTER (WHERE ticket_role_of($1, p.id) IS NOT NULL), '{}'),
+                COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
                 count(*)
            FROM projects p",
     )
     .bind(user)
     .fetch_one(&mut *conn)
     .await?;
-    let restricted = i64::try_from(projects.len()).unwrap_or(i64::MAX) < all;
+    let restricted = i64::try_from(all_projects.len()).unwrap_or(i64::MAX) < all;
     if restricted {
         sqlx::query(
             "SELECT set_config('enable_bitmapscan', 'off', true),
@@ -249,6 +260,7 @@ pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
     }
     Ok(Scope {
         projects,
+        all_projects,
         restricted,
     })
 }

@@ -24,6 +24,10 @@ pub enum ApiError {
     Forbidden(String),
     #[error("{0} not found")]
     NotFound(String),
+    /// A 404 with its own problem `type` (e.g. `tickets_disabled`). It says
+    /// that something exists: only for callers who may know.
+    #[error("{1}")]
+    NotFoundOf(&'static str, String),
     #[error("{0}")]
     Conflict(String),
     /// A 409 with its own problem `type` (e.g. `wip_check_unavailable`).
@@ -73,7 +77,7 @@ impl ApiError {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::PasswordChangeRequired => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::NotFound(_) | Self::NotFoundOf(..) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::ConflictOf(..) | Self::IdentityChanged => {
                 StatusCode::CONFLICT
             }
@@ -91,7 +95,7 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
-            Self::ConflictOf(kind, _) => kind,
+            Self::ConflictOf(kind, _) | Self::NotFoundOf(kind, _) => kind,
             Self::IdentityChanged => "identity_changed",
             Self::PasswordChangeRequired => "password_change_required",
             Self::BadRequest(_) => "bad_request",

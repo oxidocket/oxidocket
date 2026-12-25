@@ -135,7 +135,7 @@ macro_rules! select {
                JOIN projects op ON op.id = o.project_id
                JOIN statuses s ON s.id = o.status_id
               WHERE (l.source_id = $1 OR l.target_id = $1)
-                AND project_role_of($2, op.id) IS NOT NULL ",
+                AND ticket_role_of($2, op.id) IS NOT NULL ",
             $rest
         )
     };

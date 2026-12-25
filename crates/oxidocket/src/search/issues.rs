@@ -161,7 +161,7 @@ pub async fn search(db: &PgPool, ctx: &Ctx, req: &Request<'_>) -> SearchResult<S
     // Names nothing visible has (checked once per search, on its first page).
     let mut warnings = plan.warnings.clone();
     if cursor.is_none() {
-        warnings.extend(names::unknown(&mut tx, &scope.projects, &plan.names).await?);
+        warnings.extend(names::unknown(&mut tx, &scope, &plan.names).await?);
     }
     if scope.is_empty() {
         return Ok(SearchPage {
