@@ -44,15 +44,18 @@ CREATE INDEX attachment_refs_owner_idx ON attachment_refs (owner_table, owner_id
 
 -- Whoever removes or adds references locks the files first. So once a deletion
 -- has a file, nobody else holds a reference to it, and it never waits for one.
+-- The ids are in an array, not joined to `deleted`: PostgreSQL knows nothing
+-- about the size of a transition table, and compares each of thousands of
+-- references with each of thousands of rows.
 CREATE FUNCTION attachment_refs_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    ids uuid[] := ARRAY(SELECT id FROM deleted);
 BEGIN
     PERFORM 1 FROM attachments
-      WHERE id IN (SELECT r.attachment_id FROM attachment_refs r JOIN deleted d ON r.owner_id = d.id
-                    WHERE r.owner_table = TG_TABLE_NAME)
+      WHERE id IN (SELECT attachment_id FROM attachment_refs
+                    WHERE owner_table = TG_TABLE_NAME::text AND owner_id = ANY(ids))
       ORDER BY id FOR KEY SHARE;
-    DELETE FROM attachment_refs r
-          USING deleted d
-          WHERE r.owner_table = TG_TABLE_NAME AND r.owner_id = d.id;
+    DELETE FROM attachment_refs WHERE owner_table = TG_TABLE_NAME::text AND owner_id = ANY(ids);
     RETURN NULL;
 END
 $$;

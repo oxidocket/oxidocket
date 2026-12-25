@@ -6,12 +6,16 @@
 
 mod attachment_support;
 mod common;
+mod log_support;
 mod portability_support;
 mod work_support;
+
+use std::time::{Duration, Instant};
 
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload};
 use axum::http::Method;
 use common::{TestApp, TestUser};
+use log_support::statements;
 use oxidocket::attachments;
 use portability_support::run_jobs;
 use serde_json::{Value, json};
@@ -199,4 +203,93 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
     assert_eq!(count(app.db(), "attachment_refs").await, 0);
     clean_up(&app).await;
     assert_eq!(count(app.db(), "attachments").await, 0);
+}
+
+// ----------------------------------------------------------- many at a time
+
+/// `n` old versions of a page, each with a reference to every one of `files`.
+async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
+    sqlx::query(
+        "WITH added AS (
+             INSERT INTO page_versions (id, page_id, version, title, body, created_at)
+             SELECT gen_random_uuid(), $1, n, 'p', 'text', now() - interval '31 days'
+               FROM generate_series((SELECT max(version) + 1 FROM page_versions WHERE page_id = $1),
+                                    (SELECT max(version) + $2 FROM page_versions WHERE page_id = $1)) n
+             RETURNING id),
+         raised AS (UPDATE pages SET version = version + $2 WHERE id = $1)
+         INSERT INTO attachment_refs SELECT f, 'page_versions', id FROM added, unnest($3) f",
+    )
+    .bind(page)
+    .bind(n)
+    .bind(files)
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
+/// `n` pages below `parent`, each with a version and a reference of both to
+/// every one of `files`.
+async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
+    sqlx::query(
+        "WITH pages AS (
+             INSERT INTO pages (id, short_id, project_id, parent_id, title, slug, body, rank)
+             SELECT gen_random_uuid(), translate(lpad(to_oct(n), 8, '0'), '01234567', '23456789'),
+                    p.project_id, p.id, 'n', 'n' || n, '', lpad(n::text, 12, '0')
+               FROM pages p, generate_series(1, $2) n WHERE p.id = $1
+             RETURNING id),
+         versions AS (
+             INSERT INTO page_versions (id, page_id, version, title, body)
+             SELECT gen_random_uuid(), id, 1, 'n', '' FROM pages RETURNING id)
+         INSERT INTO attachment_refs
+         SELECT f, 'pages', id FROM pages, unnest($3) f
+          UNION ALL SELECT f, 'page_versions', id FROM versions, unnest($3) f",
+    )
+    .bind(parent)
+    .bind(n)
+    .bind(files)
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
+/// Everyone who writes in the project waits for these. Counting statements does
+/// not show work that grows with the square of the rows inside one of them, so
+/// there is a time limit too: 100 times what they take, half of what they took
+/// when they did that.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "BLK").await;
+    let mut files = Vec::new();
+    for _ in 0..5 {
+        files.push(upload(&app, &t.member, "BLK").await);
+    }
+    let refs = "attachment_refs";
+    let mut counts = Vec::new();
+    for n in [2, 3000] {
+        // A save prunes what is beyond the newest 1,000 versions.
+        let mut p = page(&app, &t.member, "BLK", &Value::Null, "").await;
+        old_versions(&app, id(&p), n, &files).await;
+        old_versions(&app, id(&p), 999, &[]).await;
+        assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
+        p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
+        let start = Instant::now();
+        let (prune, _) = statements(&pool, edit(&app, &t.member, &p, "x")).await;
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        assert_eq!(count(app.db(), refs).await, 0);
+
+        let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
+        children(&app, id(&top), n, &files).await;
+        assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
+        trash(&app, &t.member, &top).await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        let start = Instant::now();
+        let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
+        let (purge, _) = statements(&pool, delete).await;
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        assert_eq!(count(app.db(), refs).await, 0);
+        counts.push([prune, purge]);
+    }
+    assert_eq!(counts[0], counts[1]);
 }
