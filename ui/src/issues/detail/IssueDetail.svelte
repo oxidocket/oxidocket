@@ -88,6 +88,8 @@
   // Load (and reload when the key changes, e.g. j/k in the panel).
   $effect(() => {
     const key = issueKey;
+    // The last words belong to the issue before.
+    untrack(() => descEditor?.flush());
     const cached = untrack(() => issueStore.get(key));
     issue = cached ?? null;
     status = cached ? 'ready' : 'loading';
@@ -320,14 +322,15 @@ $effect(() => () => stopKeeping());
 
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
 // with its base version. Unchanged text is not a draft.
-$effect(() => {
+function keepDesc(text) {
   if (!editingDesc || !liveKey) return;
-  if (descDraft === descBaseText) {
+  if (text === descBaseText) {
     clearBasedDraft(liveKey, 'description');
   } else {
-    saveBasedDraft(liveKey, 'description', descDraft, { updatedAt: descBase, text: descBaseText });
+    saveBasedDraft(liveKey, 'description', text, { updatedAt: descBase, text: descBaseText });
   }
-});
+}
+$effect(() => keepDesc(descDraft));
 
 // During maintenance nothing can be edited, but a kept draft stays visible
 // (read-only) so nobody thinks their work was lost.
@@ -505,7 +508,7 @@ function keepMine() {
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
+            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
