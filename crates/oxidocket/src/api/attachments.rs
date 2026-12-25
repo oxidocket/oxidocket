@@ -60,7 +60,8 @@ pub struct UploadParams {
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteParams {
-    /// Delete it only if no text refers to it: otherwise 409
+    /// Delete it only if no text refers to it, old versions of pages and pages
+    /// in the trash included: otherwise 409
     /// `attachment_in_use`. Use it for files from the list of unused files,
     /// because someone may have used one since.
     #[serde(default)]
@@ -264,7 +265,9 @@ async fn unused_attachments(
 }
 
 /// An attachment without its content. You can read it if you can read
-/// something that refers to it, or if you uploaded it and nothing does yet.
+/// something that refers to it (an issue, a comment, a page or one of its
+/// versions; for pages in the trash as a member), or if you uploaded it and
+/// nothing does. What refers to it does not count while its area is off.
 #[utoipa::path(
     get, path = "/attachments/{id}", tag = TAG, operation_id = "getAttachment",
     params(("id" = Uuid, Path, description = "Attachment id")),
@@ -381,7 +384,8 @@ fn value(text: &str) -> ApiResult<HeaderValue> {
 
 /// Delete an attachment: your own while nothing refers to it; as an
 /// administrator of the project any that you can read, and those that nothing
-/// refers to. Texts that refer to it stay as they are.
+/// refers to. Texts that refer to it stay as they are, old versions of pages
+/// too.
 #[utoipa::path(
     delete, path = "/attachments/{id}", tag = TAG, operation_id = "deleteAttachment",
     params(("id" = Uuid, Path, description = "Attachment id"), DeleteParams),

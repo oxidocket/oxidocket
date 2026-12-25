@@ -145,8 +145,10 @@ docs/                    this file, API and admin guides
   rows (by id). A new row that refers to a token locks it too, so insert several
   in the order of the token ids. Attachments come last: after
   the project row, the row whose text refers to the files and its `pi` values
-  come the `attachments` rows by id, their `attachment_refs`, and the
-  `attachment_usage` row of the project.
+  come the `attachments` rows by id, their `attachment_refs`, the
+  `attachment_contents` by id, and the `attachment_usage` rows by project.
+  A move of pages to another project locks the files before the pages: it holds
+  both projects, and who writes to a page waits for its project first.
 - **Counters of a project** (`attachment_usage`) are locked last. A transaction
   that has one never waits for the project, so `project_id` is no foreign key
   there: migration 0903 says why. Copy that shape for other counters.
@@ -156,7 +158,8 @@ docs/                    this file, API and admin guides
   cascades alike. A deletion of a file locks it `FOR UPDATE`, so once it has the
   file nobody else holds a reference to it, and it never waits for one. It takes
   one file at a time; a project's deletion takes all of its files by id
-  (`attachments_lock` trigger). A deletion that writes an audit entry locks the
+  (`attachments_lock` trigger), and a move those of the moved pages. Whoever
+  waited for a file checks that it is still in its project. A deletion that writes an audit entry locks the
   project `FOR KEY SHARE` before the file. `tests/attachment_locks.rs` checks
   this. Nothing in the application deletes a project yet. Whatever does so first
   needs the edits and deletions of issues and comments to lock the project
@@ -229,20 +232,36 @@ through `crate::pi`.
   3. Give its search an owner in `pi::search`.
 
 **Attachments** (`crate::attachments`) are files in a project. Issue
-descriptions and comments refer to them by path
-(`/api/v1/attachments/<id>/content`).
+descriptions, comments, pages and their versions refer to them by path
+(`/api/v1/attachments/<id>/content`) or in a `::file[Name]{ref=<id>}` line. The
+raw text decides, in code too: a reference that is missed loses the file.
 - Whatever writes such a text calls `attachments::sync_refs` in the same
   transaction, with the text as written. The recorded references decide who can
   read a file, and keep it from the cleanup.
-- Whoever can read something live that refers to a file can read the file.
-  While nothing refers to it, only its uploader can. Every other answer is the
-  same 404. The `live_ref!` macro is the one place that says what "live" is.
+- Whoever can read something that refers to a file can read the file. The
+  `live_ref!` macro is the one place that says so: whoever reads a page reads
+  the files of its old versions, only members those of pages in the trash, and
+  nobody those of an area that is off.
+- While nothing refers to a file, only its uploader can read it. A file that is
+  used only where someone cannot look is a 404 for them, also for its uploader,
+  but it is not unused: no list shows it and no job deletes it.
 - A reference counts only if the file is in the same project and its writer
-  uploaded it, or if something live refers to it already. So knowing an id
+  uploaded it, or if something that the writer can read refers to it already. So knowing an id
   gives no access and keeps nothing.
 - A new kind of owner needs a variant of `attachments::Owner`, a branch in
   `live_ref!`, the `attachment_refs_owned_delete` trigger on its table
-  (migration 0903) and calls to `sync_refs`.
+  (migrations 0903 and 1004) and calls to `sync_refs`.
+- The bytes belong to an `attachment_contents` row, which goes with the last
+  file that has it. Copying a file shares the content.
+- A page that moves to another project takes along the files that only it and
+  what moves with it use. The others are copied, and its texts and versions name
+  the copies (`attachments::moves`). That raises the version of a page whose
+  text changed: the current version gets the new number, so its history skips
+  one. A move that would search more than 256 MiB of text for ids is refused
+  (409 `move_too_large`).
+- A trigger that uses its transition table for thousands of rows copies the ids
+  to an array first (`attachment_refs_delete_owned`). PostgreSQL does not know
+  the size of the table, and may compare every row with every other.
 - Uploads and downloads hold one chunk in memory, and neither a transaction nor
   a connection while the client sends or receives. An upload reserves its space
   in the project first, so the quota holds for parallel uploads.
@@ -310,6 +329,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   from the text of a page there.
 - Moving a page to another project takes the project admin role in the old one
   and member in the new one. Pages below it that are in the trash stay behind.
+  Its files go along or are copied (see Attachments).
 - A save deletes the versions of its page that are both beyond the newest 1,000
   and older than 30 days, so quick saves cannot push out a page's history.
 - The texts of a project's pages, versions and trash included, may take 2 GiB

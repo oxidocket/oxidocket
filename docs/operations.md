@@ -525,7 +525,10 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   `attachments_not_searched` says how many there are. To remove an address from
   them, ask the person which files it is in, or look through the issues that
   `find` lists, and delete those files: `DELETE /api/v1/attachments/<id>`, with
-  the id from the link in the text. That deletes the name and the content.
+  the id from the link in the text. That deletes the name and the content. A
+  page that was moved to another project may have a copy there, with a name of
+  its own, which keeps the content: delete it too. The audit entry
+  `page.move_in` in that project says in `files_copied` how many there were.
   Files that no text refers to go by themselves after 30 days; a project
   administrator can delete them sooner (see [Attachments](#attachments)). As
   with texts, earlier backups still hold them.
@@ -774,8 +777,8 @@ shows the version, uptime, database, migrations, counts and job queue.
 
 ### Attachments
 
-People can attach files to issues and comments. Two instance settings limit
-them:
+People can attach files to issues, comments and pages. Two instance settings
+limit them:
 
 | Setting | Default | Range | Limits |
 |---------|---------|-------|--------|
@@ -795,7 +798,11 @@ deletes nothing.
   [application export](#2-application-export-portability) does not contain them
   yet.
 - **Cleanup.** A file that no text has referred to for 30 days is deleted. A
-  job (`attachments.cleanup`) looks for them every hour. Uploads that never
+  job (`attachments.cleanup`) looks for them every hour. Every version of a page
+  counts as a text, also while the page is in the trash or the pages of the
+  project are turned off. So a file goes 30 days after the last version that
+  shows it is gone. The history of an issue does not count: a picture that was
+  removed from a description is gone from its history after 30 days. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
 - **Unused files**, which no text refers to now, can be read only by the person
   who uploaded them. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
@@ -803,6 +810,16 @@ deletes nothing.
   everyone's. Delete one with
   `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
   then, the answer is 409 `attachment_in_use` and the file stays.
+- **Hidden files.** Turning tickets or pages off hides the files that only they
+  use, and keeps them. They count in the space of the project. To delete one,
+  turn the area on first. Files that only pages in the trash use can be read by
+  the members of the project.
+- **Moving pages.** A page that moves to another project takes its files along.
+  One that something in the old project still uses is copied. The copy counts
+  in full in the other project, but takes no more space in the database. The
+  move is refused with 409 `attachment_quota_exceeded` if the files do not fit
+  there, and with 409 `move_too_large` if the copied files are used in too much
+  text (256 MiB, old versions included). Then move fewer pages at once.
 - **Ingress.** Your proxy must accept bodies as large as the largest file, and
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least

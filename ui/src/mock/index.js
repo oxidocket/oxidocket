@@ -254,7 +254,7 @@ const routes = [
     },
   },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
-  // ---- attachments: who refers to a file is not simulated, so all of them are unused, and everyone signed on can read them
+  // ---- attachments: who refers to a file is not simulated, so all of them are unused, everyone signed on can read them, and none moves with a page
   {
     method: 'POST', path: '/projects/{key}/attachments', tag: 'attachments', op: 'uploadAttachment', summary: 'Upload a file. The body is the file; its name is in Content-Disposition or ?name=.', response: 'Attachment', status: 201, query: ['name'], binary: true,
     handler: async ({ db, user, params, query, headers, body }) => {

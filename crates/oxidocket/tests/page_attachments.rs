@@ -68,10 +68,10 @@ async fn a_file_is_read_by_whoever_reads_the_page_or_version(pool: PgPool) {
     let uploader = app.user("uploader").await;
     work_support::add_member(&app, "ACC", &t.admin, &uploader, "member").await;
     let mut files = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         files.push(upload(&app, &uploader, "ACC").await);
     }
-    let [live, old, trashed, trashed_old, ticket, unused] = files[..] else {
+    let [live, old, trashed, trashed_old, ticket, described, unused] = files[..] else {
         unreachable!()
     };
     let first = page(&app, &uploader, "ACC", &Value::Null, &link(old)).await;
@@ -82,6 +82,8 @@ async fn a_file_is_read_by_whoever_reads_the_page_or_version(pool: PgPool) {
     trash(&app, &t.member, &second).await;
     let task = issue(&app, &t.member, "ACC", "x").await;
     comment(&app, &uploader, &task, &link(ticket)).await;
+    let described_by = json!({ "summary": "s", "description": link(described) });
+    work_support::create_issue(&app, &uploader, "ACC", described_by).await;
     // Uploading a file gives no access to it once others decide who reads it.
     let role = format!("/projects/ACC/members/{}", uploader.id);
     done(
@@ -93,12 +95,27 @@ async fn a_file_is_read_by_whoever_reads_the_page_or_version(pool: PgPool) {
     )
     .await;
 
-    // Live page, its old version, page in the trash, its old version, comment.
+    // Live page, its old version, page in the trash, its old version, comment, issue.
     let (yes, no) = (true, false);
     for (tickets, pages, member, viewer) in [
-        (yes, yes, [yes, yes, yes, yes, yes], [yes, yes, no, no, yes]),
-        (no, yes, [yes, yes, yes, yes, no], [yes, yes, no, no, no]),
-        (yes, no, [no, no, no, no, yes], [no, no, no, no, yes]),
+        (
+            yes,
+            yes,
+            [yes, yes, yes, yes, yes, yes],
+            [yes, yes, no, no, yes, yes],
+        ),
+        (
+            no,
+            yes,
+            [yes, yes, yes, yes, no, no],
+            [yes, yes, no, no, no, no],
+        ),
+        (
+            yes,
+            no,
+            [no, no, no, no, yes, yes],
+            [no, no, no, no, yes, yes],
+        ),
     ] {
         areas(&app, &t, tickets, pages).await;
         for (user, expected) in [
@@ -106,9 +123,9 @@ async fn a_file_is_read_by_whoever_reads_the_page_or_version(pool: PgPool) {
             (&t.member, member),
             (&t.viewer, viewer),
             (&uploader, viewer),
-            (&t.outsider, [no; 5]),
+            (&t.outsider, [no; 6]),
         ] {
-            for (n, file) in [live, old, trashed, trashed_old, ticket]
+            for (n, file) in [live, old, trashed, trashed_old, ticket, described]
                 .into_iter()
                 .enumerate()
             {
@@ -146,9 +163,9 @@ async fn a_file_is_read_by_whoever_reads_the_page_or_version(pool: PgPool) {
     }
     // The pages are off: their files stay, as those in the trash do.
     clean_up(&app).await;
-    assert_eq!(count(app.db(), "attachments").await, 5);
+    assert_eq!(count(app.db(), "attachments").await, 6);
     areas(&app, &t, true, true).await;
-    for file in [live, old, trashed, trashed_old, ticket] {
+    for file in [live, old, trashed, trashed_old, ticket, described] {
         assert!(reads(&app, &t.member, file).await);
     }
 }
@@ -503,6 +520,31 @@ async fn a_moved_page_takes_its_files_and_copies_shared_ones(pool: PgPool) {
         assert_eq!(count(app.db(), table).await, left, "{table}");
     }
     usage(&app, "NEW").await;
+}
+
+/// Who has the page open learns that its text changed with the move.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_announces_a_changed_text(pool: PgPool) {
+    let own = common::own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = two_projects(&app).await;
+    work_support::listen(&app).await;
+    let file = upload(&app, &t.member, "OLD").await;
+    let first = page(&app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    let last = page(&app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    // The first gets a copy, the last takes the file itself.
+    for (p, changed) in [(first, true), (last, false)] {
+        let topic = format!("page:{}", id(&p));
+        let (_, mut stream, _) = work_support::open(&app, Some(&t.admin), &topic).await;
+        assert_eq!(stream.next().await.0, "ready");
+        move_to(&app, &t.admin, &p, "NEW").await.assert_status(200);
+        let (kind, event) = stream.next().await;
+        assert_eq!(kind, "page.moved");
+        let fields = event["data"]["fields"].as_array().unwrap();
+        assert_eq!(fields.contains(&json!("body")), changed, "{event}");
+    }
+    drop(app);
+    own.close().await;
 }
 
 /// Within its project a page keeps its files, whoever else uses them.

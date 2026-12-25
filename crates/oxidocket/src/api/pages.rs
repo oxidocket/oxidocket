@@ -174,11 +174,15 @@ async fn update_page(
 /// Move a page, with everything below it, to another place in its project or
 /// to another project (admins of the project it leaves who are members of the
 /// other one). Pages below that are in the trash stay in the old project.
+///
+/// Files that only the moved pages use go to the other project. Those that
+/// something else uses too are copied, and the pages refer to the copies: that
+/// raises the `version` of a page whose text changed.
 #[utoipa::path(
     post, path = "/pages/{page}/move", tag = "pages", operation_id = "movePage",
     params(("page" = String, Path, description = "Page id or short id")),
     request_body = MovePage,
-    responses((status = 200, body = Page), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem), (status = 422, body = Problem))
+    responses((status = 200, body = Page), (status = 403, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem, description = "The page is in the trash, a project is archived or has no room for the pages; `page_text_quota_exceeded`, `attachment_quota_exceeded`: no room for their texts or files; `move_too_large`: too much text refers to files that have to be copied"), (status = 422, body = Problem))
 )]
 async fn move_page(
     State(state): State<AppState>,

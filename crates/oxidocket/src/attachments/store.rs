@@ -38,6 +38,7 @@ pub struct Attachment {
     /// Where its bytes are, for [`stream`].
     #[serde(skip)]
     pub content_id: Uuid,
+    /// The project it is in: another one after a page took it along.
     pub project_id: Uuid,
     pub name: String,
     /// Found from the content, whatever the name says.
