@@ -13,7 +13,7 @@
 //! itself misses events sees `Lagged` (and SSE clients a `resync`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -78,6 +78,12 @@ pub struct Events {
     routes: Arc<Mutex<HashMap<String, Vec<broadcast::Sender<Event>>>>>,
 }
 
+/// A subscriber whose topics can change ([`Events::set_topics`]).
+pub struct Subscriber {
+    tx: broadcast::Sender<Event>,
+    pub rx: broadcast::Receiver<Event>,
+}
+
 impl Default for Events {
     fn default() -> Self {
         Self {
@@ -102,23 +108,46 @@ impl Events {
         I: IntoIterator<Item = T>,
         T: Into<String>,
     {
+        self.subscriber(topics).rx
+    }
+
+    /// Like [`Events::subscribe_topics`], for topics that change.
+    pub fn subscriber<I, T>(&self, topics: I) -> Subscriber
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
         let (tx, rx) = broadcast::channel(SUBSCRIBER_BUFFER);
+        let subscriber = Subscriber { tx, rx };
+        self.set_topics(&subscriber, topics);
+        subscriber
+    }
+
+    /// Follow exactly `topics` from now on. Nothing is missed on a topic that
+    /// is followed before and after.
+    pub fn set_topics<I, T>(&self, subscriber: &Subscriber, topics: I)
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        let topics: HashSet<String> = topics.into_iter().map(Into::into).collect();
+        let tx = &subscriber.tx;
         let mut routes = self
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Forget subscribers that went away (their topics may have been quiet).
-        routes.retain(|_, subs| {
-            subs.retain(|s| s.receiver_count() > 0);
+        routes.retain(|topic, subs| {
+            let kept = topics.contains(topic);
+            subs.retain(|s| s.receiver_count() > 0 && (kept || !s.same_channel(tx)));
             !subs.is_empty()
         });
         for topic in topics {
-            let subs = routes.entry(topic.into()).or_default();
-            if !subs.iter().any(|s| s.same_channel(&tx)) {
+            let subs = routes.entry(topic).or_default();
+            if !subs.iter().any(|s| s.same_channel(tx)) {
                 subs.push(tx.clone());
             }
         }
-        rx
     }
 
     /// How many subscribers follow `topic` (tests).
@@ -276,6 +305,22 @@ mod tests {
         );
         events.deliver_local(Event::new("project:p", "issue.updated", Value::Null));
         assert_eq!(busy.try_recv().unwrap().kind, "issue.updated");
+    }
+
+    #[test]
+    fn topics_can_change() {
+        let events = Events::default();
+        let mut s = events.subscriber(["a", "b"]);
+        let other = events.subscribe_topics(["a"]);
+        events.deliver_local(Event::new("b", "before", Value::Null));
+        events.set_topics(&s, ["b", "c"]);
+        for topic in ["a", "b", "c"] {
+            events.deliver_local(Event::new(topic, "after", Value::Null));
+        }
+        let got = std::iter::from_fn(|| s.rx.try_recv().ok()).map(|e| e.topic);
+        assert_eq!(got.collect::<Vec<_>>(), ["b", "b", "c"]);
+        assert_eq!((events.followers("a"), events.followers("b")), (1, 1));
+        drop(other);
     }
 
     #[test]
