@@ -473,4 +473,10 @@
       width: 100%;
     }
   }
+  /* All four in one row on a phone. */
+  @media (max-width: 420px) {
+    .actions :global(.btn) {
+      padding-inline: var(--space-2);
+    }
+  }
 </style>

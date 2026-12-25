@@ -384,6 +384,12 @@
     max-width: none;
     padding: var(--space-5) var(--space-6);
   }
+  /* The plain field an empty text starts in: nothing moves when it turns rich. */
+  .writing :global(.as-rich textarea) {
+    padding: var(--space-5) var(--space-6);
+    font-size: var(--text-lg);
+    line-height: 1.7;
+  }
   .writing :global(.placeholder) {
     padding: var(--space-5) var(--space-6);
     font-size: var(--text-lg);
@@ -399,7 +405,7 @@
     .writing {
       margin-inline: 0;
     }
-    .writing :global(:is(.ProseMirror, .pad, .placeholder)) {
+    .writing :global(:is(.ProseMirror, .pad, .placeholder, .as-rich textarea)) {
       padding: var(--space-4);
     }
   }
