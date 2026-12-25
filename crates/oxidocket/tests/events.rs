@@ -11,7 +11,7 @@ use common::TestApp;
 use oxidocket::coord::events::Event;
 use serde_json::json;
 use sqlx::PgPool;
-use work_support::{issue, listen, open, team};
+use work_support::{caught_up, issue, listen, open, team};
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn stream_authorizes_every_topic(pool: PgPool) {
@@ -68,6 +68,7 @@ async fn stream_delivers_changes_for_subscribed_topics_only(pool: PgPool) {
     listen(&app).await;
     let t = team(&app, "LIVE").await;
     let other = team(&app, "OTH").await;
+    caught_up(&app).await;
     let (status, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(status, 200);
     assert_eq!(sse.next().await.0, "ready");
@@ -125,6 +126,7 @@ async fn one_change_has_one_id_on_every_topic_and_each_change_its_own(pool: PgPo
         t.id(),
         created["id"].as_str().unwrap()
     );
+    caught_up(&app).await;
     let (status, mut sse, _) = open(&app, Some(&t.viewer), &topics).await;
     assert_eq!(status, 200);
     assert_eq!(sse.next().await.0, "ready");
@@ -276,11 +278,34 @@ async fn slow_consumers_are_told_to_resync(pool: PgPool) {
     assert_eq!(kind, "issue.updated");
 }
 
+/// The event about the removal may be among those a slow stream missed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_stream_that_missed_events_checks_access(pool: PgPool) {
+    // Nothing relays events here, so the stream does not see the removal.
+    let app = TestApp::new(pool);
+    let t = team(&app, "MISS").await;
+    let topic = format!("project:{}", t.id());
+    let (_, mut sse, _) = open(&app, Some(&t.viewer), &topic).await;
+    assert_eq!(sse.next().await.0, "ready");
+    app.delete(&format!("/api/v1/projects/MISS/members/{}", t.viewer.id))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    for n in 0..1500 {
+        let ev = Event::new(&topic, "issue.updated", json!({ "n": n }));
+        app.state.events.deliver_local(ev);
+    }
+    assert_eq!(sse.next().await.0, "revoked");
+    assert!(sse.ended().await);
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn losing_membership_ends_the_stream_at_once(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "GONE").await;
+    caught_up(&app).await;
     let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(sse.next().await.0, "ready");
     app.delete(&format!("/api/v1/projects/GONE/members/{}", t.viewer.id))
@@ -351,6 +376,7 @@ async fn issue_streams_end_when_their_project_goes_private(pool: PgPool) {
         .assert_status(200);
     let i = issue(&app, &t.admin, "PUB", "x").await;
     // The outsider sees the internal project's issue...
+    caught_up(&app).await;
     let (status, mut sse, _) = open(
         &app,
         Some(&t.outsider),
@@ -374,6 +400,7 @@ async fn revoking_a_token_ends_its_streams_at_once(pool: PgPool) {
     let app = TestApp::new(pool);
     listen(&app).await;
     let t = team(&app, "REV").await;
+    caught_up(&app).await;
     let (_, mut sse, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
     assert_eq!(sse.next().await.0, "ready");
     let tokens = app.get("/api/v1/me/tokens").token(&t.viewer).send().await;

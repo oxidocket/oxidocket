@@ -236,7 +236,7 @@ check of `is_admin`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
-`page_role_of` does this for pages.
+`page_role_of` is the same for pages, for such a query to use; none does yet.
 
 **Ranks**: orderable things (issues, boards, pages) use `work::rank`:
 fixed-width base-36 strings that sort with plain string comparison. Describe
@@ -265,7 +265,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - Moving a page to another project takes the project admin role in the old one
   and member in the new one. Pages below it that are in the trash stay behind.
 - A save deletes the versions of its page that are both beyond the newest 1,000
-  and older than 30 days, so quick saves cannot push out a page's history.
+  and older than 30 days, so quick saves cannot push out a page's
+  history. It deletes at most 100 at a time.
 - The texts of a project's pages, versions and trash included, may take 2 GiB
   (`page_text_usage`, kept by triggers).
 - Everyone who writes in a project waits for its lock. Do not send one query
