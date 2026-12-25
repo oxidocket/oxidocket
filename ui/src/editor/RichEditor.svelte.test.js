@@ -187,6 +187,86 @@ describe('RichEditor', () => {
     expect(heard).not.toHaveBeenCalled();
   });
 
+  it('opens a text that is too large as source, and says so', async () => {
+    const at = show('word\n'.repeat(5001));
+    await pause(50);
+    expect(surface()).toBeNull();
+    expect(document.querySelector('textarea').value).toBe(at.value);
+    expect(document.body.textContent).toContain('too large for the rich editor');
+    at.set('short');
+    document.querySelector('button[aria-label="Try the rich editor again"]').click();
+    expect((await ready()).textContent).toBe('short');
+    at.set('word\n'.repeat(5001));
+    expect(surface()).toBeNull();
+    expect(document.querySelector('textarea').value).toBe(at.value);
+  });
+  /** The caret, or the word, in the text. */
+  const type = (at, text = '!') => (at.app.focus(), at.app.insertText(text));
+  it('writes when the page is hidden for good, and when the text loses the focus', async () => {
+    const at = show('One');
+    await ready();
+    type(at);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(at.value).toBe('One!');
+    type(at);
+    surface().dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    expect(at.value).toBe('One!!');
+  });
+  it('saves the last key with the button', async () => {
+    const onsave = vi.fn();
+    const at = show('One', { onsave });
+    await ready();
+    type(at);
+    [...document.querySelectorAll('.actions button')].at(-1).click();
+    expect(onsave).toHaveBeenCalledWith('One!');
+  });
+  it('hands over each text at once, also on the way out and while it loads', async () => {
+    const ondraft = vi.fn();
+    const at = show('One', { ondraft });
+    await ready();
+    type(at);
+    await unmount(mounted.app);
+    mounted = null;
+    expect(ondraft.mock.calls).toEqual([['One!']]);
+    show('Two\n', { ondraft, autofocus: true });
+    press(document.querySelector('[aria-busy]'), 'x');
+    await unmount(mounted.app);
+    mounted = null;
+    expect(ondraft).toHaveBeenLastCalledWith('Twox');
+  });
+  it('does not take over while a word is being composed', async () => {
+    show('');
+    const area = document.querySelector('textarea');
+    area.focus();
+    area.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    await pause(400);
+    expect(surface()).toBeNull();
+    area.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    await ready();
+  });
+  it('has a toolbar for the keyboard: Alt+F10, arrows, and Escape back to the text', async () => {
+    const oncancel = vi.fn();
+    show('One', { oncancel });
+    const text = await ready();
+    press(text, 'F10', { altKey: true });
+    const bar = document.querySelector('[role=toolbar]');
+    const all = [...bar.querySelectorAll('button')].filter((b) => !b.closest('[popover]'));
+    expect(document.activeElement).toBe(all[0]);
+    for (const [key, at] of [['ArrowRight', 1], ['ArrowRight', 2], ['ArrowLeft', 1], ['End', all.length - 1], ['ArrowRight', 0], ['ArrowLeft', all.length - 1], ['Home', 0]]) {
+      press(document.activeElement, key);
+      expect(document.activeElement).toBe(all[at]);
+    }
+    press(document.activeElement, 'Escape');
+    expect(document.activeElement).toBe(text);
+    expect(oncancel).not.toHaveBeenCalled();
+  });
+  it('has only attributes that its role allows', async () => {
+    show('', { project: 'ABC', autofocus: true, placeholder: 'Say it' });
+    const people = await ready();
+    expect(people.getAttribute('role')).toBe('combobox');
+    expect(people.hasAttribute('aria-placeholder')).toBe(false);
+  });
+
   it('names its error', async () => {
     show('x', { error: 'is too long' });
     const text = await ready();

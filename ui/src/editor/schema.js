@@ -16,6 +16,9 @@ export const without = (list, ...gone) => {
   return list.filter((x) => !drop.has(x));
 };
 
+// Up to a `>`. What may hold blank lines also takes the rest of its last line.
+const RAW_HTML = /^(?:<[a-z/!?][^]*>\s*|<!--[^]*?-->.*|<\?[^]*?\?>.*|<(script|pre|style|textarea)\b[^]*?<\/\1>.*)$/i;
+
 /** Raw HTML: shown as the text it is, written back as it is. */
 export const rawHtml = $markSchema('raw_html', () => ({
   inclusive: false,
@@ -35,7 +38,7 @@ export const rawHtml = $markSchema('raw_html', () => ({
     match: (mark) => mark.type.name === 'raw_html',
     runner: (state, mark, node) => {
       // Edited into something else: ordinary text, escaped as needed.
-      if (!/^<[a-z/!?][^]*>\s*$/i.test(node.text)) return false;
+      if (!RAW_HTML.test(node.text)) return false;
       state.withMark(mark, 'html', node.text);
       return true;
     },

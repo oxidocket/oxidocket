@@ -13,6 +13,7 @@
   import Kbd from '../components/Kbd.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import Markdown from '../issues/Markdown.svelte';
+  import { isHeavy } from '../lib/denseText.js';
   import { mentionNames } from '../lib/mentions.js';
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -29,8 +30,10 @@
 
   /** @type {{ value?: string, label: string, placeholder?: string, saveLabel?: string, saving?: boolean,
    *           autofocus?: boolean, minRows?: number, onsave?: (text: string) => void, oncancel?: () => void,
-   *           hideActions?: boolean, error?: string, project?: string }}
-   * `project` (key) turns on @mention suggestions for people who can see it. */
+   *           hideActions?: boolean, error?: string, project?: string, ondraft?: (text: string) => void }}
+   * `project` (key) turns on @mention suggestions for people who can see it.
+   * `ondraft` gets each text as it is written, at once: on the way out, the effects of a
+   * parent no longer run, so a draft kept by one would lack the last words. */
   let {
     value = $bindable(''),
     label,
@@ -43,11 +46,13 @@
     oncancel,
     hideActions = false,
     error = '',
+    ondraft,
     project = '',
   } = $props();
 
   let mode = $state(rememberedMode());
-  /** The rich surface (rich.js): 'idle' until wanted. @type {'idle'|'loading'|'ready'|'failed'} */
+  /** The rich surface (rich.js): 'idle' until wanted; 'failed' to load, or the text is too 'heavy' for it.
+   * @type {'idle'|'loading'|'ready'|'failed'|'heavy'} */
   let phase = $state('idle');
   let rich = $state.raw(null);
   /** @type {HTMLElement} */ let editor;
@@ -69,7 +74,8 @@
 
   // An empty editor nobody has turned to yet stays a plain field.
   let startsPlain = $state(untrack(() => !value));
-  const plain = $derived(mode === 'source' || phase === 'failed' || (phase !== 'ready' && startsPlain));
+  const unavailable = $derived({ failed: 'The rich editor could not be loaded. This is the Markdown text.', heavy: 'This text is too large for the rich editor. This is the Markdown text.' }[phase]);
+  const plain = $derived(mode === 'source' || !!unavailable || (phase !== 'ready' && startsPlain));
 
   const suggest = new MentionSuggest({
     id: `${uid}-people`,
@@ -87,9 +93,8 @@
     defined({
       id: `${uid}-text`,
       class: 'markdown',
-      'aria-placeholder': placeholder,
       ...field,
-      ...(project ? { role: 'combobox', 'aria-expanded': String(suggest.open) } : { role: 'textbox', 'aria-multiline': 'true' }),
+      ...(project ? { role: 'combobox', 'aria-expanded': String(suggest.open) } : { role: 'textbox', 'aria-multiline': 'true', 'aria-placeholder': placeholder }),
       ...suggest.aria,
     });
 
@@ -111,25 +116,34 @@
     const start = performance.now();
     const text = rich.getMarkdown();
     cost = performance.now() - start;
+    write(text);
+  }
+  function write(text) {
     shown = text;
-    if (text !== value) value = text;
+    if (text === value) return;
+    value = text;
+    ondraft?.(text);
   }
   // Another text from outside: a draft, or an empty field after posting.
   $effect(() => {
     if (!rich || value === shown) return;
     shown = value;
-    rich.setMarkdown(value);
+    if (!isHeavy(value)) return rich.setMarkdown(value);
+    unload();
+    phase = 'heavy';
   });
 
   // ---- the rich surface ----------------------------------------------------
   const RICH = 'rich';
   $effect(() => {
-    if (mode === RICH && holder && (value || wantsFocus)) load();
+    // Once it is source, it stays so while someone types, until they ask.
+    if (mode === RICH && holder && (value || wantsFocus) && !untrack(() => unavailable)) load();
   });
 
   async function load() {
     const root = untrack(() => holder);
     if (!root || untrack(() => phase === 'loading' || phase === 'ready')) return;
+    if (isHeavy(value)) return standBack('heavy');
     phase = 'loading';
     try {
       const { mountRich } = await import('./rich.js');
@@ -159,15 +173,20 @@
     } catch (e) {
       console.warn('The rich editor could not be loaded', e);
       if (holder !== root) return;
-      phase = 'failed';
-      const typed = typedAhead;
-      typedAhead = pendingAction = '';
-      queueMicrotask(() => {
-        if (wantsFocus || typed) source?.focus();
-        if (typed) source?.insertText(typed);
-        wantsFocus = false;
-      });
+      standBack('failed');
     }
+  }
+
+  /** Edit the text as source instead. */
+  function standBack(why) {
+    phase = why;
+    const typed = typedAhead;
+    typedAhead = pendingAction = '';
+    queueMicrotask(() => {
+      if (wantsFocus || typed) source?.focus();
+      if (typed) source?.insertText(typed);
+      wantsFocus = false;
+    });
   }
 
   function arrive(focused, caret) {
@@ -182,6 +201,9 @@
 
   function unload() {
     flush();
+    // Typed while the rich surface was still loading.
+    if (typedAhead) write(value.trimEnd() + typedAhead);
+    typedAhead = pendingAction = '';
     clearTimeout(timer);
     timer = null;
     suggest.close();
@@ -249,6 +271,11 @@
     if (mode === 'source') queueMicrotask(() => source?.focus());
   }
 
+  function cancel() {
+    flush();
+    oncancel();
+  }
+
   function save() {
     flush();
     onsave?.(value);
@@ -262,11 +289,10 @@
       flush();
       if (!writesPaused()) save();
     } else if (e.key === 'Escape') {
-      flush();
-      if (!oncancel) return false;
+      if (!oncancel) return flush(), false;
       e.preventDefault();
       e.stopPropagation();
-      oncancel();
+      cancel();
     } else if (e.key === 'F10' && e.altKey) {
       e.preventDefault();
       toolbar?.focus();
@@ -321,25 +347,25 @@
   onpointerenter={() => mode === RICH && phase === 'idle' && import('./rich.js').catch(() => {})}
 >
   <div class="bar">
-    {#if mode === RICH && phase !== 'failed'}
-      <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} />
+    {#if mode === RICH && !unavailable}
+      <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
     {:else}
-      <span class="hint">{phase === 'failed' ? 'The rich editor could not be loaded. This is the Markdown text.' : `Markdown${project ? ' · @ to mention' : ''}`}</span>
+      <span class="hint">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''}`}</span>
     {/if}
     <span class="mode">
       <IconButton
         icon="braces"
         size="sm"
-        label={phase === 'failed' ? 'Try the rich editor again' : 'Edit as Markdown'}
-        pressed={phase === 'failed' ? undefined : mode === 'source'}
+        label={unavailable ? 'Try the rich editor again' : 'Edit as Markdown'}
+        pressed={unavailable ? undefined : mode === 'source'}
         placement="bottom-end"
-        onclick={() => (phase === 'failed' ? load() : switchMode())}
+        onclick={() => (unavailable ? load() : switchMode())}
       />
     </span>
   </div>
 
   {#if plain}
-    <div class="text" class:as-rich={mode === RICH && phase !== 'failed'}>
+    <div class="text" class:as-rich={mode === RICH && !unavailable}>
       <SourceArea bind:this={source} bind:value id="{uid}-text" rows={minRows} {project} {placeholder} {field} {onkey} />
     </div>
   {:else if phase !== 'ready'}
@@ -375,7 +401,7 @@
   {#if !hideActions}
     <div class="actions">
       {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {saveLabel.toLowerCase()}</span>{/if}
-      {#if oncancel}<Button size="sm" variant="ghost" onclick={oncancel}>Cancel</Button>{/if}
+      {#if oncancel}<Button size="sm" variant="ghost" onclick={cancel}>Cancel</Button>{/if}
       <Button size="sm" variant="primary" loading={saving} disabled={writesPaused()} onclick={save}>{saveLabel}</Button>
     </div>
   {/if}

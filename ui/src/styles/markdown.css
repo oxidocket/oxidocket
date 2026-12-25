@@ -46,12 +46,15 @@
 .markdown li + li {
   margin-top: var(--space-1);
 }
-.markdown li:has(> input[type='checkbox']) {
+/* A task: the checkbox stands before the text, and lists in it start at the text. */
+.markdown li:has(> input[type='checkbox'], > p:first-child > input[type='checkbox']) {
   list-style: none;
   margin-left: calc(-1 * var(--space-5));
+  padding-left: 22px;
 }
 .markdown input[type='checkbox'] {
-  margin: 0 var(--space-2) 0 0;
+  width: 13px;
+  margin: 0 5px 0 -22px;
   accent-color: var(--accent-solid);
   vertical-align: -1px;
 }

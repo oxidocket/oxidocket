@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use super::access::parse_issue_key;
-use crate::portability::text::{Piece, Place, inline, issue_key_words, lines};
+use crate::portability::text::{Block, Piece, Prose, blocks, inline, issue_key_words};
 
 /// The references in one text (or several, see [`Refs::add`]).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,44 +36,35 @@ pub fn refs(markdown: &str) -> Refs {
 impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
-        let mut prose = String::new();
-        lines(markdown, |line, place| {
-            let file = (place == Place::Top).then(|| file_block(line)).flatten();
-            if place != Place::Code && file.is_none() {
-                prose.push_str(line);
-                return;
-            }
-            self.add_prose(&std::mem::take(&mut prose));
-            self.attachments.extend(file);
+        blocks(markdown, |block| match block {
+            Block::Code(_) => {}
+            Block::Prose(prose) => self.add_prose(prose),
+            Block::Fence(line) => match file_block(line.text) {
+                Some(id) => drop(self.attachments.insert(id)),
+                None => self.add_prose(line),
+            },
         });
-        self.add_prose(&prose);
     }
 
-    fn add_prose(&mut self, prose: &str) {
-        let mut brackets = Brackets::default();
+    fn add_prose(&mut self, prose: Prose<'_>) {
         inline(prose, |piece| match piece {
-            Piece::Prose(text) => {
-                brackets.read(text);
-                self.issues.extend(
-                    issue_key_words(text)
-                        .filter(|(_, key)| !key.contains(|c: char| c.is_ascii_lowercase()))
-                        .filter_map(|(_, key)| parse_issue_key(key))
-                        .map(|(project, number)| format!("{project}-{number}")),
-                );
-            }
-            Piece::Target(target) => {
-                if !target.starts_with('(') || brackets.closed_a_link {
-                    self.add_target(target);
-                }
-                brackets.closed_a_link = false;
-            }
-            Piece::Code(_) | Piece::Link(_) => brackets.closed_a_link = false,
+            Piece::Prose(text) => self.issues.extend(
+                issue_key_words(text)
+                    .filter(|(_, key)| !key.contains(|c: char| c.is_ascii_lowercase()))
+                    .filter_map(|(_, key)| parse_issue_key(key))
+                    .map(|(project, number)| format!("{project}-{number}")),
+            ),
+            Piece::Target(target) => self.add_target(target),
+            Piece::Code(_) | Piece::Link(_) => {}
         });
     }
 
     /// `target` is `(/path "title")` or what follows `[label]:`.
     fn add_target(&mut self, target: &str) {
-        let target = target.strip_prefix('(').unwrap_or(target).trim_start();
+        let target = target
+            .strip_prefix('(')
+            .unwrap_or(target)
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '>');
         let path = match target.strip_prefix('<') {
             Some(rest) => rest.split('>').next(),
             None => target.split(|c: char| c.is_whitespace() || c == ')').next(),
@@ -91,37 +82,6 @@ impl Refs {
             .and_then(uuid)
         {
             self.attachments.insert(id);
-        }
-    }
-}
-
-/// Whether the `]` just read closes a `[`, so that `(…)` after it is a
-/// link's target. Escaped brackets are text, and a blank line ends a link.
-#[derive(Default)]
-struct Brackets {
-    open: usize,
-    closed_a_link: bool,
-}
-
-impl Brackets {
-    fn read(&mut self, text: &str) {
-        let mut chars = text.chars();
-        let mut line_is_blank = false;
-        while let Some(c) = chars.next() {
-            self.closed_a_link = false;
-            match c {
-                '\\' => {
-                    chars.next();
-                }
-                '[' => self.open += 1,
-                ']' => {
-                    self.closed_a_link = self.open > 0;
-                    self.open = self.open.saturating_sub(1);
-                }
-                '\n' if line_is_blank => self.open = 0,
-                _ => {}
-            }
-            line_is_blank = c == '\n' || (line_is_blank && c.is_whitespace());
         }
     }
 }
@@ -219,12 +179,110 @@ mod tests {
         }
     }
 
+    /// What a reader can follow in a thousand generated documents, as the UI
+    /// renders them (ui/src/lib/generatedDocuments.test.js). A reference that
+    /// is missed can cost a file; one too many only keeps it.
+    #[test]
+    fn misses_nothing_the_ui_links() {
+        #[derive(serde::Deserialize)]
+        struct Document {
+            markdown: String,
+            pages: BTreeSet<String>,
+        }
+        let documents: Vec<Document> =
+            serde_json::from_str(include_str!("../../tests/fixtures/markdown_generated.json"))
+                .unwrap();
+        let mut extra = 0;
+        for Document { markdown, pages } in &documents {
+            let found = refs(markdown).pages;
+            assert!(
+                pages.is_subset(&found),
+                "{markdown:?} links {pages:?}, not only {found:?}"
+            );
+            extra += usize::from(found.len() > pages.len());
+        }
+        assert!(extra * 20 < documents.len(), "{extra} with something extra");
+    }
+
+    #[test]
+    fn a_table_and_a_definition_do_not_hide_the_list_around_them() {
+        let link = "[a](/p/k7m2qx9a)";
+        for text in [
+            "| a | b |\n|---|---|\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n-\n    ",
+            "- x\n[r]: /x\n\n    ",
+        ] {
+            assert_eq!(refs(&format!("{text}{link}")).pages.len(), 1, "{text:?}");
+        }
+        // Without a table, only `1.` starts a list in a paragraph.
+        assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
+    }
+
     #[test]
     fn a_blank_line_ends_a_link() {
         assert_eq!(refs("[a\n\nb](/p/k7m2qx9a)"), Refs::default());
         assert_eq!(refs("[a [b] c](/p/k7m2qx9a)").pages.len(), 1);
         assert_eq!(refs("[![x](/a.png)](/p/k7m2qx9a)").pages.len(), 1);
         assert_eq!(refs("[`]`](/p/k7m2qx9a)").pages.len(), 1);
+    }
+
+    /// Every look ahead must be shared: a page can have 200,000 characters,
+    /// and this runs on every save.
+    #[test]
+    fn time_grows_with_the_length_and_not_faster() {
+        let best = |text: &str| {
+            let run = || {
+                let start = std::time::Instant::now();
+                refs(text);
+                start.elapsed()
+            };
+            (0..3).map(|_| run()).min().unwrap().as_secs_f64()
+        };
+        for unit in [
+            "](",
+            "[a](",
+            "[a](/p/ \"",
+            "[a](/p/ 'x ",
+            "[a](<",
+            "[a](x (",
+            "<a",
+            "<",
+            "`a``b```c",
+            "[",
+            "[a\n",
+            "[a]:\n",
+            "www.a.",
+            "www.a](",
+            "www.a)",
+            ")",
+            "> ",
+            "- ",
+            "a\n",
+            "- a\n",
+            "|",
+            "|-",
+            "|-\n",
+            "\\",
+            "_a",
+            "@a",
+            "OXI-1",
+            ":::figure\n",
+            "::file[",
+        ] {
+            let text = |n: usize| unit.repeat(n / unit.len());
+            // Eight times the text: 8 times the work, or 64 if it is quadratic.
+            let (short, long) = (best(&text(20_000)), best(&text(160_000)));
+            assert!(
+                long / short.max(0.0002) < 30.0,
+                "{unit:?}: {short} s, then {long} s"
+            );
+        }
+        // Runs of backticks that all differ, and blank lines in deep lists.
+        let runs = |n: usize| (1..n).map(|i| "`".repeat(i) + "a").collect::<String>();
+        assert!(best(&runs(560)) / best(&runs(198)).max(0.0002) < 30.0);
+        let deep = |n: usize| "- ".repeat(n) + &"\n".repeat(n);
+        assert!(best(&deep(80_000)) / best(&deep(10_000)).max(0.0002) < 30.0);
     }
 
     #[test]
