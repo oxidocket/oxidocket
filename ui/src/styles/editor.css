@@ -19,7 +19,7 @@
   margin-left: calc(-1 * var(--space-5));
   padding-left: 22px;
 }
-.ProseMirror .milkdown-task-checkbox {
+.ProseMirror.markdown .milkdown-task-checkbox {
   position: absolute;
   left: 0;
   top: 0.4em;
