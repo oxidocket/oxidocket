@@ -39,7 +39,8 @@
 //!
 //! Personal spaces are not projects to a search of tickets: they have none, so
 //! they are neither found nor counted, and a private one makes nobody
-//! restricted. A search of pages must count them.
+//! restricted. A search of pages counts them ([`page_scope`]), so one private
+//! space makes everyone else restricted there.
 //!
 //! What remains observable is the number of issues in hidden projects
 //! (rows are still visited and discarded by project), not their content.
@@ -214,8 +215,8 @@ pub const SCOPED_MARKER: &str = "/* oxidocket:scoped */ ";
 /// The caller's visible projects and how their statements must run.
 #[derive(Debug, Clone)]
 pub struct Scope {
-    /// Projects whose tickets the caller can see: all that a search of
-    /// ticket content may read.
+    /// Projects whose tickets ([`page_scope`]: whose pages) the caller can
+    /// see: all that the search may read.
     pub projects: Vec<Uuid>,
     /// Every project the caller can see, also those without tickets: for
     /// finding projects themselves.
@@ -234,7 +235,7 @@ impl Scope {
         }
     }
 
-    /// No tickets to search.
+    /// Nothing to search.
     pub fn is_empty(&self) -> bool {
         self.projects.is_empty()
     }
@@ -255,18 +256,80 @@ pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
     .await?;
     let restricted = i64::try_from(all_projects.len()).unwrap_or(i64::MAX) < all;
     if restricted {
-        sqlx::query(
-            "SELECT set_config('enable_bitmapscan', 'off', true),
-                    set_config('plan_cache_mode', 'force_generic_plan', true)",
-        )
-        .execute(&mut *conn)
-        .await?;
+        restrict(conn).await?;
     }
     Ok(Scope {
         projects,
         all_projects,
         restricted,
     })
+}
+
+/// From here on in this transaction, hidden content cannot influence the plans
+/// (see the module docs).
+async fn restrict(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT set_config('enable_bitmapscan', 'off', true),
+                set_config('plan_cache_mode', 'force_generic_plan', true)",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// What a person can read, by area.
+#[derive(Debug, Clone)]
+pub struct Readable {
+    /// Projects whose tickets they can see.
+    pub tickets: Vec<Uuid>,
+    /// Projects and personal spaces whose pages they can see.
+    pub pages: Vec<Uuid>,
+    /// Some project or space is hidden from them.
+    pub restricted: bool,
+}
+
+/// The projects and personal spaces whose content `user` can read.
+pub async fn readable(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<Readable> {
+    let (tickets, pages, restricted) = sqlx::query_as(
+        "WITH team AS (
+             SELECT id, tickets_enabled, pages_enabled, project_role_of($1, id) IS NOT NULL AS seen
+               FROM projects WHERE kind = 'team'),
+              spaces AS MATERIALIZED (SELECT id FROM spaces_seen_by($1) AS id)
+         SELECT ARRAY(SELECT id FROM team WHERE seen AND tickets_enabled),
+                ARRAY(SELECT id FROM team WHERE seen AND pages_enabled UNION ALL SELECT id FROM spaces),
+                EXISTS (SELECT 1 FROM team WHERE NOT seen)
+                OR (SELECT count(*) FROM spaces) < (SELECT count(*) FROM projects WHERE kind = 'personal')",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?;
+    Ok(Readable {
+        tickets,
+        pages,
+        restricted,
+    })
+}
+
+/// As [`scope`], for a search of pages: `projects` are those whose pages the
+/// caller can see, personal spaces included. After the tickets, if both are
+/// searched: it can only add restrictions.
+pub async fn page_scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
+    let readable = readable(conn, user).await?;
+    if readable.restricted {
+        restrict(conn).await?;
+    }
+    Ok(Scope {
+        all_projects: Vec::new(),
+        projects: readable.pages,
+        restricted: readable.restricted,
+    })
+}
+
+/// Whether a statement was cancelled because it took too long.
+pub fn is_timeout(e: &ApiError) -> bool {
+    matches!(e, ApiError::Internal(e) if e.downcast_ref::<sqlx::Error>().is_some_and(|e| {
+        e.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("57014")
+    }))
 }
 
 /// Database errors of a search: a cancelled (too slow) statement or a value

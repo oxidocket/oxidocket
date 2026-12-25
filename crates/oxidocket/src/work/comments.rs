@@ -16,6 +16,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -178,6 +179,7 @@ pub async fn create(
         .bind(&stored)
         .execute(&mut *conn)
         .await?;
+    text_links::add(conn, [(Source::Comment(id), stored.as_str())]).await?;
     sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)
@@ -288,6 +290,7 @@ pub async fn update(
     .bind(&stored)
     .execute(&mut *conn)
     .await?;
+    text_links::sync(conn, Source::Comment(id), &stored).await?;
     crate::notifications::comment_written(
         conn,
         key,

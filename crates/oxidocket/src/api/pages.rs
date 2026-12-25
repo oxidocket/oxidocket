@@ -26,7 +26,7 @@ use crate::{
     pages::{
         Writer, access,
         moves::{self, MovePage},
-        store::{self, Edited, NewPage, Page, PageNode, PagePatch},
+        store::{self, Edited, NewPage, Page, PageNode, PagePatch, Tell},
         trash::{self, TrashedPage},
         versions::{self, PageVersion, PageVersionInfo},
     },
@@ -157,7 +157,14 @@ async fn update_page(
 ) -> ApiResult<Response> {
     let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, None).await?;
     p.ensure_live()?;
-    let edited = store::update(&mut writer(&state, &mut tx, &user), user.id, p.id, body).await?;
+    let edited = store::update(
+        &mut writer(&state, &mut tx, &user),
+        user.id,
+        p.id,
+        body,
+        Tell::Mentioned,
+    )
+    .await?;
     Ok(match edited {
         Edited::Saved(page) => {
             tx.commit().await?;

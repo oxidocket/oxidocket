@@ -165,6 +165,9 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("statuses", "name", Class::NotPii),
     ("statuses", "category", Class::NotPii),
     ("statuses", "color", Class::NotPii),
+    // What a text links to: a page's short id, a ticket's key.
+    ("text_links", "to_page", Class::NotPii),
+    ("text_links", "to_key", Class::NotPii),
     ("users", "password_hash", Class::Hashed),
     ("users", "auth_source", Class::NotPii),
     ("users", "preferences", Class::NotPii),

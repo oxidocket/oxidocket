@@ -21,6 +21,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -581,6 +582,7 @@ pub(super) async fn insert_record(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    text_links::add(conn, [(Source::Issue(r.id), description.as_str())]).await?;
     Ok(())
 }
 
@@ -1146,6 +1148,9 @@ pub async fn apply(
     .execute(&mut *conn)
     .await
     .map_err(reference_error)?;
+    if let Some(text) = &description {
+        text_links::sync(conn, Source::Issue(issue_id), text).await?;
+    }
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
     }

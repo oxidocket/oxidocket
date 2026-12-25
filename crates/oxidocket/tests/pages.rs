@@ -204,6 +204,7 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
         (Method::GET, at(""), Value::Null, "viewer"),
         (Method::GET, at("/versions"), Value::Null, "viewer"),
         (Method::GET, at("/versions/1"), Value::Null, "viewer"),
+        (Method::GET, at("/backlinks"), Value::Null, "viewer"),
         (
             Method::GET,
             format!("/pages/resolve?path=/p/{}", text(p, "short_id")),

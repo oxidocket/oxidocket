@@ -279,6 +279,18 @@ pub async fn comment_written(
     .await
 }
 
+/// After a page is created (`before` is `None`) or edited.
+pub async fn page_written(
+    _conn: &mut PgConnection,
+    _key: &SecretKey,
+    _actor: Option<Uuid>,
+    _page: Uuid,
+    _before: Option<&str>,
+    _body: &str,
+) -> ApiResult<()> {
+    Ok(())
+}
+
 /// The fan-out job: idempotent (keyed by the job id), one transaction.
 pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     let activity: Activity = serde_json::from_value(job.payload.clone())

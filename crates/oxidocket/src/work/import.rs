@@ -31,6 +31,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
+    text_links::{self, Source},
 };
 
 /// Map a unique violation to a clear conflict naming what already exists.
@@ -462,6 +463,7 @@ pub async fn insert_comment(
     .execute(&mut *conn)
     .await
     .map_err(exists(format!("comment {}", c.id)))?;
+    text_links::add(conn, [(Source::Comment(c.id), body.as_str())]).await?;
     Ok(())
 }
 

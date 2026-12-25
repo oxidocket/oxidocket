@@ -218,12 +218,13 @@ async fn remove(
             .fetch_one(&mut *w.conn)
             .await?;
     tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
-    // Before the pages: their deletion would take the versions one page at a
-    // time.
-    sqlx::query("DELETE FROM page_versions WHERE page_id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *w.conn)
-        .await?;
+    // Before the pages: their deletion would take these one page at a time.
+    for sql in [
+        "DELETE FROM page_versions WHERE page_id = ANY($1)",
+        "DELETE FROM text_links WHERE page_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&ids).execute(&mut *w.conn).await?;
+    }
     sqlx::query("DELETE FROM pages WHERE id = ANY($1)")
         .bind(&ids)
         .execute(&mut *w.conn)

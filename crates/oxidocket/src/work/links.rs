@@ -4,6 +4,8 @@
 //! by. Stored once, directed (`relates` once per pair); presented from the
 //! point of view of the issue being viewed.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -191,6 +193,63 @@ async fn get(
     interpolate(conn, key, &mut link).await?;
     let [link] = link;
     Ok(link)
+}
+
+/// These issues as a link shows them, by id. Access is the caller's to check.
+pub async fn linked_issues(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    ids: &[Uuid],
+) -> ApiResult<HashMap<Uuid, LinkedIssue>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        key: String,
+        summary: String,
+        #[sqlx(flatten)]
+        status: Status,
+    }
+    #[derive(sqlx::FromRow)]
+    struct Status {
+        status_id: Uuid,
+        status_name: String,
+        status_category: StatusCategory,
+        status_color: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT i.id, p.key || '-' || i.number AS key, i.summary, s.id AS status_id,
+                s.name AS status_name, s.category AS status_category, s.color AS status_color
+           FROM issues i
+           JOIN projects p ON p.id = i.project_id
+           JOIN statuses s ON s.id = i.status_id
+          WHERE i.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut issues: Vec<LinkedIssue> = rows
+        .into_iter()
+        .map(|r| LinkedIssue {
+            id: r.id,
+            key: r.key,
+            summary: r.summary,
+            status: StatusRef {
+                id: r.status.status_id,
+                name: r.status.status_name,
+                category: r.status.status_category,
+                color: r.status.status_color,
+            },
+        })
+        .collect();
+    let mut batch = crate::pi::Batch::new();
+    for i in &mut issues {
+        batch.text(super::issues::text_owner(i.id, "summary"), &mut i.summary);
+    }
+    batch.resolve(conn, key).await?;
+    Ok(issues.into_iter().map(|i| (i.id, i)).collect())
 }
 
 /// One side of a link: (issue id, project id, key).
