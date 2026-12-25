@@ -97,7 +97,7 @@
     const loading = issueStore.refresh(key);
     untrack(() => meta.load());
     // The sections load alongside the issue, not after it (queued after it).
-    if (!cached) prefetchSections(key);
+    if (!cached && untrack(() => meta.ticketsOn)) prefetchSections(key);
     loading
       .then((i) => {
         if (key !== issueKey) return;

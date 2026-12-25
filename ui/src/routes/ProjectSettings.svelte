@@ -50,7 +50,6 @@
   let saving = $state(false);
   let areas = $state({ tickets: true, pages: true });
   let areaErrors = $state({});
-  let savingAreas = $state(false);
   let confirmArchive = $state(false);
   let archiving = $state(false);
 
@@ -107,7 +106,6 @@
 
   /** A switch takes effect at once, and goes back when the server refuses. */
   async function saveAreas(patch) {
-    savingAreas = true;
     areaErrors = {};
     try {
       await api.patch(base, patch);
@@ -118,8 +116,6 @@
       areas = { tickets: meta.ticketsOn, pages: meta.project?.pages_enabled !== false };
       if (err instanceof ApiError && err.status === 422) areaErrors = err.fieldErrors;
       else failToast('', err);
-    } finally {
-      savingAreas = false;
     }
   }
 
@@ -217,7 +213,7 @@
           <section class="panel card" aria-labelledby="areas-h" id="areas">
             <h2 id="areas-h" tabindex="-1">Tickets and pages</h2>
             <p class="lede">Turn off what this project doesn't need. It is hidden from everyone, kept as it is, and comes back when you turn it on again.</p>
-            <AreaSwitches bind:tickets={areas.tickets} bind:pages={areas.pages} errors={areaErrors} legend="What this project holds" hideLegend disabled={savingAreas || meta.project.is_archived} onchange={saveAreas} />
+            <AreaSwitches bind:tickets={areas.tickets} bind:pages={areas.pages} errors={areaErrors} legend="What this project holds" hideLegend disabled={meta.project.is_archived} onchange={saveAreas} />
           </section>
 
           <section class="panel card" aria-labelledby="export-h" id="export">
@@ -336,6 +332,10 @@
   .actions {
     display: flex;
     justify-content: flex-end;
+  }
+  /* Linked to by hash: clear of the top bar. */
+  section[id] {
+    scroll-margin-top: calc(var(--topbar-height) + var(--space-4));
   }
   .danger-zone {
     border-color: color-mix(in srgb, var(--danger) 35%, var(--border));

@@ -42,7 +42,7 @@
   }
   .area p {
     /* Under the label, clear of the switch's track. */
-    margin: var(--space-1) 0 0 calc(36px + var(--space-2-5));
+    margin: 0 0 0 calc(36px + var(--space-2-5));
     font-size: var(--text-sm);
     color: var(--text-muted);
   }

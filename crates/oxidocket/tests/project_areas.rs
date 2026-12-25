@@ -604,6 +604,30 @@ async fn a_queued_notification_is_dropped(pool: PgPool) {
     assert_eq!(stored, 0);
 }
 
+/// The badge of a new notification does not count the hidden ones.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_live_badge_leaves_out_hidden_notifications(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let w = world(&app).await;
+    switch_tickets(&app, &w.t.admin, "SEC", false).await;
+    add_member(&app, "OPN", &w.t.member, &w.t.admin, "member").await;
+    listen(&app).await;
+    let topic = format!("user:{}", w.t.member.id);
+    let (_, mut stream, _) = open(&app, Some(&w.t.member), &topic).await;
+    assert_eq!(stream.next().await.0, "ready");
+    created(
+        &app,
+        &w.t.admin,
+        "/api/v1/issues/OPN-1/comments",
+        json!({ "body": "@sec_member look" }),
+    )
+    .await;
+    run_jobs(&app).await;
+    let (kind, event) = stream.next().await;
+    assert_eq!(kind, "notification.created");
+    assert_eq!(event["data"]["unread"], 1, "{event}");
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_open_issue_stream_ends_and_the_project_stream_goes_on(pool: PgPool) {
     let app = TestApp::new(common::own_pool(pool).await);
@@ -669,6 +693,13 @@ async fn a_filter_shared_with_the_project_becomes_private(pool: PgPool) {
         .send()
         .await;
     assert_invalid(&res, "project");
+    let rename = app
+        .patch(&path)
+        .token(&w.t.admin)
+        .json(json!({ "name": "renamed" }))
+        .send()
+        .await;
+    assert_invalid(&rename, "project");
     switch_tickets(&app, &w.t.admin, "SEC", true).await;
     app.get(&path)
         .token(&w.t.member)

@@ -47,11 +47,12 @@ describe('the area switches', () => {
     open(ProjectSettings);
     await shows('Tickets and pages');
     expect(tabs()).toEqual(['Details', 'Members', 'Statuses', 'Workflow', 'Issue types']);
+    area('Tickets').focus();
     area('Tickets').click();
     await vi.waitFor(() => expect(tabs()).toEqual(['Details', 'Members']));
     expect(api.patch).toHaveBeenCalledExactlyOnceWith(`/projects/${project.key}`, { tickets_enabled: false });
     // The last one cannot be switched off, and says how to.
-    await vi.waitFor(() => expect(area('Tickets').disabled).toBe(false));
+    expect(document.activeElement).toBe(area('Tickets'));
     expect(area('Pages').disabled).toBe(true);
     expect(document.getElementById(area('Pages').getAttribute('aria-describedby')).textContent).toContain('Turn on tickets first');
   });
