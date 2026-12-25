@@ -293,6 +293,20 @@ describe('history and places', () => {
     go(1);
     expect(win.scrollY).toBe(1500);
   });
+  it('knows the place even when the browser has not said yet that it scrolled', () => {
+    const { win, go, router } = start('/a');
+    win.scrollY = 700; // the event comes with the next frame
+    router.navigate('/b');
+    go(-1);
+    expect(win.scrollY).toBe(700);
+  });
+  it('a replaced address is the same entry: it knows where one came from', () => {
+    const { win, router } = start('/list');
+    router.navigate('/page');
+    router.navigate('/page?tab=2', { replace: true });
+    router.navigate('/other', { replace: true, backIf: (from) => from === '/list' });
+    expect(win.location.pathname).toBe('/list');
+  });
   it('keeps the place when the address is corrected', () => {
     const { win, go, router } = start('/a');
     router.correct('/better');

@@ -15,6 +15,7 @@ const { api, ApiError } = await import('../lib/api.js');
 const { setDraftOwner } = await import('../lib/drafts.js');
 const { navigate } = await import('../state/nav.svelte.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
+const { pageUi } = await import('./actions.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { default: PageEditor } = await import('./PageEditor.svelte');
@@ -115,6 +116,8 @@ describe('writing on while it is being saved', () => {
     await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Set up saved. What you wrote since then is not saved yet.'));
     flushSync();
     expect(navigate).not.toHaveBeenCalled();
+    // An Undo would take away what the new words stand on.
+    expect(toasts.items.at(-1).action).toBeUndefined();
     // The space at the end of a title is still being typed.
     expect(field().value).toBe('Set up the ');
     expect(document.body.textContent).not.toContain('changed this while');
@@ -182,6 +185,39 @@ describe('writing on while it is being saved', () => {
     edit();
     expect(field().value).toBe('Mine');
   });
+});
+it('goes back to the page it came from, rather than showing it twice', async () => {
+  api.patch.mockImplementation(async (_, body) => page({ ...body, version: 2, path: '/projects/E/pages/set-up-x2345678' }));
+  edit();
+  retitle('Set up');
+  cmdEnter();
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalled());
+  const { backIf } = navigate.mock.lastCall[1];
+  expect(['/projects/E/pages/install-x2345678', '/p/x2345678', '/projects/E/pages/install-x2345678#two'].map(backIf)).toEqual([true, true, true]);
+  // Its history is another screen, and so are other pages.
+  expect(['/projects/E/pages/install-x2345678?view=history', '/projects/E/pages/notes-y2345678', '/projects/E/pages'].map(backIf)).toEqual([false, false, false]);
+});
+it('opens at the paragraph someone was reading, with the caret in it', async () => {
+  const box = Element.prototype.getBoundingClientRect;
+  vi.stubGlobal('scrollBy', vi.fn());
+  Element.prototype.getBoundingClientRect = function () {
+    const at = this.parentElement?.matches('.ProseMirror, .markdown') ? [...this.parentElement.children].indexOf(this) : 0;
+    return new DOMRect(0, 500 + at * 100, 100, 100);
+  };
+  try {
+    opened = new Opened(page({ body: 'One\n\nTwo\n\nThree\n\nFour' }));
+    pageUi.place = { index: 2, of: 4, y: 90 };
+    edit();
+    await vi.waitFor(() => (flushSync(), expect(document.activeElement?.classList.contains('ProseMirror')).toBe(true)), { timeout: 4000 });
+    expect(scrollBy).toHaveBeenLastCalledWith({ top: 610, behavior: 'instant' });
+    const at = getSelection().anchorNode;
+    expect((at.nodeType === 1 ? at : at.parentElement).textContent).toBe('Three');
+    // Only once: the next page opens at its top.
+    expect(pageUi.place).toBeNull();
+  } finally {
+    Element.prototype.getBoundingClientRect = box;
+    vi.unstubAllGlobals();
+  }
 });
 it('Cancel asks only when there is something to lose', async () => {
   edit();

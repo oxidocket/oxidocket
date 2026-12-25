@@ -12,6 +12,7 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), navigate: vi.fn(), correctAddress: vi.fn() }));
 
 const { api } = await import('../lib/api.js');
+const { pageUi } = await import('./actions.svelte.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
 const { navigate } = await import('../state/nav.svelte.js');
 const { OpenPage } = await import('../state/openPage.svelte.js');
@@ -169,6 +170,56 @@ describe('the outline', () => {
   });
 });
 
+it('E opens the editor at the paragraph on the screen', async () => {
+  const open = opened(page({ body: 'One\n\nTwo\n\nThree' }));
+  start(PageView, { open, who: () => 'Grace' });
+  await shows('Three');
+  const box = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    return new DOMRect(0, { One: -200, Two: 40, Three: 300 }[this.textContent] ?? 0, 100, 20);
+  };
+  contextCommands().find((c) => c.keys === 'e').run();
+  Element.prototype.getBoundingClientRect = box;
+  expect(pageUi.place).toEqual({ index: 1, of: 3, y: 40 });
+  expect(navigate).toHaveBeenCalledWith(`${open.page.path}?view=edit`);
+  pageUi.place = null;
+});
+it('names and text run in their own direction', async () => {
+  start(PageView, { open: opened(page({ title: 'מדריך', body: 'שלום' })), who: () => 'Grace' });
+  await shows('שלום');
+  expect(document.querySelector('h1').dir).toBe('auto');
+  expect(document.querySelector('.page-text').dir).toBe('auto');
+});
+it('code and tables that scroll sideways can be reached by keyboard, others need no stop', async () => {
+  const { reachScrolling } = await import('../lib/pages/headings.js');
+  start(PageView, { open: opened(page({ body: '```\nlong\n```\n\n```\nshort\n```' })), who: () => 'Grace' });
+  const [long, short] = await vi.waitFor(() => (flushSync(), document.querySelectorAll('pre').length === 2 ? document.querySelectorAll('pre') : Promise.reject(new Error('no code'))));
+  Object.defineProperties(long, { scrollWidth: { value: 900, configurable: true }, clientWidth: { value: 300 } });
+  reachScrolling(document.querySelector('.page-text'));
+  expect([long.tabIndex, short.hasAttribute('tabindex')]).toEqual([0, false]);
+  Object.defineProperty(long, 'scrollWidth', { value: 300 });
+  reachScrolling(document.querySelector('.page-text'));
+  expect(long.hasAttribute('tabindex')).toBe(false);
+});
+it('a link to a section changes the address first, then goes there', async () => {
+  start(PageView, { open: opened(page({ body: ['One', 'Two', 'Three'].map((h) => `## ${h}\n\nText`).join('\n\n') })), who: () => 'Grace' });
+  const link = await vi.waitFor(() => (flushSync(), document.querySelector('.drop a[href="#two"]') ?? Promise.reject(new Error('no link'))));
+  const steps = [];
+  navigate.mockImplementationOnce((href) => steps.push(new URL(href).hash));
+  Element.prototype.scrollIntoView = function () { steps.push(this.id); };
+  // The contents open over the text, and close once you chose or turn away.
+  const contents = document.querySelector('details');
+  const show = () => ((contents.open = true), contents.dispatchEvent(new Event('toggle')), flushSync());
+  show();
+  link.click();
+  flushSync();
+  expect(steps).toEqual(['#two', 'section-two']);
+  expect(contents.open).toBe(false);
+  show();
+  contents.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  flushSync();
+  expect(contents.open).toBe(false);
+});
 it('a change above what you read does not move it', async () => {
   const body = '## One\n\nText\n\n## Two\n\nText';
   const open = opened(page({ body }));

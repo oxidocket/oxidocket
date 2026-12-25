@@ -108,6 +108,8 @@ describe.each(LOST)('when %s', (_, happens, says) => {
     await shows('What you wrote is kept in this tab');
     expect(text()).toContain(says);
     expect(field()).toBeNull();
+    // It stands at the top, wherever one was writing.
+    if (!says.includes('any more')) expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'instant' });
     expect(text()).toContain('My title');
     expect(text()).toContain('my last words');
     button('Copy').click();
@@ -220,6 +222,9 @@ describe('the editor stays, with your text and the caret in it', () => {
 it('asks before you leave, also about words the editor has not handed over yet', async () => {
   edit();
   await vi.waitFor(() => (flushSync(), expect(field()).not.toBeNull()));
+  const idle = new Event('beforeunload', { cancelable: true });
+  dispatchEvent(idle);
+  expect(idle.defaultPrevented).toBe(false);
   await writeText(' my last words');
   navigate('/projects');
   expect(confirmState.request?.title).toBe('Leave without saving?');
@@ -238,6 +243,22 @@ it('says when the page on the screen may be out of date', async () => {
   button('Try now').click();
   await shows('New text');
   expect(text()).not.toContain('may be out of date');
+});
+it('says the same about the list of pages', async () => {
+  open(`/projects/${project.key}/pages`, { key: project.key }, {});
+  await shows('Write your first page');
+  const get = api.get.getMockImplementation();
+  api.get.mockImplementation(async (path) => { if (path.endsWith('/pages')) throw new ApiError(403, { status: 403, detail: 'no' }); return get(path); });
+  emit('project.updated');
+  await shows('This list may be out of date');
+});
+it('lets you leave without a question when nothing changed', async () => {
+  edit();
+  await vi.waitFor(() => (flushSync(), expect(field()).not.toBeNull()));
+  confirmState.request = null;
+  navigate('/projects');
+  expect(confirmState.request).toBeNull();
+  expect(location.pathname).toBe('/projects');
 });
 it('keeps everything when the tab reloads or the browser closes it', async () => {
   edit();
