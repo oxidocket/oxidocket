@@ -18,12 +18,13 @@
 import { compile } from '../lib/router.js';
 import { BASE } from '../lib/api.js';
 import { reasonPhrase } from '../lib/http.js';
+import { pageRoutes } from './pages.js';
 import { schemas, ref } from './schemas.js';
 import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
 const SCENARIO_KEY = 'oxidocket.mock.scenario';
 
-/** The open event streams. Only changes of the settings and of tokens are published. */
+/** The open event streams. Only changes of the settings, of tokens and of pages are published. */
 const streams = new Set();
 const sse = (event, data) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 const publish = (topic, kind, data) => {
@@ -264,6 +265,7 @@ const routes = [
       return Object.assign(p, body, { updated_at: new Date().toISOString() });
     },
   },
+  ...pageRoutes({ Problem, invalid, notFound, findProject, publish }),
   // ---- admin: the settings, and what a maximum token lifetime affects
   { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
   {
