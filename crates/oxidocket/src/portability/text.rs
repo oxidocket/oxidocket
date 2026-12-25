@@ -205,6 +205,10 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Containers in each other beyond this are read as text. (The UI flattens
+/// them sooner.)
+const MAX_DEPTH: usize = 64;
+
 /// Block containers: a blockquote, or a list item with the column its
 /// content starts at (relative to the container around it).
 #[derive(Clone, Copy)]
@@ -244,8 +248,9 @@ fn continues(c: &mut Cursor<'_>, container: Container) -> bool {
     }
 }
 
-/// Open a container at `c` if the line starts one there.
-fn opens(c: &mut Cursor<'_>) -> Option<Container> {
+/// Open a container at `c` if the line starts one there. In a paragraph, only
+/// a quote, or an item with text that is numbered 1 or not at all, does.
+fn opens(c: &mut Cursor<'_>, in_paragraph: bool) -> Option<Container> {
     let ind = c.indent();
     if ind > 3 {
         return None;
@@ -269,7 +274,11 @@ fn opens(c: &mut Cursor<'_>) -> Option<Container> {
         }
         digits + 1
     };
+    let first = marker == 1 || after.rest[..marker - 1].parse() == Ok(1u32);
     after.skip_bytes(marker);
+    if in_paragraph && (!first || after.blank()) {
+        return None;
+    }
     let space = after.indent();
     let used = if after.blank() || space > 4 {
         // An empty item, or text indented five or more (code): one column.
@@ -304,102 +313,305 @@ fn fence_open(body: &str) -> Option<(char, usize)> {
 /// Apply `f` to the prose of a Markdown text (see the module docs).
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut prose = String::new();
-    let flush = |prose: &mut String, out: &mut String| {
-        inline(&std::mem::take(prose), |piece| match piece {
-            Piece::Prose(text) => f(text, out),
+    blocks(text, |block| match block {
+        Block::Code(raw) => out.push_str(raw),
+        Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| match piece {
+            Piece::Prose(text) => f(text, &mut out),
             Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
-        });
-    };
-    lines(text, |line, place| {
-        if place == Place::Code {
-            flush(&mut prose, &mut out);
-            out.push_str(line);
-        } else {
-            prose.push_str(line);
-        }
+        }),
     });
-    flush(&mut prose, &mut out);
     out
 }
 
-/// Where a line of Markdown stands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place {
-    /// In a code block, its fences included.
-    Code,
-    /// Prose inside a blockquote or a list item.
-    Nested,
-    /// Prose outside any container.
-    Top,
+/// A stretch of Markdown that inline syntax does not reach out of.
+#[derive(Clone, Copy)]
+pub(crate) enum Block<'a> {
+    /// A line of a code block (its fences included), or the marks around
+    /// prose: `> `, `- `, the `|` between table cells.
+    Code(&'a str),
+    /// A paragraph, a heading or a table cell.
+    Prose(Prose<'a>),
+    /// A line outside any container that starts with `::`, as our layout
+    /// blocks do.
+    Fence(Prose<'a>),
 }
 
-/// Call `each` with every line of `text` (line end included) and where it
-/// stands. Each line is matched against the open blockquotes and list items
-/// first, as GFM does; whether it is code is then decided inside them.
-pub(crate) fn lines<'a>(text: &'a str, mut each: impl FnMut(&'a str, Place)) {
+/// The text of one block.
+#[derive(Clone, Copy)]
+pub(crate) struct Prose<'a> {
+    pub text: &'a str,
+    /// It has so many delimiters that the UI shows them as they are.
+    dense: bool,
+}
+
+/// A line of a paragraph: where it starts, where its text starts after the
+/// marks of its containers, and where it ends.
+struct Line {
+    start: usize,
+    body: usize,
+    end: usize,
+}
+
+/// Call `each` with every block of `text`, in order. Together they are all
+/// of it. Each line is matched against the open blockquotes and list items
+/// first, as GFM does; what it is, is then decided inside them.
+pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
+    let dense = dense_lines(text);
     let mut stack: Vec<Container> = Vec::new();
     let mut fence: Option<Fence> = None;
-    let (mut after_blank, mut indented, mut paragraph) = (true, false, false);
-    for line in text.split_inclusive('\n') {
+    // After an empty item, or a `::` line that may turn out to be no block of
+    // ours, an indented line can be text or code: it is read as text.
+    let mut unsure = false;
+    let mut paragraph: Vec<Line> = Vec::new();
+    let mut end = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let start = end;
+        end += line.len();
         let mut c = Cursor::new(line.trim_end_matches(['\n', '\r']));
         let matched = stack.iter().take_while(|k| continues(&mut c, **k)).count();
-        let lazy = matched < stack.len() && paragraph && !c.blank();
-        let code = if lazy {
-            // A paragraph continued without its markers: still prose.
-            false
-        } else {
+        let mut finish = |paragraph: &mut Vec<Line>| {
+            let dense = n > 0 && dense[n - 1];
+            paragraph_blocks(text, &std::mem::take(paragraph), dense, &mut each);
+        };
+        // A paragraph goes on without the marks of its containers, unless
+        // the line starts something of its own.
+        let open = !paragraph.is_empty();
+        let lazy = matched < stack.len() && open && !c.blank() && !starts_block(c);
+        let underline = matched == stack.len() && open && is_underline(&c);
+        if lazy && stack.len() > 1 {
+            // The UI starts a new paragraph after a list in a quote.
+            finish(&mut paragraph);
+        }
+        if !lazy {
             if matched < stack.len() {
+                finish(&mut paragraph);
                 stack.truncate(matched);
                 fence = fence.filter(|fc| fc.depth <= matched);
-                indented = false;
             }
-            if fence.is_none() {
-                while let Some(k) = opens(&mut c) {
-                    stack.push(k);
-                    indented = false;
-                    after_blank = true;
-                }
-            }
-            let rel = c.indent();
-            let body = c.body();
-            if let Some(fc) = &fence {
-                if rel <= 3
-                    && body.chars().take_while(|x| *x == fc.mark).count() >= fc.len
-                    && body.trim_matches(fc.mark).trim().is_empty()
+            if fence.is_none() && !underline && !is_rule(&c) {
+                while stack.len() < MAX_DEPTH
+                    && let Some(k) = opens(&mut c, !paragraph.is_empty())
                 {
-                    fence = None;
+                    finish(&mut paragraph);
+                    stack.push(k);
+                    unsure = c.blank();
                 }
-                true
-            } else if c.blank() {
-                false
-            } else if rel >= 4 && (after_blank || indented) {
-                indented = true;
-                true
-            } else if let Some((mark, len)) = fence_open(body).filter(|_| rel <= 3) {
-                fence = Some(Fence {
-                    mark,
-                    len,
-                    depth: stack.len(),
-                });
-                indented = false;
-                true
-            } else {
-                indented = false;
-                false
             }
+        }
+        let rel = c.indent();
+        let body = c.body();
+        let here = || Prose {
+            text: line,
+            dense: dense[n],
         };
-        after_blank = c.blank();
-        paragraph = !code && !after_blank;
-        let place = if code {
-            Place::Code
-        } else if matched == 0 && (lazy || stack.is_empty()) {
-            Place::Top
+        if let Some(fc) = &fence {
+            if rel <= 3
+                && body.chars().take_while(|x| *x == fc.mark).count() >= fc.len
+                && body.trim_matches(fc.mark).trim().is_empty()
+            {
+                fence = None;
+            }
+            each(Block::Code(line));
+        } else if c.blank() {
+            finish(&mut paragraph);
+            each(Block::Code(line));
+        } else if rel >= 4 && paragraph.is_empty() && !lazy {
+            each(if unsure {
+                Block::Prose(here())
+            } else {
+                Block::Code(line)
+            });
+        } else if let Some((mark, len)) = fence_open(body).filter(|_| rel <= 3) {
+            finish(&mut paragraph);
+            fence = Some(Fence {
+                mark,
+                len,
+                depth: stack.len(),
+            });
+            unsure = false;
+            each(Block::Code(line));
+        } else if rel <= 3 && stack.is_empty() && body.starts_with("::") {
+            finish(&mut paragraph);
+            unsure = true;
+            each(Block::Fence(here()));
         } else {
-            Place::Nested
-        };
-        each(line, place);
+            unsure = false;
+            let at = end - line.len() + (line.trim_end_matches(['\n', '\r']).len() - body.len());
+            let alone = !underline && is_rule(&c) || (rel <= 3 && is_heading(body));
+            if alone {
+                finish(&mut paragraph);
+            }
+            paragraph.push(Line {
+                start,
+                body: at,
+                end,
+            });
+            if alone || underline {
+                paragraph_blocks(text, &std::mem::take(&mut paragraph), dense[n], &mut each);
+            }
+        }
     }
+    let dense = dense.last().copied().unwrap_or_default();
+    paragraph_blocks(text, &paragraph, dense, &mut each);
+}
+
+/// Whether a line without the marks of a paragraph's containers starts
+/// something of its own, instead of going on with the paragraph.
+fn starts_block(mut c: Cursor<'_>) -> bool {
+    let (rel, body) = (c.indent(), c.body());
+    rel <= 3
+        && (is_rule(&c)
+            || is_heading(body)
+            || fence_open(body).is_some()
+            || body.starts_with("::")
+            || reference_definition(body).is_some()
+            || opens(&mut c, false).is_some())
+}
+
+/// `# Heading`.
+fn is_heading(body: &str) -> bool {
+    let level = body.bytes().take_while(|b| *b == b'#').count();
+    (1..=6).contains(&level) && body[level..].chars().next().is_none_or(char::is_whitespace)
+}
+
+/// A line between blocks: `---`, `* * *`.
+fn is_rule(c: &Cursor<'_>) -> bool {
+    let body = c.body().trim_end();
+    let Some(mark @ (b'-' | b'*' | b'_')) = body.bytes().next() else {
+        return false;
+    };
+    c.indent() <= 3
+        && body.bytes().all(|b| b == mark || b" \t".contains(&b))
+        && body.bytes().filter(|b| *b == mark).count() >= 3
+}
+
+/// `===` or `---` under a paragraph makes it a heading.
+fn is_underline(c: &Cursor<'_>) -> bool {
+    let body = c.body().trim_end();
+    let all = |mark| !body.is_empty() && body.bytes().all(|b| b == mark);
+    c.indent() <= 3 && (all(b'=') || all(b'-'))
+}
+
+/// The blocks in the lines of a paragraph: itself, or, from the line above a
+/// `|---|---|` on, the cells of a table.
+fn paragraph_blocks<'a>(
+    text: &'a str,
+    lines: &[Line],
+    dense: bool,
+    each: &mut impl FnMut(Block<'a>),
+) {
+    let Some(first) = lines.first() else { return };
+    let row = |l: &Line| &text[l.body..l.end];
+    let table = (1..lines.len()).find(|k| {
+        let (head, rule) = (row(&lines[k - 1]), row(&lines[*k]));
+        is_delimiter_row(rule)
+            && (head.contains('|') || rule.contains('|'))
+            && cells(head).count() == cells(rule).count()
+    });
+    let above = table.map_or(lines.len(), |k| k - 1);
+    if above > 0 {
+        each(Block::Code(&text[first.start..first.body]));
+        let text = &text[first.body..lines[above - 1].end];
+        each(Block::Prose(Prose { text, dense }));
+    }
+    for line in &lines[above..] {
+        each(Block::Code(&text[line.start..line.body]));
+        let row = row(line);
+        let lead = usize::from(row.starts_with('|'));
+        each(Block::Code(&row[..lead]));
+        let mut at = lead;
+        for text in cells(row) {
+            each(Block::Prose(Prose { text, dense }));
+            at += text.len();
+            let bar = usize::from(row[at..].starts_with('|'));
+            each(Block::Code(&row[at..at + bar]));
+            at += bar;
+        }
+    }
+}
+
+/// The cells of a table row: split at each `|` that is not escaped, in code
+/// spans too. One at either end only marks the edge.
+fn cells(row: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(row.strip_prefix('|').unwrap_or(row));
+    std::iter::from_fn(move || {
+        let row = rest?;
+        let mut escaped = false;
+        let bar = row.bytes().position(|b| {
+            let found = b == b'|' && !escaped;
+            escaped = b == b'\\' && !escaped;
+            found
+        });
+        rest = bar
+            .map(|at| &row[at + 1..])
+            .filter(|r| !r.trim().is_empty());
+        Some(&row[..bar.unwrap_or(row.len())])
+    })
+}
+
+/// `|---|:-:|`
+fn is_delimiter_row(row: &str) -> bool {
+    cells(row).all(|cell| {
+        let cell = cell.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+    })
+}
+
+/// For each line, whether it is in a paragraph with more delimiters than the
+/// UI matches: there, a backtick is only a backtick. The rule is that of
+/// `ui/src/lib/denseText.js`, line for line.
+fn dense_lines(text: &str) -> Vec<bool> {
+    const MOST: usize = 300;
+    let (mut out, mut start, mut count) = (Vec::new(), 0, 0);
+    let mut fence: Option<(char, usize)> = None;
+    let finish = |out: &mut Vec<bool>, start: &mut usize, count: &mut usize| {
+        if *count > MOST {
+            out[*start..].fill(true);
+        }
+        (*start, *count) = (out.len(), 0);
+    };
+    for line in text.split('\n') {
+        let (cols, bytes) = indent(line);
+        let body = &line[bytes..];
+        let marks = cols <= 3 && line[..bytes].bytes().all(|b| b == b' ');
+        if let Some((mark, len)) = fence {
+            let run = body.chars().take_while(|c| *c == mark).count();
+            if marks && run >= len && body[run..].trim().is_empty() {
+                fence = None;
+            }
+        } else if let Some(open) = fence_open(body).filter(|_| marks) {
+            finish(&mut out, &mut start, &mut count);
+            fence = Some(open);
+        } else {
+            let heading = marks && is_heading(body) && body.contains("# ");
+            let item = ["- ", "* ", "+ ", "1. ", "1) "]
+                .iter()
+                .any(|m| marks && body.strip_prefix(m).is_some_and(|b| !b.trim().is_empty()));
+            if heading || item || body.trim().is_empty() {
+                finish(&mut out, &mut start, &mut count);
+            }
+            let mut escaped = false;
+            count += body[usize::from(item)..]
+                .bytes()
+                .filter(|b| {
+                    let found = !escaped && b"_*~`".contains(b);
+                    escaped = *b == b'\\' && !escaped;
+                    found
+                })
+                .count();
+            out.push(false);
+            if heading {
+                finish(&mut out, &mut start, &mut count);
+            }
+            continue;
+        }
+        out.push(false);
+        start = out.len();
+    }
+    finish(&mut out, &mut start, &mut count);
+    out
 }
 
 /// A stretch of inline Markdown.
@@ -414,71 +626,195 @@ pub(crate) enum Piece<'a> {
     Target(&'a str),
 }
 
-/// Split `prose` into its code spans, link targets, autolinks and bare URLs,
-/// and the prose between them. Together the pieces are all of `prose`.
-pub(crate) fn inline<'a>(prose: &'a str, mut each: impl FnMut(Piece<'a>)) {
+/// Split the text of a block into its code spans, link targets, autolinks and
+/// bare URLs, and the prose between them. Together the pieces are all of it.
+/// What is looked up ahead is found once for the whole text, so the time grows
+/// with its length and not faster.
+pub(crate) fn inline<'a>(prose: Prose<'a>, mut each: impl FnMut(Piece<'a>)) {
     type Kind<'a> = fn(&'a str) -> Piece<'a>;
-    let bytes = prose.as_bytes();
+    let Prose { text, dense } = prose;
+    let bytes = text.as_bytes();
+    let ahead = Ahead::new(text);
     let (mut start, mut i) = (0, 0);
+    // The `[` before here without their `]`, and the place after a `]` that had one.
+    let (mut open, mut closed) = (0usize, None);
+    // Definitions come before the text of a paragraph.
+    let mut definitions = true;
     while i < bytes.len() {
         let line_start = i == 0 || bytes[i - 1] == b'\n';
-        let special: Option<(usize, usize, Kind<'a>)> = if line_start {
-            reference_definition(&prose[i..])
-                .map(|(from, to)| (i + from, i + to, Piece::Target as Kind<'a>))
-        } else {
-            None
-        }
-        .or_else(|| match bytes[i] {
-            b'`' => code_span(bytes, i).map(|(from, to)| (from, to, Piece::Code as Kind<'a>)),
-            b'<' => autolink(&prose[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
-            b'(' if i > 0 && bytes[i - 1] == b']' => {
-                destination(bytes, i).map(|(from, to)| (from, to, Piece::Target as Kind<'a>))
-            }
-            b'h' | b'H' | b'w' | b'W'
-                if i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric() =>
-            {
-                bare_url(&prose[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>))
-            }
-            _ => None,
-        });
+        let definition = (line_start && definitions)
+            .then(|| reference_definition(&text[i..]))
+            .flatten();
+        definitions &= !line_start || definition.is_some();
+        let special: Option<(usize, usize, Kind<'a>)> = definition
+            .map(|(from, to)| (i + from, i + to, Piece::Target as Kind<'a>))
+            .or_else(|| match bytes[i] {
+                b'`' if !dense => ahead
+                    .code_span(i)
+                    .map(|to| (i, to, Piece::Code as Kind<'a>)),
+                b'<' => autolink(&text[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>)),
+                b'(' if closed == Some(i) => ahead
+                    .destination(i)
+                    .map(|to| (i, to, Piece::Target as Kind<'a>)),
+                b'h' | b'H' | b'w' | b'W'
+                    if i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric() =>
+                {
+                    bare_url(&text[i..]).map(|n| (i, i + n, Piece::Link as Kind<'a>))
+                }
+                _ => None,
+            });
         match special {
             Some((from, to, kind)) => {
-                each(Piece::Prose(&prose[start..from]));
-                each(kind(&prose[from..to]));
+                each(Piece::Prose(&text[start..from]));
+                each(kind(&text[from..to]));
                 start = to;
                 i = to;
             }
-            None if bytes[i] == b'`' => i += bytes[i..].iter().take_while(|b| **b == b'`').count(),
-            None => i += prose[i..].chars().next().map_or(1, char::len_utf8),
+            None if bytes[i] == b'`' => i += run_at(bytes, i),
+            // An escaped character starts nothing.
+            None if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                i += 2;
+            }
+            None if bytes[i] == b'[' => {
+                open += 1;
+                i += 1;
+            }
+            None if bytes[i] == b']' => {
+                i += 1;
+                closed = (open > 0).then_some(i);
+                open = open.saturating_sub(1);
+            }
+            None => i += text[i..].chars().next().map_or(1, char::len_utf8),
         }
     }
-    each(Piece::Prose(&prose[start..]));
+    each(Piece::Prose(&text[start..]));
 }
 
-/// A code span starting at `i`: a run of backticks up to the next run of
-/// the same length.
-fn code_span(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    let run = bytes[i..].iter().take_while(|b| **b == b'`').count();
-    let mut j = i + run;
-    while j < bytes.len() {
-        if bytes[j] == b'`' {
-            let n = bytes[j..].iter().take_while(|b| **b == b'`').count();
-            if n == run {
-                return Some((i, j + n));
+/// The length of the run of backticks at `i`.
+fn run_at(bytes: &[u8], i: usize) -> usize {
+    bytes[i..].iter().take_while(|b| **b == b'`').count()
+}
+
+/// What the text of a block has further on, found in one pass each.
+struct Ahead<'a> {
+    bytes: &'a [u8],
+    /// Where each run of backticks starts, by its length.
+    ticks: HashMap<usize, Vec<usize>>,
+    /// For each `(`, the `)` that balances it.
+    parens: HashMap<usize, usize>,
+    /// Where whitespace is, and the last `(` still open there.
+    spaces: Vec<(usize, Option<usize>)>,
+}
+
+impl<'a> Ahead<'a> {
+    fn new(text: &'a str) -> Self {
+        let bytes = text.as_bytes();
+        let mut ticks: HashMap<usize, Vec<usize>> = HashMap::new();
+        let (mut parens, mut spaces, mut open) = (HashMap::new(), Vec::new(), Vec::new());
+        let mut i = 0;
+        // Backslashes escape nothing in a code span: its end is found first.
+        while i < bytes.len() {
+            let run = run_at(bytes, i);
+            if run > 0 {
+                ticks.entry(run).or_default().push(i);
             }
-            j += n;
-        } else {
-            j += 1;
+            i += run.max(1);
+        }
+        if !text.contains("](") {
+            // No links: what else is ahead does not matter.
+            return Self {
+                bytes,
+                ticks,
+                parens,
+                spaces,
+            };
+        }
+        i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'(' => open.push(i),
+                b')' => {
+                    if let Some(from) = open.pop() {
+                        parens.insert(from, i);
+                    }
+                }
+                b if b.is_ascii_whitespace() => spaces.push((i, open.last().copied())),
+                _ => {}
+            }
+            i += 1;
+        }
+        Self {
+            bytes,
+            ticks,
+            parens,
+            spaces,
         }
     }
-    None
+
+    /// The end of the code span that starts at `i`: a run of backticks up to
+    /// the next run of the same length.
+    fn code_span(&self, i: usize) -> Option<usize> {
+        let run = run_at(self.bytes, i);
+        let same = self.ticks.get(&run)?;
+        let next = same.get(same.partition_point(|at| *at < i + run))?;
+        Some(next + run)
+    }
+
+    /// The end of a link's `(address "title")` that starts at `i`.
+    fn destination(&self, i: usize) -> Option<usize> {
+        let mut at = self.skip_space(i + 1);
+        if self.bytes.get(at) == Some(&b'<') {
+            let inner = &self.bytes[at + 1..];
+            let end = inner.iter().position(|b| b"<>\n".contains(b))?;
+            at += 1 + end + 1;
+            if inner[end] != b'>' {
+                return None;
+            }
+        } else {
+            let next = self.spaces.partition_point(|(space, _)| *space < at);
+            let end = (self.bytes.len(), None);
+            let (space, open) = self.spaces.get(next).copied().unwrap_or(end);
+            if let Some(close) = self.parens.get(&i).filter(|close| **close < space) {
+                return Some(close + 1);
+            }
+            // An address has as many `(` as `)`.
+            if open != Some(i) {
+                return None;
+            }
+            at = space;
+        }
+        let title = self.skip_space(at);
+        let close = match self.bytes.get(title)? {
+            b')' => return Some(title + 1),
+            _ if title == at => return None,
+            b'(' => b')',
+            quote @ (b'"' | b'\'') => *quote,
+            _ => return None,
+        };
+        let mut end = title + 1;
+        while *self.bytes.get(end)? != close {
+            // A title in parentheses has none inside.
+            if close == b')' && self.bytes[end] == b'(' {
+                return None;
+            }
+            end += 1 + usize::from(self.bytes[end] == b'\\');
+        }
+        let end = self.skip_space(end + 1);
+        (self.bytes.get(end) == Some(&b')')).then_some(end + 1)
+    }
+
+    fn skip_space(&self, i: usize) -> usize {
+        let rest = self.bytes.get(i..).unwrap_or_default();
+        i + rest.iter().take_while(|b| b.is_ascii_whitespace()).count()
+    }
 }
 
 /// `<scheme:…>` or `<user@host>`: its length.
 fn autolink(s: &str) -> Option<usize> {
-    let end = s.find('>')?;
+    let end = 1 + s[1..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))?;
     let inner = &s[1..end];
-    if inner.is_empty() || inner.contains(|c: char| c.is_whitespace() || c == '<') {
+    if inner.is_empty() || !s[end..].starts_with('>') {
         return None;
     }
     let uri = inner.split_once(':').is_some_and(|(scheme, _)| {
@@ -491,64 +827,55 @@ fn autolink(s: &str) -> Option<usize> {
     (uri || inner.contains('@')).then_some(end + 1)
 }
 
-/// A link destination `(…)` after `]`, up to its balancing `)`.
-fn destination(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    for (j, b) in bytes.iter().enumerate().skip(i) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((i, j + 1));
-                }
-            }
-            b'\n' if bytes.get(j + 1) == Some(&b'\n') => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
 /// A bare URL (`http://`, `https://`, `www.`) as GFM autolinks it: up to
-/// whitespace or `<`, without trailing punctuation or an unbalanced `)`.
+/// whitespace, `<`, another link or the end of this one's text, without trailing punctuation
+/// or an unbalanced `)`.
 fn bare_url(s: &str) -> Option<usize> {
-    let lower = s.get(..8).unwrap_or(s).to_ascii_lowercase();
-    if !["http://", "https://", "www."]
-        .iter()
-        .any(|p| lower.starts_with(p))
-    {
+    let starts = |p: &str| {
+        s.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    if !["http://", "https://", "www."].into_iter().any(starts) {
         return None;
     }
-    let mut end = s
-        .find(|c: char| c.is_whitespace() || c == '<')
-        .unwrap_or(s.len());
+    let end = s
+        .char_indices()
+        .find(|(at, c)| c.is_whitespace() || matches!(c, '<' | '[') || s[*at..].starts_with("]("))
+        .map_or(s.len(), |(at, _)| at);
+    let mut url = &s[..end];
+    let count = |c| url.matches(c).count();
+    let mut extra = count(')').saturating_sub(count('('));
     loop {
-        let url = &s[..end];
         let trimmed = url.trim_end_matches(['?', '!', '.', ',', ':', '*', '_', '~', '\'', '"']);
-        let unbalanced =
-            trimmed.ends_with(')') && trimmed.matches(')').count() > trimmed.matches('(').count();
-        end = if unbalanced {
-            trimmed.len() - 1
-        } else {
-            trimmed.len()
+        url = match trimmed.strip_suffix(')') {
+            Some(rest) if extra > 0 => rest,
+            _ => return Some(trimmed.len()),
         };
-        if end == url.len() {
-            return Some(end);
-        }
+        extra -= 1;
     }
 }
 
-/// `[label]: destination …` at the start of a line: the part after `]:`.
+/// `[label]: destination …` at the start of a line: the part after `]:`,
+/// which may be on the next line.
 fn reference_definition(s: &str) -> Option<(usize, usize)> {
-    let (cols, bytes) = indent(s);
-    let body = s[bytes..].strip_prefix('[').filter(|_| cols <= 3)?;
-    let close = body.find("]:")?;
-    if body[..close].contains(['[', ']', '\n']) {
+    // Lines after the first still have the `>` of a quote.
+    let marks = s.len() - s.trim_start_matches([' ', '\t', '>']).len();
+    let body = s[marks..].strip_prefix('[')?;
+    if indent(s).0 > 3 {
         return None;
     }
-    let from = bytes + 1 + close + 2;
-    let to = s.find('\n').unwrap_or(s.len());
+    let mut escaped = false;
+    let close = body.bytes().position(|b| {
+        let found = !escaped && b"[]".contains(&b);
+        escaped = b == b'\\' && !escaped;
+        found
+    })?;
+    if !body[close..].starts_with("]:") || body[..close].trim().is_empty() {
+        return None;
+    }
+    let from = marks + 1 + close + 2;
+    let address = from + s[from..].find(|c: char| !c.is_whitespace())?;
+    let to = s[address..].find('\n').map_or(s.len(), |n| address + n);
     Some((from, to))
 }
 

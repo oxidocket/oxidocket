@@ -13,7 +13,7 @@
 import { Lexer, Marked } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
-import { fenceTracker } from './codeFences.js';
+import { mapDenseDelimiters } from './denseText.js';
 import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
 import { sortOrder } from './tableSort.js';
@@ -222,36 +222,8 @@ export function capNesting(source) {
     .join('\n');
 }
 
-// Emphasis and code-span matching is superlinear in the number of delimiters
-// per paragraph: 50,000 `_a` pairs take seconds. Real text never has more
-// than a few dozen, so beyond this a paragraph shows its delimiters literally.
-const MAX_DELIMITERS = 300;
-const DELIMITER = /[_*~`]/g;
-
-/** Escape the emphasis and code delimiters of paragraphs that have absurdly many. */
-export function defuseEmphasis(source) {
-  const lines = source.split('\n');
-  const track = fenceTracker();
-  let last = null;
-  let start = 0;
-  const flush = (end) => {
-    if (end <= start) return;
-    let count = 0;
-    for (let i = start; i < end; i++) count += (lines[i].match(DELIMITER) ?? []).length;
-    if (count > MAX_DELIMITERS) for (let i = start; i < end; i++) lines[i] = lines[i].replace(DELIMITER, '\\$&');
-  };
-  for (let i = 0; i < lines.length; i++) {
-    last = track(lines[i]);
-    if (last === 'open') flush(i);
-    else if (last === 'close') start = i + 1;
-    else if (!last && !lines[i].trim()) {
-      flush(i);
-      start = i + 1;
-    }
-  }
-  if (last !== 'open' && last !== 'code') flush(lines.length);
-  return lines.join('\n');
-}
+/** Escape the delimiters of paragraphs that have absurdly many: they show as they are written. */
+export const defuseEmphasis = (source) => mapDenseDelimiters(source, (c) => `\\${c}`);
 
 /** Run a renderer, falling back to the escaped source if it fails. */
 export function renderSafely(source, render) {

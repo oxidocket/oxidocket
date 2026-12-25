@@ -12,6 +12,13 @@
     { "markdown": "~~~rust\n@tilde\n~~~", "mentions": [] },
     { "markdown": "    @indented code\n\n@x", "mentions": [] },
     { "markdown": "@a @-no @_no", "mentions": [] },
-    { "markdown": "- [ ] ask @zoe_q-1_", "mentions": ["zoe_q-1"] }
+    { "markdown": "- [ ] ask @zoe_q-1_", "mentions": ["zoe_q-1"] },
+    { "markdown": "a ` that never closes, @ada", "mentions": ["ada"] },
+    { "markdown": "`` a ` @ada `` @bob", "mentions": ["bob"] },
+    { "markdown": "````\n```\n@ada\n````\n@bob", "mentions": ["bob"] },
+    { "markdown": "``` a `b` @ada\n@bob", "mentions": ["ada", "bob"] },
+    { "markdown": "    ```\n\n@ada", "mentions": ["ada"] },
+    { "markdown": "1. a\n\n    @ada\n\nb\n\n    @bob", "mentions": ["ada"] },
+    { "markdown": "text\n    @ada", "mentions": ["ada"] }
   ]
 }
