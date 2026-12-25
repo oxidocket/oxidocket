@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
 use log_support::Logs;
-use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, trash};
+use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, MAX_VERSIONS, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -834,31 +834,69 @@ async fn versions_are_listed_read_and_restored(pool: PgPool) {
     );
 }
 
+/// Quick saves cannot push out a page's history: a version goes only when it
+/// is beyond the newest 1,000 and older than 30 days.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn only_the_newest_versions_are_kept(pool: PgPool) {
+async fn only_old_versions_beyond_the_newest_go(pool: PgPool) {
     let app = TestApp::new(pool.clone());
     let t = team(&app, "SEC").await;
-    let p = page(&app, &t.member, "SEC", "Long", None).await;
-    sqlx::query(
-        "INSERT INTO page_versions (id, page_id, version, title, body)
-                 SELECT gen_random_uuid(), $1::uuid, n, 'Long', '' FROM generate_series(2, 1000) n",
-    )
-    .bind(id(&p))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE pages SET version = 1000")
+    let p = page(&app, &t.member, "SEC", "p", None).await;
+    let age = async |up_to: i32, days: i32| {
+        sqlx::query(
+            "UPDATE page_versions SET created_at = now() - make_interval(days => $2)
+              WHERE version <= $1",
+        )
+        .bind(up_to)
+        .bind(days)
         .execute(&pool)
         .await
         .unwrap();
-    patch(&app, &t.member, &p, json!({ "version": 1000, "body": "x" }))
-        .await
-        .assert_status(200);
-    let kept: (i32, i64) = sqlx::query_as("SELECT min(version), count(*) FROM page_versions")
-        .fetch_one(&pool)
+    };
+    let kept = async || -> (i32, i32, i64) {
+        sqlx::query_as("SELECT min(version), max(version), count(*) FROM page_versions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let save = async |version: i32| {
+        let body = json!({ "version": version, "body": format!("b{version}") });
+        let (n, res) = statements(&pool, patch(&app, &t.member, &p, body)).await;
+        res.assert_status(200);
+        assert_sound(&pool).await;
+        n
+    };
+    let few = save(1).await;
+
+    // 200 more than the newest 1,000, all saved just now.
+    let last = MAX_VERSIONS + 200;
+    sqlx::query(
+        "INSERT INTO page_versions (id, page_id, version, title, body)
+         SELECT gen_random_uuid(), $1::uuid, n, 'p', 'text' FROM generate_series(3, $2) n",
+    )
+    .bind(id(&p))
+    .bind(last)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE pages SET version = $1")
+        .bind(last)
+        .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(kept, (2, 1000));
+    assert_eq!(save(last).await, few);
+    assert_eq!(kept().await, (1, last + 1, i64::from(last) + 1));
+
+    // Of those beyond, the ones older than 30 days go.
+    age(150, 29).await;
+    age(100, 31).await;
+    assert_eq!(save(last + 1).await, few, "however many go");
+    assert_eq!(kept().await, (101, last + 2, i64::from(last) - 98));
+
+    // However old, the newest 1,000 stay.
+    age(last + 2, 400).await;
+    assert_eq!(save(last + 2).await, few);
+    let newest = (last + 4 - MAX_VERSIONS, last + 3, i64::from(MAX_VERSIONS));
+    assert_eq!(kept().await, newest);
 }
 
 // --------------------------------------------------------------------- moves

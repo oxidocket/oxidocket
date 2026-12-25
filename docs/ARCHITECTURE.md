@@ -261,6 +261,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   from the text of a page there.
 - Moving a page to another project takes the project admin role in the old one
   and member in the new one. Pages below it that are in the trash stay behind.
+- A save deletes the versions of its page that are both beyond the newest 1,000
+  and older than 30 days, so quick saves cannot push out a page's history.
 - The texts of a project's pages, versions and trash included, may take 2 GiB
   (`page_text_usage`, kept by triggers).
 - Everyone who writes in a project waits for its lock. Do not send one query
