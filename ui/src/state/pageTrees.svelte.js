@@ -8,10 +8,10 @@ import { makeShared } from '../lib/shared.svelte.js';
 import { createRetry } from '../lib/retry.js';
 import { stripBidi } from '../lib/text.js';
 import { applyEvent, applyMove, asMove, buildTree, expandTo, placeOf, samePlace, subtreeOf } from '../lib/pages/tree.js';
-import { failToast } from './issues.svelte.js';
+import { errorText, failToast } from './issues.svelte.js';
 import { live, liveState } from './live.svelte.js';
 import { projects } from './projects.svelte.js';
-import { saved, toast } from './toasts.svelte.js';
+import { saved } from './toasts.svelte.js';
 
 const OPEN_KEY = 'oxidocket.pages.open.';
 /** Remember at most this many open branches per project. */
@@ -184,7 +184,8 @@ class PageTree {
     if (liveState.status !== 'live') this.load({ force: true });
   }
 
-  // ---- Changes. Each says how it went in a toast and resolves to whether it worked. ----
+  // ---- Changes. Each says how it went in a toast and resolves to whether it worked.
+  // A dialog passes `tell` to say itself why a move failed: a toast would sit behind it. ----
 
   /** One after the other: a quick second move builds on the first. */
   #write(run) {
@@ -206,8 +207,8 @@ class PageTree {
     }
   }
 
-  /** @param {string} id @param {import('../lib/pages/tree.js').Place} place */
-  async move(id, place) {
+  /** @param {string} id @param {import('../lib/pages/tree.js').Place} place @param {(why: string) => void} [tell] */
+  async move(id, place, tell) {
     const node = this.tree.byId.get(id);
     const from = node && placeOf(this.tree, id);
     if (!node || samePlace(from, place)) return true;
@@ -215,7 +216,8 @@ class PageTree {
     try {
       await this.#place(id, place);
     } catch (e) {
-      failToast(`${node.title} wasn't moved`, e, () => this.move(id, place));
+      if (tell) tell(errorText(e));
+      else failToast(`${node.title} wasn't moved`, e, () => this.move(id, place));
       return false;
     }
     saved(node.title, { verb: 'moved', undo: () => this.#place(id, from) });
@@ -224,15 +226,14 @@ class PageTree {
 
   /** Move a page, with all below it, to another project. That takes an admin of
    * this one and a member of the other; so does the way back. */
-  async moveAway(id, project, parentId) {
+  async moveAway(id, project, parentId, tell) {
     const node = this.tree.byId.get(id);
     const other = projects.items.find((p) => p.key === project);
     const back = { project: this.ref, ...asMove(this.tree, id, placeOf(this.tree, id)) };
     try {
       await this.#write(() => api.post(`/pages/${id}/move`, { project, parent_id: parentId }));
     } catch (e) {
-      if (e?.status === 403) toast.error(`${node.title} wasn't moved: This takes an admin of ${this.ref} who is also a member of ${other?.name ?? project}.`);
-      else failToast(`${node.title} wasn't moved`, e, () => this.moveAway(id, project, parentId));
+      tell(e?.status === 403 ? `This takes an admin of ${this.ref} who is also a member of ${other?.name ?? project}.` : errorText(e));
       return false;
     }
     const gone = subtreeOf(this.tree, id);

@@ -211,6 +211,11 @@ it('a link to a section changes the address first, then goes there', async () =>
   const contents = document.querySelector('details');
   const show = () => ((contents.open = true), contents.dispatchEvent(new Event('toggle')), flushSync());
   show();
+  // Safari gives the focus to what surrounds a link that is pressed.
+  const main = document.body;
+  main.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+  flushSync();
+  expect(contents.open).toBe(true);
   link.click();
   flushSync();
   expect(steps).toEqual(['#two', 'section-two']);

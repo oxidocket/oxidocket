@@ -7,7 +7,8 @@ import { flushSync, mount, unmount } from 'svelte';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), list: vi.fn(async () => []) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 
-const { api } = await import('../lib/api.js');
+const { api, ApiError } = await import('../lib/api.js');
+const { toasts } = await import('../state/toasts.svelte.js');
 const { projects } = await import('../state/projects.svelte.js');
 const { pageTree } = await import('../state/pageTrees.svelte.js');
 const { pageUi } = await import('./actions.svelte.js');
@@ -35,6 +36,7 @@ beforeEach(() => {
 afterEach(() => {
   unmount(component);
   document.body.innerHTML = '';
+  toasts.items = [];
 });
 
 it('offers every place but the page itself and what is below it', async () => {
@@ -50,6 +52,28 @@ it('says to others that it takes an admin, instead of offering what fails', asyn
   await open({ isAdmin: false });
   expect(document.body.textContent).toContain('Only project admins can move pages to another project.');
   expect(document.body.textContent).not.toContain('OPS');
+});
+it('says inside the dialog why it failed, until you try again', async () => {
+  await open({ isAdmin: true });
+  const press = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Move here').click();
+  const alert = () => document.querySelector('dialog [role=alert]')?.textContent ?? '';
+  document.querySelectorAll('[role=option]')[1].click();
+  flushSync();
+  api.post.mockRejectedValueOnce(new ApiError(409, { status: 409, detail: 'the place is gone' }));
+  press();
+  await vi.waitFor(() => (flushSync(), expect(alert()).toMatch(/the place is gone/i)));
+  const select = document.querySelector('dialog select');
+  select.value = 'OPS';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  expect(alert()).toBe('');
+  await vi.waitFor(() => (flushSync(), expect(places().length).toBeGreaterThan(0)));
+  api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'no' }));
+  press();
+  await vi.waitFor(() => (flushSync(), expect(alert()).toContain('This takes an admin of')));
+  // A toast would sit behind the backdrop.
+  expect(toasts.items).toEqual([]);
+  expect(document.querySelector('dialog').open).toBe(true);
 });
 it('moves the page to the place you choose', async () => {
   await open({ isAdmin: true });

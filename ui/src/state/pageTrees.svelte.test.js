@@ -205,13 +205,14 @@ describe('moving to another project', () => {
   });
   it('says who may, when it was forbidden', async () => {
     api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'this action requires the Admin role in the project' }));
-    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
-    expect(toasts.items[0].message).toBe(`A wasn't moved: This takes an admin of P${n} who is also a member of Operations.`);
+    const tell = vi.fn();
+    expect(await store.moveAway('a', 'OPS', null, tell)).toBe(false);
+    expect(tell).toHaveBeenCalledWith(`This takes an admin of P${n} who is also a member of Operations.`);
     expect(shape()).toBe('A .A1 B');
   });
   it('keeps it when it was refused', async () => {
     api.post.mockRejectedValueOnce(new ApiError(404, { status: 404 }));
-    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
+    expect(await store.moveAway('a', 'OPS', null, vi.fn())).toBe(false);
     expect(shape()).toBe('A .A1 B');
   });
 });

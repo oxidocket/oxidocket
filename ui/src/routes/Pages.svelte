@@ -144,7 +144,7 @@
     }
     if (now !== 'loading') writing = wrote(now);
   });
-  const draft = $derived((one ? (page?.short_id ?? params.id ?? shortIdIn(nav.path)) : null) ?? newPageKey(key));
+  const draft = $derived((one ? (page?.short_id ?? params.id ?? shortIdIn(nav.path)) : null) ?? newPageKey(home?.ref ?? key));
 
   // The shell moves focus when the path changes; between the screens of one
   // path that is up to us. The editor focuses itself.
@@ -213,8 +213,8 @@
     {#if treeReady || !(query.parent || query.after)}<PageEditor {home} parent={byShortId(query.parent)} after={byShortId(query.after)} />{:else}<Skeleton lines={6} />{/if}
   {:else}
     {#if home.store.stale}<StaleNote what="This list" onretry={() => home.store.load({ force: true })} />{/if}
+    {#if !home.canEdit}<div class="top"><KeptDraft {draft} why="This page can’t be created now." /></div>{/if}
     <Outline {home} project={meta?.project} />
-    {#if !home.canEdit}<KeptDraft {draft} why="This page can’t be created now." />{/if}
   {/if}
   {/if}
 </div>
@@ -229,6 +229,9 @@
     display: grid;
     gap: var(--space-3);
     max-width: 43rem;
+  }
+  .top > :global(.kept) {
+    margin-top: 0;
   }
   .left {
     max-width: 43rem;

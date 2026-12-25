@@ -78,6 +78,8 @@
   /** @type {HTMLElement} */ let contents = $state();
   /** Attention went elsewhere, also to the section one chose. */
   const closeContents = (e) => contentsOpen && !contents?.contains(e.target) && (contentsOpen = false);
+  /** Safari focuses what surrounds a link that is pressed: that is no turning away. */
+  const onFocusIn = (e) => !e.target.contains?.(contents) && closeContents(e);
   function onContentsKey(e) {
     if (e.key !== 'Escape' || !contentsOpen) return;
     e.preventDefault();
@@ -126,7 +128,7 @@
   });
 </script>
 
-<svelte:window onpopstate={onPop} onpointerdown={closeContents} onfocusin={closeContents} />
+<svelte:window onpopstate={onPop} onpointerdown={closeContents} onfocusin={onFocusIn} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys) -->
 <article class="reading" onclick={onClick} aria-labelledby="page-title">

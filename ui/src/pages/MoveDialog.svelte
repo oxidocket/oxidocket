@@ -5,6 +5,7 @@
   // does, for far places, phones and keyboards.
   import Button from '../components/Button.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import DialogError from '../components/DialogError.svelte';
   import Icon from '../components/Icon.svelte';
   import Select from '../components/Select.svelte';
   import Skeleton from '../components/Skeleton.svelte';
@@ -27,6 +28,7 @@
   let query = $state('');
   let active = $state(0);
   let busy = $state(false);
+  let error = $state('');
 
   $effect(() => {
     if (!pageUi.moving) return;
@@ -35,6 +37,7 @@
     target = home.ref;
     query = '';
     active = 0;
+    error = '';
     open = true;
   });
 
@@ -75,7 +78,9 @@
     if (!chosen || !page || here || busy) return;
     const to = chosen.node?.id ?? null;
     busy = true;
-    const done = same ? await store.move(page.id, { parent: to, index: childrenOf(store.tree, to).filter((n) => n.id !== page.id).length }) : await home.store.moveAway(page.id, target, to);
+    error = '';
+    const tell = (why) => (error = `It wasn’t moved. ${why}`);
+    const done = same ? await store.move(page.id, { parent: to, index: childrenOf(store.tree, to).filter((n) => n.id !== page.id).length }, tell) : await home.store.moveAway(page.id, target, to, tell);
     busy = false;
     if (done) open = false;
   }
@@ -83,7 +88,7 @@
 
 <Dialog bind:open title="Move {page?.title ?? 'page'}" description="The pages below it move along. Links to it keep working.">
   <div class="form">
-    {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''))} />{/if}
+    {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
     {#if !home.isAdmin}<p class="note">Only project admins can move pages to another project.</p>{/if}
     <label class="find">
       <span class="name">Put it inside</span>
@@ -126,6 +131,7 @@
     {#if !same}<p class="note">Pages below it that are in the trash stay in the trash of {home.name}.</p>{/if}
     {#if here}<p class="note" role="status">{page?.title} is there already.</p>{/if}
   </div>
+  <DialogError message={error} />
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
     <Button variant="primary" loading={busy} disabled={!chosen || here} onclick={move}>Move here</Button>
