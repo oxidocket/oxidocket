@@ -76,7 +76,7 @@
   }
   let contentsOpen = $state(false);
   /** @type {HTMLElement} */ let contents = $state();
-  /** Attention went elsewhere. */
+  /** Attention went elsewhere, also to the section one chose. */
   const closeContents = (e) => contentsOpen && !contents?.contains(e.target) && (contentsOpen = false);
   function onContentsKey(e) {
     if (e.key !== 'Escape' || !contentsOpen) return;
@@ -169,8 +169,7 @@
           <!-- Where there is no room beside the text; it opens over it. -->
           <details class="contents-small" bind:open={contentsOpen} bind:this={contents} onkeydown={onContentsKey}>
             <summary><Icon name="bullets" size={16} /><span>On this page</span></summary>
-            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the links inside handle keys) -->
-            <div class="drop" onclick={(e) => e.target.closest('a') && (contentsOpen = false)}><Contents {headings} positions={() => text?.positions() ?? []} label={false} /></div>
+            <div class="drop"><Contents {headings} positions={() => text?.positions() ?? []} label={false} /></div>
           </details>
         {/if}
       </div>

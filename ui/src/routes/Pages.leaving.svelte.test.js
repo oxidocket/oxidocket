@@ -120,6 +120,29 @@ describe.each(LOST)('when %s', (_, happens, says) => {
     vi.unstubAllGlobals();
   });
 });
+it('takes the letters of someone still typing for nothing else', async () => {
+  const shortcut = vi.fn();
+  window.addEventListener('keydown', shortcut);
+  const type = (key, more) => {
+    const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...more });
+    document.body.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  edit();
+  await write();
+  page = { ...page, deleted_at: '2026-01-02T00:00:00Z' };
+  emit('page.deleted');
+  await shows('What you wrote is kept in this tab');
+  // H would open the history, a space would press a button or scroll.
+  expect([type('h'), type(' '), type('Backspace'), type('Enter')]).toEqual([true, true, true, true]);
+  expect(shortcut).not.toHaveBeenCalled();
+  expect(type('c', { metaKey: true })).toBe(false);
+  shortcut.mockClear();
+  await new Promise((done) => setTimeout(done, 1100));
+  type('h');
+  expect(shortcut).toHaveBeenCalledTimes(1);
+  window.removeEventListener('keydown', shortcut);
+});
 it('still has it after a reload of a page that is gone', async () => {
   edit();
   await write();
