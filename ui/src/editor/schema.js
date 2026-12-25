@@ -8,7 +8,7 @@ import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema 
 import { Fragment } from '@milkdown/prose/model';
 import { $markSchema, $node, $nodeSchema } from '@milkdown/utils';
 import { layoutAttrs } from '../lib/layoutBlocks.js';
-import { isSafeHref } from '../lib/markdown.js';
+import { isSafeHref, safeHref } from '../lib/markdown.js';
 
 /** A plugin list without some of its plugins. */
 export const without = (list, ...gone) => {
@@ -108,7 +108,7 @@ const link = linkSchema.extendSchema((prev) => (ctx) => ({
       },
     },
   ],
-  toDOM: ({ attrs: { href, title } }) => ['a', { ...(isSafeHref(href) ? { href: href.trim() } : {}), ...(title ? { title } : {}) }, 0],
+  toDOM: ({ attrs: { href, title } }) => ['a', { ...(isSafeHref(href) ? { href: safeHref(href) } : {}), ...(title ? { title } : {}) }, 0],
 }));
 
 const IMAGE_ATTRS = { src: { default: '', validate: 'string' }, alt: { default: '', validate: 'string' }, title: { default: '', validate: 'string' } };

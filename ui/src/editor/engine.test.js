@@ -175,6 +175,11 @@ describe('safety', () => {
     expect(sources.length).toBeGreaterThan(0);
     expect(sources.every((s) => s.startsWith('https://tracker.example/'))).toBe(true);
   });
+  it.each([['tab', '\t'], ['entity', '&Tab;'], ['line end', '&NewLine;'], ['backslash', '\\']])('is not fooled by another site spelled as a path (%s)', async (_, trick) => {
+    const { root, rich } = await mount(`![a](</${trick}/evil.example/1.png>) [b](</${trick}/evil.example/x>)\n\n:::figure\n![a](</${trick}/evil.example/2.png>)\n:::\n`);
+    rich.view.pasteHTML('<p><a href="/\t/evil.example/y">c</a><img src="/\t/evil.example/3.png"></p>');
+    expect(root.querySelector('img[src], a[href]')).toBeNull();
+  });
   it('makes no link to an unsafe address', async () => {
     const { root, rich } = await mount('[x](javascript:alert(1)) [y](data:text/html,1)\n');
     expect([...root.querySelectorAll('a[href]')].map((a) => a.getAttribute('href')).join()).not.toMatch(/javascript|data:/);
