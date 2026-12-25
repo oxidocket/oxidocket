@@ -363,6 +363,8 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
     // ours, an indented line can be text or code: it is read as text.
     let mut unsure = false;
     let mut paragraph: Vec<Line> = Vec::new();
+    // The paragraph has become a table: any list item ends it.
+    let mut table = false;
     let mut end = 0;
     for (n, line) in text.split_inclusive('\n').enumerate() {
         let start = end;
@@ -376,8 +378,9 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
         // A paragraph goes on without the marks of its containers, unless
         // the line starts something of its own.
         let open = !paragraph.is_empty();
+        table &= open;
         let lazy = matched < stack.len() && open && !c.blank() && !starts_block(c);
-        let underline = matched == stack.len() && open && is_underline(&c);
+        let underline = matched == stack.len() && open && !table && is_underline(&c);
         if lazy && stack.len() > 1 {
             // The UI starts a new paragraph after a list in a quote.
             finish(&mut paragraph);
@@ -390,7 +393,7 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
             }
             if fence.is_none() && !underline && !is_rule(&c) {
                 while stack.len() < MAX_DEPTH
-                    && let Some(k) = opens(&mut c, !paragraph.is_empty())
+                    && let Some(k) = opens(&mut c, !paragraph.is_empty() && !table)
                 {
                     finish(&mut paragraph);
                     stack.push(k);
@@ -441,6 +444,8 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
             if alone {
                 finish(&mut paragraph);
             }
+            let above = paragraph.last().map(|l| &text[l.body..l.end]);
+            table = above.is_some_and(|above| table || starts_table(above, body));
             paragraph.push(Line {
                 start,
                 body: at,
@@ -464,7 +469,6 @@ fn starts_block(mut c: Cursor<'_>) -> bool {
             || is_heading(body)
             || fence_open(body).is_some()
             || body.starts_with("::")
-            || reference_definition(body).is_some()
             || opens(&mut c, false).is_some())
 }
 
@@ -502,12 +506,7 @@ fn paragraph_blocks<'a>(
 ) {
     let Some(first) = lines.first() else { return };
     let row = |l: &Line| &text[l.body..l.end];
-    let table = (1..lines.len()).find(|k| {
-        let (head, rule) = (row(&lines[k - 1]), row(&lines[*k]));
-        is_delimiter_row(rule)
-            && (head.contains('|') || rule.contains('|'))
-            && cells(head).count() == cells(rule).count()
-    });
+    let table = (1..lines.len()).find(|k| starts_table(row(&lines[k - 1]), row(&lines[*k])));
     let above = table.map_or(lines.len(), |k| k - 1);
     if above > 0 {
         each(Block::Code(&text[first.start..first.body]));
@@ -547,6 +546,13 @@ fn cells(row: &str) -> impl Iterator<Item = &str> {
             .filter(|r| !r.trim().is_empty());
         Some(&row[..bar.unwrap_or(row.len())])
     })
+}
+
+/// Whether `rule`, under `head`, makes a table of the two.
+fn starts_table(head: &str, rule: &str) -> bool {
+    is_delimiter_row(rule)
+        && (head.contains('|') || rule.contains('|'))
+        && cells(head).count() == cells(rule).count()
 }
 
 /// `|---|:-:|`

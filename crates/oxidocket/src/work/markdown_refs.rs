@@ -205,6 +205,21 @@ mod tests {
     }
 
     #[test]
+    fn a_table_and_a_definition_do_not_hide_the_list_around_them() {
+        let link = "[a](/p/k7m2qx9a)";
+        for text in [
+            "| a | b |\n|---|---|\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n-\n    ",
+            "- x\n[r]: /x\n\n    ",
+        ] {
+            assert_eq!(refs(&format!("{text}{link}")).pages.len(), 1, "{text:?}");
+        }
+        // Without a table, only `1.` starts a list in a paragraph.
+        assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
+    }
+
+    #[test]
     fn a_blank_line_ends_a_link() {
         assert_eq!(refs("[a\n\nb](/p/k7m2qx9a)"), Refs::default());
         assert_eq!(refs("[a [b] c](/p/k7m2qx9a)").pages.len(), 1);
