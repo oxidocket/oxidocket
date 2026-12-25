@@ -306,7 +306,7 @@ async fn restore_page(
 }
 
 /// List a page's versions, newest first, without their bodies. The newest
-/// 1,000 are kept.
+/// 1,000 are kept, and all from the last 30 days.
 #[utoipa::path(
     get, path = "/pages/{page}/versions", tag = "pages", operation_id = "listPageVersions",
     params(("page" = String, Path, description = "Page id or short id"), PageParams),

@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    MAX_BODY, MAX_TITLE, MAX_VERSIONS, Writer,
+    MAX_BODY, MAX_TITLE, MAX_VERSIONS, VERSION_DAYS, Writer,
     paths::{self, Base},
     tree,
 };
@@ -300,11 +300,15 @@ pub(super) async fn save_text(
     .bind(w.actor)
     .execute(&mut *w.conn)
     .await?;
-    sqlx::query("DELETE FROM page_versions WHERE page_id = $1 AND version <= $2")
-        .bind(page_id)
-        .bind(version - MAX_VERSIONS)
-        .execute(&mut *w.conn)
-        .await?;
+    sqlx::query(
+        "DELETE FROM page_versions WHERE page_id = $1 AND version <= $2
+            AND created_at < now() - make_interval(days => $3)",
+    )
+    .bind(page_id)
+    .bind(version - MAX_VERSIONS)
+    .bind(VERSION_DAYS)
+    .execute(&mut *w.conn)
+    .await?;
     tree::check_text(w.conn, project_id).await
 }
 
