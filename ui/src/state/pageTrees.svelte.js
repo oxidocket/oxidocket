@@ -8,7 +8,8 @@ import { stripBidi } from '../lib/text.js';
 import { applyEvent, applyMove, asMove, buildTree, expandTo, placeOf, samePlace, subtreeOf } from '../lib/pages/tree.js';
 import { failToast } from './issues.svelte.js';
 import { live, liveState } from './live.svelte.js';
-import { saved } from './toasts.svelte.js';
+import { projects } from './projects.svelte.js';
+import { saved, toast } from './toasts.svelte.js';
 
 const OPEN_KEY = 'oxidocket.pages.open.';
 /** Remember at most this many open branches per project. */
@@ -210,14 +211,17 @@ class PageTree {
     return true;
   }
 
-  /** Move a page, with all below it, to another project. */
+  /** Move a page, with all below it, to another project. That takes an admin of
+   * this one and a member of the other; so does the way back. */
   async moveAway(id, project, parentId) {
     const node = this.tree.byId.get(id);
+    const other = projects.items.find((p) => p.key === project);
     const back = { project: this.ref, ...asMove(this.tree, id, placeOf(this.tree, id)) };
     try {
       await this.#write(() => api.post(`/pages/${id}/move`, { project, parent_id: parentId }));
     } catch (e) {
-      failToast(`${node.title} wasn't moved`, e, () => this.moveAway(id, project, parentId));
+      if (e?.status === 403) toast.error(`${node.title} wasn't moved: This takes an admin of ${this.ref} who is also a member of ${other?.name ?? project}.`);
+      else failToast(`${node.title} wasn't moved`, e, () => this.moveAway(id, project, parentId));
       return false;
     }
     const gone = subtreeOf(this.tree, id);
@@ -226,7 +230,7 @@ class PageTree {
       await api.post(`/pages/${id}/move`, back);
       await this.load({ force: true });
     };
-    saved(node.title, { verb: `moved to ${project}`, undo });
+    saved(node.title, { verb: `moved to ${other?.name ?? project}`, undo: other?.my_role === 'admin' ? undo : undefined });
     return true;
   }
 

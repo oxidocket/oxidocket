@@ -9,6 +9,7 @@ vi.mock('./live.svelte.js', () => ({ live: { subscribe: vi.fn(() => () => {}) },
 const { api, ApiError } = await import('../lib/api.js');
 const { live, liveState } = await import('./live.svelte.js');
 const { pageTree } = await import('./pageTrees.svelte.js');
+const { projects } = await import('./projects.svelte.js');
 const { toasts } = await import('./toasts.svelte.js');
 const { treeRows } = await import('../lib/pages/tree.js');
 
@@ -161,6 +162,7 @@ describe('moving', () => {
 });
 
 describe('moving to another project', () => {
+  beforeEach(() => (projects.items = [{ key: 'OPS', name: 'Operations', my_role: 'admin' }]));
   it('takes the branch away, and brings it back to its place', async () => {
     await store.moveAway('a', 'OPS', null);
     expect(api.post).toHaveBeenLastCalledWith('/pages/a/move', { project: 'OPS', parent_id: null });
@@ -168,6 +170,18 @@ describe('moving to another project', () => {
     await toasts.items[0].action.run();
     expect(api.post).toHaveBeenLastCalledWith('/pages/a/move', { project: `P${n}`, parent_id: null, before_id: 'b' });
     await vi.waitFor(() => expect(shape()).toBe('A .A1 B'));
+  });
+  it('offers no undo to people who could not move it back: that takes an admin of the other project', async () => {
+    projects.items = [{ key: 'OPS', name: 'Operations', my_role: 'member' }];
+    expect(await store.moveAway('a', 'OPS', null)).toBe(true);
+    expect(toasts.items[0].message).toContain('moved to Operations');
+    expect(toasts.items[0].action).toBeUndefined();
+  });
+  it('says who may, when it was forbidden', async () => {
+    api.post.mockRejectedValueOnce(new ApiError(403, { status: 403, detail: 'this action requires the Admin role in the project' }));
+    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
+    expect(toasts.items[0].message).toBe(`A wasn't moved: This takes an admin of P${n} who is also a member of Operations.`);
+    expect(shape()).toBe('A .A1 B');
   });
   it('keeps it when it was refused', async () => {
     api.post.mockRejectedValueOnce(new ApiError(404, { status: 404 }));

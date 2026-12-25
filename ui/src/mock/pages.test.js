@@ -91,6 +91,12 @@ describe('the pages of the mock API', () => {
     expect((await ok('GET', `/pages/${below.id}`)).path).toMatch(/^\/projects\/PAY\/pages\/travels\/luggage-/);
   });
 
+  it('lets only admins of its project move a page to another one', async () => {
+    const top = await create('One way');
+    await ok('POST', `/pages/${top.id}/move`, { project: 'PAY', parent_id: null });
+    expect((await call('POST', `/pages/${top.id}/move`, { project: 'DOCS', parent_id: null })).status).toBe(403);
+  });
+
   it('trashes, restores and deletes for good', async () => {
     const top = await create('Old');
     const below = await create('Older', { parent_id: top.id });

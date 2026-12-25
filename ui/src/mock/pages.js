@@ -157,6 +157,7 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
     route('POST', '/pages/{page}/move', 'movePage', 'Move a page with everything below it.', ({ db, user, params, body }) => {
       const page = open(db, params.page, 'member');
       const from = projectOf(db, page);
+      if (body.project) allow(from, 'admin');
       const to = body.project ? allow(findProject(db, body.project), 'member') : from;
       const parent = body.parent_id === undefined ? (to === from ? page.parent_id : null) : body.parent_id;
       const tree = treeOf(db, from);

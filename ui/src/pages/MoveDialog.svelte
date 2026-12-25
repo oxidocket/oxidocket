@@ -38,7 +38,8 @@
     open = true;
   });
 
-  const choices = $derived(projects.items.filter((p) => canWritePages(p) || p.key === home.ref).map((p) => ({ value: p.key, label: p.name })));
+  // Out of a project is for its admins, into one for its members.
+  const choices = $derived(projects.items.filter((p) => p.key === home.ref || (home.isAdmin && canWritePages(p))).map((p) => ({ value: p.key, label: p.name })));
   const same = $derived(target === home.ref);
   const store = $derived(same ? home.store : pageTree(target));
   $effect(() => {
@@ -83,6 +84,7 @@
 <Dialog bind:open title="Move {page?.title ?? 'page'}" description="The pages below it move along. Links to it keep working.">
   <div class="form">
     {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''))} />{/if}
+    {#if !home.isAdmin}<p class="note">Only project admins can move pages to another project.</p>{/if}
     <label class="find">
       <span class="name">Put it inside</span>
       <span class="box">
@@ -121,6 +123,7 @@
         {#if places.length > shown.length}<p class="none">{places.length - shown.length} more. Type to find them.</p>{/if}
       {/if}
     </div>
+    {#if !same}<p class="note">Pages below it that are in the trash stay in the trash of {home.name}.</p>{/if}
     {#if here}<p class="note" role="status">{page?.title} is there already.</p>{/if}
   </div>
   {#snippet footer()}
