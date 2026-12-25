@@ -24,9 +24,9 @@
 {#snippet line(row)}
   <div class="line {row.type}">
     <span class="sign" aria-hidden="true">{{ add: '+', del: '−', change: '±', same: '' }[row.type]}</span>
-    {#if row.type === 'add'}<ins><span class="visually-hidden">Added: </span>{row.text || ' '}</ins>
-    {:else if row.type === 'del'}<del><span class="visually-hidden">Removed: </span>{row.text || ' '}</del>
-    {:else if row.parts}<p>{#each row.parts as p, i (i)}{#if p.type === 'add'}<ins><span class="visually-hidden"> added: </span>{p.text}</ins>{:else if p.type === 'del'}<del><span class="visually-hidden"> removed: </span>{p.text}</del>{:else}{p.text}{/if}{/each}</p>
+    {#if row.type === 'add'}<ins><span class="visually-hidden">{'Added: '}</span>{row.text || ' '}</ins>
+    {:else if row.type === 'del'}<del><span class="visually-hidden">{'Removed: '}</span>{row.text || ' '}</del>
+    {:else if row.parts}<p>{#each row.parts as p, i (i)}{#if p.type === 'add'}<ins><span class="visually-hidden">{' added: '}</span>{p.text}</ins>{:else if p.type === 'del'}<del><span class="visually-hidden">{' removed: '}</span>{p.text}</del>{:else}{p.text}{/if}{/each}</p>
     {:else}<p>{row.text || ' '}</p>{/if}
   </div>
 {/snippet}
