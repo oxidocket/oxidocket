@@ -14,6 +14,7 @@ import IssueDetail from './IssueDetail.svelte';
 const keys = ['OXI-1', 'OXI-2'];
 const ada = { id: 'u1', username: 'ada', display_name: 'Ada', avatar_url: null };
 const comment = { kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' };
+const other = { ...comment, id: 'c2', body: 'Another' };
 const type = { id: 't1', name: 'Task', icon: 'check', color: '#888888', level: 0 };
 const status = { id: 's1', name: 'Open', category: 'todo', position: 0 };
 const issue = (key) => ({
@@ -23,7 +24,7 @@ const issue = (key) => ({
 /** The server, as far as an issue needs it. */
 function answer(path) {
   const key = /^\/issues\/([A-Z]+-\d+)/.exec(path)?.[1];
-  if (/\/activity/.test(path)) return { items: key === keys[0] ? [comment] : [], next_cursor: null };
+  if (/\/activity/.test(path)) return { items: key === keys[0] ? [comment, other] : [], next_cursor: null };
   if (/\/(links|watchers|members|issue-types)$/.test(path)) return [];
   if (/\/workflow$/.test(path)) return { statuses: [status], transitions: [], restricted: false, version: 1 };
   if (/\/issues\?/.test(path)) return { items: [], next_cursor: null };
@@ -135,4 +136,20 @@ it('keeps an edited comment, and forgets it when cancelled', async () => {
   await new Promise((done) => setTimeout(done, 250));
   expect(document.querySelector('.editor[aria-label="Edit comment"]')).toBeNull();
   expect(loadDraft(keys[0], field)).toBeNull();
+});
+
+it.each([['ready', true], ['still loading', false]])('keeps the edit of one comment out of the next (editor %s)', async (_, ready) => {
+  const edit = (id) => [...document.getElementById(`comment-${id}`).querySelectorAll('button')].find((b) => /^Edit/.test(b.getAttribute('aria-label') ?? '')).click();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${other.id}`)).not.toBeNull(), { timeout: 4000 });
+  edit(comment.id);
+  if (ready) (await writer('Edit comment'))(' LAST');
+  else {
+    flushSync();
+    editor('Edit comment').querySelector('[aria-busy]').dispatchEvent(new KeyboardEvent('keydown', { key: 'L', bubbles: true, cancelable: true }));
+  }
+  edit(other.id);
+  await writer('Edit comment');
+  expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Another');
+  expect(loadDraft(keys[0], `comment-${comment.id}`)).toMatch(ready ? /LAST$/ : /L$/);
+  expect(loadDraft(keys[0], `comment-${other.id}`) ?? 'Another').toBe('Another');
 });

@@ -140,6 +140,8 @@ $effect(() => {
   }
 
   function startEdit(a) {
+    // The last words of another edit belong to that one.
+    commentEditor?.flush();
     editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
     editFor = key;
     editing = a.id;

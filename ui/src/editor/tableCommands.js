@@ -46,6 +46,8 @@ const inTable = (run) => (state, dispatch) => {
   return run(rect, cellsOf(rect.table).map(cellsOf), state, dispatch);
 };
 
+const isEmpty = (cells) => cells.every((cell) => cell.textContent === '' && cell.content.content.every((block) => block.content.size <= 2));
+
 const emptyLike = (cell) => cell.type.createAndFill(cell.attrs);
 
 /** Remove the table and the layout block that is only there for it. */
@@ -67,13 +69,12 @@ export const deleteTable = inTable((rect, _, state, dispatch) => {
 
 /**
  * Remove the selected rows. Without its header, a table takes the next row for
- * one. The last row under the header is emptied first, and then takes the
- * table with it.
+ * one. The last row is emptied first, and then takes the table with it.
  */
 export const deleteRow = inTable((rect, rows, state, dispatch) => {
   const left = [...rows.slice(0, rect.top), ...rows.slice(rect.bottom)];
-  const nothingUnder = rect.top > 0 && rect.table.child(rect.top).textContent === '' && rect.table.child(rect.top).content.content.every((c) => c.content.size <= 2);
-  if (!left.length || (left.length === 1 && nothingUnder)) return deleteTable(state, dispatch);
+  const nothingGoes = rows.slice(rect.top, rect.bottom).every(isEmpty) && (rect.top > 0 || left.every(isEmpty));
+  if (!left.length || (left.length === 1 && nothingGoes)) return deleteTable(state, dispatch);
   if (left.length === 1) left.push(left[0].map(emptyLike));
   return rebuild(state, dispatch, rect, left, { row: Math.min(rect.top, left.length - 1), column: rect.left });
 });
