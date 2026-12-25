@@ -31,6 +31,18 @@ afterAll(() => {
 });
 
 describe('the pages of the mock API', () => {
+  it('says who belongs to a project, which its screens need first', async () => {
+    expect((await ok('GET', '/projects/DOCS/members')).find((m) => m.user.username === 'ada')).toMatchObject({ role: 'admin' });
+    expect((await call('GET', '/projects/NONE/members')).status).toBe(404);
+  });
+
+  it('answers for the tickets of a project as the server does: hidden while they are off', async () => {
+    for (const what of ['workflow', 'issue-types', 'boards']) {
+      expect(await call('GET', `/projects/DOCS/${what}`)).toMatchObject({ status: 404, body: { type: 'tickets_disabled' } });
+      expect((await call('GET', `/projects/PAY/${what}`)).status).toBe(200);
+    }
+  });
+
   it('has pages to look at, without their text in the tree', async () => {
     const nodes = await ok('GET', '/projects/DOCS/pages');
     expect(nodes.length).toBeGreaterThan(4);

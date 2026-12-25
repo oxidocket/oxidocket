@@ -254,6 +254,17 @@ const routes = [
       return p;
     },
   },
+  {
+    method: 'GET', path: '/projects/{key}/members', tag: 'projects', op: 'listProjectMembers', summary: 'List project members.',
+    handler: ({ db, user, params }) => {
+      const p = findProject(db, params.key);
+      return db.users.map((u) => ({ user: userRef(u), role: u.id === user.id ? p.my_role : 'member' }));
+    },
+  },
+  // The mock has no issues: these are what a project screen asks for first.
+  { method: 'GET', path: '/projects/{key}/workflow', tag: 'workflows', op: 'getWorkflow', summary: 'The workflow of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), { statuses: [], transitions: [], restricted: false }) },
+  { method: 'GET', path: '/projects/{key}/issue-types', tag: 'issue-types', op: 'listIssueTypes', summary: 'The issue types of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), []) },
+  { method: 'GET', path: '/projects/{key}/boards', tag: 'boards', op: 'listBoards', summary: 'The boards of a project.', handler: ({ db, params }) => (ticketsOf(db, params.key), []) },
   { method: 'GET', path: '/projects/{key}', tag: 'projects', op: 'getProject', summary: 'A project by key or id.', response: 'Project', handler: ({ db, params }) => findProject(db, params.key) },
   {
     method: 'PATCH', path: '/projects/{key}', tag: 'projects', op: 'updateProject', summary: 'Update a project. Project admins only.', body: 'ProjectPatch', response: 'Project',
@@ -390,6 +401,10 @@ function findProject(db, key) {
   const p = db.projects.find((x) => x.key === key || x.id === key);
   if (!p) throw notFound();
   return p;
+}
+
+function ticketsOf(db, key) {
+  if (!findProject(db, key).tickets_enabled) throw new Problem(404, 'Not Found', 'tickets are turned off in this project', undefined, { type: 'tickets_disabled' });
 }
 
 function openapi(base, fallback = false) {
