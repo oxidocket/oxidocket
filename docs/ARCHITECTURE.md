@@ -70,6 +70,7 @@ crates/oxidocket/
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
+    spaces/              personal spaces: names, sharing, and what administrators can do
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
@@ -149,7 +150,7 @@ docs/                    this file, API and admin guides
   checks both rules.
 - Inside projects the order is: the project rows by id (`work::lock_project`),
   then their content, then the counters kept by triggers (`page_text_usage`),
-  then `pi_values`. Every write to a page holds its
+  then `space_names`, then `pi_values`. Every write to a page holds its
   project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
 - Each team owns a migration number range and creates files named
@@ -229,7 +230,9 @@ through `crate::pi`.
   issue lists.
 
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
-(migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
+(migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
+spaces, where administrators have no role of their own: never replace it by a
+check of `is_admin`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -272,6 +275,22 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   must leave them out.
 - Titles and slugs of pages stay out of logs, events and audit entries. Use the
   short id.
+
+**Personal spaces** (`crate::spaces`; the module docs have the details)
+- A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
+  has pages and members; to everything else it is not a project.
+  `work::access::project` does not find it, `project_or_space` does. A query that
+  lists or counts projects needs `kind = 'team'`.
+- Its `projects.key` is internal. No response, event, log or export may show it:
+  use the id, and the name from `space_names`.
+- `space_names` is one namespace for usernames and names of spaces, ignoring
+  case. Triggers on `users` keep it for every way an account is written; a
+  conflict is a unique violation of `space_names_taken`. To look for a free
+  username, ask `spaces::names::unavailable`, not `users`.
+- The names of spaces are personal data (most are usernames): sealed, masked in
+  logs, and never in an event or an audit entry.
+- What ends access to a space without an event on its topic must end open
+  streams too (`api::events`: an administrator's hour, the instance setting).
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
