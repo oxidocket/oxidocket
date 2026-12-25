@@ -99,9 +99,11 @@
 
   /** @type {HTMLElement} */ let versions = $state();
   function step(by) {
-    const at = list.findIndex((v) => v.version === version) + by;
-    if (!list[at]) return;
-    show({ version: list[at].version, compare: null });
+    const at = list.findIndex((v) => v.version === version);
+    // One from the address may not be in the list yet.
+    const to = at < 0 ? version - by : list[at + by]?.version;
+    if (!to || to > latest) return;
+    show({ version: to, compare: null });
     tick().then(() => versions?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' }));
   }
 
@@ -128,7 +130,7 @@
     registerCommands([
       { id: 'history-older', title: 'Older version', group: 'Page history', keys: 'j', palette: false, run: () => step(1) },
       { id: 'history-newer', title: 'Newer version', group: 'Page history', keys: 'k', palette: false, run: () => step(-1) },
-      { id: 'history-back', title: 'Back to the page', group: 'Page history', keys: 'escape', icon: 'arrow-left', run: () => navigate(page.path) },
+      { id: 'history-back', title: 'Back to the page', group: 'Page history', keys: 'escape', icon: 'chevron-left', run: () => navigate(page.path) },
     ]),
   );
 </script>
@@ -162,7 +164,7 @@
                 <span class="when"><time datetime={v.created_at} title={formatDateTime(v.created_at)}>{relativeTime(v.created_at)}</time></span>
               </span>
               {#if v.version === latest}<Badge>Current</Badge>{/if}
-              <span class="number"><span class="visually-hidden">Version </span>{v.version}</span>
+              <span class="number"><span class="visually-hidden">{'Version '}</span>{v.version}</span>
             </button>
           </li>
         {/each}

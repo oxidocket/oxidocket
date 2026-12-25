@@ -51,3 +51,12 @@ it('says to others that it takes an admin, instead of offering what fails', asyn
   expect(document.body.textContent).toContain('Only project admins can move pages to another project.');
   expect(document.body.textContent).not.toContain('OPS');
 });
+it('moves the page to the place you choose', async () => {
+  await open({ isAdmin: true });
+  api.post.mockResolvedValue({});
+  [...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes('Notes')).click();
+  flushSync();
+  [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Move here').click();
+  await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/pages/a/move', expect.objectContaining({ parent_id: 'c' })));
+  await vi.waitFor(() => (flushSync(), expect(pageUi.moving).toBeNull()));
+});

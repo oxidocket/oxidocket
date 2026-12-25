@@ -70,6 +70,12 @@ describe('loading', () => {
     expect(await failing({ type: 'pages_disabled' })).toBe('off');
     expect(await failing({})).toBe('missing');
   });
+  it('forgets the pages of a project you may not see any more', async () => {
+    api.get.mockRejectedValue(new ApiError(404, { status: 404, type: 'not_found' }));
+    event('revoked');
+    await vi.waitFor(() => expect(store.status).toBe('missing'));
+    expect(store.nodes).toEqual([]);
+  });
   it('asks again when that failed, whole or in part, and says so when it keeps failing', async () => {
     vi.useFakeTimers();
     try {
