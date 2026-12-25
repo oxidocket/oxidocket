@@ -238,6 +238,19 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         "board.wip_override" => {
             format!("moved a card past a WIP limit on {}", t("board"))
         }
+        "page.delete" => format!("moved {} in {project} to the trash", t("page")),
+        "page.restore" => format!("restored {} in {project} from the trash", t("page")),
+        "page.delete_permanent" => {
+            format!("permanently deleted {} from {project}", t("page"))
+        }
+        "page.purge" => {
+            format!(
+                "deleted {} from {project} after its time in the trash",
+                t("page")
+            )
+        }
+        "page.move_out" => format!("moved {} out of {project}", t("page")),
+        "page.move_in" => format!("moved {} into {project}", t("page")),
         "sprint.create" => format!("created {} in {project}", t("sprint")),
         "sprint.update" => format!("changed {}", t("sprint")),
         "sprint.start" => format!("started {}", t("sprint")),

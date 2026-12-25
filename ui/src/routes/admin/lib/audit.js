@@ -52,6 +52,7 @@ const TYPE_NAMES = {
   issue: 'Issue',
   comment: 'Comment on',
   issue_type: 'Issue type',
+  page: 'Page',
   workflow: 'Status',
   session: 'Session',
   invitation: 'Invitation',
@@ -61,7 +62,7 @@ const TYPE_NAMES = {
 };
 
 // Kinds the server resolves names for (mirrors TARGET_NAMES in audit.rs, plus people).
-const NAMED = new Set(['user', 'project', 'board', 'sprint', 'saved_filter', 'api_token', 'auth_provider', 'issue', 'comment', 'issue_type', 'workflow']);
+const NAMED = new Set(['user', 'project', 'board', 'sprint', 'saved_filter', 'api_token', 'auth_provider', 'issue', 'comment', 'page', 'issue_type', 'workflow']);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // "API token" keeps its capitals mid-sentence; other kinds go lower case.

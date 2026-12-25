@@ -60,6 +60,12 @@ pub struct Occurrence {
     pub project_key: Option<String>,
     /// Issue key, when the text belongs to an issue (its comments and history too).
     pub issue_key: Option<String>,
+    /// Short id of the page, when the text is its title or body, or that of
+    /// one of its versions: `/p/<short id>` leads to it. Its title is not
+    /// given, as an administrator may not be allowed to read the page.
+    pub page_short_id: Option<String>,
+    /// The version of the page the text is in, if it is not the page itself.
+    pub page_version: Option<i32>,
     /// `exact`: the text holds this address. `alias`: the text holds an
     /// address written with something glued to it (`ada@example.com.Thanks`,
     /// `連絡先はada@example.com`) that reads as this one but may be another:
@@ -106,7 +112,7 @@ pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiR
         "{HITS}
          SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
                 CASE WHEN x.id IS NULL THEN NULL ELSE p.key || '-' || x.number END AS issue_key,
-                h.match_kind
+                g.short_id AS page_short_id, gv.version AS page_version, h.match_kind
            FROM hits h
            JOIN pi_values v ON v.id = h.id
            LEFT JOIN comments c ON v.owner_table = 'comments' AND c.id::text = v.owner_id
@@ -115,6 +121,10 @@ pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiR
                     WHEN 'issues' THEN v.owner_id::uuid
                     WHEN 'comments' THEN c.issue_id
                     WHEN 'issue_history' THEN ih.issue_id END
+           LEFT JOIN page_versions gv ON v.owner_table = 'page_versions' AND gv.id::text = v.owner_id
+           LEFT JOIN pages g ON g.id = CASE v.owner_table
+                    WHEN 'pages' THEN v.owner_id::uuid
+                    WHEN 'page_versions' THEN gv.page_id END
            LEFT JOIN projects p ON p.id = COALESCE(v.project_id, x.project_id)
           ORDER BY (h.match_kind = 'alias'), v.owner_table, v.owner_id, v.owner_column
           LIMIT $3"

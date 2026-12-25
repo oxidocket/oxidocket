@@ -95,20 +95,6 @@ fn tool_field(rest_field: &str) -> &str {
     }
 }
 
-/// Percent-encode one path segment (RFC 3986 unreserved characters pass).
-fn encode_segment(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 /// Fill the `{placeholders}` of a route template from `params`. `None` if a
 /// placeholder has no value or a value has no placeholder.
 fn fill(template: &str, params: &[(&str, &str)]) -> Option<String> {
@@ -118,7 +104,7 @@ fn fill(template: &str, params: &[(&str, &str)]) -> Option<String> {
         if !path.contains(&slot) {
             return None;
         }
-        path = path.replace(&slot, &encode_segment(value));
+        path = path.replace(&slot, &crate::percent::encode_segment(value));
     }
     (!path.contains('{')).then_some(path)
 }

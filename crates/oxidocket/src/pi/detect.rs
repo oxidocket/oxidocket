@@ -138,7 +138,7 @@ fn is_mark(c: char) -> bool {
 /// "alphanumeric" to Rust but are part of a name. Punctuation, symbols and
 /// emoji (`📧ada@example.com`, `1` plus U+FE0F U+20E3 before `ada@example.com`: a keycap is an
 /// enclosing mark), spaces and format characters are not.
-fn is_word(c: char) -> bool {
+pub fn is_word(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
     } else {

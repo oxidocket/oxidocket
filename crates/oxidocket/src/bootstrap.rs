@@ -143,6 +143,7 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         let mut savepoint = tx.begin().await?;
                         crate::invitations::prune(&mut *savepoint).await?;
                         crate::token_warnings::prune(&mut *savepoint).await?;
+                        crate::pages::trash::prune(&mut *savepoint).await?;
                         savepoint.commit().await
                     };
                     if let Err(e) = pruned.await {
@@ -156,6 +157,15 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                     };
                     if let Err(e) = warned.await {
                         tracing::warn!(error = %e, "queueing token expiry emails failed");
+                    }
+                    let purging = async {
+                        let mut savepoint = tx.begin().await?;
+                        crate::pages::trash::queue_due(&mut savepoint).await?;
+                        savepoint.commit().await?;
+                        anyhow::Ok(())
+                    };
+                    if let Err(e) = purging.await {
+                        tracing::warn!(error = %e, "queueing the purge of deleted pages failed");
                     }
                     let _ = tx.commit().await;
                 }

@@ -106,6 +106,7 @@ pub fn kind_label(kind: &str) -> &str {
         "export.project" => "Project export",
         crate::invitations::JOB => "Invitation email",
         crate::token_warnings::JOB => "API token expiry email",
+        crate::pages::trash::JOB => "Empty the trash of pages",
         other => other,
     }
 }
@@ -113,8 +114,11 @@ pub fn kind_label(kind: &str) -> &str {
 /// What a housekeeping job does. The server schedules these itself; they
 /// can't be cancelled (cancelling would leave expired data behind).
 fn housekeeping(kind: &str) -> Option<&'static str> {
-    (kind == crate::portability::CLEANUP_JOB)
-        .then_some("deletes expired export and import archives")
+    match kind {
+        crate::portability::CLEANUP_JOB => Some("deletes expired export and import archives"),
+        crate::pages::trash::JOB => Some("deletes pages that were in the trash for 30 days"),
+        _ => None,
+    }
 }
 
 fn row_sql(where_clause: &str) -> String {

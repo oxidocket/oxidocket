@@ -69,6 +69,7 @@ crates/oxidocket/
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
+    pages/               pages: access, tree, versions, moves, trash and addresses
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
@@ -114,14 +115,15 @@ docs/                    this file, API and admin guides
   is stored with the scope `mcp` and is refused on every REST route.
 - Project access: `work::access`. `access::project` is for the project itself
   (settings, members, exports), `access::ticket_project` and `access::issue`
-  for its tickets. Use `Viewer` for reads, `Member` for edits, and `Admin` for
+  for its tickets, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
   project settings.
 - Areas: a project has tickets, pages or both (`tickets_enabled`,
   `pages_enabled`). An area that is off is hidden and kept. Someone who can see
   the project gets 404 `tickets_disabled` or `pages_disabled`; everyone else
   gets the ordinary 404. Lists, searches and notifications leave its content
   out. Exports include it. `tests/project_areas.rs` calls every operation with
-  a ticket tag, so a new one is covered without being listed.
+  a ticket tag, so a new one is covered without being listed. `tests/pages.rs`
+  fails if an operation tagged `pages` is missing from its table of roles.
 - Switched accounts: tabs of one browser share the session cookie, so a tab
   can be showing a user the cookie no longer belongs to. The UI sends
   `X-Oxidocket-User: <shown user id>` on unsafe requests; with a session
@@ -145,6 +147,10 @@ docs/                    this file, API and admin guides
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
+- Inside projects the order is: the project rows by id (`work::lock_project`),
+  then their content, then `pi_values`. Every write to a page holds its
+  project's lock, and a move to another project holds both.
+  `pages::access::begin` takes them and checks access again under them.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 
@@ -186,7 +192,8 @@ address and user agent.
 - Every text/jsonb/bytea column is classified in `src/pii.rs`. A test fails
   for an unclassified one.
 
-**Free text** (summaries, descriptions, comments, history values, project
+**Free text** (summaries, descriptions, comments, history values, pages and
+their versions, project
 descriptions, sprint goals, saved filters, board scopes, token names) goes
 through `crate::pi`.
 - Write: use `pi::tokenise` (or `tokenise_in_place`, `tokenise_json`, and
@@ -204,9 +211,9 @@ through `crate::pi`.
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
   `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
-  `issue:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
-  the UI fetches again what it needs. Issue and comment events carry
-  `actor_id` (who made the change).
+  `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
+  the UI fetches again what it needs. Issue, comment and page events carry
+  `actor_id` (who made the change). Never put the title of a page in one.
 - To announce one change on several topics, publish copies made with
   `event.on_topic(other)`. Events with the same `id` must differ only in
   `topic`, because clients drop duplicates by `id`.
@@ -227,9 +234,10 @@ A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
 `page_role_of` does this for pages.
 
-**Ranks**: orderable things (issues; boards later) use `work::rank`:
-fixed-width base-36 strings that sort with plain string comparison. Implement
-`rank::RankStore` for your table and call `rank::place`: it puts an item next
+**Ranks**: orderable things (issues, boards, pages) use `work::rank`:
+fixed-width base-36 strings that sort with plain string comparison. Describe
+your table with `rank::Ranked` (or implement `rank::RankStore`) and call
+`rank::place`: it puts an item next
 to an anchor and, when the gap is full, respaces only a small window around it.
 Publish the returned changes (other than the moved item) as a `*.reranked`
 event listing `{id, rank}` so clients patch them in place.
@@ -242,6 +250,19 @@ only people who can see the project. It pushes `notification.created` on
 `user:<id>`. Events by the same actor on one issue are merged into one unread
 entry. `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
+
+**Pages** (`crate::pages`; the module docs have the details)
+- A page is found by its short id. The slugs in its address are for people and
+  change with the title, so never store an address: store the id and build the
+  address with `pages::paths`. The server and the UI share the test vectors in
+  `crates/oxidocket/tests/fixtures/page_paths.json`.
+- `pages::store::save_text` writes every title and body. Put what is derived
+  from the text of a page there.
+- Deleted pages stay in the tree with `deleted_at` set until the
+  `pages.purge` job deletes them after 30 days. Every query that lists pages
+  must leave them out.
+- Titles and slugs of pages stay out of logs, events and audit entries. Use the
+  short id.
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
@@ -351,7 +372,7 @@ place. On read, each reference is replaced by its address.
   reuses the rows of addresses it keeps and deletes those it drops, under an
   advisory lock per owner column, so concurrent edits leave no orphans. An
   edit locks the owner row (comment, saved filter, project, issue, board,
-  sprint) before it touches the values, the order a delete uses, so an edit
+  sprint; for a page, its project) before it touches the values, the order a delete uses, so an edit
   racing a delete never deadlocks.
   Deleting an owner (an issue, comment, project, sprint, board, filter, token,
   or anything that cascades to them) deletes its values; so does revoking a
@@ -359,7 +380,8 @@ place. On read, each reference is replaced by its address.
   trigger per owner table (migration 0902). History rows own their own values,
   so history keeps what was written until the issue is deleted.
 - **Erasure (right to be forgotten).** `POST /api/v1/admin/pi/find` lists where
-  an address is written (the first 500 owners, project and issue key, and the
+  an address is written (the first 500 owners, project and issue key or the
+  short id of the page, and the
   total; never the text, and the lookup itself is audited);
   `POST /api/v1/admin/pi/erase` deletes every stored value of that address by
   blind index. This is crypto-shredding: the encrypted value is deleted, so
