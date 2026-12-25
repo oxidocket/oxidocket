@@ -24,14 +24,47 @@ import { mapDenseDelimiters } from '../lib/denseText.js';
 import { looksLikeBlock, parseAroundBlocks, writeBlock } from '../lib/layoutBlocks.js';
 import { literalUrl, literalUrlFromMarkdown } from './literalUrl.js';
 
+/** Whether a text ends in an address that whatever is written next would become part of. */
+function endsInAddress(text) {
+  let start = text.length;
+  while (start > 0 && !/\s/.test(text[start - 1])) start--;
+  let end = 0;
+  for (const link of bareLinks(text.slice(start))) end = link.end;
+  return end > 0 && start + end === text.length;
+}
+
+/** An address as it is, but for a `|` that would end its table cell. */
+const writeAddress = (text, state) => (state.stack.includes('tableCell') ? text.replaceAll('|', '\\|') : text);
+
+/** The nodes beside `node`. */
+function beside(node, parent) {
+  const i = parent?.children.indexOf(node) ?? -1;
+  return i < 0 ? {} : { previous: parent.children[i - 1], next: parent.children[i + 1], afterNext: parent.children[i + 2] };
+}
+
+/** What `node` leaves at its end for the next to join: its text, however deep. */
+function lastText(node) {
+  while (node?.children) node = node.children.at(-1);
+  return node?.type === 'text' ? node.value : '';
+}
+
 /**
- * A link whose text is its address, as people type it. Never `<…>`: the server
- * finds email addresses in plain text.
+ * A link whose text is its address, as people type it. Never `<…>` for an
+ * email address: the server finds those in plain text.
  */
 function writeLink(node, parent, state, info) {
   const text = node.children.length === 1 && node.children[0].type === 'text' ? node.children[0].value : '';
-  const alone = !/[\p{L}\p{N}_/@.-]$/u.test(info.before) && /^(?:$|[\s.,;:!?)])/.test(info.after);
-  if (alone && !node.title && isBareLink(text) && [text, `mailto:${text}`].includes(node.url)) return text;
+  if (!node.title && isBareLink(text) && [text, `mailto:${text}`].includes(node.url)) {
+    const { previous, next, afterNext } = beside(node, parent);
+    const joins = endsInAddress(lastText(previous));
+    // All that follows up to the next space must be punctuation, which is no part of the address.
+    const after = next?.type === 'text' ? next.value : next && next.type !== 'break' ? info.after || 'x' : '';
+    const ends = /^[.,;:!?)]*(\s|$)/.exec(after);
+    const alone = !/[\p{L}\p{N}_/@.-]$/u.test(info.before) && ends && (ends[1] || !afterNext || afterNext.type === 'break' || !after);
+    if (alone && !joins) return writeAddress(text, state);
+    // Only `<` ends the address before it.
+    if (joins && text === node.url && !text.includes('@')) return `<${writeAddress(text, state)}>`;
+  }
   const { resourceLink } = state.options;
   state.options.resourceLink = true;
   try {
@@ -41,6 +74,24 @@ function writeLink(node, parent, state, info) {
   }
 }
 writeLink.peek = () => '[';
+
+/** A hard line break as its author wrote it, but no `\` where an address would take it. */
+function writeBreak(node, parent, state, info) {
+  const written = defaultHandlers.break(node, parent, state, info);
+  const spaces = !node.backslash || endsInAddress(lastText(beside(node, parent).previous));
+  return written === '\\\n' && spaces ? '  \n' : written;
+}
+
+/**
+ * The editor puts an empty paragraph before a heading, rule or other block
+ * that starts a list item. Written out, it could end the item.
+ */
+function dropEmptyStart(item) {
+  const [first, second] = item.children;
+  if (typeof item.checked === 'boolean' || first?.type !== 'paragraph' || first.children?.length || !second || second.type === 'list') return;
+  // `- ---` would be a rule and no list.
+  item.children.splice(0, 2, second.type === 'thematicBreak' ? { type: 'html', value: '***' } : second);
+}
 
 /** Spaces at the edges of a line mean nothing in Markdown; the serializer would keep them as `&#x20;`. */
 function trimEdges(text) {
@@ -59,6 +110,11 @@ const FLOW = new Set(['root', 'blockquote', 'listItem']);
 // ---- reading -----------------------------------------------------------
 
 const escapesFromMarkdown = {
+  enter: {
+    hardBreakEscape(token) {
+      this.enter({ type: 'break', backslash: true }, token);
+    },
+  },
   exit: {
     characterEscapeValue(token) {
       const value = this.sliceSerialize(token);
@@ -184,11 +240,26 @@ function layoutParser(parse) {
   };
 }
 
+/** Parse a caption: `- ` or `1. ` at the start of a line is text there, as in the reading view. */
+function inlineOnly(text, inner) {
+  // A space that Markdown does not skip: no block starts after it.
+  const guard = '\u205f';
+  if (text.includes(guard)) return inner(text);
+  const nodes = inner(text.replace(/^/gm, guard));
+  for (const paragraph of nodes) {
+    visit(paragraph, (node) => {
+      for (const key of ['value', 'alt', 'title', 'url']) if (typeof node[key] === 'string') node[key] = node[key].replaceAll(guard, '');
+    });
+    if (paragraph.children) paragraph.children = paragraph.children.filter((n) => n.type !== 'text' || n.value);
+  }
+  return nodes;
+}
+
 function blockNode(block, inner) {
   switch (block.kind) {
     case 'figure': {
       const image = inner(block.image)[0].children[0];
-      const paragraphs = block.caption ? inner(block.caption) : [];
+      const paragraphs = block.caption ? inlineOnly(block.caption, inner) : [];
       const phrasing = paragraphs.length === 1 && paragraphs[0].type === 'paragraph';
       const children = phrasing ? paragraphs[0].children : block.caption ? [{ type: 'text', value: block.caption }] : [];
       return { type: 'layoutFigure', attrs: block.attrs, image: { src: image.url, alt: image.alt ?? '', title: image.title ?? '' }, children };
@@ -261,6 +332,8 @@ function toMarkdownExtension(reader) {
             escapeFences(trimEdges(taskItems.handlers.paragraph(node.children ? node : Object.assign(node, { children: [] }), parent, state, info)), depth > 0),
           heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
           link: writeLink,
+          break: writeBreak,
+          listItem: (node, parent, state, info) => (dropEmptyStart(node), defaultHandlers.listItem(node, parent, state, info)),
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
           layoutFigure: (node, _, state, info) =>
             inside(() => {
@@ -291,13 +364,18 @@ function toMarkdownExtension(reader) {
       let at = 0;
       const piece = (from, to) => {
         if (from === to) return;
+        // An address ends at a `<`, but would take a `\` before it.
+        if (from && value[from] === '<') {
+          out += '<';
+          if (++from === to) return;
+        }
         const before = from ? value[from - 1] : info.before;
         const after = to < value.length ? value[to] : info.after;
         out += write({ ...node, value: value.slice(from, to) }, parent, state, { ...info, before, after });
       };
       for (const { start, end } of bareLinks(value)) {
         piece(at, start);
-        out += value.slice(start, end);
+        out += writeAddress(value.slice(start, end), state);
         at = end;
       }
       piece(at, value.length);

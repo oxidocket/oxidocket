@@ -7,7 +7,7 @@ import { renderMarkdown } from './markdown.js';
 const PAGES = ['k7m2qx9a', 'p4x8w2nc', 'b3c4d5e6', 'q2w3r4t5'];
 
 /** A small random number generator, so that a seed always gives the same document. */
-function random(seed) {
+export function random(seed) {
   let state = seed >>> 0;
   return (n) => {
     state = (state + 0x6d2b79f5) >>> 0;
