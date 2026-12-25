@@ -110,7 +110,7 @@ pub async fn find(conn: &mut PgConnection, key: &SecretKey, email: &str) -> ApiR
     } = lookup(key, "email", email)?;
     let owners = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{HITS}
-         SELECT v.owner_table, v.owner_id, v.owner_column, p.key AS project_key,
+         SELECT v.owner_table, v.owner_id, v.owner_column, CASE p.kind WHEN 'team' THEN p.key END AS project_key,
                 CASE WHEN x.id IS NULL THEN NULL ELSE p.key || '-' || x.number END AS issue_key,
                 g.short_id AS page_short_id, gv.version AS page_version, h.match_kind
            FROM hits h

@@ -152,7 +152,8 @@ pub struct AuditEntry {
     /// The target's name now, when it was renamed since (differs from
     /// `target_name`).
     pub target_current_name: Option<String>,
-    /// Key of the project the entry belongs to, if it still exists.
+    /// Key of the project the entry belongs to, if it still exists and is not a
+    /// personal space.
     pub project_key: Option<String>,
 }
 
@@ -216,7 +217,7 @@ fn subject_id(r: &Row) -> Option<Uuid> {
 const TARGET_NAMES: [(&str, &str); 11] = [
     (
         "project",
-        "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1)",
+        "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1) AND kind = 'team'",
     ),
     (
         "board",
@@ -312,6 +313,19 @@ async fn target_names(
                 .map(|(id, name)| ((kind.to_owned(), id), name)),
         );
     }
+    let spaces: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.target_type == "space")
+        .filter_map(|r| r.target_id.parse().ok())
+        .collect();
+    if !spaces.is_empty() {
+        let found = crate::spaces::names::of(db, key, &spaces).await?;
+        out.extend(
+            found
+                .into_iter()
+                .map(|(id, name)| (("space".to_owned(), id.to_string()), name)),
+        );
+    }
     Ok(out)
 }
 
@@ -370,15 +384,18 @@ async fn entries(
         .collect();
     project_ids.sort_unstable();
     project_ids.dedup();
-    let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
+    // `None`: a personal space, which has no key to show.
+    let keys: HashMap<Uuid, Option<String>> = if project_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
-            .bind(&project_ids)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect()
+        sqlx::query_as::<_, (Uuid, Option<String>)>(
+            "SELECT id, CASE kind WHEN 'team' THEN key END FROM projects WHERE id = ANY($1)",
+        )
+        .bind(&project_ids)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
     };
     Ok(rows
         .into_iter()
@@ -400,7 +417,11 @@ async fn entries(
                 .clone()
                 .filter(|c| recorded.as_ref().is_some_and(|n| n != c));
             let target_name = recorded.or(current);
-            let project_key = r.project_id.and_then(|id| keys.get(&id).cloned());
+            let project = r.project_id.and_then(|id| keys.get(&id).cloned());
+            let project_name = match &project {
+                Some(None) => Some("a personal space"),
+                other => other.as_ref().and_then(Option::as_deref),
+            };
             let summary = audit_text::summarize(&audit_text::Context {
                 actor: actor.as_ref().map(|a| a.username.as_str()),
                 subject: subject.map(|u| u.username.as_str()),
@@ -408,7 +429,7 @@ async fn entries(
                 action: &r.action,
                 target_type: &r.target_type,
                 target: target_name.as_deref(),
-                project: project_key.as_deref(),
+                project: project_name,
                 data: &r.data,
             });
             AuditEntry {
@@ -424,7 +445,7 @@ async fn entries(
                 summary,
                 target_name,
                 target_current_name,
-                project_key,
+                project_key: project.flatten(),
             }
         })
         .collect())

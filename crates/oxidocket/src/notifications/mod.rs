@@ -22,8 +22,12 @@
 //! the reasons. Every event by the same actor on the same issue folds into
 //! one unread entry until it is read.
 //!
+//! One kind is about no issue: `space_opened` tells the owner of a personal
+//! space that an administrator opened it ([`space_opened`]). It is written at
+//! once, and nobody can switch it off.
+//!
 //! **Reading.** Every query only returns notifications whose project the
-//! user can still see (`ticket_role_of`), so losing access,
+//! user can still see (`visible!`), so losing access,
 //! or switching the project's tickets off, hides them.
 //! New and changed entries are pushed on the user's `user:<id>` SSE topic.
 
@@ -50,6 +54,15 @@ use crate::{
     work::issues::Issue,
 };
 
+/// SQL: the reader of notification `n` can still see what it is about.
+macro_rules! visible {
+    () => {
+        "CASE WHEN n.issue_id IS NOT NULL THEN ticket_role_of(n.user_id, n.project_id) IS NOT NULL
+              ELSE EXISTS (SELECT 1 FROM projects s WHERE s.id = n.project_id AND s.owner_id = n.user_id)
+         END"
+    };
+}
+
 /// The background job kind that turns activity into notifications.
 pub const JOB: &str = "notifications.fanout";
 
@@ -63,15 +76,18 @@ pub enum Reason {
     Commented,
     Updated,
     Resolved,
+    /// An administrator opened your personal space.
+    SpaceOpened,
 }
 
 impl Reason {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Mentioned,
         Self::Assigned,
         Self::Commented,
         Self::Updated,
         Self::Resolved,
+        Self::SpaceOpened,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -81,6 +97,7 @@ impl Reason {
             Self::Commented => "commented",
             Self::Updated => "updated",
             Self::Resolved => "resolved",
+            Self::SpaceOpened => "space_opened",
         }
     }
 
@@ -392,12 +409,13 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
     // rows' locks in the same order and cannot deadlock.
     let delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
     // One grouped count for the badges, then one round trip of events.
-    let unread: Vec<(Uuid, i64)> = sqlx::query_as(
+    let unread: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
         "SELECT n.user_id, count(*) FROM notifications n
           WHERE n.user_id = ANY($1) AND n.read_at IS NULL
-            AND ticket_role_of(n.user_id, n.project_id) IS NOT NULL
-          GROUP BY n.user_id",
-    )
+            AND ",
+        visible!(),
+        " GROUP BY n.user_id"
+    ))
     .bind(&users)
     .fetch_all(&mut *conn)
     .await?;
@@ -461,6 +479,34 @@ async fn upsert_all(
     .await
 }
 
+/// Tell the owner of a personal space that an administrator opened it.
+pub async fn space_opened(
+    conn: &mut PgConnection,
+    events: &Events,
+    owner: Uuid,
+    admin: Uuid,
+    space: Uuid,
+    access: Uuid,
+) -> ApiResult<()> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, project_id, space_access_id, actor_id, reasons)
+         VALUES ($1, $2, $3, $4, $5, ARRAY['space_opened'])",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(space)
+    .bind(access)
+    .bind(admin)
+    .execute(&mut *conn)
+    .await?;
+    let unread = unread_count(&mut *conn, owner).await?;
+    let data = json!({ "id": id, "space_id": space, "unread": unread });
+    let event = Event::new(format!("user:{owner}"), "notification.created", data);
+    events.publish(&mut *conn, &event).await?;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ reading
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -472,10 +518,23 @@ pub struct NotificationIssue {
     pub project_key: String,
 }
 
+/// Your personal space, which `actor` opened as an administrator.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct NotificationSpace {
+    pub id: Uuid,
+    /// Why, in their words.
+    pub reason: String,
+    /// They can read it until then.
+    pub access_expires_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Notification {
     pub id: Uuid,
-    pub issue: NotificationIssue,
+    /// The issue it is about, `null` for `space_opened`.
+    pub issue: Option<NotificationIssue>,
+    /// For `space_opened`: what happened to your space.
+    pub space: Option<NotificationSpace>,
     /// Who did it (`null` if their account was deleted).
     pub actor: Option<UserRef>,
     /// Why you are told, most important first.
@@ -495,13 +554,44 @@ pub struct Notification {
 }
 
 #[derive(sqlx::FromRow)]
+struct IssueRow {
+    issue_id: Option<Uuid>,
+    number: Option<i64>,
+    summary: Option<String>,
+    project_key: Option<String>,
+}
+
+impl IssueRow {
+    fn into_issue(self, project_id: Uuid) -> Option<NotificationIssue> {
+        let project_key = self.project_key?;
+        Some(NotificationIssue {
+            id: self.issue_id?,
+            key: format!("{project_key}-{}", self.number?),
+            summary: self.summary?,
+            project_id,
+            project_key,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct AccessRow {
+    #[sqlx(rename = "access_id")]
+    id: Option<Uuid>,
+    #[sqlx(rename = "access_reason")]
+    reason: Option<String>,
+    #[sqlx(rename = "access_expires_at")]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
-    issue_id: Uuid,
-    number: i64,
-    summary: String,
     project_id: Uuid,
-    project_key: String,
+    #[sqlx(flatten)]
+    issue: IssueRow,
+    #[sqlx(flatten)]
+    access: AccessRow,
     actor_id: Option<Uuid>,
     actor_username_ct: Option<Vec<u8>>,
     actor_display_name_ct: Option<Vec<u8>>,
@@ -517,19 +607,20 @@ struct Row {
 }
 
 impl Row {
-    fn into_notification(self, key: &SecretKey) -> Notification {
+    /// With the id of the access that its reason belongs to.
+    fn into_notification(self, key: &SecretKey) -> (Option<Uuid>, Notification) {
         let r = self;
         let mut reasons: Vec<Reason> = r.reasons.iter().filter_map(|s| Reason::parse(s)).collect();
         reasons.sort();
-        Notification {
+        let space = r.access.reason.zip(r.access.expires_at);
+        let notification = Notification {
             id: r.id,
-            issue: NotificationIssue {
-                id: r.issue_id,
-                key: format!("{}-{}", r.project_key, r.number),
-                summary: r.summary,
-                project_id: r.project_id,
-                project_key: r.project_key,
-            },
+            issue: r.issue.into_issue(r.project_id),
+            space: space.map(|(reason, access_expires_at)| NotificationSpace {
+                id: r.project_id,
+                reason,
+                access_expires_at,
+            }),
             actor: crate::users::user_ref(
                 key,
                 r.actor_id,
@@ -545,7 +636,8 @@ impl Row {
             created_at: r.created_at,
             updated_at: r.updated_at,
             read_at: r.read_at,
-        }
+        };
+        (r.access.id, notification)
     }
 }
 
@@ -562,23 +654,27 @@ pub async fn list(
     limit: u32,
 ) -> ApiResult<Vec<Notification>> {
     let (after_at, after_id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT n.id, i.id AS issue_id, i.number, i.summary, p.id AS project_id, p.key AS project_key,
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT n.id, n.project_id, i.id AS issue_id, i.number, i.summary,
+                CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
+                sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
                 a.id AS actor_id, a.username_ct AS actor_username_ct,
                 a.display_name_ct AS actor_display_name_ct,
                 a.avatar_url_ct AS actor_avatar_url_ct, n.reasons, n.fields, n.comment_id, n.events, n.comments,
                 n.created_at, n.updated_at, n.read_at
            FROM notifications n
-           JOIN issues i ON i.id = n.issue_id
            JOIN projects p ON p.id = n.project_id
+      LEFT JOIN issues i ON i.id = n.issue_id
+      LEFT JOIN space_access sa ON sa.id = n.space_access_id
       LEFT JOIN users a ON a.id = n.actor_id
           WHERE n.user_id = $1
-            AND ticket_role_of($1, n.project_id) IS NOT NULL
-            AND (NOT $2 OR n.read_at IS NULL)
+            AND ",
+        visible!(),
+        " AND (NOT $2 OR n.read_at IS NULL)
             AND ($3::timestamptz IS NULL OR (n.updated_at, n.id) < ($3, $4))
           ORDER BY n.updated_at DESC, n.id DESC
-          LIMIT $5",
-    )
+          LIMIT $5"
+    ))
     .bind(user_id)
     .bind(unread_only)
     .bind(after_at)
@@ -586,25 +682,31 @@ pub async fn list(
     .bind(i64::from(limit) + 1)
     .fetch_all(&mut *conn)
     .await?;
-    let mut inbox: Vec<Notification> = rows.into_iter().map(|r| r.into_notification(key)).collect();
+    let mut inbox: Vec<_> = rows.into_iter().map(|r| r.into_notification(key)).collect();
     let mut batch = crate::pi::Batch::new();
-    for n in &mut inbox {
-        batch.text(
-            crate::work::issues::text_owner(n.issue.id, "summary"),
-            &mut n.issue.summary,
-        );
+    for (access, n) in &mut inbox {
+        if let Some(issue) = &mut n.issue {
+            let owner = crate::work::issues::text_owner(issue.id, "summary");
+            batch.text(owner, &mut issue.summary);
+        }
+        if let (Some(access), Some(space)) = (*access, &mut n.space) {
+            batch.text(
+                crate::spaces::admin::reason_owner(access),
+                &mut space.reason,
+            );
+        }
     }
     batch.resolve(conn, key).await?;
-    Ok(inbox)
+    Ok(inbox.into_iter().map(|(_, n)| n).collect())
 }
 
 /// Unread notifications `user_id` can still see.
 pub async fn unread_count<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "SELECT count(*) FROM notifications n
-          WHERE n.user_id = $1 AND n.read_at IS NULL
-            AND ticket_role_of($1, n.project_id) IS NOT NULL",
-    )
+          WHERE n.user_id = $1 AND n.read_at IS NULL AND ",
+        visible!()
+    ))
     .bind(user_id)
     .fetch_one(db)
     .await
@@ -618,12 +720,13 @@ pub async fn mark_read(
     user_id: Uuid,
     ids: Option<&[Uuid]>,
 ) -> ApiResult<u64> {
-    let marked = sqlx::query(
+    let marked = sqlx::query(concat!(
         "UPDATE notifications n SET read_at = now()
           WHERE n.user_id = $1 AND n.read_at IS NULL
             AND ($2::uuid[] IS NULL OR n.id = ANY($2))
-            AND ticket_role_of($1, n.project_id) IS NOT NULL",
-    )
+            AND ",
+        visible!()
+    ))
     .bind(user_id)
     .bind(ids)
     .execute(&mut *conn)
@@ -681,6 +784,7 @@ impl Settings {
             Reason::Commented => self.commented,
             Reason::Updated => self.updated,
             Reason::Resolved => self.resolved,
+            Reason::SpaceOpened => true,
         }
     }
 }

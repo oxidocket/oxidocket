@@ -21,7 +21,7 @@ pub struct Context<'a> {
     pub target_type: &'a str,
     /// The target's current (or recorded) name; `None` when unknown or deleted.
     pub target: Option<&'a str>,
-    /// Key of the project the entry belongs to.
+    /// Key of the project the entry belongs to, or "a personal space".
     pub project: Option<&'a str>,
     pub data: &'a Value,
 }
@@ -36,6 +36,7 @@ fn setting(key: &str) -> &str {
         "default_project_visibility" => "new project visibility",
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
+        "personal_spaces_enabled" => "personal spaces",
         "maintenance" => "maintenance mode",
         other => other,
     }
@@ -63,6 +64,7 @@ fn and_list(items: &[&str]) -> String {
 fn noun(target_type: &str) -> &'static str {
     match target_type {
         "project" => "project",
+        "space" => "personal space",
         "board" => "board",
         "sprint" => "sprint",
         "saved_filter" => "filter",
@@ -152,6 +154,22 @@ fn settings_update(data: &Value) -> String {
         "changed instance settings".into()
     } else {
         parts.join(" and ")
+    }
+}
+
+fn space_update(data: &Value) -> String {
+    let visibility = changes(data).and_then(|c| c.get("visibility")?.get("after")?.as_str());
+    let renamed = changes(data).is_some_and(|c| c.contains_key("name"));
+    let (first, it) = if renamed {
+        ("renamed their personal space and ", "it")
+    } else {
+        ("", "their personal space")
+    };
+    match visibility {
+        Some("internal") => format!("{first}let everyone read {it}"),
+        Some(_) => format!("{first}made {it} private"),
+        None if renamed => "renamed their personal space".into(),
+        None => "changed their personal space".into(),
     }
 }
 
@@ -251,6 +269,10 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         }
         "page.move_out" => format!("moved {} out of {project}", t("page")),
         "page.move_in" => format!("moved {} into {project}", t("page")),
+        "space.create" => "created their personal space".into(),
+        "space.update" => space_update(c.data),
+        "space.open" => format!("opened {} for an hour", t("personal space")),
+        "space.reassign" => format!("gave {} to {user}", t("personal space")),
         "sprint.create" => format!("created {} in {project}", t("sprint")),
         "sprint.update" => format!("changed {}", t("sprint")),
         "sprint.start" => format!("started {}", t("sprint")),

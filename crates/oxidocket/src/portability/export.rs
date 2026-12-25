@@ -562,7 +562,8 @@ pub async fn run(
         .await?;
     let instance = req.scope == ScopeKind::Instance;
     let projects: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, key FROM projects WHERE $1 OR id = ANY($2) ORDER BY key COLLATE \"C\"",
+        "SELECT id, key FROM projects
+          WHERE kind = 'team' AND ($1 OR id = ANY($2)) ORDER BY key COLLATE \"C\"",
     )
     .bind(instance)
     .bind(&req.project_ids)

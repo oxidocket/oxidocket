@@ -108,7 +108,8 @@ impl Row {
     }
 }
 
-/// Projects with the role of user `$1` in each (`my_role`, null if hidden).
+/// Projects with the role of user `$1` in each (`my_role`, null if hidden),
+/// without personal spaces.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
@@ -122,6 +123,7 @@ macro_rules! select {
                         project_role_of($1, p.id) AS my_role
                    FROM projects p
               LEFT JOIN users l ON l.id = p.lead_id
+                  WHERE p.kind = 'team'
              ) p ",
             $rest
         )

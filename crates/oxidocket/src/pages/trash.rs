@@ -236,12 +236,14 @@ async fn remove(
 }
 
 /// SQL: page `g` of project `p` is the root of a batch whose time is up. While
-/// a project is archived, or its pages are off, they are kept as they are.
+/// nobody could restore them they are kept as they are: when the project is
+/// archived, its pages are off, or it is a space that can only be read.
 macro_rules! due {
     () => {
         "g.trash_root_id = g.id
          AND g.deleted_at < statement_timestamp() - make_interval(days => $1)
-         AND p.pages_enabled AND NOT p.is_archived"
+         AND p.pages_enabled AND NOT p.is_archived
+         AND (p.kind = 'team' OR project_role_of(p.owner_id, p.id) = 'admin')"
     };
 }
 

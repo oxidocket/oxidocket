@@ -29,6 +29,7 @@ pub mod pii;
 pub mod portability;
 pub mod sealed_json;
 pub mod search;
+pub mod spaces;
 pub mod sso;
 pub mod state;
 pub mod telemetry;

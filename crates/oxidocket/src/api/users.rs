@@ -675,7 +675,7 @@ async fn list_user_projects(
     let rows: Vec<UserProject> = sqlx::query_as(
         "SELECT p.id, p.key, p.name, m.role, p.is_archived
            FROM project_members m JOIN projects p ON p.id = m.project_id
-          WHERE m.user_id = $1 AND ($2::text IS NULL OR p.key > $2)
+          WHERE m.user_id = $1 AND p.kind = 'team' AND ($2::text IS NULL OR p.key > $2)
           ORDER BY p.key LIMIT $3",
     )
     .bind(id)

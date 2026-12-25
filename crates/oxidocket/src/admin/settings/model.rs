@@ -102,6 +102,10 @@ pub struct Settings {
     /// maximum. Existing tokens keep their expiry unless `existing_tokens`
     /// says otherwise.
     pub max_token_lifetime_days: Option<u32>,
+    /// Everyone may have a personal space. Off: nothing is deleted, and only
+    /// the owner of a space can still open it, to read. (The SQL function
+    /// `personal_spaces_on` reads this too.)
+    pub personal_spaces_enabled: bool,
     pub maintenance: Maintenance,
 }
 
@@ -116,6 +120,7 @@ impl Default for Settings {
             default_project_visibility: Visibility::Private,
             session_ttl_hours: None,
             max_token_lifetime_days: None,
+            personal_spaces_enabled: true,
             maintenance: Maintenance::default(),
         }
     }
@@ -273,6 +278,12 @@ impl Settings {
             &mut s.max_token_lifetime_days,
             &mut problems,
         );
+        field(
+            map,
+            "personal_spaces_enabled",
+            &mut s.personal_spaces_enabled,
+            &mut problems,
+        );
         field(map, "maintenance", &mut s.maintenance, &mut problems);
         // Values that parse but break the rules (e.g. edited by hand) are
         // not trusted either.
@@ -339,6 +350,7 @@ impl Settings {
                 "default_project_visibility" => set(key, &mut n.default_project_visibility, value),
                 "session_ttl_hours" => set(key, &mut n.session_ttl_hours, value),
                 "max_token_lifetime_days" => set(key, &mut n.max_token_lifetime_days, value),
+                "personal_spaces_enabled" => set(key, &mut n.personal_spaces_enabled, value),
                 "maintenance" => set(key, &mut n.maintenance, value),
                 _ => Err((key.clone(), "is not a known setting".to_owned())),
             };

@@ -8,7 +8,9 @@
 //! off: here for a single resource, and in the SQL function `ticket_role_of`
 //! for queries over many projects.
 
+use serde::Serialize;
 use sqlx::PgPool;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -16,10 +18,22 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
+/// `personal`: a space of one person's pages (see `crate::spaces`), which is a
+/// project only for its pages and the people it is shared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum ProjectKind {
+    Team,
+    Personal,
+}
+
 /// A project the caller may access, with their effective role.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ProjectAccess {
     pub id: Uuid,
+    pub kind: ProjectKind,
+    /// Empty for a personal space, whose key is internal.
     pub key: String,
     pub is_archived: bool,
     pub tickets_enabled: bool,
@@ -62,7 +76,8 @@ pub struct IssueAccess {
 }
 
 /// The project with this key (case-insensitive) or UUID, or `None` if the
-/// user cannot see it. Says nothing about its areas.
+/// user cannot see it. Says nothing about its areas. A personal space is found
+/// by its UUID only; for all but pages and sharing use [`project`].
 pub async fn find_project(
     db: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
@@ -72,7 +87,8 @@ pub async fn find_project(
         ($where:literal) => {
             concat!(
                 "SELECT * FROM (
-                     SELECT id, key, is_archived, tickets_enabled, pages_enabled,
+                     SELECT id, kind, CASE kind WHEN 'team' THEN key ELSE '' END AS key,
+                            is_archived, tickets_enabled, pages_enabled,
                             project_role_of($1, id) AS role
                        FROM projects WHERE ",
                 $where,
@@ -89,7 +105,7 @@ pub async fn find_project(
                 .await?
         }
         Err(_) => {
-            sqlx::query_as(select!("key = $2"))
+            sqlx::query_as(select!("key = $2 AND kind = 'team'"))
                 .bind(user_id)
                 .bind(ident.to_ascii_uppercase())
                 .fetch_optional(db)
@@ -99,16 +115,37 @@ pub async fn find_project(
 }
 
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
-/// For the project itself (settings, members, exports); its tickets are
-/// behind [`ticket_project`].
+/// For the project itself (settings, exports); its tickets are behind
+/// [`ticket_project`]. A personal space is none, also for its owner.
 pub async fn project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
+    find(db, user, ident, min, |p| p.kind == ProjectKind::Team).await
+}
+
+/// Same as [`project`], or a personal space: for the people in it.
+pub async fn project_or_space(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+) -> ApiResult<ProjectAccess> {
+    find(db, user, ident, min, |_| true).await
+}
+
+async fn find(
+    db: &PgPool,
+    user: &AuthUser,
+    ident: &str,
+    min: ProjectRole,
+    wanted: impl Fn(&ProjectAccess) -> bool,
+) -> ApiResult<ProjectAccess> {
     let p = find_project(db, user.id, ident)
         .await?
+        .filter(wanted)
         .ok_or_else(|| ApiError::not_found("project"))?;
     p.role.require(min)?;
     Ok(p)

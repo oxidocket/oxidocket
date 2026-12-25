@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! The names of personal spaces: one namespace with usernames, ignoring case.
+//!
+//! The table `space_names` has every name in use or held; the SQL function
+//! `claim_name` (migration 1003) is the one way in, and a trigger on `users`
+//! calls it for usernames, however an account is written. A name that is given
+//! up is held for 90 days for whoever had it, so old links and mentions do not
+//! lead to somebody else.
+//!
+//! What a name check reveals: that a name is taken, never by what. A username,
+//! a space (private or not) and a held name get the same message.
+
+use sqlx::{PgConnection, PgExecutor};
+use uuid::Uuid;
+
+use crate::{
+    crypto::SecretKey,
+    error::{ApiError, ApiResult},
+    users::{self, name::username_index, sealed::Column},
+};
+
+/// The name of a space, sealed for the project's id.
+const NAME: Column = Column {
+    name: "space_names.name",
+};
+
+/// Names that would pass for the instance or its staff, or that mean everybody.
+/// Only spaces are refused them: accounts called `admin` are common.
+const RESERVED: [&str; 38] = [
+    "about",
+    "abuse",
+    "admin",
+    "administrator",
+    "all",
+    "anonymous",
+    "api",
+    "everyone",
+    "help",
+    "here",
+    "home",
+    "info",
+    "instance",
+    "login",
+    "me",
+    "mod",
+    "moderator",
+    "new",
+    "nobody",
+    "null",
+    "official",
+    "oxidocket",
+    "postmaster",
+    "privacy",
+    "public",
+    "root",
+    "security",
+    "service",
+    "settings",
+    "shared",
+    "space",
+    "spaces",
+    "staff",
+    "support",
+    "sysadmin",
+    "system",
+    "undefined",
+    "webmaster",
+];
+
+/// Names a person may have on hold. More would let one person block names for
+/// everybody by renaming a space again and again.
+const MAX_HELD: i64 = 5;
+
+pub fn is_reserved(name: &str) -> bool {
+    RESERVED.contains(&users::name::normalize_username(name).as_str())
+}
+
+/// What is wrong with a name for a space, apart from being taken.
+pub fn errors(name: &str) -> Vec<String> {
+    let mut errors = users::username_errors(name);
+    if is_reserved(name) {
+        errors.push("is reserved; choose another name".to_owned());
+    }
+    errors
+}
+
+/// The name of a space, or its id if that does not open (a damaged row).
+pub fn open_name(key: &SecretKey, space: Uuid, ct: Option<&[u8]>) -> String {
+    match ct.map(|ct| NAME.open(key, space, ct)) {
+        Some(Ok(name)) => name,
+        failed => {
+            let error = failed.and_then(Result::err).map(|e| e.to_string());
+            tracing::warn!(%space, error, "the stored name of a space does not open");
+            space.to_string()
+        }
+    }
+}
+
+/// The names of these spaces.
+pub async fn of<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    spaces: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, String)>> {
+    let rows: Vec<(Uuid, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT project_id, name_ct FROM space_names WHERE project_id = ANY($1)")
+            .bind(spaces)
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, ct)| (id, open_name(key, id, ct.as_deref())))
+        .collect())
+}
+
+/// The space with this name (any case), whoever may see it.
+pub async fn id_by_name<'e>(
+    db: impl PgExecutor<'e>,
+    key: &SecretKey,
+    name: &str,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT project_id FROM space_names WHERE name_bidx = $1 AND project_id IS NOT NULL",
+    )
+    .bind(username_index(key, name).as_slice())
+    .fetch_optional(db)
+    .await
+}
+
+/// Which of these blind indexes a new account cannot have as its username.
+pub async fn unavailable<'e>(
+    db: impl PgExecutor<'e>,
+    indexes: &[Vec<u8>],
+) -> sqlx::Result<Vec<Vec<u8>>> {
+    sqlx::query_scalar(
+        "SELECT name_bidx FROM space_names n WHERE name_bidx = ANY($1) AND NOT name_open_to(n, NULL)",
+    )
+    .bind(indexes)
+    .fetch_all(db)
+    .await
+}
+
+/// Give the space of `owner` a name, and hold the one it had. False if the name
+/// is not for them.
+pub(super) async fn set(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    space: Uuid,
+    owner: Uuid,
+    name: &str,
+) -> ApiResult<bool> {
+    let index = username_index(key, name);
+    let claimed: bool = sqlx::query_scalar("SELECT claim_name($1, $2, $3, $4)")
+        .bind(index.as_slice())
+        .bind(owner)
+        .bind(space)
+        .bind(NAME.seal(key, space, name))
+        .fetch_one(&mut *conn)
+        .await?;
+    if claimed {
+        release(conn, space, owner, Some(&index)).await?;
+    }
+    Ok(claimed)
+}
+
+/// The space gives up its name (all but `keep`), which is held for `owner`.
+async fn release(
+    conn: &mut PgConnection,
+    space: Uuid,
+    owner: Uuid,
+    keep: Option<&[u8]>,
+) -> ApiResult<()> {
+    sqlx::query("SELECT release_space_name($1, $2, $3)")
+        .bind(space)
+        .bind(owner)
+        .bind(keep)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// 409 once a person has more names on hold than they may.
+pub(super) async fn check_held(conn: &mut PgConnection, owner: Uuid) -> ApiResult<()> {
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM space_names
+          WHERE user_id = $1 AND released_at > now() - name_hold()",
+    )
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await?;
+    if held > MAX_HELD {
+        return Err(ApiError::ConflictOf(
+            "too_many_names",
+            format!(
+                "you gave up {MAX_HELD} names in the last 90 days; go back to one of them, or wait"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Forget names whose time on hold is over.
+pub(super) async fn prune<'e>(db: impl PgExecutor<'e>) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM space_names WHERE released_at <= now() - name_hold()")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_names_are_refused_in_any_case() {
+        assert!(RESERVED.is_sorted());
+        for name in ["admin", "Support", "SYSTEM"] {
+            assert_eq!(errors(name), ["is reserved; choose another name"]);
+        }
+        assert_eq!(errors("ada"), Vec::<String>::new());
+        assert_eq!(errors("no spaces").len(), 1);
+    }
+
+    #[test]
+    fn a_name_opens_for_its_space_only() {
+        let key = SecretKey::from_bytes([1; 32]);
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let ct = NAME.seal(&key, a, "Ada");
+        assert_eq!(open_name(&key, a, Some(&ct)), "Ada");
+        assert_eq!(open_name(&key, b, Some(&ct)), b.to_string());
+        assert_eq!(open_name(&key, a, None), a.to_string());
+    }
+}

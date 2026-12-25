@@ -569,3 +569,54 @@ async fn all_tokens_are_revoked_in_the_order_of_ids(pool: PgPool) {
     res.assert_status(204);
     app.db().close().await;
 }
+
+// ------------------------------------------------------------------- spaces
+
+/// A request about a space waits for the project with the people locked and no
+/// name taken: people, projects, names.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_is_locked_between_people_and_names(pool: PgPool) {
+    const PROJECT: &str = "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE";
+    const NAMES: &str = "SELECT 1 FROM space_names WHERE project_id = $1 FOR UPDATE";
+    let app = TestApp::new(own_pool(pool).await);
+    let root = app.admin("root1").await;
+    let ada = app.user("ada").await;
+    let bob = app.user("bob").await;
+    let made = app
+        .post("/api/v1/me/space")
+        .token(&ada)
+        .json(json!({}))
+        .send()
+        .await;
+    made.assert_status(201);
+    let space: Uuid = made.json["id"].as_str().unwrap().parse().unwrap();
+    let rename = app
+        .patch("/api/v1/me/space")
+        .token(&ada)
+        .json(json!({ "name": "lovelace" }));
+    let give = app
+        .post(&format!("/api/v1/admin/spaces/{space}/owner"))
+        .token(&root)
+        .json(json!({ "user_id": bob.id }));
+    for (request, people) in [(rename, false), (give, true)] {
+        if people {
+            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+                .bind(ada.id)
+                .execute(app.db())
+                .await
+                .unwrap();
+        }
+        let mut tx = app.db().begin().await.unwrap();
+        assert!(lock(&mut tx, PROJECT, space).await);
+        let (res, ()) = tokio::join!(request.send(), async {
+            app.someone_waits_for_a_lock().await;
+            assert!(lock(&mut tx, NAMES, space).await, "it took a name first");
+            if people {
+                let mut other = app.db().begin().await.unwrap();
+                assert!(!lock(&mut other, PERSON, bob.id).await, "people come first");
+            }
+            tx.rollback().await.unwrap();
+        });
+        res.assert_status(200);
+    }
+}

@@ -19,7 +19,9 @@ use super::{
 };
 use crate::{
     auth::authz::ProjectRole,
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    spaces,
     work::{
         self,
         access::{ProjectAccess, find_project},
@@ -177,7 +179,12 @@ pub async fn begin(
 
 /// The page a path leads to: by the short id at its end, which still works
 /// after the page was renamed or moved, else by its slugs.
-pub async fn resolve(conn: &mut PgConnection, user: Uuid, path: &str) -> ApiResult<PageAccess> {
+pub async fn resolve(
+    conn: &mut PgConnection,
+    secret: &SecretKey,
+    user: Uuid,
+    path: &str,
+) -> ApiResult<PageAccess> {
     let (base, mut slugs) = match paths::parse(path).ok_or_else(not_found)? {
         Link::Permanent(id) => return page(conn, user, &id, ProjectRole::Viewer).await,
         Link::In { base, slugs } => (base, slugs),
@@ -190,7 +197,7 @@ pub async fn resolve(conn: &mut PgConnection, user: Uuid, path: &str) -> ApiResu
             found => return found,
         }
     }
-    let Some(project) = base_project(conn, user, &base).await? else {
+    let Some(project) = base_project(conn, secret, user, &base).await? else {
         return Err(not_found());
     };
     ensure_pages(&project)?;
@@ -216,12 +223,15 @@ pub async fn resolve(conn: &mut PgConnection, user: Uuid, path: &str) -> ApiResu
 /// What the pages under a base belong to, if the user can see it.
 async fn base_project(
     conn: &mut PgConnection,
+    secret: &SecretKey,
     user: Uuid,
     base: &Base,
 ) -> ApiResult<Option<ProjectAccess>> {
     match base {
         Base::Project(key) => find_project(conn, user, key).await,
-        // Personal spaces do not exist yet: like one the user cannot see.
-        Base::Space(_) => Ok(None),
+        Base::Space(name) => match spaces::id_by_name(&mut *conn, secret, name).await? {
+            Some(id) => find_project(conn, user, &id.to_string()).await,
+            None => Ok(None),
+        },
     }
 }

@@ -672,7 +672,8 @@ pub fn canonical_email(email: &str) -> String {
 pub fn map_unique_violation(err: sqlx::Error) -> ApiError {
     if let sqlx::Error::Database(db) = &err {
         match db.constraint() {
-            Some("users_username_bidx_key" | "users_username_key") => {
+            // The second: a personal space has the name, or it is held.
+            Some("users_username_bidx_key" | "space_names_taken") => {
                 return ApiError::invalid("username", "is already taken");
             }
             Some("users_email_bidx_key") => {

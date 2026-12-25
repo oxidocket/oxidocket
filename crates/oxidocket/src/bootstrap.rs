@@ -144,6 +144,7 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         crate::invitations::prune(&mut *savepoint).await?;
                         crate::token_warnings::prune(&mut *savepoint).await?;
                         crate::pages::trash::prune(&mut *savepoint).await?;
+                        crate::spaces::prune(&mut *savepoint).await?;
                         savepoint.commit().await
                     };
                     if let Err(e) = pruned.await {

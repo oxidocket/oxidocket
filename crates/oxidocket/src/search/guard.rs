@@ -37,6 +37,10 @@
 //! one, but does not by itself make a caller restricted: its content is out
 //! of the way, not secret from the people who can see the project.
 //!
+//! Personal spaces are not projects to a search of tickets: they have none, so
+//! they are neither found nor counted, and a private one makes nobody
+//! restricted. A search of pages must count them.
+//!
 //! What remains observable is the number of issues in hidden projects
 //! (rows are still visited and discarded by project), not their content.
 
@@ -244,7 +248,7 @@ pub async fn scope(conn: &mut PgConnection, user: Uuid) -> ApiResult<Scope> {
         "SELECT COALESCE(array_agg(p.id) FILTER (WHERE ticket_role_of($1, p.id) IS NOT NULL), '{}'),
                 COALESCE(array_agg(p.id) FILTER (WHERE project_role_of($1, p.id) IS NOT NULL), '{}'),
                 count(*)
-           FROM projects p",
+           FROM projects p WHERE p.kind = 'team'",
     )
     .bind(user)
     .fetch_one(&mut *conn)

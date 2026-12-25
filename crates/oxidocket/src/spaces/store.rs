@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Read, create, change and share spaces.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{Writer, ensure_on, names};
+use crate::{
+    audit::Actor,
+    auth::authz::ProjectRole,
+    crypto::SecretKey,
+    error::{ApiError, ApiResult},
+    user_ref_columns,
+    users::{self, UserRef},
+    work::{self, projects::Visibility},
+};
+
+/// The name of every space as a project. People see the name in `space_names`.
+const PROJECT_NAME: &str = "Personal space";
+
+/// Why nobody can change a space at the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnly {
+    /// Personal spaces are switched off: only its owner can still read it.
+    SwitchedOff,
+    /// Its owner is deactivated or deleted.
+    NoOwner,
+}
+
+/// A personal space. Its pages are at `/projects/{id}/pages`, the people it is
+/// shared with at `/projects/{id}/members`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Space {
+    pub id: Uuid,
+    /// As in `/u/<name>`.
+    pub name: String,
+    /// `null` once the account is deleted.
+    pub owner: Option<UserRef>,
+    /// `private`: its owner and the people it is shared with. `internal`:
+    /// everyone who is signed on can read it as well.
+    pub visibility: Visibility,
+    /// The caller's role; the owner is the only `admin`.
+    pub my_role: Option<ProjectRole>,
+    /// Shared with the caller by name, not only with everyone.
+    pub shared_with_me: bool,
+    /// Set while nobody can change it.
+    pub read_only: Option<ReadOnly>,
+    /// The caller is an administrator who can read it until then.
+    pub access_expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Row {
+    id: Uuid,
+    name_ct: Option<Vec<u8>>,
+    visibility: Visibility,
+    owner_id: Option<Uuid>,
+    owner_username_ct: Option<Vec<u8>>,
+    owner_display_name_ct: Option<Vec<u8>>,
+    owner_avatar_url_ct: Option<Vec<u8>>,
+    pub(super) owner_is_active: bool,
+    my_role: Option<ProjectRole>,
+    shared_with_me: bool,
+    spaces_on: bool,
+    access_expires_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl Row {
+    pub(super) fn open(self, key: &SecretKey) -> Space {
+        Space {
+            name: names::open_name(key, self.id, self.name_ct.as_deref()),
+            id: self.id,
+            owner: users::user_ref(
+                key,
+                self.owner_id,
+                self.owner_username_ct,
+                self.owner_display_name_ct,
+                self.owner_avatar_url_ct,
+            ),
+            visibility: self.visibility,
+            my_role: self.my_role,
+            shared_with_me: self.shared_with_me,
+            read_only: if !self.spaces_on {
+                Some(ReadOnly::SwitchedOff)
+            } else if self.owner_is_active {
+                None
+            } else {
+                Some(ReadOnly::NoOwner)
+            },
+            access_expires_at: self.access_expires_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Spaces as the user `$1` (perhaps nobody) sees them, whether or not they may.
+macro_rules! select {
+    ($where:literal) => {
+        concat!(
+            "SELECT p.id, n.name_ct, p.visibility, ",
+            user_ref_columns!("o", "owner"),
+            ", COALESCE(o.is_active, false) AS owner_is_active,
+                    project_role_of($1, p.id) AS my_role,
+                    EXISTS (SELECT 1 FROM project_members m
+                             WHERE m.project_id = p.id AND m.user_id = $1) AS shared_with_me,
+                    personal_spaces_on() AS spaces_on,
+                    (SELECT max(a.expires_at) FROM space_access a JOIN users me ON me.id = a.user_id
+                      WHERE a.project_id = p.id AND a.user_id = $1 AND me.is_admin
+                        AND a.expires_at > statement_timestamp()) AS access_expires_at,
+                    p.created_at, p.updated_at
+               FROM projects p
+          LEFT JOIN space_names n ON n.project_id = p.id
+          LEFT JOIN users o ON o.id = p.owner_id
+              WHERE p.kind = 'personal' AND ",
+            $where
+        )
+    };
+}
+pub(super) use select;
+
+pub fn not_found() -> ApiError {
+    ApiError::not_found("space")
+}
+
+/// A space the user can open.
+pub async fn get(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    user: Uuid,
+    id: Uuid,
+) -> ApiResult<Space> {
+    let row: Option<Row> = sqlx::query_as(select!("p.id = $2"))
+        .bind(user)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    row.filter(|r| r.my_role.is_some())
+        .map(|r| r.open(key))
+        .ok_or_else(not_found)
+}
+
+async fn own_id(conn: &mut PgConnection, user: Uuid) -> ApiResult<Uuid> {
+    sqlx::query_scalar("SELECT id FROM projects WHERE owner_id = $1")
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFoundOf("no_space", "you do not have a personal space yet".into())
+        })
+}
+
+/// The user's own space, or 404 `no_space`.
+pub async fn own(conn: &mut PgConnection, key: &SecretKey, user: Uuid) -> ApiResult<Space> {
+    let id = own_id(conn, user).await?;
+    get(conn, key, user, id).await
+}
+
+/// Which spaces of others to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedWith {
+    /// Every one the caller can open.
+    #[default]
+    Any,
+    /// Those shared with the caller by name.
+    Me,
+}
+
+/// The spaces of others that the user can open.
+pub async fn shared(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    user: Uuid,
+    with: SharedWith,
+) -> ApiResult<Vec<Space>> {
+    let rows: Vec<Row> = sqlx::query_as(select!(
+        "p.id IN (SELECT spaces_seen_by($1)) AND p.owner_id IS DISTINCT FROM $1"
+    ))
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| with == SharedWith::Any || r.shared_with_me)
+        .map(|r| r.open(key))
+        .collect())
+}
+
+/// What spaces are listed and searched by. Names are sealed, so lists are
+/// opened, filtered and ordered here: there is at most one space per person.
+pub trait Named {
+    fn id(&self) -> Uuid;
+    fn name(&self) -> &str;
+    fn owner(&self) -> Option<&UserRef>;
+}
+
+impl Named for Space {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn owner(&self) -> Option<&UserRef> {
+        self.owner.as_ref()
+    }
+}
+
+/// The place of an item in a list: its name in lower case, and its id.
+pub type Cursor = (String, Uuid);
+
+pub fn cursor(item: &impl Named) -> Cursor {
+    (item.name().to_lowercase(), item.id())
+}
+
+/// Those whose name or owner contains `q`, by name, after a cursor, at most
+/// `limit + 1`.
+pub fn page<T: Named>(
+    mut items: Vec<T>,
+    q: Option<&str>,
+    after: Option<&Cursor>,
+    limit: u32,
+) -> Vec<T> {
+    let q = q.unwrap_or_default().trim().to_lowercase();
+    items.retain(|i| {
+        let has = |text: &str| text.to_lowercase().contains(&q);
+        (has(i.name())
+            || i.owner()
+                .is_some_and(|o| has(&o.username) || has(&o.display_name)))
+            && after.is_none_or(|after| cursor(i) > *after)
+    });
+    items.sort_by_cached_key(|i| cursor(i));
+    items.truncate(limit as usize + 1);
+    items
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSpace {
+    /// 2-64 letters, digits, `.`, `_` and `-`; unique among spaces and
+    /// usernames. Default: your username.
+    pub name: Option<String>,
+    /// Default: `private`.
+    pub visibility: Option<Visibility>,
+}
+
+fn check_name(name: &str) -> ApiResult<()> {
+    let errors = names::errors(name);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::Validation([("name".to_owned(), errors)].into()))
+    }
+}
+
+fn name_taken() -> ApiError {
+    ApiError::invalid("name", "is already taken")
+}
+
+/// Create the user's space.
+pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<Space> {
+    ensure_on(w.conn).await?;
+    let name = match new.name {
+        Some(name) => name.trim().to_owned(),
+        None => users::get(&mut *w.conn, w.secret, user).await?.username,
+    };
+    check_name(&name)?;
+    let id = Uuid::now_v7();
+    let visibility = new.visibility.unwrap_or(Visibility::Private);
+    let inserted = sqlx::query(
+        "INSERT INTO projects (id, kind, key, name, owner_id, created_by, visibility,
+                               tickets_enabled, pages_enabled)
+         VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true)
+         ON CONFLICT (owner_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(format!("~{}", Uuid::new_v4().simple()))
+    .bind(PROJECT_NAME)
+    .bind(user)
+    .bind(visibility)
+    .execute(&mut *w.conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Err(ApiError::ConflictOf(
+            "space_exists",
+            "you already have a personal space".into(),
+        ));
+    }
+    if !names::set(w.conn, w.secret, id, user, &name).await? {
+        return Err(name_taken());
+    }
+    let data = json!({ "visibility": visibility });
+    w.audit(Actor::User(user), "space.create", id, data).await?;
+    w.tell(user, id).await?;
+    get(w.conn, w.secret, user, id).await
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpacePatch {
+    /// The old name is held for you for 90 days.
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::body::non_null")]
+    pub visibility: Option<Visibility>,
+}
+
+/// Change the user's space.
+pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiResult<Space> {
+    let id = own_id(w.conn, user).await?;
+    ensure_on(w.conn).await?;
+    work::lock_project(w.conn, id).await?;
+    // Still theirs, now that nobody else changes it?
+    let before = own(w.conn, w.secret, user).await?;
+    let mut changes = Map::new();
+    if let Some(name) = patch.name.as_deref().map(str::trim)
+        && name != before.name
+    {
+        check_name(name)?;
+        if !names::set(w.conn, w.secret, id, user, name).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
+        // The log says that it changed, not from what to what.
+        changes.insert("name".into(), json!("changed"));
+    }
+    if let Some(visibility) = patch.visibility
+        && visibility != before.visibility
+    {
+        let change = json!({ "before": before.visibility, "after": visibility });
+        changes.insert("visibility".into(), change);
+    }
+    if changes.is_empty() {
+        return Ok(before);
+    }
+    sqlx::query(
+        "UPDATE projects SET visibility = COALESCE($2, visibility), updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(patch.visibility)
+    .execute(&mut *w.conn)
+    .await?;
+    let fields: Vec<&str> = changes.keys().map(String::as_str).collect();
+    w.announce(id, &fields).await?;
+    w.tell(user, id).await?;
+    let data = json!({ "changes": Value::Object(changes) });
+    w.audit(Actor::User(user), "space.update", id, data).await?;
+    get(w.conn, w.secret, user, id).await
+}
+
+/// Before the people of a space change, by its owner or by someone who leaves:
+/// takes its lock and checks what differs from a project. `role` is what
+/// `person` is to become, `None` when they are removed.
+pub async fn share(
+    w: &mut Writer<'_>,
+    id: Uuid,
+    actor: Uuid,
+    person: Uuid,
+    role: Option<ProjectRole>,
+) -> ApiResult<()> {
+    work::lock_project(w.conn, id).await?;
+    let space = get(w.conn, w.secret, actor, id).await?;
+    let min = if role.is_none() && person == actor {
+        ProjectRole::Viewer
+    } else {
+        ProjectRole::Admin
+    };
+    space.my_role.ok_or_else(not_found)?.require(min)?;
+    if role.is_some() {
+        if role == Some(ProjectRole::Admin) {
+            return Err(ApiError::invalid(
+                "role",
+                "only the owner manages a personal space; choose member or viewer",
+            ));
+        }
+        if space.owner.is_some_and(|o| o.id == person) {
+            return Err(ApiError::invalid("user_id", "owns this space"));
+        }
+        // An administrator who got in on their own now has the role they are
+        // given, not that of a visitor.
+        super::admin::end_access(w.conn, id, Some(person)).await?;
+    }
+    w.tell(person, id).await
+}

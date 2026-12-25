@@ -166,7 +166,8 @@ struct MentionQuery {
     limit: Option<u32>,
 }
 
-/// People who can be `@mentioned` in a project: those who can see it.
+/// People who can be `@mentioned` in a project or a personal space: those who
+/// can see it.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
     params(("key" = String, Path, description = "Project key or id"), MentionQuery),
@@ -178,7 +179,7 @@ async fn mentionable(
     Path(key): Path<String>,
     QueryParams(q): QueryParams<MentionQuery>,
 ) -> ApiResult<Json<Vec<UserRef>>> {
-    let p = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let usernames: Option<Vec<String>> = q.usernames.as_deref().map(|u| {
         u.split(',')
             .map(str::trim)

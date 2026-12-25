@@ -728,6 +728,7 @@ fn only_the_known_free_text_columns_are_exempt_from_the_scan() {
         "saved_filters.description",
         "saved_filters.name",
         "saved_filters.oql",
+        "space_access.reason",
         "sprints.goal",
     ]
     .into_iter()
