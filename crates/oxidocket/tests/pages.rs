@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use oxidocket::pages::{MAX_DEPTH, trash};
+use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -1348,7 +1348,16 @@ async fn old_trash_is_purged(pool: PgPool) {
     };
     age(&old, 31).await;
     age(&recent, 29).await;
-    // Not while the project is archived.
+    // Not while the project is archived, or its pages are off.
+    for on in [false, true] {
+        let body = json!({ "pages_enabled": on });
+        send(&app, &t.admin, Method::PATCH, "/projects/SEC", body)
+            .await
+            .assert_status(200);
+        if !on {
+            assert!(!queue().await);
+        }
+    }
     archive(&app, &t.admin, true).await;
     assert!(!queue().await);
     archive(&app, &t.admin, false).await;
@@ -1549,4 +1558,75 @@ async fn the_log_and_the_address_search_name_pages_by_id(pool: PgPool) {
     let short = text(&p, "short_id");
     let gone = format!("permanently deleted the page “{short}” from SEC");
     assert!(log.text().contains(&gone), "{}", log.text());
+}
+
+/// A page that left for another project while a request waited: the request
+/// starts over with the lock of the project the page is in now.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_write_follows_the_page_to_its_new_project(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "SEC").await;
+    let own = create_project(&app, &t.member, "OWN").await;
+    let p = page(&app, &t.member, "SEC", "p", None).await;
+    let lock = async |project: &str| {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR NO KEY UPDATE")
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+    let (mut old, new) = (lock(t.id()).await, lock(id(&own)).await);
+    let edit = patch(&app, &t.member, &p, json!({ "version": 1, "body": "x" }));
+    let ((), res) = tokio::join!(
+        async {
+            app.waiting_for_a_lock(1).await;
+            sqlx::query("UPDATE pages SET project_id = $1::uuid")
+                .bind(id(&own))
+                .execute(&mut *old)
+                .await
+                .unwrap();
+            old.commit().await.unwrap();
+            // Free to go, but for the other project.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            app.waiting_for_a_lock(1).await;
+            new.commit().await.unwrap();
+        },
+        edit
+    );
+    res.assert_status(200);
+    assert_eq!(res.json["project"]["key"], "OWN");
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_project_has_a_greatest_number_of_pages(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    create_project(&app, &t.member, "OWN").await;
+    let own = page(&app, &t.member, "OWN", "own", None).await;
+    page(&app, &t.member, "OWN", "below", Some(&own)).await;
+    // Short ids from the digits 2 to 9.
+    sqlx::query(
+        "INSERT INTO pages (id, short_id, project_id, title, slug, body, rank)
+         SELECT gen_random_uuid(), translate(lpad(to_oct(n), 8, '0'), '01234567', '23456789'),
+                $1::uuid, 'n', 'n' || n, '', lpad(n::text, 12, '0')
+           FROM generate_series(1, $2) n",
+    )
+    .bind(t.id())
+    .bind(i32::try_from(MAX_PAGES).unwrap() - 1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let to = json!({ "project": "SEC", "parent_id": null });
+    move_to(&app, &t.member, &own, to).await.assert_status(409);
+    page(&app, &t.member, "SEC", "the last one", None).await;
+    post(
+        &app,
+        &t.member,
+        "/projects/SEC/pages",
+        json!({ "title": "n" }),
+    )
+    .await
+    .assert_status(409);
 }
