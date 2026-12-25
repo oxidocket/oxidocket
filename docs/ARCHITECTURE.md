@@ -148,7 +148,8 @@ docs/                    this file, API and admin guides
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
 - Inside projects the order is: the project rows by id (`work::lock_project`),
-  then their content, then `pi_values`. Every write to a page holds its
+  then their content, then the counters kept by triggers (`page_text_usage`),
+  then `pi_values`. Every write to a page holds its
   project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
 - Each team owns a migration number range and creates files named

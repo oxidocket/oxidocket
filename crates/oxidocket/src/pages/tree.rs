@@ -4,6 +4,8 @@
 //! and subtrees. Everything here runs under the project's lock when it is
 //! part of a write (see [`super::access::begin`]).
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -95,13 +97,15 @@ async fn announce_ranks(
         return Ok(());
     }
     let ids: Vec<Uuid> = changes.iter().map(|(id, _)| *id).collect();
-    let live: Vec<Uuid> = sqlx::query_scalar(
+    let live: HashSet<Uuid> = sqlx::query_scalar(
         "SELECT id FROM pages WHERE id = ANY($1) AND id <> $2 AND deleted_at IS NULL",
     )
     .bind(&ids)
     .bind(moved)
     .fetch_all(&mut *w.conn)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
     let ranks: Vec<Value> = changes
         .iter()
         .filter(|(id, _)| live.contains(id))
