@@ -2018,3 +2018,71 @@ async fn a_stream_follows_a_page_to_its_new_project(pool: PgPool) {
         assert_eq!(stream.next().await.0, "revoked", "{what}");
     }
 }
+
+/// Page writes change the usage of their project several times, and a project
+/// edit locks the project against all of them: neither may wait for the other
+/// in a circle.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn page_writes_and_project_edits_do_not_deadlock(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "AAA").await;
+    create_project(&app, &t.admin, "BBB").await;
+    let mut a = page(&app, &t.admin, "AAA", "a", None).await;
+    let b = page(&app, &t.admin, "AAA", "b", None).await;
+    for n in 0..15 {
+        let there = if n % 2 == 0 { "BBB" } else { "AAA" };
+        let gone = page(&app, &t.admin, there, "gone", None).await;
+        delete(&app, &t.admin, &gone).await.assert_status(204);
+        let edit = async |key: &str| {
+            let body = json!({ "name": format!("{key} {n}") });
+            send(
+                &app,
+                &t.admin,
+                Method::PATCH,
+                &format!("/projects/{key}"),
+                body,
+            )
+            .await
+        };
+        let text = json!({ "version": n + 1, "body": "x".repeat(n * 100 + 1) });
+        let to = json!({ "project": there, "parent_id": null });
+        let new = json!({ "title": "new", "body": "text" });
+        let (moved, saved, made, purged, one, two) = tokio::join!(
+            move_to(&app, &t.admin, &a, to),
+            patch(&app, &t.admin, &b, text),
+            post(&app, &t.admin, "/projects/AAA/pages", new),
+            delete_forever(&app, &t.admin, &gone),
+            edit("AAA"),
+            edit("BBB"),
+        );
+        for res in [&moved, &saved, &made, &purged, &one, &two] {
+            assert!(res.status.is_success(), "{}: {}", res.status, res.text());
+        }
+        a = moved.json.clone();
+    }
+    assert_sound(&pool).await;
+}
+
+/// Deleting a user changes pages without the locks of their projects. It must
+/// not wait for the usage, which someone who holds such a lock may have.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn changes_without_text_leave_the_usage_alone(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "SEC").await;
+    page(&app, &t.member, "SEC", "p", None).await;
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE page_text_usage SET bytes = bytes")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let changed = sqlx::query("UPDATE pages SET created_by = NULL, updated_by = NULL")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}

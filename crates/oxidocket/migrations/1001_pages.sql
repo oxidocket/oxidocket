@@ -55,6 +55,13 @@ CREATE TABLE page_versions (
 -- The space the page texts of each project take, versions and trash included.
 -- Kept by triggers, so it is right whatever adds, moves or removes pages. They
 -- run once per statement: a large tree is one change of a project's row.
+--
+-- Whoever changes a page's text, or adds, moves or deletes pages, holds the
+-- lock of the project row (of both, for a move), so a row here is only ever
+-- locked after it. That also covers the foreign key, which PostgreSQL checks
+-- again when a row changes twice in a transaction. Changes without that lock
+-- (a user is deleted, and no longer the author) add up to 0 and must not touch
+-- this table.
 CREATE TABLE page_text_usage (
     project_id uuid PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
     bytes      bigint NOT NULL
