@@ -6,6 +6,7 @@
   // (boards can embed it too). Stays live over SSE: changes by others flash
   // the fields they touched and are announced to screen readers.
   import Button from '../../components/Button.svelte';
+  import ConflictNote from '../../components/ConflictNote.svelte';
   import Dialog from '../../components/Dialog.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
   import TicketsOff from '../../routes/projects/TicketsOff.svelte';
@@ -496,18 +497,9 @@ function keepMine() {
         <section class="desc" class:flash={flashed.has('description')} aria-label="Description">
           {#if editingDesc}
             {#if conflict}
-              <div class="conflict" role="alert">
-                <Icon name="alert" size={16} />
-                <span>{#if conflict.by}<strong>{conflict.by}</strong> changed this while you were editing.{:else}This changed elsewhere while you were editing.{/if}</span>
-                <Button size="sm" variant="ghost" onclick={() => (showTheirs = !showTheirs)}>{showTheirs ? 'Hide theirs' : 'View theirs'}</Button>
-                <Button size="sm" onclick={keepMine}>Keep mine</Button>
-              </div>
-              {#if showTheirs}
-                <div class="theirs">
-                  <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
-                  <Button size="sm" variant="ghost" onclick={takeTheirs}>Use theirs and discard mine</Button>
-                </div>
-              {/if}
+              <ConflictNote by={conflict.by} bind:open={showTheirs} onkeep={keepMine} ontake={takeTheirs}>
+                <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
+              </ConflictNote>
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
@@ -761,33 +753,6 @@ function keepMine() {
   .add-desc:hover {
     border-color: var(--control-border);
     color: var(--text);
-  }
-  .conflict {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    margin-bottom: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--warn-soft);
-    color: var(--text);
-  }
-  .conflict :global(.icon) {
-    color: var(--warn);
-  }
-  .conflict span {
-    flex: 1;
-    min-width: 200px;
-  }
-  .theirs {
-    display: grid;
-    gap: var(--space-2);
-    justify-items: start;
-    margin-bottom: var(--space-3);
-    padding: var(--space-3);
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-md);
   }
   .kept-draft {
     margin-top: var(--space-3);
