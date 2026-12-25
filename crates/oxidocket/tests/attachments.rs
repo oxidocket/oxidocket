@@ -342,6 +342,16 @@ async fn conditional_partial_and_head_requests(pool: PgPool) {
             Some((end - start).to_string().as_str())
         );
     }
+    for (version, expected) in [(etag.as_str(), 206), ("\"other\"", 200)] {
+        let res = app
+            .get(&url)
+            .token(&t.member)
+            .header("range", "bytes=0-3")
+            .header("if-range", version)
+            .send()
+            .await;
+        res.assert_status(expected);
+    }
     let res = get(&t.member, "range", "bytes=99999999-").await;
     res.assert_status(416);
     assert_eq!(
