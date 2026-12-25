@@ -10,6 +10,7 @@ export const nav = $state({
   /** @type {Record<string, string|undefined>} */ params: {},
   /** @type {Record<string, string>} */ query: {},
   /** @type {any} */ route: null,
+  /** Only the address changed, not the screen (`correctAddress`). */ corrected: false,
 });
 
 /** Per-page details a screen learns after loading (e.g. a project name for the tab title). */
@@ -17,7 +18,7 @@ export const page = $state({ title: '', /** the project a screen belongs to, by 
 
 const router = createRouter(routes, {
   onChange: (loc) => {
-    if (loc.path !== nav.path) Object.assign(page, { title: '', project: '', missing: false });
+    if (loc.path !== nav.path && !loc.corrected) Object.assign(page, { title: '', project: '', missing: false });
     Object.assign(nav, loc);
   },
   guard: (href) => leaveGuard?.(href) ?? true,
@@ -25,6 +26,8 @@ const router = createRouter(routes, {
 
 /** @param {string} href @param {{ replace?: boolean, scroll?: boolean }} [opts] */
 export const navigate = (href, opts) => router.navigate(href, opts);
+/** The path of what is shown changed: only the address bar follows. @param {string} path */
+export const correctAddress = (path) => router.correct(path);
 export const startRouter = () => router.start();
 
 let leaveGuard = null;

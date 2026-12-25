@@ -7,12 +7,15 @@
 /**
  * @typedef {{ path: string, name: string, [k: string]: any }} RouteDef
  * @typedef {{ route: RouteDef, params: Record<string, string|undefined> }} Match
- * @typedef {Match & { path: string, query: Record<string,string>, href: string }} Location
+ * @typedef {Match & { path: string, query: Record<string,string>, href: string, corrected: boolean }} Location
  */
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Compile `/a/:b/:c?` into a regex with named keys. `*` matches anything. */
+/**
+ * Compile `/a/:b/:c?` into a regex with named keys. `*` matches anything, and a
+ * last segment `*rest` the rest of the path, however deep, or nothing.
+ */
 export function compile(pattern) {
   if (pattern === '*') return { regex: /^.*$/, keys: [] };
   const keys = [];
@@ -20,10 +23,11 @@ export function compile(pattern) {
     .split('/')
     .filter(Boolean)
     .map((seg) => {
-      const m = /^:(\w+)(\?)?$/.exec(seg);
+      const m = /^([:*])(\w+)(\?)?$/.exec(seg);
       if (!m) return '/' + escape(seg);
-      keys.push(m[1]);
-      return m[2] ? '(?:/([^/]+))?' : '/([^/]+)';
+      keys.push(m[2]);
+      if (m[1] === '*') return '(?:/(.+?))?';
+      return m[3] ? '(?:/([^/]+))?' : '/([^/]+)';
     })
     .join('');
   return { regex: new RegExp(`^${body}/?$`), keys };
@@ -90,8 +94,8 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
     return { ...m, path: pathname, query: parseQuery(search), href: pathname + search + hash };
   };
   let shown = null;
-  const emit = () => {
-    const loc = resolve();
+  const emit = (corrected = false) => {
+    const loc = { ...resolve(), corrected };
     shown = loc.href;
     onChange(loc);
   };
@@ -106,6 +110,18 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
       if (!url.hash && scroll) win.scrollTo?.(0, 0);
     }
     emit();
+  }
+
+  /**
+   * What is shown has another path by now (a page was renamed): put it in the
+   * address bar. Nobody goes anywhere, so there is no history entry, no
+   * scrolling and no question about unsaved edits; query and fragment stay.
+   */
+  function correct(path) {
+    const { pathname, search, hash } = win.location;
+    if (path === pathname) return;
+    win.history.replaceState(null, '', path + search + hash);
+    emit(true);
   }
 
   /** `navigate`, unless the guard keeps the user where they are. */
@@ -132,6 +148,7 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
 
   return {
     navigate: go,
+    correct,
     resolve,
     start() {
       win.addEventListener('popstate', onPop);
