@@ -18,11 +18,35 @@ import { gfmAutolinkLiteral } from 'micromark-extension-gfm-autolink-literal';
 import { gfmStrikethrough } from 'micromark-extension-gfm-strikethrough';
 import { gfmTable } from 'micromark-extension-gfm-table';
 import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item';
+import { defaultHandlers } from 'mdast-util-to-markdown';
 import { visit } from 'unist-util-visit';
 import { looksLikeBlock, parseAroundBlocks, writeBlock } from '../lib/layoutBlocks.js';
 
 /** URLs and addresses as people type them: written as they are, never escaped. */
 export const BARE_LINK = /(?:https?:\/\/|www\.)[^\s<]+|[\p{L}\p{N}\p{M}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/giu;
+
+const WHOLE_LINK = new RegExp(`^(?:${BARE_LINK.source})$`, 'iu');
+
+/**
+ * A link whose text is its address, as people type it. Never `<…>`: the server
+ * finds email addresses in plain text.
+ */
+function writeLink(node, parent, state, info) {
+  const text = node.children.length === 1 && node.children[0].type === 'text' ? node.children[0].value : '';
+  const alone = !/[\p{L}\p{N}_/@.-]$/u.test(info.before) && /^(?:$|[\s.,;:!?)])/.test(info.after);
+  if (alone && !node.title && WHOLE_LINK.test(text) && [text, `mailto:${text}`].includes(node.url)) return text;
+  const { resourceLink } = state.options;
+  state.options.resourceLink = true;
+  try {
+    return defaultHandlers.link(node, parent, state, info);
+  } finally {
+    state.options.resourceLink = resourceLink;
+  }
+}
+writeLink.peek = () => '[';
+
+/** Spaces at the edges of a line mean nothing in Markdown; the serializer would keep them as `&#x20;`. */
+const trimEdges = (text) => text.replace(/[ \t]*(?<!\\)&#x(?:20|9);$/gm, '').replace(/^&#x(?:20|9);[ \t]*/gm, '');
 
 const FLOW = new Set(['root', 'blockquote', 'listItem']);
 
@@ -183,7 +207,9 @@ function toMarkdownExtension(reader) {
       {
         ...taskItems,
         handlers: {
-          paragraph: (node, parent, state, info) => escapeFences(taskItems.handlers.paragraph(node, parent, state, info), depth > 0),
+          paragraph: (node, parent, state, info) => escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0),
+          heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
+          link: writeLink,
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
           layoutFigure: (node, _, state, info) =>
             inside(() => {

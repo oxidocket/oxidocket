@@ -237,7 +237,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     },
     /** Link the selection, or the link at the caret; an empty address removes the link. */
     setLink(href) {
-      engine.run(href ? setLinkCommand : removeLinkCommand, { href });
+      engine.run(href ? setLinkCommand : removeLinkCommand, { href, text: href.replace(/^mailto:/, '') });
       view.focus();
     },
     /** The text before the caret in its paragraph, or null where nobody can be mentioned. */

@@ -13,6 +13,9 @@ vi.mock(import('../lib/api.js'), async (original) => {
   return { ...actual, api: { ...actual.api, get: vi.fn(async () => [{ id: '1', username: 'grace', display_name: 'Grace' }]) } };
 });
 
+const paused = vi.hoisted(() => ({ on: false }));
+vi.mock(import('../state/instance.svelte.js'), async (original) => ({ ...(await original()), writesPaused: () => paused.on }));
+
 let mounted;
 beforeEach(() => {
   fakeLayout();
@@ -156,6 +159,32 @@ describe('RichEditor', () => {
     press(text, 'Enter');
     at.app.flush();
     expect(at.value).toMatch(/^hi @grace/);
+  });
+
+  it('saves nothing while writes are paused, and keeps the text', async () => {
+    paused.on = true;
+    try {
+      const onsave = vi.fn();
+      const at = show('One', { onsave });
+      const text = await ready();
+      at.app.focus();
+      at.app.insertText('!');
+      press(text, 'Enter', { ctrlKey: true });
+      expect(onsave).not.toHaveBeenCalled();
+      expect(at.value).toBe('One!');
+      expect([...document.querySelectorAll('.actions button')].at(-1).disabled).toBe(true);
+    } finally {
+      paused.on = false;
+    }
+  });
+
+  it('keeps keys from the page while it loads', () => {
+    show('Hello', { autofocus: true });
+    const heard = vi.fn();
+    window.addEventListener('keydown', heard);
+    press(document.querySelector('[aria-busy]'), 'c');
+    window.removeEventListener('keydown', heard);
+    expect(heard).not.toHaveBeenCalled();
   });
 
   it('names its error', async () => {

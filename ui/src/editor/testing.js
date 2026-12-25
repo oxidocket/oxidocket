@@ -7,6 +7,7 @@ export function fakeLayout() {
     unobserve() {}
     disconnect() {}
   };
+  globalThis.ClipboardEvent ??= class extends Event {};
   for (const type of [Range, Element]) {
     type.prototype.getClientRects = () => [new DOMRect(0, 0, 0, 0)];
     type.prototype.getBoundingClientRect ??= () => new DOMRect(0, 0, 0, 0);

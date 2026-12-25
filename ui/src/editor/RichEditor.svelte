@@ -279,7 +279,9 @@
     if (onkey(e)) return;
     const text = typedText(e);
     if (text === null) return;
+    // Not for the page's shortcuts either.
     e.preventDefault();
+    e.stopPropagation();
     typedAhead += text;
   }
 

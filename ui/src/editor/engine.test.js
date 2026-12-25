@@ -100,6 +100,44 @@ describe('what is typed', () => {
     type(rich, typed);
     expect(rich.getMarkdown().trim()).toBe(text);
   });
+  it('writes no character codes for spaces at the edges of a line', async () => {
+    const { rich } = await mount('');
+    type(rich, 'word ');
+    expect(rich.getMarkdown()).not.toContain('&#');
+    rich.insertText('\n lead');
+    expect(rich.getMarkdown()).not.toContain('&#');
+    type(rich, ' ');
+    rich.view.dispatch(rich.view.state.tr.replaceSelectionWith(rich.view.state.schema.nodes.hardbreak.create({ isInline: true })));
+    type(rich, ' x');
+    expect(rich.getMarkdown()).not.toContain('&#');
+    type(rich, ' **b** ');
+    expect(rich.getMarkdown()).not.toContain('&#');
+    rich.run('bold');
+    rich.insertText('strong ');
+    rich.run('bold');
+    rich.insertText('plain');
+    expect(rich.getMarkdown()).not.toContain('&#');
+    expect(rich.getMarkdown()).toContain('**strong** plain');
+    const head = await mount('');
+    type(head.rich, '# Head ');
+    expect(head.rich.getMarkdown().trim()).toBe('# Head');
+  });
+  it('writes an address that links to itself as people type it', async () => {
+    const pasted = await mount('');
+    pasted.rich.view.pasteHTML('<p><a href="mailto:ada@example.com">ada@example.com</a> <a href="https://example.com/a">https://example.com/a</a></p>');
+    expect(pasted.rich.getMarkdown()).not.toMatch(/<|\\@/);
+    for (const href of ['mailto:ada@example.com', 'https://example.com']) {
+      const { rich } = await mount('');
+      rich.setLink(href);
+      expect(rich.getMarkdown()).not.toMatch(/<|\\@/);
+    }
+  });
+  it('keeps Windows line ends beside an edit', async () => {
+    const { rich } = await mount('One\r\n\r\n* a\r\n* b\r\n\r\nLast\r\n');
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe('One\r\n\r\n* a\r\n* b\r\n\r\nLast!\r\n');
+  });
   it('splits lines that were typed ahead', async () => {
     const { rich } = await mount('');
     rich.insertText('one\ntwo');
