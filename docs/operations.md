@@ -775,9 +775,11 @@ them:
 | `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
 
 A lower limit deletes nothing: it only refuses new files. The first limit cannot
-be more than the second. Each person can send 4 files at a time, and the files
-of one person in one project that no text refers to can take at most 10 times
-`max_attachment_mib`.
+be more than the second. Each person can send 4 files at a time. An
+upload is refused with 409 `unused_quota_exceeded` if the person's files in the
+project that no text has ever used would then take more than 10 times
+`max_attachment_mib`. It only refuses new uploads and
+deletes nothing.
 
 - **Storage.** The files are encrypted with
   [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
@@ -787,10 +789,12 @@ of one person in one project that no text refers to can take at most 10 times
 - **Cleanup.** A file that no text has referred to for 30 days is deleted. A
   job (`attachments.cleanup`) looks for them every hour. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
-- **Unused files** can be read only by the person who uploaded them. Project
-  administrators see their size, uploader and date with
-  `GET /api/v1/projects/<KEY>/attachments/unused`, and can delete them with
-  `DELETE /api/v1/attachments/<id>`.
+- **Unused files**, which no text refers to now, can be read only by the person
+  who uploaded them. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
+  size, uploader and date of your own, and for project administrators of
+  everyone's. Delete one with
+  `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
+  then, the answer is 409 `attachment_in_use` and the file stays.
 - **Ingress.** Your proxy must accept bodies as large as the largest file, and
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least

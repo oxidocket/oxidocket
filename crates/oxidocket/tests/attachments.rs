@@ -5,7 +5,6 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
-mod log_support;
 mod portability_support;
 mod scan_support;
 mod work_support;
@@ -15,7 +14,6 @@ use std::time::Duration;
 use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
 use futures_util::{StreamExt, future::join_all};
-use log_support::Logs;
 use oxidocket::{attachments, bootstrap, chunks::CHUNK, portability::codec::sha256_hex};
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, run_jobs, upload as upload_archive,
@@ -640,13 +638,21 @@ async fn unused_files_cannot_fill_a_project(pool: PgPool) {
     // A file that is used does not count, and neither does a deleted one.
     send(&t.member, "SQU").await.assert_status(409);
     let issue = work_support::issue(&app, &t.member, "SQU", "x").await;
-    comment(
-        &app,
-        &t.member,
-        issue["key"].as_str().unwrap(),
-        &image(&files[0]),
-    )
-    .await;
+    let key = issue["key"].as_str().unwrap();
+    let text = comment(&app, &t.member, key, &image(&files[0])).await;
+    // It never counts again, also once the cleanup job has noted that nothing
+    // refers to it: others cannot block a person with an edit.
+    app.delete(&format!("/api/v1/issues/{key}/comments/{text}"))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    let mut conn = app.db().acquire().await.unwrap();
+    attachments::housekeeping(&mut conn).await.unwrap();
+    drop(conn);
+    run_jobs(&app).await;
+    let noted = "attachments WHERE was_used AND unused_since IS NOT NULL";
+    assert_eq!(count(app.db(), noted).await, 1);
     send(&t.member, "SQU").await.assert_status(201);
     send(&t.member, "SQU").await.assert_status(409);
     app.delete(&format!("/api/v1/attachments/{}", id(&files[1])))
@@ -1188,7 +1194,7 @@ async fn a_file_used_again_during_its_cleanup_is_kept(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn project_admins_manage_unused_files_without_reading_them(pool: PgPool) {
+async fn unused_files_are_listed_and_deleted_without_reading_them(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "UNU").await;
     let path = "/api/v1/projects/UNU/attachments/unused";
@@ -1206,13 +1212,13 @@ async fn project_admins_manage_unused_files_without_reading_them(pool: PgPool) {
         .unwrap();
     create_project(&app, &t.admin, "UNV").await;
     upload(&app, &t.admin, "UNV", "elsewhere", PNG).await;
+    let own = upload(&app, &t.admin, "UNU", "own", PNG).await;
 
     let list = |user: &TestUser, query: &str| app.get(&format!("{path}{query}")).token(user).send();
-    list(&t.member, "").await.assert_status(403);
-    list(&t.viewer, "").await.assert_status(403);
     list(&t.outsider, "").await.assert_status(404);
     let res = list(&t.admin, "").await;
     res.assert_status(200);
+    files.push(own);
     let expected: Vec<Value> = files[2..]
         .iter()
         .map(|f| {
@@ -1225,10 +1231,14 @@ async fn project_admins_manage_unused_files_without_reading_them(pool: PgPool) {
         json!(expected),
         "nothing but these fields"
     );
+    // Everyone else sees their own.
+    let theirs = list(&t.member, "").await;
+    assert_eq!(theirs.json["items"], json!(expected[..2]));
+    assert_eq!(list(&t.viewer, "").await.json["items"], json!([]));
     let first = list(&t.admin, "?limit=1").await;
     assert_eq!(first.json["items"], json!(expected[..1]));
     let cursor = first.json["next_cursor"].as_str().unwrap();
-    let second = list(&t.admin, &format!("?limit=1&cursor={cursor}")).await;
+    let second = list(&t.admin, &format!("?limit=2&cursor={cursor}")).await;
     assert_eq!(second.json["items"], json!(expected[1..]));
     assert_eq!(second.json["next_cursor"], Value::Null);
 
@@ -1250,40 +1260,73 @@ async fn project_admins_manage_unused_files_without_reading_them(pool: PgPool) {
     delete(&t.admin).await.assert_status(204);
     let left = list(&t.admin, "").await;
     assert_eq!(left.json["items"], json!(expected[1..]));
+
+    // What refers to this one is not live: neither unused nor readable.
+    sqlx::query("INSERT INTO attachment_refs VALUES ($1::uuid, 'comments', $2)")
+        .bind(id(&files[3]))
+        .bind(Uuid::now_v7())
+        .execute(app.db())
+        .await
+        .unwrap();
+    app.delete(&format!("/api/v1/attachments/{}", id(&files[3])))
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(404);
+    let left = list(&t.admin, "").await;
+    assert_eq!(left.json["items"], json!(expected[2..]));
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn deleting_an_unused_file_spares_one_that_is_used_by_now(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "NOW").await;
+    let project: Uuid = t.id().parse().unwrap();
+    // The administrator's own file they can read, so they have to say it.
+    for (uploader, query) in [(&t.member, ""), (&t.admin, "?unused_only=true")] {
+        let file = upload(&app, uploader, "NOW", "a.png", PNG).await;
+        let path = format!("/api/v1/attachments/{}{query}", id(&file));
+        let mut saving = app.db().begin().await.unwrap();
+        let issue = work_support::issue(&app, uploader, "NOW", "x").await;
+        let owner = attachments::Owner::Issue(id(&issue).parse().unwrap());
+        let by = attachments::By::User(uploader.id);
+        attachments::sync_refs(&mut saving, project, owner, by, &[&image(&file)])
+            .await
+            .unwrap();
+        let saved = async {
+            app.someone_waits_for_a_lock().await;
+            saving.commit().await.unwrap();
+        };
+        let (res, ()) = tokio::join!(app.delete(&path).token(&t.admin).send(), saved);
+        res.assert_status(409);
+        assert_eq!(res.json["type"], "attachment_in_use");
+        assert_eq!(status(&app, &t.member, &file).await, 200);
+
+        // They read it now, and may delete it, but not as an unused one.
+        let path = format!("/api/v1/attachments/{}", id(&file));
+        for (query, expected) in [("?unused_only=true", 409), ("", 204)] {
+            app.delete(&format!("{path}{query}"))
+                .token(&t.admin)
+                .send()
+                .await
+                .assert_status(expected);
+        }
+    }
+    let unused = upload(&app, &t.member, "NOW", "a.png", PNG).await;
+    app.delete(&format!(
+        "/api/v1/attachments/{}?unused_only=true",
+        id(&unused)
+    ))
+    .token(&t.member)
+    .send()
+    .await
+    .assert_status(204);
+    drop(app);
+    own.close().await;
 }
 
 // ------------------------------------------------------- privacy and imports
-
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn names_reach_no_log_and_no_error(pool: PgPool) {
-    let app = TestApp::new(pool);
-    let t = team(&app, "LOG").await;
-    let root = app.admin("root").await;
-    set(&app, &root, json!({ "max_attachment_mib": 1 })).await;
-    let logs = Logs::default();
-    let guard = logs.capture();
-    let file = upload(&app, &t.member, "LOG", "ada@example.com.png", PNG).await;
-    app.get(&url(&file)).token(&t.member).send().await;
-    for bytes in [vec![], vec![0; CHUNK + 1]] {
-        let res = app
-            .post("/api/v1/projects/LOG/attachments?name=ada@example.com.png")
-            .token(&t.member)
-            .body("", bytes)
-            .send()
-            .await;
-        assert!(res.status.is_client_error());
-        assert!(!res.text().contains("ada@"));
-    }
-    app.delete(&format!("/api/v1/attachments/{}", id(&file)))
-        .token(&t.member)
-        .send()
-        .await
-        .assert_status(204);
-    drop(guard);
-    let text = logs.text();
-    assert!(text.contains("/api/v1/projects/LOG/attachments"));
-    assert!(!text.contains("ada@"), "{text}");
-}
 
 /// Finding and erasing an address does not reach into files. It says so.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

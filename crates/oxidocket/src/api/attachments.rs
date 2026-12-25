@@ -43,8 +43,8 @@ const TAG: &str = "attachments";
 /// How long an upload may pause. Its place among the uploads of its sender,
 /// and the space reserved for it, are free again after that.
 const IDLE: Duration = Duration::from_secs(30);
-/// The unused files of one person in a project may take as much as this many
-/// of the largest allowed size.
+/// Uploads are refused while the files of one person in a project that no text
+/// has used yet take as much as this many files of the largest allowed size.
 const UNUSED_FILES: u64 = 10;
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -54,6 +54,17 @@ pub struct UploadParams {
     /// The file name, if it is not in `Content-Disposition`. Proxies may log
     /// the query, so prefer the header: names can be personal.
     pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteParams {
+    /// Delete it only if no text refers to it: otherwise 409
+    /// `attachment_in_use`. Use it for files from the list of unused files,
+    /// because someone may have used one since.
+    #[serde(default)]
+    pub unused_only: bool,
 }
 
 /// How much space the attachments of a project take, and the limits.
@@ -100,7 +111,7 @@ async fn next_piece<E: std::fmt::Display>(
         (status = 201, body = Attachment),
         (status = 403, body = Problem),
         (status = 404, body = Problem),
-        (status = 409, body = Problem, description = "`attachment_quota_exceeded`: the project has no room for it; `unused_quota_exceeded`: your files in the project that nothing refers to would take more than 10 times the largest file; or the project is archived"),
+        (status = 409, body = Problem, description = "`attachment_quota_exceeded`: the project has no room for it; `unused_quota_exceeded`: your files in the project that no text has used yet would take more than 10 times the largest file; or the project is archived"),
         (status = 413, body = Problem, description = "Larger than a file may be"),
         (status = 422, body = Problem, description = "No name, no content, or a multipart form"),
         (status = 429, body = Problem, description = "You already have 4 uploads in progress"),
@@ -220,15 +231,14 @@ async fn attachment_usage(
     }))
 }
 
-/// The files of a project that no text refers to, oldest first (project
-/// administrators). Only their uploaders can read them, so the names are not
-/// here, but you can delete them.
+/// The files of a project that no text refers to, oldest first: yours, or as a
+/// project administrator everyone's. Only their uploaders can read them, so the
+/// names are not here. To delete one, use `?unused_only=true`.
 #[utoipa::path(
     get, path = "/projects/{key}/attachments/unused", tag = TAG, operation_id = "listUnusedAttachments",
     params(("key" = String, Path, description = "Project key or id"), PageParams),
     responses(
         (status = 200, body = Page<UnusedAttachment>),
-        (status = 403, body = Problem),
         (status = 404, body = Problem),
     )
 )]
@@ -238,12 +248,14 @@ async fn unused_attachments(
     Path(key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<UnusedAttachment>>> {
-    let project = access::project(&state.db, &user, &key, ProjectRole::Admin).await?;
+    let project = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let everyone = project.role >= ProjectRole::Admin;
     let limit = page.limit();
     let rows = store::unused(
         &state.db,
         &state.config.secret_key,
         project.id,
+        (!everyone).then_some(user.id),
         page.after()?,
         i64::from(limit) + 1,
     )
@@ -365,11 +377,10 @@ fn value(text: &str) -> ApiResult<HeaderValue> {
 
 /// Delete an attachment: your own while nothing refers to it; as an
 /// administrator of the project any that you can read, and those that nothing
-/// refers to. Texts that refer to it stay
-/// as they are.
+/// refers to. Texts that refer to it stay as they are.
 #[utoipa::path(
     delete, path = "/attachments/{id}", tag = TAG, operation_id = "deleteAttachment",
-    params(("id" = Uuid, Path, description = "Attachment id")),
+    params(("id" = Uuid, Path, description = "Attachment id"), DeleteParams),
     responses(
         (status = 204),
         (status = 403, body = Problem),
@@ -381,8 +392,9 @@ async fn delete_attachment(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
+    QueryParams(params): QueryParams<DeleteParams>,
 ) -> ApiResult<StatusCode> {
-    let file = store::known(&state.db, &state.config.secret_key, user.id, id).await?;
+    let file = store::known(&state.db, user.id, id).await?;
     let project = access::active_project(
         &state.db,
         &user,
@@ -392,20 +404,18 @@ async fn delete_attachment(
     .await?;
     let mut tx = state.db.begin().await?;
     let in_use = store::lock(&mut tx, project.id, id).await?;
-    if project.role < ProjectRole::Admin {
-        if file.uploaded_by != Some(user.id) {
-            return Err(ApiError::forbidden(
-                "only the uploader or a project admin can delete this file",
-            ));
-        }
-        if in_use {
-            return Err(ApiError::ConflictOf(
-                "attachment_in_use",
-                "a text refers to this file; remove it there first".into(),
-            ));
-        }
+    let is_admin = project.role >= ProjectRole::Admin;
+    if !is_admin && file.uploaded_by != Some(user.id) {
+        return Err(ApiError::forbidden(
+            "only the uploader or a project admin can delete this file",
+        ));
     }
-    store::remove(&mut tx, id).await?;
+    if in_use && (!is_admin || file.only_unused || params.unused_only) {
+        return Err(ApiError::ConflictOf(
+            "attachment_in_use",
+            "a text refers to this file; remove it there first".into(),
+        ));
+    }
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -424,6 +434,8 @@ async fn delete_attachment(
         },
     )
     .await?;
+    // Last, because it locks the project's space counter.
+    store::remove(&mut tx, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

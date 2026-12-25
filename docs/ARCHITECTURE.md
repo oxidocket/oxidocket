@@ -138,6 +138,9 @@ docs/                    this file, API and admin guides
   the project row, the row whose text refers to the files and its `pi` values
   come the `attachments` rows by id, their `attachment_refs`, and the
   `attachment_usage` row of the project.
+- **Counters of a project** (`attachment_usage`) are locked last. A transaction
+  that has one never waits for the project, so `project_id` is no foreign key
+  there: migration 0903 says why. Copy that shape for other counters.
 - **References to attachments.** Whatever adds or removes `attachment_refs` rows
   first locks the files they point to, by id, `FOR KEY SHARE`. `sync_refs` does,
   and so does the `attachment_refs_owned_delete` trigger, for single deletes and
@@ -232,9 +235,12 @@ descriptions and comments refer to them by path
   are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
 - File names are personal data: sealed, and never logged or audited. Finding
   and erasing an address does not cover them (see "Known gaps").
-- The files of one person in a project that nothing refers to may take 10 times
-  the largest file. Project administrators can list such files, without names,
-  and delete them, but not read them.
+- An upload is refused if the uploader's files in the project that no text ever
+  used would then take more than 10 times the largest file. A file that was used
+  once never counts again (`was_used`), so nobody can block another person by
+  editing a text. People can list their own unused files, and project
+  administrators everyone's, without names. Administrators can delete them, but
+  not read them.
 
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with

@@ -169,8 +169,9 @@ pub async fn sync_refs(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE attachments SET unused_since = NULL WHERE id IN (
-             SELECT id FROM attachments WHERE id = ANY($1) AND unused_since IS NOT NULL
+        "UPDATE attachments SET unused_since = NULL, was_used = true WHERE id IN (
+             SELECT id FROM attachments
+              WHERE id = ANY($1) AND (unused_since IS NOT NULL OR NOT was_used)
               ORDER BY id FOR NO KEY UPDATE)",
     )
     .bind(&new)
@@ -188,11 +189,9 @@ pub async fn sync_refs(
     Ok(())
 }
 
-/// Housekeeping, each minute on one pod: remove uploads that never finished,
-/// and queue the cleanup job once an hour.
+/// Housekeeping, each minute on one pod: queue the cleanup job once an hour.
 pub async fn housekeeping(conn: &mut PgConnection) -> sqlx::Result<()> {
     let mut savepoint = conn.begin().await?;
-    store::remove_abandoned(&mut savepoint).await?;
     jobs::prune(&mut *savepoint, CLEANUP_JOB, &["succeeded", "failed"]).await?;
     let due: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $1

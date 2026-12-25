@@ -12,6 +12,9 @@ CREATE TABLE attachments (
     size_bytes      bigint NOT NULL CHECK (size_bytes >= 0),
     sha256          text NOT NULL DEFAULT '',
     created_at      timestamptz NOT NULL DEFAULT now(),
+    -- Whether a text ever referred to it. Only files that no text ever did
+    -- count against their uploader: someone else's edit must not.
+    was_used        boolean NOT NULL DEFAULT false,
     -- Since when nothing refers to it. The cleanup job keeps it up to date.
     unused_since    timestamptz DEFAULT now(),
     state           text NOT NULL DEFAULT 'uploading' CHECK (state IN ('uploading', 'ready'))
@@ -70,9 +73,22 @@ CREATE TRIGGER attachments_lock BEFORE DELETE ON projects
 
 -- The space each project uses, uploads in progress included. Kept by a
 -- trigger, so it is right whatever adds or removes files. Adding a file locks
--- the project's row, which is what makes the quota hold for parallel uploads.
+-- the project's row here, which makes the quota hold for parallel uploads.
+--
+-- Copy this shape for other counters of a project: whoever has a counter must
+-- never wait for the project, because an edit of the project (FOR UPDATE) can
+-- be waited for by someone who has a file whose deletion waits for the counter.
+-- So `project_id` is NOT a foreign key. PostgreSQL checks a foreign key again,
+-- and locks the project for that, each time a transaction updates a row that
+-- it wrote itself, even if the key stays the same. A trigger that runs once for
+-- each file does that as soon as a transaction touches two files. (The same goes
+-- for `attachments`: a transaction must not update the same file twice, unless
+-- it has the project already.)
+-- The project is locked before, by the foreign key of `attachments`: triggers
+-- of one event run in the order of their names, and PostgreSQL's (`RI_...`)
+-- come before lower-case ones.
 CREATE TABLE attachment_usage (
-    project_id      uuid PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+    project_id      uuid PRIMARY KEY,
     files           bigint NOT NULL,
     bytes           bigint NOT NULL
 );
@@ -93,3 +109,12 @@ END
 $$;
 CREATE TRIGGER attachment_usage_update AFTER INSERT OR DELETE OR UPDATE OF project_id, size_bytes ON attachments
     FOR EACH ROW EXECUTE FUNCTION attachment_usage_update();
+-- In place of the foreign key's cascade.
+CREATE FUNCTION attachment_usage_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM attachment_usage WHERE project_id = OLD.id;
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER attachment_usage_delete AFTER DELETE ON projects
+    FOR EACH ROW EXECUTE FUNCTION attachment_usage_delete();

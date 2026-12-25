@@ -10,6 +10,8 @@
 mod common;
 mod work_support;
 
+use std::time::Duration;
+
 use common::{TestApp, TestUser, own_pool};
 use oxidocket::attachments::{self, By, Owner};
 use serde_json::{Value, json};
@@ -224,4 +226,59 @@ async fn an_issue_with_many_comments_and_its_file_are_deleted_together(pool: PgP
             file_gone.text()
         );
     }
+}
+
+/// Whoever has the project's space counter never waits for the project. An
+/// edit of the project locks it `FOR UPDATE`, and may itself be waited for by
+/// a text that waits for a file, whose deletion waits for the counter.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn counting_the_space_never_waits_for_the_project(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "CNT").await;
+    let project: Uuid = t.id().parse().unwrap();
+    upload(&app, &t.member, "CNT").await;
+    let (send, body) = tokio::sync::mpsc::channel::<Result<&'static str, std::io::Error>>(1);
+    let pieces = futures_util::stream::unfold(body, |mut body| async {
+        body.recv().await.map(|piece| (piece, body))
+    });
+    let uploading = app
+        .post("/api/v1/projects/CNT/attachments?name=a")
+        .token(&t.member)
+        .body("", axum::body::Body::from_stream(pieces))
+        .send();
+    let mut editing = app.db().begin().await.unwrap();
+    let rest = async {
+        while count(app.db(), "attachments").await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // As PATCH /projects does.
+        sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
+            .bind(project)
+            .execute(&mut *editing)
+            .await
+            .unwrap();
+        send.send(Ok("a file")).await.unwrap();
+        drop(send);
+    };
+    let finished = async { tokio::join!(uploading, rest).0 };
+    let res = tokio::time::timeout(Duration::from_secs(10), finished)
+        .await
+        .expect("the end of an upload waits for the project");
+    res.assert_status(201);
+    // Nor when one transaction changes the counter for each of several files.
+    let mut several = app.db().begin().await.unwrap();
+    for sql in [
+        "SET LOCAL lock_timeout = '5s'",
+        "UPDATE attachments SET size_bytes = size_bytes + 1",
+        "DELETE FROM attachments",
+    ] {
+        sqlx::query(sql).execute(&mut *several).await.unwrap();
+    }
+    several.commit().await.unwrap();
+    editing.commit().await.unwrap();
+    let left: (i64, i64) = sqlx::query_as("SELECT files, bytes FROM attachment_usage")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!(left, (0, 0));
 }

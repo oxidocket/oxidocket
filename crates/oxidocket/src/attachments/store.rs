@@ -71,6 +71,19 @@ macro_rules! unreferenced {
     };
 }
 
+/// SQL: user `$2`, who sees the project of attachment `a`, can read it.
+macro_rules! readable {
+    () => {
+        concat!(
+            "(",
+            live_ref!(),
+            " OR (a.uploaded_by = $2 AND ",
+            unreferenced!(),
+            "))"
+        )
+    };
+}
+
 /// The attachment `id`, if `user` may read it: they see its project, and
 /// something live there refers to it, or nothing at all does and it is theirs.
 pub async fn readable(
@@ -84,11 +97,8 @@ pub async fn readable(
         crate::user_ref_columns!("u", "uploader"),
         "  FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
           WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
-            AND (",
-        live_ref!(),
-        " OR (a.uploaded_by = $2 AND ",
-        unreferenced!(),
-        "))"
+            AND ",
+        readable!()
     ))
     .bind(id)
     .bind(user)
@@ -158,9 +168,10 @@ pub struct Upload {
 pub struct Quota {
     /// All files of a project.
     pub project: u64,
-    /// The files of one person in a project that nothing refers to, uploads
-    /// in progress included. So nobody can fill a project with files that its
-    /// other members do not see.
+    /// The files of one person in a project that no text ever referred to,
+    /// uploads in progress included. So nobody can fill a project with files
+    /// that its other members do not see. A file that was used once does not
+    /// count, or others could block a person by editing a text.
     pub unused: u64,
 }
 
@@ -202,11 +213,10 @@ pub async fn begin(
     .bind(i64::try_from(size).map_err(anyhow::Error::from)?)
     .execute(&mut *tx)
     .await?;
-    let unused: i64 = sqlx::query_scalar(concat!(
-        "SELECT COALESCE(sum(a.size_bytes), 0)::bigint FROM attachments a
-          WHERE a.project_id = $1 AND a.uploaded_by = $2 AND ",
-        unreferenced!()
-    ))
+    let unused: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(size_bytes), 0)::bigint FROM attachments
+          WHERE project_id = $1 AND uploaded_by = $2 AND NOT was_used",
+    )
     .bind(project_id)
     .bind(user)
     .fetch_one(&mut *tx)
@@ -215,7 +225,7 @@ pub async fn begin(
         return Err(ApiError::ConflictOf(
             "unused_quota_exceeded",
             format!(
-                "you have too many files in this project that no text refers to (at most {} MiB); use or delete some first",
+                "your files in this project that no text has used yet would take more than {} MiB; use or delete some first",
                 quota.unused >> 20
             ),
         ));
@@ -279,32 +289,37 @@ impl Drop for Upload {
         }
         let (db, id) = (self.db.clone(), self.id);
         tokio::spawn(async move {
-            // Not a file that became ready while its request was cut off.
-            let removed =
-                sqlx::query("DELETE FROM attachments WHERE id = $1 AND state = 'uploading'")
-                    .bind(id)
-                    .execute(&db)
-                    .await;
-            if let Err(e) = removed {
+            if let Err(e) = remove_unfinished(&db, id).await {
                 tracing::warn!(error = %e, "an unfinished upload is left for housekeeping");
             }
         });
     }
 }
 
-/// Remove uploads whose request must have ended: requests that upload are cut
-/// off after `upload_timeout`.
-pub(super) async fn remove_abandoned(conn: &mut PgConnection) -> sqlx::Result<()> {
+/// Remove an upload, unless it became a file while its request was cut off.
+async fn remove_unfinished(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM attachments WHERE id = $1 AND state = 'uploading'")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Housekeeping: remove uploads whose request must have ended, because requests
+/// that upload are cut off after `upload_timeout`. One at a time, so this never
+/// has the space counter of one project while it waits for another's.
+pub async fn remove_abandoned(db: &PgPool) -> sqlx::Result<()> {
     let limit = crate::portability::upload_timeout() + Duration::from_mins(1);
-    sqlx::query(
-        "DELETE FROM attachments WHERE id IN (
-             SELECT id FROM attachments
-              WHERE state = 'uploading' AND created_at < now() - make_interval(secs => $1)
-              ORDER BY id FOR UPDATE SKIP LOCKED)",
+    let abandoned: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM attachments
+          WHERE state = 'uploading' AND created_at < now() - make_interval(secs => $1)",
     )
     .bind(limit.as_secs_f64())
-    .execute(conn)
+    .fetch_all(db)
     .await?;
+    for id in abandoned {
+        remove_unfinished(db, id).await?;
+    }
     Ok(())
 }
 
@@ -364,11 +379,12 @@ pub struct UnusedAttachment {
 }
 
 /// The files of a project that nothing refers to, oldest first: at most
-/// `limit`, after the id `after`. For the administrators of the project.
+/// `limit`, after the id `after`, and only those of `uploader` if given.
 pub async fn unused(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
     project_id: Uuid,
+    uploader: Option<Uuid>,
     after: Option<Uuid>,
     limit: i64,
 ) -> sqlx::Result<Vec<UnusedAttachment>> {
@@ -386,13 +402,15 @@ pub async fn unused(
         "SELECT a.id, a.size_bytes, a.created_at, ",
         crate::user_ref_columns!("u", "uploader"),
         "  FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
-          WHERE a.project_id = $1 AND a.state = 'ready' AND ($2::uuid IS NULL OR a.id > $2) AND ",
+          WHERE a.project_id = $1 AND a.state = 'ready' AND ($2::uuid IS NULL OR a.id > $2)
+            AND ($4::uuid IS NULL OR a.uploaded_by = $4) AND ",
         unreferenced!(),
         " ORDER BY a.id LIMIT $3"
     ))
     .bind(project_id)
     .bind(after)
     .bind(limit)
+    .bind(uploader)
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -419,30 +437,30 @@ pub struct Known {
     pub uploaded_by: Option<Uuid>,
     pub media_type: String,
     pub size_bytes: i64,
+    /// They may delete it only because nothing refers to it: they cannot read
+    /// it, and someone may start to use it.
+    pub only_unused: bool,
 }
 
 /// The attachment `id`, if `user` may know of it: they may read it, or they
 /// administer its project and nothing refers to it (see [`unused`]).
-pub async fn known(db: &PgPool, key: &SecretKey, user: Uuid, id: Uuid) -> ApiResult<Known> {
-    let unused = sqlx::query_as(concat!(
-        "SELECT a.project_id, a.uploaded_by, a.media_type, a.size_bytes FROM attachments a
-          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) = 'admin' AND ",
-        unreferenced!()
+pub async fn known(db: &PgPool, user: Uuid, id: Uuid) -> ApiResult<Known> {
+    sqlx::query_as(concat!(
+        "SELECT a.project_id, a.uploaded_by, a.media_type, a.size_bytes, NOT ",
+        readable!(),
+        " AS only_unused FROM attachments a
+          WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
+            AND (",
+        readable!(),
+        " OR (project_role_of($2, a.project_id) = 'admin' AND ",
+        unreferenced!(),
+        "))"
     ))
     .bind(id)
     .bind(user)
     .fetch_optional(db)
-    .await?;
-    if let Some(file) = unused {
-        return Ok(file);
-    }
-    let file = readable(db, key, user, id).await?;
-    Ok(Known {
-        project_id: file.project_id,
-        uploaded_by: file.uploaded_by.map(|u| u.id),
-        media_type: file.media_type,
-        size_bytes: file.size_bytes,
-    })
+    .await?
+    .ok_or_else(|| ApiError::not_found("attachment"))
 }
 
 /// Lock an attachment for its deletion, after its project, which the audit

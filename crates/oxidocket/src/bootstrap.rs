@@ -161,6 +161,11 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         tracing::warn!(error = %e, "queueing token expiry emails failed");
                     }
                     let _ = tx.commit().await;
+                    // Not in that transaction, which would keep the space
+                    // counters of the projects locked until its end.
+                    if let Err(e) = crate::attachments::store::remove_abandoned(&state.db).await {
+                        tracing::warn!(error = %e, "removing unfinished uploads failed");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),
