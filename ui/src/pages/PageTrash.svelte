@@ -79,7 +79,7 @@
     const along = p.pages - 1;
     const yes = await confirmAction({
       title: `Delete ${p.title} for good?`,
-      body: `The page, its history${along ? ` and the ${along === 1 ? 'page' : `${along} pages`} below it` : ''} are deleted for everyone. This can't be undone.`,
+      body: `${along ? `The page, the ${along === 1 ? 'page' : `${along} pages`} below it and their history` : 'The page and its history'} are deleted for everyone. This can't be undone.`,
       confirmLabel: 'Delete for good',
       cancelLabel: 'Keep it',
       danger: true,
