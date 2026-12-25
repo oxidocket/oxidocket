@@ -149,6 +149,10 @@ export async function createEngine({ root, value, view: viewProps = {}, extend =
     setMarkdown,
     /** Run a Milkdown command. */
     run: (command, payload) => ctx.get(commandsCtx).call(command.key, payload),
-    destroy: () => editor.destroy(),
+    destroy: () => {
+      // The browser can finish a paste a moment later: there is nowhere to put it.
+      if (!view.isDestroyed) view.setProps({ transformPasted: (slice) => slice, handlePaste: () => true });
+      return editor.destroy();
+    },
   };
 }

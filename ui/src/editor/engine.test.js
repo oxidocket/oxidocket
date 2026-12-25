@@ -147,6 +147,16 @@ describe('what is typed', () => {
     type(rich, typed);
     expect(rich.getMarkdown().trim()).toBe(text);
   });
+  it('writes empty paragraphs and headings anywhere', async () => {
+    const { rich } = await mount('x');
+    const { schema, doc } = rich.view.state;
+    const { paragraph, heading, blockquote, bullet_list: list, list_item: item } = schema.nodes;
+    const empty = () => paragraph.create();
+    const nested = [blockquote.create(null, [empty(), blockquote.create(null, empty())]), list.create(null, item.create(null, [empty(), list.create(null, item.create({ checked: false }, empty()))])), heading.create({ level: 2 })];
+    rich.view.dispatch(rich.view.state.tr.insert(doc.content.size, nested));
+    expect(() => rich.getMarkdown()).not.toThrow();
+    expect(rich.getMarkdown()).toContain('##');
+  });
   it('writes no character codes for spaces at the edges of a line', async () => {
     const { rich } = await mount('');
     type(rich, 'word ');
@@ -233,6 +243,31 @@ describe('the clipboard', () => {
     expect(copied()).toBe('One **two**');
     rich.view.dispatch(rich.view.state.tr.setSelection(new AllSelection(rich.view.state.doc)));
     expect(copied()).toBe('One **two** three\n\n- a\n- b');
+  });
+  it('drops a paste that the browser finishes after the editor is gone', async () => {
+    const errors = [];
+    const note = (e) => (e.preventDefault(), errors.push(e.error?.message ?? e.message));
+    window.addEventListener('error', note);
+    const late = (e) => errors.push(e.message);
+    process.on('uncaughtException', late);
+    try {
+      for (const text of ['One', '```\nOne\n```']) {
+        const { rich } = await mount(text);
+        rich.focus();
+        paste(rich, '');
+        // The element that catches what the browser pastes by itself.
+        const target = rich.view.dom.parentNode.lastChild;
+        expect(target).not.toBe(rich.view.dom);
+        if ('value' in target) target.value = 'late';
+        else target.innerHTML = '<p>late</p>';
+        await rich.destroy();
+      }
+      await new Promise((done) => setTimeout(done, 120));
+    } finally {
+      window.removeEventListener('error', note);
+      process.off('uncaughtException', late);
+    }
+    expect(errors).toEqual([]);
   });
   it('reads pasted text as Markdown and keeps the spaces around part of a line', async () => {
     const { rich } = await mount('One');

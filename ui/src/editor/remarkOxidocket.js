@@ -256,7 +256,9 @@ function toMarkdownExtension(reader) {
       {
         ...taskItems,
         handlers: {
-          paragraph: (node, parent, state, info) => escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0),
+          // Milkdown gives an empty paragraph no `children`, which the task handler reads.
+          paragraph: (node, parent, state, info) =>
+            escapeFences(trimEdges(taskItems.handlers.paragraph(node.children ? node : Object.assign(node, { children: [] }), parent, state, info)), depth > 0),
           heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
           link: writeLink,
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
