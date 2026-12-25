@@ -37,8 +37,10 @@
     <div class="head">
       <Icon name={href ? 'refresh' : 'lock'} size={16} />
       <p role="status">{#if href}You have unsaved changes to this page.{:else}<strong>{why}</strong> What you wrote is kept in this tab until you close it.{/if}</p>
+      <div class="actions">
       {#if href}<Button size="sm" {href}>Continue editing</Button>{:else}<Button size="sm" icon="copy" onclick={() => copyText([title, kept.body].filter(Boolean).join('\n\n'), 'Copied what you wrote')}>Copy</Button>{/if}
       <Button size="sm" variant="ghost" onclick={discard}>Discard</Button>
+      </div>
     </div>
     {#if !href}
       <!-- As it was written: it can be selected and pasted elsewhere. -->
@@ -76,6 +78,11 @@
     min-width: 200px;
     margin: 0;
     font-size: var(--text-sm);
+    text-wrap: pretty;
+  }
+  .actions {
+    display: flex;
+    gap: var(--space-1);
   }
   .text {
     max-height: 24em;

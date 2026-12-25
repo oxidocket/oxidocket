@@ -149,7 +149,7 @@
   });
 </script>
 
-<div class="page page--wide pages" class:narrow={view === 'outline' || view === 'trash'}>
+<div class="page page--wide pages">
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{said}</div>
   {#if GONE[status]}
     <div class="panel">
@@ -203,9 +203,6 @@
 <style>
   .pages {
     max-width: 1240px;
-  }
-  .narrow {
-    max-width: var(--content-max);
   }
   .wait {
     display: grid;

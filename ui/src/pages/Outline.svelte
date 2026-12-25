@@ -116,7 +116,7 @@
           <li>
             <a href={buildPath(home.base, [...line, node].map((n) => n.slug), node.short_id)}>
               <Icon name="page" size={16} />
-              <span class="title">{node.title}</span>
+              <span class="title" dir="auto">{node.title}</span>
               {#if line.length}<span class="in">in {line.map((n) => n.title).join(' / ')}</span>{/if}
             </a>
           </li>
@@ -255,6 +255,22 @@
     padding: var(--space-2) var(--space-2-5);
     color: var(--text-muted);
     font-size: var(--text-sm);
+  }
+  @media (max-width: 560px) {
+    .head {
+      flex-wrap: wrap;
+    }
+    .actions {
+      flex-direction: row-reverse;
+      width: 100%;
+    }
+    .actions > :global(.btn) {
+      flex: 1;
+      justify-content: center;
+    }
+    .actions:not(:has(> :global(.btn))) {
+      flex-direction: row;
+    }
   }
   @media (hover: none), (max-width: 560px) {
     .hint {

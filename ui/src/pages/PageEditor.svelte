@@ -312,7 +312,7 @@
 
   {#if both.length}
     <div class="conflict-note"><ConflictNote {by} bind:open={showTheirs} onkeep={() => resolve([])} ontake={() => resolve(both)}>
-      {#if both.includes('title')}<p class="their-title">{theirs.title}</p>{/if}
+      {#if both.includes('title')}<p class="their-title" dir="auto">{theirs.title}</p>{/if}
       {#if both.includes('body')}<PageText source={theirs.body} project={home.project} links={false} />{/if}
     </ConflictNote></div>
   {:else if restored}
@@ -350,7 +350,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    margin: calc(-1 * var(--space-3)) 0 var(--space-5);
+    margin: calc(-1 * var(--space-3)) 0 var(--space-1);
     padding: var(--space-3) 0;
     background: var(--bg);
   }
@@ -390,7 +390,7 @@
   .title {
     display: block;
     width: 100%;
-    margin: 0 0 var(--space-5);
+    margin: 0 0 var(--space-3);
     padding: 0;
     overflow: hidden;
     border: 0;
@@ -408,7 +408,7 @@
     color: var(--text-faint);
   }
   .error {
-    margin: calc(-1 * var(--space-3)) 0 var(--space-4);
+    margin: calc(-1 * var(--space-1)) 0 var(--space-4);
     color: var(--danger);
     font-size: var(--text-sm);
   }
@@ -443,6 +443,11 @@
     top: calc(var(--topbar-height) + 58px);
     z-index: 2;
   }
+  /* Each paragraph runs in its own direction, as when it is read. */
+  .writing :global(.ProseMirror > *) {
+    text-align: start;
+    unicode-bidi: plaintext;
+  }
   .writing :global(:is(.ProseMirror, .pad)) {
     max-width: none;
     padding: var(--space-5) var(--space-6);
@@ -465,8 +470,13 @@
     .keys {
       display: none;
     }
+    /* From edge to edge: the text keeps its place here, too. */
     .writing {
-      margin-inline: 0;
+      margin-inline: calc(-1 * var(--space-4));
+    }
+    .writing :global(.editor) {
+      border-inline: 0;
+      border-radius: 0;
     }
     .writing :global(:is(.ProseMirror, .pad, .placeholder, .as-rich textarea)) {
       padding: var(--space-4);

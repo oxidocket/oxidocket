@@ -123,7 +123,7 @@
       <li>
         <Icon name="page" size={18} />
         <div class="about">
-          <a href={permanentPath(p.short_id)}>{p.title}</a>
+          <a href={permanentPath(p.short_id)} dir="auto">{p.title}</a>
           <p>
             {p.deleted_by ? `${p.deleted_by.display_name || p.deleted_by.username} deleted it` : 'Deleted'} <time datetime={p.deleted_at} title={formatDateTime(p.deleted_at)}>{relativeTime(p.deleted_at)}</time>{p.pages > 1 ? `, with ${p.pages - 1} ${p.pages === 2 ? 'page' : 'pages'} inside` : ''}
           </p>

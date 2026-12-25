@@ -33,6 +33,11 @@
   let more = $state(false);
   let busy = $state(false);
 
+  /** A busy page has more than a thousand versions. */
+  const MANY = 100;
+  /** The address the list came from. */
+  let of = '';
+
   const number = (text) => (/^\d+$/.test(text ?? '') ? Number(text) : null);
   const version = $derived(number(query.version) ?? latest);
   // Against the version before it, unless you choose another.
@@ -41,9 +46,17 @@
 
   async function load(cursor = null) {
     try {
-      const got = await api.get(`${url}?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      list = [...(cursor ? list : []), ...got.items.map((v) => ({ ...v, title: stripBidi(v.title) }))];
-      next = got.next_cursor;
+      const got = await api.get(`${url}?limit=${MANY}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      const items = got.items.map((v) => ({ ...v, title: stripBidi(v.title) }));
+      const newest = of === url ? list[0]?.version : undefined;
+      // New ones go on top of the older ones that are already here.
+      const joins = !cursor && newest && items.some((v) => v.version === newest);
+      of = url;
+      if (joins) list = [...items.filter((v) => v.version > newest), ...list];
+      else {
+        list = [...(cursor ? list : []), ...items];
+        next = got.next_cursor;
+      }
       status = 'ready';
     } catch (e) {
       if (cursor) failToast("Older versions didn't load", e);
@@ -123,7 +136,7 @@
 <header class="head">
   <div class="grow">
     <h1 tabindex="-1">History</h1>
-    <p>{page.title}</p>
+    <p dir="auto">{page.title}</p>
   </div>
   <Button href={page.path}>Back to the page</Button>
 </header>
@@ -175,7 +188,7 @@
         {#if before}
           <PageDiff from={before} to={now} />
         {:else}
-          <h2 class="old-title">{now.title}</h2>
+          <h2 class="old-title" dir="auto">{now.title}</h2>
           {#if now.body.trim()}<PageText source={now.body} project={home.project} links={false} />{:else}<p class="none">This version has no text.</p>{/if}
         {/if}
       {:catch e}

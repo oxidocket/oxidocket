@@ -74,6 +74,18 @@
     navigate(a.href);
     text?.goTo(a.hash);
   }
+  let contentsOpen = $state(false);
+  /** @type {HTMLElement} */ let contents = $state();
+  /** Attention went elsewhere. */
+  const closeContents = (e) => contentsOpen && !contents?.contains(e.target) && (contentsOpen = false);
+  function onContentsKey(e) {
+    if (e.key !== 'Escape' || !contentsOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    contentsOpen = false;
+    contents.querySelector('summary').focus();
+  }
+
   // An address typed by hand; Back and Forward have a place to return to.
   const onPop = () => location.hash && !returningToPlace() && text?.goTo(location.hash);
 
@@ -114,7 +126,7 @@
   });
 </script>
 
-<svelte:window onpopstate={onPop} />
+<svelte:window onpopstate={onPop} onpointerdown={closeContents} onfocusin={closeContents} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys) -->
 <article class="reading" onclick={onClick} aria-labelledby="page-title">
@@ -123,17 +135,21 @@
     <header>
       <div class="top">
         <nav class="trail" aria-label="Pages above this one">
+          <!-- On a phone, one name you can read rather than four you cannot. -->
+          <a class="up" href={trail.at(-1)?.href ?? pagesHref(home.base)}><Icon name="chevron-left" size={14} /><span dir="auto">{trail.at(-1)?.title ?? 'Pages'}</span></a>
+          <span class="all">
           <a href={pagesHref(home.base)}>Pages</a>
           {#each trail.length > 2 ? [trail[0], null, trail.at(-1)] : trail as t (t?.id ?? '')}
             <Icon name="chevron-right" size={13} />
             {#if t}
-              <a href={t.href}>{t.title}</a>
+              <a href={t.href} dir="auto">{t.title}</a>
             {:else}
               <Menu label="{trail.length - 2} more pages above" placement="bottom-start" triggerClass="between" items={trail.slice(1, -1).map((m) => ({ label: m.title, icon: 'page', href: m.href }))}>
                 {#snippet trigger()}<Icon name="more" size={16} />{/snippet}
               </Menu>
             {/if}
           {/each}
+          </span>
         </nav>
         <div class="tools">
           <IconButton icon="link" label="Copy permanent link" shortcut="Y" onclick={() => copyLink(page)} />
@@ -146,20 +162,21 @@
         </div>
       </div>
       <h1 id="page-title" tabindex="-1" dir="auto">{page.title}</h1>
-      <p class="by">
+      <div class="by">
         <Avatar user={page.updated_by} size={20} decorative />
         <span>{name} {page.version > 1 ? 'changed this' : 'wrote this'} <time datetime={page.updated_at} title={formatDateTime(page.updated_at)}>{relativeTime(page.updated_at)}</time></span>
-      </p>
+        {#if long}
+          <!-- Where there is no room beside the text; it opens over it. -->
+          <details class="contents-small" bind:open={contentsOpen} bind:this={contents} onkeydown={onContentsKey}>
+            <summary><Icon name="bullets" size={16} /><span>On this page</span></summary>
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the links inside handle keys) -->
+            <div class="drop" onclick={(e) => e.target.closest('a') && (contentsOpen = false)}><Contents {headings} positions={() => text?.positions() ?? []} label={false} /></div>
+          </details>
+        {/if}
+      </div>
       {#if writesPaused()}<PausedNote />{/if}
       <KeptDraft draft={page.short_id} {why} href={canEdit ? `${page.path}?view=edit` : ''} />
     </header>
-
-    {#if long}
-      <details class="contents-small">
-        <summary>On this page</summary>
-        <Contents {headings} positions={() => text?.positions() ?? []} label={false} />
-      </details>
-    {/if}
 
     {#if page.body.trim()}
       <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
@@ -176,7 +193,7 @@
         <ul role="list">
           {#each children as c (c.id)}
             <li>
-              <a href={pathOf([...page.ancestors, page, c])}><Icon name="page" size={16} /><span class="name">{c.title}</span><time datetime={c.updated_at}>{relativeTime(c.updated_at)}</time></a>
+              <a href={pathOf([...page.ancestors, page, c])}><Icon name="page" size={16} /><span class="name" dir="auto">{c.title}</span><time datetime={c.updated_at}>{relativeTime(c.updated_at)}</time></a>
             </li>
           {/each}
         </ul>
@@ -209,8 +226,9 @@
     max-height: calc(100dvh - var(--topbar-height) - var(--space-16));
     overflow-y: auto;
   }
+  /* As tall as what stands above the text in the editor. */
   header {
-    margin-bottom: var(--space-8);
+    margin-bottom: 38px;
   }
   .top {
     display: flex;
@@ -219,11 +237,14 @@
     gap: var(--space-4);
     margin-bottom: var(--space-4);
   }
-  .trail {
+  .trail,
+  .all {
     display: flex;
     align-items: center;
     gap: var(--space-1-5);
     min-width: 0;
+  }
+  .trail {
     color: var(--text-faint);
     font-size: var(--text-sm);
   }
@@ -236,6 +257,9 @@
     text-decoration: none;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .trail .up {
+    display: none;
   }
   .trail a:hover {
     color: var(--text);
@@ -251,7 +275,7 @@
     line-height: 1.12;
     letter-spacing: -0.03em;
     overflow-wrap: anywhere;
-    text-wrap: balance;
+    text-wrap: wrap; /* as in the editor */
   }
   h1:focus {
     outline: none;
@@ -331,19 +355,42 @@
   }
   .contents-small {
     display: none;
-    margin-bottom: var(--space-6);
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    position: relative;
+    margin: -5px 0 -5px auto;
   }
   .contents-small summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    height: 30px;
+    padding: 0 var(--space-2-5);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
     color: var(--text);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-medium);
+    list-style: none;
+    white-space: nowrap;
     cursor: pointer;
   }
+  .contents-small summary::-webkit-details-marker {
+    display: none;
+  }
+  .contents-small summary:hover,
   .contents-small[open] summary {
-    margin-bottom: var(--space-3);
+    background: var(--surface-2);
+  }
+  .drop {
+    position: absolute;
+    top: calc(100% + var(--space-1));
+    right: 0;
+    z-index: 2;
+    width: min(320px, calc(100vw - 2 * var(--space-4)));
+    max-height: 60dvh;
+    padding: var(--space-3);
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--overlay);
+    box-shadow: var(--shadow-3);
   }
   @media (max-width: 1200px) {
     .reading {
@@ -357,6 +404,30 @@
     }
   }
   @media (max-width: 560px) {
+    header {
+      margin-bottom: 34px;
+    }
+    .all {
+      display: none;
+    }
+    .trail .up {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1-5);
+      min-height: 34px;
+    }
+    /* The mark alone: the name of who changed it needs the room. */
+    .contents-small summary span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .up span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     h1 {
       font-size: 1.75rem;
     }

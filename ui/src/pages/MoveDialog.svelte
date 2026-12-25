@@ -114,7 +114,7 @@
           <!-- svelte-ignore a11y_click_events_have_key_events (the field above has the keys) -->
           <div id="{uid}-{i}" class="place" role="option" tabindex="-1" aria-selected={chosen === p} style:padding-left="{indentOf(p.depth) + 10}px" onclick={() => (active = i)} ondblclick={move}>
             <Icon name={p.node ? 'page' : 'layers'} size={15} />
-            <span class="title">{p.node?.title ?? 'Top level'}</span>
+            <span class="title" dir="auto">{p.node?.title ?? 'Top level'}</span>
             {#if p.line.length}<span class="line">in {lineOf(store.tree, p.node.id).map((n) => n.title).join(' / ')}</span>{/if}
           </div>
         {:else}
