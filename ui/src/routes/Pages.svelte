@@ -1,0 +1,187 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+<script>
+  // Every address of pages: the outline of a project, a page to read, write
+  // or look back through, a new page and the trash. `view` in the query says
+  // which, so no page can have a name that collides with a screen.
+  import { tick, untrack } from 'svelte';
+  import Button from '../components/Button.svelte';
+  import EmptyState from '../components/EmptyState.svelte';
+  import Skeleton from '../components/Skeleton.svelte';
+  import { focusPageHeading } from '../lib/a11y.js';
+  import { createAnnouncer } from '../lib/announce.js';
+  import { pagesHref } from '../lib/pages/paths.js';
+  import { MISSING_PROJECT } from '../lib/projects.js';
+  import { pageUi } from '../pages/actions.svelte.js';
+  import { projectHome } from '../pages/home.svelte.js';
+  import MoveDialog from '../pages/MoveDialog.svelte';
+  import Outline from '../pages/Outline.svelte';
+  import PageEditor from '../pages/PageEditor.svelte';
+  import PageHistory from '../pages/PageHistory.svelte';
+  import PageTrash from '../pages/PageTrash.svelte';
+  import PageView from '../pages/PageView.svelte';
+  import { issueUi } from '../state/issueUi.svelte.js';
+  import { live } from '../state/live.svelte.js';
+  import { nav, page as shellPage } from '../state/nav.svelte.js';
+  import { OpenPage } from '../state/openPage.svelte.js';
+  import { pageTree } from '../state/pageTrees.svelte.js';
+  import { projectMeta } from '../state/projectMeta.svelte.js';
+  import { session } from '../state/session.svelte.js';
+  import AreaOff from './projects/AreaOff.svelte';
+
+  /** @type {{ params: { key?: string, path?: string, id?: string }, query: Record<string, string> }} */
+  let { params, query } = $props();
+
+  const open = new OpenPage();
+  /** One page, or a screen about all of them. */
+  const one = $derived(!!(params.path || params.id));
+  const page = $derived(one ? open.page : null);
+  $effect(() => {
+    void [params.path, params.id];
+    if (one) untrack(() => open.load(nav.path));
+  });
+
+  // ---- Where the pages live ----
+  // A personal space will be the other kind of home (pages/home.svelte.js).
+  const key = $derived(page?.project.key ?? params.key?.toUpperCase() ?? null);
+  const meta = $derived(key ? projectMeta(key) : null);
+  const projectId = $derived(meta?.project?.id ?? null);
+  const home = $derived(key ? projectHome(key) : null);
+  $effect(() => {
+    pageUi.openId = page?.id ?? null;
+    return () => (pageUi.openId = null);
+  });
+  $effect(() => {
+    const m = meta;
+    if (!m) return;
+    untrack(() => {
+      m.load();
+      pageTree(m.key).load();
+    });
+    return m.follow();
+  });
+  $effect(() => {
+    if (key && projectId) return pageTree(key).follow(projectId);
+  });
+
+  // ---- Live ----
+  let said = $state('');
+  const announcer = createAnnouncer({ set: (t) => (said = t) });
+  $effect(() => () => announcer.dispose());
+  const who = (id) => {
+    const u = meta?.user(id);
+    return !id ? '' : id === session.user?.id ? 'You' : u ? u.display_name || u.username : 'Someone';
+  };
+  const openProject = $derived(page?.project.id ?? null);
+  $effect(() => {
+    if (!openProject) return;
+    return live.subscribe([`project:${openProject}`], (ev) => {
+      const { data } = ev;
+      const mine = !data?.actor_id || data.actor_id === session.user?.id;
+      if (!mine && data.page_id === open.page?.id) {
+        const did = { 'page.updated': 'changed', 'page.moved': 'moved', 'page.deleted': 'deleted', 'page.restored': 'restored' }[ev.kind];
+        if (did) announcer.say(`${who(data.actor_id)} ${did} this page`, who(data.actor_id));
+      }
+      open.receive(ev);
+    });
+  });
+
+  // ---- The shell ----
+  const status = $derived(
+    one && open.status !== 'ready' ? (open.status === 'idle' ? 'loading' : open.status) : meta?.status === 'missing' ? 'missing-project' : meta?.status === 'error' ? 'error' : meta?.project && !meta.pagesOn ? 'off' : meta?.status === 'ready' ? 'ready' : 'loading',
+  );
+  $effect(() => {
+    void nav.path; // the router clears these on every new path
+    if (key) issueUi.contextProject = key;
+    shellPage.title = page?.title ?? '';
+    shellPage.project = meta?.project?.name ?? '';
+    shellPage.projectKey = key ?? '';
+    shellPage.missing = ['missing', 'missing-project', 'deleted', 'noaccess'].includes(status);
+  });
+
+  const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : 'outline');
+
+  // The shell moves focus when the path changes; between the screens of one
+  // path that is up to us. The editor focuses itself.
+  let before = '';
+  $effect(() => {
+    const now = `${nav.route?.name} ${view}`;
+    const place = nav.path;
+    if (status !== 'ready') return;
+    const [was, wasAt] = before.split('\n');
+    before = `${now}\n${place}`;
+    if (was && was !== now && wasAt === place && !['edit', 'new'].includes(view)) tick().then(() => focusPageHeading(document.getElementById('main')));
+  });
+
+  const byShortId = (id) => (id ? ([...home.store.tree.byId.values()].find((n) => n.short_id === id) ?? null) : null);
+  const treeReady = $derived(home && !['idle', 'loading'].includes(home.store.status));
+
+  // Missing and private look the same, down to the words.
+  const GONE = $derived({
+    missing: { icon: 'search', title: 'This page isn’t here', body: 'It may have been deleted, or you might not have access to it.' },
+    deleted: { icon: 'trash', title: open.by ? `${who(open.by)} deleted this page` : 'This page was deleted', body: 'Members of the project can bring it back from the trash for 30 days.' },
+    noaccess: { icon: 'lock', title: 'You can’t see this page any more', body: 'It was moved or deleted, or your access ended while you were reading.' },
+    'missing-project': { icon: 'search', title: `No project called ${key}`, body: MISSING_PROJECT },
+  });
+</script>
+
+<div class="page page--wide pages" class:narrow={view === 'outline' || view === 'trash'}>
+  <div class="visually-hidden" aria-live="polite" aria-atomic="true">{said}</div>
+  {#if GONE[status]}
+    <div class="panel">
+      <EmptyState level={1} icon={GONE[status].icon} title={GONE[status].title}>
+        {GONE[status].body}
+        {#snippet actions()}
+          {#if status === 'deleted' && key}<Button href={pagesHref({ project: key })}>See all pages</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
+        {/snippet}
+      </EmptyState>
+    </div>
+  {:else if status === 'off'}
+    <div class="panel"><AreaOff area="pages" projectKey={key ?? params.key ?? ''} name={meta?.project?.name} isAdmin={meta?.isAdmin} /></div>
+  {:else if status === 'error'}
+    <div class="panel">
+      <EmptyState level={1} icon="alert" title={one ? 'This page didn’t load' : 'The pages didn’t load'}>
+        {open.error || meta?.error}
+        {#snippet actions()}<Button icon="refresh" onclick={() => (one && open.status === 'error' ? open.load(nav.path) : meta?.load({ force: true }))}>Try again</Button>{/snippet}
+      </EmptyState>
+    </div>
+  {:else if status === 'loading' || !home}
+    <div class="wait" aria-busy="true" aria-label="Loading">
+      <Skeleton width="60%" height="36px" />
+      <Skeleton width="30%" />
+      <div class="lines"><Skeleton lines={7} /></div>
+    </div>
+  {:else if view === 'read'}
+    <PageView {home} {open} {who} />
+  {:else if view === 'edit'}
+    {#key page?.id}<PageEditor {home} {open} />{/key}
+  {:else if view === 'history'}
+    <PageHistory {home} {open} {query} />
+  {:else if view === 'trash'}
+    <PageTrash {home} {projectId} />
+  {:else if view === 'new'}
+    <!-- Where it goes is known once the tree is. -->
+    {#if treeReady || !(query.parent || query.after)}<PageEditor {home} parent={byShortId(query.parent)} after={byShortId(query.after)} />{:else}<Skeleton lines={6} />{/if}
+  {:else}
+    <Outline {home} project={meta?.project} />
+  {/if}
+</div>
+
+{#if home}<MoveDialog {home} />{/if}
+
+<style>
+  .pages {
+    max-width: 1240px;
+  }
+  .narrow {
+    max-width: var(--content-max);
+  }
+  .wait {
+    display: grid;
+    gap: var(--space-3);
+    max-width: 43rem;
+  }
+  .lines {
+    margin-top: var(--space-6);
+  }
+</style>

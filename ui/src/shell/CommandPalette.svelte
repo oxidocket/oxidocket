@@ -17,6 +17,7 @@
   import { loadProjects } from '../state/projects.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
   import { paletteSearch } from '../search/palette.svelte.js';
+  import { loadPageCommands, pageCommands } from '../pages/actions.svelte.js';
   import { looksLikeEndpoint, paletteOrder } from '../lib/oql/quick.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
@@ -50,7 +51,7 @@
       jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
       // Endpoints rank with the commands when the query names one (or is empty),
       // otherwise after the issues found.
-      commands: searchCommands(query, paletteCommands([...(apiFirst ? visibleApi : []), ...found.commands]), recents),
+      commands: searchCommands(query, paletteCommands([...(apiFirst ? visibleApi : []), ...found.commands, ...pageCommands(query)]), recents),
       api: apiFirst ? [] : searchCommands(query, visibleApi, []).map((s) => ({ ...s, group: 'API endpoints' })),
       quick: found.sections,
     }),
@@ -63,6 +64,7 @@
     active = 0;
     loadProjects();
     paletteSearch.opened();
+    loadPageCommands();
     if (!apiCommands.length) {
       loadOpenApi()
         .then((doc) => {

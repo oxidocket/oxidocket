@@ -35,6 +35,7 @@
   import { registerCommands } from '../state/registry.svelte.js';
   import { session } from '../state/session.svelte.js';
   import TicketsOff from './projects/TicketsOff.svelte';
+  import { pagesHref } from '../lib/pages/paths.js';
   import { tooltip } from '../lib/tooltip.js';
   import { boardCommands, boardHref, lastBoard } from '../boards/links.js';
 
@@ -79,6 +80,10 @@
     meta.load();
   });
   $effect(() => meta.follow());
+  // Without tickets, a project opens on its pages.
+  $effect(() => {
+    if (meta.status === 'ready' && !ticketsOn && meta.pagesOn) navigate(pagesHref({ project: projectKey }), { replace: true });
+  });
   // The project's boards: the Boards button and "Go to board …" in the palette.
   $effect(() => {
     if (meta.status === 'ready') meta.loadBoards().catch(() => {});
@@ -261,6 +266,9 @@
       <div class="actions">
         {#if ticketsOn && (meta.boards?.length || meta.isAdmin)}
           <Button variant="secondary" icon="board" href={boardHref(project.key, meta.boards?.some((b) => b.id === lastBoard(project.key)) ? lastBoard(project.key) : undefined)} {@attach tooltip('Open board', { shortcut: 'G B' })}>Boards</Button>
+        {/if}
+        {#if meta.pagesOn}
+          <Button variant="secondary" icon="page" href={pagesHref({ project: project.key })} {@attach tooltip('Open pages', { shortcut: 'G D' })}>Pages</Button>
         {/if}
         {#if meta.isAdmin}
           <IconButton icon="settings" label="Project settings" variant="secondary" onclick={() => navigate(`/projects/${encodeURIComponent(project.key)}/settings`)} />

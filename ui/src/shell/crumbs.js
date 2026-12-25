@@ -40,6 +40,23 @@ export function crumbsFor(nav, page = {}) {
       const name = page.title || 'Board';
       return tabLabel ? [...head, { label: name, href: `/projects/${encodeURIComponent(key ?? '')}/boards/${board}` }, { label: tabLabel }] : [...head, { label: name }];
     }
+    case 'page': {
+      const project = page.projectKey || key;
+      // A permanent link does not say which project it leads to.
+      if (!project) return [{ label: page.title || 'Page' }];
+      const href = `/projects/${encodeURIComponent(project)}`;
+      const head = [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href, mono: !page.project, short: project }];
+      const pages = { label: 'Pages', href: `${href}/pages` };
+      const view = nav.query?.view;
+      if (!nav.params.path && !nav.params.id) {
+        const screen = { new: 'New page', trash: 'Trash' }[view];
+        return screen ? [...head, pages, { label: screen }] : [...head, { label: 'Pages' }];
+      }
+      const title = page.title || 'Page';
+      const screen = { edit: 'Edit', history: 'History' }[view];
+      // Its place among the pages stands above its title, on the page itself.
+      return [...head, ...(screen ? [{ label: title, href: nav.path }, { label: screen }] : [{ label: title }])];
+    }
     case 'settings':
       return [{ label: 'Settings', href: '/settings' }, { label: SETTINGS_TABS.find((t) => t.id === (tab ?? 'profile'))?.label ?? 'Not found' }];
     case 'explorer':
@@ -53,7 +70,7 @@ export function crumbsFor(nav, page = {}) {
 
 // Routes whose title names something the page loads (a project, issue, board
 // or API operation): until the page reports it, the title would show a key.
-const NAMED_BY_PAGE = { project: () => true, issue: () => true, projectSettings: () => true, board: (p) => !!p.board, explorer: (p) => !!p.op };
+const NAMED_BY_PAGE = { project: () => true, issue: () => true, projectSettings: () => true, board: (p) => !!p.board, page: (p) => !!(p.path || p.id), explorer: (p) => !!p.op };
 
 /**
  * Is the tab title final? It needs the instance name (`GET /instance` done)

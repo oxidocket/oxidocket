@@ -9,7 +9,7 @@ import { nav } from './nav.svelte.js';
 import { canCreateIssues, hasTickets } from '../lib/projects.js';
 
 // Screens that belong to one project (and set `contextProject`).
-const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue']);
+const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue', 'page']);
 
 /** The project of the screen you are on, if it belongs to one (never a stale one from earlier). */
 export const currentProject = () => (PROJECT_SCREENS.has(nav.route?.name) ? issueUi.contextProject : '');

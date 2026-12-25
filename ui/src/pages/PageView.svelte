@@ -1,0 +1,354 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+<script>
+  // A page as it reads.
+  import { tick, untrack } from 'svelte';
+  import Avatar from '../components/Avatar.svelte';
+  import Button from '../components/Button.svelte';
+  import Icon from '../components/Icon.svelte';
+  import IconButton from '../components/IconButton.svelte';
+  import Menu from '../components/Menu.svelte';
+  import PausedNote from '../components/PausedNote.svelte';
+  import { loadBasedDraft } from '../lib/drafts.js';
+  import { formatDateTime, relativeTime } from '../lib/format.js';
+  import { buildPath, pagesHref } from '../lib/pages/paths.js';
+  import { childrenOf } from '../lib/pages/tree.js';
+  import { tooltip } from '../lib/tooltip.js';
+  import { writesPaused } from '../state/instance.svelte.js';
+  import { navigate } from '../state/nav.svelte.js';
+  import { registerCommands } from '../state/registry.svelte.js';
+  import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
+  import Contents from './Contents.svelte';
+  import PageText from './PageText.svelte';
+  import TrashedNote from './TrashedNote.svelte';
+
+  /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string }} */
+  let { home, open, who } = $props();
+  const page = $derived(open.page);
+  const canEdit = $derived(home.canEdit && !page.deleted_at);
+
+  /** @type {PageText} */ let text = $state();
+  let headings = $state.raw([]);
+  /** Short pages need no table of contents. */
+  const long = $derived(headings.length >= 3);
+
+  const pathOf = (line) => buildPath(home.base, line.map((n) => n.slug), line.at(-1).short_id);
+  const trail = $derived(page.ancestors.map((a, i) => ({ id: a.id, title: a.title, href: pathOf(page.ancestors.slice(0, i + 1)) })));
+  const children = $derived(page.deleted_at ? [] : childrenOf(home.store.tree, page.id));
+  const name = $derived(page.updated_by ? page.updated_by.display_name || page.updated_by.username : 'Someone');
+  const kept = $derived(home.mayWrite ? loadBasedDraft(page.short_id, 'page') : null);
+
+  const edit = () => navigate(`${page.path}?view=edit`);
+  const history = () => navigate(`${page.path}?view=history`);
+  async function trash() {
+    const up = trail.at(-1)?.href ?? pagesHref(home.base);
+    if (await home.store.trash(page.id, page.title)) navigate(up);
+  }
+  const menu = $derived(pageMenu(home, page, { href: page.path, trash }));
+
+  // An address with a section: go there once the text is in place. The text
+  // renders at once, but pictures and fonts may still push it down.
+  const id = $derived(page.id);
+  $effect(() => {
+    void id;
+    const { hash } = location;
+    if (!hash) return;
+    // After the shell has moved focus to the title of the new screen.
+    const timers = [60, 400].map((ms, i) => setTimeout(() => (i === 0 || Math.abs(scrollY - was) < 2) && (untrack(() => text?.goTo(hash)), (was = scrollY)), ms));
+    let was = -1;
+    return () => timers.forEach(clearTimeout);
+  });
+  function onClick(e) {
+    const a = e.target.closest?.('a[href^="#"]');
+    if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey) tick().then(() => text?.goTo(a.getAttribute('href')));
+  }
+  const onPop = () => location.hash && text?.goTo(location.hash);
+
+  // Text that changes above what you read must not move it: hold on to the
+  // element at the top of the window while a new version comes in.
+  let hold = null;
+  $effect.pre(() => {
+    void page.body;
+    const lines = untrack(() => text)?.positions() ?? [];
+    const i = lines.findIndex((y) => y > 0 && y < innerHeight);
+    hold = scrollY > 0 && i >= 0 ? { slug: untrack(() => headings[i].slug), y: lines[i] } : null;
+  });
+  $effect(() => {
+    void page.body;
+    const was = hold;
+    if (!was) return;
+    tick().then(() => {
+      const i = headings.findIndex((h) => h.slug === was.slug);
+      const y = text?.positions()[i];
+      if (Number.isFinite(y) && Math.abs(y - was.y) > 1) scrollBy({ top: y - was.y, behavior: 'instant' });
+    });
+  });
+
+  $effect(() => {
+    const can = canEdit;
+    return registerCommands([
+      ...(can
+        ? [
+            { id: 'page-edit', title: 'Edit page', group: 'Open page', keys: 'e', icon: 'pencil', keywords: 'write change', run: edit },
+            { id: 'page-move', title: 'Move page', group: 'Open page', keys: 'm', icon: 'arrow-right', keywords: 'parent project', run: () => (pageUi.moving = { id: page.id, title: page.title }) },
+            { id: 'page-child', title: 'New page inside this one', group: 'Open page', icon: 'plus', keywords: 'child create', run: () => newPage(home, { parent: page }) },
+            { id: 'page-trash', title: 'Move page to trash', group: 'Open page', icon: 'trash', keywords: 'delete remove', run: trash },
+          ]
+        : []),
+      { id: 'page-history', title: 'Page history', group: 'Open page', keys: 'h', icon: 'history', keywords: 'versions changes', run: history },
+      { id: 'page-link', title: 'Copy permanent link', group: 'Open page', keys: 'y', icon: 'link', keywords: 'url share', run: () => copyLink(page) },
+    ]);
+  });
+</script>
+
+<svelte:window onpopstate={onPop} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys; this only scrolls after them) -->
+<article class="reading" onclick={onClick} aria-labelledby="page-title">
+  <div class="column">
+    {#if page.deleted_at}<TrashedNote {home} {open} by={who(open.by)} />{/if}
+    <header>
+      <div class="top">
+        <nav class="trail" aria-label="Pages above this one">
+          <a href={pagesHref(home.base)}>Pages</a>
+          {#each trail.length > 2 ? [trail[0], null, trail.at(-1)] : trail as t (t?.id ?? '')}
+            <Icon name="chevron-right" size={13} />
+            {#if t}
+              <a href={t.href}>{t.title}</a>
+            {:else}
+              <Menu label="{trail.length - 2} more pages above" placement="bottom-start" triggerClass="between" items={trail.slice(1, -1).map((m) => ({ label: m.title, icon: 'page', href: m.href }))}>
+                {#snippet trigger()}<Icon name="more" size={16} />{/snippet}
+              </Menu>
+            {/if}
+          {/each}
+        </nav>
+        <div class="tools">
+          <IconButton icon="link" label="Copy permanent link" shortcut="Y" onclick={() => copyLink(page)} />
+          {#if !page.deleted_at}
+            <Menu label="More actions for {page.title}" items={menu} triggerClass="page-actions">
+              {#snippet trigger()}<Icon name="more" size={18} />{/snippet}
+            </Menu>
+          {/if}
+          {#if canEdit}<Button icon="pencil" onclick={edit} {@attach tooltip('Edit page', { shortcut: 'E' })}>Edit</Button>{/if}
+        </div>
+      </div>
+      <h1 id="page-title" tabindex="-1">{page.title}</h1>
+      <p class="by">
+        <Avatar user={page.updated_by} size={20} decorative />
+        <span>{name} {page.version > 1 ? 'changed this' : 'wrote this'} <time datetime={page.updated_at} title={formatDateTime(page.updated_at)}>{relativeTime(page.updated_at)}</time></span>
+      </p>
+      {#if writesPaused()}<PausedNote />{/if}
+      {#if kept}
+        <p class="kept"><Icon name="refresh" size={14} />{canEdit ? 'You have unsaved changes to this page.' : 'Your unsaved changes are kept in this tab.'}{#if canEdit}<a href="{page.path}?view=edit">Continue editing</a>{/if}</p>
+      {/if}
+    </header>
+
+    {#if long}
+      <details class="contents-small">
+        <summary>On this page</summary>
+        <Contents {headings} positions={() => text?.positions() ?? []} label={false} />
+      </details>
+    {/if}
+
+    {#if page.body.trim()}
+      <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
+    {:else}
+      <div class="blank">
+        <p>This page has no text yet.</p>
+        {#if canEdit}<Button icon="pencil" onclick={edit}>Write something</Button>{/if}
+      </div>
+    {/if}
+
+    {#if children.length}
+      <section class="inside" aria-labelledby="page-inside">
+        <h2 id="page-inside">Inside this page</h2>
+        <ul role="list">
+          {#each children as c (c.id)}
+            <li>
+              <a href={pathOf([...page.ancestors, page, c])}><Icon name="page" size={16} /><span class="name">{c.title}</span><time datetime={c.updated_at}>{relativeTime(c.updated_at)}</time></a>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+  </div>
+  <aside class="rail">
+    {#if long}<Contents {headings} positions={() => text?.positions() ?? []} />{/if}
+  </aside>
+</article>
+
+<style>
+  /* The text keeps its measure; the contents stand beside it where there is
+     room, whether there are any or not, so pages do not jump sideways. */
+  .reading {
+    display: grid;
+    grid-template-columns: minmax(0, 43rem) minmax(0, 1fr);
+    gap: var(--space-16);
+  }
+  .column {
+    min-width: 0;
+  }
+  .rail {
+    min-width: 0;
+  }
+  .rail > :global(nav) {
+    position: sticky;
+    top: calc(var(--topbar-height) + var(--space-8));
+    max-width: 240px;
+    max-height: calc(100dvh - var(--topbar-height) - var(--space-16));
+    overflow-y: auto;
+  }
+  header {
+    margin-bottom: var(--space-8);
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    margin-bottom: var(--space-4);
+  }
+  .trail {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    min-width: 0;
+    color: var(--text-faint);
+    font-size: var(--text-sm);
+  }
+  .trail :global(.icon) {
+    flex: none;
+  }
+  .trail a {
+    overflow: hidden;
+    color: var(--text-muted);
+    text-decoration: none;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .trail a:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .trail :global(.between) {
+    height: 20px;
+    padding: 0 var(--space-1);
+    color: var(--text-muted);
+  }
+  h1 {
+    font-size: 2.375rem;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  h1:focus {
+    outline: none;
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex: none;
+  }
+  .tools :global(.page-actions) {
+    justify-content: center;
+    width: var(--control-md);
+    height: var(--control-md);
+    color: var(--text-muted);
+  }
+  .tools :global(.page-actions:hover) {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .by,
+  .kept {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: var(--space-3) 0 0;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .blank {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-3);
+    color: var(--text-muted);
+  }
+  .blank p {
+    margin: 0;
+  }
+  .inside {
+    margin-top: var(--space-12);
+  }
+  .inside h2 {
+    margin-bottom: var(--space-2);
+    font-size: var(--text-lg);
+  }
+  .inside ul {
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--border);
+    list-style: none;
+  }
+  .inside a {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2-5);
+    min-height: 44px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-muted);
+    text-decoration: none;
+  }
+  .inside a:hover .name {
+    text-decoration: underline;
+  }
+  .inside a :global(.icon) {
+    flex: none;
+  }
+  .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .inside time {
+    font-size: var(--text-sm);
+    white-space: nowrap;
+  }
+  .contents-small {
+    display: none;
+    margin-bottom: var(--space-6);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  .contents-small summary {
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+  .contents-small[open] summary {
+    margin-bottom: var(--space-3);
+  }
+  @media (max-width: 1200px) {
+    .reading {
+      grid-template-columns: minmax(0, 43rem);
+    }
+    .rail {
+      display: none;
+    }
+    .contents-small {
+      display: block;
+    }
+  }
+  @media (max-width: 560px) {
+    h1 {
+      font-size: 1.75rem;
+    }
+  }
+</style>

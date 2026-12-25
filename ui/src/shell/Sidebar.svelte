@@ -16,6 +16,12 @@
   import { instance } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { boardHref } from '../boards/links.js';
+  import { hasPages } from '../lib/projects.js';
+  import { pagesHref } from '../lib/pages/paths.js';
+  import { issueUi } from '../state/issueUi.svelte.js';
+  import { pageUi } from '../pages/actions.svelte.js';
+  import { projectHome } from '../pages/home.svelte.js';
+  import PageTree from '../pages/PageTree.svelte';
 
   const MAX_PROJECTS = 8;
   const primary = [
@@ -29,9 +35,15 @@
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
   const active = $derived(projects.items.filter((p) => !p.is_archived));
   const visible = $derived(active.slice(0, MAX_PROJECTS));
-  // The project in view lists its boards beneath it (none while its tickets are off).
-  const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings']);
-  const activeKey = $derived(PROJECT_ROUTES.has(nav.route?.name) && nav.params?.key ? String(nav.params.key).toUpperCase() : null);
+  // The project in view lists its boards beneath it (none while its tickets
+  // are off) and its pages: the whole tree while you read one of them.
+  const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings', 'page']);
+  const activeKey = $derived.by(() => {
+    if (!PROJECT_ROUTES.has(nav.route?.name)) return null;
+    // A permanent link to a page does not say which project it is in.
+    return (nav.params?.key ? String(nav.params.key).toUpperCase() : issueUi.contextProject) || null;
+  });
+  const reading = $derived(nav.route?.name === 'page' && pageUi.openId ? pageUi.openId : null);
   const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);
   $effect(() => {
     if (activeKey) projectMeta(activeKey).loadBoards().catch(() => {});
@@ -88,9 +100,9 @@
                 <span class="label">{p.name}</span>
                 <span class="key mono">{p.key}</span>
               </a>
-              {#if !collapsed && p.key === activeKey && activeBoards?.length}
-                <ul class="boards" role="list" aria-label="{p.name} boards">
-                  {#each activeBoards as b (b.id)}
+              {#if !collapsed && p.key === activeKey && (activeBoards?.length || hasPages(p))}
+                <ul class="boards" role="list" aria-label="In {p.name}">
+                  {#each activeBoards ?? [] as b (b.id)}
                     {@const bh = boardHref(p.key, b.id)}
                     <li>
                       <a href={bh} class="nav-item board" aria-current={nav.path === bh || nav.path.startsWith(`${bh}/`) ? 'page' : undefined}>
@@ -99,7 +111,17 @@
                       </a>
                     </li>
                   {/each}
+                  {#if hasPages(p)}
+                    {@const ph = pagesHref({ project: p.key })}
+                    <li>
+                      <a href={ph} class="nav-item board" aria-current={nav.path === ph ? 'page' : undefined}>
+                        <Icon name="page" size={14} />
+                        <span class="label">Pages</span>
+                      </a>
+                    </li>
+                  {/if}
                 </ul>
+                {#if reading}<div class="page-tree"><PageTree home={projectHome(p.key)} currentId={reading} label="Pages of {p.name}" /></div>{/if}
               {/if}
             </li>
           {/each}
@@ -243,6 +265,12 @@
   }
   .nav-item.board[aria-current='page']::before {
     left: calc(-8px - var(--space-5) - var(--space-2) - 1px);
+  }
+  /* Goes on with the line of the list above. */
+  .page-tree {
+    margin: calc(-1 * var(--space-1)) 0 var(--space-2) var(--space-5);
+    padding: var(--space-1) 0 0 var(--space-1);
+    border-left: 1px solid var(--border);
   }
   .key {
     flex-shrink: 0;

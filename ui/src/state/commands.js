@@ -9,9 +9,11 @@ import { setTheme, theme, THEME_META } from './theme.svelte.js';
 import { logout, session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
 import { nextTheme } from '../lib/theme.js';
-import { hasTickets } from '../lib/projects.js';
+import { hasPages, hasTickets } from '../lib/projects.js';
 import { contextCommands } from './registry.svelte.js';
 import { issueUi, openCreateIssue, createIssueRefusal } from './issueUi.svelte.js';
+import { createPageHere, newPageRefusal } from '../pages/actions.svelte.js';
+import { pagesHref } from '../lib/pages/paths.js';
 import { boardHref, lastBoard, lastBoardAnywhere } from '../boards/links.js';
 import { ISSUE_KEYS } from '../lib/issueKeys.js';
 import { markAllRead, notifications } from './notifications.svelte.js';
@@ -35,6 +37,12 @@ function goToBoard() {
   else navigate('/projects');
 }
 
+/** The pages of the project in view, or of the last one. */
+function goToPages() {
+  const key = issueUi.contextProject || issueUi.lastProject;
+  navigate(key ? pagesHref({ project: key }) : '/projects');
+}
+
 /** @returns {Command[]} */
 export function baseCommands() {
   return [
@@ -52,6 +60,10 @@ export function baseCommands() {
       const offered = hasTickets(listed(issueUi.contextProject));
       return { id: 'go-board', title: 'Go to board', group: 'Navigation', icon: 'board', keys: 'g b', keywords: 'kanban scrum sprint', palette: offered, help: offered, run: goToBoard };
     })(),
+    (() => {
+      const offered = hasPages(listed(issueUi.contextProject));
+      return { id: 'go-pages', title: 'Go to pages', group: 'Navigation', icon: 'page', keys: 'g d', keywords: 'documents docs wiki outline', palette: offered, help: offered, run: goToPages };
+    })(),
     { id: 'go-explorer', title: 'Go to API explorer', group: 'Navigation', icon: 'api', keys: 'g a', keywords: 'openapi docs endpoints rest', run: go('/explorer') },
     { id: 'go-notifications', title: 'Notifications', group: 'Navigation', icon: 'bell', keys: 'g n', keywords: 'inbox mentions bell alerts unread', hint: notifications.unread ? `${notifications.unread} unread` : undefined, run: go('/notifications') },
     { id: 'notifications-read', title: 'Mark all notifications read', group: 'Actions', icon: 'check', keywords: 'mark all read clear inbox notifications', run: () => markAllRead() },
@@ -64,6 +76,10 @@ export function baseCommands() {
     (() => {
       const allowed = !createIssueRefusal(issueUi.contextProject);
       return { id: 'new-issue', title: 'Create issue', group: 'Actions', icon: 'plus', keys: ISSUE_KEYS.create, keywords: 'new add ticket bug task story', palette: allowed, help: allowed, run: () => openCreateIssue() };
+    })(),
+    (() => {
+      const allowed = !newPageRefusal();
+      return { id: 'new-page', title: 'Create page', group: 'Actions', icon: 'page', keys: 'shift+c', keywords: 'new add write document doc wiki', palette: allowed, help: allowed, run: createPageHere };
     })(),
     {
       id: 'new-project',
