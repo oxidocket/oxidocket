@@ -14,7 +14,8 @@
   import { api } from '../lib/api.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
-  import { pagesHref } from '../lib/pages/paths.js';
+  import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
+  import { goToPlace } from '../lib/pages/place.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
@@ -23,6 +24,7 @@
   import { navigate } from '../state/nav.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { saved, toast } from '../state/toasts.svelte.js';
+  import { pageUi } from './actions.svelte.js';
   import PageText from './PageText.svelte';
 
   /** Without `open` it writes a new page, inside `parent` or after `after` (entries of the tree).
@@ -49,6 +51,7 @@
   let discarded = $state(false);
   /** @type {HTMLTextAreaElement} */ let titleField = $state();
   /** @type {RichEditor} */ let editor = $state();
+  /** @type {HTMLElement} */ let writing = $state();
 
   const draft = $derived({ title, body });
 
@@ -86,7 +89,43 @@
     // An existing page is opened for its text, a new one starts with its title.
     titleField?.focus();
     titleField?.setSelectionRange(title.length, title.length);
+    const { place: at } = pageUi;
+    pageUi.place = null;
+    if (at) return openAt(at);
   });
+  /** Open at the paragraph someone was reading, with the caret in it, as soon
+   * as the text is there, unless they are doing something else by then. */
+  function openAt(at) {
+    let frame = 0;
+    const until = Date.now() + 3000;
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((t) => removeEventListener(t, stop, true));
+    };
+    const look = () => {
+      // The text as it is shown until the editor is loaded, then the editor.
+      const surface = writing?.querySelector('.rich:not([hidden]) .ProseMirror');
+      const block = goToPlace(surface ?? writing?.querySelector('.markdown'), at);
+      if (surface && block) {
+        surface.focus({ preventScroll: true });
+        getSelection()?.collapse(block, 0);
+        goToPlace(surface, at);
+        return stop();
+      }
+      // Markdown as such has no paragraphs: about as far down.
+      const source = writing?.querySelector('textarea');
+      if (source?.value && source.offsetParent) {
+        const box = source.getBoundingClientRect();
+        scrollBy({ top: box.top + (at.index / at.of) * box.height - at.y, behavior: 'instant' });
+        return stop();
+      }
+      if (Date.now() < until) frame = requestAnimationFrame(look);
+      else stop();
+    };
+    ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((t) => addEventListener(t, stop, true));
+    frame = requestAnimationFrame(look);
+    return stop;
+  }
 
   // The title grows with its text.
   $effect(() => {
@@ -96,7 +135,12 @@
     titleField.style.height = `${titleField.scrollHeight}px`;
   });
 
-  const leave = (href) => navigate(href, { replace: true, force: true });
+  // Back to the page, rather than the same page once more on top of it.
+  const leave = (href) => {
+    const id = shortIdIn(href);
+    const same = (from) => (id ? shortIdIn(from.split(/[?#]/)[0]) === id : from.split('#')[0] === href) && !/[?&]view=/.test(from);
+    navigate(href, { replace: true, force: true, backIf: same });
+  };
 
   /** Go on from another version; a title is not trimmed under the caret. */
   function goOn(next, typed) {
@@ -290,7 +334,7 @@
   ></textarea>
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
-  <div class="page-text writing">
+  <div class="page-text writing" bind:this={writing}>
     <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} hideActions {saving} onsave={save} oncancel={cancel} />
   </div>
 </form>

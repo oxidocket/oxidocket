@@ -24,11 +24,15 @@ const router = createRouter(routes, {
   guard: (href) => leaveGuard?.(href) ?? true,
 });
 
-/** @param {string} href @param {{ replace?: boolean, scroll?: boolean }} [opts] */
+/** @param {string} href @param {{ replace?: boolean, scroll?: boolean, force?: boolean, backIf?: (from: string) => boolean }} [opts] */
 export const navigate = (href, opts) => router.navigate(href, opts);
 /** The path of what is shown changed: only the address bar follows. @param {string} path */
 export const correctAddress = (path) => router.correct(path);
 export const startRouter = () => router.start();
+/** The text of a screen is in place: Back can settle where one was reading. */
+export const contentReady = () => router.memory?.ready();
+/** Whether Back is returning to a place on this screen, so nothing else should scroll. */
+export const returningToPlace = () => !!router.memory?.holding();
 
 let leaveGuard = null;
 /**

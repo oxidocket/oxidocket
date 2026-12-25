@@ -11,10 +11,12 @@
   import PausedNote from '../components/PausedNote.svelte';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { buildPath, pagesHref } from '../lib/pages/paths.js';
+  import { placeIn } from '../lib/pages/place.js';
   import { childrenOf } from '../lib/pages/tree.js';
+  import { shouldIntercept } from '../lib/router.js';
   import { tooltip } from '../lib/tooltip.js';
   import { writesPaused } from '../state/instance.svelte.js';
-  import { navigate } from '../state/nav.svelte.js';
+  import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
   import Contents from './Contents.svelte';
@@ -39,7 +41,10 @@
   /** Why what someone wrote here can't be saved now. */
   const why = $derived(page.deleted_at ? 'The page is in the trash.' : home.archived ? 'The project is archived.' : !home.mayWrite ? 'You can only read this page now.' : 'Changes are paused for maintenance.');
 
-  const edit = () => navigate(`${page.path}?view=edit`);
+  function edit() {
+    pageUi.place = placeIn(text?.blocks());
+    navigate(`${page.path}?view=edit`);
+  }
   const history = () => navigate(`${page.path}?view=history`);
   async function trash() {
     const up = trail.at(-1)?.href ?? pagesHref(home.base);
@@ -53,6 +58,8 @@
   $effect(() => {
     void id;
     const { hash } = location;
+    // Back leads to where one was, also when the address names a section.
+    if (returningToPlace()) return void tick().then(contentReady);
     if (!hash) return;
     // After the shell has moved focus to the title of the new screen.
     const timers = [60, 400].map((ms, i) => setTimeout(() => (i === 0 || Math.abs(scrollY - was) < 2) && (untrack(() => text?.goTo(hash)), (was = scrollY)), ms));
@@ -61,9 +68,14 @@
   });
   function onClick(e) {
     const a = e.target.closest?.('a[href^="#"]');
-    if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey) tick().then(() => text?.goTo(a.getAttribute('href')));
+    if (!a || !shouldIntercept(e, a, location.origin)) return;
+    // The address first: the place we leave belongs to the one before.
+    e.preventDefault();
+    navigate(a.href);
+    text?.goTo(a.hash);
   }
-  const onPop = () => location.hash && text?.goTo(location.hash);
+  // An address typed by hand; Back and Forward have a place to return to.
+  const onPop = () => location.hash && !returningToPlace() && text?.goTo(location.hash);
 
   // Text that changes above what you read must not move it: hold on to the
   // element at the top of the window while a new version comes in.
@@ -104,7 +116,7 @@
 
 <svelte:window onpopstate={onPop} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys; this only scrolls after them) -->
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys) -->
 <article class="reading" onclick={onClick} aria-labelledby="page-title">
   <div class="column">
     {#if page.deleted_at}<TrashedNote {home} {open} by={who(open.by)} />{/if}

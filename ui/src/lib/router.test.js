@@ -157,7 +157,7 @@ describe('createRouter', () => {
     const r = createRouter(routes, { win, onChange });
     r.start();
     r.navigate('/projects');
-    expect(win.history.pushState).toHaveBeenCalledWith(null, '', '/projects');
+    expect(win.history.pushState).toHaveBeenCalledWith(expect.objectContaining({ from: '/' }), '', '/projects');
     expect(onChange.mock.lastCall[0].route.name).toBe('projects');
   });
 
@@ -240,8 +240,93 @@ describe('correcting an address', () => {
 
   it('does nothing when the address is right', () => {
     const { dom, router, seen } = start('/projects/OXI/pages/guide-k7m2qx9a');
+    dom.history.replaceState.mockClear();
     router.correct('/projects/OXI/pages/guide-k7m2qx9a');
     expect(dom.history.replaceState).not.toHaveBeenCalled();
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe('history and places', () => {
+  /** A window with a history that remembers states, as browsers do. */
+  function browser(path) {
+    const on = {};
+    const entries = [{ state: null, url: new URL(path, 'https://x.test') }];
+    let at = 0;
+    const win = {
+      scrollY: 0,
+      innerHeight: 500,
+      document: { documentElement: { scrollHeight: 9000 } },
+      get location() { return entries[at].url; },
+      history: {
+        get state() { return entries[at].state; },
+        pushState: (state, _, href) => (entries.splice(++at, Infinity, { state, url: new URL(href, 'https://x.test') })),
+        replaceState: (state, _, href) => (entries[at] = { state, url: new URL(href, 'https://x.test') }),
+        back: () => go(-1),
+      },
+      addEventListener: (t, f) => (on[t] ??= new Set()).add(f),
+      removeEventListener: (t, f) => on[t]?.delete(f),
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame() {},
+      scrollTo: (a, b) => ((win.scrollY = b ?? a.top), [...(on.scroll ?? [])].forEach((f) => f())),
+    };
+    const go = (by) => ((at += by), [...on.popstate].forEach((f) => f({})));
+    return { win, go, entries };
+  }
+  function start(path, guard) {
+    const b = browser(path);
+    const router = createRouter([{ path: '*', name: 'any' }], { win: b.win, onChange: () => {}, guard });
+    router.start();
+    return { ...b, router };
+  }
+  it('returns to where you were on each entry, also with the same address', () => {
+    const { win, go, router } = start('/a');
+    win.scrollTo(0, 700);
+    router.navigate('/a#x');
+    win.scrollTo(0, 1500);
+    router.navigate('/b');
+    expect(win.scrollY).toBe(0);
+    go(-1);
+    expect(win.scrollY).toBe(1500);
+    go(-1);
+    expect(win.scrollY).toBe(700);
+    go(1);
+    expect(win.scrollY).toBe(1500);
+  });
+  it('keeps the place when the address is corrected', () => {
+    const { win, go, router } = start('/a');
+    router.correct('/better');
+    win.scrollTo(0, 700);
+    router.navigate('/b');
+    go(-1);
+    expect([win.location.pathname, win.scrollY]).toEqual(['/better', 700]);
+  });
+  it('goes back instead of showing the same address twice, if that is where one came from', () => {
+    const { win, router, entries } = start('/list');
+    const done = () => router.navigate('/page', { replace: true, force: true, backIf: (from) => from === '/page' });
+    router.navigate('/page');
+    win.scrollTo(0, 700);
+    router.navigate('/page?edit');
+    done();
+    expect([win.location.pathname + win.location.search, win.scrollY]).toEqual(['/page', 700]);
+    win.history.back();
+    router.navigate('/page?edit');
+    done();
+    expect(entries.map((e) => e.url.pathname + e.url.search)).toEqual(['/list', '/page']);
+  });
+  it('remembers the entry before it when a step back was refused', () => {
+    const { win, go, router } = start('/page', (href) => href.startsWith('/page'));
+    router.navigate('/page?edit', { force: true });
+    go(-1);
+    let leaving = false;
+    const guarded = start('/list', () => leaving);
+    guarded.router.navigate('/page?edit', { force: true });
+    guarded.go(-1);
+    expect(guarded.win.location.search).toBe('?edit');
+    leaving = true;
+    guarded.router.navigate('/list', { replace: true, backIf: (from) => from === '/list' });
+    expect(guarded.win.location.pathname).toBe('/list');
+    expect(guarded.entries).toHaveLength(2);
+    expect(win.location.pathname).toBe('/page');
   });
 });
