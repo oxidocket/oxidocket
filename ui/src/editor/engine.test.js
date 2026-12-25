@@ -3,6 +3,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
+import { undo } from '@milkdown/prose/history';
+import { AllSelection, TextSelection } from '@milkdown/prose/state';
+import { expectLinear } from '../lib/testing.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
@@ -56,13 +59,57 @@ describe('text nobody touched', () => {
     expect(onchange).not.toHaveBeenCalled();
   });
 
-  it.each(Object.entries(TEXTS).filter(([, t]) => t && !t.includes('\r')))('stays beside an edit: %s', async (_, text) => {
+  it.each(Object.entries(TEXTS).filter(([, t]) => t))('stays beside an edit: %s', async (_, text) => {
     const { rich } = await mount(`${text.trimEnd()}\n\nLast words\n`);
     rich.focus();
     rich.insertText('!');
     const out = rich.getMarkdown();
     expect(out.startsWith(text.trimEnd())).toBe(true);
     expect(out.trimEnd().endsWith('Last words!')).toBe(true);
+  });
+
+  it.each(vectors.cases.filter((v) => v.markdown).map((v) => [v.name, v.markdown]))('means the same with Windows line ends, also beside an edit: %s', async (_, text) => {
+    const windows = `${text.trimEnd()}\n\nLast words\n`.replaceAll('\n', '\r\n');
+    const { rich, root } = await mount(windows);
+    const blocks = (el) => [...el.querySelectorAll('[data-layout], .md-figure, .md-file, .md-table, .md-columns')].map((b) => b.className || b.dataset.layout);
+    expect(blocks(root)).toEqual(blocks((await mount(windows.replaceAll('\r', ''))).root));
+    expect(rich.getMarkdown()).toBe(windows);
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(windows.replace('Last words', 'Last words!'));
+  });
+  it('keeps the line ends of every line when they are mixed', async () => {
+    const text = 'One\r\ntwo\n\n* a\r\n* b\n\r\n:::figure\r\n![x](/a.png)\n:::\r\n\nLast\r\n';
+    const { rich } = await mount(text);
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(text.replace('Last', 'Last!'));
+  });
+  it.each([
+    ['at the end', 'Intro\n\n[//]: # (Generated, see OXI-1)', 'Intro!\n\n[//]: # (Generated, see OXI-1)'],
+    ['at the end, with a line end', 'Intro\n\n[a]: /x\n[b]: /y\n', 'Intro!\n\n[a]: /x\n[b]: /y\n'],
+    ['at the start', '[//]: # (first)\n\nIntro', '[//]: # (first)\n\nIntro!'],
+    ['in the middle', 'One\n\n[a]: /x "T"\n\nIntro', 'One\n\n[a]: /x "T"\n\nIntro!'],
+    ['in a list item', 'Intro\n\n- a\n\n  [a]: /x\n', null],
+    ['in a quote', '> q\n>\n> [a]: /x\n> "T"\n\nIntro', null],
+    ['in a column', '::::columns\n:::column\nq\n\n[a]: /x\n:::\n:::column\nr\n:::\n::::\n\nIntro', null],
+  ])('keeps a link definition nothing uses: %s', async (_, text, after) => {
+    const { rich } = await mount(text);
+    let at = -1;
+    rich.view.state.doc.descendants((node, pos) => void (node.isText && node.text === 'Intro' && (at = pos + 5)));
+    rich.view.dispatch(rich.view.state.tr.insertText('!', at));
+    expect(rich.getMarkdown()).toBe(after ?? text.replace('Intro', 'Intro!'));
+  });
+  it('keeps a definition whose own block was edited', async () => {
+    const { rich } = await mount('> quote\n>\n> [a]: /x\n\nEnd');
+    rich.view.dispatch(rich.view.state.tr.insertText('!', 7));
+    expect(rich.getMarkdown()).toMatch(/!/);
+    expect(rich.getMarkdown()).toMatch(/^(> )?\[a\]: \/x$/m);
+  });
+  it('is empty once everything is deleted', async () => {
+    const { rich } = await mount('Intro\n\n[a]: /x');
+    rich.view.dispatch(rich.view.state.tr.delete(0, rich.view.state.doc.content.size));
+    expect(rich.getMarkdown()).toBe('');
   });
 
   it('is replaced from outside without a trace', async () => {
@@ -99,6 +146,16 @@ describe('what is typed', () => {
     const { rich } = await mount('');
     type(rich, typed);
     expect(rich.getMarkdown().trim()).toBe(text);
+  });
+  it('writes empty paragraphs and headings anywhere', async () => {
+    const { rich } = await mount('x');
+    const { schema, doc } = rich.view.state;
+    const { paragraph, heading, blockquote, bullet_list: list, list_item: item } = schema.nodes;
+    const empty = () => paragraph.create();
+    const nested = [blockquote.create(null, [empty(), blockquote.create(null, empty())]), list.create(null, item.create(null, [empty(), list.create(null, item.create({ checked: false }, empty()))])), heading.create({ level: 2 })];
+    rich.view.dispatch(rich.view.state.tr.insert(doc.content.size, nested));
+    expect(() => rich.getMarkdown()).not.toThrow();
+    expect(rich.getMarkdown()).toContain('##');
   });
   it('writes no character codes for spaces at the edges of a line', async () => {
     const { rich } = await mount('');
@@ -160,6 +217,192 @@ describe('what is typed', () => {
   });
 });
 
+describe('the clipboard', () => {
+  const paste = ({ view }, text, more = {}) => {
+    const e = new Event('paste', { bubbles: true, cancelable: true });
+    e.clipboardData = { getData: (type) => ({ 'text/plain': text, ...more })[type] ?? '', files: [], types: ['text/plain'] };
+    view.dom.dispatchEvent(e);
+  };
+  const select = ({ view }, from, to) => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)));
+  it('links the selected text to a pasted address', async () => {
+    const { rich } = await mount('see here now');
+    select(rich, 5, 9);
+    paste(rich, 'https://example.com/a');
+    expect(rich.getMarkdown()).toBe('see [here](https://example.com/a) now');
+  });
+  it('does not link it to an address that is not what it says', async () => {
+    const { rich } = await mount('see here now');
+    select(rich, 5, 9);
+    paste(rich, 'https://good.example@evil.example/');
+    expect(rich.getMarkdown()).not.toContain('](');
+  });
+  it('gives Markdown to other programs', async () => {
+    const { rich } = await mount('One **two** three\n\n- a\n- b\n');
+    const copied = () => rich.view.serializeForClipboard(rich.view.state.selection.content()).text;
+    select(rich, 1, 8);
+    expect(copied()).toBe('One **two**');
+    rich.view.dispatch(rich.view.state.tr.setSelection(new AllSelection(rich.view.state.doc)));
+    expect(copied()).toBe('One **two** three\n\n- a\n- b');
+  });
+  it('drops a paste that the browser finishes after the editor is gone', async () => {
+    const errors = [];
+    const note = (e) => (e.preventDefault(), errors.push(e.error?.message ?? e.message));
+    window.addEventListener('error', note);
+    const late = (e) => errors.push(e.message);
+    process.on('uncaughtException', late);
+    try {
+      for (const text of ['One', '```\nOne\n```']) {
+        const { rich } = await mount(text);
+        rich.focus();
+        paste(rich, '');
+        // The element that catches what the browser pastes by itself.
+        const target = rich.view.dom.parentNode.lastChild;
+        expect(target).not.toBe(rich.view.dom);
+        if ('value' in target) target.value = 'late';
+        else target.innerHTML = '<p>late</p>';
+        await rich.destroy();
+      }
+      await new Promise((done) => setTimeout(done, 120));
+    } finally {
+      window.removeEventListener('error', note);
+      process.off('uncaughtException', late);
+    }
+    expect(errors).toEqual([]);
+  });
+  it('reads pasted text as Markdown and keeps the spaces around part of a line', async () => {
+    const { rich } = await mount('One');
+    rich.focus();
+    paste(rich, ' **two** ');
+    paste(rich, 'three');
+    expect(rich.getMarkdown()).toBe('One **two** three');
+  });
+});
+
+describe('text made to be slow', () => {
+  it.each([
+    ['a word', 'a'],
+    ['words with underscores', 'b_a'],
+    ['dots', 'a.'],
+    ['spaces', '  a'],
+    ['a bare URL with punctuation', 'www.a!!!'],
+  ])('opens, takes keys and is written in time that grows with its length: %s', async (_, unit) => {
+    await expectLinear(
+      (n) => unit.repeat(n / unit.length),
+      async (text) => {
+        const { rich } = await mount(text);
+        rich.focus();
+        rich.insertText('x');
+        rich.getMarkdown();
+        open.pop().destroy();
+      },
+      4_000,
+    );
+  });
+  it('reads absurdly many delimiters as the reading view does, and keeps them', async () => {
+    const text = `${'*a* '.repeat(200)}\n\n*b*\n`;
+    const { rich, root } = await mount(text);
+    expect(root.querySelectorAll('em').length).toBe(1);
+    expect(root.textContent).toContain('*a* *a*');
+    rich.focus();
+    rich.insertText('!');
+    expect(rich.getMarkdown()).toBe(text.replace('*b*', '*b!*'));
+  });
+});
+
+describe('tables', () => {
+  const TABLE = '| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |';
+  /** Put the caret in the cell with this text and run the actions, each where the last one left it. */
+  const after = async (markdown, cell, ...actions) => {
+    const { rich } = await mount(markdown);
+    const { doc, tr } = rich.view.state;
+    let at = 0;
+    doc.descendants((node, pos) => void (node.isText && node.text === cell && (at = pos)));
+    rich.view.dispatch(tr.setSelection(TextSelection.create(doc, at)));
+    for (const action of actions) rich.run(action);
+    rich.view.state.doc.check();
+    const text = rich.getMarkdown().trimEnd();
+    // What is written is read as the same again.
+    expect((await mount(text)).rich.view.state.doc.toString().replace(/, paragraph\)$/, ')')).toBe(rich.view.state.doc.toString().replace(/, paragraph\)$/, ')'));
+    return text;
+  };
+  it.each([
+    ['a row', '4', ['deleteRow'], '| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |'],
+    ['the header: the next row takes its place', 'b', ['deleteRow'], '| 1 | 2 | 3 |\n| :- | - | -: |\n| 4 | 5 | 6 |'],
+    ['the header, twice', 'b', ['deleteRow', 'deleteRow'], '| 4 | 5 | 6 |\n| :- | - | -: |\n| | | |'],
+    ['every row under the header', '1', ['deleteRow', 'deleteRow'], '| a | b | c |\n| :- | - | -: |\n| | | |'],
+    ['and once more: the table', '1', ['deleteRow', 'deleteRow', 'deleteRow'], ''],
+    ['a column', '5', ['deleteColumn'], '| a | c |\n| :- | -: |\n| 1 | 3 |\n| 4 | 6 |'],
+    ['a column from its header', 'c', ['deleteColumn'], '| a | b |\n| :- | - |\n| 1 | 2 |\n| 4 | 5 |'],
+    ['every column: the table', 'a', ['deleteColumn', 'deleteColumn', 'deleteColumn'], ''],
+    ['the table', '1', ['deleteTable'], ''],
+  ])('removes %s', async (_, cell, actions, text) => {
+    expect(await after(TABLE, cell, ...actions)).toBe(text);
+    // In a layout block and beside other text, too.
+    const block = text && `:::table\n${text}\n:::\n\n`;
+    expect(await after(`:::table\n${TABLE}\n:::\n\nend`, cell, ...actions)).toBe(`${block}end`);
+  });
+  it('adds a row and a column', async () => {
+    expect(await after(TABLE, '2', 'rowAfter')).toBe('| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |\n| | | |\n| 4 | 5 | 6 |');
+    expect(await after(TABLE, '2', 'columnAfter')).toBe('| a | b | | c |\n| :- | - | - | -: |\n| 1 | 2 | | 3 |\n| 4 | 5 | | 6 |');
+  });
+  it.each([
+    ['its own column goes', '2', ['deleteColumn'], ':::table'],
+    ['a column before it goes', '1', ['deleteColumn'], ':::table{sort=1 dir=desc type=number}'],
+    ['a column after it goes', '3', ['deleteColumn'], ':::table{sort=2 dir=desc type=number}'],
+    ['a column comes before it', '1', ['columnAfter'], ':::table{sort=3 dir=desc type=number}'],
+    ['a column comes after it', '2', ['columnAfter'], ':::table{sort=2 dir=desc type=number}'],
+    ['the header goes', 'a', ['deleteRow'], ':::table{sort=2 dir=desc type=number}'],
+  ])('keeps the saved sort on its column when %s', async (_, cell, actions, opening) => {
+    expect((await after(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`, cell, ...actions)).split('\n')[0]).toBe(opening);
+  });
+  it('keeps the spelling of the rows nobody touched', async () => {
+    const text = '|a    |  b|\n|-----|--:|\n|one  |  1|\n|two  | 22|\n|three|333|\n';
+    const { rich } = await mount(text);
+    let at = 0;
+    rich.view.state.doc.descendants((node, pos) => void (node.text === '22' && (at = pos)));
+    rich.view.dispatch(rich.view.state.tr.insertText('x', at));
+    expect(rich.getMarkdown()).toBe(text.replace('|two  | 22|', '| two | x22 |'));
+  });
+  it('is one step to undo', async () => {
+    const { rich } = await mount(TABLE);
+    rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 4)));
+    rich.run('deleteColumn');
+    undo(rich.view.state, rich.view.dispatch);
+    expect(rich.getMarkdown()).toBe(TABLE);
+  });
+  it.each([['few', '| 3 |'], ['many', '| 4 | 5 | 6 |']])('gives a row with too %s cells back as it was', async (_, row) => {
+    const text = '| a | b |\n|---|---|\n' + `${row}\n`;
+    const { rich } = await mount(text);
+    rich.view.dispatch(rich.view.state.tr.insertText('x', 4));
+    expect(rich.getMarkdown()).toContain(row);
+    rich.view.dispatch(rich.view.state.tr.delete(4, 5));
+    expect(rich.getMarkdown()).toBe(text);
+  });
+});
+
+describe('HTML, which is text here', () => {
+  const retype = async (text, typed) => {
+    for (const char of typed) {
+      const { rich } = await mount(text);
+      rich.focus();
+      rich.insertText(char);
+      text = rich.getMarkdown();
+    }
+    return text;
+  };
+  it.each([
+    ['a comment over several lines', 'A\n\n<!-- a\n\nb -->'],
+    ['a script', '<script>\n\nx\n</script>'],
+  ])('is written back as it was after typing behind it: %s', async (_, text) => {
+    expect(await retype(text, '!?x')).toBe(`${text}!?x`);
+  });
+  it('has no character codes for line ends when it is no longer HTML', async () => {
+    const { rich } = await mount('<!-- a\n\nb -->');
+    rich.view.dispatch(rich.view.state.tr.delete(11, 14));
+    expect(rich.getMarkdown().trimEnd()).toBe('\\<!-- a\nb');
+  });
+});
+
 describe('safety', () => {
   it('shows HTML as text', async () => {
     const { root } = await mount(TEXTS.html);
@@ -179,6 +422,11 @@ describe('safety', () => {
     const { root, rich } = await mount(`![a](</${trick}/evil.example/1.png>) [b](</${trick}/evil.example/x>)\n\n:::figure\n![a](</${trick}/evil.example/2.png>)\n:::\n`);
     rich.view.pasteHTML('<p><a href="/\t/evil.example/y">c</a><img src="/\t/evil.example/3.png"></p>');
     expect(root.querySelector('img[src], a[href]')).toBeNull();
+  });
+  it('makes no link of a pasted one to an unsafe address', async () => {
+    const { rich } = await mount('');
+    rich.view.pasteHTML('<p><a href="javascript:alert(1)">a</a> <a href="https://user@evil.example/">b</a> <a href="/ok">c</a></p>');
+    expect(rich.getMarkdown().trim()).toBe('a b [c](/ok)');
   });
   it('makes no link to an unsafe address', async () => {
     const { root, rich } = await mount('[x](javascript:alert(1)) [y](data:text/html,1)\n');

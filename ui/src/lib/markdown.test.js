@@ -84,6 +84,12 @@ describe('renderMarkdown XSS', () => {
     expect(attrsEverywhere(f).filter((a) => /^on|^style$|^id$|^class$|^name$/.test(a))).toEqual([]);
   });
 
+  it('lets no class through but those of layout blocks', () => {
+    const f = dom('```js\nx\n```\n\n~~~"md-w-50\ny\n~~~\n\n:::figure{width=50}\n![a](/a.png)\n:::');
+    expect(f.querySelectorAll('pre code')).toHaveLength(2);
+    expect([...f.querySelectorAll('[class]')].map((el) => el.className)).toEqual(['md-figure md-align-center md-w-50']);
+  });
+
   const badLinks = [
     '[x](javascript:alert(1))',
     '[x](JaVaScRiPt:alert(1))',

@@ -9,8 +9,8 @@
 
   /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu.
    * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean }, narrow: boolean, controls: string,
-   *          onaction: (id: string) => void }} */
-  let { format, narrow, controls, onaction } = $props();
+   *          onaction: (id: string) => void, onleave: () => void }} */
+  let { format, narrow, controls, onaction, onleave } = $props();
 
   const RARE = ['strike', 'code', 'numbers'];
   const groups = $derived(BUTTONS.map((g) => (narrow ? g.filter((b) => !RARE.includes(b.id)) : g)));
@@ -35,6 +35,11 @@
     const all = stops();
     const i = all.indexOf(document.activeElement);
     if (i < 0) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      return onleave();
+    }
     const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: all.length - 1 }[e.key];
     if (to === undefined) return;
     e.preventDefault();
@@ -45,7 +50,7 @@
 </script>
 
 <!-- svelte-ignore a11y_interactive_supports_focus (its buttons take the focus) -->
-<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-controls={controls} {onkeydown} onfocusin={(e) => (stop = Math.max(0, stops().indexOf(e.target)))}>
+<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-keyshortcuts="Alt+F10" aria-controls={controls} {onkeydown} onfocusin={(e) => (stop = Math.max(0, stops().indexOf(e.target)))}>
   <Menu items={styles} label="Text style: {STYLES.find((s) => s.id === format.style)?.label ?? 'Heading'}" placement="bottom-start" triggerClass="text-style">
     {#snippet trigger()}
       <span class="style-name" class:short={narrow}>{narrow ? (format.style === 'text' ? 'T' : format.style.toUpperCase()) : (STYLES.find((s) => s.id === format.style)?.label ?? 'Heading')}</span>
