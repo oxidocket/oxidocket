@@ -19,6 +19,10 @@
     { "markdown": "``` a `b` @ada\n@bob", "mentions": ["ada", "bob"] },
     { "markdown": "    ```\n\n@ada", "mentions": ["ada"] },
     { "markdown": "1. a\n\n    @ada\n\nb\n\n    @bob", "mentions": ["ada"] },
-    { "markdown": "text\n    @ada", "mentions": ["ada"] }
+    { "markdown": "text\n    @ada", "mentions": ["ada"] },
+    { "markdown": "| a | b |\n|---|---|\n2. x\n\n    @ada", "mentions": ["ada"] },
+    { "markdown": "| a | b |\n|---|---|\n| 1 | 2 |\n2. x\n\n    @ada", "mentions": ["ada"] },
+    { "markdown": "| a | b |\n|---|---|\n| 1 | 2 |\n-\n    @ada", "mentions": ["ada"] },
+    { "markdown": "- x\n[r]: /x\n\n    @ada", "mentions": ["ada"] }
   ]
 }
