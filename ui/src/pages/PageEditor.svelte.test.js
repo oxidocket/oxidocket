@@ -94,6 +94,18 @@ describe('saving', () => {
 });
 
 describe('drafts', () => {
+  it('stay when the project has no room for more text', async () => {
+    api.patch.mockRejectedValue(new ApiError(409, { type: 'page_text_quota_exceeded', status: 409, detail: 'the pages of this project have reached 2 GiB of text' }));
+    edit();
+    retitle('One more');
+    cmdEnter();
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe("Install wasn't saved: The pages of this project have reached 2 GiB of text"));
+    expect(document.body.textContent).not.toContain('changed this while');
+    expect(navigate).not.toHaveBeenCalled();
+    stop();
+    edit();
+    expect(field().value).toBe('One more');
+  });
   it('come back after leaving, and can be discarded', async () => {
     edit();
     retitle('Half a tit');
