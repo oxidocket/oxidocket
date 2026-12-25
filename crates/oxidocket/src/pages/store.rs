@@ -305,7 +305,7 @@ pub(super) async fn save_text(
         .bind(version - MAX_VERSIONS)
         .execute(&mut *w.conn)
         .await?;
-    Ok(())
+    tree::check_text(w.conn, project_id).await
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

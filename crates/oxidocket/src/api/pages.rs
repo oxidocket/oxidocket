@@ -171,7 +171,8 @@ async fn update_page(
 }
 
 /// Move a page, with everything below it, to another place in its project or
-/// to another project (members of both).
+/// to another project (admins of the project it leaves who are members of the
+/// other one). Pages below that are in the trash stay in the old project.
 #[utoipa::path(
     post, path = "/pages/{page}/move", tag = "pages", operation_id = "movePage",
     params(("page" = String, Path, description = "Page id or short id")),

@@ -48,6 +48,10 @@ pub const MAX_PAGES: i64 = 10_000;
 /// Versions kept of one page: older ones are deleted by a save.
 pub const MAX_VERSIONS: i32 = 1_000;
 
+/// Bytes that the page texts of a project may take, versions and trash
+/// included.
+pub const MAX_TEXT: i64 = 2 << 30;
+
 pub fn page_topic(page_id: Uuid) -> String {
     format!("page:{page_id}")
 }

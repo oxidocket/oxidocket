@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+mod log_support;
 mod portability_support;
 mod work_support;
 
@@ -12,7 +13,8 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, trash};
+use log_support::Logs;
+use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -165,6 +167,12 @@ async fn assert_sound(pool: &PgPool) {
          UNION ALL SELECT 'rank: ' || id FROM pages WHERE rank !~ '^[0-9a-z]{12}$'
          UNION ALL SELECT 'version: ' || p.id FROM pages p LEFT JOIN page_versions v
                       ON v.page_id = p.id AND v.version = p.version WHERE v.id IS NULL
+         UNION ALL SELECT 'usage: ' || p.id FROM projects p LEFT JOIN page_text_usage u ON u.project_id = p.id
+                    WHERE COALESCE(u.bytes, 0) <>
+                          (SELECT COALESCE(sum(octet_length(title) + octet_length(body)), 0)
+                             FROM pages WHERE project_id = p.id)
+                        + (SELECT COALESCE(sum(octet_length(v.title) + octet_length(v.body)), 0)
+                             FROM page_versions v JOIN pages g ON g.id = v.page_id WHERE g.project_id = p.id)
          UNION ALL SELECT 'value elsewhere: ' || v.id FROM pi_values v
                      JOIN pages p ON v.owner_table = 'pages' AND v.owner_id = p.id::text
                     WHERE v.project_id <> p.project_id
@@ -1005,7 +1013,8 @@ async fn moves_at_once_cannot_make_a_circle(pool: PgPool) {
 async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
     let app = TestApp::new(pool.clone());
     let t = team(&app, "SEC").await;
-    create_project(&app, &t.member, "OWN").await;
+    create_project(&app, &t.admin, "OWN").await;
+    add_member(&app, "OWN", &t.admin, &t.member, "member").await;
     let taken = page(&app, &t.member, "OWN", "Guide", None).await;
     let address = |n: i32| json!({ "title": format!("t{n}@example.com"), "body": format!("b{n}@example.com") });
     let top = page(&app, &t.member, "SEC", "Guide", None).await;
@@ -1025,9 +1034,18 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
     .assert_status(200);
     delete(&app, &t.member, &gone).await.assert_status(204);
 
+    // A member may not take it away, also not one of both.
+    let away = json!({ "project": "OWN", "parent_id": null });
+    let refused = move_to(&app, &t.member, &top, away).await;
+    refused.assert_status(403);
+    assert!(
+        refused.text().contains("project admin"),
+        "{}",
+        refused.text()
+    );
     let res = move_to(
         &app,
-        &t.member,
+        &t.admin,
         &top,
         json!({ "project": "OWN", "parent_id": null }),
     )
@@ -1043,12 +1061,13 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         titles(&app, &t.member, "OWN").await,
         ["Guide", "Guide", "Guide/t1@example.com"]
     );
-    assert_eq!(trashed(&app, &t.member, "SEC").await, []);
+    // What was deleted before stays, with the people who can restore it.
     assert_eq!(
-        trashed(&app, &t.member, "OWN").await,
+        trashed(&app, &t.member, "SEC").await,
         [("t2@example.com".into(), 1)]
     );
-    // Texts still open, also of versions and of what was in the trash.
+    assert_eq!(trashed(&app, &t.member, "OWN").await, []);
+    // Texts still open, also of versions and of what stayed.
     let old = get(
         &app,
         &t.member,
@@ -1059,7 +1078,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
     let back = restore(&app, &t.member, &gone).await;
     assert_eq!(
         (&back.json["body"], &back.json["parent_id"]),
-        (&json!("b2@example.com"), &child["id"])
+        (&json!("b2@example.com"), &Value::Null)
     );
     // The old project's people have lost it, and its old link says no more
     // than any other.
@@ -1071,7 +1090,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         "SELECT action, project_id = $1::uuid, data FROM audit_log WHERE action LIKE 'page.move%' ORDER BY id",
     )
     .bind(t.id()).fetch_all(&pool).await.unwrap();
-    let pages = json!({ "pages": 3 });
+    let pages = json!({ "pages": 2 });
     assert_eq!(
         logged,
         [
@@ -1083,9 +1102,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
     let sib = page(&app, &t.member, "OWN", "sib", Some(&taken)).await;
     let other = page(&app, &t.member, "SEC", "other", None).await;
     let to = json!({ "project": "OWN", "parent_id": id(&taken), "before_id": id(&sib) });
-    move_to(&app, &t.member, &other, to)
-        .await
-        .assert_status(200);
+    move_to(&app, &t.admin, &other, to).await.assert_status(200);
     let order = titles(&app, &t.member, "OWN").await;
     let at = |t: &str| order.iter().position(|o| o == t).unwrap();
     assert!(at("Guide/other") < at("Guide/sib"));
@@ -1095,9 +1112,9 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
 async fn moves_that_cross_do_not_deadlock(pool: PgPool) {
     let app = TestApp::new(own_pool(pool.clone()).await);
     let t = team(&app, "AAA").await;
-    create_project(&app, &t.member, "BBB").await;
-    let mut a = page(&app, &t.member, "AAA", "a", None).await;
-    let mut b = page(&app, &t.member, "BBB", "b", None).await;
+    create_project(&app, &t.admin, "BBB").await;
+    let mut a = page(&app, &t.admin, "AAA", "a", None).await;
+    let mut b = page(&app, &t.admin, "BBB", "b", None).await;
     for n in 0..10 {
         let (there, back) = if n % 2 == 0 {
             ("BBB", "AAA")
@@ -1106,12 +1123,12 @@ async fn moves_that_cross_do_not_deadlock(pool: PgPool) {
         };
         let to = |project: &str| json!({ "project": project, "parent_id": null });
         let (x, y, z) = tokio::join!(
-            move_to(&app, &t.member, &a, to(there)),
-            move_to(&app, &t.member, &b, to(back)),
+            move_to(&app, &t.admin, &a, to(there)),
+            move_to(&app, &t.admin, &b, to(back)),
             // Someone edits meanwhile, with the lock of the wrong project.
             patch(
                 &app,
-                &t.member,
+                &t.admin,
                 &a,
                 json!({ "version": n + 1, "body": format!("n{n}") })
             ),
@@ -1444,7 +1461,7 @@ async fn events_say_what_changed_but_no_titles(pool: PgPool) {
 async fn following_a_page_ends_with_access_to_it(pool: PgPool) {
     let app = TestApp::new(own_pool(pool).await);
     let t = team(&app, "SEC").await;
-    create_project(&app, &t.member, "OWN").await;
+    create_project(&app, &t.admin, "OWN").await;
     listen(&app).await;
     let follow = async |by: &TestUser, p: &Value| {
         let (status, mut stream, _) = open(&app, Some(by), &format!("page:{}", id(p))).await;
@@ -1470,7 +1487,7 @@ async fn following_a_page_ends_with_access_to_it(pool: PgPool) {
     assert_eq!(project.next().await.0, "ready");
     move_to(
         &app,
-        &t.member,
+        &t.admin,
         &top,
         json!({ "project": "OWN", "parent_id": null }),
     )
@@ -1606,18 +1623,7 @@ async fn a_project_has_a_greatest_number_of_pages(pool: PgPool) {
     create_project(&app, &t.member, "OWN").await;
     let own = page(&app, &t.member, "OWN", "own", None).await;
     page(&app, &t.member, "OWN", "below", Some(&own)).await;
-    // Short ids from the digits 2 to 9.
-    sqlx::query(
-        "INSERT INTO pages (id, short_id, project_id, title, slug, body, rank)
-         SELECT gen_random_uuid(), translate(lpad(to_oct(n), 8, '0'), '01234567', '23456789'),
-                $1::uuid, 'n', 'n' || n, '', lpad(n::text, 12, '0')
-           FROM generate_series(1, $2) n",
-    )
-    .bind(t.id())
-    .bind(i32::try_from(MAX_PAGES).unwrap() - 1)
-    .execute(&pool)
-    .await
-    .unwrap();
+    fill(&pool, t.id(), i32::try_from(MAX_PAGES).unwrap() - 1).await;
     let to = json!({ "project": "SEC", "parent_id": null });
     move_to(&app, &t.member, &own, to).await.assert_status(409);
     page(&app, &t.member, "SEC", "the last one", None).await;
@@ -1629,4 +1635,454 @@ async fn a_project_has_a_greatest_number_of_pages(pool: PgPool) {
     )
     .await
     .assert_status(409);
+}
+
+/// `n` pages at the top level, with ranks next to each other. Their short ids
+/// are of the digits 2 to 9.
+async fn fill(pool: &PgPool, project: &str, n: i32) {
+    sqlx::query(
+        "INSERT INTO pages (id, short_id, project_id, title, slug, body, rank)
+         SELECT gen_random_uuid(), translate(lpad(to_oct(n), 8, '0'), '01234567', '23456789'),
+                $1::uuid, 'n', 'n' || n, '', lpad(n::text, 12, '0')
+           FROM generate_series(1, $2) n",
+    )
+    .bind(project)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// How many statements `work` sends to the database.
+async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
+    // What is logged at all is decided for the process: one at a time, and
+    // other tests may just have switched it off.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    for _ in 0..100 {
+        let logs = Logs::default();
+        let guard = logs.capture();
+        let count = || logs.text().matches("sqlx::query: ").count();
+        sqlx::query("SELECT 1").execute(pool).await.unwrap();
+        if count() == 0 {
+            continue;
+        }
+        let before = count();
+        let out = work.await;
+        let n = count() - before;
+        drop(guard);
+        assert!(n > 3, "statements are logged");
+        return (n, out);
+    }
+    panic!("statements are not logged");
+}
+
+/// Everyone who writes in the project waits for these: they may not take one
+/// round trip per page.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn large_trees_take_no_more_statements_than_small_ones(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    create_project(&app, &t.admin, "OWN").await;
+    page(&app, &t.admin, "OWN", "there", None).await;
+    let mut counts = Vec::new();
+    for size in [2, 12] {
+        // Live children, and as many that were deleted on their own.
+        let top = page(&app, &t.member, "SEC", "top", None).await;
+        for n in 0..size * 2 {
+            let child = page(&app, &t.member, "SEC", &format!("c{n}"), Some(&top)).await;
+            if n % 2 == 0 {
+                delete(&app, &t.member, &child).await.assert_status(204);
+            }
+        }
+        let (trash, res) = statements(&pool, delete(&app, &t.admin, &top)).await;
+        res.assert_status(204);
+        let (back, res) = statements(&pool, restore(&app, &t.admin, &top)).await;
+        res.assert_status(200);
+        delete(&app, &t.admin, &top).await.assert_status(204);
+        let (purge, res) = statements(&pool, delete_forever(&app, &t.admin, &top)).await;
+        res.assert_status(204);
+        // The same tree, moved out.
+        let top = page(&app, &t.member, "SEC", "top", None).await;
+        for n in 0..size * 2 {
+            let child = page(&app, &t.member, "SEC", &format!("c{n}"), Some(&top)).await;
+            if n % 2 == 0 {
+                delete(&app, &t.member, &child).await.assert_status(204);
+            }
+        }
+        let to = json!({ "project": "OWN", "parent_id": null });
+        let (out, res) = statements(&pool, move_to(&app, &t.admin, &top, to)).await;
+        res.assert_status(200);
+        counts.push([trash, back, purge, out]);
+        assert_sound(&pool).await;
+    }
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(trashed(&app, &t.admin, "SEC").await.len(), 28);
+}
+
+/// Making room between crowded siblings looks at a window that doubles.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn respacing_a_long_list_takes_few_statements(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    let mut counts = Vec::new();
+    for size in [50, 3200] {
+        sqlx::query("DELETE FROM pages")
+            .execute(&pool)
+            .await
+            .unwrap();
+        fill(&pool, t.id(), size).await;
+        let middle: Value = sqlx::query_scalar("SELECT to_jsonb(id) FROM pages WHERE slug = $1")
+            .bind(format!("n{}", size / 2))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let body = json!({ "title": "new", "after_id": middle });
+        let (n, res) = statements(&pool, post(&app, &t.member, "/projects/SEC/pages", body)).await;
+        res.assert_status(201);
+        counts.push(n);
+    }
+    assert!(counts[1] <= counts[0] + 16, "{counts:?}");
+}
+
+/// The list that trashed pages move up to is full at its end.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn pages_left_behind_find_room_in_a_full_list(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    let first = page(&app, &t.member, "SEC", "first", None).await;
+    let top = page(&app, &t.member, "SEC", "top", None).await;
+    for n in 0..3 {
+        let child = page(&app, &t.member, "SEC", &format!("c{n}"), Some(&top)).await;
+        delete(&app, &t.member, &child).await.assert_status(204);
+    }
+    let last = page(&app, &t.member, "SEC", "last", None).await;
+    sqlx::query("UPDATE pages SET rank = 'zzzzzzzzzzzz' WHERE id = $1::uuid")
+        .bind(id(&last))
+        .execute(&pool)
+        .await
+        .unwrap();
+    delete(&app, &t.member, &top).await.assert_status(204);
+    delete_forever(&app, &t.admin, &top)
+        .await
+        .assert_status(204);
+    assert_sound(&pool).await;
+    for title in ["c0", "c1", "c2"] {
+        let found: Value = sqlx::query_scalar("SELECT to_jsonb(p) FROM pages p WHERE slug = $1")
+            .bind(title)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        restore(&app, &t.member, &found).await.assert_status(200);
+    }
+    let order = titles(&app, &t.member, "SEC").await;
+    assert_eq!(order, ["first", "last", "c0", "c1", "c2"]);
+    drop(first);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    create_project(&app, &t.member, "OWN").await;
+    let p = page(&app, &t.member, "SEC", "p", None).await;
+    let own = page(&app, &t.member, "OWN", "own", None).await;
+    let used = async |bytes: i64| {
+        sqlx::query("UPDATE page_text_usage SET bytes = $2 WHERE project_id = $1::uuid")
+            .bind(t.id())
+            .bind(bytes)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    // A title of one byte, twice: in the page and in its version.
+    let new = || {
+        post(
+            &app,
+            &t.member,
+            "/projects/SEC/pages",
+            json!({ "title": "x" }),
+        )
+    };
+    used(MAX_TEXT - 1).await;
+    let edit = patch(&app, &t.member, &p, json!({ "version": 1, "body": "xy" })).await;
+    let moved = move_to(
+        &app,
+        &t.member,
+        &own,
+        json!({ "project": "SEC", "parent_id": null }),
+    )
+    .await;
+    for res in [new().await, edit, moved] {
+        res.assert_status(409);
+        assert_eq!(res.json["type"], "page_text_quota_exceeded");
+    }
+    assert_eq!(
+        titles(&app, &t.viewer, "SEC").await,
+        ["p"],
+        "nothing was kept"
+    );
+    // The last bytes can be used. What takes no space still works, and
+    // deleting makes room.
+    used(MAX_TEXT - 2).await;
+    new().await.assert_status(201);
+    new().await.assert_status(409);
+    patch(&app, &t.member, &p, json!({ "version": 1, "slug": "q" }))
+        .await
+        .assert_status(200);
+    delete(&app, &t.member, &p).await.assert_status(204);
+    new().await.assert_status(409);
+    delete_forever(&app, &t.admin, &p).await.assert_status(204);
+    new().await.assert_status(201);
+}
+
+/// Run `request` until it waits for the lock of `project`, change something
+/// with `sql` meanwhile (`$1` is the project), and return the answer.
+async fn meanwhile<T>(
+    app: &TestApp,
+    project: &str,
+    sql: &'static str,
+    request: impl Future<Output = T>,
+) -> T {
+    let mut tx = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR NO KEY UPDATE")
+        .bind(project)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(sql)
+        .bind(project)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let change = async {
+        app.waiting_for_a_lock(1).await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(request, change).0
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_project_archived_meanwhile_is_left_alone(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = team(&app, "SEC").await;
+    let p = page(&app, &t.member, "SEC", "kept", None).await;
+    let gone = page(&app, &t.member, "SEC", "gone", None).await;
+    delete(&app, &t.member, &gone).await.assert_status(204);
+    let writes = operations(&p).into_iter().filter(|(method, path, ..)| {
+        *method != Method::GET && !path.ends_with("/restore") && !path.contains("permanent")
+    });
+    let mut requests: Vec<_> = writes.map(|(m, path, body, _)| (m, path, body)).collect();
+    requests.push((
+        Method::POST,
+        format!("/pages/{}/restore", id(&gone)),
+        Value::Null,
+    ));
+    let forever = format!("/pages/{}?permanent=true", id(&gone));
+    requests.push((Method::DELETE, forever, Value::Null));
+    for (method, path, body) in requests {
+        let request = send(&app, &t.admin, method.clone(), &path, body);
+        let sql = "UPDATE projects SET is_archived = true WHERE id = $1::uuid";
+        let res = meanwhile(&app, t.id(), sql, request).await;
+        assert_eq!(res.status.as_u16(), 409, "{method} {path}: {}", res.text());
+        archive(&app, &t.admin, false).await;
+    }
+    assert_eq!(titles(&app, &t.member, "SEC").await, ["kept"]);
+    assert_eq!(trashed(&app, &t.member, "SEC").await, [("gone".into(), 1)]);
+}
+
+/// What a move checked about the project it goes to may change while it waits.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_checks_its_target_again(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "SEC").await;
+    create_project(&app, &t.member, "OWN").await;
+    let own = page(&app, &t.member, "OWN", "own", None).await;
+    for (sql, undo, status) in [
+        (
+            "UPDATE project_members SET role = 'viewer' WHERE project_id = $1::uuid AND role = 'member'",
+            "UPDATE project_members SET role = 'member' WHERE project_id = $1::uuid AND user_id = $2",
+            403,
+        ),
+        (
+            "UPDATE projects SET is_archived = true WHERE id = $1::uuid",
+            "UPDATE projects SET is_archived = false WHERE id = $1::uuid AND $2::uuid IS NOT NULL",
+            409,
+        ),
+        (
+            "UPDATE projects SET pages_enabled = false WHERE id = $1::uuid",
+            "UPDATE projects SET pages_enabled = true WHERE id = $1::uuid AND $2::uuid IS NOT NULL",
+            422,
+        ),
+        (
+            "DELETE FROM project_members WHERE project_id = $1::uuid AND role = 'member'",
+            "SELECT 1 FROM projects WHERE id = $1::uuid AND $2::uuid IS NOT NULL",
+            422,
+        ),
+    ] {
+        let to = json!({ "project": "SEC", "parent_id": null });
+        let request = move_to(&app, &t.member, &own, to);
+        let res = meanwhile(&app, t.id(), sql, request).await;
+        assert_eq!(res.status.as_u16(), status, "{sql}: {}", res.text());
+        sqlx::query(undo)
+            .bind(uuid::Uuid::parse_str(t.id()).unwrap())
+            .bind(t.member.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(titles(&app, &t.member, "OWN").await, ["own"]);
+}
+
+/// Restored at the last moment: the purge has found the page already, and
+/// waits for the project.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_restored_meanwhile_is_not_purged(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "SEC").await;
+    let p = page(&app, &t.member, "SEC", "saved", None).await;
+    delete(&app, &t.member, &p).await.assert_status(204);
+    sqlx::query("UPDATE pages SET deleted_at = now() - interval '31 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(trash::queue_due(&mut conn).await.unwrap());
+    let sql =
+        "UPDATE pages SET deleted_at = NULL, trash_root_id = NULL WHERE project_id = $1::uuid";
+    meanwhile(&app, t.id(), sql, run_jobs(&app)).await;
+    assert_eq!(titles(&app, &t.member, "SEC").await, ["saved"]);
+}
+
+/// A stream goes along with the page: what happens to the new project counts
+/// at once, for the page and for those below it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_stream_follows_a_page_to_its_new_project(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = team(&app, "SEC").await;
+    listen(&app).await;
+    for (n, what) in ["removed", "off", "back and off"].into_iter().enumerate() {
+        let key = format!("NEW{n}");
+        create_project(&app, &t.admin, &key).await;
+        add_member(&app, &key, &t.admin, &t.viewer, "viewer").await;
+        let top = page(&app, &t.member, "SEC", "top", None).await;
+        let below = page(&app, &t.member, "SEC", "below", Some(&top)).await;
+        let topic = format!("page:{}", id(&below));
+        let (_, mut stream, _) = open(&app, Some(&t.viewer), &topic).await;
+        assert_eq!(stream.next().await.0, "ready");
+        let to = |key: &str| {
+            move_to(
+                &app,
+                &t.admin,
+                &top,
+                json!({ "project": key, "parent_id": null }),
+            )
+        };
+        to(&key).await.assert_status(200);
+        // Still there: they can read it in the new project too.
+        let edit = json!({ "version": 1, "body": "x" });
+        patch(&app, &t.admin, &below, edit).await.assert_status(200);
+        assert_eq!(stream.next().await.0, "page.updated");
+        let off = json!({ "pages_enabled": false });
+        let ended = match what {
+            "removed" => {
+                let member = format!("/projects/{key}/members/{}", t.viewer.id);
+                send(&app, &t.admin, Method::DELETE, &member, Value::Null).await
+            }
+            "off" => {
+                send(
+                    &app,
+                    &t.admin,
+                    Method::PATCH,
+                    &format!("/projects/{key}"),
+                    off,
+                )
+                .await
+            }
+            _ => {
+                to("SEC").await.assert_status(200);
+                // The project it left is no matter any more.
+                send(
+                    &app,
+                    &t.admin,
+                    Method::PATCH,
+                    &format!("/projects/{key}"),
+                    off.clone(),
+                )
+                .await
+                .assert_status(200);
+                send(&app, &t.admin, Method::PATCH, "/projects/SEC", off).await
+            }
+        };
+        assert!(ended.status.is_success(), "{}", ended.text());
+        assert_eq!(stream.next().await.0, "revoked", "{what}");
+    }
+}
+
+/// Page writes change the usage of their project several times, and a project
+/// edit locks the project against all of them: neither may wait for the other
+/// in a circle.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn page_writes_and_project_edits_do_not_deadlock(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "AAA").await;
+    create_project(&app, &t.admin, "BBB").await;
+    let mut a = page(&app, &t.admin, "AAA", "a", None).await;
+    let b = page(&app, &t.admin, "AAA", "b", None).await;
+    for n in 0..15 {
+        let there = if n % 2 == 0 { "BBB" } else { "AAA" };
+        let gone = page(&app, &t.admin, there, "gone", None).await;
+        delete(&app, &t.admin, &gone).await.assert_status(204);
+        let edit = async |key: &str| {
+            let body = json!({ "name": format!("{key} {n}") });
+            send(
+                &app,
+                &t.admin,
+                Method::PATCH,
+                &format!("/projects/{key}"),
+                body,
+            )
+            .await
+        };
+        let text = json!({ "version": n + 1, "body": "x".repeat(n * 100 + 1) });
+        let to = json!({ "project": there, "parent_id": null });
+        let new = json!({ "title": "new", "body": "text" });
+        let (moved, saved, made, purged, one, two) = tokio::join!(
+            move_to(&app, &t.admin, &a, to),
+            patch(&app, &t.admin, &b, text),
+            post(&app, &t.admin, "/projects/AAA/pages", new),
+            delete_forever(&app, &t.admin, &gone),
+            edit("AAA"),
+            edit("BBB"),
+        );
+        for res in [&moved, &saved, &made, &purged, &one, &two] {
+            assert!(res.status.is_success(), "{}: {}", res.status, res.text());
+        }
+        a = moved.json.clone();
+    }
+    assert_sound(&pool).await;
+}
+
+/// Deleting a user changes pages without the locks of their projects. It must
+/// not wait for the usage, which someone who holds such a lock may have.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn changes_without_text_leave_the_usage_alone(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool.clone()).await);
+    let t = team(&app, "SEC").await;
+    page(&app, &t.member, "SEC", "p", None).await;
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE page_text_usage SET bytes = bytes")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let changed = sqlx::query("UPDATE pages SET created_by = NULL, updated_by = NULL")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
 }
