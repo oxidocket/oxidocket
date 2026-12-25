@@ -14,6 +14,7 @@ use super::{
     tree::{self, Below},
 };
 use crate::{
+    attachments::moves as files,
     auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
     work::{access::ProjectAccess, rank::Placement},
@@ -54,7 +55,8 @@ impl MovePage {
 }
 
 /// Move a live page to `target`, its own project or another one. The writer
-/// holds the locks of both, and the user may write in both.
+/// holds the locks of both, and the user may write in both. `file_quota` is
+/// what the files of a project may take, in bytes.
 ///
 /// People of the old project lose a page that leaves it, and only admins may
 /// take something away for good. So they decide, and what is in the trash
@@ -64,6 +66,7 @@ pub async fn move_page(
     page: &PageAccess,
     target: &ProjectAccess,
     to: &MovePage,
+    file_quota: u64,
 ) -> ApiResult<()> {
     let source = &page.project;
     let leaves = source.id != target.id;
@@ -96,7 +99,10 @@ pub async fn move_page(
             .await?;
     let slug = tree::free_slug(w.conn, place.list, page.id, &slug).await?;
     let ids: Vec<Uuid> = subtree.into_iter().map(|(id, _)| id).collect();
+    let mut files = files::Moved::default();
     if leaves {
+        // Before the pages are touched: see the lock order.
+        files = files::with_pages(w.conn, w.secret, target.id, &ids, file_quota).await?;
         tree::leave_behind(w, source.id, page.id, &ids, old_parent).await?;
     }
     tree::defer_ranks(w.conn).await?;
@@ -123,25 +129,18 @@ pub async fn move_page(
     }
     if leaves {
         fields.push("project");
+        if files.rewritten.contains(&page.id) {
+            fields.push("body");
+        }
         move_values(w, target.id, &ids).await?;
         tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
         // other: not everyone who reads one may know of it.
-        let pages = ids.len();
-        w.audit(
-            "page.move_out",
-            source.id,
-            page.id,
-            json!({ "pages": pages }),
-        )
-        .await?;
-        w.audit(
-            "page.move_in",
-            target.id,
-            page.id,
-            json!({ "pages": pages }),
-        )
-        .await?;
+        let moved =
+            json!({ "pages": ids.len(), "files": files.files, "files_copied": files.copied });
+        w.audit("page.move_out", source.id, page.id, moved.clone())
+            .await?;
+        w.audit("page.move_in", target.id, page.id, moved).await?;
         // An event of its own for those who follow the project it left.
         w.publish_to_project(
             source.id,

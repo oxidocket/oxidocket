@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Attachments in Postgres: one `attachments` row plus sealed chunks. The
-//! only module that knows where the bytes are.
+//! Attachments in Postgres: one `attachments` row for each file, and its
+//! content as sealed chunks, which copies in other projects share
+//! ([`super::moves`]). The only module that knows where the bytes are.
 
 use std::{ops::Range, time::Duration};
 
@@ -23,7 +24,7 @@ use crate::{
 
 const CHUNKS: ChunkTable = ChunkTable {
     table: "attachment_chunks",
-    owner: "attachment_id",
+    owner: "content_id",
 };
 /// Uploads one person can have in progress, on all pods together.
 pub const MAX_PARALLEL: i64 = 4;
@@ -34,6 +35,9 @@ const KEEP_UNUSED: Duration = Duration::from_hours(30 * 24);
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Attachment {
     pub id: Uuid,
+    /// Where its bytes are, for [`stream`].
+    #[serde(skip)]
+    pub content_id: Uuid,
     pub project_id: Uuid,
     pub name: String,
     /// Found from the content, whatever the name says.
@@ -52,6 +56,7 @@ pub struct Attachment {
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
+    content_id: Uuid,
     project_id: Uuid,
     name_ct: Vec<u8>,
     media_type: String,
@@ -96,7 +101,7 @@ pub async fn readable(
     id: Uuid,
 ) -> ApiResult<Attachment> {
     let row: Row = sqlx::query_as(concat!(
-        "SELECT a.id, a.project_id, a.name_ct, a.media_type, a.size_bytes, a.sha256, a.created_at, ",
+        "SELECT a.id, a.content_id, a.project_id, a.name_ct, a.media_type, a.size_bytes, a.sha256, a.created_at, ",
         crate::user_ref_columns!("u", "uploader"),
         "  FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
           WHERE a.id = $1 AND a.state = 'ready' AND project_role_of($2, a.project_id) IS NOT NULL
@@ -122,6 +127,7 @@ pub async fn readable(
             row.uploader_avatar_url_ct,
         ),
         id: row.id,
+        content_id: row.content_id,
         project_id: row.project_id,
         media_type: row.media_type,
         size_bytes: row.size_bytes,
@@ -130,14 +136,14 @@ pub async fn readable(
     })
 }
 
-/// The bytes `range` of an attachment, one chunk at a time.
+/// The bytes `range` of a content, one chunk at a time.
 pub fn stream(
     db: PgPool,
     key: SecretKey,
-    id: Uuid,
+    content_id: Uuid,
     range: Range<u64>,
 ) -> impl Stream<Item = sqlx::Result<Bytes>> {
-    CHUNKS.stream(db, key, id, range)
+    CHUNKS.stream(db, key, content_id, range)
 }
 
 /// The files of a project and the bytes they take, uploads in progress
@@ -148,6 +154,27 @@ pub async fn usage(db: impl PgExecutor<'_>, project_id: Uuid) -> sqlx::Result<(i
         .fetch_optional(db)
         .await?;
     Ok(used.unwrap_or_default())
+}
+
+/// Refuse files that were just added to a project if all of its files take
+/// more than `quota` bytes. `problem` says what does not fit.
+pub(super) async fn check_quota(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    quota: u64,
+    problem: &str,
+) -> ApiResult<()> {
+    let (_, bytes) = usage(conn, project_id).await?;
+    if bytes.unsigned_abs() > quota {
+        return Err(ApiError::ConflictOf(
+            "attachment_quota_exceeded",
+            format!(
+                "the project's attachments may take {} MiB, and {problem}",
+                quota >> 20
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The files of all projects.
@@ -206,8 +233,9 @@ pub async fn begin(
         return Err(ApiError::RateLimited);
     }
     sqlx::query(
-        "INSERT INTO attachments (id, project_id, uploaded_by, name_ct, media_type, size_bytes)
-         VALUES ($1, $2, $3, $4, '', $5)",
+        "WITH content AS (INSERT INTO attachment_contents (id) VALUES ($1))
+         INSERT INTO attachments (id, content_id, project_id, uploaded_by, name_ct, media_type, size_bytes)
+         VALUES ($1, $1, $2, $3, $4, '', $5)",
     )
     .bind(id)
     .bind(project_id)
@@ -235,16 +263,7 @@ pub async fn begin(
     }
     // The insert added the file to the project's usage and locked that row:
     // uploads that start at the same moment see each other here.
-    let (_, bytes) = usage(&mut *tx, project_id).await?;
-    if bytes.unsigned_abs() > quota.project {
-        return Err(ApiError::ConflictOf(
-            "attachment_quota_exceeded",
-            format!(
-                "the project's attachments may take {} MiB, and this file does not fit",
-                quota.project >> 20
-            ),
-        ));
-    }
+    check_quota(&mut tx, project_id, quota.project, "this file does not fit").await?;
     tx.commit().await?;
     Ok(Upload {
         db: db.clone(),
@@ -254,6 +273,7 @@ pub async fn begin(
 }
 
 impl Upload {
+    /// Store a chunk of the content, which has the id of its first file.
     pub async fn put(&self, key: &SecretKey, seq: i32, data: &[u8]) -> sqlx::Result<()> {
         CHUNKS.put(&self.db, key, self.id, seq, data).await
     }
@@ -466,22 +486,23 @@ pub async fn known(db: &PgPool, user: Uuid, id: Uuid) -> ApiResult<Known> {
     .ok_or_else(|| ApiError::not_found("attachment"))
 }
 
-/// Lock an attachment for its deletion, after its project, which the audit
-/// entry refers to. Returns whether anything refers to the attachment.
+/// Lock an attachment of a project for its deletion, after the project, which
+/// the audit entry refers to. Returns whether anything refers to the
+/// attachment. It is not found if it went to another project meanwhile, where
+/// the caller may have no access.
 pub async fn lock(conn: &mut PgConnection, project_id: Uuid, id: Uuid) -> ApiResult<bool> {
-    for (sql, id) in [
-        (
-            "SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE",
-            project_id,
-        ),
-        ("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE", id),
-    ] {
-        sqlx::query(sql)
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| ApiError::not_found("attachment"))?;
-    }
+    let gone = || ApiError::not_found("attachment");
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE")
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(gone)?;
+    sqlx::query("SELECT 1 FROM attachments WHERE id = $1 AND project_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(gone)?;
     Ok(
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM attachment_refs WHERE attachment_id = $1)",

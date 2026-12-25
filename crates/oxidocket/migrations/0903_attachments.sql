@@ -1,8 +1,15 @@
 -- Attachments: files that issue descriptions, comments and pages show or link
 -- to. Content is a row plus sealed 1 MiB chunks, like archives (0700).
 
+-- The bytes of a file. Files in different projects can share them: that is
+-- how a file is copied (see `attachments::moves`). They go with the last one.
+CREATE TABLE attachment_contents (
+    id              uuid PRIMARY KEY
+);
+
 CREATE TABLE attachments (
     id              uuid PRIMARY KEY,
+    content_id      uuid NOT NULL REFERENCES attachment_contents (id),
     project_id      uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
     uploaded_by     uuid REFERENCES users (id) ON DELETE SET NULL,
     name_ct         bytea NOT NULL,
@@ -20,17 +27,35 @@ CREATE TABLE attachments (
     state           text NOT NULL DEFAULT 'uploading' CHECK (state IN ('uploading', 'ready'))
 );
 CREATE INDEX attachments_project_idx ON attachments (project_id, uploaded_by);
+CREATE INDEX attachments_content_idx ON attachments (content_id);
 CREATE INDEX attachments_uploading_idx ON attachments (uploaded_by) WHERE state = 'uploading';
 CREATE INDEX attachments_unused_idx ON attachments (unused_since) WHERE unused_since IS NOT NULL;
 
 CREATE TABLE attachment_chunks (
-    attachment_id   uuid NOT NULL REFERENCES attachments (id) ON DELETE CASCADE,
+    content_id      uuid NOT NULL REFERENCES attachment_contents (id) ON DELETE CASCADE,
     seq             int NOT NULL CHECK (seq >= 0),
     data            bytea NOT NULL,
-    PRIMARY KEY (attachment_id, seq)
+    PRIMARY KEY (content_id, seq)
 );
 -- Sealed bytes do not compress: do not try.
 ALTER TABLE attachment_chunks ALTER COLUMN data SET STORAGE EXTERNAL;
+
+-- The content of deleted files, unless another file has it. Two files with the
+-- same content can go at the same moment: each waits for the content first and
+-- looks for the other then. This trigger runs before the one that counts the
+-- space (by name), so contents are locked before `attachment_usage`.
+CREATE FUNCTION attachment_contents_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    ids uuid[] := ARRAY(SELECT DISTINCT content_id FROM deleted);
+BEGIN
+    PERFORM 1 FROM attachment_contents WHERE id = ANY(ids) ORDER BY id FOR UPDATE;
+    DELETE FROM attachment_contents c
+     WHERE id = ANY(ids) AND NOT EXISTS (SELECT 1 FROM attachments WHERE content_id = c.id);
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER attachment_contents_delete AFTER DELETE ON attachments
+    REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION attachment_contents_delete();
 
 -- What refers to an attachment. The owner can be in any table, so it is no
 -- foreign key: each owner table needs the trigger below.
@@ -83,35 +108,55 @@ CREATE TRIGGER attachments_lock BEFORE DELETE ON projects
 -- be waited for by someone who has a file whose deletion waits for the counter.
 -- So `project_id` is NOT a foreign key. PostgreSQL checks a foreign key again,
 -- and locks the project for that, each time a transaction updates a row that
--- it wrote itself, even if the key stays the same. A trigger that runs once for
--- each file does that as soon as a transaction touches two files. (The same goes
--- for `attachments`: a transaction must not update the same file twice, unless
--- it has the project already.)
--- The project is locked before, by the foreign key of `attachments`: triggers
--- of one event run in the order of their names, and PostgreSQL's (`RI_...`)
--- come before lower-case ones.
+-- it wrote itself, even if the key stays the same. (The same goes for
+-- `attachments`: a transaction must not update the same file twice, unless it
+-- has the project already.)
+-- The project is locked before, by the foreign key of `attachments`: it is
+-- checked for each row, and triggers for a statement come after those.
+--
+-- A large move or deletion changes each counter once, and those of two
+-- projects in the order of their ids. An update that changes neither the
+-- project nor the size leaves them alone.
 CREATE TABLE attachment_usage (
     project_id      uuid PRIMARY KEY,
     files           bigint NOT NULL,
     bytes           bigint NOT NULL
 );
 CREATE FUNCTION attachment_usage_update() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    c record;
 BEGIN
-    IF TG_OP <> 'INSERT' THEN
-        UPDATE attachment_usage SET files = files - 1, bytes = bytes - OLD.size_bytes
-         WHERE project_id = OLD.project_id;
-    END IF;
-    IF TG_OP <> 'DELETE' THEN
+    IF TG_OP = 'INSERT' THEN
         INSERT INTO attachment_usage AS u (project_id, files, bytes)
-             VALUES (NEW.project_id, 1, NEW.size_bytes)
+             SELECT project_id, count(*), sum(size_bytes)::bigint FROM added
+              GROUP BY project_id ORDER BY project_id
         ON CONFLICT (project_id) DO UPDATE
-                SET files = u.files + 1, bytes = u.bytes + EXCLUDED.bytes;
+                SET files = u.files + EXCLUDED.files, bytes = u.bytes + EXCLUDED.bytes;
+    ELSIF TG_OP = 'UPDATE' THEN
+        INSERT INTO attachment_usage AS u (project_id, files, bytes)
+             SELECT project_id, sum(n)::bigint, sum(size)::bigint
+               FROM (SELECT project_id, 1 AS n, size_bytes AS size FROM added
+                     UNION ALL SELECT project_id, -1, -size_bytes FROM removed) c
+              GROUP BY project_id HAVING sum(n) <> 0 OR sum(size) <> 0 ORDER BY project_id
+        ON CONFLICT (project_id) DO UPDATE
+                SET files = u.files + EXCLUDED.files, bytes = u.bytes + EXCLUDED.bytes;
+    ELSE
+        FOR c IN SELECT project_id, count(*) AS files, sum(size_bytes)::bigint AS bytes
+                   FROM removed GROUP BY project_id ORDER BY project_id LOOP
+            -- No insert: a deleted project has no counter any more.
+            UPDATE attachment_usage SET files = files - c.files, bytes = bytes - c.bytes
+             WHERE project_id = c.project_id;
+        END LOOP;
     END IF;
     RETURN NULL;
 END
 $$;
-CREATE TRIGGER attachment_usage_update AFTER INSERT OR DELETE OR UPDATE OF project_id, size_bytes ON attachments
-    FOR EACH ROW EXECUTE FUNCTION attachment_usage_update();
+CREATE TRIGGER attachment_usage_added AFTER INSERT ON attachments
+    REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION attachment_usage_update();
+CREATE TRIGGER attachment_usage_changed AFTER UPDATE ON attachments
+    REFERENCING OLD TABLE AS removed NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION attachment_usage_update();
+CREATE TRIGGER attachment_usage_removed AFTER DELETE ON attachments
+    REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION attachment_usage_update();
 -- In place of the foreign key's cascade.
 CREATE FUNCTION attachment_usage_delete() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

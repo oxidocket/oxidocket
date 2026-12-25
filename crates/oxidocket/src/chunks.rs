@@ -182,7 +182,7 @@ mod tests {
         assert!(ARCHIVES.open(&key, Uuid::nil(), 258, &sealed).is_err());
         let other = ChunkTable {
             table: "attachment_chunks",
-            owner: "attachment_id",
+            owner: "content_id",
         };
         assert!(other.open(&key, id, 258, &sealed).is_err());
     }

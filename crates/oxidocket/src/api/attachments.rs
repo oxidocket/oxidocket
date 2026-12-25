@@ -365,8 +365,12 @@ async fn attachment_content(
         h.insert(header::CONTENT_RANGE, value(&sent)?);
     }
     if method == Method::GET {
-        *res.body_mut() =
-            Body::from_stream(store::stream(state.db.clone(), key.clone(), id, range));
+        *res.body_mut() = Body::from_stream(store::stream(
+            state.db.clone(),
+            key.clone(),
+            file.content_id,
+            range,
+        ));
     }
     Ok(res)
 }

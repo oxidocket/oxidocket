@@ -262,7 +262,8 @@ pub(super) struct Text<'a> {
 /// save goes through here with its final Markdown: a new page, an edit and a
 /// restored version. Whatever is derived from the text of a page (the files
 /// it refers to, the pages it links to) belongs here, once for the page and
-/// once for the version.
+/// once for the version. (A move to another project changes the ids of copied
+/// files in place, see `attachments::moves`.)
 ///
 /// Both texts are tokenized on their own: a stored reference only opens for
 /// the row it was written for, so one cannot be copied to the other.

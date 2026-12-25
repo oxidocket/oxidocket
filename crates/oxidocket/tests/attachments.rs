@@ -775,8 +775,9 @@ async fn unfinished_uploads_leave_nothing(pool: PgPool) {
     // The pod died: housekeeping finds what is older than an upload can take.
     for age in ["15 minutes", "17 minutes"] {
         sqlx::query(
-            "INSERT INTO attachments (id, project_id, uploaded_by, name_ct, media_type, size_bytes, created_at)
-             VALUES (gen_random_uuid(), $1::uuid, $2, '', '', 5, now() - $3::interval)",
+            "WITH c AS (INSERT INTO attachment_contents VALUES (gen_random_uuid()) RETURNING id)
+             INSERT INTO attachments (id, content_id, project_id, uploaded_by, name_ct, media_type, size_bytes, created_at)
+             SELECT id, id, $1::uuid, $2, '', '', 5, now() - $3::interval FROM c",
         )
         .bind(t.id())
         .bind(t.member.id)
@@ -973,8 +974,9 @@ async fn a_file_without_access_looks_like_no_file(pool: PgPool) {
     let t = team(&app, "SEC").await;
     let file = upload(&app, &t.member, "SEC", "a.png", PNG).await;
     sqlx::query(
-        "INSERT INTO attachments (id, project_id, uploaded_by, name_ct, media_type, size_bytes)
-         VALUES ($1, $2::uuid, $3, '', '', 5)",
+        "WITH c AS (INSERT INTO attachment_contents VALUES ($1))
+         INSERT INTO attachments (id, content_id, project_id, uploaded_by, name_ct, media_type, size_bytes)
+         VALUES ($1, $1, $2::uuid, $3, '', '', 5)",
     )
     .bind(Uuid::nil())
     .bind(t.id())
@@ -1438,8 +1440,9 @@ async fn imported_texts_refer_to_the_files_of_their_project(pool: PgPool) {
     let boss = target.admin("boss").await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION bring_file() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-             INSERT INTO attachments (id, project_id, name_ct, media_type, size_bytes, state)
-             VALUES ('{}', NEW.id, '', 'image/png', 5, 'ready');
+             INSERT INTO attachment_contents VALUES ('{0}');
+             INSERT INTO attachments (id, content_id, project_id, name_ct, media_type, size_bytes, state)
+             VALUES ('{0}', '{0}', NEW.id, '', 'image/png', 5, 'ready');
              RETURN NULL; END $$;
          CREATE TRIGGER bring_file AFTER INSERT ON projects
              FOR EACH ROW EXECUTE FUNCTION bring_file();",

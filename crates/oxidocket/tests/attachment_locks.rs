@@ -13,13 +13,17 @@ mod work_support;
 
 use std::time::Duration;
 
-use attachment_support::{comment, count, link, upload};
-use common::{TestApp, own_pool};
-use oxidocket::attachments::{self, By, Owner};
-use serde_json::json;
+use attachment_support::{comment, count, id, link, page, upload};
+use axum::http::Method;
+use common::{TestApp, TestResponse, own_pool};
+use oxidocket::{
+    attachments::{self, By, Owner},
+    work,
+};
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-use work_support::{Team, issue, team};
+use work_support::{Team, create_project, issue, team};
 
 /// How a transaction gives up the reference of a comment.
 #[derive(Debug, Clone, Copy)]
@@ -245,4 +249,251 @@ async fn counting_the_space_never_waits_for_the_project(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, (0, 0));
+}
+
+// ------------------------------------- pages that move to another project
+
+/// Two projects, and a page in the first with a file that only it uses.
+struct Moving {
+    t: Team,
+    target: Uuid,
+    page: Value,
+    file: Uuid,
+}
+
+async fn moving(app: &TestApp) -> Moving {
+    let t = team(app, "OLD").await;
+    let target = id(&create_project(app, &t.admin, "NEW").await);
+    let file = upload(app, &t.member, "OLD").await;
+    let page = page(app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    Moving {
+        t,
+        target,
+        page,
+        file,
+    }
+}
+
+impl Moving {
+    async fn send(&self, app: &TestApp, page: &Value, to: &str) -> TestResponse {
+        let path = format!("/pages/{}/move", id(page));
+        let to = json!({ "project": to, "parent_id": null });
+        attachment_support::send(app, &self.t.admin, Method::POST, &path, to).await
+    }
+
+    /// What a move does first: lock both projects, then bring the files.
+    async fn half(&self, app: &TestApp, conn: &mut PgConnection) {
+        let mut projects = [self.t.id().parse().unwrap(), self.target];
+        projects.sort_unstable();
+        for project in projects {
+            work::lock_project(conn, project).await.unwrap();
+        }
+        let key = &app.state.config.secret_key;
+        let pages = [id(&self.page)];
+        let moved = attachments::moves::with_pages(conn, key, self.target, &pages, 1 << 30)
+            .await
+            .unwrap();
+        assert_eq!((moved.files, moved.copied), (1, 0));
+    }
+
+    async fn is_in(&self, app: &TestApp) -> Uuid {
+        sqlx::query_scalar("SELECT project_id FROM attachments WHERE id = $1")
+            .bind(self.file)
+            .fetch_one(app.db())
+            .await
+            .unwrap()
+    }
+}
+
+/// Which files are shared is decided when nobody can add a reference any more.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_sees_a_reference_that_was_just_written(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    let issue = issue(&app, &m.t.member, "OLD", "x").await;
+    let on = comment(&app, &m.t.member, &issue, "x").await;
+    let mut tx = app.db().begin().await.unwrap();
+    let source: Uuid = m.t.id().parse().unwrap();
+    let by = By::User(m.t.member.id);
+    attachments::sync_refs(&mut tx, source, Owner::Comment(on), by, &[&link(m.file)])
+        .await
+        .unwrap();
+    let rest = async {
+        app.someone_waits_for_a_lock().await;
+        tx.commit().await.unwrap();
+    };
+    let (res, ()) = tokio::join!(m.send(&app, &m.page, "NEW"), rest);
+    res.assert_status(200);
+    assert_eq!(m.is_in(&app).await, source);
+    assert_eq!(count(app.db(), "attachments").await, 2);
+    drop(app);
+    own.close().await;
+}
+
+/// A text or a deletion that waited for a file which left the project does not
+/// have it any more.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_that_leaves_is_out_of_reach_for_those_who_waited(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    let issue = issue(&app, &m.t.member, "OLD", "x").await;
+    let mut tx = app.db().begin().await.unwrap();
+    m.half(&app, &mut tx).await;
+    let path = format!("/api/v1/attachments/{}", m.file);
+    let rest = async {
+        app.waiting_for_a_lock(2).await;
+        tx.commit().await.unwrap();
+    };
+    let body = link(m.file);
+    let (_, deleted, ()) = tokio::join!(
+        comment(&app, &m.t.member, &issue, &body),
+        app.delete(&path).token(&m.t.admin).send(),
+        rest
+    );
+    assert_eq!(deleted.status, 404, "{}", deleted.text());
+    assert_eq!(m.is_in(&app).await, m.target);
+    assert_eq!(
+        count(app.db(), "attachment_refs WHERE owner_table = 'comments'").await,
+        0
+    );
+    drop(app);
+    own.close().await;
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_is_deleted_while_its_page_moves(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    let mut tx = app.db().begin().await.unwrap();
+    let source = m.t.id().parse().unwrap();
+    attachments::store::lock(&mut tx, source, m.file)
+        .await
+        .unwrap();
+    let rest = async {
+        app.someone_waits_for_a_lock().await;
+        attachments::store::remove(&mut tx, m.file).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let (res, ()) = tokio::join!(m.send(&app, &m.page, "NEW"), rest);
+    res.assert_status(200);
+    assert_eq!(count(app.db(), "attachments").await, 0);
+    drop(app);
+    own.close().await;
+}
+
+/// The last two files with one content go at the same moment: one of them has
+/// to notice that it is the last.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_shared_content_goes_with_the_last_of_two_files(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    page(&app, &m.t.member, "OLD", &Value::Null, &link(m.file)).await;
+    m.send(&app, &m.page, "NEW").await.assert_status(200);
+    assert_eq!(count(app.db(), "attachments").await, 2);
+    assert_eq!(count(app.db(), "attachment_contents").await, 1);
+    let mut tx = app.db().begin().await.unwrap();
+    attachments::store::remove(&mut tx, m.file).await.unwrap();
+    let rest = async {
+        app.someone_waits_for_a_lock().await;
+        tx.commit().await.unwrap();
+    };
+    let other = async {
+        sqlx::query("DELETE FROM attachments WHERE id <> $1")
+            .bind(m.file)
+            .execute(app.db())
+            .await
+            .unwrap();
+    };
+    tokio::join!(other, rest);
+    for table in ["attachments", "attachment_contents", "attachment_chunks"] {
+        assert_eq!(count(app.db(), table).await, 0, "{table}");
+    }
+    drop(app);
+    own.close().await;
+}
+
+/// The real requests, all at once: pages with common files move between two
+/// projects while people upload, save, comment, delete files and pages.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn moves_saves_uploads_and_deletions_do_not_deadlock(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let m = moving(&app).await;
+    let (admin, none) = (&m.t.admin, &Value::Null);
+    let issues = [
+        issue(&app, admin, "OLD", "x").await,
+        issue(&app, admin, "NEW", "x").await,
+    ];
+    for round in 0..12 {
+        let (from, to) = if round % 2 == 0 {
+            ("OLD", "NEW")
+        } else {
+            ("NEW", "OLD")
+        };
+        let mut files = Vec::new();
+        for key in [from, from, from, to] {
+            files.push(upload(&app, admin, key).await);
+        }
+        let all: String = files.iter().map(|f| link(*f)).collect();
+        let one = page(&app, admin, from, none, &all).await;
+        let two = page(&app, admin, from, &one, &link(files[1])).await;
+        let stays = page(&app, admin, from, none, &link(files[0])).await;
+        let back = page(&app, admin, to, none, &link(files[3])).await;
+        let gone = page(&app, admin, from, none, &all).await;
+        let path = |p: &Value, more: &str| format!("/api/v1/pages/{}{more}", id(p));
+        app.delete(&path(&gone, ""))
+            .token(admin)
+            .send()
+            .await
+            .assert_status(204);
+        let save = |p: &Value| {
+            app.patch(&path(p, ""))
+                .token(admin)
+                .json(json!({ "version": p["version"], "body": format!("{all}{all}") }))
+                .send()
+        };
+        let results = tokio::join!(
+            m.send(&app, &one, to),
+            m.send(&app, &back, from),
+            save(&two),
+            save(&stays),
+            app.delete(&path(&gone, "?permanent=true"))
+                .token(admin)
+                .send(),
+            app.delete(&format!("/api/v1/attachments/{}", files[0]))
+                .token(admin)
+                .send(),
+            app.delete(&format!("/api/v1/attachments/{}", files[2]))
+                .token(admin)
+                .send(),
+            async {
+                tokio::join!(
+                    comment(&app, admin, &issues[round % 2], &all),
+                    upload(&app, admin, to),
+                    upload(&app, admin, from),
+                )
+            },
+        );
+        let (a, b, c, d, e, f, g, _) = results;
+        for res in [&a, &b, &d, &e] {
+            assert!(res.status.is_success(), "{}", res.text());
+        }
+        for res in [&c, &f, &g] {
+            // The edit is stale or the file is in the other project by now.
+            assert!(
+                [200, 204, 404, 409].contains(&res.status.as_u16()),
+                "{}",
+                res.text()
+            );
+        }
+    }
+    let wrong = "projects p LEFT JOIN attachment_usage u ON u.project_id = p.id
+                  WHERE (COALESCE(u.files, 0), COALESCE(u.bytes, 0)) <> (
+                      SELECT count(*), COALESCE(sum(size_bytes), 0) FROM attachments WHERE project_id = p.id)";
+    assert_eq!(count(app.db(), wrong).await, 0);
+    let orphans = "attachment_contents c WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE content_id = c.id)";
+    assert_eq!(count(app.db(), orphans).await, 0);
 }

@@ -17,6 +17,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    admin::settings,
     api::{
         body::{JsonBody, QueryParams},
         pagination::{Page as ListPage, PageParams},
@@ -185,6 +186,7 @@ async fn move_page(
     Path(page): Path<String>,
     JsonBody(to): JsonBody<MovePage>,
 ) -> ApiResult<Json<Page>> {
+    let limits = settings::current(&state).await?;
     let other = match &to.project {
         Some(ident) => {
             let mut conn = state.db.acquire().await?;
@@ -202,7 +204,8 @@ async fn move_page(
         Some(id) => target_project(&mut tx, &user, &id.to_string()).await?,
         None => p.project.clone(),
     };
-    moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to).await?;
+    let quota = limits.settings.max_project_attachments_bytes();
+    moves::move_page(&mut writer(&state, &mut tx, &user), &p, &target, &to, quota).await?;
     let page = store::get(&mut tx, &state.config.secret_key, user.id, p.id).await?;
     tx.commit().await?;
     Ok(Json(page))

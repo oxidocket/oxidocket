@@ -17,6 +17,8 @@
 //!   So a file is in one of three states for a person: readable; used, but only
 //!   where they cannot look (the trash, for a viewer; an area that is off, for
 //!   everyone), which is a 404 and keeps the file; or unused.
+//! * **Moves** ([`moves`]): files go along with the pages that use them, or are
+//!   copied without copying bytes.
 //! * **Cleanup** ([`run_cleanup_job`]): a job deletes files that nothing has
 //!   referred to for 30 days. Housekeeping removes uploads that never finished.
 //!
@@ -24,6 +26,7 @@
 //! its first bytes, the [`name`] is personal data and sealed.
 
 pub mod media;
+pub mod moves;
 pub mod name;
 pub mod store;
 

@@ -12,11 +12,11 @@ mod work_support;
 
 use std::time::{Duration, Instant};
 
-use attachment_support::{comment, count, done, edit, id, link, page, send, upload};
+use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestUser};
+use common::{TestApp, TestResponse, TestUser};
 use log_support::statements;
-use oxidocket::attachments;
+use oxidocket::attachments::{self, moves::MAX_REWRITE};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -207,6 +207,9 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
 
 // ----------------------------------------------------------- many at a time
 
+/// Many times what each step here takes.
+const LIMIT: Duration = Duration::from_secs(3);
+
 /// `n` old versions of a page, each with a reference to every one of `files`.
 async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
     sqlx::query(
@@ -252,13 +255,31 @@ async fn children(app: &TestApp, parent: Uuid, n: i32, files: &[Uuid]) {
     .unwrap();
 }
 
+/// `n` files that only this page refers to.
+async fn own_files(app: &TestApp, page: Uuid, n: i32) {
+    sqlx::query(
+        "WITH contents AS (
+             INSERT INTO attachment_contents SELECT gen_random_uuid() FROM generate_series(1, $2)
+             RETURNING id),
+         files AS (
+             INSERT INTO attachments (id, content_id, project_id, name_ct, media_type, size_bytes, state)
+             SELECT c.id, c.id, p.project_id, '', '', 1, 'ready' FROM contents c, pages p WHERE p.id = $1
+             RETURNING id)
+         INSERT INTO attachment_refs SELECT id, 'pages', $1 FROM files",
+    )
+    .bind(page)
+    .bind(n)
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
 /// Everyone who writes in the project waits for these. Counting statements does
 /// not show work that grows with the square of the rows inside one of them, so
 /// there is a time limit too: 100 times what they take, half of what they took
 /// when they did that.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
-    const LIMIT: Duration = Duration::from_secs(3);
     let app = TestApp::new(pool.clone());
     let t = team(&app, "BLK").await;
     let mut files = Vec::new();
@@ -292,4 +313,321 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         counts.push([prune, purge]);
     }
     assert_eq!(counts[0], counts[1]);
+}
+
+// ------------------------------------------------- moves to another project
+
+async fn move_to(app: &TestApp, by: &TestUser, page: &Value, key: &str) -> TestResponse {
+    let path = format!("/pages/{}/move", id(page));
+    let to = json!({ "project": key, "parent_id": null });
+    send(app, by, Method::POST, &path, to).await
+}
+
+/// Two projects with the same admin, who alone sees the second.
+async fn two_projects(app: &TestApp) -> Team {
+    let t = team(app, "OLD").await;
+    work_support::create_project(app, &t.admin, "NEW").await;
+    t
+}
+
+/// The files of a project and their bytes, as counted and as they are.
+async fn usage(app: &TestApp, key: &str) -> (i64, i64) {
+    let sql = "SELECT COALESCE(u.files, 0), COALESCE(u.bytes, 0),
+                      (SELECT count(*) FROM attachments a WHERE a.project_id = p.id),
+                      (SELECT COALESCE(sum(size_bytes), 0)::bigint FROM attachments a WHERE a.project_id = p.id)
+                 FROM projects p LEFT JOIN attachment_usage u ON u.project_id = p.id WHERE p.key = $1";
+    let (files, bytes, real_files, real_bytes): (i64, i64, i64, i64) = sqlx::query_as(sql)
+        .bind(key)
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    assert_eq!((files, bytes), (real_files, real_bytes), "{key}");
+    (files, bytes)
+}
+
+/// The one other file with the content of `file`.
+async fn copy_of(app: &TestApp, file: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT b.id FROM attachments a JOIN attachments b USING (content_id)
+          WHERE a.id = $1 AND b.id <> a.id",
+    )
+    .bind(file)
+    .fetch_one(app.db())
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_moved_page_takes_its_files_and_copies_shared_ones(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let mut files = Vec::new();
+    for n in 0..5 {
+        files.push(upload_bytes(&app, &t.member, "OLD", vec![b'a' + n; 10 + usize::from(n)]).await);
+    }
+    let [own, own_old, on_issue, in_trash, unused] = files[..] else {
+        unreachable!()
+    };
+    let task = issue(&app, &t.member, "OLD", "x").await;
+    let on_task = comment(&app, &t.member, &task, &link(on_issue)).await;
+    let gone = page(&app, &t.member, "OLD", &Value::Null, &link(in_trash)).await;
+    trash(&app, &t.member, &gone).await;
+
+    let first = format!("{} {} a@example.com", link(own_old), link(on_issue));
+    let top = page(&app, &t.member, "OLD", &Value::Null, &first).await;
+    // Every way to name a file, two shared ones in a text, and next to an address.
+    let text = |own: Uuid, issue: Uuid, trash: Uuid| {
+        let shout = issue.to_string().to_uppercase();
+        format!(
+            "é a@example.com[x](/api/v1/attachments/{shout}/content)b@example.com\n\
+             ::file[R]{{view=card ref={trash}}}\n```\n{}{}\n```\n{}",
+            link(own),
+            link(trash),
+            link(issue)
+        )
+    };
+    let top = edit(&app, &t.member, &top, &text(own, on_issue, in_trash)).await;
+    let child = page(&app, &t.member, "OLD", &top, &link(own)).await;
+    // Files are shared also with what is in an area that is off.
+    areas(&app, &t, false, true).await;
+
+    let res = move_to(&app, &t.admin, &top, "NEW").await;
+    res.assert_status(200);
+    let (issue_copy, trash_copy) = (copy_of(&app, on_issue).await, copy_of(&app, in_trash).await);
+    let moved = &res.json;
+    // The ids are replaced where they were, whatever their case, nothing else is.
+    assert_eq!(
+        moved["body"].as_str().unwrap().to_lowercase(),
+        text(own, issue_copy, trash_copy).to_lowercase()
+    );
+    assert_eq!(moved["version"], 3, "an open editor learns of it");
+    let path = |n: i32| format!("/pages/{}/versions/{n}", id(&top));
+    let get = async |path: String| {
+        done(&app, &t.admin, Method::GET, &path, Value::Null)
+            .await
+            .json
+    };
+    assert_eq!(get(path(3)).await["body"], moved["body"]);
+    assert_eq!(
+        get(path(1)).await["body"],
+        first.replace(&on_issue.to_string(), &issue_copy.to_string())
+    );
+    let child = get(format!("/pages/{}", id(&child))).await;
+    assert_eq!(
+        (&child["version"], &child["body"]),
+        (&json!(1), &json!(link(own)))
+    );
+    let stale = json!({ "version": 2, "body": text(own, on_issue, in_trash) });
+    send(
+        &app,
+        &t.admin,
+        Method::PATCH,
+        &format!("/pages/{}", id(&top)),
+        stale,
+    )
+    .await
+    .assert_status(409);
+
+    // Each project has its files, and only its people read them.
+    assert_eq!(usage(&app, "OLD").await, (3, 12 + 13 + 14));
+    assert_eq!(usage(&app, "NEW").await, (4, 10 + 11 + 12 + 13));
+    areas(&app, &t, true, true).await;
+    for file in [own, own_old, issue_copy, trash_copy] {
+        assert!(reads(&app, &t.admin, file).await);
+        assert!(
+            !reads(&app, &t.member, file).await,
+            "not in the project it went to"
+        );
+    }
+    for file in [on_issue, in_trash, unused] {
+        assert!(reads(&app, &t.member, file).await);
+    }
+    // A copy is the same file, with a name that opens.
+    let about = |file: Uuid| get(format!("/attachments/{file}"));
+    let (original, copy) = (about(on_issue).await, about(issue_copy).await);
+    for field in [
+        "name",
+        "media_type",
+        "size_bytes",
+        "sha256",
+        "created_at",
+        "uploaded_by",
+    ] {
+        assert_eq!(original[field], copy[field], "{field}");
+    }
+    let content = async |file: Uuid| {
+        let path = format!("/attachments/{file}/content");
+        done(&app, &t.admin, Method::GET, &path, Value::Null)
+            .await
+            .bytes
+    };
+    assert_eq!(content(issue_copy).await, vec![b'c'; 12]);
+
+    // The log of both projects says how many, not which.
+    let logged: Vec<Value> =
+        sqlx::query_scalar("SELECT data FROM audit_log WHERE action LIKE 'page.move%'")
+            .fetch_all(app.db())
+            .await
+            .unwrap();
+    let data = json!({ "pages": 2, "files": 2, "files_copied": 2 });
+    assert_eq!(logged, [data.clone(), data]);
+
+    // One of the two goes: the other keeps the bytes. Both: nothing is left.
+    let path = format!(
+        "/issues/{}/comments/{on_task}",
+        task["key"].as_str().unwrap()
+    );
+    done(&app, &t.member, Method::DELETE, &path, Value::Null).await;
+    done(
+        &app,
+        &t.member,
+        Method::DELETE,
+        &format!("/attachments/{on_issue}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(content(issue_copy).await, vec![b'c'; 12]);
+    done(
+        &app,
+        &t.admin,
+        Method::DELETE,
+        &format!("/attachments/{issue_copy}"),
+        Value::Null,
+    )
+    .await;
+    for (table, left) in [
+        ("attachments", 5),
+        ("attachment_contents", 4),
+        ("attachment_chunks", 4),
+    ] {
+        assert_eq!(count(app.db(), table).await, left, "{table}");
+    }
+    usage(&app, "NEW").await;
+}
+
+/// Within its project a page keeps its files, whoever else uses them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_within_a_project_leaves_files_alone(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let file = upload(&app, &t.member, "OLD").await;
+    let top = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    page(&app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    let p = page(&app, &t.member, "OLD", &top, &link(file)).await;
+    let res = move_to(&app, &t.member, &p, "OLD").await;
+    res.assert_status(200);
+    assert_eq!(
+        (&res.json["version"], &res.json["body"]),
+        (&p["version"], &p["body"])
+    );
+    assert_eq!(count(app.db(), "attachments").await, 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_that_does_not_fit_changes_nothing(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let root = app.admin("root").await;
+    let limits = json!({ "max_attachment_mib": 1, "max_project_attachments_mib": 1 });
+    done(&app, &root, Method::PATCH, "/admin/settings", limits).await;
+    let big = upload_bytes(&app, &t.member, "OLD", vec![b'x'; 600 << 10]).await;
+    let task = issue(&app, &t.member, "OLD", "x").await;
+    let there = upload_bytes(&app, &t.admin, "NEW", vec![b'x'; 600 << 10]).await;
+    let p = page(&app, &t.member, "OLD", &Value::Null, &link(big)).await;
+    // First to be handed over, then to be copied.
+    for shared in [false, true] {
+        if shared {
+            comment(&app, &t.member, &task, &link(big)).await;
+        }
+        let res = move_to(&app, &t.admin, &p, "NEW").await;
+        res.assert_status(409);
+        assert_eq!(res.json["type"], "attachment_quota_exceeded");
+        assert_eq!(usage(&app, "OLD").await, (1, 600 << 10));
+        assert_eq!(usage(&app, "NEW").await, (1, 600 << 10));
+        assert!(reads(&app, &t.viewer, big).await);
+    }
+    // A page without files moves, however full the other project is.
+    let plain = page(&app, &t.member, "OLD", &Value::Null, "").await;
+    move_to(&app, &t.admin, &plain, "NEW")
+        .await
+        .assert_status(200);
+    let path = format!("/attachments/{there}");
+    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    move_to(&app, &t.admin, &p, "NEW").await.assert_status(200);
+}
+
+/// Both projects wait for a move. A shared file in many long versions is what
+/// takes long, so that has a limit.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = two_projects(&app).await;
+    let (own, shared) = (
+        upload(&app, &t.member, "OLD").await,
+        upload(&app, &t.member, "OLD").await,
+    );
+    let task = issue(&app, &t.member, "OLD", "x").await;
+    comment(&app, &t.member, &task, &link(shared)).await;
+    let body = format!("{} {}", link(own), link(shared));
+    let mut counts = Vec::new();
+    for n in [2, 3000] {
+        let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
+        children(&app, id(&top), n, &[own, shared]).await;
+        own_files(&app, id(&top), n).await;
+        let start = Instant::now();
+        let (took, res) = statements(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+        res.assert_status(200);
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        counts.push(took);
+        done(
+            &app,
+            &t.admin,
+            Method::DELETE,
+            &format!("/pages/{}", id(&top)),
+            Value::Null,
+        )
+        .await;
+        let path = format!("/pages/{}?permanent=true", id(&top));
+        // Its own file went along, so the next page needs another one.
+        done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+        sqlx::query("UPDATE attachments SET project_id = $1::uuid WHERE id = $2")
+            .bind(t.id())
+            .bind(own)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(counts[0], counts[1]);
+
+    // Text of about the limit, then more.
+    let top = page(&app, &t.member, "OLD", &Value::Null, &link(shared)).await;
+    let text = format!("{} {}", "lorem ipsum ä ".repeat(14_000), link(shared));
+    let n = i32::try_from(MAX_REWRITE / i64::try_from(text.len()).unwrap()).unwrap() - 1;
+    old_versions(&app, id(&top), n, &[shared]).await;
+    sqlx::query("UPDATE page_versions SET body = $1 WHERE body = 'text'")
+        .bind(&text)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let over = page(&app, &t.member, "OLD", &Value::Null, &link(shared)).await;
+    old_versions(&app, id(&over), n + 2, &[shared]).await;
+    sqlx::query("UPDATE page_versions SET body = $1 WHERE body = 'text'")
+        .bind(&text)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = move_to(&app, &t.admin, &over, "NEW").await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "move_too_large");
+    let start = Instant::now();
+    move_to(&app, &t.admin, &top, "NEW")
+        .await
+        .assert_status(200);
+    assert!(start.elapsed() < 4 * LIMIT, "{:?}", start.elapsed());
+    let left = format!(
+        "page_versions v JOIN pages g ON g.id = v.page_id
+                         WHERE g.id = '{}' AND v.body LIKE '%{shared}%'",
+        id(&top)
+    );
+    assert_eq!(count(app.db(), &left).await, 0);
 }

@@ -1128,7 +1128,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         "SELECT action, project_id = $1::uuid, data FROM audit_log WHERE action LIKE 'page.move%' ORDER BY id",
     )
     .bind(t.id()).fetch_all(&pool).await.unwrap();
-    let pages = json!({ "pages": 2 });
+    let pages = json!({ "pages": 2, "files": 0, "files_copied": 0 });
     assert_eq!(
         logged,
         [
