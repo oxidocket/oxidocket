@@ -419,12 +419,13 @@
     outline: none;
   }
   .pad,
-  .rich > :global(.ProseMirror) {
+  .rich :global(.ProseMirror) {
     min-height: max(76px, calc(var(--rows) * 1.6 * var(--text-md) + 2 * var(--space-3)));
     padding: var(--space-3);
   }
-  .rich > :global(.ProseMirror) {
-    max-width: none;
+  .rich :global(.ProseMirror) {
+    /* The measure of the reading view, so lines break where they will. */
+    max-width: calc(75ch + 2 * var(--space-3));
   }
   /* The plain field that stands in for an empty rich surface looks like it. */
   .as-rich :global(textarea) {

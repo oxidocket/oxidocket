@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 import blocks from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
 import { describe, expect, it } from 'vitest';
-import { parseAroundBlocks, writeBlock } from './layoutBlocks.js';
+import { layoutAttrs, parseAroundBlocks, writeBlock } from './layoutBlocks.js';
 import { renderMarkdown } from './markdown.js';
 import { sortOrder } from './tableSort.js';
 
@@ -106,5 +106,15 @@ describe('sortOrder', () => {
     expect(sortOrder(['b', '', 'A', 'a10', 'a9'], { dir: 'asc', type: 'text' })).toEqual([2, 4, 3, 0, 1]);
     expect(sortOrder(['$ 5', 'n/a', '−3', '5 %'], { dir: 'desc', type: 'number' })).toEqual([0, 3, 2, 1]);
     expect(sortOrder(['2026-03-01', 'soon', '2025-12-31'], { dir: 'asc', type: 'date' })).toEqual([2, 0, 1]);
+  });
+});
+
+describe('layoutAttrs (attributes from pasted content)', () => {
+  it('fills in defaults and refuses what the grammar refuses', () => {
+    expect(layoutAttrs('figure', { width: '50' })).toMatchObject({ align: 'center' });
+    expect(layoutAttrs('figure', { width: '51' })).toBeNull();
+    expect(layoutAttrs('figure', { align: 'left} onclick=x' })).toBeNull();
+    expect(layoutAttrs('file', { ref: 'https://evil.example' })).toBeNull();
+    expect(layoutAttrs('table', { sort: null, dir: 'asc', type: 'text' })).not.toBeNull();
   });
 });

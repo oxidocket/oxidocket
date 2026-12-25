@@ -13,6 +13,19 @@
 .ProseMirror li {
   position: relative;
 }
+/* A task: its checkbox stands where the reading view has it, beside the text. */
+.ProseMirror li:has(> .milkdown-task-checkbox) {
+  list-style: none;
+  margin-left: calc(-1 * var(--space-5));
+  padding-left: 22px;
+}
+.ProseMirror .milkdown-task-checkbox {
+  position: absolute;
+  left: 0;
+  top: 0.4em;
+  margin: 0;
+  cursor: pointer;
+}
 .ProseMirror li > p {
   margin-bottom: var(--space-1);
 }

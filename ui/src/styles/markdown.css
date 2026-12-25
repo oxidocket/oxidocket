@@ -8,10 +8,12 @@
   overflow-wrap: anywhere;
   max-width: 75ch;
 }
-.markdown > :first-child {
+.markdown > :first-child,
+.markdown .md-column > :first-child {
   margin-top: 0;
 }
-.markdown > :last-child {
+.markdown > :last-child,
+.markdown .md-column > :last-child {
   margin-bottom: 0;
 }
 .markdown p,
@@ -87,6 +89,12 @@
 }
 .markdown th {
   background: var(--surface-2);
+}
+.markdown :is(th, td)[align='center'] {
+  text-align: center;
+}
+.markdown :is(th, td)[align='right'] {
+  text-align: right;
 }
 .markdown hr {
   border: 0;

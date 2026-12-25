@@ -43,7 +43,7 @@
     value;
     if (!area) return;
     area.style.height = 'auto';
-    area.style.height = `${Math.min(area.scrollHeight + 2, 560)}px`;
+    area.style.height = `${Math.min(area.scrollHeight, 560)}px`;
   });
 
   function check() {

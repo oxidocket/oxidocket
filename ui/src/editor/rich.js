@@ -76,13 +76,27 @@ const escapedAtRule = $inputRule(
   () => new InputRule(/\\@$/, (state, _, start, end) => state.tr.replaceWith(start, end, state.schema.text('@', [state.schema.marks.escaped_at.create()]))),
 );
 
+/** `[ ] ` at the start of a paragraph: a task list. (In a list item, Milkdown's own rule makes the item a task.) */
+const taskRule = $inputRule(
+  () =>
+    new InputRule(/^\[([ x])\] $/, (state, [, mark], start, end) => {
+      const { schema, doc } = state;
+      const $start = doc.resolve(start);
+      if ($start.parent.type.name !== 'paragraph' || $start.node(-1).type.name === 'list_item') return null;
+      const tr = state.tr.delete(start, end);
+      const range = tr.doc.resolve(start).blockRange();
+      const item = { type: schema.nodes.list_item, attrs: { checked: mark === 'x' } };
+      return $start.node(-1).canReplaceWith($start.index(-1), $start.indexAfter(-1), schema.nodes.bullet_list) ? tr.wrap(range, [{ type: schema.nodes.bullet_list }, item]) : null;
+    }),
+);
+
 /** Bare links look like links, and mentions of people who are found like chips. */
 const decorate = (doc, lookup) => {
   const found = [];
   doc.descendants((node, pos, parent) => {
     if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
     if (!node.marks.some((m) => m.type.name === 'link')) {
-      for (const m of node.text.matchAll(BARE_LINK)) found.push(Decoration.inline(pos + m.index, pos + m.index + m[0].length, { class: 'bare-link' }));
+      for (const m of node.text.matchAll(BARE_LINK)) found.push(Decoration.inline(pos + m.index, pos + m.index + m[0].replace(/[.,:;!?'")\]*_~]+$/, '').length, { class: 'bare-link' }));
     }
     for (const { start, name } of findMentions(node.text)) {
       if (lookup(name.toLowerCase())) found.push(Decoration.inline(pos + start, pos + start + 1 + name.length, { class: 'mention' }));
@@ -142,7 +156,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   engine = await createEngine({
     root,
     value,
-    extend: [watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    extend: [watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
     view: {
       attributes,
       handleKeyDown: (_, e) => onkey(e),
@@ -195,6 +209,8 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   onselect(formatOf(engine.ctx, view.state));
 
   return {
+    /** For controls of their own (images, tables); everything else goes through the calls below. */
+    view,
     getMarkdown: engine.getMarkdown,
     setMarkdown: engine.setMarkdown,
     destroy: engine.destroy,

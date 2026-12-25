@@ -80,6 +80,26 @@ describe('what is typed', () => {
     rich.insertText('ask ada@example.com or @grace about foo_bar');
     expect(rich.getMarkdown().trim()).toBe('ask ada@example.com or @grace about foo_bar');
   });
+  /** Type character by character, as the browser reports it, so input rules run. */
+  const type = ({ view }, text) => {
+    for (const char of text) {
+      const { from, to } = view.state.selection;
+      if (!view.someProp('handleTextInput', (f) => f(view, from, to, char, () => view.state.tr.insertText(char, from, to)))) view.dispatch(view.state.tr.insertText(char, from, to));
+    }
+  };
+  it.each([
+    ['**bold** x', '**bold** x'],
+    ['`code` x', '`code` x'],
+    ['## Head', '## Head'],
+    ['- item', '- item'],
+    ['[ ] todo', '- [ ] todo'],
+    ['[x] done', '- [x] done'],
+    ['\\@ada', '\\@ada'],
+  ])('reads Markdown as it is typed: %s', async (typed, text) => {
+    const { rich } = await mount('');
+    type(rich, typed);
+    expect(rich.getMarkdown().trim()).toBe(text);
+  });
   it('splits lines that were typed ahead', async () => {
     const { rich } = await mount('');
     rich.insertText('one\ntwo');

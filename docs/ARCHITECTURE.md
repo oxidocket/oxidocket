@@ -413,6 +413,16 @@ place. On read, each reference is replaced by its address.
   (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
   which are validated for color-vision deficiency in both themes; every
   chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
+- **Text is Markdown.** `issues/Markdown.svelte` shows it and
+  `editor/RichEditor.svelte` edits it, both with `styles/markdown.css`. The
+  editor's value is always Markdown, and text nobody touched is kept byte for
+  byte. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
+  used; import it only dynamically. A source mode is always there.
+- **Layout blocks** (figures, columns, files, sorted tables) are Markdown
+  blocks with one strict grammar in `lib/layoutBlocks.js`; anything not valid
+  stays text. The server finds the attachments, pages and issues a text
+  refers to with `work::markdown_refs`. Both share the test vectors in
+  `crates/oxidocket/tests/fixtures/markdown_blocks.json`.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's
