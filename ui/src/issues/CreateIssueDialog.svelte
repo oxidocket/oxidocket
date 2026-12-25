@@ -12,7 +12,7 @@
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
   import PickButton from './PickButton.svelte';
-  import MarkdownEditor from './MarkdownEditor.svelte';
+  import RichEditor from '../editor/RichEditor.svelte';
   import TypeIcon from './TypeIcon.svelte';
   import PriorityIcon from './PriorityIcon.svelte';
   import { api, ApiError } from '../lib/api.js';
@@ -49,6 +49,7 @@
   let count = $state(0);
   /** @type {HTMLFormElement} */ let form = $state();
   /** @type {HTMLInputElement} */ let summaryInput = $state();
+  let editor = $state();
 
   const meta = $derived(projectKey ? projectMeta(projectKey) : null);
   const creatable = $derived(projects.items.filter(canCreateIssues));
@@ -98,6 +99,7 @@
   const dirty = $derived(!!(summary.trim() || description.trim()));
 
   async function requestClose() {
+    editor?.flush();
     if (dirty && !(await confirmAction({ title: 'Discard this issue?', body: 'What you typed will be lost.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
     summary = description = '';
     open = false;
@@ -106,6 +108,7 @@
   async function submit(e) {
     e?.preventDefault();
     if (busy || !meta) return;
+    editor?.flush();
     if (!summary.trim()) {
       errors = { summary: ['is required'] };
       return focusFirstInvalid(form);
@@ -225,7 +228,7 @@
         <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
       {/if}
 
-      <MarkdownEditor project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
+      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
     {/if}
   </form>
   {#snippet footer()}

@@ -10,7 +10,7 @@
   import IconButton from '../../components/IconButton.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import Markdown from '../Markdown.svelte';
-  import MarkdownEditor from '../MarkdownEditor.svelte';
+  import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
   import { api } from '../../lib/api.js';
@@ -44,7 +44,7 @@
   let editing = $state(null);
   let editText = $state('');
   let saving = $state(false);
-  /** @type {HTMLElement} */ let composer = $state();
+  /** @type {RichEditor} */ let composer = $state();
 
   const base = $derived(`/issues/${encodeURIComponent(key)}`);
   const matching = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
@@ -116,7 +116,7 @@ $effect(() => {
   });
 
   export function focusComposer() {
-    composer?.querySelector('textarea')?.focus();
+    composer?.focus();
   }
 
   async function post(text) {
@@ -215,7 +215,7 @@ $effect(() => {
                 {/if}
               </div>
               {#if editing === a.id}
-                <MarkdownEditor project={issue.project_key} bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <RichEditor project={issue.project_key} bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
                 <Markdown project={issue.project_key} source={a.body} compact />
               {/if}
@@ -242,10 +242,10 @@ $effect(() => {
 
   <!-- Kept during maintenance (Save is disabled there), so drafts stay in view. -->
   {#if meta.canContribute}
-    <div class="composer" bind:this={composer}>
+    <div class="composer">
       <Avatar user={session.user} size={28} />
       <div class="grow">
-        <MarkdownEditor project={issue.project_key} bind:value={draft} label="Add a comment" placeholder="Add a comment… Markdown works, and ⌘/Ctrl+Enter posts." saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
+        <RichEditor bind:this={composer} project={issue.project_key} bind:value={draft} label="Add a comment" placeholder="Add a comment…" saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
       </div>
     </div>
   {/if}
