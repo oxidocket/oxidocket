@@ -268,7 +268,7 @@ const routes = [
       if (bytes.length > usage.max_file_bytes) throw new Problem(413, 'Payload Too Large', `the file is larger than the limit of ${db.settings.max_attachment_mib} MiB`, undefined, { type: 'payload_too_large' });
       if (usage.bytes + bytes.length > usage.max_bytes) throw new Problem(409, 'Conflict', 'The project has no room for this file.', undefined, { type: 'attachment_quota_exceeded' });
       const unused = db.attachments.filter((a) => a.project_id === project.id && a.uploaded_by.id === user.id).reduce((sum, a) => sum + a.size_bytes, bytes.length);
-      if (unused > 10 * usage.max_file_bytes) throw new Problem(409, 'Conflict', 'You have too many files in this project that no text refers to.', undefined, { type: 'unused_quota_exceeded' });
+      if (unused > 10 * usage.max_file_bytes) throw new Problem(409, 'Conflict', 'Your files in this project that no text has used yet would take too much space.', undefined, { type: 'unused_quota_exceeded' });
       const media_type = mediaType(bytes);
       const file = {
         id: id(), project_id: project.id, name, media_type, size_bytes: bytes.length,
@@ -283,11 +283,11 @@ const routes = [
   },
   { method: 'GET', path: '/projects/{key}/attachments/usage', tag: 'attachments', op: 'getAttachmentUsage', summary: "The space a project's attachments take, and the limits.", response: 'AttachmentUsage', handler: ({ db, params }) => attachmentUsage(db, findProject(db, params.key)) },
   {
-    method: 'GET', path: '/projects/{key}/attachments/unused', tag: 'attachments', op: 'listUnusedAttachments', summary: 'The files of a project that no text refers to. Project administrators.', response: 'UnusedAttachmentPage', query: ['limit', 'cursor'],
-    handler: ({ db, params }) => {
+    method: 'GET', path: '/projects/{key}/attachments/unused', tag: 'attachments', op: 'listUnusedAttachments', summary: "The files of a project that no text refers to: yours, or everyone's for project administrators.", response: 'UnusedAttachmentPage', query: ['limit', 'cursor'],
+    handler: ({ db, user, params }) => {
       const project = findProject(db, params.key);
-      if (project.my_role !== 'admin') throw new Problem(403, 'Forbidden', 'Project administrators only.');
-      return { items: db.attachments.filter((a) => a.project_id === project.id).map(({ id, size_bytes, uploaded_by, created_at }) => ({ id, size_bytes, uploaded_by, created_at })), next_cursor: null };
+      const listed = (a) => a.project_id === project.id && (project.my_role === 'admin' || a.uploaded_by.id === user.id);
+      return { items: db.attachments.filter(listed).map(({ id, size_bytes, uploaded_by, created_at }) => ({ id, size_bytes, uploaded_by, created_at })), next_cursor: null };
     },
   },
   { method: 'GET', path: '/attachments/{id}', tag: 'attachments', op: 'getAttachment', summary: 'An attachment without its content.', response: 'Attachment', handler: ({ db, params }) => findAttachment(db, params.id) },
@@ -300,7 +300,7 @@ const routes = [
     },
   },
   {
-    method: 'DELETE', path: '/attachments/{id}', tag: 'attachments', op: 'deleteAttachment', summary: 'Delete an attachment.', status: 204,
+    method: 'DELETE', path: '/attachments/{id}', tag: 'attachments', op: 'deleteAttachment', summary: 'Delete an attachment.', status: 204, query: ['unused_only'],
     handler: ({ db, params }) => {
       const file = findAttachment(db, params.id);
       db.attachments.splice(db.attachments.indexOf(file), 1);
