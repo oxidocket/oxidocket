@@ -2,7 +2,7 @@
 
 //! Search: the OxiDocket Query Language ([`oql`]), issue search with keyset
 //! pagination over any sort order ([`issues`], [`keyset`]), autocomplete
-//! ([`suggest`]), global quick search ([`quick`]) and saved filters
+//! ([`suggest`]), global quick search ([`quick`], [`pages`]) and saved filters
 //! ([`filters`]). Every query is restricted to the projects the caller can
 //! see through `project_role_of`, resolved before any matching (see [`guard`]).
 
@@ -18,6 +18,7 @@ pub mod issues;
 pub mod keyset;
 pub mod names;
 pub mod oql;
+pub mod pages;
 pub mod quick;
 pub mod recent;
 pub mod suggest;

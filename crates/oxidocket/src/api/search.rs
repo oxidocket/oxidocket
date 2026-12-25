@@ -25,6 +25,7 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
+    pages::access as page_access,
     search::{
         error::{OqlProblem, SearchError, SearchResult},
         filters::{self, FilterPatch, NewFilter, SavedFilter, Scope},
@@ -35,12 +36,12 @@ use crate::{
             OqlError,
             compile::{self, Ctx},
         },
-        quick::{self, QuickResults},
-        recent,
+        quick::{self, Kind, QuickResults},
+        recent::{self, Recent, Viewed},
         suggest::{self, Suggestions},
     },
     state::AppState,
-    work::{access, issues::Issue},
+    work::access,
 };
 
 /// The context a query for `user` is compiled in, with the directory of
@@ -278,9 +279,31 @@ struct QuickQuery {
     q: String,
     /// Results per group, 1..=50 (default 10).
     limit: Option<u32>,
+    /// Comma-separated groups to look for: `issues`, `projects`, `pages`
+    /// (default: all).
+    kinds: Option<String>,
 }
 
-/// Quick search for the command palette: issues and projects, best first.
+fn kinds(list: Option<&str>) -> ApiResult<Vec<Kind>> {
+    let Some(list) = list else {
+        return Ok(Kind::ALL.to_vec());
+    };
+    list.split(',')
+        .map(|k| match k.trim() {
+            "issues" => Ok(Kind::Issues),
+            "projects" => Ok(Kind::Projects),
+            "pages" => Ok(Kind::Pages),
+            _ => Err(ApiError::invalid(
+                "kinds",
+                "each must be issues, projects or pages",
+            )),
+        })
+        .collect()
+}
+
+/// Quick search for the command palette: issues, projects and pages, best
+/// first. An email address is found by typing all of it. The text of pages is
+/// searched in the ones that changed last.
 #[utoipa::path(
     get, path = "/search", tag = "search", operation_id = "quickSearch",
     params(QuickQuery),
@@ -299,9 +322,10 @@ async fn quick_search(
         return Err(ApiError::invalid("q", "must not contain NUL characters").into());
     }
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
+    let kinds = kinds(q.kinds.as_deref())?;
     let (db, user_id, key) = (state.db.clone(), user.id, state.config.secret_key.clone());
     let found = guard::run(&state.db, user.id, Class::Interactive, async move {
-        Ok(quick::search(&db, &key, user_id, &q.q, limit).await?)
+        Ok(quick::search(&db, &key, user_id, &q.q, &kinds, limit).await?)
     })
     .await?;
     Ok(Json(found))
@@ -542,46 +566,38 @@ async fn filter_issues(
 #[serde(deny_unknown_fields)]
 struct RecentView {
     /// The issue viewed: key (`OXI-12`) or id.
-    issue: String,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-struct RecentIssues {
-    /// Most recent first; only issues you can still see.
-    items: Vec<Issue>,
+    issue: Option<String>,
+    /// Or the page viewed: id or short id.
+    page: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct RecentQuery {
-    /// How many, 1..=20 (default 10).
+    /// How many of each, 1..=20 (default 10).
     limit: Option<u32>,
 }
 
-/// Issues you viewed recently (kept per user, on the server).
+/// Issues and pages you viewed recently (kept per user, on the server).
 #[utoipa::path(
     get, path = "/search/recent", tag = "search", operation_id = "recentIssues",
     params(RecentQuery),
-    responses((status = 200, body = RecentIssues), (status = 401, body = Problem))
+    responses((status = 200, body = Recent), (status = 401, body = Problem))
 )]
 async fn recent_issues(
     State(state): State<AppState>,
     user: AuthUser,
     QueryParams(q): QueryParams<RecentQuery>,
-) -> ApiResult<Json<RecentIssues>> {
+) -> ApiResult<Json<Recent>> {
     let limit = q.limit.unwrap_or(10).clamp(1, 20);
-    Ok(Json(RecentIssues {
-        items: recent::list(
-            &state.db,
-            &state.config.secret_key,
-            user.id,
-            i64::from(limit),
-        )
-        .await?,
-    }))
+    let key = &state.config.secret_key;
+    Ok(Json(
+        recent::list(&state.db, key, user.id, i64::from(limit)).await?,
+    ))
 }
 
-/// Record that you viewed an issue (the issue screens do this as you open one).
+/// Record that you viewed an issue or a page (the screens do this as you open
+/// one). Give either `issue` or `page`.
 #[utoipa::path(
     post, path = "/search/recent", tag = "search", operation_id = "recordRecentIssue",
     request_body = RecentView,
@@ -592,8 +608,19 @@ async fn record_recent_issue(
     user: AuthUser,
     JsonBody(body): JsonBody<RecentView>,
 ) -> ApiResult<StatusCode> {
-    let issue = access::issue(&state.db, &user, &body.issue, ProjectRole::Viewer).await?;
-    recent::record(&state.db, user.id, issue.id).await?;
+    let viewed = match (&body.issue, &body.page) {
+        (Some(issue), None) => {
+            let issue = access::issue(&state.db, &user, issue, ProjectRole::Viewer).await?;
+            Viewed::Issue(issue.id)
+        }
+        (None, Some(page)) => {
+            let mut conn = state.db.acquire().await?;
+            let page = page_access::page(&mut conn, user.id, page, ProjectRole::Viewer).await?;
+            Viewed::Page(page.id)
+        }
+        _ => return Err(ApiError::invalid("issue", "give either issue or page")),
+    };
+    recent::record(&state.db, user.id, viewed).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
