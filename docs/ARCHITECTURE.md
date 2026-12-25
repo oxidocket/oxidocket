@@ -236,7 +236,7 @@ check of `is_admin`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
-`page_role_of` is the same for pages, for such a query to use; none does yet.
+`page_role_of` is the same for pages; add `deleted_at IS NULL`, or the trash shows.
 
 **Ranks**: orderable things (issues, boards, pages) use `work::rank`:
 fixed-width base-36 strings that sort with plain string comparison. Describe
@@ -252,7 +252,9 @@ and related functions in their transaction. That call only enqueues a
 the new assignee and watchers. It never notifies the actor, and it notifies
 only people who can see the project. It pushes `notification.created` on
 `user:<id>`. Events by the same actor on one issue are merged into one unread
-entry. `@mentions` stay plain Markdown text. The server and UI parsers share
+entry. A page only tells people who are newly mentioned in it, within limits that
+keep it from being used to flood someone (the module docs have them); an import
+or a restored version tells nobody. `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
 **Pages** (`crate::pages`; the module docs have the details)
@@ -276,6 +278,24 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   must leave them out.
 - Titles and slugs of pages stay out of logs, events and audit entries. Use the
   short id.
+
+**Links in texts** (`crate::text_links`; the module docs have the details)
+- Every save of a page, a description or a comment calls `text_links::sync` (an
+  import, `add`) with the text as stored, never as typed: a key inside an email
+  address must not be kept. A new way to write one of these texts must too.
+- A link is stored by what the text says (a short id, or a key and a number), so
+  it survives renames and moves and may point at something that does not exist
+  yet. At most 500 are kept per text.
+- Lists of links leave out what the reader cannot open and never say so: no
+  counts, no gaps. `GET /references` looks up many keys and short ids at once;
+  a hidden target answers like a missing one.
+- To show a page outside its own screen, use `pages::cards::of`.
+
+**Finding pages** (`crate::search::pages`)
+- Quick search covers the titles of all pages the caller can see, and the texts
+  of the last changed ones up to 16 MiB. There is no trigram index on pages:
+  the module docs say why.
+- `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
@@ -432,7 +452,7 @@ place. On read, each reference is replaced by its address.
 - **Search.** `text ~`, `summary ~`, `description ~`, `comment ~`, quick search
   and the issue list `q` find an address typed whole (any case) through the
   blind index; the rest of the text is searched as before (the trigram indexes
-  see references, not addresses). A fragment of an address (`ada@exa`,
+  see references, not addresses). Quick search finds pages the same way. A fragment of an address (`ada@exa`,
   `example.com`) finds nothing. Saved filters and boards keep an address
   literal in their query: the reference is replaced by the address before the
   OQL parser sees it. Each row is looked up through the owner index of
