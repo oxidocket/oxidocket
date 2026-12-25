@@ -34,6 +34,7 @@ function endsInAddress(text) {
 }
 
 /** A text with its addresses spelled so that they are only text. */
+const hideStart = (text) => text.replace(/:\/\/$/, '&#58;//').replace(/\.$/, '&#46;');
 const hideAddresses = (text) => text.replace(/(https?):(?=\/\/)/gi, '$1&#58;').replace(/(www)\./gi, '$1&#46;');
 
 /**
@@ -41,10 +42,9 @@ const hideAddresses = (text) => text.replace(/(https?):(?=\/\/)/gi, '$1&#58;').r
  * if what follows (`joinedTo`, see `note`) would become part of it.
  */
 function closeAddress(out, node, state) {
-  if (!node.joinedTo) return out;
   // The start of an address, which goes on after it.
-  if (/(?:https?:\/\/|www\.)$/i.test(node.value)) return hideAddresses(out);
-  if (!endsInAddress(node.value)) return out;
+  if (node.goesOn && /(?:https?:\/\/|www\.)$/i.test(node.value)) return hideStart(out);
+  if (!node.joinedTo || !endsInAddress(node.value)) return out;
   const address = node.value.slice([...bareLinks(node.value)].at(-1).start);
   if (address.includes('@') || address.includes('>')) return out;
   const written = writeAddress(address, state);
@@ -101,11 +101,11 @@ function writeBreak(node, parent, state, info) {
 }
 
 /** An item as `defaultHandlers.listItem` wrote it, `written`, where its first line would say something else. */
-function keepItem(node, written, inColumn) {
+function keepItem(node, written) {
   const [first] = node.children;
-  // `* ***` would be a rule and no list, and columns do not see that `- ```` starts code.
+  // `* ***` would be a rule and no list, and layout blocks do not see that `- ```` starts code.
   if (first?.type === 'html') return written.replace(/^(\* +)\*{3}/, '$1---');
-  return first?.type === 'code' && inColumn ? written.replace(/^\S+ +/, (marker) => `${marker.trimEnd()}\n${' '.repeat(marker.length)}`) : written;
+  return first?.type === 'code' ? written.replace(/^\S+ +/, (marker) => `${marker.trimEnd()}\n${' '.repeat(marker.length)}`) : written;
 }
 
 /** Whether the first line of a list has bullets only. */
@@ -113,8 +113,9 @@ function startsEmpty({ children: [{ children: [first] }] }) {
   return !first || (first.type === 'list' && startsEmpty(first));
 }
 
-/** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML. */
+/** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML; and a table after a list, whose last text would take it in. */
 function blankLineBefore(left, right) {
+  if (left.type === 'list' && right.type === 'table') return 1;
   if (left.type !== 'paragraph') return undefined;
   const late = right.type === 'list' && (startsEmpty(right) || (right.ordered && (right.start ?? 1) !== 1));
   return late || left.children[0]?.type === 'html' || /^</.test(left.children[0]?.value) ? 1 : undefined;
@@ -161,6 +162,7 @@ function prepare(block) {
 function note(nodes, after, outside, inLink) {
   nodes.forEach((node, i) => {
     const next = nodes[i + 1] ?? after;
+    node.goesOn = !!next && next.type !== 'break';
     node.joinedTo = joins(next, outside && i === nodes.length - 1);
     node.inLink = inLink;
     if (!node.children) return;
@@ -364,14 +366,12 @@ const inText = (pattern) => ({ inConstruct: 'phrasing', notInConstruct: SPANS, .
 // Characters that mean nothing where they stand are not escaped: `2 * 3`,
 // `~/.config`, `[WIP]`, `R&D`. These replace remark's broader patterns.
 const TUNED = [
-  inText({ character: '*', before: '\\S' }),
-  inText({ character: '*', after: '\\S' }),
-  inText({ character: '_', before: '\\S' }),
-  inText({ character: '_', after: '\\S' }),
-  // Beside a strikethrough it would make a longer fence.
-  inText({ character: '~', after: '~' }),
-  // A `~` can only end a strikethrough after something that is not a space.
-  inText({ character: '~', before: '\\S' }),
+  // (`_compiled` is what the serializer makes of `before` and `after`. With
+  // those it would leave out one of two in a row, but `\**` can still end bold.)
+  ...['*', '_'].map((c) => inText({ character: c, _compiled: new RegExp(`(?<=\\S)\\${c}|\\${c}(?=\\S)`, 'g') })),
+  // A `~` can only end a strikethrough after something that is not a space, and
+  // beside one it would make a longer fence.
+  inText({ character: '~', _compiled: /(?<=\S)~|~(?=~)/g }),
   { atBreak: true, character: '~', after: '~~' },
   { atBreak: true, character: '[', after: '(?:[ \\txX]\\]|[^\\]]+\\]:)' },
   { character: '&', after: '(?:#\\d{1,7}|#[xX][\\da-fA-F]{1,6}|[A-Za-z][A-Za-z\\d]{1,31});', inConstruct: ['phrasing', 'titleQuote', 'destinationLiteral', 'destinationRaw'] },
@@ -418,7 +418,7 @@ function toMarkdownExtension(reader) {
           heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
           link: writeLink,
           break: writeBreak,
-          listItem: (node, parent, state, info) => keepItem(node, defaultHandlers.listItem(node, parent, state, info), depth > 0),
+          listItem: (node, parent, state, info) => keepItem(node, defaultHandlers.listItem(node, parent, state, info)),
           escapedAt: (node) => node.value.replaceAll('@', '\\@'),
           layoutFigure: (node, _, state, info) =>
             inside(() => {

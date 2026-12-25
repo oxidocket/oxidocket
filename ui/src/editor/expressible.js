@@ -5,6 +5,7 @@
 // people see at once what will be saved:
 //   - a table cell and a heading of level 3 to 6 are one line;
 //   - a line end in a text is a line break;
+//   - only an `@` is an escaped `@`;
 //   - a table has rows of the same width and no merged cells.
 // randomEdits.test.js checks that what is on the screen is what is saved.
 import { Fragment, Slice } from '@milkdown/prose/model';
@@ -50,6 +51,12 @@ function writable(block, parent) {
     out.push(node);
   };
   block.forEach((node) => {
+    const at = node.marks.find((m) => m.type.name === 'escaped_at');
+    if (at && node.text !== '@') {
+      changed = true;
+      for (const text of node.text.split(/(@)/)) if (text) add(schema.text(text, text === '@' ? node.marks : at.removeFromSet(node.marks)));
+      return;
+    }
     if (!node.isText || !node.text.includes('\n') || (isRaw(node) && !oneLine)) return add(node);
     changed = true;
     const marks = node.marks.filter((m) => m.type.name !== 'raw_html');
@@ -95,12 +102,17 @@ function squared(table) {
   return table.type.create(table.attrs, nodes);
 }
 
-/** Pasted HTML whose tables have cells in every row, and a row below the first: without, the parser leaves them out. */
+/**
+ * Pasted HTML whose tables have cells in every row, and a row below the first
+ * (without, the parser leaves them out), and none of absurd width.
+ */
 function wholeRows(html) {
   if (!/<table/i.test(html)) return html;
   const { body } = new DOMParser().parseFromString(html, 'text/html');
   for (const table of body.querySelectorAll('table')) {
     for (const row of table.querySelectorAll('tr')) if (!row.cells.length) row.remove();
+    // The DOM has a limit for this, the parser has none.
+    for (const cell of table.querySelectorAll('[colspan]')) cell.setAttribute('colspan', Math.min(cell.colSpan || 1, 50));
     if (table.rows.length === 1) table.rows[0].after(table.ownerDocument.createElement('tr'));
     if (table.rows.length > 1 && !table.rows[1].cells.length) table.rows[1].insertCell();
   }

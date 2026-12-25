@@ -5,11 +5,12 @@
 // (randomEdits.test.js):
 //   1. Empty paragraphs are places to type and are not saved.
 //   2. Spaces at the start and end of a line are not saved, and neither are
-//      line breaks at the end of a block. In a caption a no-break space is
-//      a space like any other.
+//      line breaks at the end of a block. Several spaces count as the one
+//      they show as; in a caption a no-break space is a space, too.
 //   3. How something is spelled: the kind of a line break, tight or loose
 //      lists and the labels of their items, formatting that covers only
-//      spaces, and a link that says its own address, which is a link anyway.
+//      spaces, a link that says its own address, which is a link anyway, and
+//      whether `<b>` was typed or read: it is the same text.
 //   4. A task without text is saved as an empty item: `- [ ]` is no task.
 
 const HOLDS_ONE = new Set(['table_cell', 'table_header']);

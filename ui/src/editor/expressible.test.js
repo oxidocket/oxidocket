@@ -6,6 +6,7 @@
 import { TextSelection } from '@milkdown/prose/state';
 import { CellSelection } from '@milkdown/prose/tables';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { accepted } from './accepted.js';
 import { paste, press, type } from './randomEdits.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
@@ -61,6 +62,26 @@ it('gives a pasted table with merged or missing cells a cell in every place', ()
 });
 
 it.each([
+  ['only a header', '<table><tr><th>a</th></tr></table>', /^\| a \|\n\|[ :|-]+\|\n\| \|$/],
+  ['a cell said to be a billion columns wide', '<table><tr><td colspan="1000000000">a</td></tr><tr><td>b</td></tr></table>', /^\| a \|/],
+])('takes a pasted table with %s', (_, html, expected) => {
+  rich.setMarkdown('');
+  const start = performance.now();
+  paste(rich.view, { 'text/html': html });
+  expect(rich.getMarkdown()).toMatch(expected);
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
+it('forgets the sort of a table when its column is pasted away', () => {
+  rich.setMarkdown(':::table{sort=2 dir=desc}\n| a | b |\n|---|---|\n| 1 | 2 |\n:::');
+  expect(rich.view.state.doc.firstChild.attrs.sort).toBe(2);
+  const table = rich.view.state.doc.firstChild.firstChild;
+  const narrow = table.type.create(null, table.content.content.map((row) => row.type.create(null, row.firstChild)));
+  rich.view.dispatch(rich.view.state.tr.replaceWith(1, 1 + table.nodeSize, narrow));
+  expect(rich.getMarkdown()).toMatch(/^:::table\n\| a \|/);
+});
+
+it.each([
   ['a space after an address', ' https://example.com/a ', 'cap https://example.com/a'],
   ['spaces', '  ', 'cap'],
 ])('writes %s at the end of a caption as nothing', (_, text, caption) => {
@@ -91,6 +112,79 @@ it.each([
   press(rich.view, 'Enter');
   type(rich.view, text);
   expect(rich.getMarkdown()).toBe(expected);
+});
+
+/** Nodes by name: `node('list_item', ...)`; a string is a text, `[text, mark, attrs]` one with a mark. */
+function node(type, ...content) {
+  const { nodes, marks } = rich.view.state.schema;
+  const child = (c) => (typeof c === 'string' ? nodes.text.schema.text(c) : Array.isArray(c) ? nodes.text.schema.text(c[0], [marks[c[1]].create(c[2])]) : c);
+  return nodes[type].createChecked(type === 'heading' ? { level: 2 } : null, content.map(child));
+}
+const p = (...content) => node('paragraph', ...content);
+const item = (...content) => node('list_item', ...content);
+const image = () => rich.view.state.schema.nodes.image.create({ src: '/a.png', alt: 'i' });
+const bare = 'https://x.io/ab';
+
+it.each([
+  ['a rule that starts an item', () => [node('bullet_list', item(p(), node('hr')))]],
+  ['code that starts an item, before a layout block', () => [node('bullet_list', item(p(), node('code_block', 'x'))), node('layout_columns', node('layout_column', p('a')), node('layout_column', p('b')))]],
+  ['an empty item in a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p()), item(p('b')))))]],
+  ['a list in an item that starts at 2', () => [node('bullet_list', item(p('a'), rich.view.state.schema.nodes.ordered_list.create({ order: 2 }, item(p('b')))))]],
+  ['a table after a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
+  ['a heading after HTML in an item', () => [node('bullet_list', item(p(['<b>', 'raw_html']), node('heading', 'h')))]],
+  ['nested bullets with nothing in them', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p())))))), p('x')]],
+  ['a `~` before a strikethrough', () => [p('~', ['gone', 'strike_through'])]],
+  ['`~~` typed as text', () => [p('x~~s~~')]],
+  ['`**` typed as text before a space in bold', () => [p(['b** c', 'strong'])]],
+  ['a link whose address has a part in bold', () => [p([`${bare}c`, 'link', { href: '/p/k7m2qx9a' }])], (rich) => rich.run('bold')],
+  ['an address right before a mark', () => [p(bare, ['b', 'strong'])]],
+  ['the start of an address right before a link', () => [p('www.', ['x', 'link', { href: '/b' }])]],
+  ['a no-break space after an address', () => [p(`${bare}\u00a0*x*`)]],
+])('saves %s as it is', (_, build, change) => {
+  rich.setMarkdown('');
+  const { view } = rich;
+  view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, build()));
+  if (change) {
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, bare.length, bare.length + 2)));
+    change(rich);
+  }
+  const shown = accepted(view.state.doc);
+  rich.setMarkdown(rich.getMarkdown());
+  expect(accepted(view.state.doc)).toEqual(shown);
+});
+
+it('makes a task without a text an item', () => {
+  caretAfter('- [ ] a', 'a');
+  press(rich.view, 'Backspace');
+  expect(rich.getMarkdown()).toBe('-');
+});
+
+it('keeps an image that is made code, and the `@` alone escaped', () => {
+  rich.setMarkdown('');
+  const { view } = rich;
+  view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, [p('a', image(), 'b')]));
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1, 4)));
+  rich.run('code');
+  expect(rich.getMarkdown()).toBe('`a`![i](/a.png)`b`');
+  rich.setMarkdown('\\@grace');
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+  type(view, '\\@ada');
+  expect(rich.getMarkdown()).toBe('\\@ada\\@grace');
+  expect(view.dom.querySelectorAll('[data-escaped-at]')).toHaveLength(2);
+});
+
+it('puts lines copied from a code editor into the one cell', () => {
+  caretAfter(TABLE, '1');
+  paste(rich.view, { 'text/plain': 'l1\n\nl2', 'text/html': '<b>l1</b>', 'vscode-editor-data': '{}' });
+  expect(rich.getMarkdown()).toBe('| a | b |\n|---|---|\n| 1l1 l2 | 2 |');
+});
+
+it('writes no code for a space before a line break in a caption', () => {
+  caretAfter(FIGURE, 'cap');
+  type(rich.view, ' ');
+  press(rich.view, 'Shift-Enter');
+  type(rich.view, 'x');
+  expect(rich.getMarkdown()).toBe(':::figure\n![i](/a.png)\ncap\nx\n:::');
 });
 
 it('leaves a done task done when a line is put above it', () => {
