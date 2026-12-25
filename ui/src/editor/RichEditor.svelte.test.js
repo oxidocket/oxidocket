@@ -1,0 +1,167 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: MPL-2.0
+
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
+import RichEditor from './RichEditor.svelte';
+import { rememberMode } from './mode.js';
+import { fakeLayout } from './testing.js';
+
+vi.mock(import('../lib/api.js'), async (original) => {
+  const actual = await original();
+  return { ...actual, api: { ...actual.api, get: vi.fn(async () => [{ id: '1', username: 'grace', display_name: 'Grace' }]) } };
+});
+
+let mounted;
+beforeEach(() => {
+  fakeLayout();
+  const kept = new Map();
+  vi.stubGlobal('localStorage', { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) });
+  Element.prototype.showPopover ??= () => {};
+});
+afterEach(async () => {
+  if (mounted) await unmount(mounted.app);
+  mounted = null;
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+});
+
+/** Mount with a bound value; `writes` lists what the editor wrote. */
+function show(value, more = {}) {
+  const writes = [];
+  let current = $state(value);
+  const app = mount(RichEditor, {
+    target: document.body,
+    props: {
+      label: 'Description',
+      get value() {
+        return current;
+      },
+      set value(v) {
+        writes.push(v);
+        current = v;
+      },
+      ...more,
+    },
+  });
+  mounted = { app };
+  flushSync();
+  return { app, writes, set: (v) => ((current = v), flushSync()), get value() { return current; } };
+}
+const surface = () => document.querySelector('.rich:not([hidden]) .ProseMirror');
+const ready = () => vi.waitFor(() => (surface() ? surface() : Promise.reject(new Error('not ready'))), { timeout: 4000 });
+const press = (el, key, more = {}) => el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...more }));
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+describe('RichEditor', () => {
+  it('writes nothing by itself, whatever the text', async () => {
+    for (const { markdown } of vectors.cases.filter((c) => c.markdown)) {
+      const at = show(markdown);
+      await ready();
+      at.app.flush();
+      await unmount(mounted.app);
+      mounted = null;
+      expect(at.writes).toEqual([]);
+      document.body.replaceChildren();
+    }
+  });
+
+  it('loads the engine only when an empty field is turned to', async () => {
+    show('');
+    await pause(50);
+    expect(surface()).toBeNull();
+    document.querySelector('textarea').focus();
+    await ready();
+    expect(document.querySelector('textarea')).toBeNull();
+    expect(document.activeElement).toBe(surface());
+  });
+
+  it('keeps what was typed before it was there', async () => {
+    const at = show('Hello', { autofocus: true });
+    const standIn = document.querySelector('[aria-busy]');
+    expect(document.activeElement).toBe(standIn);
+    press(standIn, '!');
+    await ready();
+    await pause(0);
+    at.app.flush();
+    expect(at.value).toBe('Hello!');
+  });
+
+  it('saves the latest text with ⌘/Ctrl+Enter and cancels with Esc', async () => {
+    const onsave = vi.fn();
+    const oncancel = vi.fn();
+    const at = show('One', { onsave, oncancel });
+    const text = await ready();
+    at.app.focus();
+    at.app.insertText(' two');
+    press(text, 'Enter', { ctrlKey: true });
+    expect(onsave).toHaveBeenCalledWith('One two');
+    press(text, 'Escape');
+    expect(oncancel).toHaveBeenCalledOnce();
+  });
+
+  it('takes a new value from outside, and does not write it back', async () => {
+    const at = show('One');
+    await ready();
+    at.set('');
+    expect(surface().textContent).toBe('');
+    at.set('Two');
+    expect(surface().textContent).toBe('Two');
+    await pause(200);
+    expect(at.writes).toEqual([]);
+  });
+
+  it('writes on the way out', async () => {
+    const at = show('One');
+    await ready();
+    at.app.focus();
+    at.app.insertText('!');
+    await unmount(mounted.app);
+    mounted = null;
+    expect(at.value).toBe('One!');
+  });
+
+  it('switches to the source and back, and remembers it', async () => {
+    const at = show('**One**');
+    await ready();
+    document.querySelector('[aria-label="Edit as Markdown"]').click();
+    flushSync();
+    expect(document.querySelector('textarea').value).toBe('**One**');
+    expect(localStorage.getItem('oxidocket.editorMode')).toBe('source');
+    document.querySelector('[aria-label="Edit as Markdown"]').click();
+    await ready();
+    expect(surface().querySelector('strong').textContent).toBe('One');
+    expect(at.writes).toEqual([]);
+  });
+
+  it('keeps Windows line ends in the source', () => {
+    rememberMode('source');
+    const at = show('a\r\nb');
+    const area = document.querySelector('textarea');
+    area.value = 'a\nbc';
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(at.value).toBe('a\r\nbc');
+  });
+
+  it('suggests people and puts in who was picked', async () => {
+    const at = show('', { project: 'ABC', autofocus: true });
+    const text = await ready();
+    expect(text.getAttribute('role')).toBe('combobox');
+    at.app.insertText('hi @gr');
+    await vi.waitFor(() => expect(document.querySelector('[role=option]')).not.toBeNull());
+    flushSync();
+    expect(text.getAttribute('aria-expanded')).toBe('true');
+    expect(document.getElementById(text.getAttribute('aria-activedescendant'))?.textContent).toContain('Grace');
+    press(text, 'Enter');
+    at.app.flush();
+    expect(at.value).toMatch(/^hi @grace/);
+  });
+
+  it('names its error', async () => {
+    show('x', { error: 'is too long' });
+    const text = await ready();
+    expect(text.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(text.getAttribute('aria-describedby')).textContent).toBe('is too long');
+  });
+});

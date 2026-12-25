@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// The editor's toolbar as data. The ids are the actions of rich.js.
+
+/** Paragraph styles, for the first menu. */
+export const STYLES = [
+  { id: 'text', label: 'Text', shortcut: 'mod+alt+0' },
+  { id: 'h1', label: 'Heading 1', shortcut: 'mod+alt+1' },
+  { id: 'h2', label: 'Heading 2', shortcut: 'mod+alt+2' },
+  { id: 'h3', label: 'Heading 3', shortcut: 'mod+alt+3' },
+];
+
+/** Groups of toggle buttons, divided by a line. */
+export const BUTTONS = [
+  [
+    { id: 'bold', icon: 'bold', label: 'Bold', shortcut: 'mod+b' },
+    { id: 'italic', icon: 'italic', label: 'Italic', shortcut: 'mod+i' },
+    { id: 'strike', icon: 'strike', label: 'Strikethrough', shortcut: 'mod+alt+x' },
+    { id: 'code', icon: 'code', label: 'Code', shortcut: 'mod+e' },
+    { id: 'link', icon: 'link', label: 'Link' },
+  ],
+  [
+    { id: 'bullets', icon: 'bullets', label: 'Bulleted list', shortcut: 'mod+alt+8' },
+    { id: 'numbers', icon: 'numbers', label: 'Numbered list', shortcut: 'mod+alt+7' },
+    { id: 'tasks', icon: 'check-square', label: 'Task list' },
+  ],
+];
+
+/** The Insert menu; more to come with files and images. */
+export const INSERT = [
+  { id: 'quote', icon: 'quote', label: 'Quote', shortcut: 'mod+shift+b' },
+  { id: 'codeblock', icon: 'code-block', label: 'Code block', shortcut: 'mod+alt+c' },
+  { id: 'table', icon: 'table', label: 'Table' },
+  { id: 'rule', icon: 'divider', label: 'Divider' },
+];
+
+/** What the Insert menu offers inside a table. */
+export const IN_TABLE = [
+  { id: 'rowAfter', label: 'Add row below' },
+  { id: 'columnAfter', label: 'Add column right' },
+  { id: 'deleteRow', label: 'Delete row' },
+  { id: 'deleteColumn', label: 'Delete column' },
+  { id: 'deleteTable', label: 'Delete table', danger: true },
+];

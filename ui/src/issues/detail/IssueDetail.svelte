@@ -15,7 +15,7 @@
   import ProjectSwatch from '../../components/ProjectSwatch.svelte';
   import TypeIcon from '../TypeIcon.svelte';
   import Markdown from '../Markdown.svelte';
-  import MarkdownEditor from '../MarkdownEditor.svelte';
+  import RichEditor from '../../editor/RichEditor.svelte';
   import Fields from './Fields.svelte';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused } from '../../state/instance.svelte.js';
@@ -287,6 +287,7 @@ function startDesc() {
  * checked then: a double or triple click (selecting a word or a line) cancels
  * it, and so does a drag that selected text.
  */
+/** @type {RichEditor} */ let descEditor = $state();
 let descClickTimer = 0;
 const DESC_CLICK_MS = 250;
 // Text typed during the delay, replayed into the editor once it opens.
@@ -311,13 +312,7 @@ function onDescClick(e) {
     stopKeeping();
     if (window.getSelection()?.toString() || editingDesc) return;
     startDesc();
-    const area = root?.querySelector('.desc textarea');
-    if (typedAhead && area) {
-      area.focus();
-      area.setSelectionRange(area.value.length, area.value.length);
-      // As if typed: one undoable insertion.
-      if (!document.execCommand('insertText', false, typedAhead)) descDraft += typedAhead;
-    }
+    if (typedAhead) descEditor?.insertText(typedAhead);
     typedAhead = '';
   }, DESC_CLICK_MS);
 }
@@ -378,7 +373,7 @@ function keepMine() {
   conflict = null;
   showTheirs = false;
   // Back to the text (the banner and its buttons are gone), ready for ⌘↵.
-  tick().then(() => root?.querySelector('.desc textarea')?.focus());
+  tick().then(() => descEditor?.focus());
 }
 
   function takeTheirs() {
@@ -510,7 +505,7 @@ function keepMine() {
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <MarkdownEditor project={issue.project_key} bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
+            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}

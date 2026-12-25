@@ -64,12 +64,16 @@ function readAttrs(kind, text) {
   return out;
 }
 
-/** Whether `attrs` (from pasted content, say) are values the grammar allows for `kind`. */
-export function validAttrs(kind, attrs) {
-  const text = Object.keys(ATTRS[kind]).filter((name) => attrs[name] != null).map((name) => `${name}=${attrs[name]}`);
-  const read = text.some((pair) => /\s/.test(pair)) ? null : readAttrs(kind, `{${text.join(' ')}}`);
-  return !!read;
+/** The attributes of `kind` in `given` (from pasted content, say) with defaults filled in, or null if one is not valid. */
+export function layoutAttrs(kind, given) {
+  const pairs = Object.keys(ATTRS[kind])
+    .filter((name) => given[name] != null)
+    .map((name) => `${name}=${given[name]}`);
+  return pairs.some((pair) => /[\s{}]/.test(pair)) ? null : readAttrs(kind, `{${writeable(kind, pairs)}}`);
 }
+
+// A table's direction means nothing without a sort.
+const writeable = (kind, pairs) => (kind === 'table' && !pairs.some((p) => p.startsWith('sort=')) ? '' : pairs.join(' '));
 
 /** `{align=right}` for the attributes that differ from their default, or ''. */
 function writeAttrs(kind, attrs = {}) {

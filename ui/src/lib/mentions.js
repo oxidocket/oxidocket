@@ -44,15 +44,20 @@ function mapProse(source, fn) {
     .join('\n');
 }
 
+/** The mentions in a piece of prose: the index of each `@` and the name after it. */
+export function* findMentions(text) {
+  for (const m of text.matchAll(MENTION)) {
+    const name = trimTail(m[2]);
+    if (name.length >= 2) yield { start: m.index + m[1].length, name };
+  }
+}
+
 /** Lowercased usernames mentioned in `source`, outside code (deduplicated, sorted). */
 export function mentionNames(source) {
   if (!source || !source.includes('@')) return [];
   const names = new Set();
   mapProse(source, (text) => {
-    for (const m of text.matchAll(MENTION)) {
-      const name = trimTail(m[2]);
-      if (name.length >= 2) names.add(name.toLowerCase());
-    }
+    for (const { name } of findMentions(text)) names.add(name.toLowerCase());
     return text;
   });
   return [...names].sort();
@@ -84,11 +89,9 @@ export function linkMentions(root, lookup) {
     const frag = doc.createDocumentFragment();
     let last = 0;
     let changed = false;
-    for (const m of text.matchAll(MENTION)) {
-      const name = trimTail(m[2]);
-      const user = name.length >= 2 ? lookup(name.toLowerCase()) : null;
+    for (const { start: at, name } of findMentions(text)) {
+      const user = lookup(name.toLowerCase());
       if (!user) continue;
-      const at = m.index + m[1].length;
       frag.append(text.slice(last, at));
       const chip = doc.createElement('span');
       chip.className = 'mention';

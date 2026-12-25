@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// The rich editing surface that RichEditor.svelte mounts, loaded on demand
+// (the engine, its node views and its keys). RichEditor sees only this API.
+import {
+  createCodeBlockCommand,
+  insertHrCommand,
+  removeLinkCommand,
+  setLinkCommand,
+  toggleBlockquoteCommand,
+  toggleBulletListCommand,
+  toggleEmphasisCommand,
+  toggleInlineCodeCommand,
+  toggleOrderedListCommand,
+  toggleStrongCommand,
+  turnIntoTextCommand,
+  wrapInHeadingCommand,
+} from '@milkdown/preset-commonmark';
+import {
+  addColAfterCommand,
+  addRowAfterCommand,
+  getGfmFormat,
+  insertTableCommand,
+  taskCheckboxPlugin,
+  toggleStrikethroughCommand,
+  toggleTaskListCommand,
+} from '@milkdown/preset-gfm';
+import { gapCursor } from '@milkdown/prose/gapcursor';
+import { InputRule } from '@milkdown/prose/inputrules';
+import { Slice } from '@milkdown/prose/model';
+import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
+import { deleteColumn, deleteRow, deleteTable, isInTable } from '@milkdown/prose/tables';
+import { Decoration, DecorationSet } from '@milkdown/prose/view';
+import { parserCtx, serializerCtx } from '@milkdown/core';
+import { $inputRule, $prose } from '@milkdown/utils';
+import { isSafeHref } from '../lib/markdown.js';
+import { findMentions } from '../lib/mentions.js';
+import { createEngine } from './engine.js';
+import { BARE_LINK } from './remarkOxidocket.js';
+import { viewedNode } from './schema.js';
+import { nodeViews } from './views.js';
+
+/** Toolbar actions (toolbar.js) as Milkdown commands or ProseMirror ones. */
+const COMMANDS = {
+  bold: [toggleStrongCommand],
+  italic: [toggleEmphasisCommand],
+  strike: [toggleStrikethroughCommand],
+  code: [toggleInlineCodeCommand],
+  bullets: [toggleBulletListCommand],
+  numbers: [toggleOrderedListCommand],
+  tasks: [toggleTaskListCommand],
+  quote: [toggleBlockquoteCommand],
+  codeblock: [createCodeBlockCommand],
+  rule: [insertHrCommand],
+  text: [turnIntoTextCommand],
+  h1: [wrapInHeadingCommand, 1],
+  h2: [wrapInHeadingCommand, 2],
+  h3: [wrapInHeadingCommand, 3],
+  table: [insertTableCommand, { row: 3, col: 3 }],
+  rowAfter: [addRowAfterCommand],
+  columnAfter: [addColAfterCommand],
+  deleteRow,
+  deleteColumn,
+  deleteTable,
+};
+
+/** Which toolbar buttons are on, from Milkdown's description of the selection. */
+function formatOf(ctx, state) {
+  const f = getGfmFormat(ctx, state);
+  const on = { bold: f.strong, italic: f.emphasis, strike: f.strikethrough, code: f.inlineCode, bullets: f.list === 'bullet', numbers: f.list === 'ordered', tasks: f.list === 'task', quote: f.blockquote, codeblock: f.block === 'code_block', link: !!f.link };
+  return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
+}
+
+/** `\@` typed: an `@` that mentions nobody. */
+const escapedAtRule = $inputRule(
+  () => new InputRule(/\\@$/, (state, _, start, end) => state.tr.replaceWith(start, end, state.schema.text('@', [state.schema.marks.escaped_at.create()]))),
+);
+
+/** Bare links look like links, and mentions of people who are found like chips. */
+const decorate = (doc, lookup) => {
+  const found = [];
+  doc.descendants((node, pos, parent) => {
+    if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
+    if (!node.marks.some((m) => m.type.name === 'link')) {
+      for (const m of node.text.matchAll(BARE_LINK)) found.push(Decoration.inline(pos + m.index, pos + m.index + m[0].length, { class: 'bare-link' }));
+    }
+    for (const { start, name } of findMentions(node.text)) {
+      if (lookup(name.toLowerCase())) found.push(Decoration.inline(pos + start, pos + start + 1 + name.length, { class: 'mention' }));
+    }
+  });
+  return DecorationSet.create(doc, found);
+};
+const looks = new PluginKey('LOOKS');
+const looksPlugin = (lookup) =>
+  $prose(
+    () =>
+      new Plugin({
+        key: looks,
+        state: {
+          init: (_, { doc }) => decorate(doc, lookup),
+          apply: (tr, set) => (tr.docChanged || tr.getMeta(looks) ? decorate(tr.doc, lookup) : set),
+        },
+        props: { decorations: (state) => looks.getState(state) },
+      }),
+  );
+
+/** Text after the last block, so there is always somewhere to type below a table, code or a figure. */
+function typeBelow(view) {
+  const { doc, schema, tr } = view.state;
+  if (doc.lastChild.type.name !== 'paragraph') tr.insert(doc.content.size, schema.nodes.paragraph.create());
+  view.dispatch(tr.setSelection(Selection.atEnd(tr.doc)));
+}
+
+/**
+ * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>,
+ *   remoteImages: () => boolean, lookup: (name: string) => any,
+ *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any) => void }} options
+ */
+export async function mountRich({ root, value, attributes, remoteImages, lookup, onkey, onchange, onselect }) {
+  let engine = null;
+  const parse = (text) => engine.ctx.get(parserCtx)(text);
+  /** Text as Markdown. Paragraphs at its ends join the text around it; a list or a table stays whole. */
+  const markdownSlice = (text) => {
+    const { content } = parse(text.replace(/\r\n?/g, '\n'));
+    const open = (node) => (node.type.name === 'paragraph' ? 1 : 0);
+    return new Slice(content, open(content.firstChild), open(content.lastChild));
+  };
+
+  const watch = $prose(
+    () =>
+      new Plugin({
+        view: () => ({
+          update(view, before) {
+            if (view.state.doc !== before.doc) onchange();
+            const { state } = view;
+            if (state.doc !== before.doc || !state.selection.eq(before.selection) || state.storedMarks !== before.storedMarks) onselect(formatOf(engine.ctx, state));
+          },
+        }),
+      }),
+  );
+
+  engine = await createEngine({
+    root,
+    value,
+    extend: [watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
+    view: {
+      attributes,
+      handleKeyDown: (_, e) => onkey(e),
+      clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
+      clipboardTextSerializer: (slice) => {
+        const { schema } = engine.view.state;
+        if (slice.content.childCount === 1 && slice.content.firstChild.inlineContent && slice.openStart) {
+          return engine.ctx.get(serializerCtx)(schema.node('doc', null, [schema.node('paragraph', null, slice.content.firstChild.content)])).trimEnd();
+        }
+        const doc = schema.topNodeType.createAndFill(null, slice.content);
+        return doc ? engine.ctx.get(serializerCtx)(doc).trimEnd() : slice.content.textBetween(0, slice.content.size, '\n\n');
+      },
+      handlePaste: (view, e) => {
+        const data = e.clipboardData;
+        const text = data?.getData('text/plain') ?? '';
+        const { selection } = view.state;
+        if (selection.$from.parent.type.spec.code) return false;
+        // An address pasted over text links it.
+        if (!selection.empty && /^https?:\/\/\S+$/.test(text.trim()) && isSafeHref(text) && selection.$from.sameParent(selection.$to)) {
+          return engine.run(setLinkCommand, { href: text.trim() });
+        }
+        // Code editors add HTML that is only colors: the text is what was copied.
+        if (text && data.getData('vscode-editor-data')) {
+          view.dispatch(view.state.tr.replaceSelection(markdownSlice(text)).scrollIntoView());
+          return true;
+        }
+        return false;
+      },
+      handleClick: (_, __, e) => {
+        const href = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href]')?.href;
+        if (href) window.open(href, '_blank', 'noopener,noreferrer');
+        return !!href;
+      },
+      handleDOMEvents: {
+        mousedown: (view, e) => {
+          const last = view.dom.lastElementChild;
+          if (e.target !== view.dom || !last || e.clientY <= last.getBoundingClientRect().bottom) return false;
+          e.preventDefault();
+          typeBelow(view);
+          view.focus();
+          return true;
+        },
+      },
+    },
+  });
+  const { view } = engine;
+  // Milkdown makes every editor a plain text box.
+  const { role } = attributes();
+  if (role) view.dom.setAttribute('role', role);
+  onselect(formatOf(engine.ctx, view.state));
+
+  return {
+    getMarkdown: engine.getMarkdown,
+    setMarkdown: engine.setMarkdown,
+    destroy: engine.destroy,
+    /** Focus, by default with the caret at the end. */
+    focus(where = 'end') {
+      if (where === 'end') view.dispatch(view.state.tr.setSelection(Selection.atEnd(view.state.doc)));
+      view.focus();
+    },
+    /** Insert text at the caret as if typed: one undo step. */
+    insertText(text) {
+      const { tr, selection } = view.state;
+      const code = selection.$from.parent.type.spec.code;
+      (code ? [text] : text.split('\n')).forEach((line, i) => {
+        if (i) tr.split(tr.selection.from);
+        if (line) tr.insertText(line);
+      });
+      view.dispatch(tr.scrollIntoView());
+    },
+    run(action, payload) {
+      const command = COMMANDS[action];
+      view.focus();
+      if (typeof command === 'function') command(view.state, view.dispatch);
+      else engine.run(command[0], payload ?? command[1]);
+    },
+    /** Link the selection, or the link at the caret; an empty address removes the link. */
+    setLink(href) {
+      engine.run(href ? setLinkCommand : removeLinkCommand, { href });
+      view.focus();
+    },
+    /** The text before the caret in its paragraph, or null where nobody can be mentioned. */
+    textBeforeCaret() {
+      const { empty, $from } = view.state.selection;
+      if (!empty || $from.parent.type.spec.code || $from.marks().some((m) => ['inlineCode', 'raw_html'].includes(m.type.name))) return null;
+      // An escaped `@` reads as a character no mention starts with.
+      let text = '';
+      $from.parent.nodesBetween(0, $from.parentOffset, (node, pos) => {
+        const escaped = node.marks.some((m) => m.type.name === 'escaped_at');
+        text += node.isText ? (escaped ? node.text.replaceAll('@', '\\') : node.text).slice(0, $from.parentOffset - pos) : '\n';
+      });
+      return text;
+    },
+    /** Replace the `length` characters before the caret, and leave the caret after `text`. */
+    replaceBeforeCaret(length, text) {
+      const { from } = view.state.selection;
+      const spaced = /^\s/.test(view.state.selection.$from.nodeAfter?.text ?? '');
+      const tr = view.state.tr.insertText(spaced ? text.trimEnd() : text, from - length, from);
+      view.dispatch(tr.scrollIntoView());
+      view.focus();
+    },
+    caretRect: () => view.coordsAtPos(view.state.selection.from),
+    refreshLooks: () => view.dispatch(view.state.tr.setMeta(looks, true)),
+    refreshAttributes: () => view.setProps({}),
+    get focused() {
+      return view.hasFocus();
+    },
+    get composing() {
+      return view.composing;
+    },
+  };
+}
