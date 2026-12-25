@@ -70,6 +70,26 @@ describe('loading', () => {
     expect(await failing({ type: 'pages_disabled' })).toBe('off');
     expect(await failing({})).toBe('missing');
   });
+  it('asks again when that failed, whole or in part, and says so when it keeps failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const works = api.get.getMockImplementation();
+      const fails = async () => { throw new ApiError(502, { status: 502 }); };
+      nodes = [...nodes, node('c', null, '30')];
+      for (const happens of [() => event('resync'), () => event('page.updated', { page_id: 'a', version: 2, fields: ['title'] })]) {
+        api.get.mockImplementation(fails);
+        happens();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(store).toMatchObject({ stale: true, status: 'ready' });
+        api.get.mockImplementation(works);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(store.stale).toBe(false);
+        expect(shape()).toBe('A .A1 B C');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('takes invisible direction marks out of titles', async () => {
     nodes = [node('a', null, '10', 'pay\u202Efolder')];
     await store.load({ force: true });

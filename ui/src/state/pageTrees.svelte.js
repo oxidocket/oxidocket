@@ -4,6 +4,8 @@
 // and the palette, and kept fresh over SSE while a screen follows it. Changes
 // show at once, roll back when the server refuses them and can be undone.
 import { api } from '../lib/api.js';
+import { makeShared } from '../lib/shared.svelte.js';
+import { createRetry } from '../lib/retry.js';
 import { stripBidi } from '../lib/text.js';
 import { applyEvent, applyMove, asMove, buildTree, expandTo, placeOf, samePlace, subtreeOf } from '../lib/pages/tree.js';
 import { failToast } from './issues.svelte.js';
@@ -40,6 +42,8 @@ class PageTree {
   /** @type {'idle'|'loading'|'ready'|'off'|'missing'|'error'} */
   status = $state('idle');
   error = $state('');
+  /** What is shown may be out of date: asking again keeps failing. */
+  stale = $state(false);
   /** The open branches. @type {Set<string>} */
   expanded = $state.raw(new Set());
 
@@ -51,6 +55,7 @@ class PageTree {
   #dirty = new Map();
   #timer = null;
   #writes = Promise.resolve();
+  #retry = createRetry(() => this.load({ force: true }), (on) => (this.stale = on));
 
   constructor(ref) {
     this.ref = ref;
@@ -80,10 +85,12 @@ class PageTree {
         this.#loadedAt = Date.now();
         this.status = 'ready';
         this.error = '';
+        this.#retry.worked();
       })
       .catch((e) => {
         // Signed out, or offline for a moment: keep what we have.
-        if (this.status === 'ready' && e?.status !== 404) return;
+        if (this.status === 'ready' && e?.status !== 404) return void this.#retry.failed(e);
+        this.#retry.worked();
         this.status = e?.status === 404 ? (e.problem?.type === 'pages_disabled' ? 'off' : 'missing') : 'error';
         this.error = e?.message ?? '';
         this.#show([]);
@@ -133,6 +140,7 @@ class PageTree {
     }
     return () => {
       if (--this.#followers > 0) return;
+      this.#retry.stop();
       this.#unsubscribe?.();
       this.#unsubscribe = null;
     };
@@ -153,6 +161,7 @@ class PageTree {
     this.#dirty = new Map();
     this.#timer = null;
     if (dirty.has('all') || dirty.size > FEW) return this.load({ force: true });
+    let failure = null;
     await Promise.all(
       [...dirty].map(async ([id, place]) => {
         try {
@@ -163,9 +172,11 @@ class PageTree {
           else this.load({ force: true });
         } catch (e) {
           if (e?.status === 404) this.#show(this.nodes.filter((n) => n.id !== id));
+          else failure = e;
         }
       }),
     );
+    if (failure) this.#retry.failed(failure);
   }
 
   /** Events bring the new ranks; without a connection, ask. */
@@ -290,7 +301,7 @@ const cache = new Map();
 
 /** The shared tree of a project (its key, or the id of a personal space). Call `.load()`. */
 export function pageTree(ref) {
-  if (!cache.has(ref)) cache.set(ref, new PageTree(ref));
+  if (!cache.has(ref)) cache.set(ref, makeShared(() => new PageTree(ref)));
   return cache.get(ref);
 }
 
