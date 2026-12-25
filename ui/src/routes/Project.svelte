@@ -473,8 +473,11 @@
       width: 100%;
     }
   }
-  /* All four in one row on a phone. */
+  /* All four in one row on a phone, if they fit. */
   @media (max-width: 420px) {
+    .actions {
+      flex-wrap: wrap;
+    }
     .actions :global(.btn) {
       padding-inline: var(--space-2);
     }
