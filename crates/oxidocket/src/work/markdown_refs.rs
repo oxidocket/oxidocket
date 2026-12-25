@@ -27,6 +27,14 @@ pub struct Refs {
 }
 
 /// The references in `markdown`.
+///
+/// Page links and issue keys are found by the structure of the text, which
+/// here is read a little more simply than in the UI. It can miss a page link
+/// that the UI shows: one split over two lines where the second leaves out the
+/// marks of a list in a quote (`> - [a](`, then `/p/…)`), one in a figure
+/// caption that starts with `~~~` or three backticks, and some next to `:::`
+/// lines that open no valid block. Do not delete anything only because it is
+/// not found here.
 pub fn refs(markdown: &str) -> Refs {
     let mut out = Refs::default();
     out.add(markdown);
