@@ -91,6 +91,16 @@ pub fn spread(n: usize) -> Vec<String> {
     (1..=count).map(|i| encode(i * step)).collect()
 }
 
+/// Ranks for `n` items after `last`, in order, or `None` if there is no room.
+pub fn append(last: Option<&str>, n: usize) -> Option<Vec<String>> {
+    let mut ranks: Vec<String> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let rank = between(ranks.last().map(String::as_str).or(last), None)?;
+        ranks.push(rank);
+    }
+    Some(ranks)
+}
+
 /// `n` evenly spaced ranks strictly between `lo` and `hi` (`None` = open
 /// end), or `None` if there are not enough free ranks.
 pub fn spread_between(lo: Option<&str>, hi: Option<&str>, n: usize) -> Option<Vec<String>> {

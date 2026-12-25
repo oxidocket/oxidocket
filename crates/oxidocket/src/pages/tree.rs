@@ -28,6 +28,22 @@ pub(super) async fn defer_ranks(conn: &mut PgConnection) -> ApiResult<()> {
     Ok(())
 }
 
+/// No two pages of a list have the same rank, from here on.
+async fn check_ranks(conn: &mut PgConnection) -> ApiResult<()> {
+    sqlx::query("SET CONSTRAINTS pages_rank_key IMMEDIATE")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn ranked<'c>(w: &'c mut Writer<'_>, list: Uuid) -> RankedRows<'c> {
+    RankedRows {
+        conn: &mut *w.conn,
+        of: &RANKED,
+        list,
+    }
+}
+
 /// Rank `page`, which is already in `list` (see `pages.list_id`), next to a
 /// sibling or, without one, last. Announces the siblings that had to make room.
 /// Returns the page's rank.
@@ -49,11 +65,7 @@ pub(super) async fn place(
         .await?
         .map(Placement::After),
     };
-    let mut ranks = RankedRows {
-        conn: &mut *w.conn,
-        of: &RANKED,
-        list,
-    };
+    let mut ranks = ranked(w, list);
     let changes = if let Some(placement) = placement {
         rank::place(&mut ranks, page, placement).await?
     } else {
@@ -62,9 +74,7 @@ pub(super) async fn place(
         ranks.write(&changes).await?;
         changes
     };
-    sqlx::query("SET CONSTRAINTS pages_rank_key IMMEDIATE")
-        .execute(&mut *w.conn)
-        .await?;
+    check_ranks(w.conn).await?;
     announce_ranks(w, project_id, list, page, &changes).await?;
     changes
         .into_iter()
@@ -160,19 +170,102 @@ pub(super) async fn line(conn: &mut PgConnection, page: Uuid) -> ApiResult<Vec<U
     .await?)
 }
 
-/// The page and every page below it, in the trash or not, with their level
-/// (the page itself: 1).
-pub(super) async fn subtree(conn: &mut PgConnection, page: Uuid) -> ApiResult<Vec<(Uuid, i32)>> {
+/// Which pages below one a [`subtree`] has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Below {
+    /// All, in the trash or not.
+    All,
+    /// Those in the same state: live, or in the same batch of the trash.
+    SameState,
+}
+
+/// The page and the pages below it, with their level (the page itself: 1).
+pub(super) async fn subtree(
+    conn: &mut PgConnection,
+    page: Uuid,
+    below: Below,
+) -> ApiResult<Vec<(Uuid, i32)>> {
     Ok(sqlx::query_as(
         "WITH RECURSIVE down AS (
-             SELECT id, 1 AS n FROM pages WHERE id = $1
+             SELECT id, trash_root_id, 1 AS n FROM pages WHERE id = $1
              UNION ALL
-             SELECT p.id, down.n + 1 FROM down JOIN pages p ON p.parent_id = down.id)
+             SELECT p.id, p.trash_root_id, down.n + 1 FROM down
+               JOIN pages p ON p.parent_id = down.id
+                           AND ($2 OR p.trash_root_id IS NOT DISTINCT FROM down.trash_root_id))
          SELECT id, n FROM down",
     )
     .bind(page)
+    .bind(below == Below::All)
     .fetch_all(conn)
     .await?)
+}
+
+/// The page and the pages below it in the same state.
+pub(super) async fn batch(conn: &mut PgConnection, page: Uuid) -> ApiResult<Vec<Uuid>> {
+    let pages = subtree(conn, page, Below::SameState).await?;
+    Ok(pages.into_iter().map(|(id, _)| id).collect())
+}
+
+/// The pages of `batch` are about to leave the project, or for good. Pages
+/// directly below them that were deleted on their own stay in the trash: they
+/// move up to `parent`, after its children. `root` is the page at the top of
+/// the batch.
+///
+/// There can be thousands, so nothing here is one query per page.
+pub(super) async fn leave_behind(
+    w: &mut Writer<'_>,
+    project_id: Uuid,
+    root: Uuid,
+    batch: &[Uuid],
+    parent: Option<Uuid>,
+) -> ApiResult<()> {
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM pages p JOIN pages c ON c.parent_id = p.id
+          WHERE p.id = ANY($1) AND c.trash_root_id IS DISTINCT FROM p.trash_root_id
+          ORDER BY c.rank, c.id",
+    )
+    .bind(batch)
+    .fetch_all(&mut *w.conn)
+    .await?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let list = parent.unwrap_or(project_id);
+    let highest: Option<String> =
+        sqlx::query_scalar("SELECT max(rank) FROM pages WHERE list_id = $1")
+            .bind(list)
+            .fetch_one(&mut *w.conn)
+            .await?;
+    let mut respaced = Vec::new();
+    let ranks = if let Some(ranks) = rank::append(highest.as_deref(), left.len()) {
+        ranks
+    } else {
+        // The list is full at its end: spread all of it.
+        let there: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM pages WHERE list_id = $1 ORDER BY rank")
+                .bind(list)
+                .fetch_all(&mut *w.conn)
+                .await?;
+        let mut ranks = rank::spread(there.len() + left.len());
+        let rest = ranks.split_off(there.len());
+        respaced = there.into_iter().zip(ranks).collect();
+        rest
+    };
+    defer_ranks(w.conn).await?;
+    sqlx::query(
+        "UPDATE pages p SET parent_id = $3, rank = x.rank
+           FROM unnest($1::uuid[], $2::text[]) AS x(id, rank) WHERE p.id = x.id",
+    )
+    .bind(&left)
+    .bind(&ranks)
+    .bind(parent)
+    .execute(&mut *w.conn)
+    .await?;
+    if !respaced.is_empty() {
+        ranked(w, list).write(&respaced).await?;
+        announce_ranks(w, project_id, list, root, &respaced).await?;
+    }
+    check_ranks(w.conn).await
 }
 
 /// Where a page is put.
@@ -261,6 +354,25 @@ pub(super) async fn check_room(
             "a project can have at most {} pages, the trash included",
             super::MAX_PAGES
         )));
+    }
+    Ok(())
+}
+
+/// Refuse what was just written if the project's texts take too much space.
+pub(super) async fn check_text(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<()> {
+    let bytes: Option<i64> =
+        sqlx::query_scalar("SELECT bytes FROM page_text_usage WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_optional(conn)
+            .await?;
+    if bytes.unwrap_or(0) > super::MAX_TEXT {
+        return Err(ApiError::ConflictOf(
+            "page_text_quota_exceeded",
+            format!(
+                "the pages of a project and their versions can take at most {} GiB; permanently delete some first",
+                super::MAX_TEXT >> 30
+            ),
+        ));
     }
     Ok(())
 }

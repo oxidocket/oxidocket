@@ -8,8 +8,13 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Writer, access::PageAccess, tree};
+use super::{
+    Writer,
+    access::PageAccess,
+    tree::{self, Below},
+};
 use crate::{
+    auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
     work::{access::ProjectAccess, rank::Placement},
 };
@@ -50,6 +55,10 @@ impl MovePage {
 
 /// Move a live page to `target`, its own project or another one. The writer
 /// holds the locks of both, and the user may write in both.
+///
+/// People of the old project lose a page that leaves it, and only admins may
+/// take something away for good. So they decide, and what is in the trash
+/// below the page stays in the old project.
 pub async fn move_page(
     w: &mut Writer<'_>,
     page: &PageAccess,
@@ -57,7 +66,15 @@ pub async fn move_page(
     to: &MovePage,
 ) -> ApiResult<()> {
     let source = &page.project;
-    let subtree = tree::subtree(w.conn, page.id).await?;
+    let leaves = source.id != target.id;
+    if leaves && source.role < ProjectRole::Admin {
+        return Err(ApiError::forbidden(
+            "only a project admin can move a page to another project",
+        ));
+    }
+    // What is in the trash below moves too, as it would come back there.
+    let below = if leaves { Below::SameState } else { Below::All };
+    let subtree = tree::subtree(w.conn, page.id, below).await?;
     let height = subtree.iter().map(|(_, n)| *n).max().unwrap_or(1);
     let place = tree::check_place(
         w.conn,
@@ -68,7 +85,6 @@ pub async fn move_page(
         usize::try_from(height).unwrap_or(usize::MAX),
     )
     .await?;
-    let leaves = source.id != target.id;
     if leaves {
         tree::check_room(w.conn, target.id, subtree.len()).await?;
     }
@@ -80,9 +96,11 @@ pub async fn move_page(
             .await?;
     let slug = tree::free_slug(w.conn, place.list, page.id, &slug).await?;
     let ids: Vec<Uuid> = subtree.into_iter().map(|(id, _)| id).collect();
+    if leaves {
+        tree::leave_behind(w, source.id, page.id, &ids, old_parent).await?;
+    }
     tree::defer_ranks(w.conn).await?;
-    // One statement: every page and its parent change projects together. What
-    // is in the trash below the page goes along, as it hangs on to it.
+    // One statement: every page and its parent change projects together.
     sqlx::query(
         "UPDATE pages SET project_id = $2,
                 parent_id = CASE WHEN id = $1 THEN $3 ELSE parent_id END,
@@ -106,6 +124,7 @@ pub async fn move_page(
     if leaves {
         fields.push("project");
         move_values(w, target.id, &ids).await?;
+        tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
         // other: not everyone who reads one may know of it.
         let pages = ids.len();
