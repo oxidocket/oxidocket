@@ -233,6 +233,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     /** For controls of their own (images, tables); everything else goes through the calls below. */
     view,
     getMarkdown: engine.getMarkdown,
+    /** Take in what the browser typed already: ProseMirror hears of it a moment later. */
+    settle() {
+      view.domObserver?.forceFlush();
+      view.domObserver?.flush();
+    },
     setMarkdown: engine.setMarkdown,
     destroy: engine.destroy,
     /** Focus, by default with the caret at the end. */

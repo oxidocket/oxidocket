@@ -138,18 +138,24 @@ it('keeps an edited comment, and forgets it when cancelled', async () => {
   expect(loadDraft(keys[0], field)).toBeNull();
 });
 
-it.each([['ready', true], ['still loading', false]])('keeps the edit of one comment out of the next (editor %s)', async (_, ready) => {
+it.each([['ready', 'paste'], ['with a letter only the browser has yet', 'dom'], ['still loading', 'load']])('keeps the edit of one comment out of the next (editor %s)', async (_, how) => {
   const edit = (id) => [...document.getElementById(`comment-${id}`).querySelectorAll('button')].find((b) => /^Edit/.test(b.getAttribute('aria-label') ?? '')).click();
   await vi.waitFor(() => expect(document.getElementById(`comment-${other.id}`)).not.toBeNull(), { timeout: 4000 });
   edit(comment.id);
-  if (ready) (await writer('Edit comment'))(' LAST');
-  else {
+  if (how === 'paste') (await writer('Edit comment'))(' LAST');
+  else if (how === 'dom') {
+    await writer('Edit comment');
+    // A browser changes the page first; the editor hears of it a moment later.
+    const text = editor('Edit comment').querySelector('.ProseMirror p').firstChild;
+    text.data += ' LAST';
+    getSelection().collapse(text, text.data.length);
+  } else {
     flushSync();
     editor('Edit comment').querySelector('[aria-busy]').dispatchEvent(new KeyboardEvent('keydown', { key: 'L', bubbles: true, cancelable: true }));
   }
   edit(other.id);
   await writer('Edit comment');
   expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Another');
-  expect(loadDraft(keys[0], `comment-${comment.id}`)).toMatch(ready ? /LAST$/ : /L$/);
+  expect(loadDraft(keys[0], `comment-${comment.id}`)).toMatch(how === 'load' ? /L$/ : /LAST$/);
   expect(loadDraft(keys[0], `comment-${other.id}`) ?? 'Another').toBe('Another');
 });

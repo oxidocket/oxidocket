@@ -117,6 +117,7 @@
       typedAhead = '';
       write(value.replace(/\n+$/, '') + typed);
     }
+    rich?.settle();
     if (timer === null || !rich) return;
     clearTimeout(timer);
     timer = null;
