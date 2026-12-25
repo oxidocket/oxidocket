@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The versions of a page: one for every saved title and body, the current
-//! one included. The newest [`super::MAX_VERSIONS`] are kept.
+//! one included. Kept are the newest [`super::MAX_VERSIONS`], and all from the
+//! last [`super::VERSION_DAYS`] days.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;

@@ -117,30 +117,13 @@ pub async fn list(
         .collect())
 }
 
-/// The page and the pages below it in the same state: live, or in the same
-/// batch of the trash.
-async fn batch(conn: &mut PgConnection, page: Uuid) -> ApiResult<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "WITH RECURSIVE down AS (
-             SELECT id, trash_root_id FROM pages WHERE id = $1
-             UNION ALL
-             SELECT p.id, p.trash_root_id FROM down
-               JOIN pages p ON p.parent_id = down.id
-                           AND p.trash_root_id IS NOT DISTINCT FROM down.trash_root_id)
-         SELECT id FROM down",
-    )
-    .bind(page)
-    .fetch_all(conn)
-    .await?)
-}
-
 /// Move a page and the live pages below it to the trash. Nothing happens to
 /// one that is there. The writer holds the project's lock, here and below.
 pub async fn trash(w: &mut Writer<'_>, page: &PageAccess) -> ApiResult<()> {
     if page.is_trashed {
         return Ok(());
     }
-    let ids = batch(w.conn, page.id).await?;
+    let ids = tree::batch(w.conn, page.id).await?;
     sqlx::query(
         "UPDATE pages SET deleted_at = now(), deleted_by = $2, trash_root_id = $3
           WHERE id = ANY($1)",
@@ -179,7 +162,7 @@ pub async fn restore(w: &mut Writer<'_>, page: &PageAccess) -> ApiResult<()> {
     let parent = above.into_iter().find(|id| live.contains(id));
     let list = parent.unwrap_or(project_id);
     let slug = tree::free_slug(w.conn, list, page.id, &slug).await?;
-    let ids = batch(w.conn, page.id).await?;
+    let ids = tree::batch(w.conn, page.id).await?;
     let moved = parent != old_parent;
     if moved {
         tree::defer_ranks(w.conn).await?;
@@ -228,27 +211,19 @@ async fn remove(
     page_id: Uuid,
     action: &'static str,
 ) -> ApiResult<()> {
-    let ids = batch(w.conn, page_id).await?;
+    let ids = tree::batch(w.conn, page_id).await?;
     let (parent, short_id): (Option<Uuid>, String) =
         sqlx::query_as("SELECT parent_id, short_id FROM pages WHERE id = $1")
             .bind(page_id)
             .fetch_one(&mut *w.conn)
             .await?;
-    let others: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM pages WHERE parent_id = ANY($1) AND id <> ALL($1) ORDER BY rank, id",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *w.conn)
-    .await?;
-    for id in others {
-        tree::defer_ranks(w.conn).await?;
-        sqlx::query("UPDATE pages SET parent_id = $2 WHERE id = $1")
-            .bind(id)
-            .bind(parent)
-            .execute(&mut *w.conn)
-            .await?;
-        tree::place(w, project_id, parent.unwrap_or(project_id), id, None).await?;
-    }
+    tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
+    // Before the pages: their deletion would take the versions one page at a
+    // time.
+    sqlx::query("DELETE FROM page_versions WHERE page_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *w.conn)
+        .await?;
     sqlx::query("DELETE FROM pages WHERE id = ANY($1)")
         .bind(&ids)
         .execute(&mut *w.conn)

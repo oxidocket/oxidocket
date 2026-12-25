@@ -45,8 +45,16 @@ pub const MAX_TITLE: usize = 255;
 pub const MAX_DEPTH: usize = 20;
 /// Pages in a project, trashed ones included: the tree is sent whole.
 pub const MAX_PAGES: i64 = 10_000;
-/// Versions kept of one page: older ones are deleted by a save.
+/// The newest versions of a page, kept however old they are. A save deletes
+/// those beyond that are also older than [`VERSION_DAYS`], so many quick saves
+/// cannot push out a page's history.
 pub const MAX_VERSIONS: i32 = 1_000;
+/// Days every version is kept.
+pub const VERSION_DAYS: i32 = 30;
+
+/// Bytes that the page texts of a project may take, versions and trash
+/// included.
+pub const MAX_TEXT: i64 = 2 << 30;
 
 pub fn page_topic(page_id: Uuid) -> String {
     format!("page:{page_id}")

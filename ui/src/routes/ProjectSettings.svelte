@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   // Project settings for project admins: details, members, statuses, the
   // workflow (allowed moves), issue types, and archiving.
   import Button from '../components/Button.svelte';
@@ -26,7 +26,7 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
-  import { toast } from '../state/toasts.svelte.js';
+  import { saved, toast } from '../state/toasts.svelte.js';
   import ExportPanel from '../portability/ExportPanel.svelte';
   import { session } from '../state/session.svelte.js';
 
@@ -93,10 +93,19 @@
       else if (c.left < s.left) strip.scrollLeft -= s.left - c.left + pad;
     });
   });
-  // Fill the form whenever the project (re)loads.
+  // Fill the form when the project (re)loads: a switch below or someone else
+  // can cause that, so a field that was edited here keeps its text.
+  let loaded = { id: '' };
   $effect(() => {
     const p = meta.project;
-    if (p) form = { name: p.name, description: p.description ?? '', visibility: p.visibility };
+    if (!p) return;
+    const now = { name: p.name, description: p.description ?? '', visibility: p.visibility };
+    untrack(() => {
+      for (const field of Object.keys(now)) {
+        if (loaded.id !== p.id || form[field] === loaded[field]) form[field] = now[field];
+      }
+    });
+    loaded = { id: p.id, ...now };
   });
 
   $effect(() => {
@@ -107,11 +116,19 @@
   /** A switch takes effect at once, and goes back when the server refuses. */
   async function saveAreas(patch) {
     areaErrors = {};
+    const [[field, on]] = Object.entries(patch);
+    const [path, shown] = [base, meta];
+    const set = async (value) => {
+      await api.patch(path, { [field]: value });
+      await shown.reloadProject();
+    };
     try {
-      await api.patch(base, patch);
-      await meta.reloadProject();
-      const [area, on] = 'tickets_enabled' in patch ? ['Tickets', patch.tickets_enabled] : ['Pages', patch.pages_enabled];
-      toast.success(on ? `${area} are on` : `${area} are off. Nothing was deleted.`);
+      await set(on);
+      saved(field === 'tickets_enabled' ? 'Tickets' : 'Pages', {
+        verb: on ? 'turned on' : 'turned off',
+        detail: on ? '' : 'Nothing was deleted.',
+        undo: () => set(!on),
+      });
     } catch (err) {
       areas = { tickets: meta.ticketsOn, pages: meta.project?.pages_enabled !== false };
       if (err instanceof ApiError && err.status === 422) areaErrors = err.fieldErrors;
@@ -124,7 +141,10 @@
     saving = true;
     errors = {};
     try {
-      meta.project = await api.patch(base, { name: form.name.trim(), description: form.description, visibility: form.visibility });
+      const p = await api.patch(base, { name: form.name.trim(), description: form.description, visibility: form.visibility });
+      // Nothing is unsaved now: show what the server kept.
+      loaded = { id: '' };
+      meta.project = p;
       loadProjects({ force: true });
       toast.success('Saved');
     } catch (err) {
