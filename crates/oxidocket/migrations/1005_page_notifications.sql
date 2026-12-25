@@ -1,0 +1,12 @@
+-- Notifications about a page: someone is mentioned in it. After 1003, which
+-- made room for notifications that are not about an issue.
+ALTER TABLE notifications DROP CONSTRAINT notifications_about_one_thing;
+ALTER TABLE notifications
+    -- `project_id` is where the page was then; it may have moved since.
+    ADD COLUMN page_id uuid REFERENCES pages (id) ON DELETE CASCADE,
+    ADD CONSTRAINT notifications_about_one_thing
+        CHECK (num_nonnulls(issue_id, page_id, space_access_id) = 1);
+-- One unread entry per person, page and author, as for issues.
+CREATE UNIQUE INDEX notifications_unread_page_key ON notifications (user_id, page_id, actor_id)
+    WHERE read_at IS NULL AND page_id IS NOT NULL;
+CREATE INDEX notifications_page_idx ON notifications (page_id, user_id) WHERE page_id IS NOT NULL;

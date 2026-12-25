@@ -195,6 +195,18 @@ async fn get(
     Ok(link)
 }
 
+/// An issue as a link shows it.
+#[derive(sqlx::FromRow)]
+struct IssueRow {
+    id: Uuid,
+    key: String,
+    summary: String,
+    status_id: Uuid,
+    status_name: String,
+    status_category: StatusCategory,
+    status_color: String,
+}
+
 /// These issues as a link shows them, by id. Access is the caller's to check.
 pub async fn linked_issues(
     conn: &mut PgConnection,
@@ -204,22 +216,7 @@ pub async fn linked_issues(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: Uuid,
-        key: String,
-        summary: String,
-        #[sqlx(flatten)]
-        status: Status,
-    }
-    #[derive(sqlx::FromRow)]
-    struct Status {
-        status_id: Uuid,
-        status_name: String,
-        status_category: StatusCategory,
-        status_color: String,
-    }
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<IssueRow> = sqlx::query_as(
         "SELECT i.id, p.key || '-' || i.number AS key, i.summary, s.id AS status_id,
                 s.name AS status_name, s.category AS status_category, s.color AS status_color
            FROM issues i
@@ -237,10 +234,10 @@ pub async fn linked_issues(
             key: r.key,
             summary: r.summary,
             status: StatusRef {
-                id: r.status.status_id,
-                name: r.status.status_name,
-                category: r.status.status_category,
-                color: r.status.status_color,
+                id: r.status_id,
+                name: r.status_name,
+                category: r.status_category,
+                color: r.status_color,
             },
         })
         .collect();

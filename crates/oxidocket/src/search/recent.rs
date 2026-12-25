@@ -67,6 +67,14 @@ pub async fn record(db: &PgPool, user: Uuid, viewed: Viewed) -> ApiResult<()> {
         Viewed::Page(id) => (statements!("recent_pages", "page_id"), id),
     };
     let mut tx = db.begin().await?;
+    if let Viewed::Page(id) = viewed {
+        // First, so that deleting a tree of pages for good, some of them in
+        // this list, waits here or is waited for here.
+        sqlx::query("SELECT 1 FROM pages WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query(insert)
         .bind(user)
         .bind(id)

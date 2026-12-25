@@ -82,7 +82,7 @@ pub async fn of(
                 secret,
                 r.project_id,
                 r.project_key.as_ref(),
-                r.space_name_ct,
+                r.space_name_ct.as_deref(),
             );
             let ancestors = above.remove(&r.id).unwrap_or_default();
             let slugs = ancestors.iter().map(|a| a.slug.as_str());

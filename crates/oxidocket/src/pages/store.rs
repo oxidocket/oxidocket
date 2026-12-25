@@ -132,15 +132,11 @@ pub(super) fn base(
     secret: &SecretKey,
     project_id: Uuid,
     key: Option<&String>,
-    space_name_ct: Option<Vec<u8>>,
+    space_name_ct: Option<&[u8]>,
 ) -> Base {
     match key {
         Some(key) => Base::Project(key.clone()),
-        None => Base::Space(spaces::open_name(
-            secret,
-            project_id,
-            space_name_ct.as_deref(),
-        )),
+        None => Base::Space(spaces::open_name(secret, project_id, space_name_ct)),
     }
 }
 
@@ -217,7 +213,7 @@ pub async fn get(
         secret,
         r.project_id,
         r.project_key.as_ref(),
-        r.space_name_ct,
+        r.space_name_ct.as_deref(),
     );
     let slugs = ancestors.iter().map(|a| a.slug.as_str());
     let path = paths::build(&base, slugs.chain([r.slug.as_str()]), &r.short_id);

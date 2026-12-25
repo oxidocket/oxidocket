@@ -1014,7 +1014,10 @@ async fn quick_search_ranks_keys_then_summaries_then_descriptions(pool: PgPool) 
     let res = q("Project O").await;
     assert_eq!(res["projects"][0]["key"], "OXI");
     let res = q("").await;
-    assert_eq!(res, json!({ "query": "", "issues": [], "projects": [] }));
+    assert_eq!(
+        res,
+        json!({ "query": "", "issues": [], "projects": [], "pages": [], "pages_incomplete": false })
+    );
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

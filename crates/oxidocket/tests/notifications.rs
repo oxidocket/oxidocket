@@ -627,3 +627,272 @@ async fn settings_changes_reach_your_other_tabs(pool: PgPool) {
     assert_eq!(kind, "notification_settings.updated");
     assert_eq!(ev["data"], off);
 }
+
+// -------------------------------------------------------------------- pages
+
+async fn write_page(app: &TestApp, by: &TestUser, project: &str, body: &str) -> Value {
+    let res = app
+        .post(&format!("/api/v1/projects/{project}/pages"))
+        .token(by)
+        .json(json!({ "title": "Plan for ada@example.com", "body": body }))
+        .send()
+        .await;
+    res.assert_status(201);
+    res.json.clone()
+}
+
+async fn edit_page(app: &TestApp, by: &TestUser, page: &Value, body: &str) {
+    let path = format!("/api/v1/pages/{}", page["id"].as_str().expect("id"));
+    let now = app.get(&path).token(by).send().await;
+    let change = json!({ "body": body, "version": now.json["version"] });
+    let res = app.patch(&path).token(by).json(change).send().await;
+    res.assert_status(200);
+}
+
+async fn call(app: &TestApp, by: &TestUser, method: axum::http::Method, path: &str, body: Value) {
+    let req = app.request(method, &format!("/api/v1{path}")).token(by);
+    let res = if body.is_null() { req } else { req.json(body) }
+        .send()
+        .await;
+    assert!(res.status.is_success(), "{path}: {}", res.text());
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_tells_people_it_newly_mentions(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let text = "@men_viewer @men_member @men_outsider @nobody `@men_admin`";
+    let p = write_page(&app, &t.member, "MEN", text).await;
+    drain(&app).await;
+    let got = inbox(&app, &t.viewer).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(reasons(&got[0]), ["mentioned"]);
+    assert_eq!(got[0]["issue"], Value::Null);
+    assert_eq!(got[0]["space"], Value::Null);
+    assert_eq!(got[0]["page"]["id"], p["id"]);
+    assert_eq!(got[0]["page"]["path"], p["path"]);
+    assert_eq!(got[0]["page"]["title"], "Plan for ada@example.com");
+    assert_eq!(got[0]["actor"]["username"], "men_member");
+    // Not the author, not who cannot see it, not a name in code.
+    for by in [&t.member, &t.outsider, &t.admin] {
+        assert_eq!(inbox(&app, by).await, Vec::<Value>::new());
+    }
+
+    // An edit tells only the people who were not mentioned before.
+    edit_page(&app, &t.member, &p, "@men_viewer and @men_admin").await;
+    drain(&app).await;
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+    assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 1);
+    assert_eq!(unread(&app, &t.admin).await, 1);
+
+    // Back to an old version: nobody.
+    edit_page(&app, &t.member, &p, "nobody").await;
+    let restore = format!(
+        "/pages/{}/versions/2/restore",
+        p["id"].as_str().expect("id")
+    );
+    let version = json!({ "version": 3 });
+    call(&app, &t.member, axum::http::Method::POST, &restore, version).await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.admin).await[0]["events"], 1);
+
+    // Not wanted.
+    let off = json!({ "mentioned": false, "assigned": true, "commented": true, "updated": true, "resolved": true });
+    call(
+        &app,
+        &t.viewer,
+        axum::http::Method::PUT,
+        "/notifications/settings",
+        off,
+    )
+    .await;
+    write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_cannot_be_used_to_flood_someone(pool: PgPool) {
+    use oxidocket::notifications::{MAX_PEOPLE, MAX_UNREAD};
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    let first = inbox(&app, &t.viewer).await;
+    let again = async || {
+        edit_page(&app, &t.member, &p, "-").await;
+        edit_page(&app, &t.member, &p, "@men_viewer").await;
+        drain(&app).await;
+    };
+    // In and out of the text: no news, unread or read.
+    again().await;
+    assert_eq!(inbox(&app, &t.viewer).await, first);
+    let all = json!({ "all": true });
+    call(
+        &app,
+        &t.viewer,
+        axum::http::Method::POST,
+        "/notifications/read",
+        all,
+    )
+    .await;
+    again().await;
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+    // The next day it is.
+    sqlx::query("UPDATE notifications SET updated_at = updated_at - interval '25 hours'")
+        .execute(app.db())
+        .await
+        .expect("a day");
+    again().await;
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+
+    // Page after page.
+    for _ in 0..MAX_UNREAD + 5 {
+        write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    }
+    drain(&app).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD);
+    // By this author: another one is heard.
+    write_page(&app, &t.admin, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+
+    // Everybody at once.
+    let mut names = String::new();
+    for n in 0..MAX_PEOPLE + 5 {
+        let name = format!("crowd{n}");
+        let user = app.user(&name).await;
+        add_member(&app, "MEN", &t.admin, &user, "viewer").await;
+        names.extend(["@", name.as_str(), " "]);
+    }
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+        .fetch_one(app.db())
+        .await
+        .expect("count");
+    write_page(&app, &t.member, "MEN", &names).await;
+    drain(&app).await;
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+        .fetch_one(app.db())
+        .await
+        .expect("count");
+    assert_eq!(usize::try_from(after - before).expect("more"), MAX_PEOPLE);
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn notifications_about_a_page_follow_it(pool: PgPool) {
+    use axum::http::Method;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let res = app
+        .post("/api/v1/me/space")
+        .token(&t.admin)
+        .json(json!({}))
+        .send()
+        .await;
+    res.assert_status(201);
+    let space = res.json["id"].as_str().expect("id").to_owned();
+    // In a space nobody else can see: not even that there is something.
+    write_page(&app, &t.admin, &space, "@men_viewer").await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
+
+    let p = write_page(&app, &t.admin, "MEN", "@men_viewer").await;
+    let path = format!("/pages/{}", p["id"].as_str().expect("id"));
+    drain(&app).await;
+    let shown = async || {
+        (
+            inbox(&app, &t.viewer).await.len(),
+            unread(&app, &t.viewer).await,
+        )
+    };
+    assert_eq!(shown().await, (1, 1));
+    let to = |project: &str| json!({ "project": project, "parent_id": null });
+    call(
+        &app,
+        &t.admin,
+        Method::POST,
+        &format!("{path}/move"),
+        to(&space),
+    )
+    .await;
+    assert_eq!(shown().await, (0, 0));
+    call(
+        &app,
+        &t.admin,
+        Method::POST,
+        &format!("{path}/move"),
+        to("MEN"),
+    )
+    .await;
+    assert_eq!(shown().await, (1, 1));
+    call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    assert_eq!(shown().await, (0, 0));
+    call(
+        &app,
+        &t.admin,
+        Method::POST,
+        &format!("{path}/restore"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(shown().await, (1, 1));
+    let areas = json!({ "pages_enabled": false });
+    call(&app, &t.admin, Method::PATCH, "/projects/MEN", areas).await;
+    assert_eq!(shown().await, (0, 0));
+    let areas = json!({ "pages_enabled": true });
+    call(&app, &t.admin, Method::PATCH, "/projects/MEN", areas).await;
+
+    // In the trash before the job ran: nobody is told.
+    let late = write_page(&app, &t.admin, "MEN", "@men_member").await;
+    let late = format!("/pages/{}", late["id"].as_str().expect("id"));
+    call(&app, &t.admin, Method::DELETE, &late, Value::Null).await;
+    drain(&app).await;
+    assert_eq!(inbox(&app, &t.member).await, Vec::<Value>::new());
+
+    call(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    call(
+        &app,
+        &t.admin,
+        Method::DELETE,
+        &format!("{path}?permanent=true"),
+        Value::Null,
+    )
+    .await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+        .fetch_one(app.db())
+        .await
+        .expect("count");
+    assert_eq!(left, 0);
+}
+
+/// Deleting pages for good locks the pages and then what refers to them. The
+/// job takes them in the same order, or the two could wait for each other.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    sqlx::query("UPDATE notifications SET updated_at = updated_at - interval '25 hours'")
+        .execute(app.db())
+        .await
+        .expect("a day");
+    edit_page(&app, &t.member, &p, "-").await;
+    edit_page(&app, &t.member, &p, "@men_viewer").await;
+
+    let mut deletion = app.db().begin().await.expect("tx");
+    sqlx::query("SELECT 1 FROM pages FOR UPDATE")
+        .execute(&mut *deletion)
+        .await
+        .expect("the page");
+    let delete = async {
+        app.someone_waits_for_a_lock().await;
+        sqlx::query("SELECT 1 FROM notifications FOR UPDATE NOWAIT")
+            .execute(&mut *deletion)
+            .await
+            .expect("nobody holds the entry");
+        deletion.rollback().await.expect("rollback");
+    };
+    tokio::join!(drain(&app), delete);
+    assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 2);
+}

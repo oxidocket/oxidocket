@@ -329,13 +329,15 @@ pub async fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     #[test]
     fn a_text_keeps_a_bounded_number_of_links_pages_first() {
         let mut text = String::from("[a](/p/k7m2qx9a) ");
         for n in 1..5_000 {
-            text += &format!("OXI-{n} ");
+            write!(text, "OXI-{n} ").unwrap();
         }
         let mut rows = Rows::default();
         rows.add(Source::Page(Uuid::nil()), &text);

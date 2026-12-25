@@ -375,7 +375,7 @@ async fn hidden_and_missing_pages_look_the_same(pool: PgPool) {
             );
             compared += 1;
         }
-        assert_eq!(compared, 10);
+        assert_eq!(compared, 11);
         // By path: with the id, without it, and by the short id.
         let path = text(hidden, "path");
         for p in [path, &path[..path.len() - 9], text(hidden, "short_id")] {
