@@ -122,6 +122,29 @@ pub struct Problem {
     pub errors: Option<BTreeMap<String, Vec<String>>>,
 }
 
+/// A [`Problem`], or one with more members, as `application/problem+json`.
+pub fn problem_response(status: StatusCode, body: &impl Serialize) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    res
+}
+
+impl Problem {
+    /// The problem of a stale edit, whose response also has what is stored now.
+    pub fn stale(detail: &str) -> Self {
+        Self {
+            kind: "conflict".to_owned(),
+            title: "Conflict".to_owned(),
+            status: StatusCode::CONFLICT.as_u16(),
+            detail: Some(detail.to_owned()),
+            errors: None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
@@ -149,11 +172,7 @@ impl IntoResponse for ApiError {
             detail,
             errors,
         };
-        let mut res = (status, Json(body)).into_response();
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
+        let mut res = problem_response(status, &body);
         if overloaded {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -243,12 +262,7 @@ pub async fn problem_json_errors(
         },
         errors: None,
     };
-    let mut res = (status, Json(body)).into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
-    res
+    problem_response(status, &body)
 }
 
 #[cfg(test)]

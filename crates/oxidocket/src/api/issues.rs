@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -23,7 +23,7 @@ use crate::{
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
-    error::{ApiError, ApiResult, Problem},
+    error::{ApiError, ApiResult, Problem, problem_response},
     state::AppState,
     work::{
         access::{self, ProjectAccess},
@@ -386,13 +386,7 @@ async fn update_issue(
         Err(ApiError::Conflict(detail)) if detail == issues::STALE_ISSUE => {
             drop(tx);
             let body = IssueConflict {
-                problem: Problem {
-                    kind: "conflict".to_owned(),
-                    title: "Conflict".to_owned(),
-                    status: StatusCode::CONFLICT.as_u16(),
-                    detail: Some(detail),
-                    errors: None,
-                },
+                problem: Problem::stale(&detail),
                 current: issues::get(
                     &mut *state.db.acquire().await?,
                     &state.config.secret_key,
@@ -400,12 +394,7 @@ async fn update_issue(
                 )
                 .await?,
             };
-            let mut res = (StatusCode::CONFLICT, Json(body)).into_response();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/problem+json"),
-            );
-            Ok(res)
+            Ok(problem_response(StatusCode::CONFLICT, &body))
         }
         Err(e) => Err(e),
     }
