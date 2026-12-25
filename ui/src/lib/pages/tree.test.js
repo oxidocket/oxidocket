@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { applyEvent, applyMove, asMove, buildTree, describePlace, dropAt, expandTo, findPages, lineOf, placeOf, step, subtreeOf, tooDeep, treeRows } from './tree.js';
+import { applyEvent, applyMove, asMove, buildTree, depthAt, describePlace, dropAt, expandTo, findPages, indentOf, lineOf, placeOf, step, subtreeOf, tooDeep, treeRows } from './tree.js';
 
 const node = (id, parent_id, rank, title = id.toUpperCase()) => ({ id, short_id: `s${id}`, parent_id, rank, title, slug: id, updated_at: '2026-01-01T00:00:00Z' });
 // a            b     c
@@ -118,6 +118,15 @@ describe('dropping with a pointer', () => {
   it('shows the line where it will land', () => {
     expect(dropAt(tree, rows, 'c', { row: 3, part: 0.9, depth: 1 })).toMatchObject({ line: { row: 4, depth: 1 } });
     expect(dropAt(tree, rows, 'c', { row: 0, part: 0.5, depth: 1 })).toMatchObject({ inside: 'a' });
+  });
+});
+
+describe('indentation', () => {
+  it('gets smaller in deep trees, and leads back to the level', () => {
+    expect([1, 2, 7, 8, 20].map(indentOf)).toEqual([0, 16, 96, 101, 161]);
+    for (let d = 1; d <= 20; d++) expect(depthAt(indentOf(d) + 2)).toBe(d);
+    expect(depthAt(-40)).toBe(1);
+    expect(depthAt(5000)).toBe(20);
   });
 });
 

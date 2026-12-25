@@ -34,6 +34,12 @@ export const ROLE_LABEL = { admin: 'Admin', member: 'Member', viewer: 'Viewer' }
 /** Whether a project has tickets (issues, boards, sprints). While they are off, nothing offers them. */
 export const hasTickets = (project) => project?.tickets_enabled !== false;
 
+/** Whether a project has pages. While they are off, nothing offers them. */
+export const hasPages = (project) => project?.pages_enabled !== false;
+
+/** Whether you can write pages in a project: a member of an active one that has them. */
+export const canWritePages = (project) => hasPages(project) && !project.is_archived && ['member', 'admin'].includes(project.my_role);
+
 /** Whether you can create issues in a project: a member of an active one that has tickets. */
 export const canCreateIssues = (project) => hasTickets(project) && !project.is_archived && ['member', 'admin'].includes(project.my_role);
 

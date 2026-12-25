@@ -210,6 +210,26 @@ class PageTree {
     return true;
   }
 
+  /** Move a page, with all below it, to another project. */
+  async moveAway(id, project, parentId) {
+    const node = this.tree.byId.get(id);
+    const back = { project: this.ref, ...asMove(this.tree, id, placeOf(this.tree, id)) };
+    try {
+      await this.#write(() => api.post(`/pages/${id}/move`, { project, parent_id: parentId }));
+    } catch (e) {
+      failToast(`${node.title} wasn't moved`, e, () => this.moveAway(id, project, parentId));
+      return false;
+    }
+    const gone = subtreeOf(this.tree, id);
+    this.#show(this.nodes.filter((n) => !gone.has(n.id)));
+    const undo = async () => {
+      await api.post(`/pages/${id}/move`, back);
+      await this.load({ force: true });
+    };
+    saved(node.title, { verb: `moved to ${project}`, undo });
+    return true;
+  }
+
   async #retitle(id, title, version) {
     const before = this.tree.byId.get(id)?.title;
     this.#patch(id, { title: stripBidi(title) });
@@ -238,8 +258,9 @@ class PageTree {
     }
   }
 
-  async trash(id) {
-    const { title } = this.tree.byId.get(id);
+  /** `known`: its title, for a page the tree has not loaded yet. */
+  async trash(id, known = 'The page') {
+    const title = this.tree.byId.get(id)?.title ?? known;
     const gone = subtreeOf(this.tree, id);
     const before = this.nodes;
     this.#show(before.filter((n) => !gone.has(n.id)));

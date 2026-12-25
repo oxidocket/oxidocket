@@ -27,6 +27,17 @@ export function clashes(base, draft, theirs) {
 }
 
 /**
+ * Go on from their version: your changes stay, except in the fields to `drop`,
+ * and everything you did not touch becomes theirs.
+ * @returns {{ base: Text, draft: { title: string, body: string } }}
+ */
+export function rebase(base, draft, theirs, drop = []) {
+  const mine = Object.entries(changedFields(base, draft)).filter(([f]) => !drop.includes(f));
+  const next = baseFrom(theirs);
+  return { base: next, draft: { title: next.title, body: next.body, ...Object.fromEntries(mine) } };
+}
+
+/**
  * Save a draft. Resolves to the saved page (null: there was nothing to save),
  * or to `clash`, their page, when only you can decide.
  * @param {(body: any) => Promise<any>} patch @param {Text} base @param {{ title: string, body: string }} draft

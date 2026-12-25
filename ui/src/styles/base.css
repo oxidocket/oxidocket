@@ -264,3 +264,10 @@ main[tabindex='-1']:focus {
     padding: var(--space-5) var(--space-4) var(--space-12);
   }
 }
+
+/* While something is dragged (boards/pointerDrag.js). */
+html.board-dragging,
+html.board-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}

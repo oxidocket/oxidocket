@@ -8,7 +8,7 @@ import { api } from '../lib/api.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { loadProjects, projects } from './projects.svelte.js';
-import { hasTickets } from '../lib/projects.js';
+import { hasPages, hasTickets } from '../lib/projects.js';
 import { writesPaused } from './instance.svelte.js';
 
 const ROLE_RANK = { viewer: 1, member: 2, admin: 3 };
@@ -59,6 +59,10 @@ class ProjectMeta {
    */
   get ticketsOn() {
     return hasTickets(this.project ?? projects.items.find((p) => p.key === this.key));
+  }
+  /** Whether the project has pages; unknown counts as yes, as with tickets. */
+  get pagesOn() {
+    return hasPages(this.project ?? projects.items.find((p) => p.key === this.key));
   }
   get isAdmin() {
     return this.role === 'admin';
@@ -135,7 +139,10 @@ class ProjectMeta {
   async reloadProject() {
     const project = await api.get(`/projects/${encodeURIComponent(this.key)}`);
     if (hasTickets(project) === hasTickets(this.project)) {
+      const switched = hasPages(project) !== hasPages(this.project);
       this.project = project;
+      // The sidebar and the palette offer pages by the project list.
+      if (switched) await loadProjects({ force: true });
       return;
     }
     // Tickets were switched on or off, and with them the workflow, the boards

@@ -147,6 +147,18 @@ export function applyMove(nodes, tree, id, { parent, index }) {
   return nodes.map((n) => (n.id === id ? { ...n, parent_id: parent, rank: before ? `${before.rank}~` : '' } : n));
 }
 
+// Levels stand 16px apart, but deep ones only 5px, so a title never runs out of room.
+const STEP = 16;
+const FULL_STEPS = 6;
+const SMALL_STEP = 5;
+/** How far a row of this level stands from the edge, in px. */
+export const indentOf = (depth) => STEP * Math.min(depth - 1, FULL_STEPS) + SMALL_STEP * Math.max(0, depth - 1 - FULL_STEPS);
+/** The level a point this far from the edge is on. */
+export const depthAt = (x) => {
+  const full = STEP * FULL_STEPS;
+  return Math.max(1, Math.min(MAX_DEPTH, 1 + Math.floor(x <= full ? x / STEP : FULL_STEPS + (x - full) / SMALL_STEP)));
+};
+
 // The parts of a row where a drop goes before and after it; between them it goes inside.
 const EDGE = 0.28;
 

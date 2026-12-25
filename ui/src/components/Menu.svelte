@@ -14,9 +14,9 @@
    * @typedef {{ label: string, icon?: string, onSelect?: () => void, href?: string, danger?: boolean,
    *             shortcut?: string, checked?: boolean, disabled?: boolean } | { separator: true } | { heading: string }} MenuItem
    * @type {{ items: MenuItem[], placement?: string, label: string, triggerClass?: string,
-   *          trigger: import('svelte').Snippet, header?: import('svelte').Snippet, width?: number }}
+   *          trigger: import('svelte').Snippet, header?: import('svelte').Snippet, width?: number, tabindex?: number }}
    */
-  let { items, placement = 'bottom-end', label, triggerClass = '', trigger, header, width = 228 } = $props();
+  let { items, placement = 'bottom-end', label, triggerClass = '', trigger, header, width = 228, tabindex } = $props();
 
   let open = $state(false);
   let placed = $state(false);
@@ -98,6 +98,7 @@
   bind:this={btn}
   type="button"
   class="menu-trigger {triggerClass}"
+  {tabindex}
   aria-haspopup="menu"
   aria-expanded={open}
   aria-controls={open ? `${uid}-menu` : undefined}

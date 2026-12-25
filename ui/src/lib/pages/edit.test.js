@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it, vi } from 'vitest';
-import { baseFrom, changedFields, clashes, savePage } from './edit.js';
+import { baseFrom, changedFields, clashes, rebase, savePage } from './edit.js';
 
 const base = { version: 3, title: 'Guide', body: 'one' };
 const conflict = (current) => Object.assign(new Error('stale'), { status: 409, problem: { current } });
@@ -20,6 +20,18 @@ describe('an edit', () => {
     expect(clashes(base, draft, { version: 4, title: 'Guide', body: 'theirs' })).toEqual([]);
     expect(clashes(base, draft, { version: 4, title: 'Theirs', body: 'one' })).toEqual(['title']);
     expect(clashes(base, draft, { version: 4, title: 'Mine', body: 'one' })).toEqual([]);
+  });
+});
+
+describe('going on from their version', () => {
+  const theirs = { version: 9, title: 'Theirs', body: 'theirs', slug: 'x' };
+  it('keeps what you changed and never undoes what you did not touch', () => {
+    const next = rebase(base, { title: 'Guide', body: 'mine' }, theirs);
+    expect(next).toEqual({ base: { version: 9, title: 'Theirs', body: 'theirs' }, draft: { title: 'Theirs', body: 'mine' } });
+    expect(changedFields(next.base, next.draft)).toEqual({ body: 'mine' });
+  });
+  it('gives up only the fields you let go', () => {
+    expect(rebase(base, { title: 'Mine', body: 'mine' }, theirs, ['body']).draft).toEqual({ title: 'Mine', body: 'theirs' });
   });
 });
 

@@ -160,6 +160,22 @@ describe('moving', () => {
   });
 });
 
+describe('moving to another project', () => {
+  it('takes the branch away, and brings it back to its place', async () => {
+    await store.moveAway('a', 'OPS', null);
+    expect(api.post).toHaveBeenLastCalledWith('/pages/a/move', { project: 'OPS', parent_id: null });
+    expect(shape()).toBe('B');
+    await toasts.items[0].action.run();
+    expect(api.post).toHaveBeenLastCalledWith('/pages/a/move', { project: `P${n}`, parent_id: null, before_id: 'b' });
+    await vi.waitFor(() => expect(shape()).toBe('A .A1 B'));
+  });
+  it('keeps it when it was refused', async () => {
+    api.post.mockRejectedValueOnce(new ApiError(404, { status: 404 }));
+    expect(await store.moveAway('a', 'OPS', null)).toBe(false);
+    expect(shape()).toBe('A .A1 B');
+  });
+});
+
 describe('renaming', () => {
   it('uses the version the server has, and undoes with the one it saved', async () => {
     pages.b = { ...node('b', null, '20'), version: 4 };

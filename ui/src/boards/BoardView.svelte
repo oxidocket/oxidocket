@@ -504,11 +504,6 @@
     line-height: 22px;
     text-align: center;
   }
-  :global(html.board-dragging),
-  :global(html.board-dragging *) {
-    cursor: grabbing !important;
-    user-select: none;
-  }
   @media (max-width: 720px) {
     .board {
       --col-w: min(82vw, 300px);
