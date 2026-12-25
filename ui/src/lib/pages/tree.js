@@ -212,14 +212,13 @@ export function applyEvent(nodes, { kind, data, receivedAt }) {
   };
   switch (kind) {
     case 'resync':
+    case 'page.restored': // says neither its rank nor what came back with it
       return { nodes, fetch: 'all' };
     case 'page.created':
       return { nodes, fetch: known ? [] : [id] };
     case 'page.updated':
       if (data.fields?.some((f) => f !== 'body')) return { nodes, fetch: [id] };
       return { nodes: patch({ updated_at: new Date(receivedAt).toISOString() }), fetch: [] };
-    case 'page.restored':
-      return { nodes, fetch: data.pages > 1 ? 'all' : [id] };
     case 'page.moved':
       if (!('rank' in data)) return { nodes: without(), fetch: [] }; // to another project
       if (!known) return { nodes, fetch: 'all' };

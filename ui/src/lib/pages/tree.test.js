@@ -147,9 +147,9 @@ describe('live events', () => {
   it('asks for what an event cannot say: titles', () => {
     expect(after('page.created', { page_id: 'new', parent_id: null, rank: '40' }).fetch).toEqual(['new']);
     expect(after('page.updated', { page_id: 'a', fields: ['title', 'slug'] }).fetch).toEqual(['a']);
-    expect(after('page.restored', { page_id: 'z', pages: 1 }).fetch).toEqual(['z']);
   });
-  it('asks for the whole tree when several pages arrive', () => {
+  it('asks for the whole tree when it cannot tell what arrived, or where', () => {
+    expect(after('page.restored', { page_id: 'z', pages: 1 }).fetch).toBe('all');
     expect(after('page.restored', { page_id: 'z', pages: 3 }).fetch).toBe('all');
     expect(after('page.moved', { page_id: 'z', parent_id: null, rank: '1', fields: ['rank', 'project'] }).fetch).toBe('all');
     expect(after('resync').fetch).toBe('all');
