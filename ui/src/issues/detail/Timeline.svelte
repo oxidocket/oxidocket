@@ -140,6 +140,8 @@ $effect(() => {
   }
 
   function startEdit(a) {
+    // The last words of another edit belong to that one.
+    commentEditor?.flush();
     editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
     editFor = key;
     editing = a.id;
@@ -221,7 +223,7 @@ $effect(() => {
                 {/if}
               </div>
               {#if editing === a.id}
-                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={editText} ondraft={keepEdit} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={() => editText, (text) => editing === a?.id && (editText = text)} ondraft={(text) => editing === a?.id && keepEdit(text)} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
                 <Markdown project={issue.project_key} source={a.body} compact />
               {/if}

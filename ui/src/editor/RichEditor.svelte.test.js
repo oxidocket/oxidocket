@@ -193,6 +193,9 @@ describe('RichEditor', () => {
     expect(surface()).toBeNull();
     expect(document.querySelector('textarea').value).toBe(at.value);
     expect(document.body.textContent).toContain('too large for the rich editor');
+    document.querySelector('button[aria-label="Try the rich editor again"]').click();
+    await pause(50);
+    expect(document.querySelector('[role=status]').textContent).toContain('still too large');
     at.set('short');
     document.querySelector('button[aria-label="Try the rich editor again"]').click();
     expect((await ready()).textContent).toBe('short');
@@ -233,6 +236,17 @@ describe('RichEditor', () => {
     await unmount(mounted.app);
     mounted = null;
     expect(ondraft).toHaveBeenLastCalledWith('Twox');
+  });
+  it('writes what was typed while it loads when asked to, and once', async () => {
+    const at = show('Two\n', { autofocus: true });
+    press(document.querySelector('[aria-busy]'), 'x');
+    at.app.flush();
+    expect(at.value).toBe('Twox');
+    press(document.querySelector('[aria-busy]'), 'y');
+    await ready();
+    await pause(50);
+    at.app.flush();
+    expect(at.value).toBe('Twoxy');
   });
   it('does not take over while a word is being composed', async () => {
     show('');

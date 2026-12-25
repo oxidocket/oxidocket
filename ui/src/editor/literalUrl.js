@@ -68,7 +68,9 @@ export const literalUrl = { text: Object.fromEntries([...'hHwW'].map((c) => [c.c
 export const literalUrlFromMarkdown = {
   enter: {
     literalUrl(token) {
-      this.enter({ type: 'text', value: this.sliceSerialize(token) }, token);
+      const value = this.sliceSerialize(token);
+      // In a table cell, `\|` is how to write a `|`.
+      this.enter({ type: 'text', value: this.data.inTable ? value.replaceAll('\\|', '|') : value }, token);
     },
   },
   exit: {

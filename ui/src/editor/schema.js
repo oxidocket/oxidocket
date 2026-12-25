@@ -133,9 +133,18 @@ const image = imageSchema.extendSchema((prev) => (ctx) => ({
 // (`isInline`) shows as one here too, and is what Shift+Enter writes.
 const hardbreak = hardbreakSchema.extendSchema((prev) => (ctx) => ({
   ...prev(ctx),
-  attrs: { isInline: { default: true, validate: 'boolean' } },
-  parseDOM: [{ tag: 'br', getAttrs: (dom) => ({ isInline: dom.dataset.hard === undefined }) }],
-  toDOM: (node) => ['br', node.attrs.isInline ? {} : { 'data-hard': '' }],
+  // `backslash`: how the author wrote a hard break, rather than with spaces.
+  attrs: { isInline: { default: true, validate: 'boolean' }, backslash: { default: false, validate: 'boolean' } },
+  parseDOM: [{ tag: 'br', getAttrs: ({ dataset: { hard } }) => ({ isInline: hard === undefined, backslash: hard === '\\' }) }],
+  toDOM: ({ attrs: { isInline, backslash } }) => ['br', isInline ? {} : { 'data-hard': backslash ? '\\' : '' }],
+  parseMarkdown: {
+    match: ({ type }) => type === 'break',
+    runner: (state, node, type) => void state.addNode(type, { isInline: !!node.data?.isInline, backslash: !!node.backslash }),
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'hardbreak',
+    runner: (state, { attrs: { isInline, backslash } }) => void (isInline ? state.addNode('text', undefined, '\n') : state.addNode('break', undefined, undefined, { backslash })),
+  },
 }));
 
 // ---- layout blocks -----------------------------------------------------
