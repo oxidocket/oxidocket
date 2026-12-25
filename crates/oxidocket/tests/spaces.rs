@@ -699,6 +699,34 @@ async fn a_name_goes_to_one_of_two(pool: PgPool) {
     assert_eq!(results, [201, 409]);
 }
 
+/// Signing up and the command line. (Invitations and single sign-on: in their
+/// own suites.)
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn new_accounts_cannot_have_the_name_of_a_space(pool: PgPool) {
+    let mut config = oxidocket::config::Config::for_tests("postgres://unused");
+    config.allow_signup = true;
+    let app = TestApp::with_config(pool, config);
+    let ada = app.user("ada").await;
+    space(&app, &ada, json!({ "name": "notes" })).await;
+    let sign_up = async |name: &str| {
+        app.post("/api/v1/auth/signup")
+            .header(oxidocket::auth::CSRF_HEADER, oxidocket::auth::CSRF_VALUE)
+            .json(json!({ "username": name, "password": "password123!" }))
+            .send()
+            .await
+    };
+    let (space_has_it, account_has_it) = (sign_up("Notes").await, sign_up("ADA").await);
+    assert_invalid(&space_has_it, "username");
+    assert_eq!(space_has_it.json, account_has_it.json);
+    let key = &app.state.config.secret_key;
+    let create = |name| oxidocket::bootstrap::create_admin(app.db(), key, name, "password123!");
+    let refused = create("notes").await.unwrap_err();
+    assert!(refused.to_string().contains("validation"), "{refused}");
+    create("notes2").await.unwrap();
+    // The one who has the name of a space by being its owner can be called so.
+    app.set_username(ada.id, "notes").await;
+}
+
 /// People who arrive with an archive get another username if a space has theirs,
 /// and spaces are not in archives of projects.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -706,7 +734,28 @@ async fn imported_people_get_free_names(pool: PgPool) {
     let a = TestApp::new(pool.clone());
     let root = a.admin("root1").await;
     let t = work_support::team(&a, "SEC").await;
-    space(&a, &t.member, json!({ "visibility": "internal" })).await;
+    let s = space(&a, &t.member, json!({ "visibility": "internal" })).await;
+    share(&a, &t.member, &s, &t.viewer, "member").await;
+    let p = page(&a, &t.member, id(&s), "ask ada@example.com").await;
+    patch(
+        &a,
+        &t.member,
+        &format!("/pages/{}", id(&p)),
+        json!({ "version": 1, "body": SENTINEL }),
+    )
+    .await
+    .assert_status(200);
+    // Private, with an administrator who looked in, so that there is a
+    // notification about no issue.
+    patch(
+        &a,
+        &t.member,
+        "/me/space",
+        json!({ "visibility": "private" }),
+    )
+    .await
+    .assert_status(200);
+    ask(&a, &root, &s).await.assert_status(201);
     let whole = export(&a, &root, "/api/v1/admin/export").await;
     let archived = portability_support::unpack(&whole);
     let projects = archived
@@ -714,6 +763,23 @@ async fn imported_people_get_free_names(pool: PgPool) {
         .find(|(name, _)| name == "projects.ndjson")
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&projects.1).lines().count(), 1);
+    for (name, data) in &archived {
+        let data = String::from_utf8_lossy(data);
+        for hidden in [id(&s), id(&p), SENTINEL, "ada@example.com", "ticket 7"] {
+            assert!(!data.contains(hidden), "{hidden} in {name}");
+        }
+    }
+    let (c, name) = fresh_instance(&pool).await;
+    let importer = c.admin("importer").await;
+    let plan = upload(&c, &importer, "/api/v1/admin/import", whole).await;
+    plan.assert_status(201);
+    apply_import(&c, &importer, id(&plan.json), json!({})).await;
+    // The people came along, and so did their hold on their names.
+    let new = space(&c, &importer, json!({})).await;
+    assert_eq!(text(&new, "name"), "importer");
+    let taken = json!({ "name": "sec_member" });
+    assert_invalid(&patch(&c, &importer, "/me/space", taken).await, "name");
+    drop_instance(&pool, c, &name).await;
 
     let bytes = export(&a, &root, "/api/v1/projects/SEC/export").await;
     let (b, name) = fresh_instance(&pool).await;
@@ -794,7 +860,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
         text(entry, "summary"),
         "root1 opened the personal space “ada” for an hour"
     );
-    assert_eq!(entry["data"]["reason"], reason);
+    assert_eq!(entry["data"]["reason"], "asked by [email]");
     let stored: String = sqlx::query_scalar(
         "SELECT (SELECT string_agg(data::text, ' ') FROM audit_log) || (SELECT string_agg(reason, ' ') FROM space_access)",
     )
@@ -1024,7 +1090,10 @@ async fn pages_move_between_a_project_and_a_space(pool: PgPool) {
     assert_eq!(back.json["space"], Value::Null);
     // A space the caller cannot see is no target, one they can only read neither.
     let q = page(&app, &w.root, "SEC", "Other").await;
-    assert_invalid(&go(&w.root, &q, space).await, "project");
+    let hidden = go(&w.root, &q, space).await;
+    assert_invalid(&hidden, "project");
+    let missing = go(&w.root, &q, &Uuid::now_v7().to_string()).await;
+    assert_eq!(fingerprint(&hidden), fingerprint(&missing));
     ask(&app, &w.root, &w.space).await.assert_status(201);
     go(&w.root, &q, space).await.assert_status(403);
 }
@@ -1172,6 +1241,10 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     found.assert_status(200);
     assert_eq!(found.json["owners"][0]["project_key"], Value::Null);
     assert!(!found.text().contains(&key));
+
+    // The address of a page, as a browser opens it and as the UI looks it up.
+    app.get("/u/lovelace/x").send().await;
+    get(&app, &w.ada, "/pages/resolve?path=/u/lovelace/x").await;
 
     // Every GET there is, with the space and its page where they fit.
     let doc = app.get("/api/v1/openapi.json").send().await.json;

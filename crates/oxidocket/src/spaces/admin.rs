@@ -148,6 +148,8 @@ pub async fn open(
     .fetch_one(&mut *w.conn)
     .await?;
     let data = json!({ "access_id": access, "expires_at": expires_at });
+    // The copy in the log outlives an erasure, so it carries no address.
+    let reason = pi::redact(&reason);
     let data = audit::seal_fields(w.secret, data, &[("reason", Some(&reason))]);
     w.audit(Actor::User(admin), "space.open", id, data).await?;
     if let Some(owner) = space.owner {
