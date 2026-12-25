@@ -439,6 +439,12 @@ place. On read, each reference is replaced by its address.
   single-key shortcuts and focus-visible styling. It should feel fast through
   optimistic updates and live updates over SSE, and meet WCAG AA contrast in
   both themes.
+- Pages live in `ui/src/pages/` (screens) and `ui/src/lib/pages/` (tested
+  logic: addresses, tree, conflicts, version diffs, heading links). A screen
+  works on a `Home` (`pages/home.svelte.js`) and never asks what kind of place
+  the pages belong to. Trash, history and editing are `?view=` in the address,
+  so no title can collide with them. `state/pageTrees.svelte.js` holds the
+  shared tree of each project, `state/openPage.svelte.js` the page on screen.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is
