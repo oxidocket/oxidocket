@@ -3,6 +3,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.json';
+import { undo } from '@milkdown/prose/history';
+import { TextSelection } from '@milkdown/prose/state';
 import { expectLinear } from '../lib/testing.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
@@ -233,6 +235,69 @@ describe('text made to be slow', () => {
     rich.focus();
     rich.insertText('!');
     expect(rich.getMarkdown()).toBe(text.replace('*b*', '*b!*'));
+  });
+});
+
+describe('tables', () => {
+  const TABLE = '| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |';
+  /** Put the caret in the cell with this text and run the actions, each where the last one left it. */
+  const after = async (markdown, cell, ...actions) => {
+    const { rich } = await mount(markdown);
+    const { doc, tr } = rich.view.state;
+    let at = 0;
+    doc.descendants((node, pos) => void (node.isText && node.text === cell && (at = pos)));
+    rich.view.dispatch(tr.setSelection(TextSelection.create(doc, at)));
+    for (const action of actions) rich.run(action);
+    rich.view.state.doc.check();
+    const text = rich.getMarkdown().trimEnd();
+    // What is written is read as the same again.
+    expect((await mount(text)).rich.view.state.doc.toString().replace(/, paragraph\)$/, ')')).toBe(rich.view.state.doc.toString().replace(/, paragraph\)$/, ')'));
+    return text;
+  };
+  it.each([
+    ['a row', '4', ['deleteRow'], '| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |'],
+    ['the header: the next row takes its place', 'b', ['deleteRow'], '| 1 | 2 | 3 |\n| :- | - | -: |\n| 4 | 5 | 6 |'],
+    ['the header, twice', 'b', ['deleteRow', 'deleteRow'], '| 4 | 5 | 6 |\n| :- | - | -: |\n| | | |'],
+    ['every row under the header', '1', ['deleteRow', 'deleteRow'], '| a | b | c |\n| :- | - | -: |\n| | | |'],
+    ['and once more: the table', '1', ['deleteRow', 'deleteRow', 'deleteRow'], ''],
+    ['a column', '5', ['deleteColumn'], '| a | c |\n| :- | -: |\n| 1 | 3 |\n| 4 | 6 |'],
+    ['a column from its header', 'c', ['deleteColumn'], '| a | b |\n| :- | - |\n| 1 | 2 |\n| 4 | 5 |'],
+    ['every column: the table', 'a', ['deleteColumn', 'deleteColumn', 'deleteColumn'], ''],
+    ['the table', '1', ['deleteTable'], ''],
+  ])('removes %s', async (_, cell, actions, text) => {
+    expect(await after(TABLE, cell, ...actions)).toBe(text);
+    // In a layout block and beside other text, too.
+    const block = text && `:::table\n${text}\n:::\n\n`;
+    expect(await after(`:::table\n${TABLE}\n:::\n\nend`, cell, ...actions)).toBe(`${block}end`);
+  });
+  it('adds a row and a column', async () => {
+    expect(await after(TABLE, '2', 'rowAfter')).toBe('| a | b | c |\n| :- | - | -: |\n| 1 | 2 | 3 |\n| | | |\n| 4 | 5 | 6 |');
+    expect(await after(TABLE, '2', 'columnAfter')).toBe('| a | b | | c |\n| :- | - | - | -: |\n| 1 | 2 | | 3 |\n| 4 | 5 | | 6 |');
+  });
+  it.each([
+    ['its own column goes', '2', ['deleteColumn'], ':::table'],
+    ['a column before it goes', '1', ['deleteColumn'], ':::table{sort=1 dir=desc type=number}'],
+    ['a column after it goes', '3', ['deleteColumn'], ':::table{sort=2 dir=desc type=number}'],
+    ['a column comes before it', '1', ['columnAfter'], ':::table{sort=3 dir=desc type=number}'],
+    ['a column comes after it', '2', ['columnAfter'], ':::table{sort=2 dir=desc type=number}'],
+    ['the header goes', 'a', ['deleteRow'], ':::table{sort=2 dir=desc type=number}'],
+  ])('keeps the saved sort on its column when %s', async (_, cell, actions, opening) => {
+    expect((await after(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`, cell, ...actions)).split('\n')[0]).toBe(opening);
+  });
+  it('is one step to undo', async () => {
+    const { rich } = await mount(TABLE);
+    rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 4)));
+    rich.run('deleteColumn');
+    undo(rich.view.state, rich.view.dispatch);
+    expect(rich.getMarkdown()).toBe(TABLE);
+  });
+  it.each([['few', '| 3 |'], ['many', '| 4 | 5 | 6 |']])('gives a row with too %s cells back as it was', async (_, row) => {
+    const text = '| a | b |\n|---|---|\n' + `${row}\n`;
+    const { rich } = await mount(text);
+    rich.view.dispatch(rich.view.state.tr.insertText('x', 4));
+    expect(rich.getMarkdown()).toContain(row);
+    rich.view.dispatch(rich.view.state.tr.delete(4, 5));
+    expect(rich.getMarkdown()).toBe(text);
   });
 });
 

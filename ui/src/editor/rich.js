@@ -17,7 +17,6 @@ import {
   wrapInHeadingCommand,
 } from '@milkdown/preset-commonmark';
 import {
-  addColAfterCommand,
   addRowAfterCommand,
   getGfmFormat,
   insertTableCommand,
@@ -29,7 +28,7 @@ import { gapCursor } from '@milkdown/prose/gapcursor';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
-import { deleteColumn, deleteRow, deleteTable, isInTable } from '@milkdown/prose/tables';
+import { isInTable } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
@@ -38,6 +37,7 @@ import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
 import { plainEnds } from './keepSource.js';
+import { addColumnAfter, deleteColumn, deleteRow, deleteTable } from './tableCommands.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
@@ -59,7 +59,7 @@ const COMMANDS = {
   h3: [wrapInHeadingCommand, 3],
   table: [insertTableCommand, { row: 3, col: 3 }],
   rowAfter: [addRowAfterCommand],
-  columnAfter: [addColAfterCommand],
+  columnAfter: addColumnAfter,
   deleteRow,
   deleteColumn,
   deleteTable,
