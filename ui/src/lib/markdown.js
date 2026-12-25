@@ -22,10 +22,42 @@ import { linkMentions, protectEscapes } from './mentions.js';
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
 
-/** Link targets we allow: http(s), mailto, same-origin paths and fragments. Never javascript:, data:, //host. */
-export const isSafeHref = (u) => typeof u === 'string' && /^(?:https?:\/\/[^/\\\s]|mailto:[^\s]|\/(?![/\\])|#)/i.test(u.trim());
-/** Images only over https (or same-origin), so Markdown can't load mixed content or script-bearing data: URLs. */
-export const isSafeSrc = (u) => typeof u === 'string' && /^(?:https:\/\/[^/\\\s]|\/(?![/\\]))/i.test(u.trim());
+// Outside a page (tests of plain functions) no address is ours but a path.
+const here = () => globalThis.location ?? { href: 'https://localhost/', origin: 'https://localhost' };
+
+/**
+ * Where a browser would go for `address`, or null if it is not an address we
+ * allow: http(s), mailto, a path of ours or a fragment. Decided on the parsed
+ * URL, because a browser drops tabs and line ends, trims control characters
+ * and reads `\` as `/`: `/<tab>/host` is another site, not a path.
+ * @returns {{ url: string, scheme: string, ours: boolean }|null} `url`: the address without what a browser drops
+ */
+function resolveAddress(address) {
+  if (typeof address !== 'string') return null;
+  const url = address.replace(/^[\0- ]+|[\0- ]+$/g, '').replace(/[\t\n\r]/g, '');
+  if (!/^(?:https?:\/\/[^/\\]|mailto:[^\s]|\/|#)/i.test(url)) return null;
+  let to;
+  try {
+    to = new URL(url, here().href);
+  } catch {
+    return null;
+  }
+  // `https://good.example@evil.example` goes to evil.example.
+  if (to.username || to.password) return null;
+  const ours = to.origin === here().origin;
+  return /^[/#]/.test(url) && !ours ? null : { url, scheme: to.protocol, ours };
+}
+
+/** The address of a link we allow, as the browser reads it, or null. */
+export const safeHref = (address) => resolveAddress(address)?.url ?? null;
+export const isSafeHref = (address) => safeHref(address) !== null;
+
+/** An image's address: ours, or over https, so Markdown can't load mixed content or script-bearing data: URLs. */
+function safeSrc(address) {
+  const to = resolveAddress(address);
+  return to && (to.ours || to.scheme === 'https:') ? to : null;
+}
+export const isSafeSrc = (address) => safeSrc(address) !== null;
 
 /**
  * What to show for an image: `{ src }` to load it, `{ href, label }` for a link
@@ -34,16 +66,10 @@ export const isSafeSrc = (u) => typeof u === 'string' && /^(?:https:\/\/[^/\\\s]
  * links unless you allow them.
  */
 export function imagePolicy(src, alt, remoteImages) {
-  if (!isSafeSrc(src)) return null;
-  const url = src.trim();
-  if (remoteImages || !/^https:/i.test(url)) return { src: url };
-  let host;
-  try {
-    host = new URL(url).host;
-  } catch {
-    return null;
-  }
-  return { href: url, label: `Image: ${alt || 'untitled'} (${host})` };
+  const to = safeSrc(src);
+  if (!to) return null;
+  if (remoteImages || to.ours) return { src: to.url };
+  return { href: to.url, label: `Image: ${alt || 'untitled'} (${new URL(to.url).host})` };
 }
 
 const marked = new Marked({
@@ -54,9 +80,10 @@ const marked = new Marked({
     html: ({ text }) => escape(text),
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
-      if (!isSafeHref(href)) return text;
+      const to = safeHref(href);
+      if (to === null) return text;
       const t = title ? ` title="${escape(title)}"` : '';
-      return `<a href="${escape(href.trim())}"${t}>${text}</a>`;
+      return `<a href="${escape(to)}"${t}>${text}</a>`;
     },
     image({ href, title, text }) {
       const show = imagePolicy(href, text, allowRemoteImages);
@@ -150,8 +177,9 @@ function purifier() {
     const tag = node.nodeName;
     if (node.hasAttribute('class') && ![...node.classList].every((c) => LAYOUT_CLASS.test(c))) node.removeAttribute('class');
     if (tag === 'A') {
-      if (!isSafeHref(node.getAttribute('href'))) node.removeAttribute('href');
-      else if (!node.getAttribute('href').startsWith('#')) {
+      const to = safeHref(node.getAttribute('href'));
+      if (to === null) node.removeAttribute('href');
+      else if (!to.startsWith('#')) {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer nofollow');
       }

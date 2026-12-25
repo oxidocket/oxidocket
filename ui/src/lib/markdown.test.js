@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { capNesting, defuseEmphasis, renderMarkdown, renderSafely } from './markdown.js';
+import { capNesting, defuseEmphasis, imagePolicy, isSafeHref, isSafeSrc, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
@@ -189,5 +189,65 @@ describe('hostile structure', () => {
 
   it('drops bidi override controls that can disguise text', () => {
     expect(renderMarkdown('safe \u202Eevil\u202C text \u2066x\u2069')).not.toMatch(/[\u202A-\u202E\u2066-\u2069]/);
+  });
+});
+
+// A browser drops tabs and line ends from a URL, trims control characters and
+// reads `\` as `/`: what counts is where it ends up, not how it is spelled.
+describe('addresses that say one thing and go elsewhere', () => {
+  const TRICKS = [
+    '/\t/evil.example/x.png',
+    '/\n/evil.example/x.png',
+    '/\r\n/evil.example/x.png',
+    '\t//evil.example/x.png',
+    '\u0001//evil.example/x.png',
+    '\u0000/\t/evil.example/x.png',
+    '/\\evil.example/x.png',
+    '\\\\evil.example/x.png',
+    '\\/evil.example/x.png',
+    '/\t\\evil.example/x.png',
+    '//evil.example/x.png',
+    '///evil.example/x.png',
+    'https:evil.example/x.png',
+    'https:///evil.example/x.png',
+    'https://good.example@evil.example/x.png',
+    'https://good.example:pw@evil.example/x.png',
+    'java\tscript:alert(1)',
+    '\u0001javascript:alert(1)',
+    'data:image/svg+xml,x',
+    'https://',
+  ];
+  const place = (href) => new URL(href, location.href);
+
+  it.each(TRICKS.map((t) => [JSON.stringify(t), t]))('%s is neither a link nor an image', (_, url) => {
+    expect(isSafeHref(url)).toBe(false);
+    expect(isSafeSrc(url)).toBe(false);
+    expect(imagePolicy(url, 'x', false)).toBeNull();
+    expect(imagePolicy(url, 'x', true)).toBeNull();
+  });
+
+  const spelled = TRICKS.flatMap((url) => [
+    `![a](<${url}>) [b](<${url}>)`,
+    `![a](${url}) [b](${url})`,
+    `![a][r] [b][r]\n\n[r]: <${url}>`,
+    `![a](${url.replaceAll('\t', '&Tab;').replaceAll('\n', '&NewLine;')}) [b](${url.replaceAll('\t', '&#9;')})`,
+  ]);
+  it.each(spelled.map((s) => [JSON.stringify(s), s]))('loads nothing from elsewhere: %s', (_, md) => {
+    const out = dom(md);
+    for (const img of out.querySelectorAll('img[src]')) expect(place(img.getAttribute('src')).origin).toBe(location.origin);
+    for (const a of out.querySelectorAll('a[href]')) {
+      const to = place(a.getAttribute('href'));
+      // Linked as what it is, or not at all: never spelled as a path of ours.
+      if (to.origin !== location.origin) expect(a.getAttribute('href')).toMatch(/^https:\/\/[^/@\\\s]/);
+      expect(to.username).toBe('');
+    }
+  });
+
+  it('writes the address the browser will use', () => {
+    // `\` ends the host: this goes to evil.example, and says so.
+    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false).label).toBe('Image: x (evil.example)');
+    expect(dom('[a](<https://exa\tmple.com/x>)').querySelector('a').getAttribute('href')).toBe('https://example.com/x');
+    for (const ok of ['/projects/A?x=1#y', '#top', 'https://example.com/a@b', 'http://example.com', 'mailto:ada@example.com']) expect(isSafeHref(ok)).toBe(true);
+    for (const no of ['x/y', '?a', 'http://example.com/a.png', 'mailto:', '']) expect(isSafeSrc(no)).toBe(false);
   });
 });
