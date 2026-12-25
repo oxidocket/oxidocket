@@ -258,6 +258,12 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   `crates/oxidocket/tests/fixtures/page_paths.json`.
 - `pages::store::save_text` writes every title and body. Put what is derived
   from the text of a page there.
+- Moving a page to another project takes the project admin role in the old one
+  and member in the new one. Pages below it that are in the trash stay behind.
+- The texts of a project's pages, versions and trash included, may take 2 GiB
+  (`page_text_usage`, kept by triggers).
+- Everyone who writes in a project waits for its lock. Do not send one query
+  per page while holding it: a tree can have 10,000.
 - Deleted pages stay in the tree with `deleted_at` set until the
   `pages.purge` job deletes them after 30 days. Every query that lists pages
   must leave them out.
