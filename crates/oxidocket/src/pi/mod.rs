@@ -39,7 +39,7 @@ pub mod reference;
 pub mod search;
 mod store;
 
-pub use detect::{is_word, redact};
+pub use detect::{is_word, redact, says_more};
 pub use store::{
     Batch, Known, MAX_VALUES, Mode, Owner, REMOVED, Scope, Slot, holds_values, redact_json,
     scrub_json, tokenise, tokenise_in_place, tokenise_json, tokenise_json_new_batch,

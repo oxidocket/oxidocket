@@ -153,6 +153,9 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                     if let Err(e) = pruned.await {
                         tracing::warn!(error = %e, "invitation and job cleanup failed");
                     }
+                    if let Err(e) = crate::attachments::housekeeping(&mut tx).await {
+                        tracing::warn!(error = %e, "attachment cleanup failed");
+                    }
                     let warned = async {
                         let mut savepoint = tx.begin().await?;
                         crate::token_warnings::queue_due(&state, &mut savepoint).await?;
@@ -172,6 +175,11 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         tracing::warn!(error = %e, "queueing the purge of deleted pages failed");
                     }
                     let _ = tx.commit().await;
+                    // Not in that transaction, which would keep the space
+                    // counters of the projects locked until its end.
+                    if let Err(e) = crate::attachments::store::remove_abandoned(&state.db).await {
+                        tracing::warn!(error = %e, "removing unfinished uploads failed");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "housekeeping lock failed"),

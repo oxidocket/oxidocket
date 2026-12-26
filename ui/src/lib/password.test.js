@@ -53,7 +53,7 @@ describe('passwordPolicy', () => {
     expect(await passwordPolicy()).toEqual({ minLength: 14 });
     expect(await passwordPolicy()).toEqual({ minLength: 14 });
     expect(api.get).toHaveBeenCalledTimes(1);
-    expect(api.get).toHaveBeenCalledWith('/auth/signup', { auth: false });
+    expect(api.get).toHaveBeenCalledWith('/auth/signup', { auth: false, anyone: true });
   });
   it('falls back to the default when the server does not say', async () => {
     api.get.mockRejectedValue(new Error('offline'));

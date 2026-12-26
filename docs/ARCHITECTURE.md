@@ -67,6 +67,8 @@ crates/oxidocket/
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
     token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
+    attachments/         files in a project: upload, references, access, cleanup (see Attachments)
+    chunks.rs            sealed 1 MiB chunks of large content (archives, attachments)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
@@ -139,25 +141,52 @@ docs/                    this file, API and admin guides
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
 - **Lock order.** A transaction that locks several of these takes them in this
-  order: the settings row; people (the person it changes and, if it needs them,
-  the active administrators, in one statement by id: `guards::lock_admins`);
-  that person's sessions (by id); `api_tokens` rows (by id). A new row that
-  refers to a token locks it too, so insert several in the order of the token
-  ids.
+  order:
+  1. the settings row;
+  2. people: the person it changes and, if it needs them, the active
+     administrators, in one statement by id (`guards::lock_admins`);
+  3. that person's sessions (by id);
+  4. `api_tokens` rows (by id). A new row that refers to a token locks it too, so
+     insert several in the order of the token ids;
+  5. project rows (by id: `work::lock_project`);
+  6. their content: boards and sprints, then tickets, comments and pages;
+  7. the files that the content refers to: `attachments` rows (by id), their
+     `attachment_refs`, `attachment_contents` (by id), and `attachment_usage`
+     (by project);
+  8. `space_names`;
+  9. `notification_areas` (by person, project and area);
+  10. `notifications` (by id).
+
+  One exception: a move of pages to another project locks the files before the
+  pages. It holds both projects, and whoever has a page and waits for a file
+  holds its project too. `page_text_usage` has no place in the order, because only
+  whoever holds the project changes it. Nor have `pi_values`: only whoever holds
+  what a value belongs to writes it. There the exception is an erasure, which
+  deletes values everywhere: beside the deletion of something with many of them it
+  can end in a deadlock, and has to be tried again.
+- Every write to a page holds its project's lock, and a move to another project
+  holds both. `pages::access::begin` takes them and checks access again under them.
+- **The space counter of a project** (`attachment_usage`): a transaction that has
+  one never waits for a project, a ticket, a comment or a file, so `project_id` is
+  no foreign key there: migration 0903 says why. Copy that shape for other counters.
+- **References to attachments.** Whatever adds or removes `attachment_refs` rows
+  first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
+  does so for several texts locks all of their files at once, before the first:
+  `attachments::lock_files` (a page save that prunes, a bulk edit) and
+  `notifications::before_delete` (a deletion of pages with their versions, or of a
+  ticket with its comments). `sync_refs` does it for one text, and so does the
+  `attachment_refs_owned_delete` trigger. A deletion of a file locks it
+  `FOR UPDATE`, so once it has the file nobody else holds a reference to it, and it
+  never waits for one. It takes one file at a time; a project's deletion takes all
+  of its files by id (`attachments_lock` trigger), and a move those of the moved
+  pages. Whoever waited for a file checks that it is still in its project. A
+  deletion that writes an audit entry locks the project `FOR KEY SHARE` before the
+  file. `tests/attachment_locks.rs` checks this.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
-- After people come projects: the project rows by id (`work::lock_project`),
-  then their content, then `space_names`, then `notification_areas` (by person,
-  project and area), then `notifications` (by id), then the counters kept by
-  triggers (`page_text_usage`). `pi_values` have no place in the order: only
-  whoever holds what a value belongs to writes it. The exception is an erasure,
-  which deletes values everywhere: beside the deletion of something with many of
-  them it can end in a deadlock, and has to be tried again. Every write to a
-  page holds its project's lock, and a move to another project holds both.
-  `pages::access::begin` takes them and checks access again under them.
 - **An import** of an instance locks the settings first and holds them until it
   ends, which can take minutes. Requests that need them give up soon
   (`settings::hold`). It writes them last, because that can lock everyone's
@@ -173,9 +202,11 @@ docs/                    this file, API and admin guides
   change them after everything else that locks people, tokens or projects.
 - A foreign key with `ON DELETE CASCADE` or `SET NULL` locks rows in any order.
   Before you delete a page, a ticket or a comment, call
-  `notifications::before_delete`: it locks them and then their notifications by
-  id. Nothing deletes people, projects or `space_access` yet; what does so one
-  day needs the same.
+  `notifications::before_delete`: it locks them, then their files, and then their
+  notifications, each by id. Nothing deletes people, projects or `space_access`
+  yet; what does so one day needs the same. To delete a project, edits and
+  deletions of tickets and comments must also lock the project before the ticket,
+  which not all of them do today.
 - Never lock a project `FOR UPDATE` either, and keep unique indexes on
   `projects` and `users` partial, unless the column never changes: otherwise
   a change of it waits for all references, and they for it.
@@ -242,12 +273,73 @@ through `crate::pi`.
   2. Add the `pi_owned_delete` trigger to its owner table (migration 0902).
   3. Give its search an owner in `pi::search`.
 
+**Attachments** (`crate::attachments`) are files in a project. Issue
+descriptions, comments, pages and their versions refer to them by path
+(`/api/v1/attachments/<id>/content`) or in a `::file[Name]{ref=<id>}` line. The
+raw text decides, in code too: a reference that is missed loses the file.
+- Whatever writes such a text calls `attachments::sync_refs` in the same
+  transaction, with the text as written. The recorded references decide who can
+  read a file, and keep it from the cleanup.
+- Whoever can read something that refers to a file can read the file. The
+  `live_ref!` macro is the one place that says so: whoever reads a page reads
+  the files of its old versions, only members those of pages in the trash, and
+  nobody those of an area that is off.
+- While nothing refers to a file, only its uploader can read it. A file that is
+  used only where someone cannot look is a 404 for them, also for its uploader,
+  but it is not unused: no list shows it and no job deletes it.
+- A new reference counts only if the file is in the same project and something
+  the writer can read refers to it already, or if the writer uploaded it and
+  puts its id into the text with this very change. Pass `sync_refs` what the
+  text said `before`, and for a restored version that version too: an id in
+  there may be someone else's attempt to publish the file. The same goes for an
+  id that an earlier version of the page mentions. So knowing an id gives
+  no access and keeps nothing, whoever saves the text next. Two cases look like
+  the uploader's own link: they create a new text from one with such an id, or
+  save an issue or comment from before someone removed it. A file that
+  was in use once (`was_used`) is exempt: its uploader's save brings it back.
+- Queries on `attachments` and `attachment_refs` find their rows by an index. An
+  `OR` over two owner tables, or over a file and an owner, reads all rows: use
+  two lookups. `nothing_reads_the_files_of_other_texts` counts them.
+- What a page names without referring to it is noted in `attachment_mentions`.
+  When the page moves to the project of such a file, it becomes a reference if
+  the person who moves it can read the file through another one.
+- A new kind of owner needs a variant of `attachments::Owner`, a branch in
+  `live_ref!`, the `attachment_refs_owned_delete` trigger on its table
+  (migrations 0903 and 1004) and calls to `sync_refs`.
+- The bytes belong to an `attachment_contents` row, which goes with the last
+  file that has it. Copying a file shares the content.
+- A page that moves to another project takes along the files that only it and
+  what moves with it use. The others are copied, and its texts and versions name
+  the copies (`attachments::moves`). That raises the version of a page whose
+  text changed: the current version gets the new number, so its history skips
+  one. A move that would search more than 32 MiB of text for ids is refused
+  (409 `move_too_large`).
+- A trigger that uses its transition table for thousands of rows copies the ids
+  to an array first (`attachment_refs_delete_owned`). PostgreSQL does not know
+  the size of the table, and may compare every row with every other.
+- Uploads and downloads hold one chunk in memory, and neither a transaction nor
+  a connection while the client sends or receives. An upload reserves its space
+  in the project first, so the quota holds for parallel uploads.
+- The type comes from the first bytes, never from the name or a header. The
+  server never decodes or unpacks a file. Only PNG, JPEG, GIF, WebP and AVIF
+  are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
+- File names are personal data: sealed, and never logged or audited. Finding
+  and erasing an address does not cover them (see "Known gaps").
+- An upload is refused if the uploader's files in the project that no text ever
+  used would then take more than 10 times the largest file. A file that was used
+  once never counts again (`was_used`), so nobody can block another person by
+  editing a text. People can list their own unused files, and project
+  administrators everyone's, without names. Administrators can delete them, but
+  not read them.
+
 **Realtime**
 - Server: publish an `Event { topic, kind, data }` with
   `state.events.publish(&mut *tx, &event)`. Topics are `project:<id>`,
   `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
   the UI fetches again what it needs. Issue, comment and page events carry
   `actor_id` (who made the change). Never put the title of a page in one.
+- Someone who gets access to something follows no topic of it yet, so also tell them on
+  `user:<id>`, as `work::members` (`member.*`) and `spaces::Writer` (`space.updated`) do.
 - To announce one change on several topics, publish copies made with
   `event.on_topic(other)`. Events with the same `id` must differ only in
   `topic`, because clients drop duplicates by `id`.
@@ -320,6 +412,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   from the text of a page there.
 - Moving a page to another project takes the project admin role in the old one
   and member in the new one. Pages below it that are in the trash stay behind.
+  Its files go along or are copied (see Attachments).
 - A save deletes the versions of its page that are both beyond the newest 1,000
   and older than 30 days, so quick saves cannot push out a page's
   history. It deletes at most 100 at a time.
@@ -375,11 +468,15 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - A hidden space, or a page in one, must cost the same number of queries as one that
   does not exist. Find and check it in one query (`work::access::find_space`,
   `pages::access::page`). `tests/spaces.rs` counts the statements.
+- When a space or its owner changes, `Writer::tell_all` sends `space.updated` with its id to
+  the owner and to everyone it is shared with, each on their own topic. Never send it more
+  widely: that would tell of a space that was private. Who only reads a space because
+  everyone can hears of it while it is open (`project:<id>`), and `/u` asks on each visit.
 - The notices `space_opened` and `space_reassigned` belong to the person who owned the
   space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
-- `audit::record` stores the owner at the time. In a space, an entry about a page does
-  not say which one, as `pi/find` gives the ids of pages that hold an address.
+- `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
+  about pages in a space, and nobody about its files: that is not for administrators.
 - What ends access to a space without an event on its topic must end open
   streams too (`api::events`: an administrator's hour, the instance setting).
 
@@ -543,6 +640,10 @@ place. On read, each reference is replaced by its address.
   references replaced by `[email]`. Page cursors therefore never hold a
   reference or an address.
 - **Known gaps.**
+  - Names and contents of attachments are sealed, but not searched: `find` and
+    `erase` do not cover them, and report the number of attachments as
+    `attachments_not_searched`. An administrator deletes the file instead (see
+    [operations.md](operations.md#free-text-and-erasure)).
   - Usernames in `@mentions` are plain text, not tokenized.
   - Obfuscated addresses and other kinds of personal data are not detected.
   - Some words attached to an address cannot be told apart from a domain (see
@@ -555,7 +656,8 @@ place. On read, each reference is replaced by its address.
 
 ## UI
 
-- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite.
+- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite. It rewrites new
+  syntax for older browsers, but not new functions: `lib/browsers.test.js` finds those.
   There is no CSS framework: the design tokens are CSS custom properties.
 - **Dark theme by default.** Light theme is
   selectable, saved in the user's preferences, and follows
@@ -570,6 +672,84 @@ place. On read, each reference is replaced by its address.
   the pages belong to. Trash, history and editing are `?view=` in the address,
   so no title can collide with them. `state/pageTrees.svelte.js` holds the
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
+- Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
+  (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
+  the list and each space. Never say that something is shared with nobody, or why a
+  name is not available, unless the server said so.
+- State that outlives a screen must not show to the next person who signs on in the tab:
+  empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
+- A request belongs to the person who sent it. Once they have signed out, its promise
+  never settles, so nothing after the `await` runs for the next person, not even a
+  `finally` (`sender` in `lib/api.js`). So no caller has to check, but whatever outlives a
+  screen and notes that a request is on its way must also forget that note. Send every
+  request through `lib/api.js`, uploads too, and mark what is the same for everyone
+  `anyone: true`.
+- Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
+- The router returns to the reading position on Back, on every screen
+  (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
+  once it is there, and does not scroll while `returningToPlace()`.
+- Nobody loses text, on pages and on issues alike. Drafts are kept per tab
+  (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
+  signing out; a session that ends by itself does not ask. When an editor has
+  to close (access, trash, move, switched off), `KeptDraft.svelte` shows what
+  was written, to read and copy. What is typed during a save stays unsaved in
+  the open editor. A new place for long text follows the same rules: the editor
+  and its draft stay until the server has answered, an answer that comes late
+  touches only its own text, and Cancel asks (`askDiscard`). What is new (a
+  comment, a page) is sent through `state/outbox.svelte.js`: someone may leave
+  and be back before the answer, which then goes to the screen that shows the
+  draft now, and nothing is sent twice. Test it for a slow and a refused save,
+  leaving, another item in the same editor, lost access, a deleted item and
+  signing out (`issues/detail/leaving.svelte.test.js`), with
+  `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- **A comment without an answer** may have arrived. It has a time limit, the screen says
+  that nobody knows, and the same text is only sent again after a look at the issue's
+  activity (`sendOnce` in `issues/detail/Timeline.svelte`), also after a reload. Once the
+  list has the comment, it is posted, whatever becomes of the answer.
+- An answer and its live event come in any order, and a list asked for before a
+  change can arrive after it. Add to lists with `lib/lists.js`, which takes
+  each thing once, and ask again when a request was under way. Every kind of
+  save is tested with `inAnyOrder` (`components/__fixtures__/orders.js`).
+- State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
+  a `$derived` never wakes for state that was made inside it.
+- **What a text refers to** (`lib/references.js`, the same rules as on the server) is
+  shown as it is now, in the reading view (`links/showReferences.svelte.js`) and in the
+  editor (`editor/references.svelte.js`). `state/references.svelte.js` looks it up in
+  batches. The Markdown stays plain links and keys. What the server leaves out stays as
+  written: never hint that there is something hidden, also not in "Mentioned in"
+  (`links/MentionedIn.svelte`). What arrives late keeps the reader’s place (`lib/keepPlace.js`),
+  and what someone loses access to goes from the screen (`state/access.svelte.js`).
+- **Others never change an author’s sentence.** The words of a link stand; the title and
+  place that a page has now are in its tooltip. Only a bare address that stands alone in
+  its paragraph or list item shows the title, and an issue key keeps its place before title
+  and status. In headings and table cells a key or an address has nothing beside it, as they
+  are linked and sorted by it. Quotes and copies
+  (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
+  what chips show, so nothing of it is ever saved.
+- A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
+  “Open in a new tab” in the link panel follow it, and the tooltip says so.
+- Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
+  person choose the project, and no single Enter sends it.
+- Titles of issues and pages have no hidden characters, and something to see: `cleanTitle`
+  (`lib/text.js`) and `FieldErrors::title` (`work/mod.rs`) are one rule, with shared vectors.
+- **Picking while writing** (people, pages, issues) is one mechanism for both editor
+  modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
+  Titles go into Markdown through `lib/asMarkdown.js`. The list opens for typing and for
+  deleting in the word, never because the caret moved, for a paste or for undo: it takes
+  the arrow keys and Enter. It stands under the caret (`editor/underCaret.js`).
+- **Undo in a text field.** Change what a field holds with `typeInto` or `typeChanges`
+  (`lib/typeInto.js`), as if typed. A value set from outside breaks the browser's undo:
+  ⌘Z then brings back other text than what was there.
+- **The caret stays clear of the bars.** A screen with bars below the top bar calls `cover`
+  (`lib/reveal.js`) with their height as it is, and the browser keeps the caret, search hits
+  and headings below them (`scroll-padding-top` in `styles/base.css`). What stands in such a
+  bar has the class `stays`, so that its focus does not scroll the page. What scrolls by
+  itself, as the editor's engine does, asks `reveal`, which also minds a keyboard on the screen.
+- A search as you type goes through `Lookup` (`search/lookup.svelte.js`): one request at a
+  time, and the newest query waits. A canceled request keeps its search slot on the
+  server, and each person has two. The palette asks for pages apart from tickets, so
+  that they never delay them.
+- An issue opened from a page stands beside it (`?issue=`, `issues/jump.js`).
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is
@@ -580,13 +760,62 @@ place. On read, each reference is replaced by its address.
 - **Text is Markdown.** `issues/Markdown.svelte` shows it and
   `editor/RichEditor.svelte` edits it, both with `styles/markdown.css`. The
   editor's value is always Markdown, and text nobody touched is kept byte for
-  byte. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
+  byte. The screen shows what will be saved: what Markdown cannot say is
+  changed as it comes in (`editor/expressible.js`), and the only differences
+  allowed are the list in `editor/accepted.js`. A new command, node or way to
+  paste goes into `editor/randomEdits.js`, whose test checks this and lists the
+  few differences that are known. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
   used; import it only dynamically. A source mode is always there, and texts
   too heavy for the engine (`lib/denseText.js`) open in it. Everything that
   reads a text while someone types or saves takes time in proportion to its
   length: test new code of this kind with `expectLinear` (`lib/testing.js`).
   A screen that keeps drafts takes them from `ondraft`, which has the last
   key also when the screen is left.
+- **Files in the editor** (`ui/src/uploads/`). A file gets an id of its own in
+  this tab at once, and the text inside the editor names it by that, in an
+  ordinary image or `::file` line. So moving, undo and typing need nothing
+  special. That text never leaves the editor: `RichEditor.publish` is the only
+  way out. It puts in the ids of the server and takes out files that are not
+  there yet, so `value`, `ondraft` and the clipboard never hold an id that only
+  this tab knows. A screen with its own save button calls `await editor.ready()`
+  first, and shows `<HeldSave held={editor.held()} />` by that button. It waits
+  for the files, says so, and is false if the person goes on writing. A file
+  that is running, failed or canceled is not saved: `missing()` names those of an
+  editor, `askDiscard` and `guardUnsaved` say them, and a copy carries their
+  names (`editor/copying.js`). After a page moved to another project, `moveFiles` takes the new ids;
+  undo cannot bring the old ones back. Uploads belong to the person who is
+  signed on (`onForget`). Controls for a block are in `editor/BlockBar.svelte`,
+  their commands in `editor/blockCommands.js`.
+- **Photos** lose the place where they were taken before their upload starts
+  (`uploads/place.js`): GPS data in Exif, and coordinates, streets, cities and
+  countries in XMP and IPTC, and the tags and records of camera makers that
+  ExifTool lists as places (`uploads/placeNotes.js`: Panasonic, Leica, Nikon,
+  Samsung, Kodak, FLIR, GoPro). It is overwritten where it stands in the file, by the
+  structure of JPEG, PNG, WebP, GIF, HEIC, AVIF, JPEG XL and TIFF. The picture is
+  not drawn anew, so pixels, transparency, orientation, colors and author stay.
+  The editor says so and offers to keep the place. It says only that the place
+  details it *found* were removed, with a list of what is checked behind it
+  (`uploads/UploadList.svelte`): change that list with the code. If a photo cannot be read, or
+  still seems to hold a place, nothing is sent before the person decides. A smaller
+  copy of a large photo is an offer of its own. All of this happens in the browser:
+  the server stores what it gets.
+  - Content Credentials (C2PA) are signed, so they are removed as a whole or not
+    at all. They go if they may name a place, or if a place was removed elsewhere
+    in the photo, because their signature no longer fits then. The editor says so.
+    In a TIFF they cannot be cut out, so the editor asks.
+  - Photos come from strangers. The check runs in a worker (`uploads/checkPlace.js`),
+    one photo at a time and for 20 seconds at most; after that the editor asks.
+    Its code reads each part of a file once: write no pattern there that can start
+    anywhere and run on without a limit.
+  - A DNG that carries the whole file of the camera, packed, is asked about.
+  - Not checked, and the list says so: other notes in a camera's own format, a
+    place that someone wrote in a title, keyword or comment, and what the picture
+    itself shows. Most phone photos have such notes, and a question for each of
+    them would teach people to click it away. Not checked and only noted here: the
+    home city and time zone that a camera is set to, and credentials that are kept
+    on a server, to which the photo only has a link. Videos are not checked, and the editor says
+    that. The film behind a motion photo is searched for the usual forms of a place,
+    but none is removed there: the editor asks.
 - **Addresses in Markdown** are judged by `lib/markdown.js` by where the
   browser would go, after its own cleanup of the address. Use that one check
   for links and images; do not match addresses with patterns.
@@ -596,6 +825,31 @@ place. On read, each reference is replaced by its address.
   refers to with `work::markdown_refs`. Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
+- **Tables in the reading view** can be sorted and filtered by every reader
+  (`ui/src/tables/`). The controls are built after sanitizing, by our code
+  only, and loaded for texts that have a table. Rows that are filtered out
+  leave the document, so copying and printing give what is shown. A reader's
+  choice is never written to the text: it stays through live changes and
+  belongs to the browser's history entry, so Back and a reload keep it and a
+  new visit starts in the author's order. The entry holds only a random name;
+  the words are kept for the person like a draft (`keepForPerson` in
+  `lib/drafts.js`) and go when they sign out. `lib/cellValues.js` reads
+  numbers and dates, a whole column at a time and without the reader's
+  language, and the author's order of words follows one fixed collation: it
+  must be the same for everyone. Where a point can mean two things (`1.234`),
+  it divides thousands in amounts of money and is a decimal mark in all else.
+  One value that can only be read one way (`1.234,0`, or `1.234.567`) settles
+  it for the whole column, and the table menu says when nothing does. Authors can correct in the table menu whether a
+  column holds text, numbers or dates.
+- **Rendering cleans first and checks last.** Characters that turn text around
+  (bidi controls) are removed before Markdown is read, and again from the words
+  and addresses once references such as `&#x202e;` are decoded. An address is
+  judged as it will stand in the page, and the last step of `renderMarkdown`
+  checks every `href` and `src` in the result. Nothing may change the HTML
+  after that. `lib/addresses.test.js` holds this for random addresses, in the
+  reading view and in the editor; a new place for an address goes into its
+  generator. The host of a remote image stands in a `<bdi>`, apart from the
+  name.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

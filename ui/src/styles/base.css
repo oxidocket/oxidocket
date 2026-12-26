@@ -13,6 +13,13 @@
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  /* What the bars of a screen cover: lib/reveal.js. */
+  scroll-padding-top: var(--covered, 0px);
+}
+/* What stands in such a bar, or beside the page, is in view already. */
+.stays,
+.stays * {
+  scroll-margin-top: calc(-1 * var(--covered, 0px));
 }
 
 html,

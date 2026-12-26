@@ -9,7 +9,7 @@ let paths = new Set();
 export function loadOpenApi({ force = false } = {}) {
   if (!cached || force) {
     cached = api
-      .get('/openapi.json')
+      .get('/openapi.json', { anyone: true })
       .then((doc) => {
         paths = new Set(Object.keys(doc?.paths ?? {}));
         return doc;

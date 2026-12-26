@@ -36,7 +36,11 @@
   display: table;
 }
 .ProseMirror .tableWrapper {
+  margin: 0 0 var(--space-3);
   overflow-x: auto;
+}
+.ProseMirror .md-table .tableWrapper {
+  margin: 0;
 }
 .ProseMirror :is(td, th) {
   position: relative;
@@ -119,6 +123,13 @@
 .ProseMirror figcaption {
   position: relative;
 }
+.ProseMirror th:is(.sorted-asc, .sorted-desc) > :last-child::after {
+  content: ' ↑' / '';
+  color: var(--text-muted);
+}
+.ProseMirror th.sorted-desc > :last-child::after {
+  content: ' ↓' / '';
+}
 .ProseMirror .table-note {
   margin: var(--space-1) 0 0;
   color: var(--text-muted);
@@ -131,4 +142,85 @@
 }
 .ProseMirror .md-columns {
   gap: var(--space-3);
+}
+
+/* A picture or file that is still on its way (editor/views.js). */
+.ProseMirror :is(.image, .picture, .md-file-card) {
+  position: relative;
+}
+.ProseMirror .image {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+.ProseMirror .uploading > img {
+  opacity: 0.55;
+}
+.ProseMirror .uploading:has(> img) {
+  min-width: min(100%, 220px);
+  min-height: 52px;
+}
+.ProseMirror .upload {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ProseMirror :is(.image, .picture) > .upload {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 3px 3px var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+}
+.ProseMirror .upload-bar {
+  width: 64px;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(var(--accent), var(--accent)) no-repeat 0 / calc(100% * var(--done)) var(--surface-3);
+}
+.ProseMirror .upload:is(.is-failed, .is-canceled) .upload-bar {
+  display: none;
+}
+.ProseMirror .upload.is-failed .upload-words {
+  color: var(--danger);
+}
+.ProseMirror :is(.upload button, .no-alt) {
+  padding: 2px var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.ProseMirror :is(.upload button, .no-alt):hover {
+  border-color: var(--border-strong);
+}
+/* Asked for quietly: with the pointer over the picture, or while it is selected. */
+.ProseMirror .no-alt {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  opacity: 0;
+  background: var(--overlay);
+}
+.ProseMirror :is(.image, .md-figure):is(:hover, .ProseMirror-selectednode) .no-alt {
+  opacity: 1;
+}
+.ProseMirror .uploading .no-alt {
+  display: none;
+}
+/* Where something that is dragged will go. */
+.drop-cursor {
+  border-radius: 2px;
+  background: var(--accent);
 }

@@ -1190,7 +1190,7 @@ async fn a_page_moves_to_another_project_with_everything(pool: PgPool) {
         "SELECT action, project_id = $1::uuid, data FROM audit_log WHERE action LIKE 'page.move%' ORDER BY id",
     )
     .bind(t.id()).fetch_all(&pool).await.unwrap();
-    let pages = json!({ "pages": 2 });
+    let pages = json!({ "pages": 2, "files": 0, "files_copied": 0 });
     assert_eq!(
         logged,
         [
@@ -1938,7 +1938,10 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
         res.assert_status(409);
         assert_eq!(res.json["type"], "page_text_quota_exceeded");
         // How to recover without losing anything.
-        assert!(res.text().contains("move pages to another project"));
+        assert!(
+            res.text()
+                .contains("the owner of the space can move pages elsewhere")
+        );
     }
     assert_eq!(
         titles(&app, &t.viewer, "SEC").await,

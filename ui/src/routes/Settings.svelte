@@ -7,6 +7,7 @@
   import Security from './settings/Security.svelte';
   import Tokens from './settings/Tokens.svelte';
   import Notifications from './settings/Notifications.svelte';
+  import Files from './settings/Files.svelte';
   import NotFound from './NotFound.svelte';
   import { SETTINGS_TABS } from '../shell/crumbs.js';
   import { instance } from '../state/instance.svelte.js';
@@ -14,7 +15,7 @@
   /** @type {{ params: { tab?: string }, query: Record<string,string> }} */
   let { params, query } = $props();
 
-  const SECTIONS = { profile: Profile, appearance: Appearance, notifications: Notifications, security: Security, tokens: Tokens };
+  const SECTIONS = { profile: Profile, appearance: Appearance, notifications: Notifications, security: Security, tokens: Tokens, files: Files };
   const tab = $derived(params.tab ?? 'profile');
   const Section = $derived(SECTIONS[tab]);
 

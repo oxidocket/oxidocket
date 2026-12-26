@@ -588,6 +588,30 @@ async fn hold(conn: &mut PgConnection, a: &mut Activity) -> ApiResult<Option<Uui
     Ok(there)
 }
 
+/// SQL: lock the files that the rows `$1` of a table refer to, and those of the
+/// rows in a second one that go with them. Each lookup has its own index: with an
+/// `OR` over both, PostgreSQL reads the references of all texts there are.
+macro_rules! files_of {
+    ($table:literal $(, $with:literal, $of:literal)?) => {
+        concat!(
+            "SELECT 1 FROM attachments WHERE id IN (
+                 SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
+            $table,
+            "' AND owner_id = ANY($1)",
+            $(
+                " UNION ALL SELECT attachment_id FROM attachment_refs WHERE owner_table = '",
+                $with,
+                "' AND owner_id IN (SELECT id FROM ",
+                $with,
+                " WHERE ",
+                $of,
+                " = ANY($1))",
+            )?
+            ") ORDER BY id FOR KEY SHARE"
+        )
+    };
+}
+
 /// What takes notifications with it when it is deleted for good.
 #[derive(Debug, Clone, Copy)]
 pub enum Subject {
@@ -597,9 +621,11 @@ pub enum Subject {
     Comment,
 }
 
-/// Before `ids` are deleted: lock them, and then all notifications that a
-/// foreign key deletes or changes with them. It would take them in any order,
-/// and everyone else takes them by id.
+/// Before `ids` are deleted: lock them, then the files that they and what goes
+/// with them refer to, and then all notifications that a foreign key deletes or
+/// changes with them. Without this, triggers and foreign keys would take the files
+/// in several rounds and the notifications in any order, and everyone else takes
+/// both by id.
 pub async fn before_delete(
     conn: &mut PgConnection,
     what: Subject,
@@ -608,16 +634,20 @@ pub async fn before_delete(
     let order: &[&str] = match what {
         Subject::Pages => &[
             "SELECT 1 FROM pages WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            files_of!("pages", "page_versions", "page_id"),
             "SELECT 1 FROM notifications WHERE page_id = ANY($1) ORDER BY id FOR UPDATE",
         ],
         Subject::Issue => &[
             "SELECT 1 FROM issues WHERE id = ANY($1) ORDER BY id FOR UPDATE",
             // They go with it, and may be being deleted on their own.
+            // And locked before the files, so that none gets another one meanwhile.
             "SELECT 1 FROM comments WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
+            files_of!("issues", "comments", "issue_id"),
             "SELECT 1 FROM notifications WHERE issue_id = ANY($1) ORDER BY id FOR UPDATE",
         ],
         Subject::Comment => &[
             "SELECT 1 FROM comments WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            files_of!("comments"),
             // By the ticket, for which there is an index.
             "SELECT 1 FROM notifications
               WHERE issue_id IN (SELECT issue_id FROM comments WHERE id = ANY($1)) AND comment_id = ANY($1)
@@ -1753,8 +1783,8 @@ pub async fn mentionable(
            FROM users u JOIN unnest($2::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = u.id
            JOIN projects p ON p.id = $1
           WHERE u.is_active
-            AND (p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5)
-            AND project_role_of(u.id, $1) IS NOT NULL
+            AND CASE WHEN p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5
+                     THEN project_role_of(u.id, $1) IS NOT NULL ELSE false END
             AND ($3::bytea[] IS NULL OR u.username_bidx = ANY($3))
           ORDER BY o.ord
           LIMIT $4",

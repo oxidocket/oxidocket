@@ -27,6 +27,7 @@ use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
     error::{ApiError, ApiResult, Problem},
+    spaces,
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
@@ -441,6 +442,14 @@ async fn update_user(
         .await?;
     // Names, address and the account's state all feed the directory.
     users::directory::announce_users(&mut *tx, &[id]).await?;
+    if before.is_active != after.is_active {
+        let mut writer = spaces::Writer {
+            conn: &mut tx,
+            events: &state.events,
+            secret: &state.config.secret_key,
+        };
+        spaces::store::owner_changed(&mut writer, id).await?;
+    }
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
     }

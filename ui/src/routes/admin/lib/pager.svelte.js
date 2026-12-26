@@ -8,6 +8,7 @@
 // `pager.state` is reactive: { items, cursor, total, status, error }.
 // `max` caps how many items load (then `state.capped` is true).
 import { untrack } from 'svelte';
+import { withMore, withNew } from '../../../lib/lists.js';
 
 /**
  * @param {(cursor: string|null, signal: AbortSignal) => Promise<{ items: any[], next_cursor: string|null, total?: number }>} fetcher
@@ -35,7 +36,7 @@ export function createPager(fetcher, { max = Infinity } = {}) {
       // Called from effects: the pager's own state must not become their dependency.
       const page = await untrack(() => fetcher(replace ? null : state.cursor, c.signal));
       if (c.signal.aborted) return;
-      state.items = replace ? page.items : [...state.items, ...page.items];
+      state.items = replace ? page.items : withMore(state.items, page.items);
       state.cursor = page.next_cursor;
       if (page.total != null) state.total = page.total;
       state.capped = state.items.length >= max && !!state.cursor;
@@ -81,8 +82,9 @@ export function createPager(fetcher, { max = Infinity } = {}) {
     },
     /** Show a just-created item first and count it in the total. */
     prepend(item) {
-      state.items = [item, ...state.items];
-      if (state.total != null) state.total += 1;
+      const before = state.items.length;
+      state.items = withNew(state.items, item, { first: true });
+      if (state.total != null) state.total += state.items.length - before;
     },
     remove(pred) {
       const before = state.items.length;

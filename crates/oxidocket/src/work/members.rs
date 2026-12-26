@@ -9,11 +9,11 @@ use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{lock_project, publish_project};
+use super::{lock_project, project_topic, publish_project};
 use crate::{
     audit,
     auth::authz::ProjectRole,
-    coord::events::Events,
+    coord::events::{Event, Events},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef, name::SealedNames},
@@ -115,17 +115,16 @@ async fn record(
         let data = json!({ "id": project_id, "fields": ["members"] });
         return publish_project(conn, events, project_id, "project.updated", data).await;
     }
-    publish_project(
-        conn,
-        events,
-        project_id,
-        &format!("member.{action}"),
-        match role {
-            Some(role) => json!({ "user_id": user_id, "role": role }),
-            None => json!({ "user_id": user_id }),
-        },
-    )
-    .await
+    let mut data = json!({ "project_id": project_id, "user_id": user_id });
+    if let Some(role) = role {
+        data["role"] = json!(role);
+    }
+    // One change with one `id`. Who is added follows nothing of the project yet,
+    // so it is also on their own topic.
+    let event = Event::new(project_topic(project_id), format!("member.{action}"), data);
+    let own = event.on_topic(format!("user:{user_id}"));
+    events.publish_many(&mut *conn, &[event, own]).await?;
+    Ok(())
 }
 
 pub async fn add(

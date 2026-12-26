@@ -4,7 +4,7 @@
 // with a few replaced, plus the layout blocks. Everything untrusted (link
 // targets, image sources, pasted HTML) passes the rules of lib/markdown.js here.
 import { codeBlockSchema, hardbreakSchema, headingAttr, headingSchema, htmlAttr, htmlSchema, imageSchema, linkSchema, schema as commonmarkSchema } from '@milkdown/preset-commonmark';
-import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema } from '@milkdown/preset-gfm';
+import { footnoteDefinitionSchema, footnoteReferenceSchema, schema as gfmSchema, tableSchema } from '@milkdown/preset-gfm';
 import { Fragment } from '@milkdown/prose/model';
 import { $markSchema, $node, $nodeSchema } from '@milkdown/utils';
 import { layoutAttrs } from '../lib/layoutBlocks.js';
@@ -16,8 +16,10 @@ export const without = (list, ...gone) => {
   return list.filter((x) => !drop.has(x));
 };
 
-// Up to a `>`. What may hold blank lines also takes the rest of its last line.
-const RAW_HTML = /^(?:<[a-z/!?][^]*>\s*|<!--[^]*?-->.*|<\?[^]*?\?>.*|<(script|pre|style|textarea)\b[^]*?<\/\1>.*)$/i;
+// A whole tag, or HTML from one up to a `>`. What may hold blank lines also takes the rest of its last line.
+const ATTRIBUTE = `\\s+[a-z_:][\\w.:-]*(?:\\s*=\\s*(?:[^\\s"'=<>\`]+|'[^']*'|"[^"]*"))?`;
+const TAG = `<(?:[a-z][a-z0-9-]*(?:${ATTRIBUTE})*\\s*/?|/[a-z][a-z0-9-]*\\s*|![a-z][^>]*)>`;
+const RAW_HTML = new RegExp(`^(?:${TAG}(?:[^]*>)?\\s*|<!--[^]*?-->.*|<\\?[^]*?\\?>.*|<(script|pre|style|textarea)\\b[^]*?</\\1>.*)$`, 'i');
 
 /** Raw HTML: shown as the text it is, written back as it is. */
 export const rawHtml = $markSchema('raw_html', () => ({
@@ -115,7 +117,8 @@ const link = linkSchema.extendSchema((prev) => (ctx) => ({
 }));
 
 const IMAGE_ATTRS = { src: { default: '', validate: 'string' }, alt: { default: '', validate: 'string' }, title: { default: '', validate: 'string' } };
-const readImage = (dom) => ({ src: dom.dataset.src ?? dom.getAttribute('src') ?? '', alt: dom.dataset.alt ?? dom.getAttribute('alt') ?? '', title: dom.getAttribute('title') ?? '' });
+const oneLine = (text) => (text ?? '').replace(/\s*\n\s*/g, ' ');
+const readImage = (dom) => ({ src: dom.dataset.src ?? dom.getAttribute('src') ?? '', alt: oneLine(dom.dataset.alt ?? dom.getAttribute('alt')), title: oneLine(dom.getAttribute('title')) });
 
 // Never an <img src> outside the node view (views.js), which decides whether to
 // load it: even a detached <img> fetches, and a remote one reveals the reader.
@@ -283,7 +286,7 @@ const doc = $node('doc', () => ({
 const layout = layoutNodes();
 
 /** The schema plugin of a node that has a view of its own (views.js). */
-export const viewedNode = (name) => (name === 'image' ? image : layout[name]).node;
+export const viewedNode = (name) => ({ image, table: tableSchema, ...layout })[name].node;
 
 /** Every node and mark; where two have the same name, the later one counts. */
 export const nodesAndMarks = [

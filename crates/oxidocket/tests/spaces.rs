@@ -328,6 +328,12 @@ async fn a_space_starts_private_and_named_after_its_owner(pool: PgPool) {
 fn operations(s: &Value) -> Vec<(Method, String, Value, &'static str)> {
     let at = |rest: &str| format!("/admin/spaces/{}/{rest}", id(s));
     vec![
+        (
+            Method::GET,
+            "/me/space/name?name=ada-2".into(),
+            Value::Null,
+            "all",
+        ),
         (Method::GET, "/me/space".into(), Value::Null, "me"),
         (Method::PATCH, "/me/space".into(), json!({}), "me"),
         (Method::POST, "/me/space".into(), json!({}), "me"),
@@ -462,6 +468,66 @@ async fn a_space_is_shared_with_people(pool: PgPool) {
     let me = format!("{members}/{}", w.vic.id);
     assert_eq!(status(&w.vic, Method::DELETE, &me, Value::Null).await, 204);
     assert_eq!(status(&w.vic, Method::GET, &one, Value::Null).await, 404);
+}
+
+/// The pages of a space have files like all others, for the people in it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_has_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let files = format!("/projects/{}/attachments", id(&w.space));
+    let up = async |who: &TestUser| {
+        app.post(&format!("/api/v1{files}?name=a"))
+            .token(who)
+            .body("", b"a file".to_vec())
+            .send()
+            .await
+    };
+    up(&w.out).await.assert_status(404);
+    up(&w.root).await.assert_status(404);
+    up(&w.vic).await.assert_status(403);
+    let file = up(&w.mem).await;
+    file.assert_status(201);
+    let content = file.json["content_url"].as_str().unwrap();
+    let reads = async |who: &TestUser| app.get(content).token(who).send().await.status.as_u16();
+    assert_eq!((reads(&w.mem).await, reads(&w.ada).await), (200, 404));
+    for (who, status) in [(&w.ada, 200), (&w.vic, 200), (&w.out, 404), (&w.root, 404)] {
+        for list in ["usage", "unused"] {
+            get(&app, who, &format!("{files}/{list}"))
+                .await
+                .assert_status(status);
+        }
+    }
+
+    let body = json!({ "title": "Files", "body": format!("![x]({content})") });
+    post(
+        &app,
+        &w.mem,
+        &format!("/projects/{}/pages", id(&w.space)),
+        body,
+    )
+    .await
+    .assert_status(201);
+    assert_eq!((reads(&w.ada).await, reads(&w.vic).await), (200, 200));
+    assert_eq!((reads(&w.out).await, reads(&w.root).await), (404, 404));
+
+    // Deleted by the owner. That is nothing for administrators to read about.
+    let file = format!("/attachments/{}", id(&file.json));
+    let res = send(&app, &w.ada, Method::DELETE, &file, Value::Null).await;
+    res.assert_status(204);
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'attachment%'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(logged, 0);
+
+    // While spaces are off, the owner can only read.
+    switch(&app, &w.root, false).await;
+    let res = up(&w.ada).await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "personal_spaces_off");
+    up(&w.mem).await.assert_status(404);
 }
 
 /// A space is no project, not even for its owner.
@@ -634,6 +700,168 @@ async fn usernames_and_spaces_share_their_names(pool: PgPool) {
     assert_invalid(&account("bobs-place").await, "username");
     later(90).await;
     create(&ada, "bobs-place").await.assert_status(201);
+}
+
+/// A form can ask about a name before it sends it, and learns only yes or no.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_name_can_be_checked_first(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let check = async |by: &TestUser, name: &str| {
+        let res = get(&app, by, &format!("/me/space/name?name={name}")).await;
+        res.assert_status(200);
+        res.json
+    };
+    let [yes, no] = [true, false].map(|a| json!({ "available": a }));
+    // Someone's username, someone's space, a reserved name.
+    patch(&app, &w.ada, "/me/space", json!({ "name": "den" }))
+        .await
+        .assert_status(200);
+    for name in ["mem", "DEN", "admin"] {
+        assert_eq!(check(&w.out, name).await, no, "{name}");
+    }
+    // On hold for someone else, and for oneself.
+    patch(&app, &w.ada, "/me/space", json!({ "name": "attic" }))
+        .await
+        .assert_status(200);
+    assert_eq!(check(&w.out, "den").await, no);
+    for (by, name) in [(&w.ada, "den"), (&w.ada, "attic"), (&w.ada, "ada")] {
+        assert_eq!(check(by, name).await, yes, "{name}");
+    }
+    assert_eq!(check(&w.out, "out").await, yes);
+    assert_eq!(check(&w.out, "free").await, yes);
+    let wrong = get(&app, &w.out, "/me/space/name?name=a%20b").await;
+    assert_invalid(&wrong, "name");
+}
+
+/// One request for all that a sidebar shows, also when there is no space yet.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_list_can_include_the_own_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let own = space(&app, &w.mem, json!({})).await;
+    let ids = async |by: &TestUser, query: &str| -> Vec<String> {
+        let list = get(&app, by, &format!("/spaces?{query}")).await;
+        list.assert_status(200);
+        let items = list.json["items"].as_array().unwrap();
+        items.iter().map(|s| id(s).to_owned()).collect()
+    };
+    let mine = "shared_with=me&own=true";
+    assert_eq!(ids(&w.mem, mine).await, [id(&own), id(&w.space)]);
+    assert_eq!(ids(&w.mem, "shared_with=me").await, [id(&w.space)]);
+    assert_eq!(ids(&w.ada, mine).await, [id(&w.space)]);
+    assert_eq!(ids(&w.out, mine).await, [""; 0]);
+    // Switched off, one can still read one's own.
+    switch(&app, &w.root, false).await;
+    assert_eq!(ids(&w.mem, mine).await, [id(&own)]);
+}
+
+/// What a person may do in a space takes a query of its own to find out. Lists
+/// ask it only about what may be theirs, not about every space or person there
+/// is: PostgreSQL does not check conditions in the order they are written.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn lists_do_not_ask_about_what_is_hidden(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE asked;
+         ALTER FUNCTION project_role_of(uuid, uuid) RENAME TO real_role_of;
+         CREATE FUNCTION project_role_of(p_user uuid, p_project uuid) RETURNS text
+         LANGUAGE plpgsql STABLE AS $$
+         BEGIN
+             PERFORM nextval('asked');
+             RETURN real_role_of(p_user, p_project);
+         END
+         $$;",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let asked = async || -> i64 {
+        sqlx::query_scalar("SELECT nextval('asked')")
+            .fetch_one(app.db())
+            .await
+            .unwrap()
+    };
+    let mentionable = format!("/projects/{}/mentionable?limit=50", id(&w.space));
+    let count = async || {
+        let mut counts = Vec::new();
+        for (by, path) in [
+            (&w.out, "/spaces"),
+            (&w.out, "/spaces?limit=1"),
+            (&w.out, "/spaces?q=ada"),
+            (&w.out, "/spaces?shared_with=me&own=true"),
+            (&w.mem, "/spaces?shared_with=me"),
+            (&w.vic, &mentionable),
+        ] {
+            let before = asked().await;
+            get(&app, by, path).await.assert_status(200);
+            counts.push((path.to_owned(), asked().await - before - 1));
+        }
+        let before = asked().await;
+        sqlx::query("SELECT spaces_seen_by($1)")
+            .bind(w.mem.id)
+            .execute(app.db())
+            .await
+            .unwrap();
+        counts.push(("spaces_seen_by".into(), asked().await - before - 1));
+        counts
+    };
+    let few = count().await;
+    assert_eq!(few[0].1, 0, "nothing can be hers");
+    assert!(few[4].1 > 0, "the calls are counted");
+    for n in 0..12 {
+        let other = app.user(&format!("other{n}")).await;
+        space(&app, &other, json!({})).await;
+    }
+    assert_eq!(count().await, few);
+}
+
+/// A page that leaves a project for a space is in the log of the project only.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let project = post(
+        &app,
+        &w.ada,
+        "/projects",
+        json!({ "key": "DOC", "name": "Doc" }),
+    )
+    .await;
+    project.assert_status(201);
+    let page = post(
+        &app,
+        &w.ada,
+        "/projects/DOC/pages",
+        json!({ "title": "Plan" }),
+    )
+    .await;
+    let to = |target: &str| json!({ "project": target, "parent_id": null });
+    let one = format!("/pages/{}/move", id(&page.json));
+    for target in [id(&w.space), "DOC"] {
+        post(&app, &w.ada, &one, to(target))
+            .await
+            .assert_status(200);
+    }
+    let logged: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT action, project_id::text, data FROM audit_log WHERE action LIKE 'page.%' ORDER BY id",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    let doc = Some(id(&project.json).to_owned());
+    let pages =
+        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal space" });
+    let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
+    assert_eq!(logged, [moved("move_out"), moved("move_in")]);
+    let read = get(&app, &w.root, "/admin/audit").await.text();
+    for told in [
+        "out of DOC to a personal space",
+        "into DOC from a personal space",
+    ] {
+        assert!(read.contains(told), "{read}");
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -864,6 +1092,9 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     for bad in [
         json!({ "reason": " " }),
         json!({ "reason": "x".repeat(501) }),
+        // Nothing is left of these once the addresses are erased.
+        json!({ "reason": "ada@example.com" }),
+        json!({ "reason": "<ada@example.com>, eve@example.com." }),
     ] {
         assert_invalid(&post(&app, &w.root, &path, bad).await, "reason");
     }
@@ -1424,8 +1655,16 @@ async fn switched_off_the_owner_can_still_read(pool: PgPool) {
         }
     }
     let edit = json!({ "version": 1, "body": "b" });
-    patch(&app, &w.ada, &one, edit).await.assert_status(403);
     let off = "personal_spaces_off";
+    // Not that it takes another role: she is the owner.
+    assert_code(&patch(&app, &w.ada, &one, edit).await, 409, off);
+    for (what, body) in [
+        ("pages", json!({ "title": "t" })),
+        ("members", json!({ "user_id": w.out.id, "role": "viewer" })),
+    ] {
+        let path = format!("/projects/{}/{what}", id(s));
+        assert_code(&post(&app, &w.ada, &path, body).await, 409, off);
+    }
     let name = json!({ "name": "other" });
     assert_code(&patch(&app, &w.ada, "/me/space", name).await, 409, off);
     assert_code(&post(&app, &w.out, "/me/space", json!({})).await, 409, off);
@@ -1559,6 +1798,71 @@ async fn open_streams_end_with_access(pool: PgPool) {
     assert_eq!(ada.next().await.0, "page.created");
 }
 
+/// Whoever has a space in their list hears of what changes in it, on their own
+/// topic, as the name is in every link. Nobody else learns that there is one.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn everyone_it_is_shared_with_hears_of_a_change(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let s = &w.space;
+    listen(&app).await;
+    let own = async |who: &TestUser| follow(&app, who, &format!("user:{}", who.id)).await;
+    let (mut ada, mut mem, mut vic) = (own(&w.ada).await, own(&w.mem).await, own(&w.vic).await);
+    let (mut out, mut root) = (own(&w.out).await, own(&w.root).await);
+    // Which space, and nothing else: no name, and not who else is told.
+    let told = async |reader: &mut SseReader, what: &str| {
+        let (kind, event) = reader.next().await;
+        assert_eq!(kind, "space.updated", "{what}");
+        assert_eq!(event["data"], json!({ "space_id": s["id"] }), "{what}");
+    };
+
+    for change in [
+        json!({ "name": "countess" }),
+        json!({ "visibility": "internal" }),
+        json!({ "visibility": "private" }),
+    ] {
+        patch(&app, &w.ada, "/me/space", change.clone())
+            .await
+            .assert_status(200);
+        for reader in [&mut ada, &mut mem, &mut vic] {
+            told(reader, &change.to_string()).await;
+        }
+    }
+    let member = |who: &TestUser| format!("/projects/{}/members/{}", id(s), who.id);
+    patch(&app, &w.ada, &member(&w.vic), json!({ "role": "member" }))
+        .await
+        .assert_status(200);
+    told(&mut vic, "another role").await;
+    // While its owner is away nobody can change it.
+    for on in [false, true] {
+        set_active(&app, &w.root, &w.ada, on).await;
+        for reader in [&mut mem, &mut vic] {
+            told(reader, "the account of its owner").await;
+        }
+    }
+    send(&app, &w.mem, Method::DELETE, &member(&w.mem), Value::Null)
+        .await
+        .assert_status(204);
+    told(&mut mem, "left").await;
+    set_active(&app, &w.root, &w.ada, false).await;
+    told(&mut vic, "its owner went").await;
+    gone_for(&app, &w.ada, 8.0).await;
+    give(&app, &w.root, s, &w.mem).await.assert_status(200);
+    told(&mut mem, "the new owner").await;
+    told(&mut vic, "given away").await;
+    send(&app, &w.mem, Method::DELETE, &member(&w.vic), Value::Null)
+        .await
+        .assert_status(204);
+    told(&mut vic, "no longer shared").await;
+
+    // The first that the others hear of is a space of their own.
+    for (who, reader) in [(&w.out, &mut out), (&w.root, &mut root)] {
+        let mine = space(&app, who, json!({})).await;
+        let (_, event) = reader.next().await;
+        assert_eq!(event["data"], json!({ "space_id": mine["id"] }));
+    }
+}
+
 // ------------------------------------------------------------------- secrecy
 
 /// A private space, one that is switched off for others, and none at all.
@@ -1620,7 +1924,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
             let (a, work) = counted(by, &hidden).await;
             let (b, same_work) = counted(by, &none).await;
             assert_eq!(b.0, 404);
-            assert!(work > 0);
+            assert!(work > 0, "{hidden}");
             assert_eq!(work, same_work, "{hidden}: statements");
             assert_eq!(a, b, "{hidden}");
         }
@@ -1664,6 +1968,14 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     post(&app, &w.ada, &format!("{one}/restore"), Value::Null)
         .await
         .assert_status(200);
+    // The one entry that would have named a page is of a deletion for good.
+    let second = page(&app, &w.ada, id(s), "Gone").await;
+    let gone = format!("/pages/{}", id(&second));
+    for path in [gone.clone(), format!("{gone}?permanent=true")] {
+        send(&app, &w.ada, Method::DELETE, &path, Value::Null)
+            .await
+            .assert_status(204);
+    }
     ask(&app, &w.root, s).await;
     // A job that names the space, as an export will.
     let payload = json!({ "scope": "project", "project_ids": [id(s)] });
@@ -1708,9 +2020,16 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     let audit = get(&app, &w.root, "/admin/audit").await;
     let audit = audit.text();
     assert!(audit.contains("ada renamed their personal space and let everyone read it"));
-    assert!(audit.contains("ada moved a page in their personal space to the trash"));
-    // Nothing in the log leads to the page, whose id `pi/find` gives.
-    for page in [id(&p.json), text(&p.json, "short_id")] {
+    // What happens to the pages of a space is not for administrators, and
+    // nothing in the log leads to one, whose id `pi/find` gives.
+    let of_pages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'page.%'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(of_pages, 0);
+    let pages = [&p.json, &second];
+    for page in pages.map(|p| [id(p), text(p, "short_id")]).concat() {
         assert!(!audit.contains(page), "{audit}");
     }
     let mut seen = 0;

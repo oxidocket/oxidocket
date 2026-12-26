@@ -5,6 +5,7 @@
   // the ETag goes back as If-Match, and a 409 opens a review of what someone
   // else changed (reload theirs, or save yours on top).
   import Button from '../../components/Button.svelte';
+  import Choices from '../../components/Choices.svelte';
   import Dialog from '../../components/Dialog.svelte';
   import DialogError from '../../components/DialogError.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
@@ -33,6 +34,7 @@
   import { changedText, overText } from './lib/tokenPolicy.js';
   import { LIFETIMES, lifetimeText } from '../../lib/tokenExpiry.js';
   import { tick, untrack } from 'svelte';
+  import { watchUnsaved } from '../../state/leaveGuard.js';
   import { setLeaveGuard } from '../../state/nav.svelte.js';
 
   /** @type {{ query: Record<string,string> }} */
@@ -52,6 +54,11 @@
   const VISIBILITY = [
     { id: 'private', label: 'Members only', body: 'Only project members can see it.' },
     { id: 'internal', label: 'Everyone signed on', body: 'Anyone with an account here can see it.' },
+  ];
+
+  const SPACES = [
+    { id: 'on', label: 'On', body: 'Everyone can create one.' },
+    { id: 'off', label: 'Off', body: 'Owners can still read theirs, nobody else can. Nothing is deleted.' },
   ];
 
   const MAXIMUMS = [{ id: 'none', label: 'No maximum', body: 'Tokens may never expire.' }, ...LIFETIMES.map((d) => ({ id: String(d), label: lifetimeText(d) }))];
@@ -121,15 +128,14 @@
   /** @type {string|null} */ let leaving = $state(null);
   $effect(() => {
     if (!dirty) return;
-    const warn = (e) => e.preventDefault();
-    addEventListener('beforeunload', warn);
     const stop = setLeaveGuard((href) => {
       const to = href.split(/[?#]/)[0];
       if (to === '/admin/settings' || to === '/login') return true;
       leaving = href;
       return false;
     });
-    return () => (removeEventListener('beforeunload', warn), stop());
+    const forget = watchUnsaved(() => true);
+    return () => (forget(), stop());
   });
   function leaveAnyway() {
     const href = leaving;
@@ -372,15 +378,7 @@
 {/snippet}
 
 {#snippet choices(name, items, get, set, labelledby, errorId = undefined)}
-  <div class="choices" class:four={items.length === 4} role="radiogroup" aria-labelledby={labelledby} aria-invalid={errorId ? true : undefined} aria-describedby={errorId}>
-    {#each items as c (c.id)}
-      <label class="choice" class:on={get() === c.id}>
-        <input type="radio" {name} value={c.id} checked={get() === c.id} onchange={() => set(c.id)} />
-        <span class="c-label">{c.label}</span>
-        {#if c.body}<span class="c-body">{c.body}</span>{/if}
-      </label>
-    {/each}
-  </div>
+  <Choices {name} {items} value={get()} onchange={set} {labelledby} {errorId} />
 {/snippet}
 
 {#snippet fieldError(path)}
@@ -605,6 +603,16 @@
       </fieldset>
     </section>
 
+    <!-- Personal spaces -->
+    <section class="panel sec" id="spaces" aria-labelledby="h-spaces">
+      <div class="sec-head">
+        <h3 id="h-spaces">Personal spaces</h3>
+        <p>A place for pages that belongs to one person, private until they share it. <a href="/admin/spaces">See all spaces</a></p>
+      </div>
+      {@render choices('personal_spaces', SPACES, () => (form.personal_spaces_enabled ? 'on' : 'off'), (v) => (form.personal_spaces_enabled = v === 'on'), 'h-spaces')}
+      {@render fieldError('personal_spaces_enabled')}
+    </section>
+
     <!-- API tokens -->
     <section class="panel sec" id="tokens" aria-labelledby="h-tokens">
       <div class="sec-head">
@@ -642,6 +650,18 @@
           {@render existingTokens('existing_tokens', EXISTING, form.existing_tokens, shownErrors, 'l-existing')}
         </fieldset>
       {/if}
+    </section>
+
+    <!-- Attachments -->
+    <section class="panel sec" id="attachments" aria-labelledby="h-attachments">
+      <div class="sec-head">
+        <h3 id="h-attachments">Attachments</h3>
+        <p>How much people can attach to issues and comments. The files are stored in the database, so its backups grow with them. A lower limit deletes nothing.</p>
+      </div>
+      <div class="two">
+        <Input label="Largest file (MiB)" type="number" inputmode="numeric" min={1} max={1024} bind:value={form.max_attachment_mib} error={err('max_attachment_mib')} hint="1 to 1024 MiB (1 GiB), and not more than the space per project." class="narrow-field" />
+        <Input label="Space per project (MiB)" type="number" inputmode="numeric" min={1} max={1048576} bind:value={form.max_project_attachments_mib} error={err('max_project_attachments_mib')} hint="1 to 1048576 MiB (1 TiB). 1024 MiB is 1 GiB." class="narrow-field" />
+      </div>
     </section>
 
     <!-- Maintenance -->
@@ -845,57 +865,6 @@
   }
 
   /* Radio cards */
-  .choices {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: var(--space-2);
-  }
-  .choices.four {
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  }
-  .choice {
-    position: relative;
-    display: grid;
-    align-content: start;
-    gap: 2px;
-    padding: var(--space-2-5) var(--space-3) var(--space-2-5) var(--space-8);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    cursor: pointer;
-    transition:
-      border-color var(--dur-1) var(--ease-out),
-      background-color var(--dur-1) var(--ease-out);
-  }
-  .choice:hover {
-    border-color: var(--control-border);
-  }
-  .choice input {
-    position: absolute;
-    left: var(--space-3);
-    top: calc(var(--space-2-5) + 3px);
-    margin: 0;
-    accent-color: var(--accent-solid);
-  }
-  .choice.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .choice:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
-  }
-  .c-label {
-    font-weight: var(--weight-semibold);
-  }
-  .c-body {
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    line-height: 1.4;
-  }
-  .choice.on .c-body {
-    color: var(--text);
-  }
   .indent {
     margin-left: var(--space-4);
     padding-left: var(--space-4);

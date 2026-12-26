@@ -15,7 +15,7 @@ use super::{
     statuses, statuses::StatusCategory, watchers,
 };
 use crate::{
-    audit,
+    attachments, audit,
     auth::authz::ProjectRole,
     coord::events::Events,
     crypto::SecretKey,
@@ -531,6 +531,7 @@ pub(super) struct IssueRecord {
 pub(super) async fn insert_record(
     conn: &mut PgConnection,
     key: &SecretKey,
+    by: attachments::By,
     r: &IssueRecord,
 ) -> ApiResult<()> {
     let (mut summary, mut description) = (r.summary.clone(), r.description.clone());
@@ -584,6 +585,8 @@ pub(super) async fn insert_record(
     .await
     .map_err(reference_error)?;
     text_links::add(conn, [(Source::Issue(r.id), description.as_str())]).await?;
+    let owner = attachments::Owner::Issue(r.id);
+    attachments::sync_refs(conn, r.project_id, owner, by, &[], &r.description).await?;
     Ok(())
 }
 
@@ -659,7 +662,7 @@ pub async fn create(
     new: NewIssue,
 ) -> ApiResult<Issue> {
     let mut errors = FieldErrors::default();
-    let summary = errors.text("summary", &new.summary, 1, 255);
+    let summary = errors.title("summary", &new.summary, 255);
     check_description(&mut errors, &new.description);
     let labels = normalize_labels(&mut errors, "labels", &new.labels);
     check_estimate(&mut errors, new.estimate);
@@ -721,6 +724,7 @@ pub async fn create(
     insert_record(
         conn,
         key,
+        attachments::By::User(actor),
         &IssueRecord {
             id,
             project_id,
@@ -875,7 +879,7 @@ struct Values {
 fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges) -> Values {
     let summary = changes.summary.as_deref().map_or_else(
         || before.summary.clone(),
-        |s| errors.text("summary", s, 1, 255),
+        |s| errors.title("summary", s, 255),
     );
     let description = changes.description.as_deref().map_or_else(
         || before.description.clone().unwrap_or_default(),
@@ -1152,8 +1156,25 @@ pub async fn apply(
     if let Some(text) = &description {
         text_links::sync(conn, Source::Issue(issue_id), text).await?;
     }
+    // Other tickets may make room: they come before the files in the lock order.
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
+    }
+    if description.is_some() {
+        let (owner, by) = (
+            attachments::Owner::Issue(issue_id),
+            attachments::By::User(actor),
+        );
+        let said = before.description.as_deref();
+        attachments::sync_refs(
+            conn,
+            before.project_id,
+            owner,
+            by,
+            said.as_slice(),
+            &v.description,
+        )
+        .await?;
     }
     if let Some(pending) = pending {
         hooks::check_written(conn, ctx, pending).await?;
@@ -1195,6 +1216,22 @@ pub async fn bulk_update(
     }
     // Project before issue rows, as everywhere else (see `update`).
     lock_project(conn, project_id).await?;
+    if let Some(description) = &changes.description {
+        // All rows, then all files, as for a single issue.
+        sqlx::query(
+            "SELECT 1 FROM issues WHERE id = ANY($1) AND project_id = $2
+              ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(issue_ids)
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+        let owners: Vec<_> = issue_ids
+            .iter()
+            .map(|id| attachments::Owner::Issue(*id))
+            .collect();
+        attachments::lock_files(conn, project_id, description, &owners).await?;
+    }
     let mut out = Vec::with_capacity(issue_ids.len());
     for id in issue_ids {
         let current = get(&mut *conn, secret, *id).await?;

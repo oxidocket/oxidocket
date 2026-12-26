@@ -18,7 +18,7 @@
   import MyWork from '../home/MyWork.svelte';
   import StarredFilters from '../home/StarredFilters.svelte';
   import { canCreateIssues } from '../lib/projects.js';
-  import RecentIssues from '../home/RecentIssues.svelte';
+  import RecentlyViewed from '../home/RecentlyViewed.svelte';
 
   const hour = new Date().getHours();
   const greeting = hour < 5 ? 'Working late' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -79,7 +79,7 @@
       <MyWork {canCreate} oncreate={() => openCreateIssue()} />
       <div class="side">
         <StarredFilters />
-        <RecentIssues />
+        <RecentlyViewed />
       </div>
     </div>
   {/if}
@@ -155,7 +155,7 @@
   <section class="tips" aria-label="Tips">
     <button class="tip panel" type="button" onclick={() => (ui.paletteOpen = true)}>
       <Icon name="command" size={20} />
-      <span><strong>Jump anywhere</strong> Search projects, settings and every API endpoint.</span>
+      <span><strong>Jump anywhere</strong> Search issues, pages, settings and every API endpoint.</span>
       <Kbd keys="mod+k" />
     </button>
     <a class="tip panel" href="/explorer">

@@ -3,6 +3,7 @@
 //! Mentions and notifications: who is told what, bursts, visibility, settings,
 //! the inbox API and live delivery.
 
+mod attachment_support;
 mod common;
 mod work_support;
 
@@ -1378,8 +1379,8 @@ async fn changing_a_project_does_not_wait_for_references(pool: PgPool) {
     assert_eq!(keys, ["projects_key_key", "projects_pkey"]);
 }
 
-/// `{page}`, `{trashed}`, `{issue}`, `{comment}` and `"{entries}"` in a request
-/// by `who` are whatever there is at that moment: others create and delete it
+/// `{page}`, `{trashed}`, `{issue}`, `{comment}`, `{file}`, `{files}` (links to
+/// some), `"{tickets}"` and `"{entries}"` in a request by `who` are whatever there is at that moment: others create and delete it
 /// meanwhile.
 async fn fill(app: &TestApp, who: &TestUser, text: &str) -> String {
     let mut text = text.to_owned();
@@ -1402,6 +1403,21 @@ async fn fill(app: &TestApp, who: &TestUser, text: &str) -> String {
             "SELECT p.key || '-' || i.number || '/comments/' || c.id
                FROM comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id
               WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{file}",
+            "SELECT id::text FROM attachments WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 1",
+        ),
+        (
+            "{files}",
+            "SELECT string_agg('[a](/api/v1/attachments/' || id || '/content)', ' ')
+               FROM (SELECT id FROM attachments WHERE $1::uuid IS NOT NULL ORDER BY random() LIMIT 3) a",
+        ),
+        (
+            "\"{tickets}\"",
+            "SELECT string_agg(to_json(key)::text, ',')
+               FROM (SELECT p.key || '-' || i.number AS key FROM issues i JOIN projects p ON p.id = i.project_id
+                      WHERE p.key = 'ONE' AND $1::uuid IS NOT NULL ORDER BY random() LIMIT 3) i",
         ),
         (
             "\"{entries}\"",
@@ -1491,7 +1507,7 @@ async fn removing_a_member_while_the_project_changes_works(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
     use axum::http::Method;
-    use oxidocket::pages::trash;
+    use oxidocket::{attachments::CLEANUP_JOB, pages::trash};
     let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "ONE").await;
     // Whose accounts change, so that the tokens of the others stay.
@@ -1502,7 +1518,12 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
     let space = space.json(json!({})).send().await.json["id"].clone();
     let projects = ["ONE", "TWO", space.as_str().expect("id")];
     let everyone = "@one_admin @one_member @one_viewer @one_outsider @spare0 @spare1 @root0 @root1";
+    // Texts are about everyone, and use files that other texts use as well.
+    let text = format!("{everyone} {{files}}");
     for project in projects {
+        for _ in 0..3 {
+            attachment_support::upload(&app, &t.admin, project).await;
+        }
         for _ in 0..2 {
             write_page(&app, &t.admin, project, everyone).await;
         }
@@ -1527,7 +1548,7 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
     let mut clients = Vec::new();
     for _ in 0..6 {
         let mut requests = Vec::new();
-        for _ in 0..80 {
+        for _ in 0..110 {
             let project = projects[random(3)];
             let team = projects[random(2)];
             let who = people[random(people.len())];
@@ -1538,7 +1559,7 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
             let account = format!("/users/{}", spare.id);
             let role = if yes { "viewer" } else { "member" };
             let visibility = if yes { "internal" } else { "private" };
-            let (method, by, path, body) = match random(28) {
+            let (method, by, path, body) = match random(39) {
                 0 | 1 => (
                     Method::POST,
                     admin,
@@ -1571,15 +1592,15 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
                     Method::POST,
                     admin,
                     format!("/projects/{project}/pages"),
-                    json!({ "title": "New", "body": everyone }),
+                    json!({ "title": "New", "body": text }),
                 ),
                 9 => (
                     Method::POST,
                     admin,
                     format!("/projects/{project}/pages"),
-                    json!({ "title": "Below", "body": everyone, "parent_id": "{page}" }),
+                    json!({ "title": "Below", "body": text, "parent_id": "{page}" }),
                 ),
-                10 => (
+                10 | 36..=38 => (
                     Method::POST,
                     admin,
                     "/pages/{page}/move".into(),
@@ -1598,17 +1619,53 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
                     "/pages/{trashed}?permanent=true".into(),
                     Value::Null,
                 ),
+                28 | 29 => (
+                    Method::PATCH,
+                    admin,
+                    "/pages/{page}".into(),
+                    json!({ "version": 1 + random(2), "body": text }),
+                ),
+                30 => (
+                    Method::PATCH,
+                    admin,
+                    "/issues/{issue}".into(),
+                    json!({ "description": text }),
+                ),
+                31 => (
+                    Method::PATCH,
+                    admin,
+                    "/issues/{comment}".into(),
+                    json!({ "body": text }),
+                ),
+                32 => (
+                    Method::POST,
+                    admin,
+                    "/projects/ONE/issues/bulk-update".into(),
+                    json!({ "issues": ["{tickets}"], "changes": { "description": text } }),
+                ),
+                35 => (
+                    Method::POST,
+                    admin,
+                    "/pages/{page}/versions/1/restore".into(),
+                    Value::Null,
+                ),
+                33 | 34 => (
+                    Method::DELETE,
+                    admin,
+                    "/attachments/{file}".into(),
+                    Value::Null,
+                ),
                 15 | 27 => (
                     Method::POST,
                     admin,
                     format!("/projects/{team}/issues"),
-                    json!({ "summary": "New", "description": everyone }),
+                    json!({ "summary": "New", "description": text }),
                 ),
                 16 | 17 => (
                     Method::POST,
                     admin,
                     "/issues/{issue}/comments".into(),
-                    json!({ "body": everyone }),
+                    json!({ "body": text }),
                 ),
                 18 => (
                     Method::DELETE,
@@ -1676,14 +1733,24 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
                 "SELECT 1 FROM projects WHERE kind = 'personal' FOR NO KEY UPDATE;
                  UPDATE space_access SET expires_at = now()
                   WHERE id = (SELECT id FROM space_access WHERE expires_at > now() LIMIT 1)",
+                "UPDATE attachments SET unused_since = now() - interval '1 year'
+                  WHERE id = (SELECT id FROM attachments WHERE unused_since IS NOT NULL LIMIT 1
+                                 FOR NO KEY UPDATE SKIP LOCKED)",
                 "UPDATE api_tokens SET revoked_at = NULL, expires_at = NULL
                   WHERE id = (SELECT id FROM api_tokens ORDER BY random() LIMIT 1)",
             ] {
                 sqlx::raw_sql(sql).execute(app.db()).await.expect(sql);
             }
-            jobs::enqueue(app.db(), trash::JOB, json!({}), None)
-                .await
-                .expect("queued");
+            for job in [trash::JOB, CLEANUP_JOB] {
+                let queued = jobs::enqueue(app.db(), job, json!({}), None).await;
+                queued.expect("queued");
+            }
+            for project in projects {
+                let path = format!("/api/v1/projects/{project}/attachments?name=a");
+                let sent = app.post(&path).token(&t.admin).body("", b"a file".to_vec());
+                let sent = sent.send().await;
+                assert!(!sent.status.is_server_error(), "{}", sent.text());
+            }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     };
@@ -1699,6 +1766,11 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
             .await
             .expect("jobs");
     assert_eq!(failed, [""; 0], "seed {seed}");
+    assert_eq!(
+        attachment_support::wrongly_counted(app.db()).await,
+        0,
+        "seed {seed}"
+    );
     app.db().close().await;
 }
 

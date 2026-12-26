@@ -104,3 +104,41 @@ it('a project without tickets opens on its pages, without a step back in between
   await vi.waitFor(() => (flushSync(), expect(location.pathname).toBe(`/projects/${project.key}/pages`)));
   expect(history.length).toBe(steps);
 });
+
+describe('an issue beside a page', () => {
+  const issue = { id: 'i1', key: 'OXI-4', project_key: 'OXI', summary: 'Backup fails', description: '', type: { id: 't', name: 'Bug', icon: 'bug', color: '#d9594f' }, status: { id: 's', name: 'To Do', category: 'todo', color: null }, priority: 'medium', labels: [], assignee: null, reporter: null, parent: null, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' };
+  const key = () => project.key;
+  const path = () => `/projects/${key()}/pages/install-x2345678`;
+  async function read(query = {}) {
+    const page = { id: 'x', short_id: 'x2345678', slug: 'install', version: 1, title: 'Install', body: 'Text', path: path(), project: { id: 'p', key: key(), name: 'Handbook' }, space: null, ancestors: [], updated_by: null, updated_at: '2026-01-01T00:00:00Z', deleted_at: null };
+    resolve = async () => page;
+    const { issueStore } = await import('../state/issues.svelte.js');
+    vi.spyOn(issueStore, 'refresh').mockResolvedValue(issue);
+    const before = api.get.getMockImplementation();
+    api.get.mockImplementation(async (p, ...rest) => {
+      if (p.startsWith('/pages/x/backlinks')) return { items: [{ kind: 'ticket', ticket: issue, updated_at: '2026-01-01T00:00:00Z' }], next_cursor: null };
+      if (p.startsWith('/pages/x')) return page;
+      return before(p, ...rest);
+    });
+    open(Pages, 'page', path(), { key: key(), path: 'install-x2345678' }, query);
+    await shows('Mentioned in');
+  }
+  it('opens from the page, which stays the one in view', async () => {
+    const { openIssue } = await import('../issues/jump.js');
+    await read();
+    openIssue('OXI-4');
+    expect(location.search).toBe('?issue=OXI-4');
+    expect(location.pathname).toBe(path());
+  });
+  it('shows beside it, and leaves the shortcuts to the issue', async () => {
+    const { contextCommands } = await import('../state/registry.svelte.js');
+    const { issueUi } = await import('../state/issueUi.svelte.js');
+    await read({ issue: 'oxi-4' });
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('.side-panel')?.getAttribute('aria-label')).toBe('Issue OXI-4')));
+    await shows('Backup fails');
+    const ids = contextCommands().map((c) => c.id);
+    expect(ids).toContain('list-close');
+    expect(ids).not.toContain('page-edit');
+    expect(issueUi.contextProject).toBe(key());
+  });
+});

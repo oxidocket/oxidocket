@@ -4,12 +4,16 @@
 // and the palette, and kept fresh over SSE while a screen follows it. Changes
 // show at once, roll back when the server refuses them and can be undone.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
+import { makeShared } from '../lib/shared.svelte.js';
+import { createRetry } from '../lib/retry.js';
 import { stripBidi } from '../lib/text.js';
 import { applyEvent, applyMove, asMove, buildTree, expandTo, placeOf, samePlace, subtreeOf } from '../lib/pages/tree.js';
-import { failToast } from './issues.svelte.js';
+import { errorText, failToast } from './issues.svelte.js';
 import { live, liveState } from './live.svelte.js';
 import { projects } from './projects.svelte.js';
-import { saved, toast } from './toasts.svelte.js';
+import { spaces, spaceInText } from './spaces.svelte.js';
+import { saved } from './toasts.svelte.js';
 
 const OPEN_KEY = 'oxidocket.pages.open.';
 /** Remember at most this many open branches per project. */
@@ -30,6 +34,14 @@ function readOpen(ref) {
   }
 }
 
+/** What pages can move between, by `ref`: its name, and whether pages may leave it again. */
+function homeCalled(ref) {
+  const project = projects.items.find((p) => p.key === ref);
+  if (project) return { name: project.name, admin: project.my_role === 'admin', space: false };
+  const space = spaces.items.find((s) => s.id === ref);
+  return space ? { name: spaceInText(space), admin: space.my_role === 'admin', space: true } : { name: ref, admin: false, space: false };
+}
+
 const clean = ({ id, short_id, parent_id, title, slug, rank, updated_at }) => ({ id, short_id, parent_id, title: stripBidi(title), slug, rank, updated_at });
 
 class PageTree {
@@ -40,6 +52,8 @@ class PageTree {
   /** @type {'idle'|'loading'|'ready'|'off'|'missing'|'error'} */
   status = $state('idle');
   error = $state('');
+  /** What is shown may be out of date: asking again keeps failing. */
+  stale = $state(false);
   /** The open branches. @type {Set<string>} */
   expanded = $state.raw(new Set());
 
@@ -51,6 +65,7 @@ class PageTree {
   #dirty = new Map();
   #timer = null;
   #writes = Promise.resolve();
+  #retry = createRetry(() => this.load({ force: true }), (on) => (this.stale = on));
 
   constructor(ref) {
     this.ref = ref;
@@ -80,10 +95,12 @@ class PageTree {
         this.#loadedAt = Date.now();
         this.status = 'ready';
         this.error = '';
+        this.#retry.worked();
       })
       .catch((e) => {
         // Signed out, or offline for a moment: keep what we have.
-        if (this.status === 'ready' && e?.status !== 404) return;
+        if (this.status === 'ready' && e?.status !== 404) return void this.#retry.failed(e);
+        this.#retry.worked();
         this.status = e?.status === 404 ? (e.problem?.type === 'pages_disabled' ? 'off' : 'missing') : 'error';
         this.error = e?.message ?? '';
         this.#show([]);
@@ -133,6 +150,7 @@ class PageTree {
     }
     return () => {
       if (--this.#followers > 0) return;
+      this.#retry.stop();
       this.#unsubscribe?.();
       this.#unsubscribe = null;
     };
@@ -153,6 +171,7 @@ class PageTree {
     this.#dirty = new Map();
     this.#timer = null;
     if (dirty.has('all') || dirty.size > FEW) return this.load({ force: true });
+    let failure = null;
     await Promise.all(
       [...dirty].map(async ([id, place]) => {
         try {
@@ -163,9 +182,11 @@ class PageTree {
           else this.load({ force: true });
         } catch (e) {
           if (e?.status === 404) this.#show(this.nodes.filter((n) => n.id !== id));
+          else failure = e;
         }
       }),
     );
+    if (failure) this.#retry.failed(failure);
   }
 
   /** Events bring the new ranks; without a connection, ask. */
@@ -173,7 +194,8 @@ class PageTree {
     if (liveState.status !== 'live') this.load({ force: true });
   }
 
-  // ---- Changes. Each says how it went in a toast and resolves to whether it worked. ----
+  // ---- Changes. Each says how it went in a toast and resolves to whether it worked.
+  // A dialog passes `tell` to say itself why a move failed: a toast would sit behind it. ----
 
   /** One after the other: a quick second move builds on the first. */
   #write(run) {
@@ -195,8 +217,8 @@ class PageTree {
     }
   }
 
-  /** @param {string} id @param {import('../lib/pages/tree.js').Place} place */
-  async move(id, place) {
+  /** @param {string} id @param {import('../lib/pages/tree.js').Place} place @param {(why: string) => void} [tell] */
+  async move(id, place, tell) {
     const node = this.tree.byId.get(id);
     const from = node && placeOf(this.tree, id);
     if (!node || samePlace(from, place)) return true;
@@ -204,24 +226,24 @@ class PageTree {
     try {
       await this.#place(id, place);
     } catch (e) {
-      failToast(`${node.title} wasn't moved`, e, () => this.move(id, place));
+      if (tell) tell(errorText(e));
+      else failToast(`${node.title} wasn't moved`, e, () => this.move(id, place));
       return false;
     }
     saved(node.title, { verb: 'moved', undo: () => this.#place(id, from) });
     return true;
   }
 
-  /** Move a page, with all below it, to another project. That takes an admin of
-   * this one and a member of the other; so does the way back. */
-  async moveAway(id, project, parentId) {
+  /** Move a page, with all below it, to another project or space (its `ref`). That takes
+   * an admin of this one and a member of the other; so does the way back. */
+  async moveAway(id, project, parentId, tell) {
     const node = this.tree.byId.get(id);
-    const other = projects.items.find((p) => p.key === project);
+    const [from, to] = [homeCalled(this.ref), homeCalled(project)];
     const back = { project: this.ref, ...asMove(this.tree, id, placeOf(this.tree, id)) };
     try {
       await this.#write(() => api.post(`/pages/${id}/move`, { project, parent_id: parentId }));
     } catch (e) {
-      if (e?.status === 403) toast.error(`${node.title} wasn't moved: This takes an admin of ${this.ref} who is also a member of ${other?.name ?? project}.`);
-      else failToast(`${node.title} wasn't moved`, e, () => this.moveAway(id, project, parentId));
+      tell(e?.status === 403 ? `This takes ${from.space ? 'the owner' : 'an admin'} of ${from.space ? from.name : this.ref} who ${to.space || from.space ? 'can also write in' : 'is also a member of'} ${to.name}.` : errorText(e));
       return false;
     }
     const gone = subtreeOf(this.tree, id);
@@ -230,7 +252,7 @@ class PageTree {
       await api.post(`/pages/${id}/move`, back);
       await this.load({ force: true });
     };
-    saved(node.title, { verb: `moved to ${other?.name ?? project}`, undo: other?.my_role === 'admin' ? undo : undefined });
+    saved(node.title, { verb: `moved to ${to.name}`, undo: to.admin ? undo : undefined });
     return true;
   }
 
@@ -290,9 +312,8 @@ const cache = new Map();
 
 /** The shared tree of a project (its key, or the id of a personal space). Call `.load()`. */
 export function pageTree(ref) {
-  if (!cache.has(ref)) cache.set(ref, new PageTree(ref));
+  if (!cache.has(ref)) cache.set(ref, makeShared(() => new PageTree(ref)));
   return cache.get(ref);
 }
 
-/** Forget every tree: another person signed in. */
-export const resetPageTrees = () => cache.clear();
+export const resetPageTrees = onForget(() => cache.clear());

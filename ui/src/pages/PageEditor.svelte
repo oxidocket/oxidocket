@@ -4,71 +4,92 @@
   // Write a page: a new one, or the title and text of one that exists. What
   // you type is kept in this tab until it is saved or discarded.
   import '../styles/page.css';
-  import { onMount, tick, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import ConflictNote from '../components/ConflictNote.svelte';
   import Icon from '../components/Icon.svelte';
   import Kbd from '../components/Kbd.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import { api } from '../lib/api.js';
-  import { clearBasedDraft, loadBasedDraft, saveBasedDraft } from '../lib/drafts.js';
+  import { movedFiles, replaceIds } from '../lib/attachments.js';
+  import { STILL_UNSAVED } from '../lib/drafts.js';
+  import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
-  import { pagesHref } from '../lib/pages/paths.js';
+  import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
+  import { goToPlace } from '../lib/pages/place.js';
+  import { cover } from '../lib/reveal.js';
+  import { typeInto } from '../lib/typeInto.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
-  import { guardUnsaved } from '../state/leaveGuard.js';
+  import { askDiscard, guardUnsaved } from '../state/leaveGuard.js';
   import { liveState } from '../state/live.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
+  import { onItsWay, sendNew, takeAnswers } from '../state/outbox.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
-  import { saved } from '../state/toasts.svelte.js';
+  import { saved, toast } from '../state/toasts.svelte.js';
+  import { pageUi } from './actions.svelte.js';
   import PageText from './PageText.svelte';
 
   /** Without `open` it writes a new page, inside `parent` or after `after` (entries of the tree).
-   * @type {{ home: import('./home.svelte.js').Home, open?: import('../state/openPage.svelte.js').OpenPage | null, parent?: any, after?: any }} */
-  let { home, open = null, parent = null, after = null } = $props();
+   * `oncreated`: the page exists now, and writing goes on; `open` follows.
+   * @type {{ home: import('./home.svelte.js').Home, open?: import('../state/openPage.svelte.js').OpenPage | null, parent?: any, after?: any, oncreated?: (page: any) => void }} */
+  let { home, open = null, parent = null, after = null, oncreated } = $props();
 
   const EMPTY = { version: 0, title: '', body: '' };
-  const FIELD = 'page';
-  const key = untrack(() => open?.page.short_id ?? `new-${home.ref}`);
+  let key = untrack(() => open?.page.short_id ?? newPageKey(home.ref));
+  /** What a new page became, when writing went on while it was created, until it is `open`. */
+  let created = $state.raw(null);
+  const page = $derived(open ? open.page : created);
+  const adopt = (p) => (open ? open.adopt(p) : (created = p));
 
-  const kept = readDraft();
+  const kept = loadPageDraft(key);
   let base = $state.raw(kept?.base ?? (untrack(() => (open ? baseFrom(open.page) : EMPTY))));
   let title = $state(untrack(() => kept?.title ?? base.title));
   let body = $state(untrack(() => kept?.body ?? base.body));
   let restored = $state(!!kept);
-  let saving = $state(false);
+  let updating = $state(false);
+  /** A new page on its way: from here, or from an earlier visit. */
+  const outgoing = `page ${key}`;
+  const saving = $derived(updating || onItsWay(outgoing) !== null);
   let titleError = $state('');
   let showTheirs = $state(false);
   let atTop = $state(untrack(() => !parent && !after));
-  /** Saved or discarded: from here on nothing is a draft. */
-  let closed = $state(false);
+  /** Discarded: from here on nothing is a draft. */
+  let discarded = $state(false);
   /** @type {HTMLTextAreaElement} */ let titleField = $state();
   /** @type {RichEditor} */ let editor = $state();
+  /** @type {HTMLElement} */ let writing = $state();
 
   const draft = $derived({ title, body });
-  const dirty = $derived(!closed && Object.keys(changedFields(base, draft)).length > 0);
 
   // Someone else saved meanwhile. It matters only where both changed the same.
-  const theirs = $derived(open?.page && open.page.version > base.version ? open.page : null);
-  const both = $derived(theirs && !closed ? clashes(base, draft, theirs) : []);
+  const theirs = $derived(page && page.version > base.version ? page : null);
+  const both = $derived(theirs && !discarded ? clashes(base, draft, theirs) : []);
   const by = $derived(theirs?.updated_by ? theirs.updated_by.display_name || theirs.updated_by.username : null);
+  // Saved from an earlier visit: nothing here is unsaved any more.
+  $effect(() => {
+    if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
+  });
+  // Moved to another project: its files have other ids there, and nothing else is new in the text.
+  $effect(() => {
+    const ids = theirs && movedFiles(base.body, theirs.body);
+    if (!ids) return;
+    untrack(() => {
+      editor?.moveFiles(ids);
+      base = { ...base, body: theirs.body };
+      body = replaceIds(body, ids);
+    });
+  });
   const place = $derived(atTop ? null : (parent ?? (after?.parent_id ? home.store.tree.byId.get(after.parent_id) : null)));
 
-  function readDraft() {
-    const found = loadBasedDraft(key, FIELD);
-    if (!found) return null;
-    try {
-      return { ...JSON.parse(found.text), base: found.base };
-    } catch {
-      return null;
-    }
-  }
-  function keep() {
-    if (closed) return;
-    if (Object.keys(changedFields(base, { title, body })).length) saveBasedDraft(key, FIELD, JSON.stringify({ title, body }), base);
-    else clearBasedDraft(key, FIELD);
+  const changed = (from, to) => Object.keys(changedFields(from, to)).length > 0;
+  function keep(text = body) {
+    if (discarded) return;
+    if (changed(base, { title, body: text })) savePageDraft(key, { title, body: text }, base);
+    else clearPageDraft(key);
   }
   /** What is on the screen, down to the last key: the editor hands its text over after a pause. */
   function settle() {
@@ -80,28 +101,62 @@
     void [title, body, base];
     keep();
   });
-  // Leaving in the middle of a word still keeps it.
-  $effect(() => {
-    const ed = editor;
-    const leave = () => {
-      ed?.flush();
-      keep();
-    };
-    addEventListener('pagehide', leave);
-    return () => {
-      removeEventListener('pagehide', leave);
-      untrack(leave);
-    };
-  });
-  $effect(() => {
-    if (dirty) return guardUnsaved(open ? 'Your changes to this page are not saved yet.' : 'This page is not saved yet.');
-  });
+  // The effect above does not run any more when the screen goes away; the
+  // editor hands its last words to `ondraft`, whatever takes us out of here.
+  let gone = false;
+  onDestroy(() => (gone = true));
+  // Only known on the way out: a word may still be on its way from the editor.
+  const unsaved = () => !discarded && (changed(base, settle()) || !!editor?.isWaiting());
+  $effect(() => guardUnsaved(page ? 'Your changes to this page are not saved yet.' : 'This page is not saved yet.', unsaved));
 
   onMount(() => {
     // An existing page is opened for its text, a new one starts with its title.
     titleField?.focus();
     titleField?.setSelectionRange(title.length, title.length);
+    const { place: at } = pageUi;
+    pageUi.place = null;
+    if (at) return openAt(at);
   });
+  /** Open at the paragraph someone was reading, with the caret in it, as soon
+   * as the text is there, unless they are doing something else by then. */
+  function openAt(at) {
+    let frame = 0;
+    const until = Date.now() + 3000;
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((t) => removeEventListener(t, stop, true));
+    };
+    const look = () => {
+      // The text as it is shown until the editor is loaded, then the editor.
+      const surface = writing?.querySelector('.rich:not([hidden]) .ProseMirror');
+      const block = goToPlace(surface ?? writing?.querySelector('.markdown'), at);
+      if (surface && block) {
+        surface.focus({ preventScroll: true });
+        // The bars may cover where that paragraph starts: then the next one.
+        const covered = writing.querySelector('.editor > .bar').getBoundingClientRect().bottom;
+        const seen = [...surface.children].slice([...surface.children].indexOf(block)).find((b) => b.getBoundingClientRect().top >= covered);
+        getSelection()?.collapse(seen ?? block, 0);
+        goToPlace(surface, at);
+        return stop();
+      }
+      // Markdown as such has no paragraphs: about as far down.
+      const source = writing?.querySelector('textarea');
+      if (source?.value && source.offsetParent) {
+        const box = source.getBoundingClientRect();
+        scrollBy({ top: box.top + (at.index / at.of) * box.height - at.y, behavior: 'instant' });
+        return stop();
+      }
+      if (Date.now() < until) frame = requestAnimationFrame(look);
+      else stop();
+    };
+    ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((t) => addEventListener(t, stop, true));
+    frame = requestAnimationFrame(look);
+    return stop;
+  }
+
+  // Our bar and the toolbar stay over the text, with a little air below them.
+  let barHeight = $state(0);
+  $effect(() => cover(barHeight + (editor?.barHeight() ?? 0) + 8));
 
   // The title grows with its text.
   $effect(() => {
@@ -111,97 +166,148 @@
     titleField.style.height = `${titleField.scrollHeight}px`;
   });
 
-  function leave(href) {
-    closed = true;
-    clearBasedDraft(key, FIELD);
-    navigate(href, { replace: true, force: true });
+  // Back to the page, rather than the same page once more on top of it.
+  const leave = (href) => {
+    const id = shortIdIn(href);
+    const same = (from) => (id ? shortIdIn(from.split(/[?#]/)[0]) === id : from.split('#')[0] === href) && !/[?&]view=/.test(from);
+    navigate(href, { replace: true, force: true, backIf: same });
+  };
+
+  /** Go on from another version; a title is not trimmed under the caret. */
+  function goOn(next, typed) {
+    base = next.base;
+    title = next.draft.title === typed.title.trim() ? typed.title : next.draft.title;
+    ({ body } = next.draft);
+    keep();
+  }
+
+  /** `sent` is saved now, as `now`. What was written since is not: then we stay. */
+  function done(now, sent, toastFor) {
+    if (gone) {
+      // Someone left while it was being saved. What is kept may be newer.
+      const left = loadPageDraft(key);
+      if (left && left.title === sent.title && left.body === sent.body) clearPageDraft(key);
+      return void saved(now.title, toastFor);
+    }
+    const typed = settle();
+    const from = { ...sent, title: sent.title.trim(), version: now.version };
+    const more = changed(from, typed) || !!editor?.isWaiting();
+    goOn(rebase(from, typed, now), typed);
+    restored = false;
+    if (!more) {
+      saved(now.title, toastFor);
+      return leave(now.path);
+    }
+    // No Undo: it would take away the ground under what is being written.
+    saved(now.title, { verb: toastFor.verb, detail: STILL_UNSAVED });
+    if (!open) oncreated?.(now);
   }
 
   async function save() {
     if (saving || writesPaused()) return;
-    const now = settle();
-    if (!now.title.trim()) {
+    if (!settle().title.trim()) {
       titleError = 'Give the page a title.';
       return void titleField?.focus();
     }
-    saving = true;
+    // Files on their way: the editor says so, and lets people decide.
+    if (editor && !(await editor.ready())) return;
+    if (saving || gone) return;
+    const now = settle();
+    updating = true;
+    const name = page?.title;
     try {
-      await (open ? update(now) : create(now));
+      await (page ? update(now) : create(now));
     } catch (e) {
       if (e?.fieldErrors?.title) titleError = errorText({ fieldErrors: { title: e.fieldErrors.title } });
-      else failToast(open ? `${open.page?.title ?? 'The page'} wasn't saved` : "The page wasn't created", e, save);
+      else failToast(name ? `${name} wasn't saved` : "The page wasn't created", e, gone ? undefined : save);
     } finally {
-      saving = false;
+      updating = false;
     }
   }
 
   async function update(now) {
-    const { id } = open.page;
+    const before = page;
+    const { id } = before;
     const patch = (changes) => api.patch(`/pages/${id}`, changes);
-    const before = base;
-    const { page, clash } = await savePage(patch, base, now);
+    const from = base;
+    const { page: next, clash } = await savePage(patch, from, now);
     if (clash) {
-      open.adopt(clash);
+      if (gone) return void toast.error(`${clash.title} wasn't saved: someone else changed it too. What you wrote is kept in this tab.`);
+      adopt(clash);
       showTheirs = true;
       return;
     }
-    if (page) {
-      open.adopt(page);
-      const old = Object.fromEntries(Object.keys(changedFields(before, now)).map((f) => [f, before[f]]));
-      const undo = async () => {
-        const back = await patch({ version: page.version, ...old });
-        if (open.page?.id === id) open.adopt(back);
-      };
-      saved(page.title, { undo });
-    }
-    leave(open.page.path);
+    if (!next) return leave(before.path);
+    if (page?.id === id) adopt(next);
+    const old = Object.fromEntries(Object.keys(changedFields(from, now)).map((f) => [f, from[f]]));
+    // The editor is gone by the time someone presses Undo.
+    const shown = open;
+    const undo = async () => {
+      const back = await patch({ version: next.version, ...old });
+      if (shown?.page?.id === id) shown.adopt(back);
+    };
+    done(next, now, { undo });
   }
 
   async function create(now) {
-    const page = await api.post(`/projects/${encodeURIComponent(home.ref)}/pages`, {
-      title: now.title.trim(),
-      body: now.body,
-      parent_id: place?.id ?? null,
-      ...(after && !atTop ? { after_id: after.id } : {}),
-    });
-    if (place) home.store.toggle(place.id, true);
-    if (liveState.status !== 'live') home.store.load({ force: true });
-    const { store } = home;
+    const { ref, store } = home;
+    const under = place?.id ?? null;
+    const request = () =>
+      api.post(`/projects/${encodeURIComponent(ref)}/pages`, {
+        title: now.title.trim(),
+        body: now.body,
+        parent_id: under,
+        ...(after && !atTop ? { after_id: after.id } : {}),
+      });
+    // It belongs in the tree, whoever is looking.
+    const made = async () => {
+      const next = await request();
+      if (under) store.toggle(under, true);
+      if (liveState.status !== 'live') store.load({ force: true });
+      return next;
+    };
+    await sendNew(outgoing, now, made, (next) => done(next, now, createdToast(next, store)));
+  }
+  function createdToast(next, store) {
     const undo = async () => {
-      await api.delete(`/pages/${page.id}`);
+      await api.delete(`/pages/${next.id}`);
       if (liveState.status !== 'live') store.load({ force: true });
     };
-    saved(page.title, { verb: 'created', undo });
-    leave(page.path);
+    return { verb: 'created', undo };
   }
+  // The editor that shows the draft now takes the answer, whichever sent it.
+  $effect(() => {
+    if (untrack(() => page)) return;
+    return takeAnswers(outgoing, (next, sent) => {
+      clearPageDraft(key);
+      key = next.short_id;
+      created = next;
+      done(next, sent, createdToast(next, home.store));
+    });
+  });
 
   async function cancel() {
-    const now = settle();
-    if (Object.keys(changedFields(base, now)).length) {
-      const yes = await confirmAction({
-        title: open ? 'Discard your changes?' : 'Discard this page?',
-        body: 'What you wrote will be gone.',
-        confirmLabel: 'Discard',
-        cancelLabel: 'Keep editing',
-        danger: true,
-      });
-      if (!yes) return void editor?.focus();
-    }
-    leave(open ? open.page.path : place ? backTo(place) : pagesHref(home.base));
+    const files = editor?.missing() ?? [];
+    if ((changed(base, settle()) || files.length) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving, files }))) return void editor?.focus();
+    discarded = true;
+    clearPageDraft(key);
+    leave(page ? page.path : place ? backTo(place) : pagesHref(home.base));
   }
   const backTo = (node) => `/p/${node.short_id}`;
 
-  function startOver() {
-    settle();
-    ({ title, body } = open ? open.page : EMPTY);
-    base = open ? baseFrom(open.page) : EMPTY;
+  async function startOver() {
+    const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true });
+    if (!yes) return;
+    base = page ? baseFrom(page) : EMPTY;
+    ({ title, body } = base);
+    editor?.startFrom(body);
     restored = false;
+    editor?.focus();
   }
 
   function resolve(drop) {
-    const next = rebase(base, settle(), theirs, drop);
-    base = next.base;
-    ({ title, body } = next.draft);
+    const typed = settle();
+    goOn(rebase(base, typed, theirs, drop), typed);
     showTheirs = false;
     // The buttons are gone: back to the text, ready to save.
     tick().then(() => editor?.focus());
@@ -214,8 +320,16 @@
       save();
     } else if (e.key === 'Escape' && !e.target.closest?.('[role="menu"], [popover]')) {
       e.preventDefault();
-      cancel();
+      if (editor?.held()) editor.held().stay();
+      else cancel();
     }
+  }
+  /** A title is one line, and what is pasted can be undone. */
+  function onTitlePaste(e) {
+    const text = e.clipboardData.getData('text/plain');
+    if (!/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    typeInto(titleField, text.trim().replace(/[\r\n]+/g, ' '));
   }
   function onTitleKey(e) {
     // A title is one line; Enter goes on to the text.
@@ -226,31 +340,32 @@
 
   $effect(() =>
     registerCommands([
-      { id: 'page-save', title: open ? 'Save page' : 'Create page', group: 'Writing', keys: 'mod+enter', bind: false, icon: 'check', run: save },
+      { id: 'page-save', title: page ? 'Save page' : 'Create page', group: 'Writing', keys: 'mod+enter', bind: false, icon: 'check', run: save },
       { id: 'page-cancel', title: 'Stop without saving', group: 'Writing', keys: 'escape', bind: false, icon: 'x', run: cancel },
     ]),
   );
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Cmd+Enter and Esc work in the whole form) -->
-<form class="editing" aria-label={open ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey}>
-  <div class="bar">
-    <h1 class="what" tabindex="-1">{open ? 'Editing' : 'New page'}</h1>
-    {#if !open && (parent || after)}
+<form class="editing" aria-label={page ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey} style:--bar="{barHeight - 1}px">
+  <div class="bar stays" bind:offsetHeight={barHeight}>
+    <h1 class="what" tabindex="-1">{page ? 'Editing' : 'New page'}</h1>
+    {#if !page && (parent || after)}
       <p class="place">
         {#if place}in {place.title}{:else}at the top level{/if}
         {#if place && parent}<Button size="sm" variant="ghost" onclick={() => (atTop = true)}>Put it at the top level</Button>{/if}
       </p>
     {/if}
     <span class="gap"></span>
-    {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {open ? 'save' : 'create'}</span>{/if}
+    {#if writesPaused()}<PausedNote />{:else}<span class="keys"><Kbd keys="mod+enter" subtle /> to {page ? 'save' : 'create'}</span>{/if}
     <Button variant="ghost" onclick={cancel}>Cancel</Button>
-    <Button type="submit" variant="primary" loading={saving} disabled={writesPaused()}>{open ? 'Save' : 'Create'}</Button>
+    <Button type="submit" variant="primary" loading={saving} disabled={writesPaused()}>{page ? 'Save' : 'Create'}</Button>
+    <HeldSave held={editor?.held() ?? null} />
   </div>
 
   {#if both.length}
     <div class="conflict-note"><ConflictNote {by} bind:open={showTheirs} onkeep={() => resolve([])} ontake={() => resolve(both)}>
-      {#if both.includes('title')}<p class="their-title">{theirs.title}</p>{/if}
+      {#if both.includes('title')}<p class="their-title" dir="auto">{theirs.title}</p>{/if}
       {#if both.includes('body')}<PageText source={theirs.body} project={home.project} links={false} />{/if}
     </ConflictNote></div>
   {:else if restored}
@@ -263,16 +378,18 @@
     maxlength="255"
     placeholder="Title"
     aria-label="Title"
+    dir="auto"
     aria-invalid={titleError ? 'true' : undefined}
     aria-describedby={titleError ? 'page-title-error' : undefined}
     bind:this={titleField}
-    bind:value={() => title, (v) => ((title = v.replace(/[\r\n]+/g, ' ')), (titleError = ''))}
+    bind:value={() => title, (v) => ((title = v.replace(/[\r\n]+/g, ' ')), (titleError = ''), keep())}
     onkeydown={onTitleKey}
+    onpaste={onTitlePaste}
   ></textarea>
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
-  <div class="page-text writing">
-    <RichEditor bind:this={editor} bind:value={body} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} hideActions {saving} onsave={save} oncancel={cancel} />
+  <div class="page-text writing" bind:this={writing}>
+    <RichEditor bind:this={editor} bind:value={body} ondraft={keep} label="Text of the page" placeholder="Write something…" project={home.project} minRows={14} saveLabel={page ? 'Save' : 'Create'} hideActions {saving} onsave={save} oncancel={cancel} />
   </div>
 </form>
 
@@ -287,9 +404,16 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    margin: calc(-1 * var(--space-3)) 0 var(--space-5);
+    margin: calc(-1 * var(--space-3)) 0 var(--space-1);
     padding: var(--space-3) 0;
     background: var(--bg);
+  }
+  /* A save that waits says why in a line of its own. */
+  .bar:has(> :global(.hold)) {
+    flex-wrap: wrap;
+  }
+  .bar :global(.hold) {
+    scroll-margin-top: calc(-1 * var(--covered, 0px));
   }
   .what {
     font-family: var(--font-sans);
@@ -327,7 +451,7 @@
   .title {
     display: block;
     width: 100%;
-    margin: 0 0 var(--space-5);
+    margin: 0 0 var(--space-3);
     padding: 0;
     overflow: hidden;
     border: 0;
@@ -345,7 +469,7 @@
     color: var(--text-faint);
   }
   .error {
-    margin: calc(-1 * var(--space-3)) 0 var(--space-4);
+    margin: calc(-1 * var(--space-1)) 0 var(--space-4);
     color: var(--danger);
     font-size: var(--text-sm);
   }
@@ -377,8 +501,16 @@
   }
   .writing :global(.editor > .bar) {
     position: sticky;
-    top: calc(var(--topbar-height) + 58px);
+    top: calc(var(--topbar-height) + var(--bar));
     z-index: 2;
+  }
+  .writing :global(:is(h1, h2, h3, h4, h5, h6)) {
+    scroll-margin-top: 0;
+  }
+  /* Each paragraph runs in its own direction, as when it is read. */
+  .writing :global(.ProseMirror > *) {
+    text-align: start;
+    unicode-bidi: plaintext;
   }
   .writing :global(:is(.ProseMirror, .pad)) {
     max-width: none;
@@ -402,8 +534,17 @@
     .keys {
       display: none;
     }
+    /* From edge to edge: the text keeps its place here, too. */
+    .bar {
+      margin-inline: calc(-1 * var(--space-4));
+      padding-inline: var(--space-4);
+    }
     .writing {
-      margin-inline: 0;
+      margin-inline: calc(-1 * var(--space-4));
+    }
+    .writing :global(.editor) {
+      border-inline: 0;
+      border-radius: 0;
     }
     .writing :global(:is(.ProseMirror, .pad, .placeholder, .as-rich textarea)) {
       padding: var(--space-4);

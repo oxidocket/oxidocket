@@ -217,6 +217,8 @@ fn is_other_tag(tag: &str) -> bool {
         || tag.starts_with("auth")
         || tag.starts_with("sso")
         || [
+            // They belong to a project with either area; see tests/attachments.rs.
+            "attachments",
             "events",
             "filters",
             "instance",

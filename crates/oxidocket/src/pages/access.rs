@@ -7,6 +7,8 @@
 //! same 404 as one that does not exist: a private project's, one in the trash
 //! (viewers cannot see the trash), or none.
 //!
+//! `attachments::live_ref!` says the same in SQL, for the files pages use.
+//!
 //! The role is always `project_role_of`'s, through [`find_project`], so a
 //! change to that rule covers pages.
 
@@ -73,11 +75,11 @@ pub async fn project(
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = find_project(conn, user, ident)
+    let p = find_project(&mut *conn, user, ident)
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
     ensure_pages(&p)?;
-    p.role.require(min)?;
+    p.require(conn, min).await?;
     Ok(p)
 }
 
@@ -128,7 +130,7 @@ pub async fn page(
     if is_trashed && project.role < ProjectRole::Member {
         return Err(not_found());
     }
-    project.role.require(min)?;
+    project.require(conn, min).await?;
     Ok(PageAccess {
         id,
         project,

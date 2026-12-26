@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
 <script>
-  // Put a page somewhere else, in this project or another one: what dragging
+  // Put a page somewhere else, in this project or space or another one: what dragging
   // does, for far places, phones and keyboards.
   import Button from '../components/Button.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import DialogError from '../components/DialogError.svelte';
   import Icon from '../components/Icon.svelte';
   import Select from '../components/Select.svelte';
   import Skeleton from '../components/Skeleton.svelte';
@@ -12,6 +13,7 @@
   import { childrenOf, findPages, indentOf, lineOf, subtreeOf, tooDeep, treeRows } from '../lib/pages/tree.js';
   import { pageTree } from '../state/pageTrees.svelte.js';
   import { projects } from '../state/projects.svelte.js';
+  import { isMine, spaces, spaceTitle } from '../state/spaces.svelte.js';
   import { pageUi } from './actions.svelte.js';
 
   /** @type {{ home: import('./home.svelte.js').Home }} */
@@ -27,6 +29,7 @@
   let query = $state('');
   let active = $state(0);
   let busy = $state(false);
+  let error = $state('');
 
   $effect(() => {
     if (!pageUi.moving) return;
@@ -35,11 +38,16 @@
     target = home.ref;
     query = '';
     active = 0;
+    error = '';
     open = true;
   });
 
   // Out of a project is for its admins, into one for its members.
-  const choices = $derived(projects.items.filter((p) => p.key === home.ref || (home.isAdmin && canWritePages(p))).map((p) => ({ value: p.key, label: p.name })));
+  const writable = $derived([home.space, ...spaces.items].filter((s, i, all) => s && all.findIndex((o) => o?.id === s.id) === i && !s.read_only && (s.id === home.ref || ['member', 'admin'].includes(s.my_role))));
+  const choices = $derived([
+    ...writable.toSorted((a, b) => Number(isMine(b)) - Number(isMine(a))).map((s) => ({ value: s.id, label: spaceTitle(s) })),
+    ...projects.items.filter((p) => p.key === home.ref || canWritePages(p)).map((p) => ({ value: p.key, label: p.name })),
+  ].filter((c) => c.value === home.ref || home.isAdmin));
   const same = $derived(target === home.ref);
   const store = $derived(same ? home.store : pageTree(target));
   $effect(() => {
@@ -75,7 +83,9 @@
     if (!chosen || !page || here || busy) return;
     const to = chosen.node?.id ?? null;
     busy = true;
-    const done = same ? await store.move(page.id, { parent: to, index: childrenOf(store.tree, to).filter((n) => n.id !== page.id).length }) : await home.store.moveAway(page.id, target, to);
+    error = '';
+    const tell = (why) => (error = `It wasn’t moved. ${why}`);
+    const done = same ? await store.move(page.id, { parent: to, index: childrenOf(store.tree, to).filter((n) => n.id !== page.id).length }, tell) : await home.store.moveAway(page.id, target, to, tell);
     busy = false;
     if (done) open = false;
   }
@@ -83,8 +93,8 @@
 
 <Dialog bind:open title="Move {page?.title ?? 'page'}" description="The pages below it move along. Links to it keep working.">
   <div class="form">
-    {#if choices.length > 1}<Select label="Project" options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''))} />{/if}
-    {#if !home.isAdmin}<p class="note">Only project admins can move pages to another project.</p>{/if}
+    {#if choices.length > 1}<Select label={writable.length ? 'Project or space' : 'Project'} options={choices} bind:value={target} onchange={() => ((active = 0), (query = ''), (error = ''))} />{/if}
+    {#if !home.isAdmin}<p class="note">{home.space ? `Only its owner can move pages out of ${home.name}.` : 'Only project admins can move pages to another project.'}</p>{/if}
     <label class="find">
       <span class="name">Put it inside</span>
       <span class="box">
@@ -108,13 +118,13 @@
       {#if store.status === 'loading'}
         <div class="wait"><Skeleton lines={4} /></div>
       {:else if store.status !== 'ready'}
-        <p class="none">The pages of this project didn’t load. {store.error}</p>
+        <p class="none">The pages there didn’t load. {store.error}</p>
       {:else}
         {#each shown as p, i (p.node?.id ?? '')}
           <!-- svelte-ignore a11y_click_events_have_key_events (the field above has the keys) -->
           <div id="{uid}-{i}" class="place" role="option" tabindex="-1" aria-selected={chosen === p} style:padding-left="{indentOf(p.depth) + 10}px" onclick={() => (active = i)} ondblclick={move}>
             <Icon name={p.node ? 'page' : 'layers'} size={15} />
-            <span class="title">{p.node?.title ?? 'Top level'}</span>
+            <span class="title" dir="auto">{p.node?.title ?? 'Top level'}</span>
             {#if p.line.length}<span class="line">in {lineOf(store.tree, p.node.id).map((n) => n.title).join(' / ')}</span>{/if}
           </div>
         {:else}
@@ -126,6 +136,7 @@
     {#if !same}<p class="note">Pages below it that are in the trash stay in the trash of {home.name}.</p>{/if}
     {#if here}<p class="note" role="status">{page?.title} is there already.</p>{/if}
   </div>
+  <DialogError message={error} />
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
     <Button variant="primary" loading={busy} disabled={!chosen || here} onclick={move}>Move here</Button>

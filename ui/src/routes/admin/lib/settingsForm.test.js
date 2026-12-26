@@ -29,8 +29,11 @@ const base = {
   banner: null,
   signup: null,
   default_project_visibility: 'private',
+  personal_spaces_enabled: true,
   session_ttl_hours: null,
   max_token_lifetime_days: null,
+  max_attachment_mib: 25,
+  max_project_attachments_mib: 5120,
   maintenance: { enabled: false, message: null, expected_end_at: null },
   effective: { signup: { enabled: false, mode: 'off', allowed_domains: [], source: 'environment' }, session_ttl_hours: 336, session_ttl_source: 'environment', banner_active: false },
   version: 3,
@@ -66,6 +69,13 @@ describe('toPatch', () => {
     f.instance_name = 'Acme Tracker';
     f.default_theme = 'light';
     expect(toPatch(f, base)).toEqual({ instance_name: 'Acme Tracker', default_theme: 'light' });
+  });
+
+  it('switches personal spaces on and off', () => {
+    const f = toForm(base);
+    f.personal_spaces_enabled = false;
+    expect(toPatch(f, base)).toEqual({ personal_spaces_enabled: false });
+    expect([true, false].map((v) => describeValue('personal_spaces_enabled', v))).toEqual(['On', 'Off']);
   });
 
   it('keeps "follow the environment" as null, never the effective value', () => {
@@ -117,6 +127,37 @@ describe('toPatch', () => {
     f.maintenance.message = 'Upgrading';
     f.maintenance.end = isoToLocal('2031-05-01T10:00:00Z');
     expect(toPatch(f, base)).toEqual({ maintenance: { enabled: true, message: 'Upgrading', expected_end_at: '2031-05-01T10:00:00.000Z' } });
+  });
+});
+
+describe('the attachment limits', () => {
+  it('sends numbers, and what is not one as typed so the server says why', () => {
+    const f = toForm(base);
+    f.max_attachment_mib = ' 50 ';
+    expect(toPatch(f, base)).toEqual({ max_attachment_mib: 50 });
+    f.max_attachment_mib = '';
+    f.max_project_attachments_mib = '1.5';
+    expect(toPatch(f, base)).toEqual({ max_attachment_mib: '', max_project_attachments_mib: '1.5' });
+  });
+
+  it('refuses a file larger than the space per project, on the field that changed', () => {
+    const f = toForm(base);
+    expect(localErrors(f, base)).toEqual({});
+    f.max_project_attachments_mib = 24;
+    expect(localErrors(f, base)).toEqual({ max_project_attachments_mib: ['must be at least the size of the largest file (25)'] });
+    f.max_attachment_mib = 26;
+    expect(localErrors(f, base)).toEqual({ max_attachment_mib: ['must not be more than the space per project (24)'] });
+    f.max_attachment_mib = 24;
+    expect(localErrors(f, base)).toEqual({});
+  });
+
+  it('shows errors on their field until it changes, and says the unit', () => {
+    const f = toForm(base);
+    const { byField, other } = fieldErrors({ max_attachment_mib: ['must be between 1 and 1024'] });
+    expect(other).toEqual([]);
+    expect(currentErrors(byField, f, f)).toEqual(byField);
+    expect(currentErrors(byField, f, { ...f, max_attachment_mib: '3' })).toEqual({});
+    expect(describeValue('max_project_attachments_mib', 5120)).toBe('5120 MiB');
   });
 });
 

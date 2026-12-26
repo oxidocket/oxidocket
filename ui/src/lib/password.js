@@ -38,7 +38,7 @@ let cached = null;
 /** The password policy, from the public `GET /auth/signup` (fetched once). */
 export function passwordPolicy() {
   cached ??= api
-    .get('/auth/signup', { auth: false })
+    .get('/auth/signup', { auth: false, anyone: true })
     .then((s) => ({ minLength: Number(s?.password_min_length) || DEFAULT_MIN_LENGTH }))
     .catch(() => ({ minLength: DEFAULT_MIN_LENGTH }));
   return cached;

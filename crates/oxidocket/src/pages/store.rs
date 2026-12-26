@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,6 +18,7 @@ use super::{
     tree,
 };
 use crate::{
+    attachments::{self, Owner as Files},
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -290,7 +292,7 @@ pub async fn tree(
 }
 
 fn check_title(errors: &mut FieldErrors, title: &str) -> String {
-    errors.text("title", title, 1, MAX_TITLE)
+    errors.title("title", title, MAX_TITLE)
 }
 
 fn check_body(errors: &mut FieldErrors, body: &str) {
@@ -304,13 +306,18 @@ fn check_body(errors: &mut FieldErrors, body: &str) {
 pub(super) struct Text<'a> {
     pub title: &'a str,
     pub body: &'a str,
+    /// The bodies that the author of this save did not write: what the page
+    /// says until now, and a restored version. See `attachments::sync_refs`.
+    pub before: &'a [&'a str],
 }
 
 /// Write the title and body of a page, and the same as a new version. Every
 /// save goes through here with its final Markdown: a new page, an edit and a
 /// restored version. Whatever is derived from the text of a page (the files
 /// it refers to) belongs here, once for the page and once for the version.
-/// What it links to and its words are kept for the page only.
+/// What it links to and its words are kept for the page only. (A move to
+/// another project changes the ids of copied files in place, see
+/// `attachments::moves`; neither the links nor the words depend on them.)
 ///
 /// Both texts are tokenized on their own: a stored reference only opens for
 /// the row it was written for, so one cannot be copied to the other.
@@ -350,19 +357,30 @@ pub(super) async fn save_text(
     .bind(w.actor)
     .execute(&mut *w.conn)
     .await?;
-    sqlx::query(
-        "DELETE FROM page_versions WHERE created_at < now() - make_interval(days => $3) AND id IN (
-             SELECT id FROM page_versions WHERE page_id = $1 AND version <= $2
-              ORDER BY version LIMIT $4)",
+    let old: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM (SELECT id, created_at FROM page_versions WHERE page_id = $1 AND version <= $2
+                          ORDER BY version LIMIT $4) v
+          WHERE created_at < now() - make_interval(days => $3)",
     )
     .bind(page_id)
     .bind(version - MAX_VERSIONS)
     .bind(VERSION_DAYS)
     .bind(PRUNE_LIMIT)
-    .execute(&mut *w.conn)
+    .fetch_all(&mut *w.conn)
     .await?;
     text_links::sync(w.conn, Source::Page(page_id), &stored[1]).await?;
     search::pages::keep_words(w.conn, page_id, &stored[0], &stored[1]).await?;
+    let mut owners = vec![Files::Page(page_id)];
+    owners.extend(old.iter().copied().map(Files::PageVersion));
+    attachments::lock_files(w.conn, project_id, text.body, &owners).await?;
+    sqlx::query("DELETE FROM page_versions WHERE id = ANY($1)")
+        .bind(&old)
+        .execute(&mut *w.conn)
+        .await?;
+    let by = attachments::By::User(w.actor.context("a person saves a page")?);
+    for owner in [Files::Page(page_id), Files::PageVersion(version_id)] {
+        attachments::sync_refs(w.conn, project_id, owner, by, text.before, text.body).await?;
+    }
     tree::check_text(w.conn, project_id).await
 }
 
@@ -423,6 +441,7 @@ pub async fn create(w: &mut Writer<'_>, project_id: Uuid, new: NewPage) -> ApiRe
     let text = Text {
         title: &title,
         body: &new.body,
+        before: &[],
     };
     save_text(w, project_id, id, 1, &text).await?;
     notifications::page_written(w.conn, w.secret, w.actor, id, None, &new.body).await?;
@@ -455,13 +474,15 @@ pub enum Edited {
     Stale(Page),
 }
 
-/// Whom a save tells.
+/// Where the text of an edit comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tell {
-    /// People it mentions who were not mentioned before.
-    Mentioned,
-    /// Nobody: the text was written long ago.
-    Nobody,
+pub enum TextFrom {
+    /// The user wrote it. People it mentions who were not mentioned before are
+    /// told, and files it names are the user's own words.
+    Author,
+    /// An old version. It tells nobody, and someone else may have written the
+    /// ids of the files in it.
+    Version,
 }
 
 /// Edit a live page. The writer holds the project's lock. An edit that changes
@@ -471,7 +492,7 @@ pub async fn update(
     user: Uuid,
     page_id: Uuid,
     patch: PagePatch,
-    tell: Tell,
+    from: TextFrom,
 ) -> ApiResult<Edited> {
     let mut errors = FieldErrors::default();
     let title = patch.title.as_deref().map(|t| check_title(&mut errors, t));
@@ -541,9 +562,18 @@ pub async fn update(
     }
     let version = current.version + i32::from(text_changed);
     if text_changed {
-        let text = Text { title, body };
+        let restored = (from == TextFrom::Version).then_some(body);
+        let before: Vec<&str> = [current.body.as_str()]
+            .into_iter()
+            .chain(restored)
+            .collect();
+        let text = Text {
+            title,
+            body,
+            before: &before,
+        };
         save_text(w, current.project.id, page_id, version, &text).await?;
-        if tell == Tell::Mentioned {
+        if from == TextFrom::Author {
             let before = Some(current.body.as_str());
             notifications::page_written(w.conn, w.secret, w.actor, page_id, before, body).await?;
         }

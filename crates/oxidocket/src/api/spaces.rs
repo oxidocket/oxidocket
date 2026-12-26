@@ -9,9 +9,9 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -21,13 +21,15 @@ use crate::{
         pagination::{Page, PageParams},
     },
     auth::{AdminAccount, AdminUser, AuthUser},
-    error::{ApiResult, Problem},
+    error::{ApiError, ApiResult, Problem},
     spaces::{
         Writer,
         admin::{self, AccessRequest, AdminSpace, NewOwner},
+        names,
         store::{self, NewSpace, SharedWith, Space, SpacePatch},
     },
     state::AppState,
+    users,
 };
 
 fn writer<'c>(state: &'c AppState, conn: &'c mut PgConnection) -> Writer<'c> {
@@ -91,6 +93,39 @@ async fn update_my_space(
     Ok(Json(space))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct NameQuery {
+    name: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct NameCheck {
+    available: bool,
+}
+
+/// Find out whether your personal space could have a name, for a form to say so
+/// while you type (422 if no space can be called that).
+#[utoipa::path(
+    get, path = "/me/space/name", tag = "spaces", operation_id = "checkSpaceName",
+    params(NameQuery),
+    responses((status = 200, body = NameCheck), (status = 401, body = Problem), (status = 422, body = Problem))
+)]
+async fn check_name(
+    State(state): State<AppState>,
+    user: AuthUser,
+    QueryParams(query): QueryParams<NameQuery>,
+) -> ApiResult<Json<NameCheck>> {
+    let name = query.name.trim();
+    let errors = users::username_errors(name);
+    if !errors.is_empty() {
+        return Err(ApiError::Validation([("name".to_owned(), errors)].into()));
+    }
+    let secret = &state.config.secret_key;
+    let available = names::available(&state.db, secret, user.id, name).await?;
+    Ok(Json(NameCheck { available }))
+}
+
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct SpaceFilter {
@@ -114,6 +149,9 @@ struct SharedFilter {
     #[serde(default)]
     #[param(inline)]
     shared_with: SharedWith,
+    /// Also your own, if you have one (default `false`).
+    #[serde(default)]
+    own: bool,
 }
 
 /// List the personal spaces of others that you can open, newest first.
@@ -131,8 +169,8 @@ async fn list_spaces(
 ) -> ApiResult<Json<Page<Space>>> {
     let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
-    let with = shared.shared_with;
-    let rows = store::shared(&mut conn, state.people(), user.id, with, search).await?;
+    let (with, own) = (shared.shared_with, shared.own);
+    let rows = store::shared(&mut conn, state.people(), user.id, with, own, search).await?;
     Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 
@@ -225,6 +263,7 @@ async fn reassign_space(
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(my_space, create_my_space, update_my_space))
+        .routes(routes!(check_name))
         .routes(routes!(list_spaces))
         .routes(routes!(get_space))
         .routes(routes!(list_all_spaces))

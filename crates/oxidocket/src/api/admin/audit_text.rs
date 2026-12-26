@@ -53,6 +53,8 @@ fn setting(key: &str) -> &str {
         "session_ttl_hours" => "session length",
         "max_token_lifetime_days" => "maximum API token lifetime",
         "personal_spaces_enabled" => "personal spaces",
+        "max_attachment_mib" => "largest attachment",
+        "max_project_attachments_mib" => "attachment space per project",
         "maintenance" => "maintenance mode",
         other => other,
     }
@@ -236,6 +238,11 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
     let t = |noun: &str| the(noun, c.target);
     let project = c.project.unwrap_or("a project");
     let role = c.data.get("role").and_then(Value::as_str);
+    // Set only when it is a personal space.
+    let other_side = |way: &str| {
+        let other = c.data.get("other_side").and_then(Value::as_str);
+        other.map_or_else(String::new, |o| format!("{way}{o}"))
+    };
     Some(match c.action {
         "project.create" => format!("created {}", t("project")),
         "project.update" => format!("changed {}", t("project")),
@@ -252,6 +259,7 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         },
         "project.member_removed" => format!("removed {user} from {project}"),
         "issue.delete" => format!("deleted {}", t("issue")),
+        "attachment.delete" => format!("deleted a file from {project}"),
         "comment.moderate_update" => {
             format!("edited someone else's comment on {}", t("issue"))
         }
@@ -283,8 +291,8 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
                 t("page")
             )
         }
-        "page.move_out" => format!("moved {} out of {project}", t("page")),
-        "page.move_in" => format!("moved {} into {project}", t("page")),
+        "page.move_out" => format!("moved {} out of {project}{}", t("page"), other_side(" to ")),
+        "page.move_in" => format!("moved {} into {project}{}", t("page"), other_side(" from ")),
         "space.create" => "created their personal space".into(),
         "space.update" => space_update(c.data),
         "space.open" => format!("opened {project} for an hour"),
@@ -528,6 +536,17 @@ mod tests {
         assert_eq!(
             say(Some("admin"), None, "issue.delete", None, Some("WR"), &none),
             "admin deleted an issue"
+        );
+        assert_eq!(
+            say(
+                Some("admin"),
+                None,
+                "attachment.delete",
+                None,
+                Some("WR"),
+                &none
+            ),
+            "admin deleted a file from WR"
         );
     }
 
