@@ -169,6 +169,8 @@ $effect(() => {
   }
 
   function startEdit(a) {
+    // The last words of another edit belong to that one.
+    commentEditor?.flush();
     editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
     editFor = key;
     editing = a.id;
@@ -183,15 +185,21 @@ $effect(() => {
     if (!text.trim()) return;
     saving = true;
     const before = items;
+    const at = key;
     items = items.map((x) => (x.id === a.id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
     stopEdit(a.id);
     try {
       await api.patch(`${base}/comments/${a.id}`, { body: text });
     } catch (e) {
+      failToast(`Your edit wasn't saved`, e);
+      // On another issue by now: it waits as a draft.
+      if (key !== at) return saveDraft(at, `comment-${a.id}`, text);
       items = before;
+      // What is being written in another comment belongs to that one.
+      commentEditor?.flush();
+      editFor = at;
       editing = a.id;
       editText = text;
-      failToast(`Your edit wasn't saved`, e);
     } finally {
       saving = false;
     }

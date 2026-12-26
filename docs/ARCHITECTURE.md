@@ -476,7 +476,10 @@ place. On read, each reference is replaced by its address.
 - **Text is Markdown.** `issues/Markdown.svelte` shows it and
   `editor/RichEditor.svelte` edits it, both with `styles/markdown.css`. The
   editor's value is always Markdown, and text nobody touched is kept byte for
-  byte. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
+  byte. The screen shows what will be saved: what Markdown cannot say is
+  changed as it comes in (`editor/expressible.js`), and the only differences
+  allowed are the list in `editor/accepted.js`. A new command, node or way to
+  paste goes into `editor/randomEdits.js`, whose test checks this. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
   used; import it only dynamically. A source mode is always there, and texts
   too heavy for the engine (`lib/denseText.js`) open in it. Everything that
   reads a text while someone types or saves takes time in proportion to its

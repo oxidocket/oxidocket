@@ -331,6 +331,7 @@ describe('tables', () => {
     ['the header, twice', 'b', ['deleteRow', 'deleteRow'], '| 4 | 5 | 6 |\n| :- | - | -: |\n| | | |'],
     ['every row under the header', '1', ['deleteRow', 'deleteRow'], '| a | b | c |\n| :- | - | -: |\n| | | |'],
     ['and once more: the table', '1', ['deleteRow', 'deleteRow', 'deleteRow'], ''],
+    ['the header until nothing is left: the table', 'b', ['deleteRow', 'deleteRow', 'deleteRow', 'deleteRow'], ''],
     ['a column', '5', ['deleteColumn'], '| a | c |\n| :- | -: |\n| 1 | 3 |\n| 4 | 6 |'],
     ['a column from its header', 'c', ['deleteColumn'], '| a | b |\n| :- | - |\n| 1 | 2 |\n| 4 | 5 |'],
     ['every column: the table', 'a', ['deleteColumn', 'deleteColumn', 'deleteColumn'], ''],

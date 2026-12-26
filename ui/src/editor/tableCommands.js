@@ -46,6 +46,8 @@ const inTable = (run) => (state, dispatch) => {
   return run(rect, cellsOf(rect.table).map(cellsOf), state, dispatch);
 };
 
+const isEmpty = (cells) => cells.every((cell) => cell.textContent === '' && cell.content.content.every((block) => block.content.size <= 2));
+
 const emptyLike = (cell) => cell.type.createAndFill(cell.attrs);
 
 /** Remove the table and the layout block that is only there for it. */
@@ -67,13 +69,12 @@ export const deleteTable = inTable((rect, _, state, dispatch) => {
 
 /**
  * Remove the selected rows. Without its header, a table takes the next row for
- * one. The last row under the header is emptied first, and then takes the
- * table with it.
+ * one. The last row is emptied first, and then takes the table with it.
  */
 export const deleteRow = inTable((rect, rows, state, dispatch) => {
   const left = [...rows.slice(0, rect.top), ...rows.slice(rect.bottom)];
-  const nothingUnder = rect.top > 0 && rect.table.child(rect.top).textContent === '' && rect.table.child(rect.top).content.content.every((c) => c.content.size <= 2);
-  if (!left.length || (left.length === 1 && nothingUnder)) return deleteTable(state, dispatch);
+  const nothingGoes = rows.slice(rect.top, rect.bottom).every(isEmpty) && (rect.top > 0 || left.every(isEmpty));
+  if (!left.length || (left.length === 1 && nothingGoes)) return deleteTable(state, dispatch);
   if (left.length === 1) left.push(left[0].map(emptyLike));
   return rebuild(state, dispatch, rect, left, { row: Math.min(rect.top, left.length - 1), column: rect.left });
 });
@@ -85,6 +86,27 @@ export const deleteColumn = inTable((rect, rows, state, dispatch) => {
   const caret = { row: rect.top, column: Math.min(rect.left, left[0].length - 1) };
   return rebuild(state, dispatch, rect, left, caret, (attrs) => movedSort(attrs, rect.left, rect.right - rect.left));
 });
+
+/**
+ * Put `pasted` (rows of cells) into the table from the selected cell on, and
+ * make it larger if they need it; or fill all selected cells with them.
+ */
+export const pasteCells = (pasted) =>
+  inTable((rect, rows, state, dispatch) => {
+    const fill = !!state.selection.$anchorCell;
+    const bottom = fill ? rect.bottom : rect.top + pasted.length;
+    const right = fill ? rect.right : rect.left + pasted[0].length;
+    const width = Math.max(rows[0].length, right);
+    const empty = (x) => rows[1][0].type.createAndFill({ alignment: rows[0][x]?.attrs.alignment ?? null });
+    const all = Array.from({ length: Math.max(rows.length, bottom) }, (_, y) =>
+      Array.from({ length: width }, (_, x) => {
+        const cell = rows[y]?.[x] ?? empty(x);
+        if (y < rect.top || y >= bottom || x < rect.left || x >= right) return cell;
+        return cell.type.createAndFill(cell.attrs, pasted[(y - rect.top) % pasted.length][(x - rect.left) % pasted[0].length].content);
+      }),
+    );
+    return rebuild(state, dispatch, rect, all, { row: rect.top, column: rect.left });
+  });
 
 /** Add a column to the right of the selection. */
 export const addColumnAfter = inTable((rect, rows, state, dispatch) => {
