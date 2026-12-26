@@ -146,6 +146,11 @@ it('waits a moment before it shows a text whose chips are not known, and never l
   expect(box().classList.contains('waits')).toBe(false);
   expect(box().textContent).toContain('Rotate the keys');
 });
+it('shows it as soon as they are known', async () => {
+  await show('See OXI-4');
+  expect(box().textContent).toContain('Rotate the keys');
+  expect(box().classList.contains('waits')).toBe(false);
+});
 it('does not wait for a text that refers to nothing', async () => {
   await show('Nothing here, not even UTF-8 in `code`.'.replace('UTF-8', 'utf-8'));
   expect(api.get).not.toHaveBeenCalled();

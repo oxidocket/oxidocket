@@ -79,7 +79,7 @@
       summary: summaryOf(lines),
       description: `${quote(markdownOf(lines))}\n\nFrom ${linkTo(page.title, `/p/${page.short_id}`)}\n`,
       oncreated(issue) {
-        if (!canEdit || open.page?.id !== page.id) return;
+        if (open.page?.id !== page.id) return;
         made = { keys: [...(made?.keys ?? []), issue.key], place, range, top };
       },
     });

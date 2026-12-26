@@ -47,6 +47,29 @@ it('asks once for all that the texts of a screen refer to', async () => {
   // Hidden or never there: the same nothing.
   expect(issueRef('A-2')).toBeNull();
 });
+it('does not ask again while the answer is on its way', async () => {
+  const answer = Promise.withResolvers();
+  api.get.mockReturnValueOnce(answer.promise);
+  show(refs(['A-1']));
+  await pass(50);
+  show(refs(['A-1']));
+  await pass(50);
+  expect(asked()).toHaveLength(1);
+  answer.resolve({ issues: [], pages: [] });
+});
+it('an answer that comes after a newer one changes nothing', async () => {
+  const slow = Promise.withResolvers();
+  api.get.mockReturnValueOnce(slow.promise);
+  show(refs(['A-1']));
+  await pass(50);
+  issues['A-1'] = { ...issues['A-1'], summary: 'Second' };
+  refsHeard({ kind: 'issue.updated', data: { key: 'A-1' } });
+  await pass();
+  expect(issueRef('A-1').summary).toBe('Second');
+  slow.resolve({ issues: [{ ...issues['A-1'], summary: 'First' }], pages: [] });
+  await pass();
+  expect(issueRef('A-1').summary).toBe('Second');
+});
 it('asks for a hundred of each at a time', async () => {
   show(refs(Array.from({ length: 150 }, (_, i) => `A-${i + 1}`), ['k7m2qx9a']));
   await pass();

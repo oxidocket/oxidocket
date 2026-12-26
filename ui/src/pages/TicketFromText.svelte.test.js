@@ -97,6 +97,28 @@ it('changes nothing in the page unless you want it', async () => {
   expect(document.querySelector('.offer')).toBeNull();
   expect(api.patch).not.toHaveBeenCalled();
 });
+it.each([
+  ['may only read it', { canEdit: false }, () => {}],
+  ['went to another page', {}, () => open.adopt({ ...page, id: 'y', short_id: 'y2345678' })],
+])('does not offer to change the page when you %s', async (_, props, meanwhile) => {
+  start(props);
+  await select(root.querySelector('p').firstChild, 0, 19);
+  button('Create issue').click();
+  meanwhile();
+  issueUi.create.oncreated({ key: 'OPS-9' });
+  flushSync();
+  expect(document.querySelector('.offer')).toBeNull();
+});
+it('stays at the text when the lines break elsewhere', async () => {
+  start();
+  await select(root.querySelector('p').firstChild, 0, 19);
+  const top = () => (flushSync(), document.querySelector('.offer, .layer button, [style*="top"]')?.closest('[style*="top"]')?.getAttribute('style'));
+  const before = top();
+  Range.prototype.getClientRects = () => /** @type {any} */ ([new DOMRect(0, 100, 10, 10)]);
+  window.dispatchEvent(new Event('resize'));
+  expect(before).toBeTruthy();
+  expect(top()).not.toBe(before);
+});
 it('adds the key after the selected text, and takes it out again', async () => {
   start();
   await make();

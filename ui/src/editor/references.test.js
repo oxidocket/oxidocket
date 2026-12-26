@@ -68,6 +68,16 @@ describe('the Markdown never knows of the chips', () => {
   });
 });
 
+it('says nothing beside a link to a part of a page, or beside the words you are writing', async () => {
+  const { rich, root } = await mount('[that part](/p/k7m2qx9a#setup), [the guide](/p/k7m2qx9b)');
+  await settle();
+  expect(now(root)).toEqual(['Install guide']);
+  const { view } = rich;
+  view.dispatch(view.state.tr.insertText('s', view.state.doc.content.size - 3));
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, view.state.doc.content.size - 3)).insertText('t'));
+  await settle();
+  expect(now(root)).toEqual([]);
+});
 it('shows title and status after a key, and the title a page has now after a link that says something else', async () => {
   const { root } = await mount('OXI-4, [the guide](/p/k7m2qx9a), [Install guide](/p/k7m2qx9b)\n\n## OXI-5\n\n`OXI-6` [OXI-7](https://x.io)\n\n```\nOXI-8\n```\n\n| a |\n|---|\n| OXI-5 |');
   await settle();

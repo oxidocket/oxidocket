@@ -55,13 +55,14 @@ async function flush() {
   for (let i = 0; i < Math.max(issues.length, pages.length); i += MOST) {
     const part = { issues: issues.slice(i, i + MOST), pages: pages.slice(i, i + MOST) };
     const query = new URLSearchParams(KINDS.filter((k) => part[k].length).map((k) => [k, part[k].join(',')]));
-    const found = await api.get(`/references?${query}`).catch(() => null);
     const at = Date.now();
+    const found = await api.get(`/references?${query}`).catch(() => null);
     const byName = new Map([...(found?.issues ?? []).map((x) => [nameOf('issues', x.key), x]), ...(found?.pages ?? []).map((x) => [nameOf('pages', x.short_id), x])]);
     for (const name of KINDS.flatMap((k) => part[k].map((id) => nameOf(k, id)))) {
       asking.delete(name);
       // Without an answer, what we knew stays, and the next text asks again.
-      if (found) known.set(name, { value: byName.get(name) ?? null, at });
+      // An answer that was overtaken by a newer one, or by your own change, is old.
+      if (found && !(known.get(name)?.at > at)) known.set(name, { value: byName.get(name) ?? null, at });
       else if (!known.has(name)) known.set(name, { value: null, at: 0 });
     }
     moveOn();

@@ -38,6 +38,10 @@ const insert = (body, words, nth) => {
   return insertKeys(body, endOf(root, select(root, words, nth)), ['OXI-9']);
 };
 
+it('goes to the end when the words also stand where nobody reads them', () => {
+  const root = render('![alpha](/x) alpha');
+  expect(insertKeys('![alpha](/x) alpha', endOf(root, select(root, 'alpha')), ['OXI-9'])).toEqual({ body: '![alpha](/x) alpha\n\nOXI-9\n', there: false });
+});
 describe('the key goes after the words you selected', () => {
   it.each([
     ['Restart the server. Then wait.', 'Restart the server.', 0, 'Restart the server. OXI-9 Then wait.'],

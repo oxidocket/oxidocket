@@ -44,6 +44,20 @@ const press = (key) => {
 };
 const listed = () => suggest.items.map((i) => i.user?.username ?? i.page?.title ?? i.issue.key);
 
+it('Enter never picks from the answer to other letters', async () => {
+  await type('see [[install g');
+  const late = Promise.withResolvers();
+  api.get.mockReturnValueOnce(late.promise);
+  await type('see [[install gu');
+  suggest.check('see [[install guid');
+  expect(press('Enter')).toEqual([true, true]);
+  late.resolve({ issues: [], projects: [], pages: [{ page: page('bbbb2222', 'Gum'), matched: 'title', snippet: null, score: 1 }] });
+  await pass(50);
+  expect(picked).toEqual([]);
+  await pass();
+  expect(picked.map(([what]) => what.text)).toEqual(['Install guide']);
+});
+
 describe('pages after [[', () => {
   it('starts with what you had open last', async () => {
     await type('see [[');
