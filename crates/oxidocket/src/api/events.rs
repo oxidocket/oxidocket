@@ -363,43 +363,44 @@ impl Subscription {
         }
         loop {
             tokio::select! {
-                           () = self.shutdown.triggered() => {
-                               self.done = true;
-                               return Some((Ok(sse_event("shutdown", &json!({}))), self));
-                           }
-                           msg = self.from.rx.recv() => match msg {
-                               Ok(ev) => {
-                                   if self.affects_access(&ev)
-                                       && let Some(revoked) = self.still_allowed().await
-                                   {
-                                       return Some((Ok(revoked), self));
-                                   }
-                                   if self.topics.contains(&ev.topic)
-                                       && let Some(message) = self.message(ev).await {
-            return Some((Ok(message), self));
-                                   }
-                               }
-                               Err(RecvError::Lagged(missed)) => {
-                                   // One of them may have been about access.
-                                   if let Some(revoked) = self.still_allowed().await {
-                                       return Some((Ok(revoked), self));
-                                   }
-                                   let data = json!({ "missed": missed });
-                                   return Some((Ok(sse_event("resync", &data)), self));
-                               }
-                               Err(RecvError::Closed) => return None,
-                           },
-                           _ = self.recheck.tick() => {
-                               if let Some(revoked) = self.still_allowed().await {
-                                   return Some((Ok(revoked), self));
-                               }
-                           }
-                           () = tokio::time::sleep_until(self.access_ends) => {
-                               if let Some(revoked) = self.still_allowed().await {
-                                   return Some((Ok(revoked), self));
-                               }
-                           }
-                       }
+                () = self.shutdown.triggered() => {
+                    self.done = true;
+                    return Some((Ok(sse_event("shutdown", &json!({}))), self));
+                }
+                msg = self.from.rx.recv() => match msg {
+                    Ok(ev) => {
+                        if self.affects_access(&ev)
+                            && let Some(revoked) = self.still_allowed().await
+                        {
+                            return Some((Ok(revoked), self));
+                        }
+                        if self.topics.contains(&ev.topic)
+                            && let Some(message) = self.message(ev).await
+                        {
+                            return Some((Ok(message), self));
+                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        // One of them may have been about access.
+                        if let Some(revoked) = self.still_allowed().await {
+                            return Some((Ok(revoked), self));
+                        }
+                        let data = json!({ "missed": missed });
+                        return Some((Ok(sse_event("resync", &data)), self));
+                    }
+                    Err(RecvError::Closed) => return None,
+                },
+                _ = self.recheck.tick() => {
+                    if let Some(revoked) = self.still_allowed().await {
+                        return Some((Ok(revoked), self));
+                    }
+                }
+                () = tokio::time::sleep_until(self.access_ends) => {
+                    if let Some(revoked) = self.still_allowed().await {
+                        return Some((Ok(revoked), self));
+                    }
+                }
+            }
         }
     }
 }
