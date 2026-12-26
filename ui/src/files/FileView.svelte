@@ -4,13 +4,14 @@
   // A file in a text: its card with the size, and its preview if the author
   // wants one and there is one. The card is not ours: it is a link in the text
   // that also works alone, and whatever goes wrong here, it is what is left.
-  import { mount, unmount, untrack } from 'svelte';
+  import { mount, onDestroy, tick, unmount, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import Spinner from '../components/Spinner.svelte';
   import { api, BASE } from '../lib/api.js';
   import { extensionOf } from '../lib/fileNames.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
+  import { nameApart } from './names.js';
   import { places } from './openDocuments.js';
   import { followPreview } from './preview.js';
   import ViewerFrame from './ViewerFrame.svelte';
@@ -94,9 +95,21 @@
     code: 'The viewer could not be loaded. Check your connection, or reload the page.',
   };
   let problem = $state('');
+  /** @type {HTMLElement} */ let holder = $state();
   let doc = $state.raw(null);
   let PdfView = $state.raw(null);
+  // The button that was pressed goes away. The focus goes on to what it brings.
+  let follow = false;
+  $effect(() => {
+    if (!follow || !(viewer || note)) return;
+    follow = false;
+    tick().then(() => {
+      if (document.activeElement && document.activeElement !== document.body) return;
+      viewer ? viewer.focus() : (holder?.querySelector('button') ?? card).focus();
+    });
+  });
   const again = () => {
+    follow = true;
     problem = '';
     attempt++;
   };
@@ -106,7 +119,7 @@
   let turn = $state(0);
   let asked = false;
   const insist = () => {
-    asked = true;
+    asked = follow = true;
     turn++;
   };
 
@@ -179,6 +192,8 @@
   let tall = $state(Math.SQRT2);
   let at = $state(0);
   const uid = $props.id();
+  const apart = nameApart(untrack(() => label));
+  onDestroy(apart.release);
   /** @type {{ show: (index: number) => void, settle: () => void }} */ let viewer = $state();
   let full = $state(false);
   // Safari does not focus a button that is clicked.
@@ -205,7 +220,7 @@
         target: document.body,
         props: {
           label,
-          view: { doc, href, cut: !!untrack(() => shown)?.cut, incomplete: !!untrack(() => shown)?.incomplete, start: untrack(() => at), onpage: (index) => (at = index) },
+          view: { doc, href, cut: !!untrack(() => shown)?.cut, incomplete: !!untrack(() => shown)?.incomplete, name: apart.name, start: untrack(() => at), onpage: (index) => (at = index) },
           opener: () => opener,
           onclose() {
             viewer?.show(at);
@@ -225,7 +240,7 @@
 {#if framed}
   <div class="frame">
     {#if doc && PdfView}
-      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} incomplete={shown?.incomplete} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
+      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} incomplete={shown?.incomplete} name={apart.name} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
     {:else}
       <ViewerFrame {label} {href} {tall} incomplete={!!shown?.incomplete && `${uid}-incomplete`}>
         <div class="paper" style:aspect-ratio="1 / {tall}">{#if crowded}<Button size="sm" onclick={insist}>Show the document</Button>{:else if near}<Spinner size={22} label="Loading {label}" />{/if}</div>
@@ -233,7 +248,7 @@
     {/if}
   </div>
 {/if}
-<div class="note" class:said={note}>
+<div class="note" class:said={note} bind:this={holder}>
   {#if note}{#if shown?.kind === 'busy'}<Spinner size={14} />{:else}<Icon name="info" size={15} />{/if}{/if}
   <span role="status">{note}</span>
   {#if note && retry}<Button size="sm" variant="ghost" onclick={again}>Try again</Button>{/if}

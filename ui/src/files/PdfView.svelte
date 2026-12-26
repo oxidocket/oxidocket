@@ -13,12 +13,12 @@
   import ViewerFrame from './ViewerFrame.svelte';
 
   /**
-   * @type {{ doc: any, label: string, href: string, cut?: boolean, incomplete?: boolean, full?: boolean, paused?: boolean, start?: number,
+   * @type {{ doc: any, label: string, href: string, cut?: boolean, incomplete?: boolean, name?: string, full?: boolean, paused?: boolean, start?: number,
    *          onpage?: (index: number) => void, ontoggle: (e: MouseEvent) => void }}
-   * `cut`: the document is only the beginning of the file. `incomplete`: it lacks something that the file shows. `paused`: the full-screen view shows it now.
+   * `cut`: the document is only the beginning of the file. `incomplete`: it lacks something that the file shows. `name`: for its regions, no two alike. `paused`: the full-screen view shows it now.
    * `start`: the page to begin with, from 0. `ontoggle`: into or out of the full-screen view.
    */
-  let { doc, label, href, cut = false, incomplete = false, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
+  let { doc, label, href, cut = false, incomplete = false, name = label, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
 
   const uid = $props.id();
   const noteId = $derived(incomplete && `${uid}-incomplete`);
@@ -67,6 +67,10 @@
     scroller.scrollTop = untrack(() => view.top);
     scroller.scrollLeft = middle * spread - view.width / 2;
     expected = scroller.scrollTop;
+  }
+
+  export function focus() {
+    scroller?.focus({ preventScroll: true });
   }
 
   function scrolled() {
@@ -298,7 +302,7 @@
   {/snippet}
   {#snippet under()}
     {#if finding}
-      <div class="find" role="search" aria-label="Search in {label}">
+      <div class="find" role="search" aria-label="Search in {name}">
         <input type="text" aria-label="Search for" placeholder="Search in this document" autocomplete="off" spellcheck="false" bind:this={field} bind:value={query} oninput={typed} onkeydown={findKey} />
         <span class="outcome">{#if searching}<Spinner size={13} />{/if}{outcome}</span>
         <IconButton icon="arrow-up" size="sm" label="Previous match" tip={false} disabled={!hits.length} onclick={() => next(-1)} />
@@ -309,7 +313,7 @@
   {/snippet}
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (it scrolls, by keyboard too) -->
-  <div class="scroller" role="region" aria-label="Pages of {label}" aria-describedby={noteId || undefined} tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
+  <div class="scroller" role="region" aria-label="Pages of {name}" aria-describedby={noteId || undefined} tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
     <div class="pages" style:width="{spread}px" style:height="{layout.height}px">
       {#each drawn as index (index)}
         <div class="place" style:top="{layout.tops[index]}px" style:left="{(spread - layout.sizes[index].width) / 2}px">
