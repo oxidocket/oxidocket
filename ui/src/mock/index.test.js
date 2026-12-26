@@ -42,6 +42,31 @@ describe('the mock API', () => {
     expect((await call('GET', `/attachments/${file.id}`)).status).toBe(404);
   });
 
+  it('converts office documents when somebody asks, and says so', async () => {
+    const upload = async (text) => (await window.fetch('/api/v1/projects/OXI/attachments?name=a', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket' }, body: new TextEncoder().encode(text) })).json();
+    const state = async (method, file) => (await call(method, `/attachments/${file.id}/preview`)).body;
+    const [doc, sheet, text, pdf] = [await upload('PK\x03\x04 word/a.xml'), await upload('PK\x03\x04 xl/a.xml'), await upload('text'), await upload('%PDF-1.7')];
+    expect((await state('GET', sheet)).state).toBe('no_converter');
+    expect((await state('POST', text)).state).toBe('none');
+    expect(await state('GET', pdf)).toMatchObject({ state: 'ready', content_url: pdf.content_url });
+
+    const abort = new AbortController();
+    const reader = (await window.fetch('/api/v1/events/stream', { signal: abort.signal })).body.pipeThrough(new TextDecoderStream()).getReader();
+    await reader.read();
+    const none = { reason: null, content_url: null, size_bytes: null, truncated: false, retry_at: null };
+    expect(await state('GET', doc)).toEqual({ state: 'available', ...none });
+    expect(await state('POST', doc)).toEqual({ state: 'waiting', ...none });
+    for (const now of ['waiting', 'converting', 'ready']) expect((await reader.read()).value).toContain(`"data":{"attachment_id":"${doc.id}","state":"${now}","reason":null}`);
+    abort.abort();
+    const ready = await state('POST', doc);
+    const content = await window.fetch(ready.content_url);
+    const bytes = await content.arrayBuffer();
+    expect([content.headers.get('content-type'), bytes.byteLength]).toEqual(['application/pdf', ready.size_bytes]);
+    expect(new TextDecoder().decode(bytes)).toMatch(/^%PDF-1\.7[^]*%%EOF\n$/);
+    window.oxidocketMock.saveSettings({ office_previews_enabled: false });
+    expect((await state('GET', doc)).state).toBe('no_converter');
+  });
+
   it('leaves the expiry of a token alone when a change does not mention it', async () => {
     const token = (await call('GET', '/me/tokens')).body.find((t) => t.expires_at && Date.parse(t.expires_at) > Date.now());
     const kept = await call('PATCH', `/me/tokens/${token.id}`, {});
