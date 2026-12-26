@@ -91,7 +91,7 @@ describe('renderMarkdown XSS', () => {
   });
 
   it('lets no class through but those of layout blocks', () => {
-    const f = dom('```js\nx\n```\n\n~~~"md-w-50\ny\n~~~\n\n:::figure{width=50}\n![a](/a.png)\n:::');
+    const f = dom('```md-word\nx\n```\n\n~~~"md-w-50 md-grid md-by-number\ny\n~~~\n\n:::figure{width=50}\n![a](/a.png)\n:::');
     expect(f.querySelectorAll('pre code')).toHaveLength(2);
     expect([...f.querySelectorAll('[class]')].map((el) => el.className)).toEqual(['md-figure md-align-center md-w-50']);
   });
@@ -271,6 +271,10 @@ describe('addresses that say one thing and go elsewhere', () => {
 
   it.each(['/&amp;#9;/evil.example', '/&amp;Tab;/evil.example', '&amp;#47;/evil.example', '&#38;#106;avascript:alert(1)'])('reads a character reference once: %s', (url) => {
     for (const a of dom(`[a](${url})`).querySelectorAll('a[href]')) expect(place(a.getAttribute('href')).origin).toBe(location.origin);
+  });
+
+  it('reads the character references of an image name once, however it is formatted', () => {
+    expect(remote('![&amp;amp;lt; **&amp;amp;**](/a.png)').querySelector('img').alt).toBe('&amp;lt; &amp;');
   });
 
   it('goes where the text says', () => {

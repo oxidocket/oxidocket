@@ -23,7 +23,7 @@
 /* The header of a long table stays in sight. In a table that scrolls sideways it cannot. */
 .markdown .md-live:not(.md-wide) th {
   position: sticky;
-  top: var(--topbar-height);
+  top: var(--md-top, var(--topbar-height));
   z-index: 2;
   box-shadow: inset 0 -1px var(--border);
 }
@@ -41,11 +41,11 @@
   content: none;
 }
 /* The whole header sorts; what is in it (a link) stays in front. */
-.markdown .md-live th > :is(a, img, code, span) {
+.markdown .md-live th :is(a, img, code, span) {
   position: relative;
   z-index: 1;
 }
-.markdown .md-live th > :is(img, code, span) {
+.markdown .md-live th :is(img, code, span):not(a *) {
   pointer-events: none;
 }
 .markdown .md-sort,
@@ -190,13 +190,35 @@
   .markdown th:not([aria-sort]) .md-sort {
     display: none;
   }
-  .markdown .md-wide .md-pane {
+  .markdown .md-live .md-pane {
     overflow: visible;
   }
   .markdown .md-rows {
     position: static;
   }
-  .markdown .md-live th {
-    position: static;
+  .markdown .md-live:not(.md-wide) th {
+    position: relative;
+    top: auto;
+  }
+  /* Paper does not scroll: break words rather than lose columns. */
+  .markdown .md-live table {
+    width: auto;
+  }
+  .markdown:has(.md-live) {
+    max-width: none;
+  }
+  .markdown .md-live :is(th, td) {
+    min-width: 7ch;
+    max-width: none;
+    padding: var(--space-1);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .markdown .md-live.md-live th {
+    padding-right: var(--space-1);
+  }
+  .markdown .md-live.md-live th[aria-sort] {
+    padding-right: 28px;
   }
 }

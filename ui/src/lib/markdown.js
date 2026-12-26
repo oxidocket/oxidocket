@@ -106,7 +106,7 @@ const marked = new Marked({
       return `<a href="${escape(to)}"${t}>${text}</a>`;
     },
     image({ href, title, tokens }) {
-      const alt = decode(plain(tokens));
+      const alt = plain(tokens);
       const show = imagePolicy(decode(href), alt, allowRemoteImages);
       if (!show) return escape(alt);
       if (show.href) return `<a href="${escape(show.href)}">${escape(show.label)}</a>`;
@@ -191,7 +191,9 @@ function sortedTable({ table, attrs }, links) {
   return html.replace(/<th(?: class="md-word")?(?=[ >])/g, (th) => (++n === column ? `<th ${by}` : th));
 }
 
-const plain = (tokens) => decode(tokens.map((t) => (t.tokens ? plain(t.tokens) : (t.text ?? ''))).join(''));
+const textIn = (tokens) => tokens.map((t) => (t.tokens ? textIn(t.tokens) : (t.text ?? ''))).join('');
+/** What tokens say, without their formatting. */
+const plain = (tokens) => decode(textIn(tokens));
 
 const ALLOWED_TAGS = [
   'a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',

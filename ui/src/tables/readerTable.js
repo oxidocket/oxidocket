@@ -84,6 +84,14 @@ export class ReaderTable {
     this.bar.append(this.count, all);
     grid.append(this.pane, this.bar);
     grid.classList.add('md-live');
+    // In a panel that scrolls by itself, the header goes to its edge: no top bar covers it.
+    for (let box = grid.parentElement; box && box !== document.body; box = box.parentElement) {
+      const { overflowY, paddingTop } = getComputedStyle(box);
+      if (/auto|scroll/.test(overflowY)) {
+        grid.style.setProperty('--md-top', `-${paddingTop || '0px'}`);
+        break;
+      }
+    }
     grid.classList.toggle('md-filterable', this.filterable);
     this.heads.forEach((head, column) => {
       const { name } = this.#columns[column];
