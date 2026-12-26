@@ -64,6 +64,8 @@ export const kindItems = ({ kind }) => [
   { id: 'asNumber', label: 'Numbers', checked: kind === 'number' },
   { id: 'asDate', label: 'Dates', checked: kind === 'date' },
 ];
+/** What to do when the points in amounts were taken for thousands, and nothing in the column says so. */
+export const guessHint = ({ guessed }) => (guessed ? `${guessed} is read as ${guessed.replaceAll('.', '')}. If it has decimals, write 4.00 instead of 4.` : '');
 const sentence = (words) => words[0].toUpperCase() + words.slice(1);
 
 /** What the Insert menu offers inside a table. */

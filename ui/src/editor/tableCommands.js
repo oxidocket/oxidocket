@@ -7,6 +7,7 @@
 import { NodeRange } from '@milkdown/prose/model';
 import { Selection } from '@milkdown/prose/state';
 import { isInTable, selectedRect } from '@milkdown/prose/tables';
+import { guessedThousands } from '../lib/cellValues.js';
 import { kindOf } from '../lib/tableSort.js';
 
 const cellsOf = (node) => Array.from({ length: node.childCount }, (_, i) => node.child(i));
@@ -132,7 +133,7 @@ export function columnName(table, column) {
 /**
  * The order that readers get, seen from the column with the caret: its `name`
  * and `kind`, and `dir` if they get it by this one; `written` if there is
- * none. Null where a table cannot have one (in a list or a quote).
+ * none, and `guessed`: an amount that may be read wrong. Null where a table cannot have one (in a list or a quote).
  */
 export function readersOrder(state) {
   if (!isInTable(state)) return null;
@@ -142,7 +143,9 @@ export function readersOrder(state) {
   if (!block && !$table.parent.canReplaceWith($table.index(), $table.index() + 1, state.schema.nodes.layout_table)) return null;
   const { sort = null, dir, type } = block?.attrs ?? {};
   const isBy = sort === left + 1;
-  return { name: columnName(table, left), kind: isBy ? type : kindOf(cellsOf(table).slice(1).map((row) => textOf(row.child(left)))), dir: isBy ? dir : null, written: sort === null };
+  const texts = cellsOf(table).slice(1).map((row) => textOf(row.child(left)));
+  const kind = isBy ? type : kindOf(texts);
+  return { name: columnName(table, left), kind, dir: isBy ? dir : null, written: sort === null, guessed: kind === 'number' ? guessedThousands(texts) : null };
 }
 
 /** Take the values of the column that readers get the table sorted by for `type`: what is found in them can be wrong. */

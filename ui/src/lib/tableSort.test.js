@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { expectLinear } from './testing.js';
 import { columnValues, kindOf, sortOrder } from './tableSort.js';
+import { guessedThousands } from './cellValues.js';
 
 /** The column as its reader sees it after a click: sorted by the kind that is found. */
 const sorted = (texts, dir = 'asc') => sortOrder(texts, { dir, type: kindOf(texts) }).map((i) => texts[i]);
@@ -169,4 +170,11 @@ it('reads long columns and long cells in linear time', async () => {
   for (const cell of ['1,234.50 €', '1.50', '5 March 2026', '1.'.repeat(400), 'a'.repeat(900), '1 a'.repeat(300), `${' '.repeat(900)}x`]) {
     await expectLinear((n) => Array(n).fill(cell), kindOf, 200);
   }
+});
+
+it('knows when it can only guess what the points in amounts are', () => {
+  expect(guessedThousands(['$3.459', '$4', ' $12.105 '])).toBe('3.459');
+  expect(guessedThousands(['$3.459', '$4.00'])).toBe(null);
+  expect(guessedThousands(['3.459', '4'])).toBe(null);
+  expect(guessedThousands(['$1,234', '$4'])).toBe(null);
 });
