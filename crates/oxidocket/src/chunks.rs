@@ -9,16 +9,16 @@
 //! associated data names the table, column, file and position: chunks cannot
 //! be swapped, reordered or moved to another file or table.
 
-use std::{ops::Range, pin::pin};
+use std::ops::Range;
 
 use axum::body::Bytes;
-use futures_util::{Stream, TryStreamExt, stream::try_unfold};
+use futures_util::{Stream, stream::try_unfold};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    answers::Rooms,
     crypto::{SecretError, SecretKey},
+    pieces::{Pace, Pieces, Sent},
 };
 
 /// The size of every chunk but the last.
@@ -95,8 +95,31 @@ impl ChunkTable {
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
-    /// The same as [`stream`](Self::stream) for what many people read at once: a
-    /// chunk is read only when there is a place for it.
+    /// The bytes `range` of chunk `seq` of the file `id`, as far as there are some.
+    async fn part(
+        &self,
+        db: &PgPool,
+        key: &SecretKey,
+        id: Uuid,
+        range: &Range<u64>,
+    ) -> sqlx::Result<Bytes> {
+        let size = CHUNK as u64;
+        let Ok(seq) = i32::try_from(range.start / size) else {
+            return Ok(Bytes::new());
+        };
+        let Some(data) = self.get(db, key, id, seq).await? else {
+            return Ok(Bytes::new());
+        };
+        let within = |at: u64| {
+            usize::try_from(at.saturating_sub(u64::from(seq.unsigned_abs()) * size))
+                .map_or(data.len(), |at| at.min(data.len()))
+        };
+        let part = within(range.start)..within(range.end);
+        Ok(Bytes::from(data).slice(part))
+    }
+
+    /// The same as [`stream`](Self::stream) for what many people read at once: in
+    /// pieces that take turns.
     pub fn stream_in_turns(
         self,
         db: PgPool,
@@ -105,20 +128,29 @@ impl ChunkTable {
         range: Range<u64>,
         turns: Turns,
     ) -> impl Stream<Item = sqlx::Result<Bytes>> {
-        let whole = CHUNK as u64;
-        let size = u32::try_from(turns.size.min(whole)).unwrap_or(u32::MAX);
-        try_unfold(range, move |rest| {
+        try_unfold((range, Pace::default()), move |(rest, mut pace)| {
             let (db, key, turns) = (db.clone(), key.clone(), turns.clone());
             async move {
                 if rest.is_empty() {
                     return Ok(None);
                 }
-                let end = rest.end.min((rest.start / whole + 1) * whole);
-                let mut chunk = pin!(self.stream(db, key, id, rest.start..end));
-                let read = async { chunk.try_next().await.map(Option::unwrap_or_default) };
-                let bytes = turns.rooms.chunk(turns.person, size, read).await?;
+                let Turns {
+                    pieces,
+                    person,
+                    sent,
+                } = &turns;
+                let start = rest.start;
+                let whole = CHUNK as u64;
+                let end = rest.end.min((start / whole + 1) * whole);
+                let most = usize::try_from(end - start).unwrap_or(CHUNK);
+                let read = async |size: usize| {
+                    let part = start..start + size as u64;
+                    self.part(&db, &key, id, &part).await
+                };
+                let bytes = pieces.next(*person, sent, &mut pace, most, read).await?;
                 // (None is missing but by a mistake; the length says so to the client.)
-                Ok((!bytes.is_empty()).then_some((bytes, end..rest.end)))
+                let next = start + bytes.len() as u64..rest.end;
+                Ok((!bytes.is_empty()).then_some((bytes, (next, pace))))
             }
         })
     }
@@ -138,37 +170,24 @@ impl ChunkTable {
                 if rest.is_empty() {
                     return Ok(None);
                 }
-                let size = CHUNK as u64;
-                let Ok(seq) = i32::try_from(rest.start / size) else {
-                    return Ok(None);
-                };
-                let Some(data) = self.get(&db, &key, id, seq).await? else {
-                    return Ok(None);
-                };
-                let within = |at: u64| {
-                    usize::try_from(at.saturating_sub(u64::from(seq.unsigned_abs()) * size))
-                        .map_or(data.len(), |at| at.min(data.len()))
-                };
-                let part = within(rest.start)..within(rest.end);
-                if part.is_empty() {
-                    return Ok(None);
-                }
-                let sent = rest.start + part.len() as u64;
+                let whole = CHUNK as u64;
+                let end = rest.end.min((rest.start / whole + 1) * whole);
+                let bytes = self.part(&db, &key, id, &(rest.start..end)).await?;
+                let next = rest.start + bytes.len() as u64;
                 // A short chunk is the last one.
-                let next = sent..if data.len() < CHUNK { sent } else { rest.end };
-                Ok(Some((Bytes::from(data).slice(part), next)))
+                let rest = next..if next < end { next } else { rest.end };
+                Ok((!bytes.is_empty()).then_some((bytes, rest)))
             }
         })
     }
 }
 
-/// Whose file is sent, and where each chunk of it waits for a place.
+/// Whose file is sent, and where each piece of it waits for its turn.
 #[derive(Clone)]
 pub struct Turns {
-    pub rooms: Rooms,
+    pub pieces: Pieces,
     pub person: Uuid,
-    /// Bytes of the whole file.
-    pub size: u64,
+    pub sent: Sent,
 }
 
 /// Cuts a stream of bytes into chunks, holding at most one.

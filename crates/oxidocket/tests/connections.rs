@@ -15,6 +15,7 @@ use oxidocket::{
     attachments::store::MAX_PARALLEL,
     auth::password,
     connections::{self, Limits},
+    pieces::{Pace, Sent},
     search::guard,
 };
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream},
 };
+use uuid::Uuid;
 use work_support::{issue, team};
 
 /// Bytes of [`Server::page`].
@@ -583,6 +585,60 @@ impl Server {
         asked.0.write_all(&file[..sent]).await.unwrap();
         asked
     }
+}
+
+/// Whoever takes too little of a file is cut off as soon as others have none, and can go
+/// on where it stopped. While nobody waits they may take their time.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn unread_files_give_way_to_others(pool: PgPool) {
+    // (A few of each person always pass.)
+    let limits = Limits {
+        downloads: (0, 0),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    server.page(&ada).await;
+    let file = picture(3 << 20);
+    let mut sent = server.upload(&ada, &file, file.len()).await;
+    assert_eq!(sent.status().await, 201);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM attachments")
+        .fetch_one(server.app.db())
+        .await
+        .unwrap();
+    let get = format!("GET /api/v1/attachments/{id}/content");
+    let mut unread = server.ask(Some(&ada), &get, None).await;
+    assert_eq!(unread.status().await, 200);
+    let pieces = server.app.state.answers.pieces.clone();
+    // Others take what is left, a piece each, until the next gets nothing.
+    let (mut kept, sent) = (Vec::new(), Sent::default());
+    let next = async |person: Uuid| {
+        let read = async |size: usize| Ok::<_, ()>(vec![0; size].into());
+        let mut pace = Pace::default();
+        let piece = pieces.next(person, &sent, &mut pace, 1 << 20, read);
+        tokio::time::timeout(Duration::from_millis(100), piece).await
+    };
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    // (It is late, but nobody waits.)
+    while let Ok(piece) = next(Uuid::now_v7()).await {
+        kept.push(piece);
+    }
+    // Now somebody waits, until it is cut off.
+    let read = async |size: usize| Ok::<_, ()>(vec![0; size].into());
+    let mut pace = Pace::default();
+    let piece = pieces.next(Uuid::now_v7(), &sent, &mut pace, 1 << 20, read);
+    let piece = tokio::time::timeout(LONG_ENOUGH, piece).await;
+    assert!(piece.expect("a turn").is_ok());
+    drop(kept);
+    let (got, _) = unread.rest().await;
+    assert!(got.len() < file.len(), "{}", got.len());
+    // The rest of it, with `Range`.
+    let start = file.len() - 1_000_000;
+    let rest = format!("{get} HTTP/1.1\r\nrange: bytes={start}-\r\nx-rest:");
+    let mut rest = server.ask(Some(&ada), &rest, None).await;
+    assert_eq!(rest.status().await, 206);
+    let (all, _) = rest.rest().await;
+    assert!(all.ends_with(&file[start..]));
 }
 
 /// Files that arrive slowly keep nobody from saving, and other people none from

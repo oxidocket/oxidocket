@@ -645,8 +645,9 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
 | Archive that is sent to the server: one chunk of 1 MiB, with a database connection | 1 | a fifth of the database connections, at most 2 | `Limits::uploads` |
 | File that is sent to the server: one chunk of 1 MiB, twice while it is stored | 4, then `429` | 20, then `429` | `Limits::files` |
-| File, or the PDF of a preview, that is sent to a client: one chunk of 1 MiB, twice while it is read | 7 MiB; the next chunk waits for its turn | 20 MiB | `Rooms::chunk` |
-| Request for the content of a file, also while it waits for that | 128 | 1,024 | `Limits::downloads` |
+| File, or the PDF of a preview, that is sent to a client: pieces of 64 KiB to 1 MiB, larger the faster the client takes them | no more than is left for the others: half for one person, a third each for two, and so on; the next piece waits for its turn | 12 MiB | `pieces` |
+| Chunk of such a file while it is read and opened (1 MiB, twice) | 2 | 4 (8 MiB) | `pieces::READS` |
+| Request for the content of a file, also while it waits for that | 136 | 1,024, and 8 of each person that do not count | `Limits::downloads`, `always` |
 | Jira file, converted in memory | | 1 (`OXIDOCKET_JIRA_MAX_BYTES`) | `JIRA_CONVERSIONS` |
 | Job that a request started | none: jobs wait in the database | `OXIDOCKET_WORKERS`; exports and imports `OXIDOCKET_PORTABILITY_JOBS` | `coord::jobs` |
 | Office document that is converted: the file (25 MiB), its new copy and the PDF (32 MiB) | | 2 jobs, and `OXIDOCKET_CONVERTER_PARALLEL` (1) for all pods | `attachments::previews::run_job` |
@@ -670,8 +671,8 @@ Who could use up a limit that all share, and what the others can still do then:
 | Streams of events | 128 people with 32 each | have no live updates, and everything else |
 | Uploads of archives | 2 administrators | cannot import an archive until one is done |
 | Uploads of files | 5 people with 4 slow ones each | get `429`, and the UI tries again; everything else goes on |
-| Files that are read | 3 people who do not read what they asked for | wait for a file until these are cut off, after 60 seconds if someone waits; everything else goes on |
-| Requests for files | 8 people with 128 each | get `503` for files, and everything else |
+| Files that are read | nobody up to about 100 people who do not read what they asked for: something is left for the next one. With several hundred, connections that take more than 5 seconds for a piece are cut off | get their files as always; with several hundred such people, they wait up to about half a minute for each piece. Everything else goes on |
+| Requests for files | 8 people with 136 each | open 8 at a time each |
 | Conversion of a Jira file | 1 administrator, also while the file arrives, as it is held in memory | cannot import another Jira file meanwhile |
 
 The server does not limit the number of connections, nor that of requests of people who are not

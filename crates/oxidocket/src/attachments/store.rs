@@ -165,7 +165,7 @@ pub(super) async fn summaries(
         .collect()
 }
 
-/// The bytes `range` of `file`, one chunk at a time, each in its turn.
+/// The bytes `range` of `file`, one piece at a time, each in its turn.
 pub fn stream(
     db: PgPool,
     key: SecretKey,

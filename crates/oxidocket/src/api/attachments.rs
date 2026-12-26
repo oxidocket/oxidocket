@@ -38,6 +38,7 @@ use crate::{
     chunks::{Chunker, Turns},
     connections,
     error::{ApiError, ApiResult, Problem},
+    pieces::Sent,
     state::AppState,
     work::access::{self, ProjectKind},
 };
@@ -341,7 +342,7 @@ struct Content<'a> {
 
 impl Content<'_> {
     /// Answer a GET or HEAD request, with what it says about a copy it has and
-    /// the range it wants. `body` reads the bytes, each chunk in its turn.
+    /// the range it wants. `body` reads the bytes, each piece in its turn.
     fn send(
         self,
         method: &Method,
@@ -404,14 +405,14 @@ impl Content<'_> {
             h.insert(header::CONTENT_RANGE, value(&sent)?);
         }
         if *method == Method::GET {
-            let rooms = state.answers.clone();
+            let sent = Sent::default();
             let turns = Turns {
-                rooms: rooms.clone(),
+                pieces: state.answers.pieces.clone(),
                 person: user.id,
-                size,
+                sent: sent.clone(),
             };
             *res.body_mut() = body(range, turns);
-            connections::sends_file(&mut res, rooms);
+            connections::sends_file(&mut res, sent);
         }
         Ok(res)
     }

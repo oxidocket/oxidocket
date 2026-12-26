@@ -31,6 +31,7 @@ pub mod notifications;
 pub mod pages;
 pub mod percent;
 pub mod pi;
+pub mod pieces;
 pub mod pii;
 pub mod portability;
 pub mod sealed_json;

@@ -351,7 +351,9 @@ one person), 2 archives that are uploaded (1 for one person), 20 files that are 
 person), and 4,096 live-update streams (32 for one person). A request counts from when all of it has
 arrived until the client has read its answer; 64 more can be on their way, on the same terms.
 Over a limit it gets `503` with `Retry-After` (a file that is uploaded `429`, and the UI tries again), and
-nothing was changed. Files that are opened wait for their turn. Health checks, signing on
+nothing was changed. Files that are opened are sent in small pieces that take turns, those who have
+the least first. If a pod has nothing left for someone, it disconnects a client that takes more than 5
+seconds for a piece (64 KiB if it is slow); it can go on with `Range`. Health checks, signing on
 and the files of the UI do not count. Limit the number of connections and the size of request
 headers in your Ingress.
 

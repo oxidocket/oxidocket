@@ -21,6 +21,7 @@ use oxidocket::{
     auth::Viewer,
     bootstrap,
     chunks::{CHUNK, Turns},
+    pieces::Sent,
     portability::codec::sha256_hex,
 };
 use portability_support::{
@@ -216,9 +217,9 @@ async fn a_file_comes_back_as_it_was_and_is_sealed_at_rest(pool: PgPool) {
     let file = attachments::store::readable(&db, &key, reader, id).await;
     let file = file.unwrap();
     let turns = Turns {
-        rooms: app.state.answers.clone(),
+        pieces: app.state.answers.pieces.clone(),
         person: t.member.id,
-        size: 9,
+        sent: Sent::default(),
     };
     let stream = attachments::store::stream(db, key, &file, 0..9, turns);
     assert!(Box::pin(stream).next().await.unwrap().is_err());

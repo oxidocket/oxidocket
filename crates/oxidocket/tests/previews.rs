@@ -24,6 +24,7 @@ use oxidocket::{
     chunks::CHUNK,
     converter,
     coord::jobs,
+    pieces::{Pace, Sent},
 };
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, run_jobs, unpack, upload,
@@ -203,12 +204,17 @@ async fn a_document_is_converted_once_when_somebody_asks(pool: PgPool) {
     middle.assert_status(206);
     assert!(middle.bytes == result[CHUNK - 2..CHUNK + 2]);
     // It is read in the same turns as any file.
-    let (rooms, size) = (app.state.answers.clone(), u32::try_from(CHUNK).unwrap());
-    let soon = Duration::from_millis(100);
-    let chunk = || rooms.chunk(t.viewer.id, size, async { Ok::<_, ()>(vec![0].into()) });
+    let (pieces, soon) = (app.state.answers.pieces.clone(), Duration::from_millis(100));
+    let piece = async || {
+        let (sent, mut pace) = (Sent::default(), Pace::default());
+        let read = async |size: usize| Ok::<_, ()>(vec![0; size].into());
+        pieces
+            .next(t.viewer.id, &sent, &mut pace, CHUNK, read)
+            .await
+    };
     let mut unread = Vec::new();
-    while let Ok(chunk) = tokio::time::timeout(soon, chunk()).await {
-        unread.push(chunk);
+    while let Ok(piece) = tokio::time::timeout(soon, piece()).await {
+        unread.push(piece);
     }
     let waiting = content(&app, &t.viewer, file);
     assert!(tokio::time::timeout(soon * 5, waiting).await.is_err());

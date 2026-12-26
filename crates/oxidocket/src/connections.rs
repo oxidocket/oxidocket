@@ -27,6 +27,8 @@
 //!   takes more, so only some are compressed at a time ([`Limits::encoders`]).
 //! * The server holds one [`PART`] of an answer for a connection at most
 //!   ([`in_parts`]), and the system [`SEND_BUFFER`].
+//! * A **file** is sent in [`pieces`](crate::pieces), which take turns. A client that is too
+//!   slow for the others is disconnected.
 //! * A client that takes nothing for [`STALLED`] is disconnected
 //!   ([`Connection`]), and one that takes its time when there is no room for
 //!   others.
@@ -39,7 +41,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
@@ -65,11 +67,12 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    answers::{self, Room, Rooms, Share, Taken},
+    answers::{self, Room, Rooms, Share, Taken, lock},
     api::{attachments, portability},
     attachments::store::MAX_PARALLEL,
     bodies::{self, SMALL},
     error::{ApiError, ApiResult},
+    pieces::Sent,
     search::READ_ONLY_POSTS,
 };
 
@@ -84,6 +87,8 @@ const READ: usize = 16 * 1024;
 const STALLED: Duration = Duration::from_secs(60);
 /// How long a change waits for its slot. It holds no connection of the database.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How often to look whether a client that takes nothing of a file is too slow for others.
+const LOOK: Duration = Duration::from_secs(1);
 /// How long the answer to a change may keep others from changing something. (Less
 /// than they wait: [`PATIENCE`].)
 const HURRY: Duration = Duration::from_secs(2);
@@ -111,8 +116,8 @@ pub struct Limits {
     /// Files that are sent to the server, by all people and by one. (All pods
     /// together let one person send [`MAX_PARALLEL`].)
     pub files: (u32, u32),
-    /// Requests for the content of a file: a few pages with many pictures at once.
-    /// What is in memory of it has its place in [`Rooms::chunk`].
+    /// Requests for the content of a file, beyond [`always`](Self::always): a few pages
+    /// with many pictures at once. What is in memory of it is in [`pieces`](crate::pieces).
     pub downloads: (u32, u32),
     /// Streams of events of all people and of one.
     pub events: (u32, u32),
@@ -183,7 +188,7 @@ struct Gates {
     changed: Rooms,
     uploads: Share,
     files: Share,
-    downloads: Share,
+    downloads: Places,
     events: Share,
     encoders: Share,
     rooms: Rooms,
@@ -233,8 +238,8 @@ struct Held {
 }
 
 impl Ticket {
-    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn held(&self) -> MutexGuard<'_, Held> {
+        lock(&self.0.held)
     }
 
     async fn change(&self, person: Uuid) -> ApiResult<()> {
@@ -309,10 +314,7 @@ pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
     }
     let Inner { gates, upload, .. } = &*ticket.0;
     let place = match upload {
-        None if ticket.0.download => {
-            let place = gates.downloads.take(person, 1, Duration::ZERO).await;
-            place.ok_or(ApiError::Overloaded)?
-        }
+        None if ticket.0.download => gates.downloads.take(person).await?,
         Some(Upload::Archive) => {
             let place = gates.uploads.take(person, 1, Duration::ZERO).await;
             place.ok_or(ApiError::OverloadedWith(UPLOADS))?
@@ -357,8 +359,6 @@ struct Keep {
     _encoder: Option<Taken>,
     /// It keeps others from changing something.
     hurry: bool,
-    /// Where the chunks of a file have their place.
-    file: Option<Rooms>,
     /// It was short before it was compressed.
     short: bool,
 }
@@ -368,20 +368,11 @@ impl Keep {
     fn is_needed(&self) -> bool {
         self.room.as_ref().is_some_and(Room::is_needed) || self.places.iter().any(Taken::is_needed)
     }
-
-    /// The same, of a file whose last chunk is not sent yet.
-    fn chunk_is_needed(&self) -> bool {
-        self.file.as_ref().is_some_and(Rooms::files_wait)
-    }
 }
 
-/// A file is sent, in chunks from [`Rooms::chunk`]; in the extensions of an answer.
-#[derive(Clone)]
-struct SendsFile(Rooms);
-
-/// Let [`answer`] know that this is a file.
-pub fn sends_file(res: &mut Response, rooms: Rooms) {
-    res.extensions_mut().insert(SendsFile(rooms));
+/// Let the connection know that this is a file, and which pieces are on their way.
+pub fn sends_file(res: &mut Response, sent: Sent) {
+    res.extensions_mut().insert(sent);
 }
 
 /// How long an answer is before it is compressed, in its extensions.
@@ -409,8 +400,10 @@ pub async fn measure(req: Request, next: Next) -> Response {
 
 /// The outermost layer: see the module.
 async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -> Response {
-    if let Some(ConnectInfo(Peer(addr))) = req.extensions().get().copied() {
-        req.extensions_mut().insert(ConnectInfo(addr));
+    let peer = req.extensions_mut().remove::<ConnectInfo<Peer>>();
+    let peer = peer.map(|ConnectInfo(peer)| peer);
+    if let Some(peer) = &peer {
+        req.extensions_mut().insert(ConnectInfo(peer.addr));
     }
     let path = req.uri().path();
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
@@ -426,6 +419,9 @@ async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -
     }));
     req.extensions_mut().insert(ticket.clone());
     let mut res = next.run(req).await;
+    if let Some(peer) = peer {
+        *lock(&peer.file) = res.extensions_mut().remove();
+    }
     let room = answers::room_of(&mut res);
     if res.body().size_hint().exact() == Some(0) {
         return res;
@@ -473,7 +469,7 @@ impl Gates {
             }),
             uploads: share(limits.uploads),
             files: share(limits.files),
-            downloads: share(limits.downloads),
+            downloads: Places::new(limits.always, limits.downloads),
             events: share(limits.events),
             encoders: share((limits.encoders, limits.encoders)),
             rooms,
@@ -492,7 +488,6 @@ impl Gates {
     ) -> ApiResult<Keep> {
         let built = res.extensions_mut().remove::<Built>();
         let built = built.map_or_else(|| res.body().size_hint().exact(), |b| b.0);
-        let file = res.extensions_mut().remove::<SendsFile>();
         let long = built.is_none_or(|n| n > SMALL as u64);
         let (mut places, mut hurry) = (Vec::new(), false);
         if let Some(person) = held.person {
@@ -528,7 +523,6 @@ impl Gates {
             room,
             _encoder: held.encoder,
             hurry,
-            file: file.map(|f| f.0),
             short: !long,
         })
     }
@@ -575,8 +569,6 @@ struct Sending {
     rest: Bytes,
     waiting: Arc<Waiting>,
     keep: Arc<Keep>,
-    /// When the body gave that.
-    since: Instant,
     /// When to look whether others need the room.
     look: Instant,
     every: Duration,
@@ -600,9 +592,7 @@ impl Sending {
 
     fn look(&mut self) -> io::Result<()> {
         self.look = Instant::now() + self.every;
-        // (A large file may take long, if it gets on.)
-        let slow = self.since.elapsed() >= self.every;
-        if self.keep.is_needed() || slow && self.keep.chunk_is_needed() {
+        if self.keep.is_needed() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
@@ -617,7 +607,6 @@ impl Sending {
                 Ok(bytes) => self.rest = bytes,
                 Err(e) => return Some(Err(e)),
             }
-            self.since = Instant::now();
         }
         let bytes = self.rest.split_to(self.rest.len().min(PART));
         self.waiting.bytes.fetch_add(bytes.len(), Ordering::AcqRel);
@@ -637,7 +626,6 @@ fn in_parts(body: BodyDataStream, keep: Keep, every: Duration) -> Body {
         rest: Bytes::new(),
         waiting: Arc::default(),
         keep: Arc::new(keep),
-        since: Instant::now(),
         look: Instant::now() + every,
         every,
     };
@@ -650,13 +638,22 @@ fn in_parts(body: BodyDataStream, keep: Keep, every: Duration) -> Body {
     Body::from_stream(parts.fuse())
 }
 
-/// The address of a client.
-#[derive(Debug, Clone, Copy)]
-struct Peer(SocketAddr);
+/// The file that a connection sends now.
+type File = Arc<Mutex<Option<Sent>>>;
+
+/// The address of a client, and what its connection sends.
+#[derive(Clone)]
+struct Peer {
+    addr: SocketAddr,
+    file: File,
+}
 
 impl Connected<IncomingStream<'_, Listening>> for Peer {
     fn connect_info(stream: IncomingStream<'_, Listening>) -> Self {
-        Self(*stream.remote_addr())
+        Self {
+            addr: *stream.remote_addr(),
+            file: stream.io().file.clone(),
+        }
     }
 }
 
@@ -672,12 +669,7 @@ impl Listener for Listening {
     async fn accept(&mut self) -> (Connection, SocketAddr) {
         // (Which waits and tries again after an error.)
         let (tcp, addr) = Listener::accept(&mut self.listener).await;
-        let connection = Connection {
-            tcp,
-            stalled: self.stalled,
-            until: None,
-        };
-        (connection, addr)
+        (Connection::new(tcp, self.stalled), addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -685,29 +677,59 @@ impl Listener for Listening {
     }
 }
 
-/// A connection that ends when its client takes nothing for too long.
+/// A connection that ends when its client takes nothing for too long, or too little of a
+/// file that others wait for.
 struct Connection {
     tcp: TcpStream,
     stalled: Duration,
-    /// Until when the client must take something, while it does not.
-    until: Option<Pin<Box<Sleep>>>,
+    /// Since when the client takes nothing, and when to look at it again.
+    blocked: Option<(Instant, Pin<Box<Sleep>>)>,
+    file: File,
 }
 
 impl Connection {
+    fn new(tcp: TcpStream, stalled: Duration) -> Self {
+        Self {
+            tcp,
+            stalled,
+            blocked: None,
+            file: File::default(),
+        }
+    }
+
+    /// Whether others wait for what it sends.
+    fn is_late(&self) -> bool {
+        lock(&self.file).as_ref().is_some_and(Sent::late)
+    }
+
     fn check<T>(
         &mut self,
         cx: &mut Context<'_>,
         written: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
+        if self.is_late() {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
         if written.is_ready() {
-            self.until = None;
+            self.blocked = None;
             return written;
         }
-        let stalled = self.stalled;
-        let until = self
-            .until
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(stalled)));
-        ready!(until.as_mut().poll(cx));
+        let end = self.stalled;
+        let every = if lock(&self.file).is_some() {
+            LOOK.min(end)
+        } else {
+            end
+        };
+        let (since, look) = self
+            .blocked
+            .get_or_insert_with(|| (Instant::now(), Box::pin(tokio::time::sleep(every))));
+        ready!(look.as_mut().poll(cx));
+        while since.elapsed() < end {
+            // (It was not late before this either.)
+            look.as_mut()
+                .reset((Instant::now() + every).min(*since + end));
+            ready!(look.as_mut().poll(cx));
+        }
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -836,11 +858,8 @@ mod tests {
         let listener = listen(([127, 0, 0, 1], 0).into()).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
-        let mut connection = Connection {
-            tcp: listener.accept().await.unwrap().0,
-            stalled: STALLED,
-            until: None,
-        };
+        let tcp = listener.accept().await.unwrap().0;
+        let mut connection = Connection::new(tcp, STALLED);
         let sending = tokio::spawn(async move { client.write_all(&vec![b'x'; 300_000]).await });
         let (mut all, mut buffer) = (0, vec![0; 500_000]);
         loop {
@@ -900,43 +919,6 @@ mod tests {
             let _first = parts.next().await.unwrap().unwrap();
             let next = tokio::time::timeout(soon * 10, parts.next()).await;
             assert_eq!(matches!(next, Ok(Some(Err(_)))), cut, "{places}");
-        }
-    }
-
-    /// The same for a chunk of a file: only if files wait, and not while the file
-    /// gets on, however long all of it takes.
-    #[tokio::test(start_paused = true)]
-    async fn a_file_that_gets_on_is_not_cut_off() {
-        let every = Duration::from_secs(60);
-        let size = u32::try_from(crate::chunks::CHUNK).unwrap();
-        for full in [false, true] {
-            let rooms = Rooms::default();
-            let mut kept = Vec::new();
-            for person in 0..if full { 4 } else { 1 } {
-                let read = async || Ok::<_, ()>(Bytes::from_static(&[0; 9]));
-                let person = Uuid::from_u128(person);
-                while let Ok(chunk) =
-                    tokio::time::timeout(every, rooms.chunk(person, size, read())).await
-                {
-                    kept.push(chunk);
-                }
-            }
-            assert_eq!(rooms.files_wait(), full);
-            let keep = Keep {
-                file: Some(rooms),
-                ..Keep::default()
-            };
-            let chunks = stream::repeat_with(|| Ok::<_, io::Error>(Bytes::from(vec![0; PART])));
-            let body = Body::from_stream(chunks).into_data_stream();
-            let mut parts = in_parts(body, keep, every).into_data_stream();
-            for n in 0..10 {
-                let part = parts.next().await.unwrap();
-                assert!(part.is_ok(), "{n}");
-                tokio::time::sleep(every / 2).await;
-            }
-            let _part = parts.next().await.unwrap().unwrap();
-            let next = tokio::time::timeout(every * 3, parts.next()).await;
-            assert_eq!(matches!(next, Ok(Some(Err(_)))), full);
         }
     }
 
