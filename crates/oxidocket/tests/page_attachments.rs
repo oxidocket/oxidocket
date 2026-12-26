@@ -10,12 +10,10 @@ mod log_support;
 mod portability_support;
 mod work_support;
 
-use std::time::{Duration, Instant};
-
 use attachment_support::{comment, count, done, edit, id, link, page, send, upload, upload_bytes};
 use axum::http::Method;
-use common::{TestApp, TestResponse, TestUser};
-use log_support::statements;
+use common::{TestApp, TestResponse, TestUser, blocks_touched, own_pool};
+use log_support::{Logs, statements};
 use oxidocket::attachments::{self, moves::MAX_REWRITE};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
@@ -346,8 +344,17 @@ async fn a_restored_version_has_its_files(pool: PgPool) {
 
 // ----------------------------------------------------------- many at a time
 
-/// Many times what each step here takes.
-const LIMIT: Duration = Duration::from_secs(3);
+/// Rows for a first look, and then two sizes to compare.
+const SIZES: [i32; 3] = [2, 1000, 3000];
+
+/// `blocks` were touched for each of the [`SIZES`]. Three times the rows are
+/// about three times the work, not nine times.
+fn assert_in_line(what: &str, blocks: &[i64]) {
+    let [_, some, many] = blocks else {
+        panic!("{blocks:?}")
+    };
+    assert!(*many < some * 4, "{what}: {blocks:?} blocks");
+}
 
 /// `n` old versions of a page, each with a reference to every one of `files`.
 async fn old_versions(app: &TestApp, page: Uuid, n: i32, files: &[Uuid]) {
@@ -415,10 +422,10 @@ async fn own_files(app: &TestApp, page: Uuid, n: i32) {
 
 /// Everyone who writes in the project waits for these. Counting statements does
 /// not show work that grows with the square of the rows inside one of them, so
-/// there is a time limit too: 100 times what they take, half of what they took
-/// when they did that.
+/// the blocks they touch are counted too.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
+    let pool = own_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = team(&app, "BLK").await;
     let mut files = Vec::new();
@@ -427,7 +434,8 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
     }
     let refs = "attachment_refs";
     let mut counts = Vec::new();
-    for n in [2, 3000] {
+    let mut work = [Vec::new(), Vec::new(), Vec::new()];
+    for n in SIZES {
         // A save looks at the oldest 100 beyond the newest 1,000 versions: the
         // first one, which is too young to go, and 99 of these.
         let mut p = page(&app, &t.member, "BLK", &Value::Null, "").await;
@@ -435,18 +443,15 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         old_versions(&app, id(&p), 999, &[]).await;
         assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
         p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
-        let start = Instant::now();
-        let (prune, _) = statements(edit(&app, &t.member, &p, "x")).await;
-        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        let save = statements(edit(&app, &t.member, &p, "x"));
+        let (blocks, (prune, _)) = blocks_touched(&pool, save).await;
+        work[0].push(blocks);
         assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
         // The same trigger, for all the others at once.
-        let start = Instant::now();
-        sqlx::query("DELETE FROM page_versions WHERE page_id = $1")
-            .bind(id(&p))
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        let delete = sqlx::query("DELETE FROM page_versions WHERE page_id = $1").bind(id(&p));
+        let (blocks, res) = blocks_touched(&pool, delete.execute(&pool)).await;
+        res.unwrap();
+        work[1].push(blocks);
         assert_eq!(count(app.db(), refs).await, 0);
 
         let top = page(&app, &t.member, "BLK", &Value::Null, "").await;
@@ -454,14 +459,81 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         assert_eq!(count(app.db(), refs).await, i64::from(n) * 10);
         trash(&app, &t.member, &top).await;
         let path = format!("/pages/{}?permanent=true", id(&top));
-        let start = Instant::now();
-        let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-        let (purge, _) = statements(delete).await;
-        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        let delete = statements(done(&app, &t.admin, Method::DELETE, &path, Value::Null));
+        let (blocks, (purge, _)) = blocks_touched(&pool, delete).await;
+        work[2].push(blocks);
         assert_eq!(count(app.db(), refs).await, 0);
         counts.push([prune, purge]);
     }
-    assert_eq!(counts[0], counts[1]);
+    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
+    for (what, blocks) in ["prune", "versions", "purge"].iter().zip(&work) {
+        assert_in_line(what, blocks);
+    }
+    pool.close().await;
+}
+
+/// The rows that all steps of the logged plans handled, those they threw away
+/// included.
+fn rows_handled(plans: &str) -> f64 {
+    let after = |line: &str, what: &str| -> Option<f64> {
+        let rest = line.split_once(what)?.1;
+        let end = rest.find(|c: char| c != '.' && !c.is_ascii_digit());
+        rest[..end.unwrap_or(rest.len())].parse().ok()
+    };
+    let (mut sum, mut loops) = (0.0, 0.0);
+    for line in plans.lines() {
+        if let Some(rows) = after(line, "(actual rows=") {
+            loops = after(line, " loops=").unwrap();
+            sum += rows * loops;
+        } else if line.trim_start().starts_with("Rows Removed by") {
+            sum += after(line, ": ").unwrap() * loops;
+        }
+    }
+    sum
+}
+
+/// What a statement deleted is in memory: to compare all of it with each
+/// reference touches no block. That happens with a plan that was made for a few
+/// rows and kept.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_trigger_does_not_compare_every_reference_with_every_version(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "BLK").await;
+    let mut files = Vec::new();
+    for _ in 0..5 {
+        files.push(upload(&app, &t.member, "BLK").await);
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "LOAD 'auto_explain';
+         SET plan_cache_mode = force_generic_plan;
+         SET auto_explain.log_min_duration = 0;
+         SET auto_explain.log_nested_statements = on;
+         SET auto_explain.log_analyze = on;
+         SET auto_explain.log_timing = off;
+         SET auto_explain.log_level = notice",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let mut each = Vec::new();
+    for n in [2, 3000] {
+        let p = page(&app, &t.member, "BLK", &Value::Null, "").await;
+        old_versions(&app, id(&p), n, &files).await;
+        let logs = Logs::default();
+        let guard = logs.capture();
+        sqlx::query("DELETE FROM page_versions WHERE page_id = $1")
+            .bind(id(&p))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(guard);
+        let plans = logs.text();
+        assert!(plans.contains("DELETE FROM attachment_refs"), "{plans}");
+        each.push(rows_handled(&plans) / f64::from(n));
+    }
+    assert!(each[1] < each[0] * 2.0, "{each:?} rows for each version");
+    conn.close().await.unwrap();
 }
 
 // ------------------------------------------------- moves to another project
@@ -824,6 +896,7 @@ async fn a_move_that_does_not_fit_changes_nothing(pool: PgPool) {
 /// takes long, so that has a limit.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
+    let pool = own_pool(pool).await;
     let app = TestApp::new(pool.clone());
     let t = two_projects(&app).await;
     let (own, shared) = (
@@ -833,16 +906,16 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
     let task = issue(&app, &t.member, "OLD", "x").await;
     comment(&app, &t.member, &task, &link(shared)).await;
     let body = format!("{} {}", link(own), link(shared));
-    let mut counts = Vec::new();
-    for n in [2, 3000] {
+    let (mut counts, mut work) = (Vec::new(), Vec::new());
+    for n in SIZES {
         let top = page(&app, &t.member, "OLD", &Value::Null, &body).await;
         children(&app, id(&top), n, &[own, shared]).await;
         own_files(&app, id(&top), n).await;
-        let start = Instant::now();
-        let (took, res) = statements(move_to(&app, &t.admin, &top, "NEW")).await;
+        let going = statements(move_to(&app, &t.admin, &top, "NEW"));
+        let (blocks, (took, res)) = blocks_touched(&pool, going).await;
         res.assert_status(200);
-        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         counts.push(took);
+        work.push(blocks);
         done(
             &app,
             &t.admin,
@@ -861,7 +934,8 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
             .await
             .unwrap();
     }
-    assert_eq!(counts[0], counts[1]);
+    assert!(counts.iter().all(|c| *c == counts[0]), "{counts:?}");
+    assert_in_line("move", &work);
 
     // Text of about the limit, then more.
     let top = page(&app, &t.member, "OLD", &Value::Null, &link(shared)).await;
@@ -888,17 +962,16 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
     // As the answer says: without anything that stays, nothing is copied.
     let said = res.json["detail"].as_str().unwrap();
     assert!(said.contains("under one page"), "{said}");
-    let start = Instant::now();
     move_to(&app, &t.admin, &top, "NEW")
         .await
         .assert_status(200);
-    assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
     let left = format!(
         "page_versions v JOIN pages g ON g.id = v.page_id
                          WHERE g.id = '{}' AND v.body LIKE '%{shared}%'",
         id(&top)
     );
     assert_eq!(count(app.db(), &left).await, 0);
+    pool.close().await;
 }
 
 /// Files, links and words, all three, follow a page to another project.
