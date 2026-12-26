@@ -16,6 +16,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
+    analysis_pages::{Files, Pages},
+    analysis_spaces::{Sealed, SpaceSummary},
     codec::{At, Visitor},
     format::{
         Entity, FormatError, Manifest, ProjectRecord, ProviderRecord, Record, ScopeKind,
@@ -23,6 +25,7 @@ use super::{
     },
 };
 use crate::{
+    crypto::SecretKey,
     error::ApiError,
     work::{
         import::{
@@ -105,6 +108,12 @@ pub struct UserSummary {
 pub struct ProjectSummary {
     pub record: ProjectRecord,
     pub issues: u64,
+    /// In the trash or not.
+    #[serde(default)]
+    pub pages: u64,
+    /// What its files take.
+    #[serde(default)]
+    pub attachment_bytes: i64,
     pub type_ids: Vec<Uuid>,
     pub status_ids: Vec<Uuid>,
 }
@@ -115,6 +124,8 @@ pub struct Analysis {
     pub manifest: Manifest,
     pub users: Vec<UserSummary>,
     pub projects: Vec<ProjectSummary>,
+    #[serde(default)]
+    pub spaces: Vec<SpaceSummary>,
     pub providers: Vec<ProviderRecord>,
     /// Instance settings are included (instance archives).
     pub settings: Option<super::format::SettingsRecord>,
@@ -154,12 +165,15 @@ struct IssueIdx {
 
 /// The [`Visitor`] that builds an [`Analysis`].
 pub struct Analyzer {
-    expected: ScopeKind,
-    manifest: Option<Manifest>,
+    pub(super) expected: ScopeKind,
+    pub(super) key: SecretKey,
+    pub(super) manifest: Option<Manifest>,
     users: Vec<UserSummary>,
-    user_ids: HashSet<Uuid>,
-    projects: Vec<ProjectSummary>,
-    project_keys: HashMap<Uuid, String>,
+    pub(super) user_ids: HashSet<Uuid>,
+    pub(super) projects: Vec<ProjectSummary>,
+    pub(super) spaces: Vec<SpaceSummary>,
+    pub(super) sealed: Sealed,
+    pub(super) project_keys: HashMap<Uuid, String>,
     providers: Vec<ProviderRecord>,
     settings: Option<super::format::SettingsRecord>,
     types: HashMap<Uuid, (Uuid, i16)>,
@@ -168,27 +182,32 @@ pub struct Analyzer {
     issues: HashMap<Uuid, IssueIdx>,
     numbers: HashSet<(Uuid, i64)>,
     ranks: HashSet<(Uuid, u64)>,
-    ids: HashSet<Uuid>,
+    pub(super) ids: HashSet<Uuid>,
     links: HashSet<(Uuid, Uuid, super::format::LinkKind)>,
     watchers: HashSet<(Uuid, Uuid)>,
     counts: BTreeMap<String, u64>,
-    errors: Vec<Finding>,
+    pub(super) errors: Vec<Finding>,
     suppressed: u64,
     warnings: Vec<Finding>,
     boards: HashMap<Uuid, Uuid>,
     sprints: HashMap<Uuid, Uuid>,
     filters: HashSet<Uuid>,
     outside_refs: Vec<OutsideRefs>,
+    pub(super) pages: Pages,
+    pub(super) files: Files,
 }
 
 impl Analyzer {
-    pub fn new(expected: ScopeKind) -> Self {
+    pub fn new(expected: ScopeKind, key: &SecretKey) -> Self {
         Self {
             expected,
+            key: key.clone(),
             manifest: None,
             users: Vec::new(),
             user_ids: HashSet::new(),
             projects: Vec::new(),
+            spaces: Vec::new(),
+            sealed: Sealed::default(),
             project_keys: HashMap::new(),
             providers: Vec::new(),
             settings: None,
@@ -209,6 +228,8 @@ impl Analyzer {
             sprints: HashMap::new(),
             filters: HashSet::new(),
             outside_refs: Vec::new(),
+            pages: Pages::default(),
+            files: Files::default(),
         }
     }
 
@@ -240,7 +261,7 @@ impl Analyzer {
         self.warnings.push(f);
     }
 
-    fn error(&mut self, f: Finding) {
+    pub(super) fn error(&mut self, f: Finding) {
         if self.errors.len() < MAX_ERRORS {
             self.errors.push(f);
         } else {
@@ -249,7 +270,7 @@ impl Analyzer {
     }
 
     /// Field validation errors from `work::import`, one finding per field.
-    fn invalid(&mut self, at: At, record: &str, result: Result<(), ApiError>) {
+    pub(super) fn invalid(&mut self, at: At, record: &str, result: Result<(), ApiError>) {
         match result {
             Ok(()) => {}
             Err(ApiError::Validation(fields)) => {
@@ -269,7 +290,7 @@ impl Analyzer {
         }
     }
 
-    fn unique_id(&mut self, at: At, record: &str, id: Uuid) {
+    pub(super) fn unique_id(&mut self, at: At, record: &str, id: Uuid) {
         if !self.ids.insert(id) {
             self.error(Finding::at(
                 "duplicate_id",
@@ -281,7 +302,7 @@ impl Analyzer {
         }
     }
 
-    fn user_ref(&mut self, at: At, record: &str, field: &str, id: Option<Uuid>) {
+    pub(super) fn user_ref(&mut self, at: At, record: &str, field: &str, id: Option<Uuid>) {
         if let Some(id) = id
             && !self.user_ids.contains(&id)
         {
@@ -295,7 +316,7 @@ impl Analyzer {
         }
     }
 
-    fn project_ref(&mut self, at: At, record: &str, project: Uuid) -> bool {
+    pub(super) fn project_ref(&mut self, at: At, record: &str, project: Uuid) -> bool {
         if self.project_keys.contains_key(&project) {
             true
         } else {
@@ -353,7 +374,7 @@ impl Analyzer {
     }
 
     #[allow(clippy::too_many_lines)] // one arm per entity type
-    fn check(&mut self, at: At, record: Record) {
+    pub(super) fn check(&mut self, at: At, record: Record) {
         *self
             .counts
             .entry(at.entity.count_key().to_owned())
@@ -363,6 +384,9 @@ impl Analyzer {
                 let name = u.username.clone();
                 self.unique_id(at, &name, u.id);
                 self.user_ids.insert(u.id);
+                if self.expected == ScopeKind::Instance {
+                    self.sealed.note(&u);
+                }
                 let has_password = u
                     .account
                     .as_ref()
@@ -440,10 +464,14 @@ impl Analyzer {
                 self.projects.push(ProjectSummary {
                     record: p,
                     issues: 0,
+                    pages: 0,
+                    attachment_bytes: 0,
                     type_ids: Vec::new(),
                     status_ids: Vec::new(),
                 });
             }
+            Record::Spaces(s) => self.space(at, s),
+            Record::SealedSpaces(b) => self.sealed_space(&b),
             Record::Members(m) => {
                 let rec = format!(
                     "member {} of {}",
@@ -454,6 +482,7 @@ impl Analyzer {
                 );
                 self.project_ref(at, &rec, m.project_id);
                 self.user_ref(at, &rec, "user_id", Some(m.user_id));
+                self.space_member(at, &rec, &m);
             }
             Record::IssueTypes(t) => {
                 let rec = t.name.clone();
@@ -534,7 +563,12 @@ impl Analyzer {
                     ));
                 }
             }
+            Record::Attachments(a) => self.attachment(at, &a),
+            Record::Pages(p) => self.page(at, p),
+            Record::PageVersions(v) => self.page_version(at, &v),
+            Record::AttachmentData(d) => self.attachment_data(at, &d),
             Record::Issues(i) => {
+                self.files.used_by(i.project_id, &i.description);
                 let key = format!(
                     "{}-{}",
                     self.project_keys
@@ -606,6 +640,9 @@ impl Analyzer {
             Record::Comments(c) => {
                 let rec = format!("comment {} on {}", c.id, self.issue_key(c.issue_id));
                 self.unique_id(at, &rec, c.id);
+                if let Some(issue) = self.issues.get(&c.issue_id) {
+                    self.files.used_by(issue.project, &c.body);
+                }
                 self.issue_ref(at, &rec, "issue_id", c.issue_id);
                 self.user_ref(at, &rec, "author_id", c.author_id);
                 self.invalid(
@@ -911,6 +948,7 @@ impl Analyzer {
     }
 
     pub fn finish(mut self) -> Result<Analysis, FormatError> {
+        self.finish_sealed();
         let manifest = self
             .manifest
             .take()
@@ -918,15 +956,29 @@ impl Analyzer {
         if self.expected == ScopeKind::Project && self.projects.is_empty() {
             self.error(Finding::new("no_projects", "the archive holds no project"));
         }
+        if self.expected == ScopeKind::Space && self.spaces.is_empty() {
+            self.error(Finding::new(
+                "no_space",
+                "the archive holds no personal space",
+            ));
+        }
+        self.finish_pages();
+        self.finish_files();
         if self.suppressed > 0 {
             let n = self.suppressed;
             self.errors
                 .push(Finding::new("more_errors", format!("… and {n} more problems")).count(n));
         }
+        // The owner's own archive says whom they shared their space with, and
+        // adds nobody.
+        if manifest.scope.kind == ScopeKind::Space {
+            self.counts.remove("members");
+        }
         Ok(Analysis {
             manifest,
             users: self.users,
             projects: self.projects,
+            spaces: self.spaces,
             providers: self.providers,
             settings: self.settings,
             counts: self.counts,
@@ -950,6 +1002,8 @@ pub fn project_import(p: &ProjectRecord) -> ImportedProject {
         icon: p.icon.clone(),
         is_archived: p.is_archived,
         transitions_restricted: p.transitions_restricted,
+        tickets_enabled: p.tickets_enabled,
+        pages_enabled: p.pages_enabled,
         created_by: p.created_by,
         created_at: p.created_at,
         updated_at: p.updated_at,
@@ -981,11 +1035,18 @@ pub fn issue_import(i: &super::format::IssueRecord) -> ImportedIssue {
 
 impl Visitor for Analyzer {
     fn manifest(&mut self, m: &Manifest) -> Result<(), FormatError> {
+        // Both are uploaded in the same place.
+        if m.scope.kind == ScopeKind::Space && self.expected == ScopeKind::Project {
+            self.expected = ScopeKind::Space;
+        }
         // Refuse the wrong kind of archive at once, before reading the rest.
         if m.scope.kind != self.expected {
             return Err(FormatError::new(match self.expected {
-                ScopeKind::Project => {
+                ScopeKind::Project | ScopeKind::Space => {
                     "this is a full-instance archive: import it with POST /admin/import"
+                }
+                ScopeKind::Instance if m.scope.kind == ScopeKind::Space => {
+                    "this is the archive of a personal space: import it with POST /projects/import"
                 }
                 ScopeKind::Instance => {
                     "this is a project archive: import it with POST /projects/import"
@@ -997,11 +1058,7 @@ impl Visitor for Analyzer {
     }
 
     fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
-        if self.expected == ScopeKind::Project
-            && let Some(what) = super::format::instance_only(&record)
-        {
-            return Err(super::format::scope_error(at.file(), at.line, what));
-        }
+        super::format::check_scope(self.expected, at.file(), at.line, &record)?;
         self.check(at, record);
         Ok(())
     }
@@ -1017,8 +1074,10 @@ impl Visitor for Analyzer {
     }
 
     fn end_file(&mut self, entity: Entity) -> Result<(), FormatError> {
-        if entity == Entity::Issues {
-            self.check_parents();
+        match entity {
+            Entity::Issues => self.check_parents(),
+            Entity::Pages => self.check_tree(),
+            _ => {}
         }
         Ok(())
     }

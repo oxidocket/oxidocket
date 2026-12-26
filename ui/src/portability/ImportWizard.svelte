@@ -29,7 +29,7 @@
   let { importId, jobId, go } = $props();
 
   const KINDS = [
-    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
+    { id: 'project', title: 'Project archive', icon: 'projects', text: 'One or more projects, or a personal space, exported from OxiDocket (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/projects/import' },
     { id: 'instance', title: 'Whole instance', icon: 'server', text: 'An instance export: every user, project and setting (.tar.zst).', accept: '.zst,.tar.zst,application/zstd', path: '/admin/import' },
     { id: 'jira', title: 'Jira project', icon: 'ticket', text: 'Jira’s REST search JSON (recommended) or its CSV export.', accept: '.json,.csv,application/json,text/csv', path: '/projects/import/jira' },
   ];

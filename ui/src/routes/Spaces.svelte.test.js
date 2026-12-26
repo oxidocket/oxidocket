@@ -10,6 +10,7 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 
 const { api } = await import('../lib/api.js');
 const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
+const { instance } = await import('../state/instance.svelte.js');
 const { session } = await import('../state/session.svelte.js');
 const { resetSpaces } = await import('../state/spaces.svelte.js');
 const { default: Spaces } = await import('./Spaces.svelte');
@@ -27,6 +28,7 @@ beforeEach(() => {
 afterEach(() => {
   unmount(component);
   document.body.innerHTML = '';
+  instance.personal_spaces_enabled = true;
 });
 
 it('keeps the place of the keyboard after leaving a space', async () => {
@@ -42,4 +44,11 @@ it('keeps the place of the keyboard after leaving a space', async () => {
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Shared with you'));
   }
   expect(document.body.textContent).toContain('When someone shares their space with you');
+});
+
+it('leads you to the export of your space while spaces are switched off', async () => {
+  instance.personal_spaces_enabled = false;
+  shared = [{ ...of('ada'), owner: session.user, read_only: 'switched_off', shared_with_me: false }];
+  component = mount(Spaces, { target: document.body });
+  await vi.waitFor(() => (flushSync(), expect(document.querySelector('a[href="/u/ada?view=settings"]')?.textContent.trim()).toBe('Export')));
 });

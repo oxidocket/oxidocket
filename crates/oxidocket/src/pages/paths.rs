@@ -130,6 +130,15 @@ pub fn slug_of(text: &str) -> Option<String> {
     (!slug.is_empty()).then_some(slug)
 }
 
+/// Whether `slug` can be in an address: what [`slug_of`] makes.
+pub fn is_slug(slug: &str) -> bool {
+    (1..=MAX_SLUG).contains(&slug.chars().count())
+        && slug.chars().all(|c| c == '-' || pi::is_word(c))
+        && !slug.chars().any(char::is_uppercase)
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+}
+
 /// The slug of a page called `title`.
 pub fn slugify(title: &str) -> String {
     slug_of(title).unwrap_or_else(|| "untitled".to_owned())
@@ -185,6 +194,19 @@ mod tests {
             assert!(slug.chars().count() <= MAX_SLUG);
             // A slug is its own slug.
             assert_eq!(slugify(&slug), slug);
+        }
+    }
+
+    #[test]
+    fn what_is_a_slug() {
+        for slug in ["a", "a-2", "größe", &"a".repeat(MAX_SLUG)] {
+            assert!(is_slug(slug), "{slug}");
+        }
+        let long = "a".repeat(MAX_SLUG + 1);
+        for slug in [
+            "", "-a", "a-", "a/b", "a b", "..", "A", "a@b.c", "a\0", &long,
+        ] {
+            assert!(!is_slug(slug), "{slug}");
         }
     }
 

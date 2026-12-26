@@ -112,23 +112,38 @@ pub async fn unavailable<'e>(
     .await
 }
 
-/// How long a request waits for a name. Others hold one for milliseconds, but an
-/// import holds those of its new accounts until it ends, which can take minutes.
-const WAIT: Duration = Duration::from_millis(500);
+/// How long to wait for a name that someone else is taking or giving up. Others
+/// hold one for milliseconds, but an import holds those of its new accounts until
+/// it ends, which can take minutes.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Wait {
+    /// For requests: 409 after a moment.
+    Briefly,
+    /// For an import, which would have to start again.
+    AsNeeded,
+}
 
-/// [`set`] for requests: 409 if someone else holds the name for longer.
+const BRIEFLY: Duration = Duration::from_millis(500);
+
+/// Give the space of `owner` (`None`: of nobody) a name, and hold the one it had.
+/// False if the name is not for them.
 ///
 /// Names come before `notification_areas` in the lock order, so call it before
 /// the space or its owner changes.
-pub(super) async fn set_soon(
+pub(super) async fn set(
     conn: &mut PgConnection,
     key: &SecretKey,
     space: Uuid,
-    owner: Uuid,
+    owner: Option<Uuid>,
     name: &str,
+    wait: Wait,
 ) -> ApiResult<bool> {
-    let set = async |conn: &mut PgConnection| set(conn, key, space, owner, name).await;
-    match crate::db::waiting_at_most(conn, WAIT, set).await {
+    let claim = async |conn: &mut PgConnection| claim(conn, key, space, owner, name).await;
+    let done = match wait {
+        Wait::Briefly => crate::db::waiting_at_most(conn, BRIEFLY, claim).await,
+        Wait::AsNeeded => return claim(conn).await,
+    };
+    match done {
         Err(ApiError::Overloaded) => Err(ApiError::ConflictOf(
             "name_busy",
             "this name is being taken or given up right now; try again in a few minutes".into(),
@@ -137,11 +152,11 @@ pub(super) async fn set_soon(
     }
 }
 
-/// Whether `person` could give their space this name. Why not is not said.
+/// Whether a space of `person` (`None`: of nobody) could have this name. Why not is not said.
 pub async fn available(
     db: impl PgExecutor<'_>,
     key: &SecretKey,
-    person: Uuid,
+    person: Option<Uuid>,
     name: &str,
 ) -> ApiResult<bool> {
     let open: bool = sqlx::query_scalar(
@@ -154,13 +169,11 @@ pub async fn available(
     Ok(open && !is_reserved(name))
 }
 
-/// Give the space of `owner` a name, and hold the one it had. False if the name
-/// is not for them.
-async fn set(
+async fn claim(
     conn: &mut PgConnection,
     key: &SecretKey,
     space: Uuid,
-    owner: Uuid,
+    owner: Option<Uuid>,
     name: &str,
 ) -> ApiResult<bool> {
     let index = username_index(key, name);
@@ -181,7 +194,7 @@ async fn set(
 async fn release(
     conn: &mut PgConnection,
     space: Uuid,
-    owner: Uuid,
+    owner: Option<Uuid>,
     keep: Option<&[u8]>,
 ) -> ApiResult<()> {
     sqlx::query("SELECT release_space_name($1, $2, $3)")

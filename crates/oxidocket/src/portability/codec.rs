@@ -27,7 +27,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    Limits,
+    LIMITS, Limits,
     format::{
         self, Entity, FileEntry, FormatError, MANIFEST, Manifest, Record, clip, line_error,
         upgrade_manifest, upgrade_record,
@@ -44,6 +44,9 @@ const WINDOW_LOG_MAX: u32 = 24;
 const MAX_MEMBERS: usize = 256;
 /// The manifest is small; anything larger is not ours.
 const MAX_MANIFEST: u64 = 1 << 20;
+/// The accounts, settings and projects are kept in memory while an archive is
+/// checked: far more than any instance has.
+const MAX_HEAD: u64 = 1 << 30;
 /// Longest NDJSON line (a record): far above any valid issue or comment.
 pub const MAX_LINE: usize = 8 << 20;
 
@@ -97,6 +100,9 @@ pub struct Packer {
     compressed: u64,
     max_compressed: u64,
     member: Option<OpenMember>,
+    expansion: Expansion,
+    /// See [`Packer::too_compact`].
+    too_compact: bool,
 }
 
 fn ustar_header(name: &str, size: u64) -> io::Result<tar::Header> {
@@ -121,10 +127,13 @@ impl Packer {
             compressed: 0,
             max_compressed,
             member: None,
+            expansion: Expansion::default(),
+            too_compact: false,
         })
     }
 
     pub fn begin(&mut self, name: &str, expected: FileEntry) -> io::Result<()> {
+        self.expansion.bulk = Entity::from_file(name).is_some_and(Entity::is_bulk);
         self.enc
             .write_all(ustar_header(name, expected.bytes)?.as_bytes())?;
         self.member = Some(OpenMember {
@@ -147,7 +156,17 @@ impl Packer {
                 m.name
             )));
         }
-        self.enc.write_all(data)
+        self.enc.write_all(data)?;
+        self.expansion.add(data.len());
+        let compressed = self.compressed + self.enc.get_ref().len() as u64;
+        self.too_compact |= self.expansion.ratio_exceeded(&LIMITS, compressed);
+        Ok(())
+    }
+
+    /// This server would take what was written for a decompression bomb. (The
+    /// last bytes may not be compressed yet, so this is on the careful side.)
+    pub fn too_compact(&self) -> bool {
+        self.too_compact
     }
 
     pub fn end(&mut self) -> io::Result<()> {
@@ -263,31 +282,47 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// What an archive expands to.
+#[derive(Debug, Default, Clone, Copy)]
+struct Expansion {
+    /// All of it, and what the ratio cap is for.
+    total: u64,
+    plain: u64,
+    /// In a member that the ratio cap is not for.
+    bulk: bool,
+}
+
+impl Expansion {
+    fn add(&mut self, n: usize) {
+        self.total += n as u64;
+        self.plain += if self.bulk { 0 } else { n as u64 };
+    }
+
+    fn ratio_exceeded(&self, limits: &Limits, compressed: u64) -> bool {
+        let most = compressed.saturating_mul(limits.max_ratio);
+        self.plain > most.max(limits.ratio_floor_bytes)
+    }
+}
+
 /// Fails once the decompressed output passes the total cap, or the ratio cap
 /// relative to the compressed bytes read so far, so a bomb is stopped after
 /// a bounded amount of work.
 struct Capped<R> {
     inner: R,
-    out: u64,
+    out: Rc<Cell<Expansion>>,
     compressed: Rc<Cell<u64>>,
     limits: Limits,
-}
-
-impl<R: Read> Capped<R> {
-    fn cap(&self) -> u64 {
-        self.compressed
-            .get()
-            .saturating_mul(self.limits.max_ratio)
-            .max(self.limits.ratio_floor_bytes)
-            .min(self.limits.max_uncompressed_bytes)
-    }
 }
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.out += n as u64;
-        if self.out > self.cap() {
+        let mut out = self.out.get();
+        out.add(n);
+        self.out.set(out);
+        if out.total > self.limits.max_uncompressed_bytes
+            || out.ratio_exceeded(&self.limits, self.compressed.get())
+        {
             return Err(io::Error::other(CapExceeded));
         }
         Ok(n)
@@ -391,9 +426,10 @@ pub fn read<R: Read>(
     decoder
         .window_log_max(WINDOW_LOG_MAX)
         .map_err(|e| io_error(&e))?;
+    let out = Rc::new(Cell::new(Expansion::default()));
     let mut archive = tar::Archive::new(Capped {
         inner: decoder,
-        out: 0,
+        out: out.clone(),
         compressed,
         limits: *limits,
     });
@@ -401,6 +437,7 @@ pub fn read<R: Read>(
     let mut manifest: Option<(Manifest, u32)> = None;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut last_entity: Option<Entity> = None;
+    let mut records = 0u64;
     for entry in archive.entries().map_err(|e| io_error(&e))? {
         let mut entry = entry.map_err(|e| io_error(&e))?;
         let raw_name = entry.path_bytes().into_owned();
@@ -469,7 +506,23 @@ pub fn read<R: Read>(
                 )));
             }
             last_entity = Some(entity);
+            if entity <= Entity::Projects && size > MAX_HEAD {
+                return Err(FormatError::new(format!(
+                    "member {name:?} is larger than {} MiB",
+                    MAX_HEAD >> 20
+                )));
+            }
+            let mut expansion = out.get();
+            expansion.bulk = entity.is_bulk();
+            out.set(expansion);
             read_lines(&mut entry, &name, |line, bytes| {
+                records += u64::from(entity.is_remembered());
+                if records > limits.max_records {
+                    return Err(FormatError::new(format!(
+                        "the archive has more than {} records (OXIDOCKET_IMPORT_MAX_RECORDS)",
+                        limits.max_records
+                    )));
+                }
                 let record = if written == format::FORMAT_VERSION {
                     entity.parse(bytes)
                 } else {
@@ -479,7 +532,8 @@ pub fn read<R: Read>(
                     entity.from_value(value)
                 }
                 .map_err(|e| line_error(&name, line, &e))?;
-                if format::has_nul(bytes) {
+                // Base64 has no escapes to look for.
+                if entity != Entity::AttachmentData && format::has_nul(bytes) {
                     visitor.nul(At { entity, line });
                 }
                 visitor.record(At { entity, line }, record)
@@ -594,6 +648,7 @@ pub fn manifest(
         scope,
         created_at,
         includes,
+        spaces_key: None,
         counts,
         files,
     }
@@ -656,6 +711,100 @@ mod tests {
         p.begin("b.ndjson", s.finish()).unwrap();
         p.write(b"y\n").unwrap();
         assert!(p.end().is_err(), "a different second pass is refused");
+    }
+
+    /// Members of 8 GiB and more, which ustar has no room for.
+    #[test]
+    fn huge_members_have_their_size() {
+        for size in [(8 << 30) - 1, 8 << 30, 1 << 40] {
+            assert_eq!(
+                ustar_header("a.ndjson", size).unwrap().size().unwrap(),
+                size
+            );
+        }
+    }
+
+    struct Ignore;
+    impl Visitor for Ignore {
+        fn manifest(&mut self, _: &Manifest) -> Result<(), FormatError> {
+            Ok(())
+        }
+        fn record(&mut self, _: At, _: Record) -> Result<(), FormatError> {
+            Ok(())
+        }
+    }
+
+    /// An archive with `n` watchers and `n` versions that compress very well.
+    fn compact(n: usize) -> (bool, Vec<u8>) {
+        let watcher = format::WatcherRecord {
+            issue_id: uuid::Uuid::nil(),
+            user_id: uuid::Uuid::nil(),
+            added_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let version = format::PageVersionRecord {
+            id: uuid::Uuid::nil(),
+            page_id: uuid::Uuid::nil(),
+            version: 1,
+            title: String::new(),
+            body: "x".repeat(100),
+            author_id: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let (mut watchers, mut versions) = (Vec::new(), Vec::new());
+        format::line(&watcher, &mut watchers);
+        format::line(&version, &mut versions);
+        let files = [
+            ("watchers.ndjson", watchers.repeat(n)),
+            ("page_versions.ndjson", versions.repeat(200_000)),
+        ];
+        let entry = |bytes: &[u8]| {
+            let mut s = MemberStats::default();
+            s.write(bytes);
+            s.finish()
+        };
+        let entries = files.iter().map(|(f, b)| ((*f).to_owned(), entry(b)));
+        let scope = format::Scope {
+            kind: format::ScopeKind::Project,
+            project_keys: Vec::new(),
+        };
+        let includes = format::Includes {
+            emails: false,
+            password_hashes: false,
+        };
+        let at = chrono::DateTime::UNIX_EPOCH;
+        let manifest = manifest(scope, includes, at, BTreeMap::new(), entries.collect());
+        let mut p = Packer::new(u64::MAX).unwrap();
+        p.member(MANIFEST, &manifest_bytes(&manifest).unwrap())
+            .unwrap();
+        for (name, bytes) in &files {
+            p.member(name, bytes).unwrap();
+        }
+        (p.too_compact(), p.finish().unwrap().0.concat())
+    }
+
+    /// What the reader refuses, the writer has said before.
+    #[test]
+    fn a_server_knows_whether_it_takes_its_own_archive() {
+        let limits = Limits::default();
+        let refused = |bytes: &[u8], limits: &Limits| {
+            let read = read(bytes, limits, &mut Ignore);
+            read.err().map(|e| e.to_string()).unwrap_or_default()
+        };
+        // The versions expand a thousand times, which is as it should be.
+        let (warned, bytes) = compact(1_000);
+        assert_eq!((warned, refused(&bytes, &limits)), (false, String::new()));
+        let few = Limits {
+            max_records: 200_999,
+            ..limits
+        };
+        assert!(refused(&bytes, &few).contains("OXIDOCKET_IMPORT_MAX_RECORDS"));
+        let small = Limits {
+            max_uncompressed_bytes: 20 << 20,
+            ..limits
+        };
+        assert!(refused(&bytes, &small).contains("MAX_UNCOMPRESSED_BYTES"));
+        let (warned, bytes) = compact(400_000);
+        assert!(warned && refused(&bytes, &limits).contains("MAX_RATIO"));
     }
 
     #[test]

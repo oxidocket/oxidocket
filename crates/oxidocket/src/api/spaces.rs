@@ -122,7 +122,7 @@ async fn check_name(
         return Err(ApiError::Validation([("name".to_owned(), errors)].into()));
     }
     let secret = &state.config.secret_key;
-    let available = names::available(&state.db, secret, user.id, name).await?;
+    let available = names::available(&state.db, secret, Some(user.id), name).await?;
     Ok(Json(NameCheck { available }))
 }
 

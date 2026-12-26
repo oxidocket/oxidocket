@@ -717,6 +717,7 @@ fn bomb_limits() -> Limits {
         max_uncompressed_bytes: 8 << 20,
         max_ratio: 50,
         ratio_floor_bytes: 1 << 20,
+        max_records: 1_000_000,
         max_jira_bytes: 1 << 20,
     }
 }

@@ -359,6 +359,30 @@ pub fn assert_same(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>)
     }
 }
 
+/// Which text uses which file, and which only names one of another project, row
+/// by row. An archive has neither: an import finds them in the texts.
+pub async fn files_of_texts(app: &TestApp) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT t.kind || ' ' || t.owner_table || ' ' || t.owner_id || ' ' || t.attachment_id
+           FROM (SELECT 'uses' AS kind, owner_table, owner_id, attachment_id FROM attachment_refs
+                 UNION ALL
+                 SELECT 'names', owner_table, owner_id, attachment_id FROM attachment_mentions) t
+           JOIN attachments a ON a.id = t.attachment_id ORDER BY 1",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap()
+}
+
+/// An archive that an earlier build wrote.
+pub fn archive_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/archives/{name}.tar.zst",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
 pub fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(
         "{}/tests/fixtures/jira/{name}",

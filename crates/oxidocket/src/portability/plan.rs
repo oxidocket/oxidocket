@@ -14,9 +14,11 @@ use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use super::plan_spaces::SpacePlan;
 use super::{
     analysis::{Analysis, Finding, UserSummary},
     format::{ScopeKind, UserRecord},
+    plan_spaces::plan_spaces,
 };
 use crate::{
     admin::settings::{self, Lock},
@@ -107,6 +109,10 @@ pub struct ProjectPlan {
     /// The colour it gets here, when `project_details` sets one.
     pub new_color: Option<String>,
     pub issues: u64,
+    /// In the trash or not.
+    pub pages: u64,
+    /// What its attachments take.
+    pub attachment_bytes: i64,
     /// `true` when the archive's ids are kept; `false` when they already
     /// exist here (e.g. re-importing into the source instance) and every id
     /// of the project is regenerated.
@@ -155,6 +161,13 @@ pub struct UserPlan {
     pub has_password: bool,
     /// How the created account signs in (`local`, `ldap`, `oidc`, `saml`).
     pub auth_source: String,
+}
+
+impl UserPlan {
+    /// A placeholder, or an account that was deactivated in the archive.
+    pub(super) fn is_new_and_inactive(&self) -> bool {
+        !matches!(self.action, UserAction::Match | UserAction::NeedsReview) && !self.is_active
+    }
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -207,6 +220,8 @@ pub struct Plan {
     /// Records per entity type.
     pub counts: BTreeMap<String, u64>,
     pub projects: Vec<ProjectPlan>,
+    /// Personal spaces: whose they are, and which are left out.
+    pub spaces: Vec<SpacePlan>,
     pub users: Vec<UserPlan>,
     /// What the import grants: review before applying.
     pub privileges: Privileges,
@@ -245,7 +260,12 @@ pub struct Resolution {
     pub keys: HashMap<Uuid, String>,
     /// Archive project id -> the name and colour it gets here (validated).
     pub details: HashMap<Uuid, ProjectDetails>,
-    /// Projects whose ids are regenerated.
+    /// The personal spaces to import.
+    pub spaces: HashSet<Uuid>,
+    /// Accounts here that are from an import and not the ones that the spaces of
+    /// the archive were sealed for: they get no space, and no share in one.
+    pub strangers: HashSet<Uuid>,
+    /// Projects and spaces whose ids are regenerated.
     pub remap: HashSet<Uuid>,
     /// Providers to create (ids not configured here yet).
     pub providers: HashSet<Uuid>,
@@ -323,6 +343,17 @@ pub async fn build(
     )
     .await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
+    let spaces = plan_spaces(
+        conn,
+        key,
+        analysis,
+        &users,
+        &mut res,
+        &mut errors,
+        &mut warnings,
+    )
+    .await?;
+    plan_space(conn, analysis, &mut errors, &mut warnings).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
     plan_outside_refs(conn, analysis, &mut warnings).await?;
@@ -352,7 +383,7 @@ pub async fn build(
     warnings.splice(0..0, privilege_notices(&privileges));
 
     let failure = upload.failure;
-    let fingerprint = fingerprint(options, &projects, &users, &settings_changes);
+    let fingerprint = fingerprint(options, &projects, &spaces, &users, &settings_changes);
     let blocked_by_failure = failure.as_ref().is_some_and(|f| {
         f.permanent && f.fingerprint.as_deref() == Some(fingerprint.as_str()) && !options.retry
     });
@@ -366,6 +397,7 @@ pub async fn build(
         includes_password_hashes: analysis.manifest.includes.password_hashes,
         counts: analysis.counts.clone(),
         projects,
+        spaces,
         users,
         privileges,
         ready: errors.is_empty() && !blocked_by_failure && upload.applied_at.is_none(),
@@ -572,7 +604,7 @@ fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKi
         || u.email
             .as_deref()
             .is_some_and(|e| Some(email::normalize(e)) != l.email.as_deref().map(email::normalize));
-    l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
+    l.is_admin && how != "override" && (differs || scope != ScopeKind::Instance)
 }
 
 /// The first of `name-imported`, `name-imported-2`, … that is free here and
@@ -930,6 +962,8 @@ async fn plan_projects(
             new_name: details.name,
             new_color: details.color,
             issues: summary.issues,
+            pages: summary.pages,
+            attachment_bytes: summary.attachment_bytes,
             ids_preserved: !collides,
         });
     }
@@ -1003,6 +1037,7 @@ fn plan_details(
 fn fingerprint(
     options: &ImportOptions,
     projects: &[ProjectPlan],
+    spaces: &[SpacePlan],
     users: &[UserPlan],
     settings: &serde_json::Map<String, serde_json::Value>,
 ) -> String {
@@ -1013,10 +1048,60 @@ fn fingerprint(
         "projects_here": projects.iter().map(|p| (&p.key, &p.new_name, &p.new_color)).collect::<Vec<_>>(),
         "user_mapping": options.user_mapping,
         "projects": projects.iter().map(|p| (&p.key, p.ids_preserved)).collect::<Vec<_>>(),
+        "spaces": spaces.iter().map(|s| (&s.owner, s.imported)).collect::<Vec<_>>(),
         "users": users.iter().map(|u| (u.archive_id, u.action, u.local_id)).collect::<Vec<_>>(),
         "settings": settings,
     });
     hex::encode(Sha256::digest(decisions.to_string()))
+}
+
+/// The space for attachments. A restored instance gets back what it had, also
+/// if its projects have more than they may have here.
+async fn plan_space(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<()> {
+    let stored = settings::load(&mut *conn, Lock::None).await?;
+    let most = i64::try_from(stored.settings.max_project_attachments_bytes()).unwrap_or(i64::MAX);
+    let projects = (analysis.projects.iter()).map(|p| {
+        (
+            super::format::clip(&p.record.key),
+            "project ",
+            p.attachment_bytes,
+        )
+    });
+    // What a sealed space takes is nobody's business but its owner's.
+    let restore = analysis.manifest.scope.kind == ScopeKind::Instance;
+    let spaces = (analysis.spaces.iter())
+        .filter(|_| !restore)
+        .map(|s| ("the space".to_owned(), "", s.attachment_bytes));
+    for (shown, what, bytes) in projects.chain(spaces) {
+        if bytes <= most {
+            continue;
+        }
+        let (has, may) = (bytes >> 20, most >> 20);
+        let mut f = Finding::new(
+            "too_many_attachments",
+            format!(
+                "{what}{shown}: its attachments take {has} MiB, and a project may have {may} MiB here{}",
+                if restore {
+                    ". They are imported, but nobody can add more"
+                } else {
+                    "; an administrator can raise that in the settings"
+                }
+            ),
+        );
+        f.record = Some(shown);
+        if restore {
+            &mut *warnings
+        } else {
+            &mut *errors
+        }
+        .push(f);
+    }
+    Ok(())
 }
 
 /// Instance settings: validated by the settings rules (invalid values are

@@ -20,6 +20,7 @@
 
 pub mod access;
 pub mod cards;
+pub mod import;
 pub mod moves;
 pub mod paths;
 pub mod store;

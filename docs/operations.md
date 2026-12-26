@@ -49,14 +49,15 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_SEARCH_CONCURRENCY` | `2` | Full searches one user may run at once per pod, from 1 to 64. Interactive lookups (quick search, autocomplete) get the same number again. |
 | `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` | half of the pod's connection pool, at least 2 | Searches all users together may run at once per pod, from 1 to 1,024. Board queries get a separate share of half this number. |
 | `OXIDOCKET_PORTABILITY_JOBS` | `1` | Exports and imports that may run at once per pod. Each adds its own memory and up to 3 connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. See [Scaling](#scaling). |
-| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 1 GiB | The most an archive may expand to, in bytes. |
-| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. |
+| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. If `OXIDOCKET_EXPORT_MAX_BYTES` is more, that is the limit, so an instance can always take back what it exported. |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 64 GiB | The most an archive may expand to, in bytes. Files count with 4/3 of their size, and those in personal spaces with 16/9. |
+| `OXIDOCKET_IMPORT_MAX_RECORDS` | 20,000,000 | The most records in an archive, without history and the bytes of files. The check remembers a little of each, about 100 to 200 bytes. |
+| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. Versions of pages, files and personal spaces do not count. |
 | `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export, in bytes. It is converted in memory, which takes several times its size. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | `1` | Jira files converted at once per pod. Further uploads wait. |
-| `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
+| `OXIDOCKET_EXPORT_MAX_BYTES` | 16 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | `24` | How long finished exports and pending uploads are kept. |
-| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. Other requests keep 60 seconds. |
+| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. An archive gets another second for every 2 MiB. Other requests keep 60 seconds. |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
 The startup log line prints the effective configuration with secrets redacted.
@@ -320,7 +321,8 @@ Guidance:
 
 Your data lives entirely in PostgreSQL. Back up the database together with
 `OXIDOCKET_SECRET_KEY`: without the key, the encrypted data cannot be read
-(see [The secret key](#the-secret-key)). Use two complementary kinds of
+(see [The secret key](#the-secret-key)). This is also true for the personal spaces
+in an [application export](#2-application-export-portability). Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -375,6 +377,17 @@ documented **export archive**, through the API. See
 [data-ownership.md](data-ownership.md). Use it to move data between instances or versions, to give a
 project to another team, or to keep a readable copy outside PostgreSQL. It does
 not replace `pg_dump`, because it leaves out sessions, jobs and the audit log.
+
+**Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal spaces are in it,
+but sealed with this key, because administrators may not read them. An instance with
+another key imports everything else and leaves the spaces out. If the server and its key
+are lost, nobody can open them any more. The dry run of an import says how many spaces are
+left out and why, before anything is written.
+
+**Before you move to an instance with another key,** ask everyone who has a personal
+space (`GET /admin/spaces` lists them) to export it while the old instance still runs.
+OxiDocket does not tell the owners whose spaces are left out. See
+[What a backup shows](personal-spaces.md#what-a-backup-shows).
 
 ## Personal data at rest
 
@@ -809,8 +822,8 @@ deletes nothing.
 - **Storage.** The files are encrypted with
   [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
   and its backups grow with them, and encrypted content does not compress. An
-  [application export](#2-application-export-portability) does not contain them
-  yet.
+  [application export](#2-application-export-portability) contains the files that
+  a text uses.
 - **Cleanup.** A file that no text has referred to for 30 days is deleted. A
   job (`attachments.cleanup`) looks for them every hour. Every version of a page
   counts as a text, also while the page is in the trash or the pages of the

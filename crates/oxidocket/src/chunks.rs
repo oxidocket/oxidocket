@@ -37,7 +37,8 @@ impl ChunkTable {
         aad
     }
 
-    fn open(
+    /// The bytes of a stored chunk.
+    pub fn open(
         &self,
         key: &SecretKey,
         id: Uuid,

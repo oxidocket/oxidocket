@@ -153,7 +153,7 @@
     shellPage.missing = ['missing', 'missing-project', 'deleted', 'noaccess', 'over'].includes(status) && !still;
   });
 
-  const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : query.view === 'settings' && space && home?.isAdmin ? 'settings' : 'outline');
+  const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : query.view === 'settings' && space && meta?.hasSettings ? 'settings' : 'outline');
 
   // An issue from the text or from "Mentioned in", beside the page one reads.
   const issueKey = $derived(one && view === 'read' && query.issue ? String(query.issue).toUpperCase() : null);

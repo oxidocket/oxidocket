@@ -96,7 +96,7 @@
           <h2 id="mine-h"><a href={basePath({ space: mine.name })}>My space</a></h2>
           <p><Icon name={mine.visibility === 'internal' ? 'users' : 'lock'} size={14} />{!on ? 'Personal spaces are switched off here: you can only read it.' : mine.visibility === 'internal' ? 'Everyone signed on can read it' : 'Only you and people you choose can read it'}</p>
         </div>
-        {#if on}<Button href={pagesHref({ space: mine.name }, { view: 'settings' })}>Share</Button>{/if}
+        <Button href={pagesHref({ space: mine.name }, { view: 'settings' })}>{on ? 'Share' : 'Export'}</Button>
         <Button variant="primary" href={basePath({ space: mine.name })}>Open</Button>
       </section>
     {:else if on}

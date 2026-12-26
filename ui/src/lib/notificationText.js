@@ -7,7 +7,7 @@ import { basePath } from './pages/paths.js';
 import { stripBidi } from './text.js';
 
 // Those about a personal space first: they are the ones nobody can switch off.
-const ORDER = ['space_opened', 'space_reassigned', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
+const ORDER = ['space_opened', 'space_reassigned', 'space_imported', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
 
 const FIELD_NAMES = {
   due_date: 'due date',
@@ -47,6 +47,8 @@ function phrase(reason, n) {
       return 'opened your personal space to read it';
     case 'space_reassigned':
       return 'gave your personal space to someone else while your account was not active';
+    case 'space_imported':
+      return 'imported your personal space from an archive';
     default:
       return reason;
   }

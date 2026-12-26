@@ -13,6 +13,7 @@ describe('describeNotification', () => {
       more: '',
     });
     expect(describeNotification({ actor: ada, reasons: ['assigned'], events: 1 }).text).toBe('assigned it to you');
+    expect(describeNotification({ actor: ada, reasons: ['space_imported'], events: 1 }).text).toBe('imported your personal space from an archive');
   });
 
   it('names changed fields and counts folded events', () => {

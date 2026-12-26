@@ -10,12 +10,14 @@
 //!
 //! * Who may do what: the SQL function `project_role_of` (migration 1003).
 //! * [`store`]: read, create, change and share a space.
+//! * [`import`]: spaces from an archive.
 //! * [`admin`]: what administrators can do: list spaces, open one for an hour
 //!   (its owner is told), and give one whose owner is gone to someone else.
 //!
 //! **Locks.** People by id, then the project, then `space_names`.
 
 pub mod admin;
+pub mod import;
 pub mod names;
 pub mod store;
 
@@ -96,12 +98,16 @@ impl Writer<'_> {
     }
 }
 
+/// Whether the instance has them switched on.
+pub async fn is_on(conn: &mut PgConnection) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar("SELECT personal_spaces_on()")
+        .fetch_one(conn)
+        .await?)
+}
+
 /// 409 `personal_spaces_off` while the instance has them switched off.
 pub async fn ensure_on(conn: &mut PgConnection) -> ApiResult<()> {
-    let on: bool = sqlx::query_scalar("SELECT personal_spaces_on()")
-        .fetch_one(&mut *conn)
-        .await?;
-    if on {
+    if is_on(conn).await? {
         Ok(())
     } else {
         Err(ApiError::ConflictOf(

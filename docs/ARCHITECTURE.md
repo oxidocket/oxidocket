@@ -192,9 +192,15 @@ docs/                    this file, API and admin guides
   (`settings::hold`). It writes them last, because that can lock everyone's
   `notification_areas`. It also holds what it wrote: new rows with their unique
   values (usernames, which are also `space_names`, email addresses, project keys,
-  names of providers and filters), people's notification settings, and references
-  to people. Whoever holds areas must not wait for any of these: a name is taken
-  before, and the other unique values are checked before a trigger locks areas.
+  names of providers and filters, who owns which space), people's notification
+  settings, and references to people. Whoever holds areas must not wait for any of
+  these: a name is taken before, and the other unique values are checked before a
+  trigger locks areas.
+  The names of its spaces are not in order: it takes each together with the owner's
+  place, space after space, and then goes on to rows that nobody else sees yet.
+  Whoever creates, renames or gives away a space beside it waits for a name only half
+  a second (`spaces::names::Wait`), so that cannot end in a deadlock. Another import
+  can, and then the job of one of them tries again.
 - **Whatever changes who can see something locks the project first**: its
   settings, members, sharing and owner. A trigger then marks the notifications
   that come into view, which locks rows of many people (migration 1005). The
@@ -453,6 +459,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
+- An instance export holds them sealed (`portability::sealed`), and an import gives them
+  back to their owner only (`portability::plan_spaces`). Whatever is added to a space
+  must be added to its sealed stream (`Entity::in_a_space`), and never to a plain file,
+  a count or a message.
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
   has pages and members; to everything else it is not a project.
   `work::access::project` does not find it, `project_or_space` does. A query that
@@ -474,8 +484,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   the owner and to everyone it is shared with, each on their own topic. Never send it more
   widely: that would tell of a space that was private. Who only reads a space because
   everyone can hears of it while it is open (`project:<id>`), and `/u` asks on each visit.
-- The notices `space_opened` and `space_reassigned` belong to the person who owned the
-  space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
+- The notices `space_opened`, `space_reassigned` and `space_imported` belong to the person
+  who owned the space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
 - `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
   about pages in a space, and nobody about its files: that is not for administrators.
