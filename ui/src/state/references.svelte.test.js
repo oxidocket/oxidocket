@@ -10,7 +10,7 @@ const { flushSync } = await import('svelte');
 const { projects } = await import('./projects.svelte.js');
 const { session } = await import('./session.svelte.js');
 const { issueStore } = await import('./issues.svelte.js');
-const { fileLost, isGone, issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
+const { fileLost, isGone, issueRef, noteFiles, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
 
 const status = (name, category = 'todo') => ({ name, category });
 let issues;
@@ -212,6 +212,29 @@ describe('files', () => {
     show(files(FILE));
     await pass();
     expect(isGone(FILE)).toBe(false);
+  });
+  it.each([
+    ['a page, version or ticket', (attachments) => ({ id: 'p', attachments })],
+    ['a list of comments', (attachments) => ({ items: [{ id: 'c' }, { id: 'd', attachments }] })],
+  ])('are known from the answer that brought the text: %s', async (_, answer) => {
+    noteFiles(answer([{ id: FILE, name: 'plan.pdf' }, { id: OTHER, available: false }]));
+    expect(refsKnown(files(FILE, OTHER))).toBe(true);
+    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+    // A lookup that says nothing about files takes nothing back.
+    api.get.mockResolvedValue({ issues: [], pages: [] });
+    show(files(FILE, OTHER));
+    await pass();
+    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+    noteFiles(answer([{ id: OTHER, available: true }]));
+    expect(isGone(OTHER)).toBe(false);
+  });
+  it.each([true, false])('that are not listed are unknown, not gone (complete: %s)', (attachments_complete) => {
+    noteFiles({ items: [{ attachments: [{ id: OTHER, available: false }], attachments_complete }] });
+    expect(refsKnown(files(FILE))).toBe(false);
+    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+  });
+  it('are left alone by answers that name none', () => {
+    for (const answer of [null, '', [], {}, { attachments: 3 }, { items: [null, { attachments: [null] }] }]) expect(() => noteFiles(answer)).not.toThrow();
   });
   it('can go while the text is on the screen', async () => {
     api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });

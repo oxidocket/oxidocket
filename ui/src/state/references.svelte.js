@@ -6,7 +6,7 @@
 // they look the same here: nothing is known about them. Of files it only says
 // which ones are there for you.
 import { untrack } from 'svelte';
-import { api } from '../lib/api.js';
+import { api, itemsOf, onAnswer } from '../lib/api.js';
 import { onForget } from '../lib/forget.js';
 import { onAccessLost } from './access.svelte.js';
 import { issueStore } from './issues.svelte.js';
@@ -59,7 +59,7 @@ async function flush() {
     const query = new URLSearchParams(KINDS.filter((k) => part[k].length).map((k) => [k, part[k].join(',')]));
     const at = Date.now();
     const found = await api.get(`/references?${query}`).catch(() => null);
-    const byName = new Map([...(found?.issues ?? []).map((x) => [nameOf('issues', x.key), x]), ...(found?.pages ?? []).map((x) => [nameOf('pages', x.short_id), x]), ...(found?.files ?? part.files).map((id) => [nameOf('files', id), true])]);
+    const byName = new Map([...(found?.issues ?? []).map((x) => [nameOf('issues', x.key), x]), ...(found?.pages ?? []).map((x) => [nameOf('pages', x.short_id), x]), ...(found?.files ?? part.files.filter((id) => !isGone(id))).map((id) => [nameOf('files', id), true])]);
     for (const name of KINDS.flatMap((k) => part[k].map((id) => nameOf(k, id)))) {
       asking.delete(name);
       // Without an answer, what we knew stays, and the next text asks again.
@@ -99,6 +99,19 @@ export const issueRef = (key) => (void rev, known.get(nameOf('issues', key))?.va
 export const pageRef = (id) => (void rev, known.get(nameOf('pages', id))?.value ?? null);
 /** Whether a file is not there for you: hidden and deleted are the same. Without an answer it is not said (reactive). */
 export const isGone = (id) => (void rev, known.get(nameOf('files', id))?.value === null && known.get(nameOf('files', id)).at > 0);
+/**
+ * What an answer says of the files of its texts, for all that show them: a
+ * page, version, single ticket or comment has `attachments`, `{ id, available }`.
+ * Only what is listed is known: the list can end early (`attachments_complete`
+ * is false then), and lists of tickets have none.
+ */
+export function noteFiles(answer) {
+  const said = [answer, ...itemsOf(answer)].flatMap((x) => (Array.isArray(x?.attachments) ? x.attachments : [])).filter((f) => f?.id);
+  if (!said.length) return;
+  for (const { id, available } of said) known.set(nameOf('files', id), { value: available === false ? null : true, at: Date.now() });
+  moveOn();
+}
+onAnswer(noteFiles);
 /** The server just said that a file is not there for you. */
 export function fileLost(id) {
   known.set(nameOf('files', id), { value: null, at: Date.now() });
