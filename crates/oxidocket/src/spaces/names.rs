@@ -97,37 +97,6 @@ pub fn open_name(key: &SecretKey, space: Uuid, ct: Option<&[u8]>) -> String {
     }
 }
 
-/// The names of these spaces.
-pub async fn of<'e>(
-    db: impl PgExecutor<'e>,
-    key: &SecretKey,
-    spaces: &[Uuid],
-) -> sqlx::Result<Vec<(Uuid, String)>> {
-    let rows: Vec<(Uuid, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT project_id, name_ct FROM space_names WHERE project_id = ANY($1)")
-            .bind(spaces)
-            .fetch_all(db)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, ct)| (id, open_name(key, id, ct.as_deref())))
-        .collect())
-}
-
-/// The space with this name (any case), whoever may see it.
-pub async fn id_by_name<'e>(
-    db: impl PgExecutor<'e>,
-    key: &SecretKey,
-    name: &str,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT project_id FROM space_names WHERE name_bidx = $1 AND project_id IS NOT NULL",
-    )
-    .bind(username_index(key, name).as_slice())
-    .fetch_optional(db)
-    .await
-}
-
 /// Which of these blind indexes a new account cannot have as its username.
 pub async fn unavailable<'e>(
     db: impl PgExecutor<'e>,

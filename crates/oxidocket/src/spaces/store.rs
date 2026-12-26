@@ -2,6 +2,8 @@
 
 //! Read, create, change and share spaces.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -16,7 +18,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     user_ref_columns,
-    users::{self, UserRef},
+    users::{self, UserRef, directory::People, name::username_index},
     work::{self, projects::Visibility},
 };
 
@@ -58,6 +60,7 @@ pub struct Space {
 }
 
 #[derive(sqlx::FromRow)]
+#[allow(clippy::struct_excessive_bools)] // a row of independent facts
 pub(super) struct Row {
     id: Uuid,
     name_ct: Option<Vec<u8>>,
@@ -67,6 +70,8 @@ pub(super) struct Row {
     owner_display_name_ct: Option<Vec<u8>>,
     owner_avatar_url_ct: Option<Vec<u8>>,
     pub(super) owner_is_active: bool,
+    pub(super) owner_deactivated_at: Option<DateTime<Utc>>,
+    pub(super) can_reassign: bool,
     my_role: Option<ProjectRole>,
     shared_with_me: bool,
     spaces_on: bool,
@@ -110,7 +115,8 @@ macro_rules! select {
         concat!(
             "SELECT p.id, n.name_ct, p.visibility, ",
             user_ref_columns!("o", "owner"),
-            ", COALESCE(o.is_active, false) AS owner_is_active,
+            ", COALESCE(o.is_active, false) AS owner_is_active, o.deactivated_at AS owner_deactivated_at,
+                    o.id IS NULL OR COALESCE(o.deactivated_at <= now() - interval '7 days', false) AS can_reassign,
                     project_role_of($1, p.id) AS my_role,
                     EXISTS (SELECT 1 FROM project_members m
                              WHERE m.project_id = p.id AND m.user_id = $1) AS shared_with_me,
@@ -145,6 +151,28 @@ pub async fn get(
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
+    visible(row, key)
+}
+
+/// A space the user can open, by its name (any case). One query, whether it is
+/// hidden or there is none: the time it takes must not tell.
+pub async fn by_name(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    user: Uuid,
+    name: &str,
+) -> ApiResult<Space> {
+    let row: Option<Row> = sqlx::query_as(select!(
+        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $2)"
+    ))
+    .bind(user)
+    .bind(username_index(key, name).as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    visible(row, key)
+}
+
+fn visible(row: Option<Row>, key: &SecretKey) -> ApiResult<Space> {
     row.filter(|r| r.my_role.is_some())
         .map(|r| r.open(key))
         .ok_or_else(not_found)
@@ -177,72 +205,116 @@ pub enum SharedWith {
     Me,
 }
 
-/// The spaces of others that the user can open.
+/// Whose list of spaces, and which part of it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Listed {
+    /// Every space there is.
+    All,
+    /// Those of others that this person can open.
+    SharedWith(Uuid, SharedWith),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Search<'a> {
+    /// Part of the name of the space, or of the username or display name of
+    /// its owner.
+    pub q: Option<&'a str>,
+    /// The last space of the page before.
+    pub after: Option<Uuid>,
+    pub limit: u32,
+}
+
+/// How many names a search opens at a time.
+const NAMES_AT_ONCE: u32 = 500;
+
+/// The ids of the spaces on one page of a list, newest first, at most
+/// `limit + 1`. The database can neither order nor match names, which are
+/// sealed. So lists are in the order of the ids, and a search opens names, only
+/// those, until the page is full.
+pub(super) async fn page(
+    conn: &mut PgConnection,
+    people: People<'_>,
+    listed: Listed,
+    search: Search<'_>,
+) -> ApiResult<Vec<Uuid>> {
+    let q = search.q.unwrap_or_default().trim().to_lowercase();
+    let owners: HashSet<Uuid> = if q.is_empty() {
+        HashSet::new()
+    } else {
+        let snapshot = people.snapshot(&mut *conn).await?;
+        snapshot.ids_matching_names(&q).into_iter().collect()
+    };
+    let (user, with) = match listed {
+        Listed::All => (None, SharedWith::Any),
+        Listed::SharedWith(user, with) => (Some(user), with),
+    };
+    let wanted = search.limit + 1;
+    let batch = if q.is_empty() { wanted } else { NAMES_AT_ONCE };
+    let mut after = search.after;
+    let mut found = Vec::new();
+    loop {
+        // The role is asked for last: only of spaces that may be shared.
+        let rows: Vec<(Uuid, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT p.id, p.owner_id, n.name_ct
+               FROM projects p LEFT JOIN space_names n ON n.project_id = p.id
+              WHERE p.kind = 'personal' AND ($1::uuid IS NULL OR p.id < $1)
+                AND ($2::uuid IS NULL OR (
+                        p.owner_id IS DISTINCT FROM $2
+                        AND (EXISTS (SELECT 1 FROM project_members m
+                                      WHERE m.project_id = p.id AND m.user_id = $2)
+                             OR ($3 AND (p.visibility = 'internal'
+                                         OR EXISTS (SELECT 1 FROM space_access a
+                                                     WHERE a.project_id = p.id AND a.user_id = $2))))
+                        AND project_role_of($2, p.id) IS NOT NULL))
+              ORDER BY p.id DESC LIMIT $4",
+        )
+        .bind(after)
+        .bind(user)
+        .bind(with == SharedWith::Any)
+        .bind(i64::from(batch))
+        .fetch_all(&mut *conn)
+        .await?;
+        let last = rows.len() < batch as usize;
+        after = rows.last().map(|r| r.0);
+        found.extend(rows.into_iter().filter_map(|(id, owner, name_ct)| {
+            let named = || names::open_name(people.key, id, name_ct.as_deref());
+            let hit = q.is_empty()
+                || owner.is_some_and(|o| owners.contains(&o))
+                || named().to_lowercase().contains(&q);
+            hit.then_some(id)
+        }));
+        if last || found.len() >= wanted as usize {
+            found.truncate(wanted as usize);
+            return Ok(found);
+        }
+    }
+}
+
+/// These spaces as `viewer` sees them, newest first.
+pub(super) async fn rows(
+    conn: &mut PgConnection,
+    viewer: Option<Uuid>,
+    ids: &[Uuid],
+) -> ApiResult<Vec<Row>> {
+    Ok(sqlx::query_as(select!("p.id = ANY($2) ORDER BY p.id DESC"))
+        .bind(viewer)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// The spaces of others that the user can open, newest first, at most
+/// `limit + 1`.
 pub async fn shared(
     conn: &mut PgConnection,
-    key: &SecretKey,
+    people: People<'_>,
     user: Uuid,
     with: SharedWith,
+    search: Search<'_>,
 ) -> ApiResult<Vec<Space>> {
-    let rows: Vec<Row> = sqlx::query_as(select!(
-        "p.id IN (SELECT spaces_seen_by($1)) AND p.owner_id IS DISTINCT FROM $1"
-    ))
-    .bind(user)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|r| with == SharedWith::Any || r.shared_with_me)
-        .map(|r| r.open(key))
-        .collect())
-}
-
-/// What spaces are listed and searched by. Names are sealed, so lists are
-/// opened, filtered and ordered here: there is at most one space per person.
-pub trait Named {
-    fn id(&self) -> Uuid;
-    fn name(&self) -> &str;
-    fn owner(&self) -> Option<&UserRef>;
-}
-
-impl Named for Space {
-    fn id(&self) -> Uuid {
-        self.id
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn owner(&self) -> Option<&UserRef> {
-        self.owner.as_ref()
-    }
-}
-
-/// The place of an item in a list: its name in lower case, and its id.
-pub type Cursor = (String, Uuid);
-
-pub fn cursor(item: &impl Named) -> Cursor {
-    (item.name().to_lowercase(), item.id())
-}
-
-/// Those whose name or owner contains `q`, by name, after a cursor, at most
-/// `limit + 1`.
-pub fn page<T: Named>(
-    mut items: Vec<T>,
-    q: Option<&str>,
-    after: Option<&Cursor>,
-    limit: u32,
-) -> Vec<T> {
-    let q = q.unwrap_or_default().trim().to_lowercase();
-    items.retain(|i| {
-        let has = |text: &str| text.to_lowercase().contains(&q);
-        (has(i.name())
-            || i.owner()
-                .is_some_and(|o| has(&o.username) || has(&o.display_name)))
-            && after.is_none_or(|after| cursor(i) > *after)
-    });
-    items.sort_by_cached_key(|i| cursor(i));
-    items.truncate(limit as usize + 1);
-    items
+    let ids = page(conn, people, Listed::SharedWith(user, with), search).await?;
+    let rows = rows(conn, Some(user), &ids).await?;
+    Ok(rows.into_iter().map(|r| r.open(people.key)).collect())
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -393,4 +465,23 @@ pub async fn share(
         super::admin::end_access(w.conn, id, Some(person)).await?;
     }
     w.tell(person, id).await
+}
+
+/// Only its owner sees who a space is shared with, also while spaces are
+/// switched off and the owner can only read it.
+pub async fn ensure_owner(conn: &mut PgConnection, user: Uuid, id: Uuid) -> ApiResult<()> {
+    let owns: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND owner_id = $2)",
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await?;
+    if owns {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "only its owner sees who a personal space is shared with".into(),
+        ))
+    }
 }

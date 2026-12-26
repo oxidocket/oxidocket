@@ -16,6 +16,23 @@ ALTER TABLE projects
         CHECK (key ~ CASE kind WHEN 'team' THEN '^[A-Z][A-Z0-9]{1,9}$' ELSE '^~[0-9a-f]{32}$' END);
 CREATE UNIQUE INDEX projects_space_owner_key ON projects (owner_id);
 CREATE INDEX projects_open_spaces_idx ON projects (id) WHERE kind = 'personal' AND visibility = 'internal';
+CREATE INDEX projects_spaces_idx ON projects (id) WHERE kind = 'personal';
+
+-- Since when an account is deactivated without a break: a space can be given
+-- away only some days after its owner left. Kept here, however the account is
+-- changed, so that a moment of being active starts the time again.
+ALTER TABLE users ADD COLUMN deactivated_at timestamptz;
+CREATE FUNCTION users_deactivated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.deactivated_at := CASE
+        WHEN NEW.is_active THEN NULL
+        WHEN TG_OP = 'UPDATE' AND NOT OLD.is_active THEN OLD.deactivated_at
+        ELSE now() END;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER users_deactivated_at BEFORE INSERT OR UPDATE OF is_active ON users
+    FOR EACH ROW EXECUTE FUNCTION users_deactivated_at();
 
 -- 2. Administrator access ---------------------------------------------------
 -- An administrator opened a space that is not shared with them: for an hour,
@@ -23,7 +40,8 @@ CREATE INDEX projects_open_spaces_idx ON projects (id) WHERE kind = 'personal' A
 CREATE TABLE space_access (
     id          uuid PRIMARY KEY,
     project_id  uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-    user_id     uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    -- NULL once their account is deleted: the owner keeps the notice.
+    user_id     uuid REFERENCES users (id) ON DELETE SET NULL,
     -- Why, in the administrator's words (tokenized).
     reason      text NOT NULL,
     created_at  timestamptz NOT NULL DEFAULT now(),
@@ -42,18 +60,14 @@ CREATE FUNCTION personal_spaces_on() RETURNS boolean LANGUAGE sql STABLE AS $$
                         WHERE settings -> 'personal_spaces_enabled' = 'false'::jsonb)
 $$;
 
--- 'admin' | 'member' | 'viewer' | NULL (cannot see). In a team project: system
--- administrators are admins, and internal projects grant 'viewer' to every
--- active user. In a personal space the first that applies: its owner; nobody
--- else while spaces are switched off; an administrator with access for now;
--- whom it is shared with. Without an active owner it can only be read.
-CREATE OR REPLACE FUNCTION project_role_of(p_user uuid, p_project uuid) RETURNS text
-LANGUAGE sql STABLE AS $$
+-- The role of an active user in a personal space. The first that applies: its
+-- owner; nobody else while spaces are switched off; an administrator with access
+-- for now; whom it is shared with. Without an active owner it can only be read.
+CREATE FUNCTION space_role_of(p_user uuid, p_space uuid) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    role text;
+BEGIN
     SELECT CASE
-           WHEN p.kind = 'team' THEN
-                CASE WHEN u.is_admin THEN 'admin'
-                     ELSE COALESCE(m.role, CASE WHEN p.visibility = 'internal' THEN 'viewer' END)
-                END
            WHEN p.owner_id = u.id THEN
                 CASE WHEN personal_spaces_on() THEN 'admin' ELSE 'viewer' END
            WHEN NOT personal_spaces_on() THEN NULL
@@ -64,10 +78,37 @@ LANGUAGE sql STABLE AS $$
                 AND EXISTS (SELECT 1 FROM users o WHERE o.id = p.owner_id AND o.is_active) THEN m.role
            WHEN m.role IS NOT NULL OR p.visibility = 'internal' THEN 'viewer'
            END
+      INTO role
       FROM projects p
       JOIN users u ON u.id = p_user AND u.is_active
  LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = p_user
-     WHERE p.id = p_project
+     WHERE p.id = p_space AND p.kind = 'personal';
+    RETURN role;
+END
+$$;
+
+-- 'admin' | 'member' | 'viewer' | NULL (cannot see). In a team project: system
+-- administrators are admins, and internal projects grant 'viewer' to every
+-- active user. The rule for spaces is in a function of its own, because lists
+-- and searches call this one for every project: whatever is in its body costs
+-- time for team projects as well. In PL/pgSQL, which keeps the plan: one in SQL
+-- is planned again by each call from another function, such as ticket_role_of.
+CREATE OR REPLACE FUNCTION project_role_of(p_user uuid, p_project uuid) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    role text;
+BEGIN
+    SELECT CASE
+           WHEN p.kind = 'personal' THEN space_role_of(p_user, p_project)
+           WHEN u.is_admin THEN 'admin'
+           ELSE COALESCE(m.role, CASE WHEN p.visibility = 'internal' THEN 'viewer' END)
+           END
+      INTO role
+      FROM projects p
+      JOIN users u ON u.id = p_user AND u.is_active
+ LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = p_user
+     WHERE p.id = p_project;
+    RETURN role;
+END
 $$;
 
 -- The spaces a person can open, their own included, found without asking for
@@ -202,12 +243,23 @@ CREATE TRIGGER projects_release_name BEFORE DELETE ON projects
     FOR EACH ROW WHEN (OLD.kind = 'personal') EXECUTE FUNCTION projects_release_name();
 
 -- 5. Notifications ----------------------------------------------------------
--- About an issue, or about an administrator who opened the reader's space.
+-- About an issue; or about what administrators did to a personal space, for
+-- the person who owned it then: one opened it (with the access), or gave it to
+-- someone else.
 ALTER TABLE notifications DROP CONSTRAINT notifications_reasons_check;
 ALTER TABLE notifications
     ALTER COLUMN issue_id DROP NOT NULL,
     ADD COLUMN space_access_id uuid UNIQUE REFERENCES space_access (id) ON DELETE CASCADE,
-    ADD CONSTRAINT notifications_about_one_thing CHECK (num_nonnulls(issue_id, space_access_id) = 1),
+    ADD CONSTRAINT notifications_about_one_thing CHECK (
+        CASE WHEN 'space_opened' = ANY (reasons) THEN space_access_id IS NOT NULL AND issue_id IS NULL
+             WHEN 'space_reassigned' = ANY (reasons) THEN num_nonnulls(issue_id, space_access_id) = 0
+             ELSE issue_id IS NOT NULL AND space_access_id IS NULL END),
     ADD CONSTRAINT notifications_reasons_check
-        CHECK (reasons <@ ARRAY['mentioned', 'assigned', 'commented', 'updated', 'resolved', 'space_opened']::text[]
+        CHECK (reasons <@ ARRAY['mentioned', 'assigned', 'commented', 'updated', 'resolved',
+                                'space_opened', 'space_reassigned']::text[]
                AND cardinality(reasons) > 0);
+
+-- 6. Audit log --------------------------------------------------------------
+-- Whose space an entry is about, at that time. No foreign key: the log keeps
+-- the id of an account that is deleted later.
+ALTER TABLE audit_log ADD COLUMN space_owner_id uuid;

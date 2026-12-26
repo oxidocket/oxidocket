@@ -167,7 +167,7 @@ struct MentionQuery {
 }
 
 /// People who can be `@mentioned` in a project or a personal space: those who
-/// can see it.
+/// can see it. In a private space of someone else, only its owner and you.
 #[utoipa::path(
     get, path = "/projects/{key}/mentionable", tag = "notifications", operation_id = "listMentionable",
     params(("key" = String, Path, description = "Project key or id"), MentionQuery),
@@ -192,8 +192,15 @@ async fn mentionable(
         .as_ref()
         .map_or(limit, |u| u32::try_from(u.len()).unwrap_or(limit).max(1));
     Ok(Json(
-        notifications::mentionable(&state, p.id, q.q.as_deref(), usernames.as_deref(), limit)
-            .await?,
+        notifications::mentionable(
+            &state,
+            user.id,
+            p.id,
+            q.q.as_deref(),
+            usernames.as_deref(),
+            limit,
+        )
+        .await?,
     ))
 }
 

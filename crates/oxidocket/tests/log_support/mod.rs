@@ -33,6 +33,11 @@ impl Logs {
                 .finish(),
         )
     }
+    /// How many SQL statements were run: a request that does more for what is
+    /// hidden than for what is missing tells them apart by its time.
+    pub fn statements(&self) -> usize {
+        self.text().matches("sqlx::query:").count()
+    }
     pub fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     Writer, ensure_on, names,
-    store::{self, Named, Row, Space, not_found, select},
+    store::{self, Listed, Row, Search, Space, not_found, select},
 };
 use crate::{
     audit::{self, Actor},
@@ -22,7 +22,7 @@ use crate::{
     notifications,
     pi::{self, Owner},
     user_ref_columns,
-    users::{self, UserRef},
+    users::{self, UserRef, directory::People},
     work::{self, FieldErrors},
 };
 
@@ -37,8 +37,12 @@ pub struct AdminSpace {
     pub name: String,
     /// `null` once the account is deleted.
     pub owner: Option<UserRef>,
-    /// While false, the space can be given to someone else.
     pub owner_is_active: bool,
+    /// Since when without a break.
+    pub owner_deactivated_at: Option<DateTime<Utc>>,
+    /// The owner left: is deleted, or has been deactivated for 7 days. The space
+    /// can be given to someone else.
+    pub can_reassign: bool,
     /// The caller's role, `null` if they cannot open it.
     pub my_role: Option<ProjectRole>,
     /// The caller can read it until then.
@@ -48,13 +52,16 @@ pub struct AdminSpace {
 
 impl AdminSpace {
     fn of(row: Row, key: &SecretKey) -> Self {
-        let owner_is_active = row.owner_is_active;
+        let (owner_is_active, can_reassign) = (row.owner_is_active, row.can_reassign);
+        let owner_deactivated_at = row.owner_deactivated_at;
         let s = row.open(key);
         Self {
             id: s.id,
             name: s.name,
             owner: s.owner,
             owner_is_active,
+            owner_deactivated_at,
+            can_reassign,
             my_role: s.my_role,
             access_expires_at: s.access_expires_at,
             created_at: s.created_at,
@@ -62,29 +69,20 @@ impl AdminSpace {
     }
 }
 
-impl Named for AdminSpace {
-    fn id(&self) -> Uuid {
-        self.id
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn owner(&self) -> Option<&UserRef> {
-        self.owner.as_ref()
-    }
-}
-
-/// Every space, for `viewer` (`None`: the master key).
+/// Every space, for `viewer` (`None`: the master key), newest first, at most
+/// `limit + 1`.
 pub async fn list(
     conn: &mut PgConnection,
-    key: &SecretKey,
+    people: People<'_>,
     viewer: Option<Uuid>,
+    search: Search<'_>,
 ) -> ApiResult<Vec<AdminSpace>> {
-    let rows: Vec<Row> = sqlx::query_as(select!("true"))
-        .bind(viewer)
-        .fetch_all(&mut *conn)
-        .await?;
-    Ok(rows.into_iter().map(|r| AdminSpace::of(r, key)).collect())
+    let ids = store::page(conn, people, Listed::All, search).await?;
+    let rows = store::rows(conn, viewer, &ids).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| AdminSpace::of(r, people.key))
+        .collect())
 }
 
 async fn get(
@@ -182,8 +180,9 @@ pub struct NewOwner {
     pub user_id: Uuid,
 }
 
-/// Give a space whose owner is deactivated or deleted to someone else. It stays
-/// shared as it was.
+/// Give the space of someone who left to someone else. It stays shared as it
+/// was. The former owner is told, and keeps the notices about who opened it:
+/// they are there if that person ever comes back.
 pub async fn reassign(
     w: &mut Writer<'_>,
     actor: Actor,
@@ -203,10 +202,10 @@ pub async fn reassign(
         .await?;
     work::lock_project(w.conn, id).await?;
     let now = get(w.conn, w.secret, viewer, id).await?;
-    if now.owner_is_active || now.owner.map(|o| o.id) != old_owner {
+    if !now.can_reassign || now.owner.map(|o| o.id) != old_owner {
         return Err(ApiError::ConflictOf(
-            "owner_active",
-            "this space has an active owner; only a space whose owner is deactivated or deleted can be given away".into(),
+            "owner_recently_active",
+            "only the space of someone who left can be given away: whose account is deleted, or has been deactivated for 7 days without a break".into(),
         ));
     }
     if !work::is_active_user(w.conn, new_owner).await? {
@@ -220,6 +219,9 @@ pub async fn reassign(
     if has_one {
         return Err(ApiError::invalid("user_id", "already has a personal space"));
     }
+    // Before the change: the log keeps whose space it was.
+    let data = json!({ "from": old_owner, "user_id": new_owner });
+    w.audit(actor, "space.reassign", id, data).await?;
     sqlx::query("UPDATE projects SET owner_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(new_owner)
@@ -234,8 +236,9 @@ pub async fn reassign(
     if named_after_a_person(w.conn, id).await? {
         rename_after(w, id, new_owner).await?;
     }
-    let data = json!({ "from": old_owner, "user_id": new_owner });
-    w.audit(actor, "space.reassign", id, data).await?;
+    if let Some(old_owner) = old_owner {
+        notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
+    }
     w.announce(id, &["owner"]).await?;
     w.tell(new_owner, id).await?;
     get(w.conn, w.secret, viewer, id).await

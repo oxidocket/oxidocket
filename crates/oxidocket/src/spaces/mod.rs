@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub use names::{id_by_name, open_name};
+pub use names::open_name;
 
 use crate::{
     audit,
