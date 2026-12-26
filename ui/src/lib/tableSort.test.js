@@ -40,7 +40,9 @@ const ORDERS = {
     ['1998', '2005', '2026'],
     ['99 €', '350 €', '1.234 €', '2.500 €', '12.000 €'],
     ['EUR 99', 'EUR 1.234', 'EUR 12.000'],
-    ['7', '99', '350', '1.234', '12.000'],
+    ['1.234', '7', '12.000', '99'],
+    ['1.250 kg', '2.500 kg', '3 kg'],
+    ['1.234 s', '2 s', '12.105 s'],
     ['0.750', '1.234', '99', '350'],
     ['1.234', '2.5', '99'],
     ['1.234', '99', '5000'],
@@ -119,7 +121,8 @@ describe('mixed columns', () => {
     expect(kindOf(['TBD', 'tba', '7'])).toBe('number');
   });
   it('knows the end of each month, and which way a time zone goes', () => {
-    expect(sortOrder(['2026-02-31', '2026-03-01'], { dir: 'asc', type: 'date' })).toEqual([1, 0]);
+    // A `Date` takes it for 3 March.
+    expect(sortOrder(['2026-02-31', '2026-03-05'], { dir: 'asc', type: 'date' })).toEqual([1, 0]);
     expect(sorted(['2026-03-01T10:00:00-02:00', '2026-03-01T11:00:00Z'])).toEqual(['2026-03-01T11:00:00Z', '2026-03-01T10:00:00-02:00']);
   });
   it('takes an impossible day for no date', () => {
@@ -146,15 +149,16 @@ describe('a comparison', () => {
 
 describe('the language of the reader', () => {
   const words = ['Zebra', 'Örn', 'Ärlig', 'Bo'];
-  it('has no part in the author’s order', () => {
-    expect(sorted(words)).toEqual(['Ärlig', 'Bo', 'Örn', 'Zebra']);
-  });
-  it('decides the order that readers ask for', () => {
+  it('has no part in the author’s order', async () => {
+    // As on a machine whose language is Swedish.
     const { Collator } = Intl;
     vi.stubGlobal('Intl', { ...Intl, Collator: function (language, options) { return new Collator(language ?? 'sv', options); } });
+    vi.resetModules();
     try {
-      expect(sortOrder(words, { dir: 'asc', type: 'text', own: true }).map((i) => words[i])).toEqual(['Bo', 'Zebra', 'Ärlig', 'Örn']);
-      expect(sorted(words)).toEqual(['Ärlig', 'Bo', 'Örn', 'Zebra']);
+      const { sortOrder: order } = await import('./tableSort.js');
+      const by = { dir: 'asc', type: 'text' };
+      expect(order(words, by).map((i) => words[i])).toEqual(['Ärlig', 'Bo', 'Örn', 'Zebra']);
+      expect(order(words, { ...by, own: true }).map((i) => words[i])).toEqual(['Bo', 'Zebra', 'Ärlig', 'Örn']);
     } finally {
       vi.unstubAllGlobals();
     }

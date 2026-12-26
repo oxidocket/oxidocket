@@ -88,13 +88,11 @@ function votesFor(numbers) {
 /**
  * Whether the points in `1.234` and `12.000` divide thousands, where nothing
  * decides by itself. They do in amounts of money, which have two decimals or
- * none (but for a few currencies), and beside whole numbers that are all below 1,000 (`99`, `350`): with
- * decimals, those would be written `99.000`.
+ * none (but for a few currencies). Anything else can be a measurement.
  */
 function pointsGroup(numbers) {
   if (!numbers.some(({ digits }) => digits.includes('.')) || numbers.some(({ digits, mills }) => mills || /[^\d.]/.test(digits))) return false;
-  const whole = numbers.filter(({ digits }) => !digits.includes('.'));
-  return numbers.some(({ money }) => money) || (whole.length > 0 && whole.every(({ digits }) => digits.length <= 3));
+  return numbers.some(({ money }) => money);
 }
 
 /**

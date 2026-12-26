@@ -45,6 +45,7 @@ describe('renderMarkdown', () => {
     const f = dom(':::table{sort=1}\n| a-b | c |\n|---|---|\n| 2026-01-31 | x y |\n| OXI-12 | a-b c |\n:::');
     expect([...f.querySelectorAll('.md-word')].map((el) => el.textContent)).toEqual(['2026-01-31', 'OXI-12']);
     expect(f.querySelector('th').outerHTML).toBe('<th aria-sort="ascending" class="md-by-text">a-b</th>');
+    for (const type of ['number', 'date']) expect(dom(`:::table{sort=1 type=${type}}\n| a |\n|---|\n| 1 |\n:::`).querySelector('th').className).toBe(`md-by-${type}`);
   });
 
   it('returns an empty string for empty input', () => {
@@ -310,6 +311,15 @@ describe('addresses that say one thing and go elsewhere', () => {
 
   it.each(['https://x.io/?a=1&copy=2&lang=3', 'https://x.io/?a&notit;', 'https://x.io/?a&foo;b', 'https://x.io/?a&;b'])('leaves what is no character reference: %s', (url) => {
     expect(dom(`[t](${url})`).querySelector('a').getAttribute('href')).toBe(url);
+  });
+
+  it.each(['&#x202e;', '&#x2066;', '\u202e', '&#9;&#x202c;'])('judges an address without what is taken out of it: %s', (hidden) => {
+    for (const address of [`/${hidden}/evil.test/2.png`, `${hidden}//evil.test/2.png`, `/${hidden}\\\\evil.test/2.png`, `java${hidden}script:alert(1)`]) {
+      for (const md of [`![x](${address}) [x](${address})`, `![x][r] [x][r]\n\n[r]: ${address}`, `:::figure\n![x](${address})\n:::`]) {
+        for (const render of [dom, remote]) expect([...render(md).querySelectorAll('[src], [href]')].map((el) => el.outerHTML)).toEqual([]);
+      }
+    }
+    expect(dom(`[x](/pro${hidden}jects)`).querySelector('a').getAttribute('href')).toBe('/projects');
   });
 
   it('writes the address the browser will use', () => {

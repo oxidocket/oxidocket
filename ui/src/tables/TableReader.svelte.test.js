@@ -117,6 +117,17 @@ describe('filtering', () => {
     expect(document.activeElement).toBe(all('.md-filter')[0]);
   });
 
+  it('keeps the width of the columns while rows are hidden', async () => {
+    await show(table(ROWS));
+    const [head] = all('th');
+    vi.spyOn(head, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 123, 20));
+    openFilter(0);
+    pick('Desk');
+    expect(head.style.width).toBe('123px');
+    click(document.querySelector('.md-all'));
+    expect(head.style.width).toBe('');
+  });
+
   it('takes filtered rows out of the document, and goes together with an order', async () => {
     await show(table(ROWS));
     openFilter(0);
@@ -186,9 +197,15 @@ describe('what a reader chose', () => {
     for (const key of Object.keys(stored)) stored[key] = { sort: { column: column_, dir: 'asc' }, filters: { [column_]: { text: 'x' } } };
     sessionStorage.setItem(kept, JSON.stringify(stored));
     await leave();
+    const warned = vi.spyOn(console, 'warn');
     await show(table(ROWS));
     expect(column(1)[0]).toBe('$1,200');
     expect(column(1)).toHaveLength(6);
+    // The controls are there, and work.
+    expect(warned).not.toHaveBeenCalled();
+    expect(document.querySelector('.md-rows').hidden).toBe(true);
+    sort(1);
+    expect(column(1)[0]).toBe('$35');
   });
 
   it('leaves the rest of the history entry alone, and none of its words in it', async () => {
