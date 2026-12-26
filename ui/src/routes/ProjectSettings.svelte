@@ -12,6 +12,7 @@
   import Skeleton from '../components/Skeleton.svelte';
   import Textarea from '../components/Textarea.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import Files from '../issues/settings/Files.svelte';
   import Members from '../issues/settings/Members.svelte';
   import PausedNote from '../components/PausedNote.svelte';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -37,6 +38,7 @@
   const TABS = [
     { id: 'general', label: 'Details', icon: 'projects' },
     { id: 'members', label: 'Members', icon: 'users' },
+    { id: 'files', label: 'Files', icon: 'paperclip' },
     { id: 'statuses', label: 'Statuses', icon: 'layers', tickets: true },
     { id: 'workflow', label: 'Workflow', icon: 'arrow-right', tickets: true },
     { id: 'types', label: 'Issue types', icon: 'ticket', tickets: true },
@@ -268,6 +270,8 @@
           </section>
         {:else if tab === 'members'}
           <Members {meta} />
+        {:else if tab === 'files'}
+          <Files {meta} />
         {:else if !meta.ticketsOn}
           <div class="panel"><TicketsOff projectKey={meta.key} name={meta.project.name} isAdmin level={2} /></div>
         {:else if tab === 'statuses'}
