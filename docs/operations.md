@@ -901,8 +901,8 @@ While a switch is off, previews that exist are not shown either. The health
 check `converter` says whether the converter answers, and warns while
 `unsafe_previews_enabled` is on.
 
-**What the converter gets.** LibreOffice decides by the content how to read a file, whatever its name. So
-OxiDocket does not search for dangerous files. It makes a new Word, PowerPoint
+**What the converter gets.** LibreOffice decides by the content how to read a
+file, whatever its name. So OxiDocket does not search for dangerous files. It makes a new Word, PowerPoint
 or OpenDocument file from the parts that it knows, with the switch on or off:
 
 - **Kept:** text, styles, tables, headers, notes, slides with their masters,
@@ -923,7 +923,18 @@ or OpenDocument file from the parts that it knows, with the switch on or off:
   converter has no way out.
 
 A document whose main part is not what it should be, that has a DTD or another
-encoding than UTF-8, or that unpacks to more than 256 MiB is not sent.
+encoding than UTF-8, or that names the same attribute twice is not sent. Nor is
+one that is too much work: what is read of it and what is written may be 256 MiB
+unpacked, together.
+
+If something is missing that readers would have seen, such as a chart without a
+stored picture, a form field or a control, the preview says so (`incomplete` in
+the API). It does not say so for fonts, sound, links and comments.
+
+EMF, WMF and SVM pictures are drawings that LibreOffice has to run, and its
+readers for them have had holes before. They are kept, because many documents
+show equations, embedded tables and charts only in this way: 51 of the 796
+documents that we tested with have one.
 
 **What happens.** The first person who looks at a file starts its conversion;
 an upload does not. Files wait in a queue, and people take turns, so many files
@@ -938,11 +949,12 @@ deleted, and made again when somebody asks.
 | File | 25 MiB |
 | Result | 32 MiB, and the first 200 pages. The page says if there are more. |
 | Time | 20 s to make the new file, and 60 s in the converter |
-| At once | `OXIDOCKET_CONVERTER_PARALLEL` for all servers together, and 2 for each server, because it holds each document in memory. With more than 2, run more servers. |
+| At once | `OXIDOCKET_CONVERTER_PARALLEL` for all servers together, and 2 for each server, because it holds the file, the new file and the PDF in memory. With more than 2, run more servers. |
 | Memory | 1280 MiB for the container: 700 MB for LibreOffice and 512 MiB for its files |
 
 A document that is damaged, protected by a password, too slow or too large fails
-once and for all. If the converter breaks, OxiDocket tries 3 times. If it does
+once and for all. If the converter breaks, OxiDocket tries 3 times. If the server
+itself stops while it has a document, it tries once more. If the converter does
 not answer, the next person who looks a minute later starts it again.
 
 **What it takes.** Measured with the image and limits of the Compose file on 2

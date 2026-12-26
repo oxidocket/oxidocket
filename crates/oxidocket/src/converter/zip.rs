@@ -478,6 +478,16 @@ mod tests {
             Writer::new(10_000, &budget).add("a", &random),
             Err(Refused::TooMuch)
         );
+        // It stops at the limit, not at the end of the member.
+        let mut pieces = 0;
+        let endless = Writer::new(10_000, &budget).member("a", |out| {
+            while pieces < 100 {
+                pieces += 1;
+                out.write(random.as_bytes())?;
+            }
+            Ok(())
+        });
+        assert_eq!((endless, pieces < 5), (Err(Refused::TooMuch), true));
     }
 
     /// What is written counts as much as what is read.

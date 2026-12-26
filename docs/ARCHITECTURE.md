@@ -316,8 +316,16 @@ office documents are converted if there is a converter
 - All other formats cannot be treated so. They are sent as they are, and only if
   `unsafe_previews_enabled` is on. The detected type decides that
   (`converter::safety`), before anything is read.
-- The work is bounded by members, bytes, depth and time (`zip::Budget`) and runs
-  on a blocking thread.
+- This runs in the server itself. So no part or picture is ever held in
+  memory: it goes from the unpacker through the parser into the packer.
+  `zip::Budget` counts what is read, what is written and what has to be kept
+  (`keep`), and the time. Whatever collects something for each element,
+  relation or member must ask it. `tests/converter_memory.rs` measures the peak.
+  The work runs on a blocking thread.
+- A name is looked up once by its namespace. After that only our own prefix is
+  used, also for writing, so a document cannot say one thing to us and another
+  to LibreOffice. `Rules::address` checks each attribute that names something
+  again, as it is written.
 - The rows of `attachment_previews` are the queue, by content: a file and its
   copies are converted once. `claim` gives out as many as the converter can do,
   for all pods, and takes the person whose last conversion is longest ago first.
