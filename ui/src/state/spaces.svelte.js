@@ -5,7 +5,7 @@
 // of a project (pages/home.svelte.js).
 import { untrack } from 'svelte';
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { makeShared } from '../lib/shared.svelte.js';
 import { writesPaused } from './instance.svelte.js';
 import { live } from './live.svelte.js';
@@ -36,17 +36,15 @@ export function loadSpaces({ force = false } = {}) {
   if (spaces.status === 'ready' && !force) return Promise.resolve();
   if (spaces.status !== 'ready') spaces.status = 'loading';
   again = false;
-  const still = samePerson();
   inflight = api
     .list('/spaces?shared_with=me&own=true&limit=100')
     .then((items) => {
-      if (still()) Object.assign(spaces, { items, status: 'ready' });
+      Object.assign(spaces, { items, status: 'ready' });
     })
     .catch(() => {
-      if (still() && spaces.status !== 'ready') spaces.status = 'error';
+      if (spaces.status !== 'ready') spaces.status = 'error';
     })
     .finally(() => {
-      if (!still()) return;
       inflight = null;
       if (again) loadSpaces({ force: true });
     });

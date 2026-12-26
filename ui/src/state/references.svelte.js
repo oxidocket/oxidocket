@@ -6,7 +6,7 @@
 // they look the same here: nothing is known about them.
 import { untrack } from 'svelte';
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { issueStore } from './issues.svelte.js';
 
 /** @typedef {{ issues: Set<string>, pages: Set<string> }} Refs issue keys and short ids of pages */
@@ -52,12 +52,10 @@ async function flush() {
   names.forEach((name) => asking.add(name));
   const wanted = (kind) => names.filter((n) => n.startsWith(`${kind} `)).map((n) => n.slice(kind.length + 1));
   const [issues, pages] = KINDS.map(wanted);
-  const still = samePerson();
   for (let i = 0; i < Math.max(issues.length, pages.length); i += MOST) {
     const part = { issues: issues.slice(i, i + MOST), pages: pages.slice(i, i + MOST) };
     const query = new URLSearchParams(KINDS.filter((k) => part[k].length).map((k) => [k, part[k].join(',')]));
     const found = await api.get(`/references?${query}`).catch(() => null);
-    if (!still()) return;
     const at = Date.now();
     const byName = new Map([...(found?.issues ?? []).map((x) => [nameOf('issues', x.key), x]), ...(found?.pages ?? []).map((x) => [nameOf('pages', x.short_id), x])]);
     for (const name of KINDS.flatMap((k) => part[k].map((id) => nameOf(k, id)))) {

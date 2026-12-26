@@ -8,7 +8,8 @@ import { flushSync, mount, unmount } from 'svelte';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), list: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }));
 const listeners = new Set();
-vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
+const subscribed = [];
+vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (topics, fn) => (subscribed.push(topics), listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
 
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
@@ -60,13 +61,15 @@ it('is the outline of a project, with whose space it is above', async () => {
   await shows('My space');
   await shows('Only you can read this');
   await shows('Write your first page');
-  // Asks once, and once more for each change.
+  // Asks once, and once more for each change, on the same subscription.
+  const before = subscribed.length;
   for (const times of [1, 2, 3]) {
     for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
     flushSync();
     expect(api.get.mock.calls.filter(([p]) => p === '/spaces/ada')).toHaveLength(times);
     for (const tell of [...listeners]) tell({ kind: 'space.updated', data: { space_id: 's1' } });
   }
+  expect(subscribed.length).toBe(before);
   expect(crumbsFor(nav, shellPage).map((c) => c.label)).toEqual(['Spaces', 'My space']);
 });
 
@@ -131,11 +134,16 @@ it('asks now and then, not all the time, when it should be over but is not', asy
 it('counts the hour by the clock of the server', async () => {
   const server = Date.now() - 45 * 60_000;
   noteServerTime(new Date(server).toUTCString(), Date.now());
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   try {
     Object.assign(space, { owner: grace, name: 'grace', my_role: 'viewer', access_expires_at: new Date(server + 30 * 60_000 + 5000).toISOString() });
     open('grace');
     await shows('30 minutes left');
+    // And goes on counting by it.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(text()).toContain('25 minutes left');
   } finally {
+    vi.useRealTimers();
     noteServerTime(new Date().toUTCString(), Date.now());
   }
 });

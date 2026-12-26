@@ -5,7 +5,7 @@
 // mention of anyone else stays plain text and reveals nothing. Lookups are
 // batched per project and cached for the session.
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 
 /** `${project}\n${username}` -> user, or null when not mentionable there. */
 const known = $state({});
@@ -37,7 +37,6 @@ async function flush() {
   timer = null;
   const batches = [...queued];
   queued.clear();
-  const still = samePerson();
   await Promise.all(
     batches.map(async ([project, set]) => {
       const names = [...set];
@@ -45,7 +44,6 @@ async function flush() {
         const chunk = names.slice(i, i + 100);
         try {
           const users = await api.get(`/projects/${encodeURIComponent(project)}/mentionable?usernames=${encodeURIComponent(chunk.join(','))}`);
-          if (!still()) return;
           const found = new Map(users.map((u) => [u.username.toLowerCase(), u]));
           for (const name of chunk) known[keyOf(project, name)] = found.get(name) ?? null;
         } catch {
@@ -66,9 +64,7 @@ export function mentionResolver(project) {
 export async function suggestMentions(project, query, { signal } = {}) {
   const q = new URLSearchParams({ limit: '8' });
   if (query) q.set('q', query);
-  const still = samePerson();
   const users = await api.get(`/projects/${encodeURIComponent(project)}/mentionable?${q}`, { signal });
-  if (!still()) return [];
   // Remember them: they can be mentioned here.
   for (const u of users) known[keyOf(project, u.username.toLowerCase())] = u;
   return users;

@@ -524,6 +524,12 @@ place. On read, each reference is replaced by its address.
   name is not available, unless the server said so.
 - State that outlives a screen must not show to the next person who signs on in the tab:
   empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
+- A request belongs to the person who sent it. Once they have signed out, its promise
+  never settles, so nothing after the `await` runs for the next person, not even a
+  `finally` (`sender` in `lib/api.js`). So no caller has to check, but whatever outlives a
+  screen and notes that a request is on its way must also forget that note. Send every
+  request through `lib/api.js`, uploads too, and mark what is the same for everyone
+  `anyone: true`.
 - Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
 - The router returns to the reading position on Back, on every screen
   (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`

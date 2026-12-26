@@ -5,7 +5,7 @@
 // "search all issues". The palette calls `opened()` when it opens,
 // `request(query)` as you type and renders `sections(query)`.
 import { api } from '../lib/api.js';
-import { onForget, samePerson } from '../lib/forget.js';
+import { onForget } from '../lib/forget.js';
 import { quickSections } from '../lib/oql/quick.js';
 import { searchHref } from '../lib/oql/url.js';
 import { samePath } from '../lib/pages/paths.js';
@@ -62,11 +62,9 @@ const isHere = ({ issue, page }) => samePath(location.pathname, page ? page.path
 
 export const paletteSearch = {
   opened() {
-    const still = samePerson();
-    const keep = (name) => (items) => still() && (state[name] = items);
-    api.get('/filters?scope=starred&limit=20').then((page) => keep('starred')(page.items ?? []), () => {});
+    api.get('/filters?scope=starred&limit=20').then((page) => (state.starred = page.items ?? []), () => {});
     // One more, as one of them may be here.
-    loadViewed(VIEWED + 1).then(keep('viewed'), () => {});
+    loadViewed(VIEWED + 1).then((items) => (state.viewed = items), () => {});
   },
 
   /** Ask for quick results for `query`, a moment after the last key. */

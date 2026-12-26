@@ -167,9 +167,11 @@ export function createIssueStore({ api, now = () => Date.now() }) {
       for (const { server } of entries.values()) for (const l of server.labels ?? []) counts.set(l, (counts.get(l) ?? 0) + 1);
       return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([l]) => l);
     },
+    /** Forget all, also that something is still on its way (its answer does not come: lib/api.js). */
     clear() {
       entries.clear();
       keys.clear();
+      fetches.clear();
     },
   };
 }

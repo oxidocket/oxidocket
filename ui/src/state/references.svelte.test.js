@@ -106,18 +106,15 @@ it('shows your own changes at once', async () => {
   expect(issueRef('A-1')).toMatchObject({ summary: 'Mine', status: { name: 'Done' } });
   expect(asked()).toHaveLength(1);
 });
-it('keeps nothing for the next person, not even an answer on its way', async () => {
+it('keeps nothing for the next person, and asks for what the last one still waited for', async () => {
   show(refs(['A-1']));
   await pass();
-  const late = Promise.withResolvers();
-  api.get.mockReturnValueOnce(late.promise);
+  // Nobody hears of an answer after signing out (lib/api.js).
+  api.get.mockReturnValueOnce(new Promise(() => {}));
   show(refs(['A-9']));
   await pass();
   forgetPerson();
   expect(issueRef('A-1')).toBeNull();
-  late.resolve({ issues: [{ key: 'A-9', summary: 'Secret', status: status('Open') }], pages: [] });
-  await pass();
-  expect(issueRef('A-9')).toBeNull();
   show(refs(['A-9']));
   await pass();
   expect(asked().at(-1)).toBe('/references?issues=A-9');

@@ -42,4 +42,5 @@ export async function sendNew(draft, what, request, otherwise) {
   }
 }
 
+/** Forget all: nobody, or another person, is signed in. */
 export const resetOutbox = onForget(() => (out = {}));

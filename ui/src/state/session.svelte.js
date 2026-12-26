@@ -117,14 +117,23 @@ export async function logout() {
     await api.post('/auth/logout', undefined, { auth: false });
   } finally {
     forgetExports(localStore(), session.user?.id);
-    session.status = 'anon';
-    session.user = null;
-    session.prefs = {};
-    setDraftOwner(null);
-    setDisplayedUser(null);
-    forgetTitles();
+    leave();
     sync?.announce('signout');
   }
+}
+
+/** Nobody is signed on here now. */
+function leave() {
+  session.status = 'anon';
+  session.user = null;
+  session.prefs = {};
+  // Someone else may sign in next in this tab: drafts go.
+  setDraftOwner(null);
+  setDisplayedUser(null);
+  forgetTitles();
+  // What was on its way for them gets no answer (`sender` in lib/api.js).
+  sessionLoad = saving = verifying = null;
+  dirty = false;
 }
 
 // PUT replaces the whole object, so saves are serialised: one request in
@@ -178,14 +187,8 @@ onUnauthorized(() => {
 
 /** Leave the expired session for the sign-on page (another account or SSO). */
 export function endSession() {
-  session.status = 'anon';
-  session.user = null;
-  session.prefs = {};
+  leave();
   session.expired = true;
-  // Someone else may sign in next in this tab: drafts go.
-  setDraftOwner(null);
-  setDisplayedUser(null);
-  forgetTitles();
 }
 
 /**

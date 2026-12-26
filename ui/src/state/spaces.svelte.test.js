@@ -32,14 +32,14 @@ it('tells your own space from those shared with you', async () => {
   expect([spaceTitle(mySpace()), spaceTitle(bobs)]).toEqual(['My space', 'bob’s space']);
 });
 
-it('does not show the next person what the last one had', async () => {
-  let answer;
-  api.list.mockReturnValue(new Promise((r) => (answer = r)));
-  const loading = loadSpaces();
+it('asks anew for the next person, also when the last one left before the answer', async () => {
+  // It never comes: lib/api.js.
+  api.list.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce([space({ id: 's2', name: 'bob', owner: bob })]);
+  loadSpaces();
   forgetPerson();
-  answer([space()]);
-  await loading;
-  expect(spaces.items).toEqual([]);
+  expect(spaces.status).toBe('idle');
+  await loadSpaces();
+  expect(spaces.items.map((s) => s.id)).toEqual(['s2']);
 });
 
 it('asks who it is shared with only for the owner', async () => {

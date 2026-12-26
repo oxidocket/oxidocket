@@ -5,6 +5,7 @@
 // explain the failure in a toast.
 import { api } from '../lib/api.js';
 import { createIssueStore } from '../lib/issueStore.js';
+import { onForget } from '../lib/forget.js';
 import { createPrefetcher, issuePaths } from '../lib/prefetch.js';
 import { toast } from './toasts.svelte.js';
 import { isRetryable } from '../lib/connection.js';
@@ -14,6 +15,10 @@ export const issueStore = createIssueStore({ api });
 // An issue's sections (activity, links, watchers, sub-issues) start loading
 // with the issue itself instead of after it (lib/prefetch.js).
 const sections = createPrefetcher({ get: (path) => api.get(path) });
+onForget(() => {
+  issueStore.clear();
+  sections.clear();
+});
 export function prefetchSections(key) {
   for (const path of Object.values(issuePaths(key))) sections.prefetch(path);
 }
