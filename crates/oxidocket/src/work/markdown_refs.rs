@@ -204,26 +204,6 @@ mod tests {
         assert!(extra * 20 < documents.len(), "{extra} with something extra");
     }
 
-    #[test]
-    fn a_table_and_a_definition_do_not_hide_the_list_around_them() {
-        let link = "[a](/p/k7m2qx9a)";
-        for text in [
-            "| a | b |\n|---|---|\n2. x\n\n    ",
-            "| a | b |\n|---|---|\n| 1 | 2 |\n2. x\n\n    ",
-            "| a | b |\n|---|---|\n| 1 | 2 |\n-\n    ",
-            "- x\n[r]: /x\n\n    ",
-        ] {
-            assert_eq!(refs(&format!("{text}{link}")).pages.len(), 1, "{text:?}");
-        }
-        // Without a table, only `1.` starts a list in a paragraph.
-        assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
-    }
-
-    #[test]
-    fn a_link_can_go_nowhere() {
-        assert_eq!(refs("[a](<> \"OXI-1\")"), Refs::default());
-    }
-
     /// Only spaces and tabs can follow the end of a code block, and only they
     /// make a blank line. As the page shows it.
     #[test]
@@ -253,6 +233,26 @@ mod tests {
             let is_text = !blank && !c.contains('`');
             assert_eq!(found(after), usize::from(is_text), "{c:?}");
         }
+    }
+
+    #[test]
+    fn a_table_and_a_definition_do_not_hide_the_list_around_them() {
+        let link = "[a](/p/k7m2qx9a)";
+        for text in [
+            "| a | b |\n|---|---|\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n2. x\n\n    ",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n-\n    ",
+            "- x\n[r]: /x\n\n    ",
+        ] {
+            assert_eq!(refs(&format!("{text}{link}")).pages.len(), 1, "{text:?}");
+        }
+        // Without a table, only `1.` starts a list in a paragraph.
+        assert_eq!(refs(&format!("a\n2. x\n\n    {link}")), Refs::default());
+    }
+
+    #[test]
+    fn a_link_can_go_nowhere() {
+        assert_eq!(refs("[a](<> \"OXI-1\")"), Refs::default());
     }
 
     #[test]
