@@ -184,9 +184,19 @@ function keepSpace(nodes, i) {
 /** A line end, too, breaks the line. */
 const isBreak = (n) => n?.type === 'break' || (n?.type === 'text' && /^[ \t]*\n[ \t]*$/.test(n.value));
 
+/** One text for those side by side, such as what is left of a tag: an address goes on through all of them. */
+function joinTexts(nodes) {
+  const isPlain = (n) => n?.type === 'text' && !n.value.includes('\n');
+  return nodes.reduce((all, node) => {
+    if (isPlain(node) && isPlain(all.at(-1))) all.push({ ...node, value: all.pop().value + node.value });
+    else all.push(node);
+    return all;
+  }, []);
+}
+
 /** Take the line breaks at the edges of links and other marked text out of them: a link that ends in one swallows the next. */
 function freeBreaks(nodes) {
-  return nodes.flatMap((node) => {
+  return joinTexts(nodes).flatMap((node) => {
     if (!node.children) return [node];
     node.children = freeBreaks(node.children);
     const first = node.children.findIndex((n) => !isBreak(n));

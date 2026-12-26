@@ -299,6 +299,7 @@ describe('what is saved is what was shown', () => {
     ['an asterisk in an address in italic', [p(text('i www.x.org*t', 'emphasis'))], '*i www&#46;x.org\\*t*'],
     ['an open bracket in an address before a link', [p(text('www.x.org(O'), text('b', link('/b')))], '[www.x.org(O](http://www.x.org\\(O)[b](/b)'],
     ['a line of a heading like a layout block', [{ type: 'heading', attrs: { level: 1 }, content: [text('a'), { type: 'hardbreak' }, text(':::figure')] }], 'a\n\\:::figure\n========='],
+    ['an address before what is left of a tag', [p(text('x https://x.org/a'), text('/b>', 'raw_html'), text('```'))], 'x https://x.org/a/b>```'],
     ['no address after a letter', [p(text('xhttps://x.org[a](/b) &amp;'))], null],
     ['one after any other', [p(text('éhttps://x.org/~u/*x'))], 'éhttps://x.org/~u/*x'],
     ['a tag alone on the first line', [p(text('</b>', 'raw_html'), br, text('*x*'))], '\\</b>  \n\\*x\\*'],
