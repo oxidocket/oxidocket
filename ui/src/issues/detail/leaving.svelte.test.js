@@ -102,6 +102,13 @@ async function writeAll() {
   button('Edit description').click();
   await write('Description', ' my last words');
 }
+/** Going from one issue to another that was seen before leaves the editors in place. */
+async function bothSeen() {
+  props.issueKey = issue.key.replace(/1$/, '2');
+  await shows('Summary 2');
+  props.issueKey = issue.key;
+  await shows('Summary 1');
+}
 const press = (label, name) => button(name, editor(label)).click();
 /** A server that answers when told to. */
 function slow(call) {
@@ -136,13 +143,18 @@ describe.each([
   });
 });
 it('keeps the letters of someone still typing from being shortcuts', async () => {
+  const type = () => {
+    const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  await new Promise((done) => setTimeout(done, 1100));
   await writeAll();
+  expect(type()).toBe(false);
   project.my_role = 'viewer';
   emit('member.updated');
   await shows('Your description is kept in this tab');
-  const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
-  document.body.dispatchEvent(e);
-  expect(e.defaultPrevented).toBe(true);
+  expect(type()).toBe(true);
 });
 it('an edited comment is kept as well', async () => {
   await vi.waitFor(() => (flushSync(), expect(button('Edit comment')).toBeTruthy()), { timeout: 4000 });
@@ -173,6 +185,7 @@ describe('writing on while it is being saved', () => {
     expect(loadBasedDraft(issue.key, 'description')).toBeNull();
   });
   it('a saved description leaves the next issue alone', async () => {
+    await bothSeen();
     await writeAll();
     const first = slow(api.patch);
     press('Description', 'Save');
@@ -201,6 +214,7 @@ describe('writing on while it is being saved', () => {
     expect(getSelection().anchorOffset).toBe('and the next'.length);
   });
   it('a posted comment takes nothing from the next issue', async () => {
+    await bothSeen();
     await write('Add a comment', 'my comment');
     const first = slow(api.post);
     press('Add a comment', 'Comment');
@@ -208,11 +222,14 @@ describe('writing on while it is being saved', () => {
     props.issueKey = next;
     await shows('Summary 2');
     await write('Add a comment', 'for the second');
+    expect(loadDraft(issue.key, 'comment')).toBe('my comment');
     first.resolve({ id: 'c9', created_at: '2026-01-03T00:00:00Z', author: ada, body: 'my comment' });
     await vi.waitFor(() => expect(loadDraft(issue.key, 'comment')).toBeNull());
     flushSync();
     expect(document.getElementById('comment-c9')).toBeNull();
     expect(editor('Add a comment').textContent).toContain('for the second');
+    await leave();
+    expect(loadDraft(next, 'comment')).toBe('for the second');
   });
 });
 
@@ -229,8 +246,18 @@ describe('leaving', () => {
     await leave();
     expect(loadDraft(issue.key, what)).toContain('my last words');
   });
+  it('asks about an edited comment too', async () => {
+    await vi.waitFor(() => (flushSync(), expect(button('Edit comment')).toBeTruthy()), { timeout: 4000 });
+    button('Edit comment').click();
+    flushSync();
+    navigate(`/projects/${project.key}?issue=${issue.key}x`);
+    expect(confirmState.request).toBeNull();
+    await write('Edit comment', ' my correction');
+    navigate('/projects');
+    expect(confirmState.request?.title).toBe('Leave without saving?');
+  });
   it('does not ask when the same issue stays, or about text from an earlier visit', async () => {
-    await write('Add a comment', 'my comment');
+    await writeAll();
     navigate(`/issues/${issue.key}#comment-1`);
     navigate(`/projects/${project.key}?issue=${issue.key}`);
     expect(confirmState.request).toBeNull();

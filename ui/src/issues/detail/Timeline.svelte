@@ -138,8 +138,7 @@ $effect(() => {
   );
   // Who may not write here any more finds an edit below, too.
   $effect(() => {
-    if (!meta.project || meta.canContribute) return;
-    untrack(() => (commentEditor?.flush(), (editing = null)));
+    if (meta.project && !meta.canContribute) editing = null;
   });
 
   export function focusComposer() {
