@@ -117,7 +117,8 @@ export function followPreview(id, onchange) {
   function refused(e) {
     listen(false);
     if (e.status === 404) return onchange({ kind: 'gone' });
-    if (!isRetryable(e) && !e.maintenance) return onchange({ kind: 'none' });
+    if (e.status === 401) return onchange({ kind: 'failed', note: 'Sign on again to see the preview.', again: true });
+    if (e.status !== 408 && !isRetryable(e) && !e.maintenance) return onchange({ kind: 'none' });
     onchange({ kind: 'failed', note: e.status === 0 ? 'The preview could not be loaded. Check your connection.' : 'The preview is not available at the moment. We will try again.', again: true });
     later(e.maintenance ? 2 * POLL_LIVE : backoffDelay(++failures, { max: 60_000 }), look);
   }

@@ -11,6 +11,7 @@
   import { api, BASE } from '../lib/api.js';
   import { extensionOf } from '../lib/fileNames.js';
   import { formatBytes } from '../routes/admin/lib/text.js';
+  import { places } from './openDocuments.js';
   import { followPreview } from './preview.js';
   import ViewerFrame from './ViewerFrame.svelte';
 
@@ -24,8 +25,11 @@
 
   // ---- in view ----------------------------------------------------------
   let near = $state(false);
+  let seen = $state(false);
   $effect(() => {
-    if (!globalThis.IntersectionObserver) return void (near = true);
+    if (!globalThis.IntersectionObserver) return void (near = seen = true);
+    const inView = new IntersectionObserver(([entry]) => (seen = entry.isIntersecting));
+    inView.observe(host);
     let timer;
     const observer = new IntersectionObserver(
       ([entry]) => {
@@ -39,6 +43,7 @@
     return () => {
       clearTimeout(timer);
       observer.disconnect();
+      inView.disconnect();
     };
   });
 
@@ -81,6 +86,10 @@
     damaged: 'No preview: this PDF is damaged, or of a kind that cannot be shown here.',
     slow: 'No preview: this PDF takes too long to draw.',
     offline: 'The document could not be loaded. Check your connection.',
+    refused: 'The document could not be loaded.',
+    signedOut: 'Sign on again to see the preview.',
+    maintenance: 'The document cannot be loaded during maintenance. Try again later.',
+    browser: 'No preview: this browser cannot draw documents safely. A newer version can.',
     changed: 'The document has changed.',
     code: 'The viewer could not be loaded. Check your connection, or reload the page.',
   };
@@ -92,12 +101,36 @@
     attempt++;
   };
 
+  /** Too many are open: this one opens when it is seen and another is not, or when asked. */
+  let crowded = $state(false);
+  let turn = $state(0);
+  let asked = false;
+  const insist = () => {
+    asked = true;
+    turn++;
+  };
+
   $effect(() => {
-    void attempt;
+    void [attempt, turn];
     if (!url || !near || untrack(() => problem)) return;
+    const holder = {
+      seen: () => untrack(() => seen || full),
+      leave() {
+        crowded = true;
+        turn++;
+      },
+    };
+    const wasCrowded = untrack(() => crowded);
+    if ((wasCrowded && !asked && !seen) || !places.take(holder, asked)) {
+      crowded = true;
+      // Look again when it comes into view.
+      return void seen;
+    }
+    asked = crowded = false;
     const leaving = new AbortController();
     open(url, leaving.signal);
     return () => {
+      places.give(holder);
       leaving.abort();
       doc = null;
     };
@@ -135,7 +168,7 @@
     if (!preview || framed) return '';
     return gone ? 'This file was deleted, or you can no longer read it.' : problem ? PROBLEMS[problem] : (shown?.note ?? '');
   });
-  const retry = $derived(!gone && (['offline', 'changed', 'code'].includes(problem) || !!shown?.again));
+  const retry = $derived(!gone && (['offline', 'changed', 'code', 'slow', 'refused', 'signedOut', 'maintenance'].includes(problem) || !!shown?.again));
   $effect(() => {
     const block = host;
     block.classList.toggle('md-shown', framed);
@@ -194,7 +227,7 @@
       <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
     {:else}
       <ViewerFrame {label} {href} {tall}>
-        <div class="paper" style:aspect-ratio="1 / {tall}">{#if near}<Spinner size={22} label="Loading {label}" />{/if}</div>
+        <div class="paper" style:aspect-ratio="1 / {tall}">{#if crowded}<Button size="sm" onclick={insist}>Show the document</Button>{:else if near}<Spinner size={22} label="Loading {label}" />{/if}</div>
       </ViewerFrame>
     {/if}
   </div>

@@ -90,7 +90,7 @@ describe('files in a text', () => {
     expect(box.querySelector('.cut').textContent).toContain('ends after 3 pages');
   });
 
-  it.each(['password', 'damaged', 'slow', 'offline', 'changed'])('goes back to the card and says why: %s', async (reason) => {
+  it.each(['password', 'damaged', 'browser', 'slow', 'offline', 'changed', 'refused', 'signedOut', 'maintenance', 'code'])('goes back to the card and says why: %s', async (reason) => {
     doc.open = async () => {
       throw new FileProblem(reason);
     };
@@ -98,7 +98,8 @@ describe('files in a text', () => {
     await show({ kind: 'ready', url: CONTENT });
     expect(box.querySelector('.md-shown')).toBeNull();
     expect(note()).not.toBe('');
-    expect(!!box.querySelector('.note button')).toBe(['offline', 'changed'].includes(reason));
+    expect(!!box.querySelector('.note button')).toBe(!['password', 'damaged', 'browser'].includes(reason));
+    expect(card().getAttribute('href')).toBe(CONTENT);
   });
 
   it('opens again when asked to', async () => {

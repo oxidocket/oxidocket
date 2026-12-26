@@ -14,8 +14,9 @@ const TRIES = 5;
 
 /**
  * Why a file cannot be shown: `gone` (deleted, or no access any more),
- * `changed` (it is another file now), `offline`; and from pdfDocument.js
- * `password`, `damaged`, `slow`.
+ * `changed` (it is another file now), `offline`, `signedOut`, `maintenance`,
+ * `refused` (for another reason); and from pdfDocument.js `password`,
+ * `damaged`, `slow`, `browser` (it cannot draw in a worker), `code`.
  */
 export class FileProblem extends Error {
   /** @param {string} reason */
@@ -24,6 +25,12 @@ export class FileProblem extends Error {
     this.name = 'FileProblem';
     this.reason = reason;
   }
+}
+
+/** Why the server refuses, when there is no use in trying again at once. */
+function reasonOf({ status, maintenance }) {
+  if (maintenance) return 'maintenance';
+  return { 401: 'signedOut', 404: 'gone', 410: 'gone', 416: 'changed' }[status] ?? 'refused';
 }
 
 /**
@@ -47,8 +54,8 @@ export async function openFile(url, { request = api.get, wait = (ms) => new Prom
         return await request(path, { headers, bytes: true, full: true, signal: leaving.signal });
       } catch (e) {
         if (leaving.signal.aborted) throw e;
-        if (e.status === 416) throw new FileProblem('changed');
-        if (!isRetryable(e)) throw new FileProblem('gone');
+        // 408: the server waited too long for us, or for itself.
+        if (e.status !== 408 && !isRetryable(e)) throw new FileProblem(reasonOf(e));
         if (attempt === TRIES) throw new FileProblem('offline');
         await wait(backoffDelay(attempt));
         leaving.signal.throwIfAborted();

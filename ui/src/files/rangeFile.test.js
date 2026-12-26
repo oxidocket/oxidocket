@@ -66,7 +66,10 @@ describe('openFile', () => {
 
   it.each([
     [404, 'gone'],
-    [401, 'gone'],
+    [410, 'gone'],
+    [401, 'signedOut'],
+    [403, 'refused'],
+    [400, 'refused'],
     [416, 'changed'],
   ])('knows that %i means %s, at once', async (status, reason) => {
     const s = server();
@@ -77,6 +80,14 @@ describe('openFile', () => {
     expect(onproblem.mock.calls).toEqual([[expect.objectContaining({ reason })]]);
     s.fail.push(new ApiError(status, {}));
     await expect(openFile(URL, { ...s, wait })).rejects.toMatchObject({ reason });
+  });
+
+  it('takes maintenance for what it is, and asks again after a timeout of the server', async () => {
+    const s = server();
+    s.fail.push(new ApiError(503, { type: 'maintenance' }));
+    await expect(openFile(URL, { ...s, wait })).rejects.toMatchObject({ reason: 'maintenance' });
+    s.fail.push(new ApiError(408, {}));
+    expect((await openFile(URL, { ...s, wait })).size).toBe(bytes.length);
   });
 
   it('never mixes the parts of two files', async () => {
