@@ -79,11 +79,27 @@ export function loadSession() {
   return sessionLoad;
 }
 
+const endOnServer = () => api.post('/auth/logout', undefined, { auth: false });
+
+/** A sign-on on its way: signing out waits for it, or it would arrive after that. */
+let signingOn = null;
 /** Send what makes the server sign this browser on, then become that user. */
-async function signOnWith(path, body) {
-  await api.post(path, body, { auth: false });
-  adopt(await api.get('/me', { auth: false }));
-  sync?.announce('signin', session.user.id);
+function signOnWith(path, body) {
+  const mine = (async () => {
+    await api.post(path, body, { auth: false });
+    let me;
+    try {
+      me = await api.get('/me', { auth: false });
+    } catch (e) {
+      // The page goes on showing nobody signed on, so nobody may be.
+      await endOnServer().catch(() => {});
+      throw e;
+    }
+    adopt(me);
+    sync?.announce('signin', session.user.id);
+  })().finally(() => signingOn === mine && (signingOn = null));
+  signingOn = mine;
+  return mine;
 }
 
 /**
@@ -113,8 +129,9 @@ export function passwordChanged() {
 }
 
 export async function logout() {
+  await signingOn?.catch(() => {});
   try {
-    await api.post('/auth/logout', undefined, { auth: false });
+    await endOnServer();
   } finally {
     forgetExports(localStore(), session.user?.id);
     leave();
@@ -132,8 +149,7 @@ function leave() {
   setDisplayedUser(null);
   forgetTitles();
   // What was on its way for them gets no answer (`sender` in lib/api.js).
-  sessionLoad = saving = verifying = null;
-  dirty = false;
+  sessionLoad = saving = verifying = signingOn = null;
 }
 
 // PUT replaces the whole object, so saves are serialised: one request in
