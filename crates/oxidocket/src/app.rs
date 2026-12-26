@@ -136,9 +136,12 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
 }
 
 /// How long a request may take: 60 seconds; archive and attachment uploads,
-/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
-fn time_limit(method: &axum::http::Method, path: &str) -> Duration {
-    if api::portability::is_upload(method, path) || api::attachments::is_upload(method, path) {
+/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15
+/// minutes), and an archive that says it is large (`size`) gets more.
+fn time_limit(method: &axum::http::Method, path: &str, size: u64) -> Duration {
+    if api::portability::is_upload(method, path) {
+        crate::portability::archive_timeout(size)
+    } else if api::attachments::is_upload(method, path) {
         crate::portability::upload_timeout()
     } else {
         Duration::from_secs(60)
@@ -150,7 +153,9 @@ async fn request_timeout(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let limit = time_limit(req.method(), req.uri().path());
+    let size = req.headers().get(header::CONTENT_LENGTH);
+    let size = size.and_then(|v| v.to_str().ok()?.parse().ok());
+    let limit = time_limit(req.method(), req.uri().path(), size.unwrap_or(0));
     tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| {
@@ -310,8 +315,13 @@ mod tests {
                 Duration::from_secs(60),
             ),
         ] {
-            assert_eq!(time_limit(&method, path), limit, "{path}");
+            assert_eq!(time_limit(&method, path, 0), limit, "{path}");
         }
+        // As much as an archive can be, at 2 MiB in a second, and not more.
+        let large = time_limit(&Method::POST, "/api/v1/projects/import", u64::MAX);
+        assert_eq!(large, upload + Duration::from_secs(8192));
+        let file = time_limit(&Method::POST, "/api/v1/projects/OXI/attachments", u64::MAX);
+        assert_eq!(file, upload);
     }
 
     #[test]

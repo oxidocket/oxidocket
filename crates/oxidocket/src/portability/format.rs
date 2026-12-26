@@ -494,6 +494,17 @@ impl Entity {
     pub fn instance_only_file(self) -> bool {
         matches!(self, Self::NotificationSettings)
     }
+
+    /// Mostly text or bytes that may well repeat, in few and long records:
+    /// that they compress a lot does not make an archive suspicious.
+    pub fn is_bulk(self) -> bool {
+        matches!(self, Self::PageVersions | Self::AttachmentData)
+    }
+
+    /// The check of an archive keeps something of each record.
+    pub fn is_remembered(self) -> bool {
+        !matches!(self, Self::History | Self::AttachmentData)
+    }
 }
 
 /// Roughly how much memory a record holds: its text and JSON values (the

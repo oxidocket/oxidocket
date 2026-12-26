@@ -24,7 +24,7 @@ use super::{
     codec::{self, MemberStats, Packer},
     export_limit,
     format::{
-        AccountRecord, AttachmentDataRecord, AttachmentRecord, CommentRecord, Entity,
+        AccountRecord, AttachmentDataRecord, AttachmentRecord, CommentRecord, Entity, FileEntry,
         FilterStarRecord, HistoryRecord, Includes, IssueRecord, IssueTypeRecord, LinkRecord,
         MANIFEST, MemberRecord, NotificationSettingsRecord, PageRecord, PageVersionRecord,
         ProjectRecord, ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord,
@@ -646,6 +646,48 @@ pub fn download_url(id: Uuid) -> String {
     format!("/api/v1/exports/{id}/download")
 }
 
+/// Whether this server would refuse to take the archive back, and what to
+/// change then. (Its size is no reason: see `Limits::max_upload_bytes`.)
+fn import_warnings(files: &BTreeMap<String, FileEntry>, too_compact: bool) -> Vec<Value> {
+    let bytes: u64 = files.values().map(|f| f.bytes).sum();
+    let records: u64 = Entity::ALL
+        .iter()
+        .filter(|e| e.is_remembered())
+        .filter_map(|e| files.get(e.file()))
+        .map(|f| f.records)
+        .sum();
+    let limits = &*super::LIMITS;
+    // The headers of the members and the manifest take a little, too.
+    let mut changes = Vec::new();
+    if bytes + (1 << 21) > limits.max_uncompressed_bytes {
+        let needed = bytes + (1 << 21);
+        changes.push(format!(
+            "OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES to at least {needed}"
+        ));
+    }
+    if records > limits.max_records {
+        changes.push(format!(
+            "OXIDOCKET_IMPORT_MAX_RECORDS to at least {records}"
+        ));
+    }
+    if too_compact {
+        let more = limits.max_ratio.saturating_mul(10);
+        changes.push(format!(
+            "OXIDOCKET_IMPORT_MAX_RATIO to a higher value, such as {more}"
+        ));
+    }
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({
+        "code": "import_limits",
+        "message": format!(
+            "This server's limits would refuse this archive. Before you import it, set {}.",
+            changes.join(" and ")
+        ),
+    })]
+}
+
 /// Export into the chunk table under `archive_id`. Returns the job result.
 #[allow(clippy::too_many_lines)] // the two passes read best together
 pub async fn run(
@@ -805,6 +847,7 @@ pub async fn run(
     }
     read.commit().await?;
     super::close_job_connection(read_conn).await;
+    let too_compact = packer.too_compact();
     let (chunks, sha256, size) = blocking(move || packer.finish().map_err(io_err)).await?;
     let mut out = Out {
         key: &state.config.secret_key,
@@ -826,6 +869,7 @@ pub async fn run(
             "count": dropped_links,
         }));
     }
+    warnings.extend(import_warnings(&entries, too_compact));
     Ok(json!({
         "archive_id": stored.id,
         "filename": stored.filename,

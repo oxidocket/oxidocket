@@ -327,6 +327,7 @@ pub async fn build(
     )
     .await?;
     let projects = plan_projects(conn, analysis, options, &mut res, &mut errors).await?;
+    plan_space(conn, analysis, &mut errors, &mut warnings).await?;
     plan_instance(conn, analysis, &mut res, &mut errors, &mut warnings).await?;
     let settings_changes = plan_settings(conn, analysis, &mut errors, &mut warnings).await?;
     plan_outside_refs(conn, analysis, &mut warnings).await?;
@@ -1023,6 +1024,45 @@ fn fingerprint(
         "settings": settings,
     });
     hex::encode(Sha256::digest(decisions.to_string()))
+}
+
+/// The space for attachments. A restored instance gets back what it had, also
+/// if its projects have more than they may have here.
+async fn plan_space(
+    conn: &mut PgConnection,
+    analysis: &Analysis,
+    errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<()> {
+    let stored = settings::load(&mut *conn, Lock::None).await?;
+    let most = i64::try_from(stored.settings.max_project_attachments_bytes()).unwrap_or(i64::MAX);
+    for p in &analysis.projects {
+        if p.attachment_bytes <= most {
+            continue;
+        }
+        let shown = super::format::clip(&p.record.key);
+        let (has, may) = (p.attachment_bytes >> 20, most >> 20);
+        let restore = analysis.manifest.scope.kind == ScopeKind::Instance;
+        let mut f = Finding::new(
+            "too_many_attachments",
+            format!(
+                "project {shown}: its attachments take {has} MiB, and a project may have {may} MiB here{}",
+                if restore {
+                    ". They are imported, but nobody can add more"
+                } else {
+                    "; an administrator can raise that in the settings"
+                }
+            ),
+        );
+        f.record = Some(shown);
+        if restore {
+            &mut *warnings
+        } else {
+            &mut *errors
+        }
+        .push(f);
+    }
+    Ok(())
 }
 
 /// Instance settings: validated by the settings rules (invalid values are

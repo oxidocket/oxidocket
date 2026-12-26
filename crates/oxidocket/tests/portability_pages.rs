@@ -537,6 +537,27 @@ async fn an_archive_that_lies_is_refused(pool: PgPool) {
     drop_instance(&pool, b, &db_b).await;
 }
 
+/// A project may take the space here that any project may; what an instance had
+/// is restored.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn attachments_need_their_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    seed(&app, "OXI").await;
+    let archive = export(&app, &root, "/api/v1/projects/OXI/export").await;
+    let small = json!({ "max_attachment_mib": 1, "max_project_attachments_mib": 2 });
+    done(&app, &root, Method::PATCH, "/admin/settings", small).await;
+    let plan = upload(&app, &root, "/api/v1/projects/import", archive).await;
+    let path = format!("/imports/{}/plan", plan.json["id"].as_str().unwrap());
+    let copy = json!({ "project_key": "COPY" });
+    let plan = done(&app, &root, Method::POST, &path, copy).await;
+    assert_eq!(plan.json["ready"], false);
+    assert_eq!(plan.json["errors"][0]["code"], "too_many_attachments");
+    assert_eq!(plan.json["projects"][0]["pages"], 5);
+    let bytes = plan.json["projects"][0]["attachment_bytes"].as_u64();
+    assert_eq!(bytes, Some((5 << 19) + 11));
+}
+
 /// The id of a file that is here already means nothing in an archive.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_archive_gets_no_file_that_was_here_before(pool: PgPool) {
