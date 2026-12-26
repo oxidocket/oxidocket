@@ -20,9 +20,9 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{Page, PageParams, Read},
     },
-    attachments::listed::{WithFiles, one_with_files},
+    attachments::listed::{WithFiles, one_with_files, with_files},
     auth::{AuthUser, authz::ProjectRole},
     connections::Slot,
     error::{ApiError, ApiResult, Problem, problem_response},
@@ -517,7 +517,7 @@ async fn rank_issue(
 #[utoipa::path(
     get, path = "/issues/{issue_key}/activity", tag = "issues", operation_id = "listIssueActivity",
     params(("issue_key" = String, Path, description = "Issue key or id"), PageParams),
-    responses((status = 200, body = Page<Activity>), (status = 404, body = Problem))
+    responses((status = 200, body = Page<WithFiles<Activity>>), (status = 404, body = Problem))
 )]
 async fn list_activity(
     State(state): State<AppState>,
@@ -528,9 +528,10 @@ async fn list_activity(
     let i = access::issue(&state.db, &user, &issue_key, ProjectRole::Viewer).await?;
     let after: Option<(DateTime<Utc>, String)> = page.after()?;
     let (room, max_texts) = state.answers.list(&user).await;
-    let rows = history::activity(
+    let key = &state.config.secret_key;
+    let Read { rows, more } = history::activity(
         &state.db,
-        &state.config.secret_key,
+        key,
         Viewer::from(&user),
         i.id,
         after,
@@ -538,7 +539,9 @@ async fn list_activity(
         max_texts,
     )
     .await?;
-    Ok(room.answer(&Page::from_read(rows, |a| (a.at, a.id.clone()))))
+    let rows = with_files(&state.db, key, user.viewer(), rows).await?;
+    let page = Page::from_read(Read { rows, more }, |a| (a.item.at, a.item.id.clone()));
+    Ok(room.answer(&page))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

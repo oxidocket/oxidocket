@@ -363,7 +363,8 @@ async fn a_text_comes_with_the_files_that_its_reader_can_open(pool: PgPool) {
         doc["short_id"].as_str().unwrap()
     );
     let version = format!("{path}/versions/2");
-    for path in [&path, &resolve, &version, &ticket, &comments] {
+    let activity = format!("{ticket}/activity");
+    for path in [&path, &resolve, &version, &ticket, &comments, &activity] {
         for (by, expected) in [
             (&by.plain, &limited),
             (&by.full, &full),
@@ -371,7 +372,9 @@ async fn a_text_comes_with_the_files_that_its_reader_can_open(pool: PgPool) {
             (&bob, &limited),
         ] {
             let answer = json_of(&app, by, path).await;
-            let answer = answer.pointer("/items/0").unwrap_or(&answer);
+            // (The comment is the last that happened.)
+            let items = answer["items"].as_array();
+            let answer = items.and_then(|all| all.last()).unwrap_or(&answer);
             check(answer, expected, path);
         }
     }

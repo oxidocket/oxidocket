@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::{issues::Issue, projects::Viewer};
 use crate::{
     api::pagination::Read,
+    attachments::listed::HasText,
     crypto::SecretKey,
     error::ApiResult,
     pi::{self, Owner},
@@ -204,6 +205,12 @@ pub struct Activity {
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<DateTime<Utc>>,
+}
+
+impl HasText for Activity {
+    fn text(&self) -> &str {
+        self.body.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(sqlx::FromRow)]
