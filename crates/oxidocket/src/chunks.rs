@@ -9,14 +9,17 @@
 //! associated data names the table, column, file and position: chunks cannot
 //! be swapped, reordered or moved to another file or table.
 
-use std::ops::Range;
+use std::{ops::Range, pin::pin};
 
 use axum::body::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt, stream::try_unfold};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-use crate::crypto::{SecretError, SecretKey};
+use crate::{
+    answers::Rooms,
+    crypto::{SecretError, SecretKey},
+};
 
 /// The size of every chunk but the last.
 pub const CHUNK: usize = 1 << 20;
@@ -92,6 +95,34 @@ impl ChunkTable {
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
+    /// The same as [`stream`](Self::stream) for what many people read at once: a
+    /// chunk is read only when there is a place for it.
+    pub fn stream_in_turns(
+        self,
+        db: PgPool,
+        key: SecretKey,
+        id: Uuid,
+        range: Range<u64>,
+        turns: Turns,
+    ) -> impl Stream<Item = sqlx::Result<Bytes>> {
+        let whole = CHUNK as u64;
+        let size = u32::try_from(turns.size.min(whole)).unwrap_or(u32::MAX);
+        try_unfold(range, move |rest| {
+            let (db, key, turns) = (db.clone(), key.clone(), turns.clone());
+            async move {
+                if rest.is_empty() {
+                    return Ok(None);
+                }
+                let end = rest.end.min((rest.start / whole + 1) * whole);
+                let mut chunk = pin!(self.stream(db, key, id, rest.start..end));
+                let read = async { chunk.try_next().await.map(Option::unwrap_or_default) };
+                let bytes = turns.rooms.chunk(turns.person, size, read).await?;
+                // (None is missing but by a mistake; the length says so to the client.)
+                Ok((!bytes.is_empty()).then_some((bytes, end..rest.end)))
+            }
+        })
+    }
+
     /// Stream the bytes `range` of the file `id` (to its end, if that comes
     /// first), holding one chunk at a time.
     pub fn stream(
@@ -101,7 +132,7 @@ impl ChunkTable {
         id: Uuid,
         range: Range<u64>,
     ) -> impl Stream<Item = sqlx::Result<Bytes>> {
-        futures_util::stream::try_unfold(range, move |rest| {
+        try_unfold(range, move |rest| {
             let (db, key) = (db.clone(), key.clone());
             async move {
                 if rest.is_empty() {
@@ -129,6 +160,15 @@ impl ChunkTable {
             }
         })
     }
+}
+
+/// Whose file is sent, and where each chunk of it waits for a place.
+#[derive(Clone)]
+pub struct Turns {
+    pub rooms: Rooms,
+    pub person: Uuid,
+    /// Bytes of the whole file.
+    pub size: u64,
 }
 
 /// Cuts a stream of bytes into chunks, holding at most one.

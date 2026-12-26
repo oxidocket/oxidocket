@@ -48,6 +48,13 @@ pub fn job_registry() -> JobRegistry {
         crate::attachments::CLEANUP_JOB,
         crate::attachments::run_cleanup_job,
     );
+    // The converter's own limit holds for all pods (`previews::claim`). This one
+    // keeps workers free for other jobs.
+    reg.register(
+        crate::attachments::previews::JOB,
+        crate::attachments::previews::run_job,
+    )
+    .limit(&[crate::attachments::previews::JOB], 2);
     reg.register(crate::notifications::JOB, crate::notifications::run_job);
     reg.register(crate::pages::trash::JOB, crate::pages::trash::run_job);
     reg

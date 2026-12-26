@@ -16,7 +16,7 @@ use portability_support::{export, run_jobs, upload};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use work_support::{add_member, create_issue, create_project};
+use work_support::{add_member, create_issue, create_project, open};
 
 const SCOPES: [&str; 3] = ["read", "write", "admin"];
 
@@ -89,11 +89,34 @@ async fn files_of_a_space_need_the_grant(pool: PgPool) {
         for path in [
             format!("/attachments/{file}"),
             format!("/attachments/{file}/content"),
+            format!("/attachments/{file}/preview"),
         ] {
             let got = by.get(&app, &path).await;
             assert_eq!(got, [expected, 200, 200], "{home}");
         }
+        let path = format!("/attachments/{file}/preview");
+        for (by, expected) in [(&by.plain, expected), (&by.full, 200)] {
+            let res = send(&app, by, Method::POST, &path, Value::Null).await;
+            res.assert_status(expected);
+            let topic = format!("attachment:{file}");
+            assert_eq!(open(&app, Some(by), &topic).await.0, expected);
+        }
+        // There is none of such a file, which only its readers are told.
+        let res = send(
+            &app,
+            &by.plain,
+            Method::GET,
+            &format!("{path}/content"),
+            Value::Null,
+        )
+        .await;
+        res.assert_status(404);
+        assert_eq!(res.json["type"] == "preview_not_ready", expected == 200);
     }
+    let read = app.key_with(&ada, &["read"], &["spaces.include"]).await;
+    let path = format!("/attachments/{}/preview", there[3].1);
+    let res = send(&app, &read, Method::POST, &path, Value::Null).await;
+    res.assert_status(403);
     for list in ["usage", "unused"] {
         let path = format!("/projects/{space}/attachments/{list}");
         assert_eq!(by.get(&app, &path).await, [404, 200, 200], "{list}");

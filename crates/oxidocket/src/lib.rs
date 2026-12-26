@@ -17,6 +17,7 @@ pub mod bootstrap;
 pub mod chunks;
 pub mod config;
 pub mod connections;
+pub mod converter;
 pub mod coord;
 pub mod crypto;
 pub mod db;

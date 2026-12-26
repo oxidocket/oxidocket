@@ -69,8 +69,8 @@ end
 class PinnedImagesTest < Minitest::Test
   # Serves canned registry documents.
   class FakeRepository < PinnedImages::Repository
-    def initialize(docs)
-      super("example")
+    def initialize(docs, name = "example")
+      super(name)
       @docs = docs
     end
 
@@ -104,6 +104,17 @@ class PinnedImagesTest < Minitest::Test
     assert_match(/no arm64 image/, error.message)
   end
 
+  # Only for images that are listed: for others a missing SBOM is an error.
+  def test_an_image_listed_without_an_sbom_counts_from_its_own_date
+    docs = { "manifests/index" => { "manifests" => %w[amd64 arm64].map { |a| { "digest" => a, "platform" => { "architecture" => a } } } } }
+    { "amd64" => "2026-12-17T18:18:05Z", "arm64" => "2026-12-17T18:19:00Z" }.each do |arch, created|
+      docs["manifests/#{arch}"] = { "config" => { "digest" => "cfg-#{arch}" } }
+      docs["blobs/cfg-#{arch}"] = { "created" => created }
+    end
+    assert_equal Time.utc(2026, 12, 17, 18, 19), FakeRepository.new(docs, "gotenberg/gotenberg").built_at("index")
+    assert_raises(RuntimeError) { FakeRepository.new(docs, "other/image").built_at("index") }
+  end
+
   def test_every_listed_file_has_a_pin
     PinnedImages::FILES.each do |file|
       assert_match PinnedImages::PATTERN, File.read(File.join(ROOT, file)), file
@@ -112,7 +123,7 @@ class PinnedImagesTest < Minitest::Test
 
   # A pin in a file that is not listed would escape the age gate.
   def test_every_file_with_a_pin_is_listed
-    found = IO.popen(["git", "-C", ROOT, "grep", "-lE", "docker\\.io/library/[^ ]+@sha256:[0-9a-f]{64}"], &:readlines)
+    found = IO.popen(["git", "-C", ROOT, "grep", "-lE", "docker\\.io/[^ ]+@sha256:[0-9a-f]{64}"], &:readlines)
     assert_equal PinnedImages::FILES.sort, found.map(&:chomp).sort
   end
 end

@@ -4,11 +4,11 @@
 //! content as sealed chunks, which copies in other projects share
 //! ([`super::moves`]). The only module that knows where the bytes are.
 
-use std::{collections::HashMap, ops::Range, pin::pin, time::Duration};
+use std::{collections::HashMap, ops::Range, time::Duration};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::{Stream, TryStreamExt, stream::try_unfold};
+use futures_util::Stream;
 use serde::Serialize;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
@@ -16,9 +16,8 @@ use uuid::Uuid;
 
 use super::{listed::FileSummary, live_ref, media, name::NAME};
 use crate::{
-    answers::Rooms,
     auth::Viewer,
-    chunks::{CHUNK, ChunkTable},
+    chunks::{ChunkTable, Turns},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef},
@@ -166,33 +165,15 @@ pub(super) async fn summaries(
         .collect()
 }
 
-/// The bytes `range` of `file` for `person`, one chunk at a time, each when there is
-/// a place in `rooms` for it.
+/// The bytes `range` of `file`, one chunk at a time, each in its turn.
 pub fn stream(
     db: PgPool,
     key: SecretKey,
     file: &Attachment,
     range: Range<u64>,
-    rooms: Rooms,
-    person: Uuid,
+    turns: Turns,
 ) -> impl Stream<Item = sqlx::Result<Bytes>> + use<> {
-    let whole = CHUNK as u64;
-    let content_id = file.content_id;
-    let size = u32::try_from(file.size_bytes.unsigned_abs().min(whole)).unwrap_or(u32::MAX);
-    try_unfold(range, move |rest| {
-        let (db, key, rooms) = (db.clone(), key.clone(), rooms.clone());
-        async move {
-            if rest.is_empty() {
-                return Ok(None);
-            }
-            let end = rest.end.min((rest.start / whole + 1) * whole);
-            let mut chunk = pin!(CHUNKS.stream(db, key, content_id, rest.start..end));
-            let read = async { chunk.try_next().await.map(Option::unwrap_or_default) };
-            let bytes = rooms.chunk(person, size, read).await?;
-            // (None is missing but by a mistake; the length says so to the client.)
-            Ok((!bytes.is_empty()).then_some((bytes, end..rest.end)))
-        }
-    })
+    CHUNKS.stream_in_turns(db, key, file.content_id, range, turns)
 }
 
 /// The files of a project and the bytes they take, uploads in progress

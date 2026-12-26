@@ -22,7 +22,11 @@
 //! * **Cleanup** ([`run_cleanup_job`]): a job deletes files that nothing has
 //!   referred to for 30 days. Housekeeping removes uploads that never finished.
 //!
-//! The server never decodes or unpacks a file. The [`media`] type comes from
+//! * **Previews** ([`previews`]): office documents as PDF, by an optional
+//!   converter.
+//!
+//! The server never decodes or unpacks a file (previews read the list of types
+//! in an office document). The [`media`] type comes from
 //! its first bytes, the [`name`] is personal data and sealed.
 
 pub mod import;
@@ -30,6 +34,7 @@ pub mod listed;
 pub mod media;
 pub mod moves;
 pub mod name;
+pub mod previews;
 pub mod store;
 
 use std::{collections::BTreeSet, ops::Range};
@@ -402,14 +407,16 @@ pub async fn housekeeping(conn: &mut PgConnection) -> sqlx::Result<()> {
     savepoint.commit().await
 }
 
-/// Job handler: delete the files that nothing has referred to for 30 days.
+/// Job handler: delete the files that nothing has referred to for 30 days, and
+/// the previews that nobody opened for as long.
 pub async fn run_cleanup_job(state: AppState, job: Job) -> anyhow::Result<Value> {
     store::mark_unused(&state.db).await?;
+    let previews = previews::remove_unused(&state.db).await?;
     let mut deleted = 0;
     loop {
         let batch = store::expired(&state.db).await?;
         if batch.is_empty() || state.shutdown.is_triggered() {
-            return Ok(json!({ "deleted": deleted }));
+            return Ok(json!({ "deleted": deleted, "previews": previews }));
         }
         for id in batch {
             deleted += store::remove_expired(&state.db, id).await?;

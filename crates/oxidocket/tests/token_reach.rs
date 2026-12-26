@@ -826,7 +826,7 @@ const WITHOUT_SPACES: &str = "
 /// Those that can reach a space by something else than its address: each has a
 /// test above (`createMySpace` and `updateMySpace` for the owner's own), or in
 /// `token_reach_files.rs`.
-const ABOUT_SPACES: [&str; 8] = [
+const ABOUT_SPACES: [&str; 9] = [
     "createMySpace",
     "deleteAttachment",
     "erasePersonalInformation",
@@ -834,6 +834,7 @@ const ABOUT_SPACES: [&str; 8] = [
     "findPersonalInformation",
     "markNotificationsRead",
     "recordRecentIssue",
+    "requestAttachmentPreview",
     "updateMySpace",
 ];
 

@@ -34,6 +34,8 @@ const base = {
   max_token_lifetime_days: null,
   max_attachment_mib: 25,
   max_project_attachments_mib: 5120,
+  office_previews_enabled: true,
+  unsafe_previews_enabled: false,
   maintenance: { enabled: false, message: null, expected_end_at: null },
   effective: { signup: { enabled: false, mode: 'off', allowed_domains: [], source: 'environment' }, session_ttl_hours: 336, session_ttl_source: 'environment', banner_active: false },
   version: 3,
@@ -149,6 +151,14 @@ describe('the attachment limits', () => {
     expect(localErrors(f, base)).toEqual({ max_attachment_mib: ['must not be more than the space per project (24)'] });
     f.max_attachment_mib = 24;
     expect(localErrors(f, base)).toEqual({});
+  });
+
+  it('switches previews on and off', () => {
+    const f = toForm(base);
+    f.office_previews_enabled = false;
+    f.unsafe_previews_enabled = true;
+    expect(toPatch(f, base)).toEqual({ office_previews_enabled: false, unsafe_previews_enabled: true });
+    expect([true, false].map((on) => describeValue('unsafe_previews_enabled', on))).toEqual(['On', 'Off']);
   });
 
   it('shows errors on their field until it changes, and says the unit', () => {

@@ -17,7 +17,11 @@ use axum::{body::Bytes, http::Method};
 use common::{RequestBuilder, TestApp, TestResponse, TestUser, own_pool};
 use futures_util::{StreamExt, future::join_all};
 use oxidocket::{
-    attachments, auth::Viewer, bootstrap, chunks::CHUNK, portability::codec::sha256_hex,
+    attachments,
+    auth::Viewer,
+    bootstrap,
+    chunks::{CHUNK, Turns},
+    portability::codec::sha256_hex,
 };
 use portability_support::{
     apply_import, drop_instance, export, fresh_instance, run_jobs, upload as upload_archive,
@@ -210,8 +214,13 @@ async fn a_file_comes_back_as_it_was_and_is_sealed_at_rest(pool: PgPool) {
     let (db, reader) = (app.db().clone(), Viewer::in_person(t.member.id));
     let id = id(&file).parse().unwrap();
     let file = attachments::store::readable(&db, &key, reader, id).await;
-    let (file, rooms) = (file.unwrap(), app.state.answers.clone());
-    let stream = attachments::store::stream(db, key, &file, 0..9, rooms, t.member.id);
+    let file = file.unwrap();
+    let turns = Turns {
+        rooms: app.state.answers.clone(),
+        person: t.member.id,
+        size: 9,
+    };
+    let stream = attachments::store::stream(db, key, &file, 0..9, turns);
     assert!(Box::pin(stream).next().await.unwrap().is_err());
 }
 
@@ -1209,7 +1218,7 @@ async fn unused_files_are_deleted_after_thirty_days(pool: PgPool) {
             .fetch_one(app.db())
             .await
             .unwrap();
-    assert_eq!(result, json!({ "deleted": 1 }));
+    assert_eq!(result, json!({ "deleted": 1, "previews": 0 }));
     for (file, expected) in [(&old, 404), (&young, 200), (&used, 200), (&lost, 200)] {
         assert_eq!(status(&app, &t.member, file).await, expected);
     }

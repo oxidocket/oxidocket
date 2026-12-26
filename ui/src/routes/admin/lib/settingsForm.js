@@ -17,7 +17,7 @@
 
 import { lifetimeText } from '../../../lib/tokenExpiry.js';
 
-export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'personal_spaces_enabled', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'max_attachment_mib', 'max_project_attachments_mib', 'maintenance'];
+export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'personal_spaces_enabled', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'max_attachment_mib', 'max_project_attachments_mib', 'office_previews_enabled', 'unsafe_previews_enabled', 'maintenance'];
 
 export const KEY_LABELS = {
   instance_name: 'Instance name',
@@ -31,6 +31,8 @@ export const KEY_LABELS = {
   max_token_lifetime_days: 'Maximum API token lifetime',
   max_attachment_mib: 'Largest file',
   max_project_attachments_mib: 'Space per project',
+  office_previews_enabled: 'Office previews',
+  unsafe_previews_enabled: 'Previews of spreadsheets and old Office files',
   maintenance: 'Maintenance mode',
 };
 
@@ -49,6 +51,8 @@ export const FIELD_LABELS = {
   max_token_lifetime_days: 'Maximum API token lifetime',
   max_attachment_mib: 'Largest file',
   max_project_attachments_mib: 'Space per project',
+  office_previews_enabled: 'Office previews',
+  unsafe_previews_enabled: 'Previews of spreadsheets and old Office files',
   'existing_tokens.action': 'Existing API tokens',
   'existing_tokens.days': 'Grace period',
   'maintenance.enabled': 'Maintenance mode',
@@ -99,6 +103,8 @@ export function toForm(s) {
     existing_tokens: undecided(),
     max_attachment_mib: String(s.max_attachment_mib ?? ''),
     max_project_attachments_mib: String(s.max_project_attachments_mib ?? ''),
+    office_previews_enabled: !!s.office_previews_enabled,
+    unsafe_previews_enabled: !!s.unsafe_previews_enabled,
     maintenance: {
       enabled: !!s.maintenance?.enabled,
       message: s.maintenance?.message ?? '',
@@ -128,6 +134,8 @@ export function formValues(f) {
     max_token_lifetime_days: f.max_token_lifetime === 'none' ? null : Number(f.max_token_lifetime),
     max_attachment_mib: number(f.max_attachment_mib),
     max_project_attachments_mib: number(f.max_project_attachments_mib),
+    office_previews_enabled: f.office_previews_enabled,
+    unsafe_previews_enabled: f.unsafe_previews_enabled,
     maintenance: { enabled: !!f.maintenance.enabled, message: f.maintenance.message.trim() || null, expected_end_at: localToIso(f.maintenance.end) },
   };
 }
@@ -311,6 +319,9 @@ export function describeValue(key, v) {
     case 'max_attachment_mib':
     case 'max_project_attachments_mib':
       return `${v} MiB`;
+    case 'office_previews_enabled':
+    case 'unsafe_previews_enabled':
+      return v ? 'On' : 'Off';
     case 'maintenance':
       if (!v?.enabled) return 'Off';
       return ['On', v.message && quoted(v.message), v.expected_end_at && `until ${when(v.expected_end_at)}`].filter(Boolean).join(', ');

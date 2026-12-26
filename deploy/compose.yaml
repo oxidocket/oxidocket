@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # OxiDocket for local evaluation and development: PostgreSQL + OxiDocket
-# (+ optional Redis). Works with `podman compose` and `docker compose`.
+# (+ optional Redis and document converter). Works with `podman compose` and `docker compose`.
 #
 #   # Required. Generate it once and keep deploy/.env: a new key cannot read the data.
 #   [ -f deploy/.env ] ||
@@ -10,6 +10,8 @@
 #   open http://localhost:8080   (user: admin, password: see below)
 #
 # Optional Redis:   OXIDOCKET_REDIS_URL=redis://redis:6379 podman compose -f deploy/compose.yaml --profile redis up -d
+# Office previews:  OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d
+#                   (read "Office previews" in docs/operations.md first)
 # Stop:             podman compose -f deploy/compose.yaml down        (add -v to delete the data)
 #
 # Settings you can override from the environment or a deploy/.env file:
@@ -56,7 +58,9 @@ services:
       # Optional: the hash of a master admin API key (docs/operations.md).
       OXIDOCKET_ADMIN_API_KEY_HASH: ${OXIDOCKET_ADMIN_API_KEY_HASH:-}
       OXIDOCKET_REDIS_URL: ${OXIDOCKET_REDIS_URL:-}
+      OXIDOCKET_CONVERTER_URL: ${OXIDOCKET_CONVERTER_URL:-}
       OXIDOCKET_LOG_FORMAT: ${OXIDOCKET_LOG_FORMAT:-pretty}
+    networks: [default, converter]
     ports:
       - "127.0.0.1:${OXIDOCKET_PORT:-8080}:8080"
       - "127.0.0.1:${OXIDOCKET_METRICS_PORT:-9090}:9090"
@@ -79,6 +83,52 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+
+  # Turns office documents into PDF for previews: Gotenberg with LibreOffice.
+  # It opens files that anyone may have written, so take it for hostile. Its
+  # network leads only to OxiDocket, and it keeps nothing.
+  converter:
+    profiles: [converter]
+    image: docker.io/gotenberg/gotenberg:9.16.0-libreoffice@sha256:688e1574bc4506aef9d4b9dafbbbbdee33f5e6e8b8684e212559675f67a38467
+    environment:
+      # One document at a time, each with a new LibreOffice: a known attack
+      # needs two in the same process.
+      LIBREOFFICE_RESTART_AFTER: "1"
+      LIBREOFFICE_MAX_QUEUE_SIZE: "1"
+      LIBREOFFICE_MAX_MEMORY: 700MB
+      # Shorter than OxiDocket waits (90 s).
+      API_TIMEOUT: 60s
+      # A little more than OxiDocket sends (25 MiB).
+      API_BODY_LIMIT: 30MB
+      # Only the conversion. Nothing is fetched or sent anywhere.
+      API_DISABLE_DOWNLOAD_FROM: "true"
+      WEBHOOK_DISABLE: "true"
+      PDF_DISABLE_ROUTES: "true"
+      PDF_DISABLE_STAGES: "true"
+      LIBREOFFICE_DENY_PRIVATE_IPS: "true"
+      LIBREOFFICE_DENY_PUBLIC_IPS: "true"
+    networks: [converter]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:3000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    read_only: true
+    # Counts as memory. A document that unpacks to more is given up.
+    tmpfs:
+      - /tmp:size=512m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1280m
+    memswap_limit: 1280m
+    cpus: 2
+    pids_limit: 256
+    restart: unless-stopped
+
+networks:
+  # No way out.
+  converter:
+    internal: true
 
 volumes:
   pgdata:

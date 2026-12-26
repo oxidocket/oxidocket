@@ -54,6 +54,19 @@ pub fn fill_path(path: &str) -> String {
     out
 }
 
+/// Rows of `tables` that this session read so far, to test that a query uses
+/// an index. The count can include earlier transactions: compare two of them.
+pub async fn rows_read(conn: &mut sqlx::PgConnection, tables: &[&str]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint
+           FROM pg_stat_xact_user_tables WHERE relname = ANY($1)",
+    )
+    .bind(tables)
+    .fetch_one(conn)
+    .await
+    .expect("statistics are readable")
+}
+
 pub struct TestApp {
     pub state: AppState,
     pub router: Router,

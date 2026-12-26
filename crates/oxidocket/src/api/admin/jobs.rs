@@ -109,6 +109,7 @@ pub fn kind_label(kind: &str) -> &str {
         crate::invitations::JOB => "Invitation email",
         crate::token_warnings::JOB => "API token expiry email",
         crate::pages::trash::JOB => "Empty the trash of pages",
+        crate::attachments::previews::JOB => "Office preview",
         other => other,
     }
 }
