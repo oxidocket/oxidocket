@@ -226,6 +226,15 @@ describe('RichEditor', () => {
     expect(at.value).toBe('a\r\nbc');
   });
 
+  it('keeps the focus for another text from outside, as after a comment was sent', async () => {
+    const at = show('A comment');
+    const text = await ready();
+    text.focus();
+    expect(document.activeElement).toBe(text);
+    at.set('');
+    expect(document.activeElement).toBe(text);
+    expect(at.value).toBe('');
+  });
   describe('the Markdown field', () => {
     /** As a browser: what `insertText` does can be undone, and a value from outside forgets that. */
     let undoable;
@@ -280,6 +289,28 @@ describe('RichEditor', () => {
       expect(undoable).toEqual([['two', '2']]);
       expect(set).not.toHaveBeenCalled();
       expect(document.querySelector('textarea')).toBe(area);
+    });
+    it('begins again when what was written is sent: undo does not bring that back', async () => {
+      const { at } = open('A comment');
+      area.focus();
+      at.set('');
+      expect(undoable).toEqual([]);
+      expect(document.querySelector('textarea')).not.toBe(area);
+      await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector('textarea')));
+    });
+    it('shows the suggestions where the caret is, and follows it', async () => {
+      open('', { project: 'OXI' });
+      area.focus();
+      let top = 300;
+      area.getBoundingClientRect = () => new DOMRect(20, top, 500, 100);
+      typed('@gr');
+      const list = (await option()).closest('.suggest');
+      const spot = () => (flushSync(), /top: (.*)px/.exec(list.getAttribute('style'))?.[1]);
+      const first = Number(spot());
+      expect(first).toBeGreaterThanOrEqual(300);
+      top = 340;
+      area.dispatchEvent(new Event('scroll'));
+      expect(Number(spot())).toBe(first + 40);
     });
     it('is a new field for a text from outside otherwise, with nothing to undo', () => {
       const { at } = open('One two');

@@ -138,7 +138,10 @@ export async function createEngine({ root, value, view: viewProps = {}, extend =
   function setMarkdown(text) {
     const { doc } = ctx.get(sourceParserCtx)(plainEnds(text));
     original = text;
+    // Plugins begin again with a new state, and one takes the focus away with it.
+    const within = view.hasFocus();
     view.updateState(EditorState.create({ doc, plugins: view.state.plugins }));
+    if (within && !view.hasFocus()) view.focus();
     last = { doc: view.state.doc, text };
   }
 

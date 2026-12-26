@@ -2,7 +2,7 @@
 
 <script>
   // Markdown as text: the editor's source mode.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fenceTracker } from '../lib/codeFences.js';
   import { typeChanges, typeInto } from '../lib/typeInto.js';
   import { filesAsText } from './fileText.js';
@@ -50,9 +50,12 @@
     untrack(() => {
       if (!area || next === area.value) return;
       ended = value;
-      // Someone is in it: the field stays, and they can undo this too.
-      if (document.activeElement === area) byUs(() => typeChanges(area, next));
-      else fields++;
+      const within = document.activeElement === area;
+      // Someone is in it: the field stays, and they can undo this too. An
+      // empty one is for something new, as after a comment was sent.
+      if (within && next) return byUs(() => typeChanges(area, next));
+      fields++;
+      if (within) tick().then(() => area?.focus());
     });
   });
   /** Whether the text changes by our hand: nothing is suggested for that. */
