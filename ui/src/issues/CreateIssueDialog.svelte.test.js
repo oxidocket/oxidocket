@@ -47,6 +47,7 @@ beforeEach(() => {
   app = mount(CreateIssueDialog, { target: document.body });
 });
 afterEach(async () => {
+  localStorage.removeItem('oxidocket.editorMode');
   answerConfirm(false);
   await unmount(app);
   document.body.replaceChildren();
@@ -185,6 +186,24 @@ describe('a text from a page', () => {
     await settle();
     expect(notice()).toBeUndefined();
     expect(dialog().querySelector('.where button').textContent).toContain('Oxi');
+  });
+  it('undo brings none of it into the next issue, which starts at its summary', async () => {
+    localStorage.setItem('oxidocket.editorMode', 'source');
+    await from({ key: 'OXI', name: 'Oxi' }, [project]);
+    dialog().querySelector('.another input').click();
+    const text = () => dialog().querySelector('.editor textarea');
+    const before = text();
+    before.focus();
+    // Erased before it is sent: the same as in the next one, but undo knows more.
+    before.value = '';
+    before.dispatchEvent(new Event('input', { bubbles: true }));
+    api.post.mockResolvedValueOnce(issue);
+    dialog().querySelector('form').requestSubmit();
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('')));
+    await settle();
+    expect(text() === before).toBe(false);
+    expect(text().value).toBe('');
+    expect(document.activeElement === field()).toBe(true);
   });
   it('is over with the next issue', async () => {
     await from({ key: null, name: 'your space' }, [load]);

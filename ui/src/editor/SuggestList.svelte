@@ -5,27 +5,34 @@
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
-  import { reveal } from '../lib/reveal.js';
+  import { reveal, seenPart } from '../lib/reveal.js';
   import { cleanTitle } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
 
   /** `style`: where it stands. `caret`: where the line is that it belongs to.
-   * @type {{ suggest: import('./suggest.svelte.js').Suggest, style: string, caret: () => { top: number } }} */
+   * @type {{ suggest: import('./suggest.svelte.js').Suggest, style: string, caret: () => { top: number, bottom: number } }} */
   let { suggest, style, caret } = $props();
   const count = $derived(suggest.items.length);
   const source = $derived(suggest.current?.source);
   /** @type {HTMLElement} */ let list = $state();
+  /** How high it may be (px): the line it belongs to stays in sight. */
+  let most = $state(300);
   $effect(() => list?.children[suggest.current?.active]?.scrollIntoView?.({ block: 'nearest' }));
   // A list below the end of the screen helps nobody.
   $effect(() => {
     if (!list || !count) return;
-    const frame = requestAnimationFrame(() => list && reveal(list, { top: caret().top, bottom: list.getBoundingClientRect().bottom + 8 }));
+    let frame = requestAnimationFrame(() => {
+      const { first, last } = seenPart(list);
+      const { top, bottom } = caret();
+      most = Math.min(300, Math.max(72, last - first - (bottom - top) - 22));
+      frame = requestAnimationFrame(() => list && reveal(list, { top: caret().top, bottom: list.getBoundingClientRect().bottom + 8 }));
+    });
     return () => cancelAnimationFrame(frame);
   });
 </script>
 
 {#if suggest.open}
-  <ul bind:this={list} class="suggest" class:wide={source.id !== 'people'} id={suggest.id} role="listbox" aria-label={source.name} {style}>
+  <ul bind:this={list} class="suggest" class:wide={source.id !== 'people'} id={suggest.id} role="listbox" aria-label={source.name} {style} style:max-height="{most}px">
     {#each suggest.items as item, i (item.id)}
       <!-- svelte-ignore a11y_click_events_have_key_events (the field keeps the focus and handles the keys) -->
       <li
@@ -65,7 +72,6 @@
     width: max-content;
     min-width: 220px;
     max-width: min(340px, calc(100% - var(--space-4)));
-    max-height: 300px;
     margin: 0;
     padding: var(--space-1);
     overflow-y: auto;

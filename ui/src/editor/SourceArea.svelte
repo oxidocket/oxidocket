@@ -4,7 +4,7 @@
   // Markdown as text: the editor's source mode.
   import { tick, untrack } from 'svelte';
   import { fenceTracker } from '../lib/codeFences.js';
-  import { typeChanges, typeInto } from '../lib/typeInto.js';
+  import { succeed, typeChanges, typeInto } from '../lib/typeInto.js';
   import { filesAsText } from './fileText.js';
   import { keepEnds } from './keepSource.js';
   import SuggestList from './SuggestList.svelte';
@@ -26,9 +26,12 @@
     onpick(picked, { start, length }) {
       const caret = start + length;
       const next = putIn(area.value, start, caret, markdownOf(picked));
-      byUs(() => typeInto(area, next.value.slice(start, next.value.length - (area.value.length - caret)), start, caret));
-      area.focus();
-      area.setSelectionRange(next.caret, next.caret);
+      byUs(() => {
+        const undoable = typeInto(area, next.value.slice(start, next.value.length - (area.value.length - caret)), start, caret);
+        area.focus();
+        area.setSelectionRange(next.caret, next.caret);
+        return undoable;
+      });
     },
   });
 
@@ -42,28 +45,40 @@
     value = keepEnds(ended, text);
   }
 
-  /** Another field in its place forgets what could be undone. */
+  // Another text from outside was sent, thrown away or written by someone
+  // else: undo must not bring back what was there.
   let fields = $state(0);
-  // The text from outside. What is typed comes back as it stands here already.
+  /** @type {((area: HTMLTextAreaElement) => void) | null} */
+  let takeOver = null;
+  /** Begin again with `value`, in a new field with the caret where it was. */
+  export function begin() {
+    if (!area) return;
+    suggest.close();
+    // It would never hear the end of it.
+    composing = false;
+    ended = value;
+    takeOver = succeed(area, value.replace(/\r\n?/g, '\n'));
+    fields++;
+  }
+  /** @param {HTMLTextAreaElement} node */
+  function start(node) {
+    if (takeOver) takeOver(node);
+    else node.value = untrack(() => value);
+    takeOver = null;
+  }
+  // What is typed comes back as it stands here already.
   $effect(() => {
     const next = value.replace(/\r\n?/g, '\n');
-    untrack(() => {
-      if (!area || next === area.value) return;
-      ended = value;
-      const within = document.activeElement === area;
-      // Someone is in it: the field stays, and they can undo this too. An
-      // empty one is for something new, as after a comment was sent.
-      if (within && next) return byUs(() => typeChanges(area, next));
-      fields++;
-      if (within) tick().then(() => area?.focus());
-    });
+    untrack(() => area && next !== area.value && begin());
   });
   /** Whether the text changes by our hand: nothing is suggested for that. */
   let ours = false;
+  /** @param {() => boolean} run changes the text; false if that cannot be undone */
   function byUs(run) {
     ours = true;
-    run();
+    const undoable = run();
     ours = false;
+    if (!undoable) begin();
   }
   /** Change the text to `next`, which can be undone. */
   export const change = (next) => byUs(() => typeChanges(area, next.replace(/\r\n?/g, '\n')));
@@ -106,6 +121,8 @@
   }
   /** Focus with the caret at the end. */
   export function focus() {
+    // Not into the field that is about to go.
+    if (takeOver) return void tick().then(focus);
     area?.focus();
     area?.setSelectionRange(area.value.length, area.value.length);
   }
@@ -160,7 +177,7 @@
   {rows}
   {placeholder}
   spellcheck="true"
-  {@attach (node) => void (node.value = untrack(() => value))}
+  {@attach start}
   oninput={(e) => (write(area.value), check(howTyped(e)))}
   onkeydown={(e) => suggest.key(e) || onkey(e)}
   onclick={() => check('caret')}

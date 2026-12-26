@@ -20,7 +20,7 @@
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { goToPlace } from '../lib/pages/place.js';
   import { cover } from '../lib/reveal.js';
-  import { typeInto } from '../lib/typeInto.js';
+  import { succeed, typeInto } from '../lib/typeInto.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
@@ -173,10 +173,20 @@
     navigate(href, { replace: true, force: true, backIf: same });
   };
 
+  // A title that was thrown away, or that someone else wrote: undo must not
+  // mix it with the one before, and only a new field forgets that.
+  let titles = $state(0);
+  /** @type {((field: HTMLTextAreaElement) => void) | null} */
+  let takeOver = null;
+  function retitle(next) {
+    takeOver = succeed(titleField, next);
+    title = next;
+    titles++;
+  }
   /** Go on from another version; a title is not trimmed under the caret. */
   function goOn(next, typed) {
     base = next.base;
-    title = next.draft.title === typed.title.trim() ? typed.title : next.draft.title;
+    if (next.draft.title !== typed.title.trim()) retitle(next.draft.title);
     ({ body } = next.draft);
     keep();
   }
@@ -296,10 +306,13 @@
   const backTo = (node) => `/p/${node.short_id}`;
 
   async function startOver() {
-    const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true });
+    // The button is gone when the dialog closes, unless the draft is kept.
+    const returnFocus = () => (restored ? null : writing?.querySelector('.rich:not([hidden]) .ProseMirror, textarea'));
+    const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true, returnFocus });
     if (!yes) return;
     base = page ? baseFrom(page) : EMPTY;
-    ({ title, body } = base);
+    retitle(base.title);
+    ({ body } = base);
     editor?.startFrom(body);
     restored = false;
     editor?.focus();
@@ -372,6 +385,7 @@
     <p class="restored" role="status"><Icon name="refresh" size={14} />Restored your unsaved draft. <Button size="sm" variant="ghost" onclick={startOver}>Discard it</Button></p>
   {/if}
 
+  {#key titles}
   <textarea
     class="title"
     rows="1"
@@ -382,10 +396,12 @@
     aria-invalid={titleError ? 'true' : undefined}
     aria-describedby={titleError ? 'page-title-error' : undefined}
     bind:this={titleField}
+    {@attach (node) => (takeOver?.(node), void (takeOver = null))}
     bind:value={() => title, (v) => ((title = v.replace(/[\r\n]+/g, ' ')), (titleError = ''), keep())}
     onkeydown={onTitleKey}
     onpaste={onTitlePaste}
   ></textarea>
+  {/key}
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
   <div class="page-text writing" bind:this={writing}>

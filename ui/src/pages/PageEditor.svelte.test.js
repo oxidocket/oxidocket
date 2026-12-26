@@ -400,6 +400,22 @@ describe('drafts', () => {
     expect(editor.textContent).not.toContain('late.txt');
     expect(mode === 'rich' ? editor.querySelector('.ProseMirror').textContent : editor.querySelector('textarea').value).toBe('Old text');
   });
+  it('cannot be undone back into their fields once they are discarded', async () => {
+    edit();
+    retitle('Half a tit');
+    stop();
+    rememberMode('source');
+    edit();
+    const [title, text] = [field(), document.querySelector('.editor textarea')];
+    button('Discard it').click();
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Install')));
+    await tick();
+    expect(field()).not.toBe(title);
+    // The dialog gives the focus back to the text: its button is gone.
+    expect(confirmState.returnFocus()).toBe(document.querySelector('.editor textarea'));
+    expect(document.querySelector('.editor textarea')).not.toBe(text);
+  });
   it('are gone once saved', async () => {
     api.patch.mockImplementation(async () => page({ version: 2, title: 'Set up' }));
     edit();
@@ -433,8 +449,11 @@ describe('when someone else saves meanwhile', () => {
     await shows('Grace Hopper');
     button('View theirs').click();
     await shows('Theirs again');
+    const mine = field();
     button('Use theirs and discard mine').click();
     flushSync();
+    // Undo in the same field would mix them.
+    expect(field() === mine).toBe(false);
     expect(field().value).toBe('Theirs again');
   });
   it('shows a clash that only the server knew about, and saves nothing', async () => {

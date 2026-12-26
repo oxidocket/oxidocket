@@ -87,6 +87,7 @@ const leave = async () => {
   document.body.replaceChildren();
 };
 afterEach(async () => {
+  localStorage.removeItem('oxidocket.editorMode');
   await leave();
   answerConfirm(false);
   instance.maintenance = null;
@@ -185,6 +186,18 @@ it('an edited comment is kept as well', async () => {
   expect(text()).toContain('my correction');
 });
 
+it.each([['the same text', '', ''], ['another draft', 'Mine too', 'Mine too']])('undo brings nothing of one issue into another (%s)', async (_, draft, shown) => {
+  localStorage.setItem('oxidocket.editorMode', 'source');
+  saveDraft(second(), 'comment', draft);
+  await bothSeen();
+  const area = () => editor('Add a comment').querySelector('textarea');
+  const before = area();
+  before.focus();
+  props.issueKey = second();
+  await shows('Summary 2');
+  await vi.waitFor(() => (flushSync(), expect(area() === before).toBe(false)));
+  expect(area().value).toBe(shown);
+});
 describe('writing on while it is being saved', () => {
   it('a description stays open with what is newer, and saves that next', async () => {
     await writeAll();
@@ -266,6 +279,29 @@ describe('a comment without an answer', () => {
     await bothSeen();
   });
 
+  it('leaves the caret where someone writes on meanwhile', async () => {
+    localStorage.setItem('oxidocket.editorMode', 'source');
+    await leave();
+    app = mount(IssueDetail, { target: document.body, props });
+    await vi.waitFor(() => (flushSync(), expect(editor('Add a comment')).not.toBeNull()), { timeout: 4000 });
+    const area = () => editor('Add a comment').querySelector('textarea');
+    const type = (words) => {
+      area().focus();
+      area().setRangeText(words, area().selectionStart, area().selectionEnd, 'end');
+      area().dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+      flushSync();
+    };
+    type('secret');
+    const answer = slow(api.post);
+    await send();
+    type(' more');
+    area().setSelectionRange(9, 9);
+    answer.resolve({ id: 'c9', created_at: new Date().toISOString(), author: ada, body: 'secret' });
+    await vi.waitFor(() => (flushSync(), expect(area().value.trim()).toBe('more')));
+    await settle();
+    expect(document.activeElement === area()).toBe(true);
+    expect(area().value.slice(0, area().selectionStart).trim()).toBe('mo');
+    });
   it('is given a time limit, and nobody claims to know', async () => {
     lost();
     await send('my comment');

@@ -111,6 +111,19 @@ const COMMANDS = {
   removeBlock,
 };
 
+/** Numbers for the tasks of a list, ticks and all. (Milkdown's command makes plain items of them.) */
+function numberTasks({ selection: { $from, $to }, schema, tr }, dispatch) {
+  const { bullet_list, list_item, ordered_list } = schema.nodes;
+  const range = $from.blockRange($to, (node) => node.firstChild?.type === list_item);
+  const list = range?.parent;
+  if (list?.type !== bullet_list || !list.children.some((item) => item.attrs.checked !== null)) return false;
+  const at = $from.before(range.depth);
+  tr.setNodeMarkup(at, ordered_list, { order: 1, spread: list.attrs.spread });
+  list.forEach((item, offset, i) => tr.setNodeMarkup(at + 1 + offset, null, { ...item.attrs, listType: 'ordered', label: `${i + 1}.` }));
+  dispatch(tr.scrollIntoView());
+  return true;
+}
+
 /** Which toolbar buttons are on, from Milkdown's description of the selection. */
 function formatOf(ctx, state) {
   const f = getGfmFormat(ctx, state);
@@ -425,6 +438,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         const { tableStart, table } = selectedRect(view.state);
         view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(tableStart + table.content.size), -1)));
       }
+      if (action === 'numbers' && numberTasks(view.state, view.dispatch)) return;
       if (typeof command === 'function') command(view.state, view.dispatch, payload);
       else engine.run(command[0], payload ?? command[1]);
     },

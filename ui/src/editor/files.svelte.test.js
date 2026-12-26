@@ -296,8 +296,9 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     const { at, field } = await open(mode, `Hello\n\n${IMG(50)}`);
     send('paste', field(), { files: [png()] });
     await settled();
-    const typed = field();
     at.app.insertText('typed just now');
+    await settled();
+    const typed = field();
     at.app.moveFiles(new Map([[id(50), id(60)]]));
     await settled();
     expect(field()).toBe(typed);
@@ -485,7 +486,11 @@ it('takes a file out of the Markdown so that it can be undone', async () => {
   await settled();
   button('Cancel the upload of r.pdf').click();
   await settled();
-  document.execCommand = vi.fn(() => false);
+  document.execCommand = vi.fn((_, __, text) => {
+    area().setRangeText(text, area().selectionStart, area().selectionEnd, 'end');
+    area().dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  });
   const before = field();
   button('Remove r.pdf from the text').focus();
   button('Remove r.pdf from the text').click();

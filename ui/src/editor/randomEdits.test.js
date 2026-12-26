@@ -11,7 +11,7 @@ import { seenIn, seenInHtml } from './readingView.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
-// Known failures, about 1 in 7,000 edits, where no text is lost:
+// Known failures, about 1 in 4,000 to 7,000 edits, where no text is lost:
 //   - A table right after a line of text in a list in a list, as in
 //     `- 1. x` and `  | a | b |`: the editor shows its rows as lines of text,
 //     the reading view as a table. The saved text stays as it was written.
@@ -31,6 +31,15 @@ import { fakeLayout } from './testing.js';
 //     `ada+@example.com`.
 //   - Bullets or numbers for a selection that ends in a quote take in the whole
 //     quote, with what else is in it.
+//   - Bullets for tasks, and numbers for tasks that have numbers, take the tick
+//     off each item that is selected. One undo brings them back. (Numbers for
+//     tasks with bullets keep them.)
+//   - `![` typed at the end of an address, or another address with `&#58;` in the
+//     middle of one: the reading view takes it into the link.
+//   - `{sort=…}` in code that shows a sorted table, in a text with one: only the
+//     comparison here takes it out (`read`), readers see it.
+//   - `<b>` typed inside a mail link: the rest of its text is no longer in the link.
+//   - A list pasted into a list can get the marks of the list it lands in.
 //   - After an empty item at the end of a list in a list, the reading view puts
 //     the next paragraph one level further in.
 

@@ -189,8 +189,10 @@
       toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}${late.length ? `. Without ${inWords(late)}: add ${late.length === 1 ? 'it' : 'them'} there.` : ''}`, toOpen);
       if (another) {
         from = null;
-        summary = description = '';
+        summary = '';
+        // First, or the new description would keep the focus.
         summaryInput?.focus();
+        editor?.startFrom('');
       } else open = false;
     } catch (err) {
       if (mine === turn && err instanceof ApiError && err.status === 422) {

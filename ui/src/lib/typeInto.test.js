@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from 'vitest';
-import { typeChanges, typeInto } from './typeInto.js';
+import { difference, movedBy, succeed, typeChanges, typeInto } from './typeInto.js';
 
 let area;
 let other;
@@ -44,6 +44,48 @@ it('works where the browser cannot do that, and says so', () => {
   typeInto(area, 'three', 4, 7);
   expect([area.value, area.selectionStart]).toEqual(['one three', 9]);
   expect(heard).toHaveBeenCalledOnce();
+});
+it('never writes into another field when this one cannot take the focus', () => {
+  const next = document.body.appendChild(document.createElement('textarea'));
+  next.value = 'other';
+  next.focus();
+  area.value = 'mine';
+  area.disabled = true;
+  expect(typeInto(area, 'new', 0, 4)).toBe(false);
+  expect([area.value, next.value]).toEqual(['new', 'other']);
+  expect(typed).toEqual([]);
+  expect(document.activeElement).toBe(next);
+});
+it('sets a text of very many lines at once: the browser would take minutes', () => {
+  area.value = 'a b';
+  expect(typeInto(area, '\n'.repeat(5000), 1, 2)).toBe(false);
+  expect(typed).toEqual([]);
+  expect(area.value).toBe(`a${'\n'.repeat(5000)}b`);
+  expect(typeInto(area, 'c')).toBe(true);
+});
+it.each([
+  ['before what changed', 'one two three', 'one 2 three', 2, 2],
+  ['after it', 'one two three', 'one 2 three', 10, 8],
+  ['in it', 'one two three', 'one 2 three', 6, 5],
+  ['in what was written on', 'secret more', 'more', 9, 2],
+  ['in a text that stays', 'same', 'same', 3, 3],
+])('knows where a caret goes %s', (_, now, next, from, to) => expect(movedBy(difference(now, next), from)).toBe(to));
+it('a field in the place of another has its text, caret, focus and height, and forgets the rest', () => {
+  area.value = 'secret more';
+  area.style.height = '90px';
+  area.focus();
+  area.setSelectionRange(9, 11);
+  const take = succeed(area, 'more');
+  const next = document.createElement('textarea');
+  area.replaceWith(next);
+  take(next);
+  expect([next.value, next.selectionStart, next.selectionEnd, next.style.height]).toEqual(['more', 2, 4, '90px']);
+  expect(document.activeElement).toBe(next);
+  other.focus();
+  const later = document.body.appendChild(document.createElement('textarea'));
+  succeed(next, 'x')(later);
+  expect(later.value).toBe('x');
+  expect(document.activeElement).toBe(other);
 });
 it('leaves the focus where it is', () => {
   other.focus();
