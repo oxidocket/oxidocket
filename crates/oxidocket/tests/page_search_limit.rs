@@ -17,15 +17,20 @@ use serde_json::json;
 use sqlx::PgPool;
 use work_support::{issue, team};
 
+/// The same database, with at least so many connections as the tests need.
+async fn large(pool: &PgPool, connections: u32) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(connections)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn page_searches_at_once_are_limited_for_each_person(pool: PgPool) {
     let per_user = settings().per_user;
-    let large = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(u32::try_from(per_user * 2 + 4).unwrap())
-        .connect_with(pool.connect_options().as_ref().clone())
-        .await
-        .unwrap();
-    let app = TestApp::new(large);
+    let connections = u32::try_from(per_user * 2 + 4).unwrap();
+    let app = TestApp::new(large(&pool, connections).await);
     let t = team(&app, "OXI").await;
     let search = async |by: &TestUser| {
         let path = "/api/v1/search/pages?q=plan";
@@ -45,7 +50,7 @@ async fn page_searches_at_once_are_limited_for_each_person(pool: PgPool) {
 /// each: everyone else finds one. Who sends too many is told so.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
-    let app = TestApp::new(pool);
+    let app = TestApp::new(large(&pool, 16).await);
     let t = team(&app, "BLK").await;
     issue(&app, &t.member, "BLK", "One").await;
     // Something else holds the project for a while.
@@ -54,11 +59,15 @@ async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
         .execute(&mut *other)
         .await
         .unwrap();
-    let bulk = || {
-        let body = json!({ "issues": ["BLK-1"], "changes": { "priority": "high" } });
-        let path = "/api/v1/projects/BLK/issues/bulk-update";
-        app.post(path).token(&t.member).json(body).send()
+    let free = team(&app, "FRE").await;
+    issue(&app, &free.member, "FRE", "Other").await;
+    let bulk_in = |project: &str, by: &TestUser| {
+        let issue = format!("{project}-1");
+        let body = json!({ "issues": [issue], "changes": { "priority": "high" } });
+        let path = format!("/api/v1/projects/{project}/issues/bulk-update");
+        app.post(&path).token(by).json(body).send()
     };
+    let bulk = || bulk_in("BLK", &t.member);
     let others = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         for _ in 0..5 {
@@ -66,6 +75,10 @@ async fn many_bulk_updates_leave_connections_to_others(pool: PgPool) {
             let res = tokio::time::timeout(Duration::from_secs(2), asked).await;
             res.expect("a connection").assert_status(200);
         }
+        // Another project is not held up.
+        let asked = bulk_in("FRE", &free.member);
+        let res = tokio::time::timeout(Duration::from_secs(2), asked).await;
+        res.expect("a turn").assert_status(200);
         // Longer than a bulk update waits for its turn.
         tokio::time::sleep(Duration::from_millis(5500)).await;
         other.rollback().await.unwrap();

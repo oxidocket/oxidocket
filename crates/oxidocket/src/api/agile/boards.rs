@@ -28,7 +28,10 @@ use crate::{
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
-    search::error::{OqlProblem, SearchError},
+    search::{
+        error::{OqlProblem, SearchError},
+        guard,
+    },
     state::AppState,
     work::access,
 };
@@ -477,6 +480,7 @@ async fn move_card(
         .await?;
         // OQL is evaluated before the transaction takes the project lock.
         let (oql, _) = filter::oql_ids(&state.db, state.people(), user.id, &b.board).await?;
+        let _slot = guard::acquire_project(&state.db, user.id, b.project.id).await?;
         let mut tx = state.db.begin().await?;
         let moved = moves::move_card(
             &mut tx,
@@ -523,6 +527,7 @@ async fn rank_cards(
         ProjectRole::Member,
     )
     .await?;
+    let _slot = guard::acquire_project(&state.db, user.id, b.project.id).await?;
     let mut tx = state.db.begin().await?;
     let board = boards::get(&mut tx, &state.config.secret_key, b.board.id).await?;
     let changes = moves::rank_cards(&mut tx, &state.events, &board, &body).await?;

@@ -309,7 +309,7 @@ async fn bulk_update_issues(
         }
     }
     // Before the transaction, so that waiting takes no connection from others.
-    let _slot = guard::acquire(&state.db, user.id, guard::Class::Bulk).await?;
+    let _slot = guard::acquire_project(&state.db, user.id, p.id).await?;
     let mut tx = state.db.begin().await?;
     let updated = issues::bulk_update(
         &mut tx,
@@ -480,6 +480,7 @@ async fn rank_issue(
     let anchor = access::find_issue_id(&state.db, &ident)
         .await?
         .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
+    let _slot = guard::acquire_project(&state.db, user.id, i.project.id).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::rank(
         &mut tx,
