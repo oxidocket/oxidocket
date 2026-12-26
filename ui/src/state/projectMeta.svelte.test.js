@@ -109,7 +109,8 @@ describe('access that ends and comes back', () => {
     live.subscribe.mockReturnValue(() => {});
     vi.unstubAllGlobals();
   });
-  it('is found out when you are told that you are a member again', async () => {
+  // The stream ends with your access: what happens until it is back shows as a gap.
+  it.each(['member.added', 'resync'])('is found out when you are told that you are a member again (%s)', async (kind) => {
     const heard = new Map();
     live.subscribe.mockImplementation((topics, cb) => (heard.set(topics.join(), cb), () => heard.delete(topics.join())));
     session.user = { id: 'me' };
@@ -121,11 +122,11 @@ describe('access that ends and comes back', () => {
     await meta.load({ force: true });
     expect([meta.status, [...heard.keys()]]).toEqual(['missing', ['user:me']]);
     api.get.mockImplementation(usual);
-    heard.get('user:me')({ kind: 'member.added', data: {} });
+    heard.get('user:me')({ kind, data: {} });
     await vi.waitFor(() => expect(meta.status).toBe('ready'));
     // While you have it, the topic of the project says all there is to know.
     api.get.mockClear();
-    heard.get('user:me')({ kind: 'member.added', data: {} });
+    heard.get('user:me')({ kind, data: {} });
     expect(api.get).not.toHaveBeenCalled();
     leave();
     expect(heard.size).toBe(0);

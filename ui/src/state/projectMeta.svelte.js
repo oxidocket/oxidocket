@@ -202,7 +202,7 @@ class ProjectMeta {
       globalThis.addEventListener?.('focus', this.recheck);
       // Which project it is about does not matter: without access we know no id.
       const me = untrack(() => session.user?.id);
-      if (me) this.#unsubscribeOwn = live.subscribe([`user:${me}`], (ev) => ev.kind === 'member.added' && this.recheck());
+      if (me) this.#unsubscribeOwn = live.subscribe([`user:${me}`], (ev) => ['member.added', 'resync'].includes(ev.kind) && this.recheck());
       if (this.project) this.#subscribe();
     }
     return () => {
