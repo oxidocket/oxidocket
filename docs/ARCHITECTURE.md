@@ -497,7 +497,11 @@ place. On read, each reference is replaced by its address.
   signing out; a session that ends by itself does not ask. When an editor has
   to close (access, trash, move, switched off), `KeptDraft.svelte` shows what
   was written, to read and copy. What is typed during a save stays unsaved in
-  the open editor.
+  the open editor. A new place for long text follows the same rules: the editor
+  and its draft stay until the server has answered, an answer that comes late
+  touches only its own text, and Cancel asks (`askDiscard`). Test it for a slow
+  and a refused save, leaving, another item in the same editor, lost access, a
+  deleted item and signing out (`issues/detail/leaving.svelte.test.js`).
 - State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
   a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`

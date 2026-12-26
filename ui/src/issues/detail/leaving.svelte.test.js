@@ -6,6 +6,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
+import { focusoutOnRemoval } from '../../components/__fixtures__/focusout.js';
 import { paste } from '../../components/__fixtures__/paste.js';
 import { fakeLayout } from '../../editor/testing.js';
 
@@ -14,7 +15,7 @@ vi.mock('../../lib/api.js', async (original) => ({ ...(await original()), api: {
 vi.mock('../../state/live.svelte.js', () => ({ live: { subscribe: (_, fn) => (listeners.add(fn), () => listeners.delete(fn)) }, liveState: { status: 'live' } }));
 
 const { api, ApiError } = await import('../../lib/api.js');
-const { loadBasedDraft, loadDraft, setDraftOwner } = await import('../../lib/drafts.js');
+const { loadBasedDraft, loadDraft, saveDraft, setDraftOwner } = await import('../../lib/drafts.js');
 const { answerConfirm, confirmState } = await import('../../state/confirm.svelte.js');
 const { instance } = await import('../../state/instance.svelte.js');
 const { session } = await import('../../state/session.svelte.js');
@@ -41,6 +42,7 @@ const notFound = () => new ApiError(404, { type: 'not_found', status: 404, detai
 beforeAll(() => {
   modelModals();
   fakeLayout();
+  focusoutOnRemoval();
   Element.prototype.showPopover ??= () => {};
   Element.prototype.scrollIntoView ??= () => {};
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -353,7 +355,7 @@ describe('an edited comment', () => {
     expect(editor('Edit comment')).not.toBeNull();
     expect(loadDraft(issue.key, field)).toBe('Mine my correction');
     // Once is enough.
-    press('Edit comment', 'Save');
+    editor('Edit comment').querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, metaKey: true, bubbles: true, cancelable: true }));
     expect(api.patch).toHaveBeenCalledTimes(1);
     navigate('/projects');
     expect(confirmState.request?.title).toBe('Leave without saving?');
@@ -523,11 +525,18 @@ describe.each(ENDS)('when %s', (_, happens, says, why) => {
     expect(panel().textContent).toContain('my comment');
     expect(panel().textContent).toContain('Mine my correction');
     // The screen beside it says the same, and stays until you close the issue.
-    expect(document.querySelector('h1').textContent).toBeTruthy();
+    expect(document.querySelector(says.startsWith('Tickets') && !path ? '.panel h2' : 'h1').textContent.trim()).toBe(says);
     expect(nav.path).toBe(at);
     button('Close', panel()).click();
     await vi.waitFor(() => (flushSync(), expect(panel()).toBeNull()));
     expect(confirmState.request).toBeNull();
+    // Closed is closed: a later link finds what any link finds here.
+    if (path) {
+      navigate(`${at}?issue=${issue.key}`);
+      await new Promise((done) => setTimeout(done, 20));
+      flushSync();
+      expect(panel()).toBeNull();
+    }
     if (says.startsWith('Tickets') && !path) await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
   });
 });
@@ -630,4 +639,110 @@ it('a new viewer who was writing a comment does not press shortcuts', async () =
   const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
   document.body.dispatchEvent(e);
   expect(e.defaultPrevented).toBe(true);
+});
+
+describe('the comments of an issue', () => {
+  const activity = (answers) => {
+    const usual = api.get.getMockImplementation();
+    api.get.mockImplementation((path) => (/\/activity/.test(path) && answers.length ? answers.shift()() : usual(path)));
+  };
+  it('are never those of the issue before, whatever comes late or not at all', async () => {
+    await bothSeen();
+    await shows('Another');
+    const [late, next] = [Promise.withResolvers(), Promise.withResolvers()];
+    activity([() => late.promise, () => next.promise]);
+    emit('comment.updated');
+    flushSync();
+    props.issueKey = second();
+    await shows('Summary 2');
+    expect(document.querySelector('.comment')).toBeNull();
+    late.resolve({ items: comments, next_cursor: null });
+    await new Promise((done) => setTimeout(done, 10));
+    flushSync();
+    expect(document.querySelector('.comment')).toBeNull();
+    expect(text()).not.toContain('Nothing here yet.');
+    next.reject(new Error('offline'));
+    await shows('Nothing here yet.');
+  });
+  it('that failed late do not count for the next issue', async () => {
+    await bothSeen();
+    await shows('Another');
+    const [late, next] = [Promise.withResolvers(), Promise.withResolvers()];
+    activity([() => late.promise, () => next.promise]);
+    emit('comment.updated');
+    flushSync();
+    props.issueKey = second();
+    await shows('Summary 2');
+    late.reject(new Error('offline'));
+    await new Promise((done) => setTimeout(done, 10));
+    expect(text()).not.toContain('Nothing here yet.');
+    next.resolve({ items: [], next_cursor: null });
+    await shows('Nothing here yet.');
+  });
+  it('that are not loaded are not called deleted', async () => {
+    await leave();
+    saveDraft(issue.key, 'comment-c1', 'my correction');
+    activity([() => Promise.reject(new Error('offline'))]);
+    app = mount(IssueDetail, { target: document.body, props });
+    await shows('Nothing here yet.');
+    await new Promise((done) => setTimeout(done, 10));
+    expect(text()).not.toContain('was deleted');
+  });
+});
+it('nothing is called unsaved while it is on its way, and another comment is edited', async () => {
+  await edit(' my correction');
+  const answer = slow(api.patch);
+  press('Edit comment', 'Save');
+  await edit(' for the other', 'c2');
+  await new Promise((done) => setTimeout(done, 10));
+  expect(text()).not.toContain('You have unsaved changes');
+  answer.resolve({ id: 'c1' });
+  await shows('Mine my correction');
+  expect(text()).not.toContain('You have unsaved changes');
+  expect(editor('Edit comment').textContent).toContain('for the other');
+});
+it('going back to what a comment was is a change once it is saved', async () => {
+  const surface = await edit(' my correction');
+  const answer = slow(api.patch);
+  press('Edit comment', 'Save');
+  await write('Edit comment', ' and more');
+  answer.resolve({ id: 'c1' });
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain('not saved yet'));
+  surface.focus();
+  getSelection().selectAllChildren(surface);
+  document.dispatchEvent(new Event('selectionchange'));
+  paste(surface, 'Mine');
+  await leave();
+  expect(loadDraft(issue.key, 'comment-c1')).toBe('Mine');
+});
+it('letters typed into a comment that is deleted are not shortcuts', async () => {
+  await new Promise((done) => setTimeout(done, 1100));
+  await edit(' my correction');
+  comments = comments.slice(1);
+  emit('comment.deleted');
+  await shows('The comment was deleted.');
+  const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
+  document.body.dispatchEvent(e);
+  expect(e.defaultPrevented).toBe(true);
+});
+it('the last words of a description stay with its issue when another one is shown', async () => {
+  await bothSeen();
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()));
+  button('Edit description').click();
+  await write('Description', ' my last words');
+  props.issueKey = second();
+  flushSync();
+  expect(loadBasedDraft(issue.key, 'description')).toMatchObject({ text: expect.stringContaining('my last words'), base: { text: 'Text' } });
+  await new Promise((done) => setTimeout(done, 250));
+  expect(loadBasedDraft(second(), 'description')).toBeNull();
+  expect(editor('Description')).toBeNull();
+});
+it.each([['is deleted', () => ((comments = comments.slice(1)), emit('comment.deleted'))], ['may not be changed any more', () => ((project.my_role = 'viewer'), emit('member.updated'))]])('letters that only the browser has yet are kept when a comment %s', async (_, happens) => {
+  const surface = await edit('');
+  const paragraph = surface.querySelector('p');
+  paragraph.firstChild.data += ' LAST';
+  getSelection().collapse(paragraph.firstChild, paragraph.firstChild.data.length);
+  happens();
+  await shows('is kept in this tab');
+  expect(text()).toContain('Mine LAST');
 });
