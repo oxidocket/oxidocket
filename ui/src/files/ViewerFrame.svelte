@@ -9,12 +9,13 @@
   import { tooltip } from '../lib/tooltip.js';
 
   /**
-   * @type {{ label: string, href: string, full?: boolean, tall?: number,
+   * @type {{ label: string, href: string, full?: boolean, tall?: number, simplified?: string|false,
    *          pages?: import('svelte').Snippet, zoom?: import('svelte').Snippet, more?: import('svelte').Snippet, last?: import('svelte').Snippet,
    *          under?: import('svelte').Snippet, children: import('svelte').Snippet }}
+   * `simplified`: say that the document may lack parts of the file, in an element with this id.
    * `href`: the file itself, to download. `tall`: height of a page for a width of 1.
    */
-  let { label, href, full = false, tall = Math.SQRT2, pages, zoom, more, last, under, children } = $props();
+  let { label, href, full = false, tall = Math.SQRT2, simplified = false, pages, zoom, more, last, under, children } = $props();
 </script>
 
 <div class="viewer" class:full>
@@ -35,9 +36,26 @@
   </div>
   {@render under?.()}
   <div class="body" style:--tall={tall}>{@render children()}</div>
+  {#if simplified}
+    <p class="simplified" id={simplified}>
+      Simplified preview. Some charts, form fields and embedded content may be missing.
+      <a {href} download target="_blank" rel="noopener">Download the file</a> to see all of it.
+    </p>
+  {/if}
 </div>
 
 <style>
+  .simplified {
+    flex: none;
+    margin: 0;
+    padding: var(--space-1-5) var(--space-2);
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+  .simplified a {
+    color: var(--accent);
+  }
   .viewer {
     container-type: inline-size;
     display: flex;

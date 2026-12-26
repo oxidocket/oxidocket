@@ -12,10 +12,11 @@ import { live, liveState } from '../state/live.svelte.js';
  * What the screen shows.
  *   `none`: the card, and nothing to say
  *   `busy`: the card and `note`: a preview is on its way
- *   `ready`: the document at `url`; `cut`: it is only the beginning of the file
+ *   `ready`: the document at `url`; `cut`: it is only the beginning of the file,
+ *     `simplified`: it was converted, and may lack parts of the file
  *   `failed`: the card and `note`; `again`: asking again may help
  *   `gone`: the file is deleted, or not ours to read any more
- * @typedef {{ kind: 'none'|'busy'|'ready'|'failed'|'gone', note?: string, url?: string, cut?: boolean, again?: boolean }} Shown
+ * @typedef {{ kind: 'none'|'busy'|'ready'|'failed'|'gone', note?: string, url?: string, cut?: boolean, simplified?: boolean, again?: boolean }} Shown
  */
 
 const FAILED = {
@@ -30,7 +31,8 @@ const FAILED = {
 export function shownFor({ state, reason, content_url: url, truncated }) {
   switch (state) {
     case 'ready':
-      return { kind: 'ready', url, cut: !!truncated };
+      // Only a PDF is shown as it is.
+      return { kind: 'ready', url, cut: !!truncated, simplified: !/\/attachments\/[^/]+\/content$/.test(url) };
     case 'available':
     case 'waiting':
       return { kind: 'busy', note: 'Waiting for the preview…' };

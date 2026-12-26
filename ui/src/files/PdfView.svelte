@@ -13,13 +13,15 @@
   import ViewerFrame from './ViewerFrame.svelte';
 
   /**
-   * @type {{ doc: any, label: string, href: string, cut?: boolean, full?: boolean, paused?: boolean, start?: number,
+   * @type {{ doc: any, label: string, href: string, cut?: boolean, simplified?: boolean, full?: boolean, paused?: boolean, start?: number,
    *          onpage?: (index: number) => void, ontoggle: (e: MouseEvent) => void }}
-   * `cut`: the document is only the beginning of the file. `paused`: the full-screen view shows it now.
+   * `cut`: the document is only the beginning of the file. `simplified`: it was converted, and may lack parts of it. `paused`: the full-screen view shows it now.
    * `start`: the page to begin with, from 0. `ontoggle`: into or out of the full-screen view.
    */
-  let { doc, label, href, cut = false, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
+  let { doc, label, href, cut = false, simplified = false, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
 
+  const uid = $props.id();
+  const noteId = $derived(simplified && `${uid}-simplified`);
   const EDGE = 10;
   const count = untrack(() => Math.min(doc.pageCount, MAX_PAGES));
   const first = untrack(() => doc.size);
@@ -257,7 +259,7 @@
 
 <svelte:window onresize={() => (density = globalThis.devicePixelRatio || 1)} />
 
-<ViewerFrame {label} {href} {full} tall={first.height / first.width}>
+<ViewerFrame {label} {href} {full} tall={first.height / first.width} simplified={noteId}>
   {#snippet pages()}
     <IconButton icon="chevron-left" size="sm" label="Previous page" tip={!full} disabled={current === 0} onclick={() => goTo(current - 1)} />
     <label class="entry">
@@ -307,7 +309,7 @@
   {/snippet}
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (it scrolls, by keyboard too) -->
-  <div class="scroller" role="region" aria-label="Pages of {label}" tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
+  <div class="scroller" role="region" aria-label="Pages of {label}" aria-describedby={noteId || undefined} tabindex="0" data-autofocus data-pages bind:this={scroller} {@attach measure} onscroll={scrolled} onwheel={wheel} onkeydown={key}>
     <div class="pages" style:width="{spread}px" style:height="{layout.height}px">
       {#each drawn as index (index)}
         <div class="place" style:top="{layout.tops[index]}px" style:left="{(spread - layout.sizes[index].width) / 2}px">

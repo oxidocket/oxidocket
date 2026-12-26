@@ -77,6 +77,8 @@ describe('files in a text', () => {
     expect(doc.opened.map((d) => d.url)).toEqual([CONTENT]);
     expect(box.querySelector('[role=region]').getAttribute('aria-label')).toBe('Pages of report.pdf');
     expect(box.querySelector('.count').textContent).toBe('of 3');
+    expect(box.querySelector('.simplified')).toBeNull();
+    expect(box.querySelector('[role=region]').hasAttribute('aria-describedby')).toBe(false);
   });
 
   it('keeps the card of an office file until its preview is there, and downloads the file itself', async () => {
@@ -84,10 +86,14 @@ describe('files in a text', () => {
     await show({ kind: 'busy', note: 'Preparing the preview…' });
     expect(note()).toBe('Preparing the preview…');
     expect(box.querySelector('.md-shown')).toBeNull();
-    await show({ kind: 'ready', url: '/api/v1/attachments/x/preview/content', cut: true });
+    await show({ kind: 'ready', url: '/api/v1/attachments/x/preview/content', cut: true, simplified: true });
     expect(box.querySelector('.md-shown')).not.toBeNull();
     expect(box.querySelector('.download').getAttribute('href')).toBe(CONTENT);
     expect(box.querySelector('.cut').textContent).toContain('ends after 3 pages');
+    const simplified = box.querySelector('.simplified');
+    expect(simplified.textContent).toContain('Some charts, form fields and embedded content may be missing.');
+    expect(simplified.querySelector('a').getAttribute('href')).toBe(CONTENT);
+    expect(box.querySelector('[role=region]').getAttribute('aria-describedby')).toBe(simplified.id);
   });
 
   it.each(['password', 'damaged', 'browser', 'slow', 'offline', 'changed', 'refused', 'signedOut', 'maintenance', 'code'])('goes back to the card and says why: %s', async (reason) => {
