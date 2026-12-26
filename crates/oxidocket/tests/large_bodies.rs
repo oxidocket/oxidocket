@@ -77,7 +77,17 @@ async fn many_small_values_are_refused(pool: PgPool) {
         res.assert_status(400);
         assert!(res.text().contains("values"), "{path}: {}", res.text());
     }
-    // Any tree is fine for preferences, but no large one.
+    // Any tree is fine for preferences, but no large one, nor one of many
+    // objects: those take far more memory than their text.
+    for (objects, status) in [(198, 200), (199, 422)] {
+        let list = vec![json!({}); objects];
+        app.put("/api/v1/me/preferences")
+            .token(&session)
+            .json(json!({ "j": list }))
+            .send()
+            .await
+            .assert_status(status);
+    }
     app.put("/api/v1/me/preferences")
         .token(&session)
         .body("application/json", format!(r#"{{"j":{many}}}"#))

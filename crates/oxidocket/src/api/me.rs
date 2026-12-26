@@ -49,6 +49,9 @@ pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 pub const DEFAULT_THEME: &str = "dark";
 /// Serialized preferences are capped so the column cannot be abused as storage.
 pub const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
+/// Objects and lists in them. Each takes up to 1 KB of memory, however short its
+/// text is, while the request waits for the database.
+const MAX_PREFERENCES_GROUPS: usize = 200;
 pub const MAX_TOKEN_NAME: usize = 100;
 pub const MAX_ACTIVE_TOKENS: i64 = 100;
 /// Token scopes, weakest first. Each scope implies the ones before it.
@@ -244,8 +247,18 @@ async fn get_preferences(State(state): State<AppState>, user: AuthUser) -> ApiRe
     Ok(Json(load_preferences(&state, user.id).await?))
 }
 
+/// How many objects and lists `value` has, itself included.
+fn groups(value: &Value) -> usize {
+    match value {
+        Value::Object(members) => 1 + members.values().map(groups).sum::<usize>(),
+        Value::Array(items) => 1 + items.iter().map(groups).sum::<usize>(),
+        _ => 0,
+    }
+}
+
 /// Replace your UI preferences: `{ "theme": "dark" | "light" | "system", ... }`.
-/// Other keys are free-form UI settings (16 KiB max in total).
+/// Other keys are free-form UI settings (16 KiB max in total, with at most
+/// 200 objects and lists).
 #[utoipa::path(
     put, path = "/me/preferences", tag = "me", operation_id = "putPreferences",
     request_body = Object,
@@ -274,6 +287,14 @@ async fn put_preferences(
         errs.add(
             "preferences",
             [format!("must be at most {MAX_PREFERENCES_BYTES} bytes")],
+        );
+    }
+    if groups(&prefs) > MAX_PREFERENCES_GROUPS {
+        errs.add(
+            "preferences",
+            [format!(
+                "must have at most {MAX_PREFERENCES_GROUPS} objects and lists"
+            )],
         );
     }
     // serde_json escapes NUL as \u0000, which jsonb cannot store.
