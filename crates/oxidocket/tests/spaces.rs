@@ -791,7 +791,8 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     .await
     .unwrap();
     let doc = Some(id(&project.json).to_owned());
-    let pages = json!({ "pages": 1, "other_side": "a personal space" });
+    let pages =
+        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal space" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
     let read = get(&app, &w.root, "/admin/audit").await.text();
