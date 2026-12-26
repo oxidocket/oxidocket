@@ -16,6 +16,7 @@ use super::{
 use crate::{
     auth::authz::ProjectRole,
     error::{ApiError, ApiResult},
+    notifications,
     work::{access::ProjectAccess, rank::Placement},
 };
 
@@ -124,6 +125,7 @@ pub async fn move_page(
     if leaves {
         fields.push("project");
         move_texts(w, target.id, &ids).await?;
+        notifications::pages_moved(w.conn, &ids, target.id).await?;
         tree::check_text(w.conn, target.id).await?;
         // Two entries, one in the log of each project. Neither names the
         // other: not everyone who reads one may know of it.

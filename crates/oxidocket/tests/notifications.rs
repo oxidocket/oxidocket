@@ -493,7 +493,12 @@ async fn notifications_arrive_live_on_the_user_topic(pool: PgPool) {
     drain(&app).await;
     let (kind, ev) = sse.next().await;
     assert_eq!(kind, "notification.created");
-    assert_eq!(ev["data"]["unread"], 1);
+    // It says that something is new, not how much: nothing was counted.
+    let entry = inbox(&app, &t.viewer).await[0].clone();
+    let what = json!({
+        "id": entry["id"], "issue_id": entry["issue"]["id"], "page_id": null, "space_id": null,
+    });
+    assert_eq!(ev["data"], what);
     app.post("/api/v1/notifications/read")
         .token(&t.viewer)
         .json(json!({ "all": true }))
@@ -502,7 +507,7 @@ async fn notifications_arrive_live_on_the_user_topic(pool: PgPool) {
         .assert_status(200);
     let (kind, ev) = sse.next().await;
     assert_eq!(kind, "notifications.read");
-    assert_eq!(ev["data"]["unread"], 0);
+    assert_eq!(ev["data"], json!({ "ids": null }));
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -890,28 +895,28 @@ async fn mentions_arrive_after_many_that_are_hidden(pool: PgPool) {
     assert_eq!(got[0]["more_pages_count"], 1);
 }
 
-/// What one author can do to someone's inbox has an end: it is as large, and
-/// as fast, with thousands of mentions as with a few.
-#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn thousands_of_mentions_take_no_more_room_than_a_few(pool: PgPool) {
-    use oxidocket::notifications::{self, Activity, MAX_PAGES, MAX_UNREAD};
-    let app = TestApp::new(pool);
-    let t = team(&app, "MEN").await;
-    let pages: Vec<uuid::Uuid> = sqlx::query_scalar(
+/// `n` pages in the project, written straight to the database.
+async fn seed_pages(app: &TestApp, project: uuid::Uuid, n: i32) -> Vec<uuid::Uuid> {
+    sqlx::query_scalar(
         "INSERT INTO pages (id, short_id, project_id, title, slug, body, rank, version)
          SELECT gen_random_uuid(), 'a' || translate(lpad(n::text, 7, '0'), '01', 'xy'), $1, 't', 't' || n, '', n::text, 1
-           FROM generate_series(1, 2000) n RETURNING id",
+           FROM generate_series(1, $2) n RETURNING id",
     )
-    .bind(t.id().parse::<uuid::Uuid>().expect("id"))
+    .bind(project)
+    .bind(n)
     .fetch_all(app.db())
     .await
-    .expect("pages");
+    .expect("pages")
+}
+
+async fn queue_mentions(app: &TestApp, by: &TestUser, of: &TestUser, pages: &[uuid::Uuid]) {
+    use oxidocket::notifications::{self, Activity};
     let mut tx = app.db().begin().await.expect("tx");
-    for page in &pages {
+    for page in pages {
         let activity = Activity {
             page_id: Some(*page),
-            actor_id: t.member.id,
-            mentioned: vec![t.viewer.id],
+            actor_id: by.id,
+            mentioned: vec![of.id],
             at: chrono::Utc::now(),
             ..Activity::default()
         };
@@ -920,75 +925,285 @@ async fn thousands_of_mentions_take_no_more_room_than_a_few(pool: PgPool) {
             .expect("queue");
     }
     tx.commit().await.expect("commit");
+}
 
-    // They are spread over time, so that somebody else's is next.
-    let due = |wait: &'static str| {
-        let sql = format!("SELECT count(*) FROM jobs WHERE run_at <= now() + interval '{wait}'");
-        let db = app.db().clone();
-        async move {
-            let jobs: sqlx::Result<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .fetch_one(&db)
-                .await;
-            jobs.expect("count")
-        }
-    };
-    let all = i64::try_from(pages.len()).expect("count");
-    assert!(due("10 seconds").await < all / 2);
-    assert_eq!(due("1 minute").await, all);
+/// What one author can do to someone's inbox has an end: it has no more
+/// entries with thousands of mentions than with a few.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn thousands_of_mentions_take_no_more_room_than_a_few(pool: PgPool) {
+    use oxidocket::notifications::{MAX_PAGES, MAX_UNREAD};
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let all: usize = 2000;
+    let pages = seed_pages(&app, t.id().parse().expect("id"), 2000).await;
+    queue_mentions(&app, &t.member, &t.viewer, &pages).await;
+
+    // Whatever one person has caused, somebody else's is next.
     let ticket = json!({ "summary": "t", "description": "@men_member" });
     create_issue(&app, &t.admin, "MEN", ticket).await;
-    let share = usize::try_from(notifications::SHARE).expect("share");
-    let mut before = 0;
-    while unread(&app, &t.member).await == 0 {
+    for _ in 0..2 {
         assert!(jobs::run_once(&app.state, "test").await.expect("a job"));
-        before += 1;
-        assert!(before < 20 * share, "it waits for all of the others");
     }
+    assert_eq!(unread(&app, &t.member).await, 1);
 
-    sqlx::query("UPDATE jobs SET run_at = now()")
-        .execute(app.db())
-        .await
-        .expect("now");
     drain(&app).await;
-    let rows: (i64, i32, i64) = sqlx::query_as(
-        "SELECT count(*), max(cardinality(page_ids)), sum(events) FROM notifications WHERE user_id = $1",
-    )
-    .bind(t.viewer.id)
-    .fetch_one(app.db())
-    .await
-    .expect("rows");
-    assert_eq!(rows, (MAX_UNREAD + 1, MAX_PAGES, all));
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE user_id = $1")
+        .bind(t.viewer.id)
+        .fetch_one(app.db())
+        .await
+        .expect("rows");
+    assert_eq!(rows, MAX_UNREAD + 1);
     assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
     let first = async || inbox(&app, &t.viewer).await[0].clone();
-    let entry = first().await;
     let named = |entry: &Value| entry["more_pages"].as_array().expect("pages").len();
-    assert_eq!(named(&entry), 19);
-    assert_eq!(entry["more_pages_count"], all - MAX_UNREAD - 1);
-
-    // None of the pages that it names is there any more. It says how many
-    // others there were, and nothing of those.
-    let hide = "UPDATE pages SET deleted_at = now(), trash_root_id = id
-                 WHERE id IN (SELECT unnest(page_ids) FROM notifications)";
-    sqlx::query(hide).execute(app.db()).await.expect("trash");
+    let single = usize::try_from(MAX_UNREAD).expect("limit");
+    // It counts to a thousand.
     let entry = first().await;
-    assert_eq!((&entry["page"], named(&entry)), (&Value::Null, 0));
-    assert_eq!(
-        entry["more_pages_count"],
-        all - MAX_UNREAD - i64::from(MAX_PAGES)
-    );
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
-    // Without the project, there is nothing to say.
-    let leave = format!("/projects/MEN/members/{}", t.viewer.id);
-    call(
-        &app,
-        &t.admin,
-        axum::http::Method::DELETE,
-        &leave,
-        Value::Null,
+    assert_eq!(named(&entry), MAX_PAGES - 1);
+    assert_eq!(entry["more_pages_count"], 999);
+
+    // Most of them go, the newest too: it names others that are left.
+    sqlx::query(
+        "UPDATE pages SET deleted_at = now(), trash_root_id = id
+          WHERE id IN (SELECT page_id FROM notification_pages ORDER BY mentioned_at DESC LIMIT $1)",
     )
-    .await;
+    .bind(i64::try_from(all - single - 100).expect("count"))
+    .execute(app.db())
+    .await
+    .expect("trash");
+    let entry = first().await;
+    assert_eq!(entry["page"]["project"]["key"], "MEN");
+    assert_eq!(named(&entry), MAX_PAGES - 1);
+    assert_eq!(entry["more_pages_count"], 99);
+    assert_eq!(entry["events"], 100);
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+
+    // With none left, or without the project, there is nothing to say.
+    let hide = "UPDATE pages SET deleted_at = now(), trash_root_id = id
+                 WHERE deleted_at IS NULL AND id IN (SELECT page_id FROM notification_pages)";
+    sqlx::query(hide).execute(app.db()).await.expect("trash");
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD);
+    leave(&app, "MEN", &t.admin, &t.viewer).await;
     assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
     assert_eq!(unread(&app, &t.viewer).await, 0);
+}
+
+async fn leave(app: &TestApp, project: &str, admin: &TestUser, who: &TestUser) {
+    let path = format!("/projects/{project}/members/{}", who.id);
+    call(app, admin, axum::http::Method::DELETE, &path, Value::Null).await;
+}
+
+/// A mention is news again a day after the last one in the same page, whatever
+/// other pages in the same entry did meanwhile. And one page counts once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_entry_for_many_knows_when_each_page_mentioned_you(pool: PgPool) {
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    mention_in_pages(&app, &t.member, "MEN", MAX_UNREAD).await;
+    let mut pages = Vec::new();
+    for _ in 0..2 {
+        pages.push(write_page(&app, &t.member, "MEN", "@men_viewer").await);
+        drain(&app).await;
+    }
+    let again = async || {
+        edit_page(&app, &t.member, &pages[0], "-").await;
+        edit_page(&app, &t.member, &pages[0], "@men_viewer").await;
+        drain(&app).await;
+    };
+    let entry = async || inbox(&app, &t.viewer).await[0].clone();
+    let before = entry().await;
+    assert_eq!(before["more_pages_count"], 1);
+    again().await;
+    assert_eq!(entry().await, before, "the same day, it is no news");
+
+    // A day later it is, and still one page. The other page is as new as ever.
+    let age = async || {
+        sqlx::query(
+            "UPDATE notification_pages SET mentioned_at = mentioned_at - interval '25 hours'
+              WHERE page_id = $1",
+        )
+        .bind(
+            pages[0]["id"]
+                .as_str()
+                .expect("id")
+                .parse::<uuid::Uuid>()
+                .expect("id"),
+        )
+        .execute(app.db())
+        .await
+        .expect("a day");
+    };
+    age().await;
+    again().await;
+    let after = entry().await;
+    assert_ne!(after["id"], before["id"]);
+    assert_eq!(after["page"]["id"], pages[0]["id"]);
+    assert_eq!(
+        (&after["more_pages_count"], &after["events"]),
+        (&json!(1), &json!(2))
+    );
+
+    // Also when the entry was read, and changed an hour ago.
+    let all = json!({ "all": true });
+    call(
+        &app,
+        &t.viewer,
+        axum::http::Method::POST,
+        "/notifications/read",
+        all,
+    )
+    .await;
+    again().await;
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+    age().await;
+    again().await;
+    assert_eq!(unread(&app, &t.viewer).await, 1);
+}
+
+/// What someone can see does not depend on where a page was when it told them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn mentions_go_with_pages_that_move(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "OLD").await;
+    work_support::create_project(&app, &t.admin, "NEW").await;
+    add_member(&app, "NEW", &t.admin, &t.member, "member").await;
+    add_member(&app, "NEW", &t.admin, &t.viewer, "viewer").await;
+    let mention = async |project: &str, n| {
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            let page = write_page(&app, &t.member, project, "@old_viewer").await;
+            ids.push(page["id"].clone());
+            drain(&app).await;
+        }
+        ids
+    };
+    let single = mention("OLD", MAX_UNREAD).await;
+    let old = mention("OLD", 3).await;
+    let new = mention("NEW", 1).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    for page in [&old[0], &old[1], &single[0]] {
+        let to = json!({ "project": "NEW", "parent_id": null });
+        let path = format!("{}/move", page_path(page));
+        call(&app, &t.admin, Method::POST, &path, to).await;
+    }
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    leave(&app, "OLD", &t.admin, &t.viewer).await;
+    let got = inbox(&app, &t.viewer).await;
+    assert_eq!(got.len(), 2);
+    assert_eq!(unread(&app, &t.viewer).await, 2);
+    assert_eq!(got[0]["page"]["id"], new[0]);
+    let more: Vec<&Value> = got[0]["more_pages"]
+        .as_array()
+        .expect("pages")
+        .iter()
+        .map(|p| &p["id"])
+        .collect();
+    assert_eq!(more, [&old[1], &old[0]]);
+    assert_eq!(got[1]["page"]["id"], single[0]);
+}
+
+/// How many rows and index entries of `notifications` `work` reads.
+async fn rows_read(app: &TestApp, work: impl AsyncFnOnce(&mut sqlx::PgConnection)) -> i64 {
+    let mut tx = app.db().begin().await.expect("tx");
+    work(&mut tx).await;
+    sqlx::query_scalar(
+        "SELECT sum(pg_stat_get_xact_tuples_returned(oid))::bigint FROM pg_class
+          WHERE oid = 'notifications'::regclass
+             OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'notifications'::regclass)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("rows read")
+}
+
+/// Whatever is hidden from someone displaces nothing that they can see, and
+/// reading their inbox does not even touch it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hidden_entries_cost_nothing_and_hide_nothing(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    mention_in_pages(&app, &t.member, "MEN", 3).await;
+    for key in ["LFT", "OFF"] {
+        work_support::create_project(&app, &t.member, key).await;
+        add_member(&app, key, &t.member, &t.viewer, "viewer").await;
+        create_issue(&app, &t.member, key, json!({ "summary": "t" })).await;
+    }
+    mention_in_pages(&app, &t.member, "OFF", 2).await;
+    let seed = async |n: i32| {
+        sqlx::query(
+            "INSERT INTO notifications (id, user_id, issue_id, project_id, reasons, updated_at)
+             SELECT gen_random_uuid(), $1, i.id, i.project_id, ARRAY['mentioned'], now() + interval '1 minute'
+               FROM issues i, generate_series(1, $2)",
+        )
+        .bind(t.viewer.id)
+        .bind(n)
+        .execute(app.db())
+        .await
+        .expect("seed");
+    };
+    seed(10).await;
+    assert_eq!(unread(&app, &t.viewer).await, 25);
+    // Removed from one project, and in the other the tickets are switched off.
+    leave(&app, "LFT", &t.member, &t.viewer).await;
+    let off = json!({ "tickets_enabled": false });
+    call(&app, &t.member, Method::PATCH, "/projects/OFF", off).await;
+
+    let read = async || {
+        rows_read(&app, async |conn| {
+            let me = t.viewer.id;
+            let key = &app.state.config.secret_key;
+            assert_eq!(
+                notifications::unread_count(conn, me).await.expect("badge"),
+                5
+            );
+            for unread in [true, false] {
+                let list = notifications::list(conn, key, me, unread, None, 50).await;
+                assert_eq!(list.expect("inbox").len(), 5);
+            }
+        })
+        .await
+    };
+    let few = read().await;
+    assert!(few < 100, "{few} rows for 5 entries");
+    seed(5_000).await;
+    // With and without statistics, as they come late after such a burst.
+    for statistics in [false, true] {
+        if statistics {
+            sqlx::query("ANALYZE notifications")
+                .execute(app.db())
+                .await
+                .expect("analyze");
+        }
+        let many = read().await;
+        assert!(many < 200, "{many} rows with many hidden, {few} with few");
+    }
+
+    // Read at once, the hidden ones too, and only the others are counted. What
+    // arrives after the request stays unread.
+    sqlx::query(
+        "UPDATE notifications SET arrived_at = now() + interval '1 minute'
+          WHERE id = (SELECT id FROM notifications WHERE page_id IS NOT NULL LIMIT 1)",
+    )
+    .execute(app.db())
+    .await
+    .expect("later");
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.viewer)
+        .json(json!({ "all": true }))
+        .send()
+        .await;
+    assert_eq!(res.json, json!({ "marked": 4, "unread": 1 }));
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE read_at IS NULL")
+        .fetch_one(app.db())
+        .await
+        .expect("left");
+    assert_eq!(left, 1);
 }
 
 /// Tickets have an entry each, and the badge does not count them all.
@@ -1025,7 +1240,10 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "MEN").await;
     write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.member, "MEN", ticket).await;
     drain(&app).await;
+    let id = inbox(&app, &t.viewer).await[0]["id"].clone();
     let slow = "CREATE OR REPLACE FUNCTION page_role_of(p_user uuid, p_project uuid) RETURNS text
                 LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(20) $$";
     sqlx::query(slow).execute(app.db()).await.expect("slow");
@@ -1038,8 +1256,16 @@ async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
             .await
             .assert_status(503);
     }
+    // Marking does not depend on counting.
+    let res = app
+        .post("/api/v1/notifications/read")
+        .token(&t.viewer)
+        .json(json!({ "ids": [id] }))
+        .send()
+        .await;
+    assert_eq!(res.json, json!({ "marked": 1, "unread": null }));
     assert!(started.elapsed().as_secs() < 15);
-    // A notice about a space arrives without a number.
+    // A notice about a space does not count either.
     let mut tx = app.db().begin().await.expect("tx");
     let project = t.id().parse().expect("id");
     let (events, admin) = (&app.state.events, Some(t.admin.id));
