@@ -307,6 +307,16 @@ describe('history and places', () => {
     router.navigate('/other', { replace: true, backIf: (from) => from === '/list' });
     expect(win.location.pathname).toBe('/list');
   });
+  it('corrects the view along with the path, without a new entry', () => {
+    const { win, router } = start('/list');
+    router.navigate('/new?view=new');
+    const before = win.history.state;
+    router.correct('/page?view=edit');
+    expect(win.location.pathname + win.location.search).toBe('/page?view=edit');
+    expect(win.history.state).toBe(before);
+    router.correct('/better');
+    expect(win.location.search).toBe('?view=edit');
+  });
   it('keeps the place when the address is corrected', () => {
     const { win, go, router } = start('/a');
     router.correct('/better');

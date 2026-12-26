@@ -30,6 +30,7 @@ let other;
 let page;
 let answer;
 let component;
+const props = $state({ params: {}, query: {} });
 let n = 0;
 
 beforeAll(() => {
@@ -71,7 +72,8 @@ function leave() {
 function open(path, params, query) {
   history.replaceState(null, '', path + '?' + new URLSearchParams(query));
   Object.assign(nav, { route: { name: 'page' }, path, params, query, corrected: false });
-  component = mount(Pages, { target: document.body, props: { params, query } });
+  Object.assign(props, { params, query });
+  component = mount(Pages, { target: document.body, props });
 }
 const edit = () => open(page.path, { key: project.key, path: 'install-x2345678' }, { view: 'edit' });
 const writeNew = () => open(`/projects/${project.key}/pages`, { key: project.key }, { view: 'new' });
@@ -195,6 +197,58 @@ it('does the same for a page that is not created yet', async () => {
 });
 
 describe('the editor stays, with your text and the caret in it', () => {
+  it('while a new page is created: from then on the address is that page', async () => {
+    writeNew();
+    await write();
+    const made = Promise.withResolvers();
+    api.post.mockReturnValueOnce(made.promise);
+    button('Create').click();
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+    await writeText(' and more');
+    const was = field();
+    const surface = document.activeElement;
+    const entries = history.length;
+    page = { ...page, id: 'n', short_id: 'n2345678', title: 'My title', body: api.post.mock.lastCall[1].body, path: `/projects/${project.key}/pages/my-title-n2345678` };
+    made.resolve(page);
+    await vi.waitFor(() => expect(location.pathname + location.search).toBe(`${page.path}?view=edit`));
+    expect(history.length).toBe(entries);
+    // The router hands the new address to the screen.
+    Object.assign(props, { params: { ...nav.params }, query: { ...nav.query } });
+    flushSync();
+    await new Promise((done) => setTimeout(done, 20));
+    flushSync();
+    expect(field()).toBe(was);
+    expect(document.activeElement).toBe(surface);
+    expect(text()).toContain('and more');
+    expect(crumbsFor(nav, shellPage).at(-1).label).toBe('Edit');
+    // A reload finds the page, with what is not saved.
+    leave();
+    open(page.path, { key: project.key, path: 'my-title-n2345678' }, { view: 'edit' });
+    await vi.waitFor(() => (flushSync(), expect(text()).toContain('Restored your unsaved draft.')));
+    expect(text()).toContain('and more');
+    // Nothing waits under "new page".
+    leave();
+    writeNew();
+    await vi.waitFor(() => (flushSync(), expect(field()).not.toBeNull()));
+    expect(field().value).toBe('');
+  });
+  it('but another new page starts empty', async () => {
+    writeNew();
+    await write();
+    const made = Promise.withResolvers();
+    api.post.mockReturnValueOnce(made.promise);
+    button('Create').click();
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+    await writeText(' and more');
+    page = { ...page, id: 'n', short_id: 'n2345678', title: 'My title', body: 'x', path: `/projects/${project.key}/pages/my-title-n2345678` };
+    made.resolve(page);
+    await vi.waitFor(() => expect(location.search).toBe('?view=edit'));
+    Object.assign(props, { params: { ...nav.params }, query: { ...nav.query } });
+    flushSync();
+    Object.assign(props, { params: { key: project.key }, query: { view: 'new' } });
+    flushSync();
+    await vi.waitFor(() => (flushSync(), expect(field()?.value).toBe('')));
+  });
   it('while the page moves to another project you write in', async () => {
     edit();
     await write();

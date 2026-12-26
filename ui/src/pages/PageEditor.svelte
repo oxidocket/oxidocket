@@ -12,6 +12,7 @@
   import PausedNote from '../components/PausedNote.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
   import { api } from '../lib/api.js';
+  import { STILL_UNSAVED } from '../lib/drafts.js';
   import { clearPageDraft, loadPageDraft, newPageKey, savePageDraft } from '../lib/pages/drafts.js';
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
@@ -28,15 +29,16 @@
   import PageText from './PageText.svelte';
 
   /** Without `open` it writes a new page, inside `parent` or after `after` (entries of the tree).
-   * @type {{ home: import('./home.svelte.js').Home, open?: import('../state/openPage.svelte.js').OpenPage | null, parent?: any, after?: any }} */
-  let { home, open = null, parent = null, after = null } = $props();
+   * `oncreated`: the page exists now, and writing goes on; `open` follows.
+   * @type {{ home: import('./home.svelte.js').Home, open?: import('../state/openPage.svelte.js').OpenPage | null, parent?: any, after?: any, oncreated?: (page: any) => void }} */
+  let { home, open = null, parent = null, after = null, oncreated } = $props();
 
   const EMPTY = { version: 0, title: '', body: '' };
   let key = untrack(() => open?.page.short_id ?? newPageKey(home.ref));
-  /** What a new page became, when writing went on while it was created. */
+  /** What a new page became, when writing went on while it was created, until it is `open`. */
   let created = $state.raw(null);
-  const page = $derived(created ?? open?.page ?? null);
-  const adopt = (p) => (created ? (created = p) : open?.adopt(p));
+  const page = $derived(open ? open.page : created);
+  const adopt = (p) => (open ? open.adopt(p) : (created = p));
 
   const kept = loadPageDraft(key);
   let base = $state.raw(kept?.base ?? (untrack(() => (open ? baseFrom(open.page) : EMPTY))));
@@ -168,7 +170,8 @@
       return leave(now.path);
     }
     // No Undo: it would take away the ground under what is being written.
-    saved(now.title, { verb: toastFor.verb, detail: 'What you wrote since then is not saved yet.' });
+    saved(now.title, { verb: toastFor.verb, detail: STILL_UNSAVED });
+    if (!open) oncreated?.(now);
   }
 
   async function save() {
@@ -203,7 +206,7 @@
       return;
     }
     if (!next) return leave(before.path);
-    if (created || open.page?.id === id) adopt(next);
+    if (page?.id === id) adopt(next);
     const old = Object.fromEntries(Object.keys(changedFields(from, now)).map((f) => [f, from[f]]));
     const undo = async () => {
       const back = await patch({ version: next.version, ...old });

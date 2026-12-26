@@ -128,12 +128,15 @@ export function createRouter(routes, { win = globalThis.window, onChange, guard 
   /**
    * What is shown has another path by now (a page was renamed): put it in the
    * address bar. Nobody goes anywhere, so there is no history entry, no
-   * scrolling and no question about unsaved edits; query and fragment stay.
+   * scrolling and no question about unsaved edits; the fragment stays, and the
+   * query too, unless `to` has another.
    */
-  function correct(path) {
+  function correct(to) {
     const { pathname, search, hash } = win.location;
-    if (path === pathname) return;
-    win.history.replaceState(win.history.state, '', path + search + hash);
+    const [path, query] = to.split('?');
+    const next = path + (query === undefined ? search : `?${query}`);
+    if (next === pathname + search) return;
+    win.history.replaceState(win.history.state, '', next + hash);
     emit(true);
   }
 

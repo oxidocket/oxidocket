@@ -8,6 +8,9 @@
 // different user signs in to the tab, so nobody ever sees someone else's
 // unsent text (session.svelte.js calls setDraftOwner / clearAllDrafts).
 
+/** Said when a save is done and writing went on meanwhile. */
+export const STILL_UNSAVED = 'What you wrote since then is not saved yet.';
+
 const PREFIX = 'oxidocket.draft.';
 const OWNER = 'oxidocket.draftOwner';
 let owner = null;

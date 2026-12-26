@@ -26,7 +26,7 @@
   import StaleNote from '../pages/StaleNote.svelte';
   import { issueUi } from '../state/issueUi.svelte.js';
   import { live } from '../state/live.svelte.js';
-  import { nav, page as shellPage } from '../state/nav.svelte.js';
+  import { correctAddress, nav, page as shellPage } from '../state/nav.svelte.js';
   import { OpenPage } from '../state/openPage.svelte.js';
   import { pageTree } from '../state/pageTrees.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
@@ -116,6 +116,22 @@
 
   const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : 'outline');
 
+  // One editor per page, and per visit to "New page". When a new page is
+  // created while someone writes on, the editor stays and the address follows.
+  let visits = 0;
+  let last = '';
+  let made = null;
+  const editor = $derived.by(() => {
+    if (view === 'new' && last !== 'new') visits++;
+    last = view;
+    return view === 'new' || (made && page?.id === made) ? `new-${visits}` : page?.id;
+  });
+  function created(next) {
+    made = next.id;
+    correctAddress(`${next.path}?view=edit`);
+    open.adopt(next);
+  }
+
   // Writing ended without your doing: what you wrote is shown at the top.
   const wrote = (v) => ['edit', 'new'].includes(v);
   let writing = false;
@@ -202,15 +218,15 @@
   {#if one && open.stale}<StaleNote what="This page" onretry={() => open.refresh()} />{/if}
   {#if view === 'read'}
     <PageView {home} {open} {who} />
-  {:else if view === 'edit'}
-    {#key page?.id}<PageEditor {home} {open} />{/key}
+  {:else if wrote(view)}
+    <!-- Where a new page goes is known once the tree is. -->
+    {#if treeReady || !(query.parent || query.after)}
+      {#key editor}<PageEditor {home} open={view === 'edit' ? open : null} parent={byShortId(query.parent)} after={byShortId(query.after)} oncreated={created} />{/key}
+    {:else}<Skeleton lines={6} />{/if}
   {:else if view === 'history'}
     <PageHistory {home} {open} {query} />
   {:else if view === 'trash'}
     <PageTrash {home} {projectId} />
-  {:else if view === 'new'}
-    <!-- Where it goes is known once the tree is. -->
-    {#if treeReady || !(query.parent || query.after)}<PageEditor {home} parent={byShortId(query.parent)} after={byShortId(query.after)} />{:else}<Skeleton lines={6} />{/if}
   {:else}
     {#if home.store.stale}<StaleNote what="This list" onretry={() => home.store.load({ force: true })} />{/if}
     {#if !home.canEdit}<div class="top"><KeptDraft {draft} why="This page can’t be created now." /></div>{/if}

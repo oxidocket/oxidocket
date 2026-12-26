@@ -173,6 +173,19 @@ describe('writing on while it is being saved', () => {
     edit();
     expect(document.body.textContent).not.toContain('Restored');
   });
+  it('keeps what was written since, when the screen went away meanwhile', async () => {
+    edit();
+    const first = slow(api.patch);
+    retitle('Set up');
+    cmdEnter();
+    const saving = await first.asked();
+    retitle('Set up, with more');
+    stop();
+    saving.with(page({ version: 2, title: 'Set up' }));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Set up saved'));
+    edit();
+    expect(field().value).toBe('Set up, with more');
+  });
   it('keeps the draft when it could not be saved after all', async () => {
     edit();
     const first = slow(api.patch);
