@@ -13,7 +13,7 @@ const { contextCommands } = await import('../state/registry.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { default: TicketFromText } = await import('./TicketFromText.svelte');
 
-const page = { id: 'x', short_id: 'x2345678', slug: 'install', version: 3, title: 'In*stall', body: 'Restart the server. Then wait.', path: '/p/x2345678', project: { id: 'p', key: 'OPS' }, ancestors: [] };
+const page = { id: 'x', short_id: 'x2345678', slug: 'install', version: 3, title: 'In*stall', body: 'Restart the server. Then wait.', path: '/p/x2345678', project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [] };
 let root;
 let app;
 let open;
@@ -80,12 +80,17 @@ it('not without a project that takes issues', async () => {
 });
 it('fills in the summary, and the text with a link back', async () => {
   start();
-  const { summary, description, projectKey } = await make();
-  expect({ summary, description, projectKey }).toEqual({
+  const { summary, description, from } = await make();
+  expect({ summary, description, from }).toEqual({
     summary: 'Restart the server.',
     description: '> Restart the server.\n\nFrom [In\\*stall](/p/x2345678)\n',
-    projectKey: 'OPS',
+    from: { key: 'OPS', name: 'Operations' },
   });
+});
+it('says which place it is from, also a space, that takes no issues', async () => {
+  open.adopt({ ...page, project: { id: 's', key: null, name: 'ada' }, space: { name: 'ada' } });
+  start();
+  expect((await make()).from).toEqual({ key: null, name: 'ada’s space' });
 });
 it('changes nothing in the page unless you want it', async () => {
   start();

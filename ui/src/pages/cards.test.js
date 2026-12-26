@@ -3,6 +3,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { placeOf, titleOf } from './cards.js';
 import { spaces } from '../state/spaces.svelte.js';
+import { projects } from '../state/projects.svelte.js';
 import { session } from '../state/session.svelte.js';
 
 const card = (more = {}) => ({ id: 'g', short_id: 'p4x8w2nc', title: 'Backups', path: '/x', project: { id: 'p', key: 'OPS', name: 'Operations', kind: 'team' }, space: null, ancestors: [], ...more });
@@ -11,6 +12,12 @@ const above = (...titles) => titles.map((title, i) => ({ id: `${i}`, short_id: `
 afterEach(() => {
   session.user = null;
   spaces.items = [];
+  projects.items = [];
+});
+
+it('tells projects of the same name apart by their keys', () => {
+  projects.items = [{ key: 'OPS', name: 'Operations' }, { key: 'OPE', name: 'Operations' }];
+  expect(placeOf(card({ ancestors: above('Data') }))).toBe('Operations (OPS) / Data');
 });
 
 it('says where a page is, from the outside in', () => {

@@ -27,7 +27,7 @@ function readLast() {
 
 export const issueUi = $state({
   /** @type {null | { projectKey?: string, parent?: string, statusId?: string, typeId?: string,
-   *   summary?: string, description?: string, oncreated?: (issue: any) => void }} */
+   *   summary?: string, description?: string, from?: { key: string|null, name: string }, oncreated?: (issue: any) => void }} */
   create: null,
   /** The project the current screen shows (set by project and issue screens). */
   contextProject: '',
@@ -61,13 +61,16 @@ export function createIssueRefusal(key) {
   return null;
 }
 
-/** Open the create-issue dialog. */
+/**
+ * Open the create-issue dialog. `from`: the project or space that the summary
+ * and description are from; into another one they go only if you choose it.
+ */
 export function openCreateIssue(defaults = {}) {
   if (writesPaused()) {
     toast.info(WRITES_PAUSED, { claim: true });
     return;
   }
-  const key = defaults.projectKey || currentProject();
+  const key = defaults.from ? '' : defaults.projectKey || currentProject();
   const refusal = createIssueRefusal(key);
   if (refusal) {
     toast.info(refusal);

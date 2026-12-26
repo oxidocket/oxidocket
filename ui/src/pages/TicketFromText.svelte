@@ -8,15 +8,15 @@
   import IconButton from '../components/IconButton.svelte';
   import { api } from '../lib/api.js';
   import { linkTo, quote } from '../lib/asMarkdown.js';
-  import { pickCreateProject } from '../lib/home.js';
   import { insertKeys } from '../lib/pages/insertKey.js';
   import { canCreateIssues } from '../lib/projects.js';
   import { writesPaused } from '../state/instance.svelte.js';
-  import { issueUi, openCreateIssue } from '../state/issueUi.svelte.js';
+  import { openCreateIssue } from '../state/issueUi.svelte.js';
   import { failToast } from '../state/issues.svelte.js';
   import { projects } from '../state/projects.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { saved } from '../state/toasts.svelte.js';
+  import { homeOf } from './cards.js';
   import { endOf, linesOf, markdownOf, summaryOf } from './selection.js';
 
   /** `element`: the text as it reads.
@@ -31,8 +31,7 @@
   /** @type {HTMLElement} */ let layer;
   /** @type {HTMLElement} */ let offer = $state();
 
-  const project = $derived(pickCreateProject({ requested: open.page?.project.key, last: issueUi.lastProject, creatable: projects.items.filter(canCreateIssues) }));
-  const can = $derived(!!project && !writesPaused());
+  const can = $derived(projects.items.some(canCreateIssues) && !writesPaused());
   const WIDTH = 150;
 
   let pressed = false;
@@ -75,7 +74,7 @@
     chosen = null;
     made = null;
     openCreateIssue({
-      projectKey: project,
+      from: { key: page.project.key, name: homeOf(page, { inText: true }) },
       summary: summaryOf(lines),
       description: `${quote(markdownOf(lines))}\n\nFrom ${linkTo(page.title, `/p/${page.short_id}`)}\n`,
       oncreated(issue) {

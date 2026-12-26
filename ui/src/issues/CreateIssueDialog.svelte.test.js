@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 // Creating an issue while the server takes its time.
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../components/__fixtures__/modal.js';
 import { inAnyOrder, settle } from '../components/__fixtures__/orders.js';
 import { paste } from '../components/__fixtures__/paste.js';
@@ -32,6 +32,7 @@ beforeAll(() => {
   modelModals();
   fakeLayout();
   Element.prototype.showPopover ??= () => {};
+  Element.prototype.scrollIntoView ??= () => {};
   window.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 beforeEach(() => {
@@ -86,6 +87,77 @@ async function giveUp() {
   expect(dialog()).toBeNull();
 }
 const created = () => expect(toasts.items.filter((t) => t.message === 'Created OXI-7')).toHaveLength(1);
+
+describe('a text from a page', () => {
+  const load = { id: 'p2', key: 'LOAD', name: 'Load test', my_role: 'member', visibility: 'internal' };
+  const enter = (at) => {
+    const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    at.dispatchEvent(e);
+    flushSync();
+    // As a browser does.
+    if (!e.defaultPrevented) dialog().querySelector('form').requestSubmit();
+  };
+  async function from(place, items) {
+    Object.assign(projects, { items });
+    openCreateIssue({ from: place, summary: 'Layoffs', description: '> Layoffs' });
+    await settle();
+  }
+  async function choose(name) {
+    dialog().querySelector('.where button').click();
+    flushSync();
+    [...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes(name)).click();
+    await settle();
+  }
+  const notice = () => dialog().querySelector('.notice')?.textContent.replace(/\s+/g, ' ').trim();
+  it('goes to the project of the page without a question', async () => {
+    await from({ key: 'OXI', name: 'Oxi' }, [project, load]);
+    expect(notice()).toBeUndefined();
+    expect(dialog().querySelector('.where button').textContent).toContain('Oxi');
+    api.post.mockResolvedValueOnce(issue);
+    enter(field());
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/projects/OXI/issues', expect.objectContaining({ summary: 'Layoffs' })));
+  });
+  it.each([[[load]], [[load, project]]])('goes elsewhere only where you send it', async (items) => {
+    await from({ key: null, name: 'your space' }, items);
+    expect(notice()).toBe('This text is from your space. Choose the project where the issue goes.');
+    enter(field());
+    dialog().querySelector('form').requestSubmit();
+    await settle();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(dialog().querySelector('.where button'));
+    await choose('Load test');
+    expect(notice()).toBe('This text, with the title of its page, goes from your space to Load test. Everyone signed on can read it there.');
+    enter(field());
+    await settle();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(button('Create issue in LOAD'));
+    api.post.mockResolvedValueOnce(issue);
+    dialog().querySelector('form').requestSubmit();
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/projects/LOAD/issues', expect.anything()));
+  });
+  it('says so too when you choose another project than its own', async () => {
+    await from({ key: 'OXI', name: 'Oxi' }, [project, { ...load, visibility: 'private' }]);
+    await choose('Load test');
+    expect(notice()).toBe('This text, with the title of its page, goes from Oxi to Load test. The members of that project can read it there.');
+  });
+  it('asks again when the project does not take it any more', async () => {
+    await from({ key: null, name: 'your space' }, [load, project]);
+    await choose('Load test');
+    projects.items = [project];
+    await settle();
+    expect(dialog().querySelector('.where button').textContent).toContain('Choose a project');
+    expect(dialog().querySelector('[role=alert]').textContent).toBe('You can’t create issues in LOAD any more.');
+  });
+  it('is over with the next issue', async () => {
+    await from({ key: null, name: 'your space' }, [load]);
+    await choose('Load test');
+    dialog().querySelector('.another input').click();
+    api.post.mockResolvedValueOnce(issue);
+    dialog().querySelector('form').requestSubmit();
+    await vi.waitFor(() => expect(field().value).toBe(''));
+    expect(notice()).toBeUndefined();
+  });
+});
 
 inAnyOrder('a new issue', {
   send,
