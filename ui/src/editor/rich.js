@@ -262,12 +262,15 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         // What other plugins add to an edit does not change what it was.
         state: { init: () => 'caret', apply: (tr, how) => (tr.getMeta('appendedTransaction') ? how : howOf(tr)) },
         // A pasted item belongs to the list it is in. Milkdown goes by what it
-        // was, and would change the whole list at the next key.
+        // was, and would change the whole list at the next key; and it would
+        // number the items then, after which a tick could not be undone.
         appendTransaction(transactions, _, { doc, tr }) {
           if (!transactions.some((t) => t.docChanged && !t.isGeneric)) return null;
-          doc.descendants((node, pos, parent) => {
-            const listType = parent.type.name === 'ordered_list' ? 'ordered' : 'bullet';
-            if (node.type.name === 'list_item' && node.attrs.listType !== listType) tr.setNodeAttribute(pos, 'listType', listType);
+          doc.descendants((node, pos, parent, index) => {
+            if (node.type.name === 'list_item') {
+              const own = parent.type.name === 'ordered_list' ? { listType: 'ordered', label: `${parent.attrs.order + index}.` } : { listType: 'bullet' };
+              for (const [name, value] of Object.entries(own)) if (node.attrs[name] !== value) tr.setNodeAttribute(pos, name, value);
+            }
             return !node.isTextblock;
           });
           return tr.docChanged ? tr : null;

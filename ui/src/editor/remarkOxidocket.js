@@ -59,7 +59,11 @@ function closeAddress(out, node, state, before, hidden) {
   if (isAfterLetter(node.value, start, before)) return out;
   if (address.includes('@') || address.includes('>')) return out;
   const written = writeAddress(address, state);
-  return out.slice(0, out.length - written.length) + (/^www\./i.test(address) ? `[${written}](http://${written})` : `<${written}>`);
+  // A `\` before it would be that of the `<`.
+  const until = out.slice(0, out.length - written.length).replace(/(?<!\\)(?:\\\\)*\\$/, '$&\\');
+  // A bracket that nothing closes would take in what follows.
+  const target = written.split('(').length === written.split(')').length ? written : written.replace(/[()]/g, '\\$&');
+  return until + (/^www\./i.test(address) ? `[${written}](http://${target})` : `<${written}>`);
 }
 
 /** An address as it is, but for a `|` that would end its table cell. */
@@ -492,7 +496,7 @@ function toMarkdownExtension(reader) {
         handlers: {
           paragraph: (node, parent, state, info) =>
             escapeFences(trimEdges(taskItems.handlers.paragraph(node, parent, state, info)), depth > 0),
-          heading: (node, parent, state, info) => trimEdges(defaultHandlers.heading(node, parent, state, info)),
+          heading: (node, parent, state, info) => escapeFences(trimEdges(defaultHandlers.heading(node, parent, state, info)), depth > 0),
           link: writeLink,
           break: writeBreak,
           listItem: (node, parent, state, info) => keepItem(node, defaultHandlers.listItem(node, parent, state, info)),
@@ -552,7 +556,7 @@ function toMarkdownExtension(reader) {
         if (isAfterLetter(value, start, info.before)) continue;
         piece(at, start);
         const address = value.slice(start, end);
-        hidden = node.joinedTo && end === value.length && /[[\]]/.test(address);
+        hidden = (node.joinedTo && end === value.length && /[[\]]/.test(address)) || (address.includes('*') && EMPHASIS.some((type) => state.stack.includes(type)));
         out += hidden ? hideAddresses(write({ ...node, value: address }, parent, state, between(start, end))) : writeAddress(address, state);
         at = end;
       }

@@ -295,6 +295,10 @@ describe('what is saved is what was shown', () => {
     ['a line end there, before a line break', [p(text('a', link('/b')), { type: 'hardbreak', marks: [link('/b')] }, br, text('b'))], '[a](/b)\n\\\nb'],
     ['one at its start', [p(text('a'), { ...br, marks: [link('/b')] }, text('b', link('/b')))], 'a  \n[b](/b)'],
     ['a link of line breaks only', [p(text('a'), { ...br, marks: [link('/b')] }, text('b'))], 'a  \nb'],
+    ['a backslash before an address before a link', [p(text('a\\https://x.org'), text('b', link('/b')))], 'a\\\\<https://x.org>[b](/b)'],
+    ['an asterisk in an address in italic', [p(text('i www.x.org*t', 'emphasis'))], '*i www&#46;x.org\\*t*'],
+    ['an open bracket in an address before a link', [p(text('www.x.org(O'), text('b', link('/b')))], '[www.x.org(O](http://www.x.org\\(O)[b](/b)'],
+    ['a line of a heading like a layout block', [{ type: 'heading', attrs: { level: 1 }, content: [text('a'), { type: 'hardbreak' }, text(':::figure')] }], 'a\n\\:::figure\n========='],
     ['no address after a letter', [p(text('xhttps://x.org[a](/b) &amp;'))], null],
     ['one after any other', [p(text('éhttps://x.org/~u/*x'))], 'éhttps://x.org/~u/*x'],
     ['a tag alone on the first line', [p(text('</b>', 'raw_html'), br, text('*x*'))], '\\</b>  \n\\*x\\*'],
@@ -356,6 +360,17 @@ describe('the clipboard', () => {
     paste(numbered.rich, '- a\n\n  b');
     numbered.rich.insertText('x');
     expect(numbered.rich.getMarkdown()).toMatch(/^1\. a\n\n {3}bx\n2\. two/);
+  });
+  it('can undo a tick right after a paste into a numbered list', async () => {
+    const { rich, root } = await mount('1. one');
+    rich.focus();
+    paste(rich, '- [ ] a\n- [ ] b');
+    const before = rich.getMarkdown();
+    const box = root.querySelectorAll('input[type=checkbox]');
+    [...box].at(-1).click();
+    expect(rich.getMarkdown()).toBe(before.replace('[ ] b', '[x] b'));
+    undo(rich.view.state, rich.view.dispatch);
+    expect(rich.getMarkdown()).toBe(before);
   });
   it('links the selected text to a pasted address', async () => {
     const { rich } = await mount('see here now');
