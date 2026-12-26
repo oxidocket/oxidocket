@@ -691,6 +691,31 @@ place. On read, each reference is replaced by its address.
   refers to with `work::markdown_refs`. Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
+- **Tables in the reading view** can be sorted and filtered by every reader
+  (`ui/src/tables/`). The controls are built after sanitizing, by our code
+  only, and loaded for texts that have a table. Rows that are filtered out
+  leave the document, so copying and printing give what is shown. A reader's
+  choice is never written to the text: it stays through live changes and
+  belongs to the browser's history entry, so Back and a reload keep it and a
+  new visit starts in the author's order. The entry holds only a random name;
+  the words are kept for the person like a draft (`keepForPerson` in
+  `lib/drafts.js`) and go when they sign out. `lib/cellValues.js` reads
+  numbers and dates, a whole column at a time and without the reader's
+  language, and the author's order of words follows one fixed collation: it
+  must be the same for everyone. Where a point can mean two things (`1.234`),
+  it divides thousands in amounts of money and is a decimal mark in all else.
+  One value that can only be read one way (`1.234,0`, or `1.234.567`) settles
+  it for the whole column. Authors can correct in the table menu whether a
+  column holds text, numbers or dates.
+- **Rendering cleans first and checks last.** Characters that turn text around
+  (bidi controls) are removed before Markdown is read, and again from the words
+  and addresses once references such as `&#x202e;` are decoded. An address is
+  judged as it will stand in the page, and the last step of `renderMarkdown`
+  checks every `href` and `src` in the result. Nothing may change the HTML
+  after that. `lib/addresses.test.js` holds this for random addresses, in the
+  reading view and in the editor; a new place for an address goes into its
+  generator. The host of a remote image stands in a `<bdi>`, apart from the
+  name.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

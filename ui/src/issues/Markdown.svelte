@@ -3,6 +3,7 @@
 <script>
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
+  import { untrack } from 'svelte';
   import '../styles/markdown.css';
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
@@ -12,8 +13,9 @@
 
   /** `project` (key): resolve @mentions of people who can see it into chips.
    * `references`: show what page links and issue keys lead to.
-   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, references?: boolean }} */
-  let { source, empty = '', compact = false, project = '', references = true } = $props();
+   * `still`: its tables are only shown, without a way to sort or filter them.
+   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, references?: boolean, still?: boolean }} */
+  let { source, empty = '', compact = false, project = '', references = true, still = false } = $props();
   const names = $derived(project ? mentionNames(source) : []);
   $effect(() => requestMentions(project, names));
   // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
@@ -23,12 +25,25 @@
       mentions: names.length ? mentionResolver(project) : undefined,
     }),
   );
+
+  // What sorts and filters tables is loaded for a text that has one. Without it they are tables.
+  /** @type {HTMLElement} */ let box = $state();
+  let TableReader = $state.raw(null);
+  let reader = $state();
+  const hasTables = $derived(!still && html.includes('<table'));
+  $effect(() => {
+    if (hasTables && !TableReader) import('../tables/TableReader.svelte').then((m) => (TableReader = m.default), () => {});
+  });
+  $effect.pre(() => {
+    void html;
+    untrack(() => reader?.hold());
+  });
 </script>
 
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
 <svelte:boundary onerror={(e) => console.warn('Markdown failed to render', e)}>
   {#if html}
-    <div class="markdown" class:compact {@attach references && showReferences(() => html)}>{@html html}</div>
+    <div class="markdown" class:compact bind:this={box} {@attach references && showReferences(() => html)}>{@html html}</div>
   {:else if empty}
     <p class="markdown-empty">{empty}</p>
   {/if}
@@ -36,3 +51,10 @@
     <pre class="markdown-fallback">{source}</pre>
   {/snippet}
 </svelte:boundary>
+{#if hasTables && TableReader && box}
+  <!-- One of its own: if sorting fails, the text is still there. -->
+  <svelte:boundary onerror={(e) => console.warn('Tables cannot be sorted', e)}>
+    <TableReader bind:this={reader} {box} {html} source={source ?? ''} />
+    {#snippet failed()}{/snippet}
+  </svelte:boundary>
+{/if}

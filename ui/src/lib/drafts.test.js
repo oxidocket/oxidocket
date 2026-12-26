@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearAllDrafts, clearBasedDraft, clearDraft, clearSent, draftFields, hasDrafts, loadBasedDraft, loadDraft, loadSent, noteSent, restAfter, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
+import { clearAllDrafts, clearBasedDraft, clearDraft, clearSent, draftFields, hasDrafts, keepForPerson, keptForPerson, loadBasedDraft, loadDraft, loadSent, noteSent, restAfter, saveBasedDraft, saveDraft, setDraftOwner } from './drafts.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -82,6 +82,26 @@ describe('drafts', () => {
     expect(sessionStorage.getItem('unrelated')).toBe('keep');
     saveDraft('OXI-1', 'comment', 'after sign-out');
     expect(loadDraft('OXI-1', 'comment')).toBeNull();
+  });
+
+  it('keeps other things for a person in the same way', () => {
+    setDraftOwner('ada');
+    keepForPerson('tables.1', 'my words');
+    expect(keptForPerson('tables.1')).toBe('my words');
+    // The same person signs on again; then someone else.
+    setDraftOwner('ada');
+    expect(keptForPerson('tables.1')).toBe('my words');
+    setDraftOwner('grace');
+    expect(keptForPerson('tables.1')).toBeNull();
+    setDraftOwner('ada');
+    expect(keptForPerson('tables.1')).toBeNull();
+    keepForPerson('tables.1', 'x');
+    setDraftOwner(null);
+    setDraftOwner('ada');
+    expect(keptForPerson('tables.1')).toBeNull();
+    keepForPerson('tables.1', 'x');
+    keepForPerson('tables.1', null);
+    expect(keptForPerson('tables.1')).toBeNull();
   });
 
   it('clearAllDrafts empties every draft but keeps the owner', () => {

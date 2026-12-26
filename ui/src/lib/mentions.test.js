@@ -65,6 +65,31 @@ describe('rendering mentions', () => {
     expect(t.content.querySelector('.mention').title).toContain('<img');
   });
 
+  it.each([
+    ['> ```\n> \\@ada\n> ```', 'pre'],
+    ['> ~~~js\n> \\@ada\n> ~~~', 'pre'],
+    ['> - ```\n>   \\@ada\n>   ```', 'pre'],
+    ['>     \\@ada', 'pre'],
+    ['- a\n\n      \\@ada', 'pre'],
+    ['`a\n\\@ada`', 'code'],
+    ['> `\\@ada`', 'code'],
+  ])('leaves a backslash in code where it is: %j', (md, code) => {
+    const t = document.createElement('template');
+    t.innerHTML = renderMarkdown(md, { mentions: (name) => ({ username: name }) });
+    expect(t.content.querySelector(code).textContent).toContain('\\@ada');
+  });
+
+  it.each(['\\@ada', '> \\@ada', '**\\@ada**', '| a |\n|---|\n| \\@ada |', '[x \\@ada](/p)', ':::figure\n![a](/a.png)\n\n\\@ada\n:::', '`` ` `` \\@ada'])('makes no chip of an escaped mention: %j', (md) => {
+    const t = document.createElement('template');
+    t.innerHTML = renderMarkdown(md, { mentions: (name) => ({ username: name }) });
+    expect(t.content.querySelector('.mention')).toBeNull();
+    expect(t.content.textContent).toMatch(/(^|[^\\\uE000])@ada/);
+  });
+
+  it('keeps an escaped @ in an address', () => {
+    expect(renderMarkdown('[p](https://x.io/\\@ada)', { mentions: (name) => ({ username: name }) })).toContain('href="https://x.io/@ada"');
+  });
+
   it('is unchanged without a resolver', () => {
     expect(renderMarkdown('@ada')).toBe('<p>@ada</p>\n');
   });

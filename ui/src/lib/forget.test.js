@@ -16,6 +16,7 @@ const NOT_PERSONAL = {
   'editor/rich.js': 'goes with the text it was made from',
   'lib/api.js': 'handlers, and the signed-on user, whom state/session sets',
   'lib/board/columns.js': 'a counter',
+  'lib/cellValues.js': 'the names of the months',
   'lib/clock.js': 'the clock of the server',
   'lib/drafts.js': 'whose drafts these are: state/session sets it, which clears those of another',
   'lib/markdown.js': 'a setting of the instance',
