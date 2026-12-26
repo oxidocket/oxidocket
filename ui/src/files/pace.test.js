@@ -695,6 +695,59 @@ describe('the canvases of a page', () => {
     expect(said()).toEqual([{ lacks: 4 }]);
   });
 
+  describe('drawn on each other', () => {
+    /** The canvases that were waited for. */
+    let read;
+    beforeEach(() => {
+      read = [];
+      vi.spyOn(OffscreenCanvasRenderingContext2D.prototype, 'getImageData').mockImplementation(function () {
+        read.push(this.canvas);
+      });
+    });
+    /** PDF.js makes one, draws it on another, and gives it back. */
+    const pass = (on, pixels) => {
+      const from = canvas(pixels);
+      on.context.drawImage(from, 0, 0);
+      from.width = from.height = 0;
+    };
+
+    it('are waited for when the browser keeps copies of as many pixels as there is room for', () => {
+      ask({ drawing: 1, room: 1000 });
+      const [page, group] = [canvas(100), canvas(100)];
+      pass(page, 400);
+      pass(group, 400);
+      expect(read).toEqual([]);
+      // It is where they are drawn that has to be waited for, everywhere.
+      pass(page, 400);
+      expect(read).toEqual([page, group]);
+      pass(page, 800);
+      expect(read).toHaveLength(2);
+      pass(page, 400);
+      expect(read.splice(0)).toEqual([page, group, page]);
+      expect(said()).toEqual([]);
+    });
+
+    it('count as copies of a pattern, too, and one that is empty by now is not waited for', () => {
+      ask({ drawing: 1, room: 1000 });
+      const [page, group] = [canvas(100), canvas(100)];
+      pass(group, 400);
+      group.width = 0;
+      for (let i = 0; i < 2; i++) page.context.createPattern(canvas(10), 'no-repeat');
+      page.context.createPattern({ width: 100, height: 7 }, 'no-repeat');
+      expect(read).toEqual([page]);
+    });
+
+    it('begin anew with each page, and pictures of the file have no copies', () => {
+      for (let i = 1; i < 9; i++) {
+        ask({ drawing: i, room: 1000 });
+        const page = canvas(100);
+        pass(page, 800);
+        page.context.drawImage({ width: 9000, height: 1, close() {} }, 0, 0);
+      }
+      expect(read).toEqual([]);
+    });
+  });
+
   it('tell the garbage collector how large the copy is that a pattern keeps', () => {
     const made = vi.fn();
     vi.stubGlobal('ArrayBuffer', class { constructor(bytes) { made(bytes); } });

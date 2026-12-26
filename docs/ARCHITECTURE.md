@@ -1028,6 +1028,15 @@ place. On read, each reference is replaced by its address.
     needs 19 with the transparency that we saw in real exports. All canvases
     are given back when a drawing ends, however it ends. 1000 groups inside
     each other passed 8 GB in Chromium before, and take 0.7 GB now.
+  - PDF.js keeps the canvas of each soft mask until the page ends. So a page
+    with several masks as large as itself is not complete at a large zoom:
+    four are too many at 400%, and 30 at 100%. The real exports that we tried
+    are complete. To give them back sooner, PDF.js would have to count who uses them.
+  - WebKit copies a canvas that is drawn on another one, and keeps the copy
+    until that other one is drawn, even when the first is given back or used
+    again. A pause does not help, only reading from the canvas below. The
+    painter does that when the copies have more pixels than the page has room
+    for. One mask of 16 megapixels, painted 200 times, passed 6 GB before.
   - The budgets read messages of PDF.js that are no public interface.
     `readerBudget.test.js` runs the real PDF.js and fails when they change.
     Each limit has a test that fails without it.

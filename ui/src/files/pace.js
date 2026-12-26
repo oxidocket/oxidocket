@@ -95,6 +95,28 @@ function catchUp(context) {
   late = performance.now() - began > LONGEST_ORDER;
 }
 
+// ---- copies ----------------------------------------------------------------
+// WebKit copies a canvas that is drawn on another one, and keeps the copy until
+// the other one is drawn, also when the first is given back or used again. 200
+// masks of 16 megapixels in a row took over 5 GB. Only reading from the canvas
+// that they were drawn on ends that.
+/** Pixels of the copies since the last wait for them, and what they were drawn on. */
+let copied = 0;
+let mostCopied = Infinity;
+/** @type {Set<OffscreenCanvasRenderingContext2D>} */
+const holding = new Set();
+function copies(context, { width, height }) {
+  copied += width * height;
+  holding.add(context);
+  if (copied <= mostCopied) return;
+  const all = [...holding];
+  forgetCopies();
+  all.forEach(catchUp);
+}
+function forgetCopies() {
+  copied = 0;
+  holding.clear();
+}
 // ---- the budget of the page ------------------------------------------------
 /** The page tells which drawing begins and ends, whether it may be costly, and how much room its canvases have. `lacks`, `costly` and `large` answer with that. */
 let drawing = null;
@@ -130,12 +152,15 @@ self.addEventListener('message', ({ data }) => {
   if (data?.drawing === undefined && data?.ended !== drawing) return;
   release();
   emptyCanvases();
+  forgetCopies();
   ({ drawing = null, permit = true } = data);
   spent = dashed = 0;
   said = false;
   // Nothing is drawn between two pages.
   over = drawing === null;
-  giveRoom(over ? 0 : data.room ?? Infinity, () => {
+  const room = over ? 0 : data.room ?? Infinity;
+  mostCopied = room;
+  giveRoom(room, () => {
     if (over) return;
     over = true;
     // With more room, it is drawn again. One that had it ends here.
@@ -347,6 +372,7 @@ for (const name of ORDERS) {
     if (!pay(this, price)) return;
     if (period) strokeDashed(this, order, args, pattern, period, price);
     else order.apply(this, args);
+    if (name === 'drawImage' && what instanceof OffscreenCanvas) copies(this, what);
     if (++orders >= most) catchUp(this);
   };
 }
@@ -361,7 +387,9 @@ context.createPattern = function (tile, repeat) {
   // It keeps a copy of the tile until the garbage is collected, and Chromium does not count that: 1000 of them took over 4 GB.
   // This has the same size, is never written to, and is garbage at once. So it comes sooner.
   new ArrayBuffer(tile.width * tile.height * 4);
-  return createPattern.call(this, tile, repeat);
+  const pattern = createPattern.call(this, tile, repeat);
+  copies(this, tile);
+  return pattern;
 };
 
 const { transferToImageBitmap } = OffscreenCanvas.prototype;
