@@ -105,6 +105,16 @@ async fn record(
         },
     )
     .await?;
+    // Who a personal space is shared with is for its owner only; the others who
+    // follow it learn that something changed, and streams check their access.
+    let personal: bool = sqlx::query_scalar("SELECT kind = 'personal' FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if personal {
+        let data = json!({ "id": project_id, "fields": ["members"] });
+        return publish_project(conn, events, project_id, "project.updated", data).await;
+    }
     publish_project(
         conn,
         events,
