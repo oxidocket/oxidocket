@@ -412,6 +412,54 @@ async fn rate_limit_holds_under_a_parallel_burst(pool: PgPool) {
     assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 17);
 }
 
+/// Many wrong sign-ons at once from several addresses: all are tried, a few at a
+/// time, and someone else gets in meanwhile.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn wrong_sign_ons_do_not_keep_others_out(pool: PgPool) {
+    let app = app_with(pool, |c| c.trusted_proxy_hops = 1);
+    app.user("alice").await;
+    let wrong = (0..12).map(|n| {
+        let app = &app;
+        async move {
+            let (ip, name) = (format!("10.0.0.{}", n % 4), format!("nobody{n}"));
+            login_from(app, &ip, &name, "x").await.status.as_u16()
+        }
+    });
+    let right = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        login_from(&app, "10.0.1.1", "alice", PASSWORD).await
+    };
+    let (wrong, right) = tokio::join!(futures_util::future::join_all(wrong), right);
+    assert_eq!(wrong, [401; 12]);
+    right.assert_status(200);
+}
+
+/// Who was not even tried, as the server was busy, has made no attempt.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_attempts_that_were_tried_count(pool: PgPool) {
+    use oxidocket::{
+        api::auth::limiter::{self, Kind},
+        error::ApiError,
+    };
+
+    let app = TestApp::new(pool);
+    let limits = LoginLimits {
+        per_user: 1,
+        ..LoginLimits::default()
+    };
+    let admit = async || {
+        let key = &app.state.config.secret_key;
+        let admitted = limiter::admit(app.db(), key, &limits, Kind::Login, "name:x", None);
+        admitted.await.unwrap()
+    };
+    let busy: Result<bool, _> = Err(ApiError::Overloaded);
+    let attempt = admit().await.unwrap();
+    assert!(attempt.counted(app.db(), busy).await.is_err());
+    let attempt = admit().await.expect("nothing was counted");
+    assert!(!attempt.counted(app.db(), Ok(false)).await.unwrap());
+    assert!(admit().await.is_none());
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn login_is_rate_limited_per_client_ip(pool: PgPool) {
     let app = app_with(pool, |c| {

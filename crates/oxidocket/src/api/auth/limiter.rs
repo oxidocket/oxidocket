@@ -78,7 +78,7 @@ use uuid::Uuid;
 use crate::{
     config::LoginLimits,
     crypto::SecretKey,
-    error::{ApiResult, Problem},
+    error::{ApiError, ApiResult, Problem},
     users::email,
 };
 
@@ -278,6 +278,18 @@ pub async fn admit(
 }
 
 impl Attempt {
+    /// What came of it. An attempt that the server was too busy to try does not
+    /// count: nothing was guessed, and nobody is locked out for that.
+    pub async fn counted<T>(&self, db: &PgPool, tried: ApiResult<T>) -> ApiResult<T> {
+        if matches!(tried, Err(ApiError::Overloaded)) {
+            sqlx::query("DELETE FROM login_attempts WHERE id = $1")
+                .bind(self.id)
+                .execute(db)
+                .await?;
+        }
+        tried
+    }
+
     /// Success clears this key's failures *from this address bucket* only.
     /// Failures from other addresses stay counted, so a real user signing on
     /// never resets an attacker's lockout or the account-wide count; those

@@ -21,7 +21,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use oxidocket::{
-    auth::{self, token},
+    auth::{
+        self,
+        password::{self, By},
+        token,
+    },
     config::Config,
     state::AppState,
     users::{self, email, external, name},
@@ -61,6 +65,17 @@ pub struct TestUser {
     pub id: Uuid,
     pub username: String,
     pub token: String,
+}
+
+/// The hash of the password of every test user, made once: they are slow, and
+/// wait for each other.
+pub async fn password_hash() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let make = || async {
+        let hash = password::hash(By::SignedOn, "password123!".into());
+        hash.await.expect("hash")
+    };
+    HASH.get_or_init(make).await
 }
 
 /// An app whose operator set the hash of the returned key.
@@ -260,9 +275,7 @@ impl TestApp {
 
     async fn create_user(&self, username: &str, is_admin: bool, scopes: &[&str]) -> TestUser {
         let id = Uuid::now_v7();
-        let hash = auth::password::hash("password123!".into())
-            .await
-            .expect("hash");
+        let hash = password_hash().await;
         let stored = email::seal(
             &self.state.config.secret_key,
             id,

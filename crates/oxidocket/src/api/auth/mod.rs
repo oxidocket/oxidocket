@@ -34,7 +34,11 @@ use uuid::Uuid;
 use crate::{
     admin::settings::{EffectiveSignup, signup_policy},
     audit,
-    auth::{CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE, password, session},
+    auth::{
+        CSRF_HEADER, CSRF_VALUE, SESSION_COOKIE,
+        password::{self, By},
+        session,
+    },
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, MAX_EMAIL, MAX_PASSWORD, NewUser, User, email},
@@ -370,7 +374,8 @@ async fn login(
         .filter(|c| c.is_active)
         .and_then(|c| c.password_hash.clone());
     let stored = usable.clone().unwrap_or_else(|| DUMMY_HASH.to_owned());
-    let verified = password::verify(req.password, stored).await && usable.is_some();
+    let verified = password::verify(By::Anyone, req.password, stored).await;
+    let verified = attempt.counted(&state.db, verified).await? && usable.is_some();
 
     let Some(user) = found.as_ref().filter(|_| verified) else {
         let reason = match &found {
@@ -530,7 +535,7 @@ async fn signup(
         req.display_name.as_deref(),
         Some(&req.password),
     )?;
-    if limiter::admit(
+    let Some(attempt) = limiter::admit(
         &state.db,
         &state.config.secret_key,
         &state.config.login_limits,
@@ -539,11 +544,11 @@ async fn signup(
         client.ip.as_deref(),
     )
     .await?
-    .is_none()
-    {
+    else {
         return Err(ApiError::RateLimited);
-    }
-    let password_hash = password::hash(req.password).await?;
+    };
+    let hashed = password::hash(By::Anyone, req.password).await;
+    let password_hash = attempt.counted(&state.db, hashed).await?;
     let mut tx = state.db.begin().await?;
     let new = SelfMade {
         username,
@@ -632,12 +637,14 @@ mod tests {
     /// The dummy hash must cost exactly what a real one does.
     #[tokio::test]
     async fn dummy_hash_matches_production_parameters() {
-        let real = password::hash("anything at all".into()).await.unwrap();
+        let real = password::hash(By::Anyone, "anything at all".into());
+        let real = real.await.unwrap();
         let real = PasswordHash::new(&real).unwrap();
         let dummy = PasswordHash::new(DUMMY_HASH).unwrap();
         assert_eq!(dummy.algorithm, real.algorithm);
         assert_eq!(dummy.version, real.version);
         assert_eq!(dummy.params, real.params);
-        assert!(!password::verify(String::new(), DUMMY_HASH.into()).await);
+        let empty = password::verify(By::Anyone, String::new(), DUMMY_HASH.into());
+        assert!(!empty.await.unwrap());
     }
 }
