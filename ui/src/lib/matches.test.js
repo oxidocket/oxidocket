@@ -17,6 +17,20 @@ describe('what a search found', () => {
     expect(marked('a restart, a start', 'start', { starts: true })).toEqual(['start']);
     expect(marked('restart', 'start')).toEqual(['start']);
   });
+  it.each([
+    ['Frau Müller', 'muller', 'Müller'],
+    ['Frau Mu\u0308ller', 'müller', 'Mu\u0308ller'],
+    ['in İzmir', 'izmir', 'İzmir'],
+    ['Łódź', 'lodz', 'Łódź'],
+    ['全文検索の設定', '検索', '検索'],
+    ['データベース', 'ベース', 'ベース'],
+    ['the pageScopeSql', 'scope', 'Scope'],
+    ['the pageScopeSql', 'pagescope', 'pageScope'],
+    ['한국어', '하', '한'],
+    ['𝒜 x 😀 Café', 'cafe', 'Café'],
+  ])('is marked as the server compares: %s, %s', (text, query, match) => {
+    expect(marked(text, query, { starts: true })).toEqual([match]);
+  });
   it('takes what was typed as words, never as a pattern', () => {
     expect(marked('a+b (c) [d]', 'c) [d')).toEqual(['c', 'd']);
     expect(marked('aaaa', '(a+)+$')).toEqual(['aaaa']);
@@ -38,6 +52,11 @@ describe('snippets', () => {
     const parts = snippetParts(`${'before '.repeat(12)}the backup ${'after '.repeat(20)}`, 'backup');
     expect(text(parts).startsWith('…')).toBe(true);
     expect(text(parts).indexOf('backup')).toBeLessThan(32);
+  });
+  it('begin shortly before a match that is written in another way', () => {
+    const parts = snippetParts(`${'before '.repeat(12)}the Müller ${'after '.repeat(20)}`, 'muller');
+    expect(text(parts).indexOf('Müller')).toBeLessThan(32);
+    expect(parts.filter((p) => p.match).map((p) => p.text)).toEqual(['Müller']);
   });
   it('do not cut a text without spaces at nothing', () => {
     const parts = snippetParts(`${'长'.repeat(80)}backup`, 'backup');
