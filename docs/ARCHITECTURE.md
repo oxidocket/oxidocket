@@ -596,7 +596,8 @@ place. On read, each reference is replaced by its address.
 
 ## UI
 
-- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite.
+- Svelte 5 (runes) with plain JavaScript and JSDoc types, built with Vite. It rewrites new
+  syntax for older browsers, but not new functions: `lib/browsers.test.js` finds those.
   There is no CSS framework: the design tokens are CSS custom properties.
 - **Dark theme by default.** Light theme is
   selectable, saved in the user's preferences, and follows
@@ -659,13 +660,14 @@ place. On read, each reference is replaced by its address.
   (`links/MentionedIn.svelte`). What arrives late keeps the reader’s place (`lib/keepPlace.js`),
   and what someone loses access to goes from the screen (`state/access.svelte.js`).
 - **Others never change an author’s sentence.** The words of a link stand; the title and
-  place that a page has now are in its tooltip. Only a bare address shows the title, and
-  an issue key keeps its place before title and status. In headings and table cells a key
-  or an address stands alone, as they are linked and sorted by it. Quotes and copies
+  place that a page has now are in its tooltip. Only a bare address that stands alone in
+  its paragraph or list item shows the title, and an issue key keeps its place before title
+  and status. In headings and table cells a key or an address has nothing beside it, as they
+  are linked and sorted by it. Quotes and copies
   (`links/copying.js`) are what was written, and pasting (`editor/pastedHtml.js`) takes out
   what chips show, so nothing of it is ever saved.
 - A click on a link in an editor puts the caret there (`lib/router.js`). ⌘/Ctrl+click and
-  “Open in a new tab” in the link panel follow it.
+  “Open in a new tab” in the link panel follow it, and the tooltip says so.
 - Text that goes to other readers names them first: `openCreateIssue({ from })` lets the
   person choose the project, and no single Enter sends it.
 - Titles of issues and pages have no hidden characters, and something to see: `cleanTitle`

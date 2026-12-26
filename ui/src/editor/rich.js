@@ -38,7 +38,7 @@ import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
-import { openLink } from './linkAddress.js';
+import { linkAddress, openLink } from './linkAddress.js';
 import { cleanPasted } from './pastedHtml.js';
 import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readAs, readersOrder } from './tableCommands.js';
 import { referenceChips } from './references.svelte.js';
@@ -162,7 +162,7 @@ const decorate = (doc, lookup) => {
     }
     if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
     const { links, people } = readText(node);
-    for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link' }));
+    for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link', 'data-address': node.text.slice(from, to) }));
     for (const [from, to, name] of people) if (lookup(name)) found.push(Decoration.inline(pos + from, pos + to, { class: 'mention' }));
   });
   return DecorationSet.create(doc, found);
@@ -285,7 +285,9 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         return pasteWhole(view, slice);
       },
       handleClick: (_, __, e) => {
-        const href = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href]')?.href;
+        const link = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href], .bare-link');
+        // A bare address is no link here, but readers get one.
+        const href = link && (link.href ?? linkAddress(link.dataset.address));
         if (href) openLink(href);
         return !!href;
       },

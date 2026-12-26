@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { isMacPlatform } from '../lib/keymap.js';
 import { isSafeHref, safeHref } from '../lib/markdown.js';
+
+/** What a tooltip says about the way there: a click only places the caret. */
+export const howToOpen = () => `${isMacPlatform() ? '⌘' : 'Ctrl'}+click to open`;
 
 /** Open a link of a text in another tab: the text stays. */
 export function openLink(href) {

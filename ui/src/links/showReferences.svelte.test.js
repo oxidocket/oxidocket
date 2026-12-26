@@ -76,13 +76,35 @@ describe('a text shows what it refers to', () => {
     ['an address', `${location.origin}/p/k7m2qx9a`],
     ['one in brackets', `<${location.origin}/p/k7m2qx9a>`],
     ['one that is its own text', '[/p/k7m2qx9a](/p/k7m2qx9a)'],
-  ])('%s without words: with the title it has now', async (_, link) => {
-    await show(`See ${link} now`);
-    expect(box().textContent.trim()).toBe('See Install guide now');
+  ])('%s that stands alone: with the title it has now', async (_, link) => {
+    await show(link);
+    expect(box().textContent.trim()).toBe('Install guide');
     pages.k7m2qx9a = card('Setup');
     refsHeard({ kind: 'resync' });
     await settle(480);
-    expect(box().textContent.trim()).toBe('See Setup now');
+    expect(box().textContent.trim()).toBe('Setup');
+  });
+  it.each([
+    ['The vendor is @', 0],
+    ['The vendor is **@**', 0],
+    ['@ is the vendor', 0],
+    ['@.', 0],
+    ['The vendor is\\\n@', 0],
+    ['![x](/i.png) @', 0],
+    ['- The vendor is @\n  - more', 0],
+    ['- @', 1],
+    ['- @\n  - more', 1],
+    ['- @\n\n  more', 1],
+    ['- [ ] @', 1],
+    ['**@**', 1],
+    ['> @', 1],
+  ])('an address in a sentence stays, one that has its paragraph or item for itself does not: %j', async (source, titles) => {
+    const at = `${location.origin}/p/k7m2qx9a`;
+    await show(source.replace('@', `<${at}>`));
+    expect(box().textContent.includes(at)).toBe(!titles);
+    expect(box().textContent.split('Install guide')).toHaveLength(titles + 1);
+    // Both say in the tooltip where it leads.
+    expect(box().querySelector('a').title).toBe('Install guide (Operations / Runbooks)');
   });
   it('an address that says it leads to another page keeps its words', async () => {
     await show(`[${location.origin}/p/a2345678](/p/k7m2qx9a)`);
@@ -127,7 +149,7 @@ it('a title is never read as HTML', async () => {
   issues['OXI-4'].summary = evil;
   issues['OXI-4'].status.name = '<b>x</b>';
   pages.k7m2qx9a = card(evil);
-  await show(`OXI-4 and [x](/p/k7m2qx9a) and ${location.origin}/p/k7m2qx9a`);
+  await show(`OXI-4 and [x](/p/k7m2qx9a) and so on\n\n${location.origin}/p/k7m2qx9a`);
   expect(box().querySelector('img, b, strong')).toBeNull();
   expect(box().textContent).toContain('<img src=x onerror=alert(1)> **b** evil');
   expect(box().textContent).not.toContain('\u202E');

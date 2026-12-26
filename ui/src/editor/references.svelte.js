@@ -2,7 +2,7 @@
 
 // Page links and issue keys in the rich editor show what they lead to, as in
 // the reading view (lib/referenceChips.js), and beside a bare address the title
-// that readers get for it. Only decorations: the document, and with it the
+// that readers get for it. Every link says how to open it. Only decorations: the document, and with it the
 // Markdown, never knows of them.
 import { untrack } from 'svelte';
 import { Plugin, PluginKey } from '@milkdown/prose/state';
@@ -14,8 +14,10 @@ import { findIssueKeys, isAddressOf, pageInHref } from '../lib/references.js';
 import { cleanTitle } from '../lib/text.js';
 import { placeOf } from '../pages/cards.js';
 import { issueRef, pageRef, showRefs } from '../state/references.svelte.js';
+import { howToOpen } from './linkAddress.js';
 
-/** @typedef {{ kind: 'issues'|'pages', id: string, start: number, end: number, text?: string, plain?: boolean }} Found `plain`: words only, no picture or code */
+/** @typedef {{ kind: 'issues'|'pages'|'links', id: string, start: number, end: number, text?: string, title?: string, plain?: boolean, alone?: boolean }} Found
+ *   `links`: those that lead to no page of ours; `title`: the tooltip its author wrote; `plain`: words only, no picture or code; `alone`: there is nothing else in the block */
 
 /** What a paragraph, heading or cell refers to, from its start. Nodes never change. @type {WeakMap<import('@milkdown/prose/model').Node, Found[]>} */
 const readings = new WeakMap();
@@ -34,15 +36,15 @@ function readBlock(block) {
       link.plain &&= node.isText && !isCode(node);
     } else if (mark) {
       const id = pageInHref(mark.attrs.href);
-      link = { mark, kind: 'pages', id, start, end, text: node.text ?? '', plain: node.isText && !isCode(node) };
-      if (id) found.push(link);
+      link = { mark, kind: id ? 'pages' : 'links', id, title: mark.attrs.title, start, end, text: node.text ?? '', plain: node.isText && !isCode(node) };
+      found.push(link);
     } else link = null;
     if (!node.isText || mark || isCode(node)) return;
     const addresses = [...linkedAddresses(node.text)];
     for (const { start: from, end: to } of addresses) {
       const text = node.text.slice(from, to);
       const id = pageInHref(text);
-      if (isAddressOf(text, id)) found.push({ kind: 'pages', id, start: start + from, end: start + to, text, plain: true });
+      found.push({ kind: isAddressOf(text, id) ? 'pages' : 'links', id, start: start + from, end: start + to, text, plain: true });
     }
     let next = 0;
     for (const k of findIssueKeys(node.text)) {
@@ -51,6 +53,8 @@ function readBlock(block) {
       if (!(addresses[next]?.start < k.end)) found.push({ kind: 'issues', id: k.key, start: start + k.start, end: start + k.end });
     }
   });
+  const isBlank = (from, to) => !block.textBetween(from, to, '', '\uFFFC').trim();
+  for (const f of found) f.alone = isBlank(0, f.start) && isBlank(f.end, block.content.size);
   readings.set(block, found);
   return found;
 }
@@ -80,13 +84,14 @@ function decorate(doc, all, typing) {
       if (f.bare || f.from === typing) continue;
       shown.push(beside(f.to, `${f.id} ${issue.summary} ${issue.status.name}`, () => el('span', `ref ref-now ${statusClass(issue)}`, ' ', ...issueNow(issue))));
     } else {
-      const card = pageRef(f.id);
+      const card = f.kind === 'pages' ? pageRef(f.id) : null;
+      const says = [f.title, card && pageInWords(card, placeOf), howToOpen()].filter(Boolean).join('\n');
+      shown.push(Decoration.inline(f.from, f.to, { ...(card && { class: 'ref-page' }), title: says }));
       if (!card) continue;
       const title = refTitle(cleanTitle(card.title));
-      shown.push(Decoration.inline(f.from, f.to, { class: 'ref-page', title: pageInWords(card, placeOf) }));
       if (!f.plain || f.heading) continue;
       shown.push(beside(f.from, `page ${f.id}`, pageIcon, -1));
-      if (!f.bare && f.from !== typing && isAddressOf(f.text, f.id)) shown.push(beside(f.to, `now ${title}`, () => el('span', 'ref ref-now ref-leads', ' ', title)));
+      if (f.alone && !f.bare && f.from !== typing && isAddressOf(f.text, f.id)) shown.push(beside(f.to, `now ${title}`, () => el('span', 'ref ref-now ref-leads', ' ', title)));
     }
   }
   return DecorationSet.create(doc, shown);
@@ -129,7 +134,7 @@ export const referenceChips = () =>
         let was = null;
         $effect(() => {
           void names;
-          const now = JSON.stringify(untrack(() => all).map((f) => (f.kind === 'issues' ? issueRef(f.id) : pageRef(f.id))));
+          const now = JSON.stringify(untrack(() => all).filter((f) => f.kind !== 'links').map((f) => (f.kind === 'issues' ? issueRef(f.id) : pageRef(f.id))));
           if (now === was) return;
           was = now;
           untrack(() => keepPlace(view.dom, () => view.dispatch(view.state.tr.setMeta(key, true))));

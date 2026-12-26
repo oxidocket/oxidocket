@@ -54,6 +54,7 @@ describe('what is copied from a text and pasted into another is what was written
   it.each([
     'Fix OXI-4 as in [**the** guide](/p/k7m2qx9a "Read it") today',
     `See ${at} now`,
+    at,
     '- one OXI-4\n- two\n- three',
     '| a | b |\n| --- | --- |\n| OXI-4 | [x](/p/k7m2qx9a) |',
   ])('%s', async (source) => {

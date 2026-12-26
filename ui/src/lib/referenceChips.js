@@ -3,7 +3,7 @@
 // Links to pages and issue keys in a rendered text, with the title and status
 // they have now. The words of the author always stand: others can change a
 // title, never a sentence. So a title is in the tooltip of a link, beside an
-// issue key, and in the text only where a bare address would be. This works on
+// issue key, and in the text only where a bare address would stand alone. This works on
 // the document the sanitized Markdown became, with DOM calls only: a title is
 // never read as HTML. What is not resolved stays, or becomes again, exactly
 // what was written, and `asWritten` gives that for a copy.
@@ -15,6 +15,16 @@ import { cleanTitle } from './text.js';
 const MOST = 80;
 /** Where also a key or an address keeps its text: headings are linked by it, and columns sorted. */
 const KEEPS_WORDS = 'h1, h2, h3, h4, h5, h6, th, td';
+
+/** Whether there is nothing else in the paragraph or list item of `a`, where a list may follow. */
+function standsAlone(a) {
+  let at = a;
+  do {
+    for (const other of at.parentElement?.childNodes ?? []) if (other !== at && !(other.matches ? other.matches('ul, ol, input') : !other.nodeValue.trim())) return false;
+    at = at.parentElement;
+  } while (at?.matches('strong, em, del'));
+  return !!at?.matches('p, li');
+}
 
 export const el = (tag, className, ...inside) => {
   const node = document.createElement(tag);
@@ -104,8 +114,8 @@ class PageLink {
     this.#a = a;
     this.id = id;
     const words = a.textContent;
-    /** The address, if that is all there is to read. */
-    this.address = isAddressOf(words, id) && !a.closest(KEEPS_WORDS) && !a.querySelector('img, code') ? words : null;
+    /** The address, if that is all there is to read. In a sentence it stays: a title could change what that says. */
+    this.address = isAddressOf(words, id) && standsAlone(a) && !a.closest(KEEPS_WORDS) && !a.querySelector('img, code') ? words : null;
     this.icon = !a.querySelector('img, code') && !a.closest('h1, h2, h3, h4, h5, h6');
     this.#before = { inside: [...a.childNodes], attrs: ['title', 'target', 'rel'].map((name) => [name, a.getAttribute(name)]) };
   }
