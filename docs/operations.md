@@ -913,10 +913,14 @@ or OpenDocument file from the parts that it knows, with the switch on or off:
   picture, readers see nothing there.
 - **Left out:** the embedded files themselves, workbooks behind charts, macros,
   controls and OpenDocument form fields, chart types that are newer than Office
-  2013 (such as funnels), embedded fonts (another font takes their place), sound and video, SVG pictures (documents have a PNG next to
-  them), the targets of links (the text stays), fields that load another file,
-  comments and speaker notes of slides, and everything that OxiDocket does not
-  know.
+  2013 (such as funnels), embedded fonts (another font takes their place), sound
+  and video, SVG and PDF pictures (programs store a PNG next to them, which is
+  shown), the targets of links (the text stays), comments and speaker notes of
+  slides, and everything that OxiDocket does not know.
+- **Fields that load another file** show the result that is stored in the
+  document. In Office files their instructions stay, but nothing that they name
+  is in the new file. LibreOffice opened none of them in our tests, and the
+  converter has no way out.
 
 A document whose main part is not what it should be, that has a DTD or another
 encoding than UTF-8, or that unpacks to more than 256 MiB is not sent.
