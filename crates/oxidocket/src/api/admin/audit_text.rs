@@ -5,9 +5,13 @@
 //! names (actor, the user an entry is about, the target, the project).
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::jobs::kind_label;
-use crate::audit::{VIA_FIELD, VIA_MASTER_KEY};
+use crate::{
+    audit::{VIA_FIELD, VIA_MASTER_KEY},
+    users::UserRef,
+};
 
 /// Everything a sentence may mention, already resolved to display text.
 pub struct Context<'a> {
@@ -21,9 +25,21 @@ pub struct Context<'a> {
     pub target_type: &'a str,
     /// The target's current (or recorded) name; `None` when unknown or deleted.
     pub target: Option<&'a str>,
-    /// Key of the project the entry belongs to, or "a personal space".
+    /// Key of the project the entry belongs to, or [`whose_space`].
     pub project: Option<&'a str>,
     pub data: &'a Value,
+}
+
+/// A personal space by its owner at the time of the entry (`owner_id`, and
+/// `owner` unless that account is deleted). Not by its name, which may be
+/// another person's by now.
+pub fn whose_space(owner_id: Option<Uuid>, owner: Option<&UserRef>, actor: Option<Uuid>) -> String {
+    match (owner_id, owner) {
+        (None, _) => "a personal space without an owner".into(),
+        (id, _) if id == actor => "their personal space".into(),
+        (_, Some(owner)) => format!("{}'s personal space", owner.username),
+        (_, None) => "the personal space of a deleted account".into(),
+    }
 }
 
 /// Instance setting keys as people say them.
@@ -271,8 +287,8 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         "page.move_in" => format!("moved {} into {project}", t("page")),
         "space.create" => "created their personal space".into(),
         "space.update" => space_update(c.data),
-        "space.open" => format!("opened {} for an hour", t("personal space")),
-        "space.reassign" => format!("gave {} to {user}", t("personal space")),
+        "space.open" => format!("opened {project} for an hour"),
+        "space.reassign" => format!("gave {project} to {user}"),
         "sprint.create" => format!("created {} in {project}", t("sprint")),
         "sprint.update" => format!("changed {}", t("sprint")),
         "sprint.start" => format!("started {}", t("sprint")),

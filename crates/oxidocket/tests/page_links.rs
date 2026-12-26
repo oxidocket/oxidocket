@@ -317,6 +317,12 @@ async fn links_follow_pages_that_move_and_go(pool: PgPool) {
         backlinks(&app, &t.admin, &target).await,
         ["Below", "Source"]
     );
+    // Someone who only sees the new project finds them too.
+    add_member(&app, "BBB", &t.admin, &t.outsider, "viewer").await;
+    assert_eq!(
+        backlinks(&app, &t.outsider, &target).await,
+        ["Below", "Source"]
+    );
     delete(&app, &t.admin, &path).await;
     delete(&app, &t.admin, &format!("{path}?permanent=true")).await;
     assert_eq!(links(&app).await, []);
@@ -813,10 +819,34 @@ async fn measure(pool: PgPool) {
         }
     };
     run("10,000 visible pages, unrestricted").await;
+    let target = page(&app, &t.admin, "VIS", "Target", "").await;
+    let backlinks = async |what: &str| {
+        // As if every page mentioned it.
+        sqlx::query(
+            "INSERT INTO text_links (project_id, page_id, to_page) SELECT project_id, id, $1 FROM pages
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(s(&target, "short_id"))
+        .execute(app.db())
+        .await
+        .unwrap();
+        sqlx::raw_sql("ANALYZE text_links")
+            .execute(app.db())
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let path = format!("/pages/{}/backlinks", s(&target, "id"));
+            get(&app, &t.member, &path).await;
+        }
+        println!("{what}: backlinks {:?}", start.elapsed() / 10);
+    };
+    backlinks("10,000 visible mentions").await;
     let hidden = create_project(&app, &t.outsider, "HID").await;
     run("restricted").await;
     seed_pages(&app, &[s(&hidden, "id").parse().unwrap()], 10_000).await;
     run("and 10,000 hidden pages").await;
+    backlinks("and 10,000 hidden ones").await;
     println!(
         "{}",
         page_plan(&app, &t.member, "zzqx yyqw", "EXPLAIN (ANALYZE, BUFFERS)")

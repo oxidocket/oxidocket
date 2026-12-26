@@ -405,6 +405,9 @@ async fn stream_events(
     QueryParams(params): QueryParams<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
+    // First, as finding out what to watch takes longer for a hidden page than for
+    // one that does not exist.
+    authorize_all(&state.db, &user, &parsed).await?;
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
     let own = [format!("user:{}", user.id)];
     let mut recheck = tokio::time::interval(RECHECK);

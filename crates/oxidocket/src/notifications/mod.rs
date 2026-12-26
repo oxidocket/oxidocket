@@ -29,11 +29,15 @@
 //! is not news (read or not), and nobody has more than [`MAX_UNREAD`] unread
 //! mentions in pages by one author.
 //!
-//! One kind is about no issue: `space_opened` tells the owner of a personal
-//! space that an administrator opened it ([`space_opened`]). It is written at
-//! once, and nobody can switch it off.
+//! Two kinds are about no issue. `space_opened` tells the owner of a personal
+//! space that an administrator opened it, `space_reassigned` a former owner that
+//! one gave it to someone else. They are what an owner can rely on, so nothing
+//! an administrator does may remove or hide them: they are written at once,
+//! also for a deactivated account, nobody can switch them off, they do not
+//! depend on who owns the space now or on the setting for spaces, and no job
+//! deletes them. Only their reader marks them read.
 //!
-//! **Reading.** Every query only returns notifications whose project the
+//! **Reading.** Every query only returns notifications about issues and pages that the
 //! user can still see (`visible!`), so losing access,
 //! or switching the project's tickets off, hides them.
 //! New and changed entries are pushed on the user's `user:<id>` SSE topic.
@@ -62,15 +66,15 @@ use crate::{
     work::issues::Issue,
 };
 
-/// SQL: the reader of notification `n` can still see what it is about.
+/// SQL: the reader of notification `n` can still see the issue it is about. One
+/// about their space stays, whoever has the space now.
 macro_rules! visible {
     () => {
         "CASE WHEN n.issue_id IS NOT NULL THEN ticket_role_of(n.user_id, n.project_id) IS NOT NULL
               WHEN n.page_id IS NOT NULL THEN EXISTS (
                    SELECT 1 FROM pages g WHERE g.id = n.page_id AND g.deleted_at IS NULL
                                            AND page_role_of(n.user_id, g.project_id) IS NOT NULL)
-              ELSE EXISTS (SELECT 1 FROM projects s WHERE s.id = n.project_id AND s.owner_id = n.user_id)
-         END"
+              ELSE n.reasons && ARRAY['space_opened', 'space_reassigned'] END"
     };
 }
 
@@ -98,16 +102,19 @@ pub enum Reason {
     Resolved,
     /// An administrator opened your personal space.
     SpaceOpened,
+    /// An administrator gave your personal space to someone else.
+    SpaceReassigned,
 }
 
 impl Reason {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Mentioned,
         Self::Assigned,
         Self::Commented,
         Self::Updated,
         Self::Resolved,
         Self::SpaceOpened,
+        Self::SpaceReassigned,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -118,6 +125,7 @@ impl Reason {
             Self::Updated => "updated",
             Self::Resolved => "resolved",
             Self::SpaceOpened => "space_opened",
+            Self::SpaceReassigned => "space_reassigned",
         }
     }
 
@@ -598,21 +606,48 @@ pub async fn space_opened(
     space: Uuid,
     access: Uuid,
 ) -> ApiResult<()> {
+    let (reason, access) = (Reason::SpaceOpened, Some(access));
+    about_space(conn, events, owner, Some(admin), space, reason, access).await
+}
+
+/// Tell the former owner of a personal space that an administrator (`None`: the
+/// master key) gave it to someone else.
+pub async fn space_reassigned(
+    conn: &mut PgConnection,
+    events: &Events,
+    former_owner: Uuid,
+    admin: Option<Uuid>,
+    space: Uuid,
+) -> ApiResult<()> {
+    let reason = Reason::SpaceReassigned;
+    about_space(conn, events, former_owner, admin, space, reason, None).await
+}
+
+async fn about_space(
+    conn: &mut PgConnection,
+    events: &Events,
+    person: Uuid,
+    admin: Option<Uuid>,
+    space: Uuid,
+    reason: Reason,
+    access: Option<Uuid>,
+) -> ApiResult<()> {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO notifications (id, user_id, project_id, space_access_id, actor_id, reasons)
-         VALUES ($1, $2, $3, $4, $5, ARRAY['space_opened'])",
+         VALUES ($1, $2, $3, $4, $5, ARRAY[$6])",
     )
     .bind(id)
-    .bind(owner)
+    .bind(person)
     .bind(space)
     .bind(access)
     .bind(admin)
+    .bind(reason.as_str())
     .execute(&mut *conn)
     .await?;
-    let unread = unread_count(&mut *conn, owner).await?;
+    let unread = unread_count(&mut *conn, person).await?;
     let data = json!({ "id": id, "space_id": space, "unread": unread });
-    let event = Event::new(format!("user:{owner}"), "notification.created", data);
+    let event = Event::new(format!("user:{person}"), "notification.created", data);
     events.publish(&mut *conn, &event).await?;
     Ok(())
 }
@@ -628,14 +663,15 @@ pub struct NotificationIssue {
     pub project_key: String,
 }
 
-/// Your personal space, which `actor` opened as an administrator.
+/// Your personal space, which `actor` opened as an administrator, or gave to
+/// someone else.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct NotificationSpace {
     pub id: Uuid,
-    /// Why, in their words.
-    pub reason: String,
-    /// They can read it until then.
-    pub access_expires_at: DateTime<Utc>,
+    /// For `space_opened`: why, in their words.
+    pub reason: Option<String>,
+    /// For `space_opened`: they can read it until then.
+    pub access_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -645,9 +681,11 @@ pub struct Notification {
     pub issue: Option<NotificationIssue>,
     /// The page you are mentioned in.
     pub page: Option<PageCard>,
-    /// For `space_opened`: what happened to your space.
+    /// For `space_opened` and `space_reassigned`: the space, which may not be
+    /// yours any more.
     pub space: Option<NotificationSpace>,
-    /// Who did it (`null` if their account was deleted).
+    /// Who did it (`null` if their account was deleted, or for the master
+    /// admin API key).
     pub actor: Option<UserRef>,
     /// Why you are told, most important first.
     pub reasons: Vec<Reason>,
@@ -730,15 +768,17 @@ impl Row {
         let r = self;
         let mut reasons: Vec<Reason> = r.reasons.iter().filter_map(|s| Reason::parse(s)).collect();
         reasons.sort();
-        let space = r.access.reason.zip(r.access.expires_at);
+        let about_space = reasons
+            .iter()
+            .any(|r| matches!(r, Reason::SpaceOpened | Reason::SpaceReassigned));
         let notification = Notification {
             id: r.id,
             issue: r.issue.into_issue(r.project_id),
             page: r.page_id.and_then(|id| pages.get(&id).cloned()),
-            space: space.map(|(reason, access_expires_at)| NotificationSpace {
+            space: about_space.then_some(NotificationSpace {
                 id: r.project_id,
-                reason,
-                access_expires_at,
+                reason: r.access.reason,
+                access_expires_at: r.access.expires_at,
             }),
             actor: crate::users::user_ref(
                 key,
@@ -813,11 +853,9 @@ pub async fn list(
             let owner = crate::work::issues::text_owner(issue.id, "summary");
             batch.text(owner, &mut issue.summary);
         }
-        if let (Some(access), Some(space)) = (*access, &mut n.space) {
-            batch.text(
-                crate::spaces::admin::reason_owner(access),
-                &mut space.reason,
-            );
+        let reason = n.space.as_mut().and_then(|s| s.reason.as_mut());
+        if let Some((access, reason)) = access.zip(reason) {
+            batch.text(crate::spaces::admin::reason_owner(access), reason);
         }
     }
     batch.resolve(conn, key).await?;
@@ -908,7 +946,7 @@ impl Settings {
             Reason::Commented => self.commented,
             Reason::Updated => self.updated,
             Reason::Resolved => self.resolved,
-            Reason::SpaceOpened => true,
+            Reason::SpaceOpened | Reason::SpaceReassigned => true,
         }
     }
 }
@@ -958,8 +996,12 @@ pub async fn save_settings<'e>(
 /// never reads or decrypts the table) and the database only checks who can
 /// see the project and returns the first `limit` in the directory's order:
 /// usernames that start with `q` first, then by display name.
+///
+/// In a private personal space, `reader` finds only its owner and themselves,
+/// unless it is theirs: who else can see it is for its owner to know.
 pub async fn mentionable(
     state: &AppState,
+    reader: Uuid,
     project_id: Uuid,
     q: Option<&str>,
     usernames: Option<&[String]>,
@@ -983,7 +1025,10 @@ pub async fn mentionable(
     let rows: Vec<name::SealedNames> = sqlx::query_as(
         "SELECT u.id, u.username_ct, u.display_name_ct, u.avatar_url_ct
            FROM users u JOIN unnest($2::uuid[]) WITH ORDINALITY AS o(oid, ord) ON o.oid = u.id
-          WHERE u.is_active AND project_role_of(u.id, $1) IS NOT NULL
+           JOIN projects p ON p.id = $1
+          WHERE u.is_active
+            AND (p.kind = 'team' OR p.visibility = 'internal' OR p.owner_id IN ($5, u.id) OR u.id = $5)
+            AND project_role_of(u.id, $1) IS NOT NULL
             AND ($3::bytea[] IS NULL OR u.username_bidx = ANY($3))
           ORDER BY o.ord
           LIMIT $4",
@@ -992,6 +1037,7 @@ pub async fn mentionable(
     .bind(&ordered)
     .bind(&bidx)
     .bind(i64::from(limit))
+    .bind(reader)
     .fetch_all(&state.db)
     .await?;
     Ok(rows

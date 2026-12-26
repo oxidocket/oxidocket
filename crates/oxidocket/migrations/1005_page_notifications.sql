@@ -1,11 +1,16 @@
 -- Notifications about a page: someone is mentioned in it. After 1003, which
--- made room for notifications that are not about an issue.
+-- made room for notifications that are not about an issue: the two about a
+-- personal space stay as they are there.
 ALTER TABLE notifications DROP CONSTRAINT notifications_about_one_thing;
 ALTER TABLE notifications
     -- `project_id` is where the page was then; it may have moved since.
     ADD COLUMN page_id uuid REFERENCES pages (id) ON DELETE CASCADE,
-    ADD CONSTRAINT notifications_about_one_thing
-        CHECK (num_nonnulls(issue_id, page_id, space_access_id) = 1);
+    ADD CONSTRAINT notifications_about_one_thing CHECK (
+        CASE WHEN 'space_opened' = ANY (reasons)
+             THEN space_access_id IS NOT NULL AND num_nonnulls(issue_id, page_id) = 0
+             WHEN 'space_reassigned' = ANY (reasons)
+             THEN num_nonnulls(issue_id, page_id, space_access_id) = 0
+             ELSE num_nonnulls(issue_id, page_id) = 1 AND space_access_id IS NULL END);
 -- One unread entry per person, page and author, as for issues.
 CREATE UNIQUE INDEX notifications_unread_page_key ON notifications (user_id, page_id, actor_id)
     WHERE read_at IS NULL AND page_id IS NOT NULL;

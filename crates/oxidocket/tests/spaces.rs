@@ -103,6 +103,20 @@ async fn end_access(app: &TestApp) {
         .unwrap();
 }
 
+/// As if the account had been deactivated `days` ago.
+async fn gone_for(app: &TestApp, who: &TestUser, days: f64) {
+    let changed = sqlx::query(
+        "UPDATE users SET deactivated_at = now() - make_interval(secs => $2 * 86400)
+          WHERE id = $1 AND NOT is_active",
+    )
+    .bind(who.id)
+    .bind(days)
+    .execute(app.db())
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
 async fn give(app: &TestApp, admin: &TestUser, s: &Value, to: &TestUser) -> TestResponse {
     let path = format!("/admin/spaces/{}/owner", id(s));
     post(app, admin, &path, json!({ "user_id": to.id })).await
@@ -406,7 +420,12 @@ async fn a_space_is_shared_with_people(pool: PgPool) {
         (&w.out, 404, 404, 404),
     ] {
         let name = &who.username;
-        for path in [&one, &format!("{base}/pages"), &members] {
+        assert_eq!(
+            status(who, Method::GET, &members, Value::Null).await,
+            manage,
+            "{name}: who it is shared with"
+        );
+        for path in [&one, &format!("{base}/pages")] {
             assert_eq!(
                 status(who, Method::GET, path, Value::Null).await,
                 read,
@@ -520,14 +539,40 @@ async fn shared_spaces_are_listed(pool: PgPool) {
         let names: Vec<String> = items.iter().map(|s| text(s, "name").to_owned()).collect();
         (names.join(" "), res.json["next_cursor"].clone())
     };
-    assert_eq!(names(&w.mem, "").await.0, "ada Zen");
+    assert_eq!(names(&w.mem, "").await.0, "Zen ada", "newest first");
     assert_eq!(names(&w.mem, "?shared_with=me").await.0, "ada");
     assert_eq!(names(&w.out, "").await.0, "Zen");
     assert_eq!(names(&w.mem, "?q=ZO").await.0, "Zen", "by its owner");
     let (first, cursor) = names(&w.mem, "?limit=1").await;
-    assert_eq!(first, "ada");
+    assert_eq!(first, "Zen");
     let next = format!("?limit=1&cursor={}", cursor.as_str().unwrap());
-    assert_eq!(names(&w.mem, &next).await, ("Zen".into(), Value::Null));
+    assert_eq!(names(&w.mem, &next).await, ("ada".into(), Value::Null));
+    // A search goes on where the page before ended, over any number of names.
+    sqlx::query(
+        "WITH new AS (INSERT INTO projects (id, kind, key, name, visibility, tickets_enabled)
+                      SELECT gen_random_uuid(), 'personal', '~' || md5(n::text), 'Personal space', 'internal', false
+                        FROM generate_series(1, 1200) n RETURNING id)
+         INSERT INTO space_names (name_bidx, name_ct, project_id)
+         SELECT decode(md5(id::text), 'hex'), '\\x00', id FROM new",
+    )
+    .execute(app.db())
+    .await
+    .unwrap();
+    let mut found = Vec::new();
+    let mut query = "?q=a&limit=1&shared_with=me".to_owned();
+    loop {
+        let (name, cursor) = names(&w.mem, &query).await;
+        found.push(name);
+        let Some(cursor) = cursor.as_str() else { break };
+        query = format!("?q=a&limit=1&shared_with=me&cursor={cursor}");
+    }
+    assert_eq!(found, ["ada"]);
+    assert_eq!(names(&w.mem, "?q=ZO&limit=1").await.0, "Zen");
+    let all = get(&app, &w.root, "/admin/spaces?q=zen&limit=1").await;
+    assert_eq!(all.json["items"][0]["name"], "Zen");
+    let first = get(&app, &w.root, "/admin/spaces?limit=1").await;
+    assert_eq!(first.json["items"].as_array().unwrap().len(), 1);
+    assert!(first.json["next_cursor"].is_string());
     switch(&app, &w.root, false).await;
     assert_eq!(names(&w.mem, "").await.0, "");
 }
@@ -858,7 +903,7 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
     let entry = &log["items"][0];
     assert_eq!(
         text(entry, "summary"),
-        "root1 opened the personal space “ada” for an hour"
+        "root1 opened ada's personal space for an hour"
     );
     assert_eq!(entry["data"]["reason"], "asked by [email]");
     let stored: String = sqlx::query_scalar(
@@ -900,8 +945,13 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
     let p = page(&app, &w.ada, id(s), "Diary").await;
     let one = format!("/pages/{}", id(&p));
     let edit = json!({ "version": 1, "body": "b" });
-    assert_code(&give(&app, &w.root, s, &w.mem).await, 409, "owner_active");
+    assert_code(
+        &give(&app, &w.root, s, &w.mem).await,
+        409,
+        "owner_recently_active",
+    );
     set_active(&app, &w.root, &w.ada, false).await;
+    gone_for(&app, &w.ada, 8.0).await;
     // Meanwhile it can be read.
     patch(&app, &w.mem, &one, edit.clone())
         .await
@@ -939,7 +989,7 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
         .json;
     assert_eq!(
         text(&log["items"][0], "summary"),
-        "root1 gave the personal space “mem” to mem"
+        "root1 gave ada's personal space to mem"
     );
     // Back again, the former owner starts anew (their token was revoked).
     set_active(&app, &w.root, &w.ada, true).await;
@@ -947,6 +997,280 @@ async fn a_space_without_its_owner_goes_to_someone_else(pool: PgPool) {
     assert_code(&get(&app, &ada, "/me/space").await, 404, "no_space");
     get(&app, &ada, &one).await.assert_status(404);
     space(&app, &ada, json!({})).await;
+}
+
+/// An administrator cannot take over the space of someone who is still around by
+/// deactivating them for a moment, and cannot hide what they did.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_is_not_taken_over_unnoticed(pool: PgPool) {
+    let (app, key) = common::app_with_key(pool);
+    let w = world(&app).await;
+    let s = &w.space;
+    ask(&app, &w.root, s).await.assert_status(201);
+    let master = async |to: &TestUser| {
+        app.post(&format!("/api/v1/admin/spaces/{}/owner", id(s)))
+            .bearer(&key)
+            .json(json!({ "user_id": to.id }))
+            .send()
+            .await
+    };
+    let refused = async || {
+        for res in [give(&app, &w.root, s, &w.root).await, master(&w.out).await] {
+            assert_code(&res, 409, "owner_recently_active");
+        }
+        let listed = get(&app, &w.root, "/admin/spaces").await.json;
+        assert_eq!(listed["items"][0]["can_reassign"], false);
+    };
+    refused().await;
+    set_active(&app, &w.root, &w.ada, false).await;
+    refused().await;
+    gone_for(&app, &w.ada, 6.99).await;
+    refused().await;
+    // Being active for a moment starts the time again; deactivating someone who
+    // is deactivated does not.
+    gone_for(&app, &w.ada, 30.0).await;
+    set_active(&app, &w.root, &w.ada, true).await;
+    set_active(&app, &w.root, &w.ada, false).await;
+    refused().await;
+    gone_for(&app, &w.ada, 7.01).await;
+    set_active(&app, &w.root, &w.ada, false).await;
+    // Opened once more, just before: the owner is told, though deactivated.
+    end_access(&app).await;
+    ask(&app, &w.root, s).await.assert_status(201);
+    give(&app, &w.root, s, &w.root).await.assert_status(200);
+
+    // The new owner is an accomplice: they leave, and it goes on to the next.
+    let other = app.admin("root2").await;
+    assert_code(
+        &give(&app, &other, s, &w.out).await,
+        409,
+        "owner_recently_active",
+    );
+    set_active(&app, &other, &w.root, false).await;
+    gone_for(&app, &w.root, 8.0).await;
+    master(&w.out).await.assert_status(200);
+    switch(&app, &other, false).await;
+
+    // Whatever happened since, it is all there when the first owner is back.
+    set_active(&app, &other, &w.ada, true).await;
+    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let inbox = get(&app, &ada, "/notifications").await.json;
+    let told: Vec<(&str, &str, &Value)> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            assert_eq!((&n["issue"], id(&n["space"])), (&Value::Null, id(s)));
+            let reason = n["reasons"][0].as_str().unwrap();
+            (reason, text(&n["actor"], "username"), &n["space"]["reason"])
+        })
+        .collect();
+    let why = json!("ticket 7");
+    assert_eq!(
+        told,
+        [
+            ("space_reassigned", "root1", &Value::Null),
+            ("space_opened", "root1", &why),
+            ("space_opened", "root1", &why),
+        ]
+    );
+    let unread = async |who: &TestUser| {
+        get(&app, who, "/notifications/unread-count").await.json["unread"].clone()
+    };
+    assert_eq!(unread(&ada).await, 3);
+    // So was the second owner, by the master key, which is nobody.
+    let told: Option<Uuid> = sqlx::query_scalar(
+        "SELECT actor_id FROM notifications WHERE user_id = $1 AND reasons = '{space_reassigned}'",
+    )
+    .bind(w.root.id)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(told, None);
+    // Nor do they go when nobody wants to be notified of anything, or with the
+    // account of the administrator.
+    let none = json!({ "mentioned": false, "assigned": false, "commented": false,
+                       "updated": false, "resolved": false });
+    send(&app, &ada, Method::PUT, "/notifications/settings", none)
+        .await
+        .assert_status(200);
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(w.root.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert_eq!(unread(&ada).await, 3);
+    // The log says whose space it was each time.
+    let log = get(&app, &other, "/admin/audit?action=space.").await.json;
+    let said: Vec<&str> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| text(e, "summary"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "The master admin API key gave the personal space of a deleted account to out",
+            "Someone gave ada's personal space to an unknown account",
+            "Someone opened ada's personal space for an hour",
+            "Someone opened ada's personal space for an hour",
+            "ada created their personal space",
+        ]
+    );
+    let of_ada = json!(w.ada.id);
+    assert_eq!(log["items"][1]["space_owner_id"], of_ada);
+    assert_eq!(log["items"][1]["space_owner"]["username"], "ada");
+    let export = get(&app, &other, "/admin/audit/export?action=space.open").await;
+    let line: Value = serde_json::from_str(export.text().lines().next().unwrap()).unwrap();
+    assert_eq!(line["space_owner_id"], of_ada);
+}
+
+/// What the inbox can hold: a mention in a ticket and one in a page, and both
+/// notices about a space, also when it is someone else's by now.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_kind_of_notification_in_one_inbox(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    create_project(&app, &w.mem, "SEC").await;
+    add_member(&app, "SEC", &w.mem, &w.ada, "viewer").await;
+    let ticket = json!({ "summary": "t", "description": "@ada" });
+    post(&app, &w.mem, "/projects/SEC/issues", ticket)
+        .await
+        .assert_status(201);
+    let page = json!({ "title": "p", "body": "@ada" });
+    post(&app, &w.mem, "/projects/SEC/pages", page)
+        .await
+        .assert_status(201);
+    run_jobs(&app).await;
+    ask(&app, &w.root, &w.space).await.assert_status(201);
+    set_active(&app, &w.root, &w.ada, false).await;
+    gone_for(&app, &w.ada, 8.0).await;
+    give(&app, &w.root, &w.space, &w.out)
+        .await
+        .assert_status(200);
+    set_active(&app, &w.root, &w.ada, true).await;
+
+    let ada = app.key_with(&w.ada, &[], &[]).await;
+    let inbox = get(&app, &ada, "/notifications").await.json;
+    let mut kinds: Vec<(&str, [bool; 3])> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let about = ["issue", "page", "space"].map(|k| !n[k].is_null());
+            (n["reasons"][0].as_str().unwrap(), about)
+        })
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            ("mentioned", [false, true, false]),
+            ("mentioned", [true, false, false]),
+            ("space_opened", [false, false, true]),
+            ("space_reassigned", [false, false, true]),
+        ]
+    );
+    let unread = get(&app, &ada, "/notifications/unread-count").await;
+    assert_eq!(unread.json["unread"], 4);
+    let read = post(&app, &ada, "/notifications/read", json!({ "all": true })).await;
+    assert_eq!(read.json["unread"], 0);
+}
+
+/// Two administrators: the first opened the space before the second shared it.
+/// What sharing checks before it takes the lock is checked again under it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_the_owner_shares_also_under_the_lock(pool: PgPool) {
+    use oxidocket::{auth::authz::ProjectRole, error::ApiError, spaces};
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let space: Uuid = id(&w.space).parse().unwrap();
+    for (by, status) in [(&w.mem, 403), (&w.vic, 403), (&w.out, 404), (&w.ada, 200)] {
+        let mut tx = app.db().begin().await.unwrap();
+        let mut writer = spaces::Writer {
+            conn: &mut tx,
+            events: &app.state.events,
+            secret: &app.state.config.secret_key,
+        };
+        let role = Some(ProjectRole::Viewer);
+        let shared = spaces::store::share(&mut writer, space, by.id, w.out.id, role).await;
+        let got = match shared {
+            Ok(()) => 200,
+            Err(ApiError::Forbidden(_)) => 403,
+            Err(ApiError::NotFound(_)) => 404,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(got, status, "{}", by.username);
+    }
+    // An administrator with a role and an hour has what comes first: the hour.
+    // (Sharing ends it, so this takes a hand in the database.)
+    share(&app, &w.ada, &w.space, &w.root, "member").await;
+    assert_eq!(
+        role(&app, &w.root, &w.space).await.as_deref(),
+        Some("member")
+    );
+    sqlx::query(
+        "INSERT INTO space_access (id, project_id, user_id, reason, expires_at)
+         VALUES (gen_random_uuid(), $1, $2, 'r', now() + interval '1 hour')",
+    )
+    .bind(space)
+    .bind(w.root.id)
+    .execute(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        role(&app, &w.root, &w.space).await.as_deref(),
+        Some("viewer")
+    );
+}
+
+/// Who a space is shared with is for its owner: not in the list, not among the
+/// people to mention, not in an event.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_the_owner_sees_who_it_is_shared_with(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    listen(&app).await;
+    let base = format!("/projects/{}", id(&w.space));
+    let mentionable = async |who: &TestUser, query: &str| {
+        let path = format!("{base}/mentionable{query}");
+        let res = get(&app, who, &path).await;
+        res.assert_status(200);
+        let people = res.json.as_array().unwrap().clone();
+        let mut names: Vec<String> = people.iter().map(|u| text(u, "username").into()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    let asked = "?usernames=ada,mem,vic,out";
+    for query in ["", asked] {
+        assert_eq!(mentionable(&w.ada, query).await, "ada mem vic");
+        assert_eq!(mentionable(&w.vic, query).await, "ada vic");
+    }
+    let project = format!("project:{}", id(&w.space));
+    let mut vic = follow(&app, &w.vic, &project).await;
+    share(&app, &w.ada, &w.space, &w.out, "viewer").await;
+    let (kind, event) = vic.next().await;
+    assert_eq!(kind, "project.updated");
+    assert_eq!(
+        event["data"],
+        json!({ "id": id(&w.space), "fields": ["members"] })
+    );
+    // Everyone can read it now, so everyone can be mentioned; the list is still
+    // the owner's, also while spaces are off.
+    patch(
+        &app,
+        &w.ada,
+        "/me/space",
+        json!({ "visibility": "internal" }),
+    )
+    .await
+    .assert_status(200);
+    assert_eq!(mentionable(&w.vic, asked).await, "ada mem out vic");
+    let members = format!("{base}/members");
+    get(&app, &w.vic, &members).await.assert_status(403);
+    switch(&app, &w.root, false).await;
+    get(&app, &w.ada, &members).await.assert_status(200);
 }
 
 /// A name that was only the space's stays with it, also when its owner is
@@ -965,6 +1289,7 @@ async fn the_space_of_a_deleted_person_keeps_its_name(pool: PgPool) {
     let listed = get(&app, &admin, "/admin/spaces").await.json;
     assert_eq!(listed["items"][0]["owner"], Value::Null);
     assert_eq!(listed["items"][0]["owner_is_active"], false);
+    assert_eq!(listed["items"][0]["can_reassign"], true);
     let given = give(&app, &admin, &s, &admin).await;
     given.assert_status(200);
     assert_eq!(text(&given.json, "name"), "notes");
@@ -981,6 +1306,7 @@ async fn a_reassigned_space_gets_a_name_it_can_have(pool: PgPool) {
     let admin = app.admin("admin").await;
     let s = space(&app, &ada, json!({})).await;
     set_active(&app, &admin, &ada, false).await;
+    gone_for(&app, &ada, 8.0).await;
     let given = give(&app, &admin, &s, &admin).await;
     assert_eq!(text(&given.json, "name"), "admin-2");
 }
@@ -1159,7 +1485,24 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     let w = world(&app).await;
     let p = page(&app, &w.ada, id(&w.space), SENTINEL).await;
     let missing = Uuid::now_v7().to_string();
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let counted = async |by: &TestUser, path: &str| {
+        let before = logs.statements();
+        let res = get(&app, by, &path.replace(' ', "%20")).await;
+        let work = logs.statements() - before;
+        // The answer about a topic repeats the topic.
+        let (status, headers, body) = fingerprint(&res);
+        let mut body = String::from_utf8(body).unwrap();
+        for id in [id(&w.space), id(&p), missing.as_str()] {
+            body = body.replace(id, "<id>");
+        }
+        ((status, headers, body), work)
+    };
+    let topics = |kind: &str, id: &str| format!("/events/stream?topics={kind}:{id}");
     let same = async |by: &TestUser| {
+        // What a token does the first time it is used.
+        get(&app, by, "/me").await;
         for (hidden, none) in [
             ("/spaces/ada".to_owned(), "/spaces/nobody".to_owned()),
             ("/spaces/ada".into(), "/spaces/not a name".into()),
@@ -1180,15 +1523,23 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
                 format!("/projects/{missing}/mentionable"),
             ),
             (format!("/pages/{}", id(&p)), format!("/pages/{missing}")),
+            (topics("project", id(&w.space)), topics("project", &missing)),
+            (topics("page", id(&p)), topics("page", &missing)),
+            (
+                format!("/pages/resolve?path={}", text(&p, "path")),
+                "/pages/resolve?path=/u/nobody/x-zzzzzzz9".into(),
+            ),
             (
                 format!("/pages/resolve?path=/u/ada/{SENTINEL}"),
                 "/pages/resolve?path=/u/nobody/x".into(),
             ),
         ] {
-            let a = get(&app, by, &hidden.replace(' ', "%20")).await;
-            let b = get(&app, by, &none.replace(' ', "%20")).await;
-            b.assert_status(404);
-            assert_eq!(fingerprint(&a), fingerprint(&b), "{hidden}: {}", a.text());
+            let (a, work) = counted(by, &hidden).await;
+            let (b, same_work) = counted(by, &none).await;
+            assert_eq!(b.0, 404);
+            assert!(work > 0);
+            assert_eq!(work, same_work, "{hidden}: statements");
+            assert_eq!(a, b, "{hidden}");
         }
     };
     same(&w.out).await;
@@ -1274,7 +1625,11 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     let audit = get(&app, &w.root, "/admin/audit").await;
     let audit = audit.text();
     assert!(audit.contains("ada renamed their personal space and let everyone read it"));
-    assert!(audit.contains("in a personal space"), "{audit}");
+    assert!(audit.contains("ada moved a page in their personal space to the trash"));
+    // Nothing in the log leads to the page, whose id `pi/find` gives.
+    for page in [id(&p.json), text(&p.json, "short_id")] {
+        assert!(!audit.contains(page), "{audit}");
+    }
     let mut seen = 0;
     while let Ok(Ok(ev)) =
         tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await

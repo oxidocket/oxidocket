@@ -21,10 +21,9 @@ use crate::{
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
-    spaces,
     work::{
         self,
-        access::{ProjectAccess, find_project},
+        access::{ProjectAccess, find_project, find_space, project_access_columns},
     },
 };
 
@@ -101,17 +100,30 @@ pub async fn page(
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<PageAccess> {
-    let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT id, project_id, deleted_at IS NOT NULL FROM pages WHERE id = $1 OR short_id = $2",
-    )
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        page_id: Uuid,
+        is_trashed: bool,
+        #[sqlx(flatten)]
+        project: ProjectAccess,
+    }
+    // One query, so the time it takes does not tell a hidden page from none.
+    let row: Option<Row> = sqlx::query_as(concat!(
+        "SELECT * FROM (SELECT g.id AS page_id, g.deleted_at IS NOT NULL AS is_trashed, ",
+        project_access_columns!(),
+        " FROM pages g JOIN projects p ON p.id = g.project_id
+           WHERE g.id = $2 OR g.short_id = $3) p WHERE role IS NOT NULL"
+    ))
+    .bind(user)
     .bind(Uuid::try_parse(ident).ok())
     .bind(Some(ident).filter(|i| paths::is_short_id(i)))
     .fetch_optional(&mut *conn)
     .await?;
-    let (id, project_id, is_trashed) = row.ok_or_else(not_found)?;
-    let project = find_project(conn, user, &project_id.to_string())
-        .await?
-        .ok_or_else(not_found)?;
+    let Row {
+        page_id: id,
+        is_trashed,
+        project,
+    } = row.ok_or_else(not_found)?;
     ensure_pages(&project)?;
     if is_trashed && project.role < ProjectRole::Member {
         return Err(not_found());
@@ -229,9 +241,6 @@ async fn base_project(
 ) -> ApiResult<Option<ProjectAccess>> {
     match base {
         Base::Project(key) => find_project(conn, user, key).await,
-        Base::Space(name) => match spaces::id_by_name(&mut *conn, secret, name).await? {
-            Some(id) => find_project(conn, user, &id.to_string()).await,
-            None => Ok(None),
-        },
+        Base::Space(name) => find_space(conn, secret, user, name).await,
     }
 }

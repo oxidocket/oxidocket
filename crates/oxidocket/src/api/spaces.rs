@@ -23,7 +23,7 @@ use crate::{
     auth::{AdminAccount, AdminUser, AuthUser},
     error::{ApiResult, Problem},
     spaces::{
-        self, Writer,
+        Writer,
         admin::{self, AccessRequest, AdminSpace, NewOwner},
         store::{self, NewSpace, SharedWith, Space, SpacePatch},
     },
@@ -50,7 +50,10 @@ async fn my_space(State(state): State<AppState>, user: AuthUser) -> ApiResult<Js
 }
 
 /// Create your personal space. Everyone can have one (409 `space_exists`),
-/// unless they are switched off (409 `personal_spaces_off`).
+/// unless they are switched off (409 `personal_spaces_off`). An administrator
+/// can read it for an hour, which you are told. One who resets your password,
+/// links your account to another sign-on identity or runs the server can act as
+/// you, and you are not told of that.
 #[utoipa::path(
     post, path = "/me/space", tag = "spaces", operation_id = "createMySpace",
     request_body = NewSpace,
@@ -92,6 +95,14 @@ struct SpaceFilter {
     q: Option<String>,
 }
 
+fn search<'a>(page: &PageParams, filter: &'a SpaceFilter) -> ApiResult<store::Search<'a>> {
+    Ok(store::Search {
+        q: filter.q.as_deref(),
+        after: page.after()?,
+        limit: page.limit(),
+    })
+}
+
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct SharedFilter {
@@ -102,7 +113,7 @@ struct SharedFilter {
     shared_with: SharedWith,
 }
 
-/// List the personal spaces of others that you can open, by name.
+/// List the personal spaces of others that you can open, newest first.
 #[utoipa::path(
     get, path = "/spaces", tag = "spaces", operation_id = "listSpaces",
     params(PageParams, SpaceFilter, SharedFilter),
@@ -115,12 +126,11 @@ async fn list_spaces(
     QueryParams(filter): QueryParams<SpaceFilter>,
     QueryParams(shared): QueryParams<SharedFilter>,
 ) -> ApiResult<Json<Page<Space>>> {
-    let after: Option<store::Cursor> = page.after()?;
+    let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
-    let secret = &state.config.secret_key;
-    let found = store::shared(&mut conn, secret, user.id, shared.shared_with).await?;
-    let rows = store::page(found, filter.q.as_deref(), after.as_ref(), page.limit());
-    Ok(Json(Page::from_rows(rows, page.limit(), store::cursor)))
+    let with = shared.shared_with;
+    let rows = store::shared(&mut conn, state.people(), user.id, with, search).await?;
+    Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 
 /// Get a personal space by name (any case). One you cannot open is the same
@@ -137,13 +147,12 @@ async fn get_space(
 ) -> ApiResult<Json<Space>> {
     let mut conn = state.db.acquire().await?;
     let secret = &state.config.secret_key;
-    let id = spaces::id_by_name(&mut *conn, secret, &name)
-        .await?
-        .ok_or_else(store::not_found)?;
-    Ok(Json(store::get(&mut conn, secret, user.id, id).await?))
+    Ok(Json(
+        store::by_name(&mut conn, secret, user.id, &name).await?,
+    ))
 }
 
-/// List all personal spaces, by name: whose they are, not how they are shared
+/// List all personal spaces, newest first: whose they are, not how they are shared
 /// or what is in them.
 #[utoipa::path(
     get, path = "/admin/spaces", tag = "spaces", operation_id = "listAllSpaces",
@@ -157,12 +166,11 @@ async fn list_all_spaces(
     QueryParams(page): QueryParams<PageParams>,
     QueryParams(filter): QueryParams<SpaceFilter>,
 ) -> ApiResult<Json<Page<AdminSpace>>> {
-    let after: Option<store::Cursor> = page.after()?;
+    let search = search(&page, &filter)?;
     let mut conn = state.db.acquire().await?;
     let viewer = admin.actor().user_id();
-    let found = admin::list(&mut conn, &state.config.secret_key, viewer).await?;
-    let rows = store::page(found, filter.q.as_deref(), after.as_ref(), page.limit());
-    Ok(Json(Page::from_rows(rows, page.limit(), store::cursor)))
+    let rows = admin::list(&mut conn, state.people(), viewer, search).await?;
+    Ok(Json(Page::from_rows(rows, page.limit(), |s| s.id)))
 }
 
 /// Read someone's personal space for one hour. The reason goes to the audit
@@ -186,8 +194,10 @@ async fn open_space(
     Ok((StatusCode::CREATED, Json(space)))
 }
 
-/// Give a personal space to someone else. Only while its owner is deactivated
-/// or deleted (409 `owner_active`).
+/// Give the personal space of someone who left to someone else. Only when its
+/// owner is deleted, or has been deactivated for 7 days without a break (409
+/// `owner_recently_active`). The former owner gets a notification that waits
+/// for them.
 #[utoipa::path(
     post, path = "/admin/spaces/{id}/owner", tag = "spaces", operation_id = "reassignSpace",
     params(("id" = Uuid, Path, description = "Space id")),

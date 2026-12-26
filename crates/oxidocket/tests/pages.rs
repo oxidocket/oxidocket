@@ -332,13 +332,25 @@ async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
         "id": uuid::Uuid::now_v7(), "short_id": "zzzzzzz9",
         "project": { "key": null, "id": uuid::Uuid::now_v7() }
     });
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let counted = async |by: &TestUser, method: &Method, path: &str, body: &Value| {
+        let before = logs.statements();
+        let res = send(&app, by, method.clone(), path, body.clone()).await;
+        let statements = logs.statements() - before;
+        assert!(statements > 0);
+        (res, statements)
+    };
     for by in [&t.outsider, &root] {
+        // What a token does the first time it is used.
+        get(&app, by, "/me").await;
         for (hidden, missing) in operations(&p).into_iter().zip(operations(&none)) {
             let (method, path, body, _) = hidden;
-            let a = send(&app, by, method.clone(), &path, body.clone()).await;
-            let b = send(&app, by, method, &missing.1, body).await;
+            let (a, work) = counted(by, &method, &path, &body).await;
+            let (b, same_work) = counted(by, &method, &missing.1, &body).await;
             b.assert_status(404);
             assert_eq!(fingerprint(&a), fingerprint(&b), "{path}: {}", a.text());
+            assert_eq!(work, same_work, "{method} {path}: statements");
         }
     }
     let outsiders = [&t.outsider, &root];

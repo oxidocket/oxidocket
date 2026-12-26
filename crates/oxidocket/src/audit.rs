@@ -73,10 +73,13 @@ impl Actor {
     }
 }
 
+/// Record an entry. One about a personal space also keeps whose it is now: the
+/// space can have another owner when the log is read.
 pub async fn record<'e>(db: impl PgExecutor<'e>, e: Entry<'_>) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO audit_log (actor_id, action, target_type, target_id, project_id, data)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO audit_log (actor_id, action, target_type, target_id, project_id, data, space_owner_id)
+         VALUES ($1, $2, $3, $4, $5, $6,
+                 (SELECT owner_id FROM projects WHERE id = $5 AND kind = 'personal'))",
     )
     .bind(e.actor_id)
     .bind(e.action)

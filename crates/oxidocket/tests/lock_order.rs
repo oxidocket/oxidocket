@@ -600,11 +600,17 @@ async fn a_space_is_locked_between_people_and_names(pool: PgPool) {
         .json(json!({ "user_id": bob.id }));
     for (request, people) in [(rename, false), (give, true)] {
         if people {
-            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
-                .bind(ada.id)
-                .execute(app.db())
-                .await
-                .unwrap();
+            for change in [
+                "is_active = false",
+                "deactivated_at = now() - interval '8 days'",
+            ] {
+                let sql = format!("UPDATE users SET {change} WHERE id = $1");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(ada.id)
+                    .execute(app.db())
+                    .await
+                    .unwrap();
+            }
         }
         let mut tx = app.db().begin().await.unwrap();
         assert!(lock(&mut tx, PROJECT, space).await);

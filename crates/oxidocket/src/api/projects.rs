@@ -167,7 +167,7 @@ async fn archive_project(
 }
 
 /// List the members of a project, or the people a personal space is shared with
-/// (by its id; its owner is not among them).
+/// (by its id). Only its owner sees those; the owner is not among them.
 #[utoipa::path(
     get, path = "/projects/{key}/members", tag = "projects", operation_id = "listProjectMembers",
     params(("key" = String, Path, description = "Project key or id")),
@@ -179,6 +179,10 @@ async fn list_members(
     Path(key): Path<String>,
 ) -> ApiResult<Json<Vec<Member>>> {
     let p = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    if p.kind == ProjectKind::Personal {
+        let mut conn = state.db.acquire().await?;
+        spaces::store::ensure_owner(&mut conn, user.id, p.id).await?;
+    }
     Ok(Json(
         members::list(&state.db, &state.config.secret_key, p.id).await?,
     ))

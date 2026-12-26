@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::{
     auth::{AuthUser, authz::ProjectRole},
+    crypto::SecretKey,
     error::{ApiError, ApiResult},
+    users::name::username_index,
 };
 
 /// `personal`: a space of one person's pages (see `crate::spaces`), which is a
@@ -75,6 +77,29 @@ pub struct IssueAccess {
     pub project: ProjectAccess,
 }
 
+/// SQL: the columns of [`ProjectAccess`], from `projects p`, for the user `$1`.
+macro_rules! project_access_columns {
+    () => {
+        "p.id, p.kind, CASE p.kind WHEN 'team' THEN p.key ELSE '' END AS key,
+         p.is_archived, p.tickets_enabled, p.pages_enabled,
+         project_role_of($1, p.id) AS role"
+    };
+}
+pub(crate) use project_access_columns;
+
+/// A project with the role of user `$1`, if they can see it.
+macro_rules! select {
+    ($where:literal) => {
+        concat!(
+            "SELECT * FROM (SELECT ",
+            project_access_columns!(),
+            " FROM projects p WHERE ",
+            $where,
+            ") p WHERE role IS NOT NULL"
+        )
+    };
+}
+
 /// The project with this key (case-insensitive) or UUID, or `None` if the
 /// user cannot see it. Says nothing about its areas. A personal space is found
 /// by its UUID only; for all but pages and sharing use [`project`].
@@ -83,35 +108,40 @@ pub async fn find_project(
     user_id: Uuid,
     ident: &str,
 ) -> ApiResult<Option<ProjectAccess>> {
-    macro_rules! select {
-        ($where:literal) => {
-            concat!(
-                "SELECT * FROM (
-                     SELECT id, kind, CASE kind WHEN 'team' THEN key ELSE '' END AS key,
-                            is_archived, tickets_enabled, pages_enabled,
-                            project_role_of($1, id) AS role
-                       FROM projects WHERE ",
-                $where,
-                ") p WHERE role IS NOT NULL"
-            )
-        };
-    }
     Ok(match Uuid::try_parse(ident) {
         Ok(id) => {
-            sqlx::query_as(select!("id = $2"))
+            sqlx::query_as(select!("p.id = $2"))
                 .bind(user_id)
                 .bind(id)
                 .fetch_optional(db)
                 .await?
         }
         Err(_) => {
-            sqlx::query_as(select!("key = $2 AND kind = 'team'"))
+            sqlx::query_as(select!("p.key = $2 AND p.kind = 'team'"))
                 .bind(user_id)
                 .bind(ident.to_ascii_uppercase())
                 .fetch_optional(db)
                 .await?
         }
     })
+}
+
+/// The personal space with this name (any case), or `None` if the user cannot
+/// see it. One query either way, so the time it takes does not tell a hidden
+/// space from none.
+pub async fn find_space(
+    db: impl sqlx::PgExecutor<'_>,
+    secret: &SecretKey,
+    user_id: Uuid,
+    name: &str,
+) -> ApiResult<Option<ProjectAccess>> {
+    Ok(sqlx::query_as(select!(
+        "p.id = (SELECT project_id FROM space_names WHERE name_bidx = $2)"
+    ))
+    .bind(user_id)
+    .bind(username_index(secret, name).as_slice())
+    .fetch_optional(db)
+    .await?)
 }
 
 /// Look up a project by key (case-insensitive) or UUID and require `min`.
