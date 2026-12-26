@@ -80,6 +80,36 @@ describe('a busy server', () => {
   });
 });
 
+describe('access for agents', () => {
+  const box = (id) => dialog().querySelector(`input[value="${id}"]`);
+  const toggle = (id) => (box(id).click(), flushSync());
+
+  it('is off to begin with, and offers personal spaces only with pages', () => {
+    click('Create token');
+    const boxes = [...dialog().querySelectorAll('[aria-describedby="mcp-help"] input')];
+    expect(boxes).toHaveLength(12);
+    expect(boxes.filter((b) => b.checked)).toEqual([]);
+    expect(box('spaces.include').disabled).toBe(true);
+    toggle('issues.read');
+    expect(box('spaces.include').disabled).toBe(true);
+    toggle('pages.read');
+    expect(box('spaces.include').disabled).toBe(false);
+    expect(box('spaces.include').checked).toBe(false);
+    toggle('spaces.include');
+    // Without a permission for pages it is taken back, not kept for later.
+    toggle('pages.read');
+    expect([box('spaces.include').disabled, box('spaces.include').checked]).toEqual([true, false]);
+    toggle('pages.read');
+    expect(box('spaces.include').checked).toBe(false);
+  });
+  it('is named by what it is for', () => {
+    click('Create token');
+    const names = [...dialog().querySelectorAll('[role="group"]')].map((g) => document.getElementById(g.getAttribute('aria-labelledby')).textContent);
+    expect(names).toEqual(['Issues', 'Pages', 'People']);
+    expect(box('spaces.include').closest('label').textContent).toMatch(/even if it is private/);
+  });
+});
+
 describe('a refused expiry', () => {
   it('is explained with a local date, not the timestamp of the server', async () => {
     const token = tokens.items.find((t) => t.name === 'Nightly backup');

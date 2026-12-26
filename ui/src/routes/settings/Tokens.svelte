@@ -17,7 +17,7 @@
   import { focusFirstInvalid, keepFocus, submitOnModEnter } from '../../lib/forms.js';
   import { copyText } from '../../lib/clipboard.js';
   import { formatDate, formatDateTime, relativeTime } from '../../lib/format.js';
-  import { MCP_GRANTS, createPayload, mcpSnippets, missingAccess, restScopes } from '../../lib/mcpGrants.js';
+  import { GRANT_GROUPS, SPACES, allowsSpaces, createPayload, mcpSnippets, missingAccess, restScopes, withSpaces } from '../../lib/mcpGrants.js';
   import { canRestore, choiceChanged, createChoices, createExpiry, customDates, defaultChoice, editExpiry, editNote, editState, expiryRefused, expiresIn, isExpired, isExpiringSoon, lifetimeText } from '../../lib/tokenExpiry.js';
   import { errorText } from '../../state/issues.svelte.js';
   import { navigate } from '../../state/nav.svelte.js';
@@ -32,8 +32,8 @@
   let { query } = $props();
 
   const SCOPES = [
-    { id: 'read', label: 'Read', body: 'View projects, issues and comments you can see.' },
-    { id: 'write', label: 'Write', body: 'Create and change issues, comments and boards.' },
+    { id: 'read', label: 'Read', body: 'View all that you can see: projects, issues and pages, also in your personal space.' },
+    { id: 'write', label: 'Write', body: 'Create and change issues, comments, boards and pages.' },
     { id: 'admin', label: 'Admin', body: 'Manage users, projects and server settings.', adminOnly: true },
   ];
 
@@ -44,6 +44,10 @@
   let name = $state('');
   let scopes = $state(['read']);
   /** @type {string[]} */ let grants = $state([]);
+  $effect(() => {
+    const allowed = withSpaces(grants);
+    if (allowed.length < grants.length) grants = allowed;
+  });
   /** What was just created, to show how to use it. */
   let createdAccess = $state({ scopes: [], grants: [] });
   let expiry = $state(defaultChoice(null));
@@ -314,11 +318,17 @@
         <p id="mcp-help" class="muted help">
           What an agent connected to <code>{origin}/mcp</code> with this token may do. These apply to that endpoint only, never to the REST API, and never go beyond what you can do yourself. Leave all unchecked for no agent access.
         </p>
-        {#each MCP_GRANTS as g (g.id)}
-          <label class="scope" class:danger={g.danger}>
-            <input type="checkbox" value={g.id} bind:group={grants} />
-            <span><strong>{g.label}</strong><span class="muted">{g.body}</span></span>
-          </label>
+        {#each GRANT_GROUPS as group (group.id)}
+          <div class="group" role="group" aria-labelledby="mcp-{group.id}">
+            <h3 id="mcp-{group.id}">{group.label}</h3>
+            {#each group.grants as g (g.id)}
+              {@const off = g.id === SPACES && !allowsSpaces(grants)}
+              <label class="scope" class:danger={g.danger} class:off>
+                <input type="checkbox" value={g.id} bind:group={grants} disabled={off} />
+                <span><strong>{g.label}</strong><span class="muted">{g.body}{off ? ' Choose something for pages first.' : ''}</span></span>
+              </label>
+            {/each}
+          </div>
         {/each}
         {#if errors.mcp_grants}<p class="field-error" role="alert">{errors.mcp_grants.join(' ')}</p>{/if}
       </fieldset>
@@ -485,6 +495,24 @@
     font-size: var(--text-sm);
     margin: 0 0 var(--space-1);
     max-width: 60ch;
+  }
+  .scope.off {
+    cursor: not-allowed;
+  }
+  .scope.off strong {
+    color: var(--text-muted);
+  }
+  .group {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .group + .group {
+    margin-top: var(--space-2);
+  }
+  .group h3 {
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    color: var(--text-muted);
   }
   .scope > span {
     display: grid;

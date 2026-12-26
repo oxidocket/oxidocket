@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { MCP_GRANTS, MCP_ONLY, createPayload, restScopes, mcpSnippets, missingAccess } from './mcpGrants.js';
+import { GRANT_GROUPS, MCP_GRANTS, MCP_ONLY, createPayload, restScopes, mcpSnippets, missingAccess, withSpaces } from './mcpGrants.js';
 
 describe('MCP grants', () => {
   it('lists the closed enum the API accepts, in the API order', () => {
@@ -12,7 +12,15 @@ describe('MCP grants', () => {
       'issues.update',
       'issues.delete',
       'users.find',
+      'pages.search',
+      'pages.read',
+      'pages.create',
+      'pages.update',
+      'pages.delete',
+      'spaces.include',
     ]);
+    // Each is in one of the groups the screen shows.
+    expect(GRANT_GROUPS.flatMap((group) => group.grants)).toHaveLength(MCP_GRANTS.length);
     for (const g of MCP_GRANTS) {
       expect(g.label.length).toBeGreaterThan(0);
       expect(g.body.length).toBeGreaterThan(10);
@@ -34,6 +42,13 @@ describe('MCP grants', () => {
       mcp_grants: ['issues.read'],
       expires_at: 'x',
     });
+  });
+
+  it('includes personal spaces only with a permission for pages', () => {
+    expect(withSpaces(['issues.read', 'spaces.include'])).toEqual(['issues.read']);
+    expect(withSpaces(['spaces.include', 'pages.read'])).toEqual(['spaces.include', 'pages.read']);
+    // Said in words that do not leave out what is private.
+    expect(MCP_GRANTS.find((g) => g.id === 'spaces.include').body).toMatch(/private/);
   });
 
   it('asks for something to be chosen', () => {
