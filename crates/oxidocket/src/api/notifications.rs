@@ -63,6 +63,7 @@ async fn list_notifications(
 
 #[derive(Debug, Serialize, ToSchema)]
 struct UnreadNotificationCount {
+    /// At most 1000.
     unread: i64,
 }
 
@@ -76,7 +77,7 @@ async fn unread_count(
     user: AuthUser,
 ) -> ApiResult<Json<UnreadNotificationCount>> {
     Ok(Json(UnreadNotificationCount {
-        unread: notifications::unread_count(&state.db, user.id).await?,
+        unread: notifications::unread_count(&mut *state.db.acquire().await?, user.id).await?,
     }))
 }
 
@@ -116,7 +117,7 @@ async fn mark_read(
     };
     let mut tx = state.db.begin().await?;
     let marked = notifications::mark_read(&mut tx, &state.events, user.id, ids.as_deref()).await?;
-    let unread = notifications::unread_count(&mut *tx, user.id).await?;
+    let unread = notifications::unread_count(&mut tx, user.id).await?;
     tx.commit().await?;
     Ok(Json(MarkedRead { marked, unread }))
 }

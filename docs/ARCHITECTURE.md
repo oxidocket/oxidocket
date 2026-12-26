@@ -254,8 +254,10 @@ the new assignee and watchers. It never notifies the actor, and it notifies
 only people who can see the project. It pushes `notification.created` on
 `user:<id>`. Events by the same actor on one issue are merged into one unread
 entry. A page only tells people who are newly mentioned in it; an import or a
-restored version tells nobody. Many unread mentions in pages by one author
-become one entry, and none is dropped (the module docs have the rules).
+restored version tells nobody. Beyond 20 unread mentions in pages by
+one author, one entry per project counts the others and names the newest
+pages. The deliveries of one person's activity are spread over time, so they do
+not hold up those of others (the module docs have the rules).
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
