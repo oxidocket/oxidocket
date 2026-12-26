@@ -374,13 +374,22 @@ async fn a_document_cannot_break_out_of_the_form(pool: PgPool) {
 
 #[test]
 fn a_document_is_what_its_content_says() {
+    use Kind::{Presentation, Spreadsheet, Text};
+
     let types = |xml: &str| zip(&[("[Content_Types].xml", xml.as_bytes(), true)]);
     let main = "wordprocessingml.document.main";
     let with = |other: &str| {
         let text = content_types(main).replace("</Types>", other);
         types(&text)
     };
-    let sheet = r#"<Override ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/>"#;
+    // None of these says "spreadsheet".
+    let excel_type = |kind: &str| {
+        let xml = if kind.contains("binary") { "" } else { "+xml" };
+        format!(
+            r#"<Override PartName="/xl/workbook" ContentType="application/vnd.ms-excel.{kind}.main{xml}"/>"#
+        )
+    };
+    let excel = |kind: &str| types(&format!("<Types>{}</Types>", excel_type(kind)));
     let twice = zip(&[
         ("[Content_Types].xml", content_types(main).as_bytes(), true),
         ("[content_types].XML", content_types(main).as_bytes(), true),
@@ -415,7 +424,6 @@ fn a_document_is_what_its_content_says() {
         .position(|w| w == b"PK\x01\x02")
         .unwrap();
     encrypted[at + 8] = 1;
-    use Kind::{Presentation, Spreadsheet, Text};
     for (what, bytes, kind) in [
         ("docx", docx(""), Some(Text)),
         ("xlsx", xlsx(""), Some(Spreadsheet)),
@@ -430,7 +438,32 @@ fn a_document_is_what_its_content_says() {
             office("spreadsheetml.sheet.main", "word", ""),
             Some(Spreadsheet),
         ),
-        ("both types", with(sheet), Some(Spreadsheet)),
+        (
+            "both types",
+            with(&excel_type("sheet.macroEnabled")),
+            Some(Spreadsheet),
+        ),
+        (
+            "a macro sheet",
+            excel("sheet.macroEnabled"),
+            Some(Spreadsheet),
+        ),
+        (
+            "a binary sheet",
+            excel("sheet.binary.macroEnabled"),
+            Some(Spreadsheet),
+        ),
+        (
+            "a sheet template",
+            excel("template.macroEnabled"),
+            Some(Spreadsheet),
+        ),
+        ("an add-in", excel("addin.macroEnabled"), Some(Spreadsheet)),
+        (
+            "a text with a binary sheet",
+            with(&excel_type("sheet.binary.macroEnabled")),
+            Some(Spreadsheet),
+        ),
         ("an entity", with("&#115;"), None),
         ("a document type", with("<!DOCTYPE x>"), None),
         ("no type", types("<Types/>"), None),

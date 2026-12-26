@@ -2,7 +2,7 @@
 
 //! A local server that stands in for the document converter. It answers as
 //! Gotenberg 9.16.0 was seen to: 200 with a PDF, 400 for a document it cannot
-//! read, 422 for too much memory, 429 when busy, 500 when LibreOffice broke
+//! read, 422 for too much memory, 429 when busy, 500 when `LibreOffice` broke
 //! and 503 after its time limit. And documents to give it.
 #![allow(dead_code, clippy::unwrap_used)]
 
@@ -249,7 +249,7 @@ pub fn pptx(mark: &str) -> Vec<u8> {
     office("presentationml.presentation.main", "ppt", mark)
 }
 
-/// An OpenDocument file (`text`, `spreadsheet` or `presentation`).
+/// An `OpenDocument` file (`text`, `spreadsheet` or `presentation`).
 pub fn open_document(kind: &str) -> Vec<u8> {
     let kind = format!("application/vnd.oasis.opendocument.{kind}");
     zip(&[

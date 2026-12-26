@@ -2,7 +2,7 @@
 
 //! What an office file really is.
 //!
-//! LibreOffice chooses its importer by the content, whatever name or type we
+//! `LibreOffice` chooses its importer by the content, whatever name or type we
 //! give, and some importers are more dangerous than others: spreadsheets have
 //! a switch of their own. So a document is only sent if its content says what
 //! it is without a doubt. It is a spreadsheet if anything says so.
@@ -55,7 +55,7 @@ pub struct Document {
 
 impl Document {
     /// `None`: damaged, protected by a password, or not a document. (Without
-    /// the check LibreOffice takes a protected one for text, and makes many
+    /// the check `LibreOffice` takes a protected one for text, and makes many
     /// pages of noise.)
     pub fn new(bytes: Vec<u8>) -> Option<Self> {
         let (kind, extension) = if bytes.starts_with(b"PK\x03\x04") {
@@ -71,15 +71,14 @@ impl Document {
     }
 }
 
-/// Word, Excel and PowerPoint before 2007: a small file system, whose entries
+/// Word, Excel and `PowerPoint` before 2007: a small file system, whose entries
 /// have 128 bytes each and start with the name.
 fn ole(bytes: &[u8]) -> Option<(Kind, &'static str)> {
     let has = |name: &str| {
         let mut wanted: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         wanted.extend([0, 0]);
-        bytes
-            .chunks_exact(128)
-            .any(|entry| entry.starts_with(&wanted))
+        let (entries, _) = bytes.as_chunks::<128>();
+        entries.iter().any(|entry| entry.starts_with(&wanted))
     };
     if has("EncryptedPackage") || has("EncryptionInfo") {
         None
@@ -183,7 +182,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?)).ok()
 }
 
-/// The members a zip file lists at its end. Like LibreOffice this takes the
+/// The members a zip file lists at its end. Like `LibreOffice` this takes the
 /// last list there is, and allows a few bytes after it, which some programs
 /// leave. The list must come right before its end record, and have as many
 /// members as that says. Encrypted members and 64-bit sizes are refused.

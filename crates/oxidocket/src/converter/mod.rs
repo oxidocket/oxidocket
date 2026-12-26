@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! The seam to the optional document converter (Gotenberg, which runs
-//! LibreOffice): one document goes in, one PDF comes out. Nothing else in the
+//! `LibreOffice`): one document goes in, one PDF comes out. Nothing else in the
 //! server knows how it is reached. Who asks for a conversion, and where the
 //! result goes, is in [`crate::attachments::previews`].
 //!
-//! Neither side is trusted. LibreOffice reads files from anyone, so whoever
+//! Neither side is trusted. `LibreOffice` reads files from anyone, so whoever
 //! sends a crafted one may control the converter:
 //!
 //! * It learns nothing: a request has the bytes of one document and a neutral
@@ -36,7 +36,7 @@ pub const MAX_RESULT: usize = 32 << 20;
 pub const MAX_PAGES: usize = 200;
 /// How long a conversion may take, with sending and receiving. The converter
 /// has a shorter limit of its own (`API_TIMEOUT`, 60 s), so that it is the one
-/// that gives up, and stops its LibreOffice.
+/// that gives up, and stops its `LibreOffice`.
 pub const TIMEOUT: Duration = Duration::from_secs(90);
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -147,7 +147,7 @@ impl Converter {
                 header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
             )
-            .body(form(&boundary, document))
+            .body(form(&boundary, &document))
             .send()
             .await
             .map_err(|e| failed(&e))?;
@@ -185,7 +185,7 @@ impl Converter {
 }
 
 /// The form with the document, and how to convert it.
-fn form(boundary: &str, document: Document) -> Vec<u8> {
+fn form(boundary: &str, document: &Document) -> Vec<u8> {
     use std::fmt::Write as _;
 
     let pages = format!("1-{}", MAX_PAGES + 1);
@@ -219,7 +219,7 @@ fn form(boundary: &str, document: Document) -> Vec<u8> {
     body
 }
 
-/// The number of page objects in a PDF as LibreOffice writes it. A converter
+/// The number of page objects in a PDF as `LibreOffice` writes it. A converter
 /// that lies only makes the note below the preview wrong.
 fn pages(pdf: &[u8]) -> usize {
     pdf.windows(6)

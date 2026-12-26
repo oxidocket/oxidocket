@@ -832,12 +832,12 @@ mod tests {
         for (state, status, title) in [
             (
                 ConverterState::NotConfigured,
-                Ok,
+                Status::Ok,
                 "Office previews not set up",
             ),
             (
                 ConverterState::SwitchedOff,
-                Ok,
+                Status::Ok,
                 "Office previews turned off",
             ),
             (

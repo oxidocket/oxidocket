@@ -112,7 +112,7 @@ pub struct Settings {
     /// Show documents and presentations as PDF. Needs a converter
     /// (`OXIDOCKET_CONVERTER_URL`); without one it has no effect.
     pub office_previews_enabled: bool,
-    /// Show spreadsheets too. Off by default: their importer in LibreOffice
+    /// Show spreadsheets too. Off by default: their importer in `LibreOffice`
     /// has a known hole without a fix (see "Office previews" in
     /// `docs/operations.md`).
     pub spreadsheet_previews_enabled: bool,
