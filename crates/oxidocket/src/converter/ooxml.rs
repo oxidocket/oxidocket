@@ -270,6 +270,11 @@ fn is_seen(ns: &str, element: &str) -> bool {
     )
 }
 
+/// Whether a namespace is one of the chart types since Office 2016.
+fn is_new_chart(uri: &str) -> bool {
+    uri.contains("/chartex")
+}
+
 impl Rules for Part<'_> {
     const NAMESPACES: &'static [Namespace] = NAMESPACES;
 
@@ -328,7 +333,7 @@ impl Rules for Part<'_> {
                     self.incomplete |= needs
                         .split_whitespace()
                         .filter_map(|p| scope.uri(p))
-                        .any(|uri| uri.contains("/chartex"));
+                        .any(|uri| is_new_chart(&uri));
                     return Ok(false);
                 };
                 let ours = ours.join(" ");
@@ -338,6 +343,10 @@ impl Rules for Part<'_> {
                     name: "Requires",
                     value: ours.into(),
                 });
+            }
+            // Such a chart without another choice.
+            A if name == "graphicData" => {
+                self.incomplete |= attributes.iter().any(|a| is_new_chart(&a.value));
             }
             _ => {}
         }

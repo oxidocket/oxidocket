@@ -393,3 +393,49 @@ pub fn rebuild(
         incomplete,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `element` takes other addresses away. This is what stops one that it
+    /// missed.
+    #[test]
+    fn only_our_pictures_and_places_in_the_document_are_addresses() {
+        let budget = Budget::new();
+        let mut zip = Writer::new(1 << 20, &budget);
+        zip.add("a", "").unwrap();
+        let zip = zip.finish().unwrap();
+        let archive = Archive::new(&zip).unwrap();
+        let mut pictures = Pictures::default();
+        pictures
+            .kept
+            .insert("Pictures/1.png".into(), ("a.png".into(), "image/png"));
+        let part = Part {
+            archive: &archive,
+            budget: &budget,
+            pictures: &mut pictures,
+            root: "document-content",
+            version: None,
+            body: "text",
+            frame: Frame::default(),
+            incomplete: false,
+        };
+        for (ns, name, value, expected) in [
+            (XLINK, "href", "Pictures/1.png", true),
+            (XLINK, "href", "#here", true),
+            (XLINK, "type", "simple", true),
+            (XLINK, "href", "Pictures/2.png", false),
+            (XLINK, "href", "a.png", false),
+            (XLINK, "href", "file:///a.png", false),
+            (XLINK, "href", "", false),
+        ] {
+            let attribute = Attribute {
+                ns,
+                name,
+                value: value.into(),
+            };
+            assert_eq!(part.address(DRAW, &attribute), expected, "{name}={value}");
+        }
+    }
+}

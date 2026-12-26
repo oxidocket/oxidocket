@@ -750,10 +750,33 @@ async fn what_a_dead_worker_had_is_done_by_another(pool: PgPool) {
     sql(&app, &die(1)).await;
     previews::housekeeping(&app.state).await.unwrap();
     assert_eq!(get(&app, &t.member, file).await["state"], "waiting");
-    // A document that kills a second worker is given up.
+    // After a second one nothing is tried again by itself, nor today. But it
+    // can be chance: a day later somebody can ask once more.
     sql(&app, &die(2)).await;
     previews::housekeeping(&app.state).await.unwrap();
-    assert_eq!(get(&app, &t.member, file).await["reason"], "unreadable");
+    let failed = get(&app, &t.member, file).await;
+    assert_eq!(failed["reason"], "unavailable");
+    let retry_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(failed["retry_at"].clone()).unwrap();
+    let hours = (retry_at - chrono::Utc::now()).num_hours();
+    assert!((22..=24).contains(&hours), "{hours}");
+    assert_eq!(ask(&app, &t.member, file).await, failed);
+    previews::housekeeping(&app.state).await.unwrap();
+    assert_eq!(count(app.db(), "jobs").await, 0);
+    let day = "UPDATE attachment_previews SET retry_at = now()";
+    sql(&app, day).await;
+    previews::housekeeping(&app.state).await.unwrap();
+    assert_eq!(count(app.db(), "jobs").await, 0);
+    assert_eq!(ask(&app, &t.member, file).await["state"], "waiting");
+    // The attempts are not forgotten: a third crash is the last.
+    let sql_attempts = "attachment_previews WHERE attempts = 2";
+    assert_eq!(count(app.db(), sql_attempts).await, 1);
+    sql(&app, &die(3)).await;
+    previews::housekeeping(&app.state).await.unwrap();
+    let failed = get(&app, &t.member, file).await;
+    assert_eq!(failed["reason"], "unreadable");
+    assert_eq!(failed["retry_at"], Value::Null);
+    assert_eq!(ask(&app, &t.member, file).await, failed);
     assert_eq!(count(app.db(), "jobs").await, 0);
     sql(
         &app,
