@@ -687,7 +687,7 @@ place. On read, each reference is replaced by its address.
       Letters, single lines and boxes, gradients, groups and blending took
       less than 0.1 ms each, a group with transparency 1 ms, and a soft mask
       0.3 ms, so they have no price. Beside one, two or three documents with
-      20 of the most expensive orders, no frame took longer than 1.1 seconds,
+      20 of the most expensive orders, no frame took longer than 1.2 seconds, also zoomed in,
       and a plain document showed its first page after 3.3 seconds at most.
       To measure again, add up how long `getImageData` takes in `catchUp`.
     - Any number in a PDF can be zero, negative, enormous or infinite, and a
