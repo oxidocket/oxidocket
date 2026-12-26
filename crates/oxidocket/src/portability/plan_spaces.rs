@@ -177,7 +177,7 @@ pub(super) async fn plan_spaces(
     if unshared {
         warnings.push(Finding::new(
             "space_unshared",
-            "some people have another account here than in the archive, or one from another import that signs on in another way: personal spaces that others shared with them are not shared with them any more",
+            "some people have another account here than in the archive, or one from another import that signs on in another way: personal spaces that others shared with them are not shared with them any more. The owner of a space can share it again under \"Sharing and settings\" in the space",
         ));
     }
     Ok(plans)
@@ -239,13 +239,13 @@ fn refuse_restore(
     if res.users.get(&owner) != Some(&owner) {
         return Some((
             "space_owner_differs",
-            "is left out: a personal space goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let them export the space themselves",
+            "is left out: a personal space goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
         ));
     }
     if res.strangers.contains(&owner) {
         return Some((
             "space_account_differs",
-            "is left out: the account of its owner came from another import, and does not sign on as it did when the space was sealed (password, email address or sign-on identity). Import this archive on an instance without that account, or let its owner export the space themselves",
+            "is left out: the account of its owner came from another import, and does not sign on as it did when the space was sealed (password, email address or sign-on identity). Import this archive on an instance without that account, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it",
         ));
     }
     if here.owners.contains_key(&owner) {

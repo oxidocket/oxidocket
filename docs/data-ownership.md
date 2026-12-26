@@ -320,8 +320,8 @@ From an **instance archive**, a personal space goes back to its owner or to nobo
 | On this instance | What happens to the space |
 |---|---|
 | Its owner has the same account (the same id), or the import restores it | It is imported and belongs to its owner, also if the account is deactivated. |
-| Its owner's account came with an earlier import, and its password, email address or sign-on identity is not what it was when the archive was made | It is left out (`space_account_differs`), also if the owner changed their password themselves: the import cannot tell. Import the archive on an instance without that account, or let them export the space themselves. An account that was made on this instance is not affected. |
-| Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or let them export the space themselves. |
+| Its owner's account came with an earlier import, and its password, email address or sign-on identity is not what it was when the archive was made | It is left out (`space_account_differs`), also if the owner changed their password themselves: the import cannot tell. Import the archive on an instance without that account, or use the owner's own export (below). An account that was made on this instance is not affected. |
+| Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or use the owner's own export (below). |
 | Its owner's account was already deleted when the archive was made | It is imported without an owner. Nobody but the people it is shared with can read it. |
 | The secret key is another one | It is left out. One warning says how many (`space_other_key`). The owners are not told: [ask them for their own exports](operations.md#2-application-export-portability) before you move. |
 | The archive names this instance's key, but a space does not open with it, or the account of its owner or of someone it is shared with was changed | Nothing is imported: the whole archive is refused (`space_damaged`). |
@@ -330,12 +330,21 @@ From an **instance archive**, a personal space goes back to its owner or to nobo
 The owner of each imported space gets a notification that says who imported it, unless
 they did it themselves.
 
+A space that is left out can still come here with [its owner's own
+export](#your-personal-space). They make it on the old instance, or on a new one
+restored from the archive. An administrator has to import that file here, and can read it,
+because it is not encrypted.
+
 An import never gives a space to someone else, and never changes who can read one that is
 here already. For that, the rules for [giving a space
 away](personal-spaces.md#for-administrators) apply: the owner's account must be
 deleted, or deactivated for 7 days (the 7 days start again with the import), and the
 owner is notified. A space stays shared only with people who have the same account here,
 by the same rules as for its owner.
+
+One way around this remains: whoever controls a sign-on provider can sign on as the people
+who use it, and an archive can bring the settings of a provider. Check where a provider
+leads before you enable it.
 
 **Keep old archives safe, too.** Someone who can change an archive can put a whole sealed
 space from an older one into it. It opens, and brings back the pages and the people of that

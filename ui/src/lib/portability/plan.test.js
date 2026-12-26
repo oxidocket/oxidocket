@@ -37,8 +37,8 @@ describe('plan review', () => {
   });
 
   it('puts what the server says about spaces in the words of the review', () => {
-    expect(plainMessage('the personal space of ada is left out: its owner has another one here. Map the owner to "create" with user_mapping, or let them export the space themselves')).toBe(
-      'The personal space of ada is left out: its owner has another one here. Under People, create an account for the owner, or let them export the space themselves.',
+    expect(plainMessage('the personal space of ada is left out: its owner has another one here. Map the owner to "create" with user_mapping, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it')).toBe(
+      'The personal space of ada is left out: its owner has another one here. Under People, create an account for the owner, or let its owner export the space on the old instance, or on a new one restored from this archive. An administrator then has to import that file here, and can read it.',
     );
     expect(plainMessage('it goes to a new account: activate it, or map its owner to an existing account with user_mapping')).toBe('It goes to a new account: activate it, or choose an existing account for its owner under People.');
   });

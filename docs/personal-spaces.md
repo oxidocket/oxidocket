@@ -26,11 +26,14 @@ as read, except as described next.
 - link your account to a sign-on identity that they control;
 - change your account in the directory or identity provider you sign on with, if they
   run that too;
+- change the settings of the sign-on provider that you use, here or with an import, so
+  that a server they control says who you are;
 - read the database, if they run the server and have its secret key.
 
 OxiDocket cannot prevent this, and **sends you no notification of it**. In your
-account, they can also read your notifications and mark them as read. The first two
-are in the audit log, which only administrators read. If your password stops working
+account, they can also read your notifications and mark them as read. Password resets,
+linked identities and changed providers are in the audit log, which only administrators
+read. If your password stops working
 and you did not change it, or you are signed out everywhere, ask who reset it.
 
 Do not keep anything in a personal space that nobody who runs this server may ever
@@ -88,7 +91,9 @@ a new password: it could be someone else's. If your account was deactivated,
 the 7 days start again. If it was deleted before the backup was made, the space has no
 owner there, and an administrator can give it away as described above. An administrator
 cannot give your space to someone else through an import, or by changing an account in the
-file. A backup in which someone changed your password or email address is refused as a whole.
+file. The exception is a sign-on provider that they control: with it they can sign on as
+you (see [Who can read your space](#who-can-read-your-space)). A backup in which someone
+changed your password or email address is refused as a whole.
 An older backup brings the space back as it was then, also for people whom you have removed
 since: check **Sharing and settings** after a restore.
 You get a notification that says who restored your space. It cannot be switched off.
