@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterEach, expect, it, vi } from 'vitest';
-import { onItsWay, resetOutbox, sendNew, takeAnswers } from './outbox.svelte.js';
+import { hasArrived, onItsWay, resetOutbox, sendNew, takeAnswers } from './outbox.svelte.js';
 
 afterEach(resetOutbox);
 
@@ -34,6 +34,20 @@ it('answers the screen that shows the draft now', async () => {
   stopSecond();
   await sendNew('a', 'two', async () => 'more', otherwise);
   expect(otherwise).toHaveBeenCalledWith('more', 'two');
+});
+it('works in a browser that has no `Promise.withResolvers`', async () => {
+  const took = vi.fn();
+  const { withResolvers } = Promise;
+  Promise.withResolvers = undefined;
+  try {
+    await sendNew('a', 'one', async () => 'made', took);
+    const sent = sendNew('a', 'two', () => new Promise(() => {}), took);
+    expect(hasArrived('a', 'seen')).toBe(true);
+    await sent;
+  } finally {
+    Promise.withResolvers = withResolvers;
+  }
+  expect(took.mock.calls).toEqual([['made', 'one'], ['seen', 'two']]);
 });
 it('lets go of what is refused', async () => {
   await expect(sendNew('a', 'one', async () => { throw new Error('offline'); }, vi.fn())).rejects.toThrow('offline');

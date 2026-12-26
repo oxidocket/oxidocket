@@ -4,10 +4,9 @@
 // Whatever outlives the screens could show one person's things to the next who
 // signs on in the same tab. So each file with such state either says how to
 // forget it (lib/forget.js), or stands here with the reason why it need not.
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { forgetPerson, onForget } from './forget.js';
+import { files, read, readCode } from './sources.testing.js';
 
 const NOT_PERSONAL = {
   'boards/density.svelte.js': 'how this device shows boards',
@@ -38,15 +37,11 @@ const NOT_PERSONAL = {
   'state/ui.svelte.js': 'what is open in the shell',
 };
 
-const SRC = join(import.meta.dirname, '..');
-const files = readdirSync(SRC, { recursive: true })
-  .map((f) => relative(SRC, join(SRC, f)))
-  .filter((f) => /\.(js|svelte)$/.test(f) && !/\.test\.js$|^mock\/|__fixtures__|testing\.js$/.test(f));
 /** State at the top of a module; a set or list that is written out is a constant. */
 // What a `create…()` makes keeps something, too.
 const STATE = /^(?:export )?(?:let \w+|const \w+ = (?:\$state\b|new (?:Weak)?(?:Map|Set)\(\)|makeShared\(|create[A-Z]\w*\(|\[\]|\{\}))/m;
 function moduleOf(file) {
-  const text = readFileSync(join(SRC, file), 'utf8');
+  const text = read(file);
   if (file.endsWith('.js')) return text;
   return (/<script module>(.*?)<\/script>/s.exec(text)?.[1] ?? '').replace(/^ {2}/gm, '');
 }
@@ -67,7 +62,7 @@ it('forgets', () => {
 });
 
 it('every request goes through the API client, which drops the answers to someone who has left', () => {
-  const asks = files.filter((f) => /(?<![\w.#])fetch\(|globalThis\.fetch|XMLHttpRequest\(|EventSource\(|sendBeacon\(/.test(readFileSync(join(SRC, f), 'utf8').replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '')));
+  const asks = files.filter((f) => /(?<![\w.#])fetch\(|globalThis\.fetch|XMLHttpRequest\(|EventSource\(|sendBeacon\(/.test(readCode(f)));
   // The stream ends with the screens that follow it.
   expect(asks.sort()).toEqual(['lib/api.js', 'lib/live.js']);
 });

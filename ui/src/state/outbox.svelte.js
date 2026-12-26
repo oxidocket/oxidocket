@@ -37,11 +37,12 @@ export function hasArrived(draft, made) {
  */
 export async function sendNew(draft, what, request, otherwise) {
   if (out[draft]) return;
-  const arrival = Promise.withResolvers();
-  const mine = { what, tell: arrival.resolve };
+  let tell;
+  const arrival = new Promise((resolve) => (tell = resolve));
+  const mine = { what, tell };
   out = { ...out, [draft]: mine };
   try {
-    const made = await Promise.race([request(), arrival.promise]);
+    const made = await Promise.race([request(), arrival]);
     // Another person signed in: this is not theirs.
     if (out[draft] === mine) (screens.get(draft) ?? otherwise)(made, what);
   } finally {

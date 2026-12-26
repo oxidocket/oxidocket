@@ -8,8 +8,13 @@ import { asWritten } from '../lib/referenceChips.js';
 
 /** The address without our site, or null if it is not ours or would be another without it. */
 function pathOf(href) {
-  if (!/^https?:/i.test(href) || !URL.canParse(href)) return null;
-  const to = new URL(href);
+  if (!/^https?:/i.test(href)) return null;
+  let to;
+  try {
+    to = new URL(href);
+  } catch {
+    return null;
+  }
   if (to.origin !== location.origin || to.username || to.password || to.pathname.startsWith('//')) return null;
   return to.pathname + to.search + to.hash;
 }
