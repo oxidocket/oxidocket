@@ -641,6 +641,8 @@ async fn export_audit(
 ) -> ApiResult<Response> {
     let format = params.format.unwrap_or_default();
     let filter = filter.resolve(&state, &admin).await?;
+    let person = admin.user().map_or(Uuid::nil(), |u| u.id);
+    let room = state.answers.stream(person).await?;
     let mut data = json!({ "format": format!("{format:?}").to_lowercase(),
         "personal_spaces_included": filter.spaces });
     // Who may know of spaces can have asked for one, so what they asked for is
@@ -705,7 +707,7 @@ async fn export_audit(
         headers.insert(header::CONTENT_DISPOSITION, v);
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(res)
+    Ok(room.keep(res))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

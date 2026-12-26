@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Clients that do not read their answers cannot make the server keep any number
+//! of them, and lock nobody else out: over real connections, with small limits.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{fmt::Write, net::SocketAddr, time::Duration};
+
+use common::{TestApp, TestUser};
+use oxidocket::{
+    answers::{self, Rooms},
+    connections::{self, Limits},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpSocket, TcpStream},
+};
+
+/// Bytes of [`Server::page`].
+const LONG: usize = 780_000;
+const LONG_ENOUGH: Duration = Duration::from_secs(20);
+
+struct Server {
+    app: TestApp,
+    addr: SocketAddr,
+}
+
+/// A request that was sent, on a connection of its own.
+struct Asked(TcpStream);
+
+impl Server {
+    fn new(pool: PgPool, limits: Limits, rooms: answers::Limits) -> Self {
+        let mut app = TestApp::new(pool);
+        app.state.answers = Rooms::new(rooms);
+        app.router = oxidocket::app::build(&app.state);
+        let listener = connections::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(connections::serve(
+            listener,
+            app.router.clone(),
+            app.state.answers.clone(),
+            limits,
+            std::future::pending(),
+        ));
+        Self { app, addr }
+    }
+
+    /// Ask, with little room for the answer on this side.
+    async fn ask(&self, by: Option<&TestUser>, what: &str, body: Option<&Value>) -> Asked {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(self.addr).await.unwrap();
+        let mut head = format!(
+            "{what} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\nx-requested-with: oxidocket\r\n"
+        );
+        if let Some(by) = by {
+            let (name, value) = by.credential();
+            write!(head, "{name}: {value}\r\n").unwrap();
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        if !body.is_empty() {
+            head += "content-type: application/json\r\n";
+        }
+        write!(head, "content-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        Asked(stream)
+    }
+
+    async fn status(&self, by: Option<&TestUser>, what: &str, body: Option<&Value>) -> u16 {
+        self.ask(by, what, body).await.status().await
+    }
+
+    /// The path of a page that is longer than what the systems of both sides
+    /// keep of an answer.
+    async fn page(&self, by: &TestUser) -> String {
+        let project = json!({ "key": "OXI", "name": "Oxi" });
+        let created = self.app.post("/api/v1/projects").token(by).json(project);
+        created.send().await.assert_status(201);
+        let page = json!({ "title": "Page", "body": "\u{1f600}".repeat(195_000) });
+        let created = self.app.post("/api/v1/projects/OXI/pages").token(by);
+        let created = created.json(page).send().await;
+        created.assert_status(201);
+        format!("/api/v1/pages/{}", created.json["id"].as_str().unwrap())
+    }
+}
+
+impl Asked {
+    /// Read the first line only.
+    async fn status(&mut self) -> u16 {
+        let mut line = [0; 12];
+        let read = self.0.read_exact(&mut line);
+        let read = tokio::time::timeout(LONG_ENOUGH, read).await;
+        read.expect("an answer").unwrap();
+        std::str::from_utf8(&line[9..]).unwrap().parse().unwrap()
+    }
+
+    /// All that comes, and whether it ended well.
+    async fn rest(&mut self) -> (Vec<u8>, bool) {
+        let mut all = Vec::new();
+        let read = self.0.read_to_end(&mut all);
+        let read = tokio::time::timeout(LONG_ENOUGH, read).await;
+        let ended = read.expect("an end").is_ok();
+        (all, ended)
+    }
+}
+
+fn rooms() -> answers::Limits {
+    answers::Limits {
+        patience: Duration::from_millis(100),
+        ..answers::Limits::default()
+    }
+}
+
+/// Wait until `done`.
+async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let wait = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(LONG_ENOUGH, wait).await;
+    waited.unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A change takes its place before it begins, and long answers to changes keep
+/// it until they are read: over the limit, nothing is changed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
+    let limits = Limits {
+        changes: (4, 2),
+        ..Limits::default()
+    };
+    // No room for them, or they would give back their places for that.
+    let rooms = answers::Limits {
+        each: 1024,
+        ..rooms()
+    };
+    let server = Server::new(pool, limits, rooms);
+    let ada = server.app.user("ada").await;
+    let bob = server.app.admin("bob").await;
+    let page = server.page(&ada).await;
+    let rename = async |by: &TestUser, version: u8, name: &str| {
+        let body = json!({ "title": name, "version": version });
+        let change = format!("PATCH {page}");
+        server.ask(Some(by), &change, Some(&body)).await
+    };
+    let mut unread = Vec::new();
+    for (version, name) in [(1, "one"), (2, "two")] {
+        let mut asked = rename(&ada, version, name).await;
+        assert_eq!(asked.status().await, 200);
+        unread.push(asked);
+    }
+    assert_eq!(rename(&ada, 3, "three").await.status().await, 503);
+    let pages = server.app.get("/api/v1/projects/OXI/pages").token(&ada);
+    let pages = pages.send().await.text();
+    assert!(pages.contains("\"two\""), "{pages}");
+    // What is short is sent at once and keeps no place, others have their own,
+    // and reading needs none.
+    let me = "GET /api/v1/me";
+    assert_eq!(server.status(Some(&ada), me, None).await, 200);
+    let project = json!({ "key": "BOB", "name": "Bob" });
+    let create = "POST /api/v1/projects";
+    assert_eq!(server.status(Some(&bob), create, Some(&project)).await, 201);
+    // Who reads, or goes away, gives it back.
+    let (all, ended) = unread.pop().unwrap().rest().await;
+    assert!(ended && all.len() > LONG, "{}", all.len());
+    drop(unread);
+    until("a place", async || {
+        rename(&ada, 3, "four").await.status().await == 200
+    })
+    .await;
+}
+
+/// A long answer keeps its room until it is sent, not until the server has
+/// built it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_answer_keeps_its_room_until_it_is_read(pool: PgPool) {
+    let limits = answers::Limits {
+        each: 4 * 1024 * 1024,
+        ..rooms()
+    };
+    let server = Server::new(pool, Limits::default(), limits);
+    let ada = server.app.user("ada").await;
+    let bob = server.app.admin("bob").await;
+    let page = format!("GET {}", server.page(&ada).await);
+    let mut unread = Vec::new();
+    loop {
+        let mut asked = server.ask(Some(&ada), &page, None).await;
+        if asked.status().await == 503 {
+            break;
+        }
+        unread.push(asked);
+        assert!(unread.len() < 8, "no limit");
+    }
+    assert!(!unread.is_empty());
+    let own = json!({ "key": "BOB", "name": "Bob" });
+    let create = "POST /api/v1/projects";
+    assert_eq!(server.status(Some(&bob), create, Some(&own)).await, 201);
+    // Slowly, but all of it.
+    for asked in &mut unread {
+        let (all, ended) = asked.rest().await;
+        assert!(ended && all.len() > LONG, "{}", all.len());
+    }
+    assert_eq!(server.status(Some(&ada), &page, None).await, 200);
+}
+
+/// One person has only so many requests at a time, whatever they are. Health
+/// checks and those who sign on do not count.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
+    let limits = Limits {
+        unfinished: (6, 3),
+        strangers: 0,
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let bob = server.app.user("bob").await;
+    let page = server.page(&ada).await;
+    let mut unread = Vec::new();
+    for _ in 0..3 {
+        let page = format!("GET {page}");
+        let mut asked = server.ask(Some(&ada), &page, None).await;
+        assert_eq!(asked.status().await, 200);
+        unread.push(asked);
+    }
+    let me = "GET /api/v1/me";
+    assert_eq!(server.status(Some(&ada), me, None).await, 503);
+    assert_eq!(server.status(Some(&bob), me, None).await, 200);
+    // Long answers to nobody in particular have places of their own.
+    let api = "GET /api/v1/openapi.json";
+    assert_eq!(server.status(None, api, None).await, 503);
+    for path in ["GET /healthz", "GET /readyz", "GET /api/v1/instance"] {
+        assert_eq!(server.status(None, path, None).await, 200, "{path}");
+    }
+    let wrong = json!({ "username": "ada", "password": "wrong" });
+    let sign_on = "POST /api/v1/auth/login";
+    assert_eq!(server.status(None, sign_on, Some(&wrong)).await, 401);
+    drop(unread);
+    until("a place", async || {
+        server.status(Some(&ada), me, None).await == 200
+    })
+    .await;
+}
+
+/// Who takes nothing is disconnected.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_client_that_takes_nothing_is_disconnected(pool: PgPool) {
+    let limits = Limits {
+        unfinished: (6, 1),
+        stalled: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let page = format!("GET {}", server.page(&ada).await);
+    let mut unread = server.ask(Some(&ada), &page, None).await;
+    assert_eq!(unread.status().await, 200);
+    let me = "GET /api/v1/me";
+    assert_eq!(server.status(Some(&ada), me, None).await, 503);
+    until("a place", async || {
+        server.status(Some(&ada), me, None).await == 200
+    })
+    .await;
+    let (all, _) = unread.rest().await;
+    assert!(all.len() < LONG, "{}", all.len());
+}
+
+/// Each archive that arrives has a connection to the database: only so many at a
+/// time. Who sends one more is told what to do, even in the middle of it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
+    const FILE: usize = 5_000_000;
+    let server = Server::new(pool, Limits::default(), rooms());
+    let ada = server.app.admin("ada").await;
+    let import = async |sent: usize| {
+        let mut asked = Asked(TcpStream::connect(server.addr).await.unwrap());
+        let (name, value) = ada.credential();
+        let head = format!(
+            "POST /api/v1/projects/import HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+             content-type: application/zstd\r\ncontent-length: {FILE}\r\n{name}: {value}\r\n\r\n"
+        );
+        asked.0.write_all(head.as_bytes()).await.unwrap();
+        asked.0.write_all(&vec![b'x'; sent]).await.unwrap();
+        asked
+    };
+    let whole = async || {
+        let (answer, ended) = import(FILE).await.rest().await;
+        assert!(ended);
+        String::from_utf8(answer).unwrap()
+    };
+    // (One that is tried out can take the place of one of these.)
+    let arriving = tokio::sync::Mutex::new(Vec::new());
+    until("a refusal", async || {
+        arriving.lock().await.push(import(0).await);
+        let answer = whole().await;
+        answer.starts_with("HTTP/1.1 503") && answer.contains("upload the file again")
+    })
+    .await;
+    drop(arriving);
+    until("a place", async || {
+        whole().await.starts_with("HTTP/1.1 422")
+    })
+    .await;
+}
+
+/// Streams of events stay for hours: they have places of their own.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn streams_of_events_do_not_use_up_requests(pool: PgPool) {
+    let limits = Limits {
+        unfinished: (6, 1),
+        events: (6, 2),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let events = format!("GET /api/v1/events/stream?topics=user:{}", ada.id);
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut asked = server.ask(Some(&ada), &events, None).await;
+        assert_eq!(asked.status().await, 200);
+        open.push(asked);
+    }
+    assert_eq!(server.status(Some(&ada), &events, None).await, 503);
+    assert_eq!(server.status(Some(&ada), "GET /api/v1/me", None).await, 200);
+}
+
+/// A compressed answer tells no length, and is complete.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn answers_arrive_whole(pool: PgPool) {
+    let server = Server::new(pool, Limits::default(), rooms());
+    let ada = server.app.user("ada").await;
+    let page = server.page(&ada).await;
+    let expected = server.app.get(&page).token(&ada);
+    let expected = expected.send().await.bytes;
+    let split = |all: &[u8]| {
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(all[..at].to_vec()).unwrap();
+        (head.to_lowercase(), all[at + 4..].to_vec())
+    };
+    let page = format!("GET {page}");
+    let (plain, ended) = server.ask(Some(&ada), &page, None).await.rest().await;
+    let (head, body) = split(&plain);
+    assert!(ended && body == expected);
+    assert!(head.contains(&format!("content-length: {}", expected.len())));
+    let zipped = format!("{page} HTTP/1.1\r\naccept-encoding: gzip, br\r\nx-rest:");
+    let (zipped, ended) = server.ask(Some(&ada), &zipped, None).await.rest().await;
+    let (head, body) = split(&zipped);
+    assert!(ended && head.contains("content-encoding: gzip"), "{head}");
+    assert!(!head.contains("content-length") && body.len() < expected.len());
+}

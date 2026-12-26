@@ -62,6 +62,8 @@ crates/oxidocket/
     config.rs            OXIDOCKET_* env configuration
     error.rs             ApiError -> RFC 9457 problem+json
     bodies.rs            what request bodies may cost: size, values, places for large ones
+    answers.rs           what long answers may cost: rooms, shares
+    connections.rs       how answers are sent, and limits for who does not read them
     state.rs             AppState { db, config, events, jobs }
     audit.rs             audit::record(tx, Entry { .. })
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
@@ -111,7 +113,13 @@ docs/                    this file, API and admin guides
 - Large answers share memory (`answers`). A handler that reads long texts takes a room first
   (`state.answers.list` or `.text`), while it holds no database connection, and returns
   `room.answer(&value)`. A list without a room gets a lower limit in bytes instead of a refusal.
-  A tool that reads long texts (`Tool::reads_texts`) takes one room for all of its calls.
+  A tool that reads long texts (`Tool::reads_texts`) takes one room for all of its calls. An
+  answer that is sent while it is read, in large parts, takes `.stream` and ends with `room.keep`.
+- `connections` counts every request with a caller, and sends every answer: a handler has nothing
+  to do for that. A change has its slot before the handler runs, so `503` means that nothing
+  was changed. A change that waits for the lock of a project for long, or that takes long (many issues,
+  their order), takes `search::guard::acquire_project` before its transaction.
+  See [What a request can keep in memory](#what-a-request-can-keep-in-memory).
 - Partial updates use `PATCH` with every field optional. Use
   `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
   only where clearing a value to null is meaningful.
@@ -396,6 +404,42 @@ edited once merged. `ruby scripts/spdx.rb --fix` adds missing headers.
 clippy `-D warnings` (pedantic), Rust tests, UI tests and build, and the
 dependency age gate. It must pass before every commit.
 
+
+## What a request can keep in memory
+
+A pod has 512 MiB. These are all the ways in which one request makes the server keep memory while
+it waits or after its handler is done. Whoever adds another one adds a row, and a limit.
+Limits per person do not add up to more than those per pod. Over a limit the answer is `503`, or
+`429` where it says so, and nothing was changed.
+
+| What is kept | Limit per person | Limit per pod | Where |
+|---|---|---|---|
+| Request with a caller, from its sign-on check until its answer is sent | 64 | 1,024 | `connections::Limits::unfinished` |
+| Request body, and what is parsed from it | 16 MiB, and 64 KiB for each request | 64 MiB, and the same | `bodies::limit` |
+| Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB. Others: only by the number of connections | `bodies` |
+| Change that waits or runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
+| Read that waits for a database connection | as unfinished requests | as unfinished requests | |
+| Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 48 MiB | `answers::Rooms` |
+| List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
+| Long answer of a change | in a room; without one it keeps the slot of the change | the same | `connections` |
+| Long answer to someone unknown (UI files, the API description, which all share) | | 128, each with one part of 64 KiB | `Limits::strangers` |
+| Short answer (up to 64 KiB) that is not read | as unfinished requests | as unfinished requests | `connections` |
+| Compressing an answer (gzip, about 300 KiB) | in the room; as unfinished requests for short ones | the same | `answers::ENCODER` |
+| Answer in the connection | one part of 64 KiB, counted above | the same | `connections::in_parts` |
+| Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
+| Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
+| Client that reads slowly | disconnected after 60 seconds if others need its place | the same | `connections` |
+| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project` |
+| Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
+| Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
+| Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
+| Archive that is sent to the server, with a database connection | 2 | a fifth of the database connections, at most 4 | `Limits::uploads` |
+| Jira file, converted in memory | | 1 (`OXIDOCKET_JIRA_MAX_BYTES`) | `JIRA_CONVERSIONS` |
+| Job that a request started | none: jobs wait in the database | `OXIDOCKET_WORKERS`; exports and imports `OXIDOCKET_PORTABILITY_JOBS` | `coord::jobs` |
+
+The server does not limit the number of connections, nor that of requests of people who are not
+signed on: anyone could use such a limit to lock out the others. A connection without a request
+costs a few KiB; one that sends up to about 400 KiB of headers keeps those. The Ingress limits both.
 
 ## Personal data in free text (data protection impact)
 

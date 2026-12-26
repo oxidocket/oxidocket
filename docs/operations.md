@@ -337,6 +337,12 @@ begins with a very long one. A slow client gets its whole answer, but one that t
 it for a minute is disconnected. So is one that reads for longer than a minute while there is no
 room for the answers of others.
 
+Each pod also limits what is not finished: 1,024 requests at once (64 for one person), changes on
+three quarters of its database connections (a quarter of those for one person), 4 archives
+that are uploaded (2 for one person), and 4,096 live-update streams (32 for one person). A request
+counts until the client has read its answer. Over a limit it gets `503` with `Retry-After`, and
+nothing was changed. Health checks and signing on do not count. Limit the number of connections and the size of request headers in your Ingress.
+
 Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
 SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
 smaller than 64 KiB and always pass. Those over 64 KiB, for example with many hundreds of

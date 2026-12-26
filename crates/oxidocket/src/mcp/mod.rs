@@ -35,7 +35,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -49,13 +49,14 @@ use self::{
 use crate::{
     answers::{Room, Rooms},
     auth::{self, TokenIdentity},
-    bodies,
+    bodies, connections,
     error::ApiError,
     pages,
     state::AppState,
     users::resolve::Directory,
 };
 
+pub const PATH: &str = "/mcp";
 /// Protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 /// The longest text of a page fits, so whoever sends a longer one is told so by
@@ -99,7 +100,7 @@ impl Dispatch {
 /// The `/mcp` route. Merge it before the state is applied.
 pub fn router(dispatch: Dispatch) -> Router<AppState> {
     Router::new()
-        .route("/mcp", post(handle).fallback(not_allowed))
+        .route(PATH, post(handle).fallback(not_allowed))
         .layer(Extension(dispatch))
 }
 
@@ -189,7 +190,9 @@ async fn serve(
         Err(ApiError::Unauthenticated) => return Err(unauthorized()),
         Err(e) => return Err(e.into_response()),
     };
-    bodies::belongs_to(&parts.extensions, ident.user.id);
+    connections::admit(&parts.extensions, ident.user.id)
+        .await
+        .map_err(IntoResponse::into_response)?;
     if ident.must_change_password {
         return Err(ApiError::PasswordChangeRequired.into_response());
     }
@@ -250,7 +253,7 @@ async fn serve(
                 public_url: &state.config.public_url,
             };
             let (answer, room) = if method == "tools/call" {
-                call_tool(&ctx, &state.answers, params.as_ref()).await
+                call_tool(&ctx, &state.answers, &parts.extensions, params.as_ref()).await
             } else {
                 (respond(&ctx, &method, params.as_ref()), None)
             };
@@ -341,6 +344,7 @@ fn tool_result(outcome: Result<Value, api::ToolError>, marked: bool) -> Value {
 async fn call_tool(
     ctx: &Ctx<'_>,
     rooms: &Rooms,
+    request: &Extensions,
     params: Option<&Raw>,
 ) -> (RpcResult, Option<Room>) {
     let refused = |message: String| (Err((rpc::INVALID_PARAMS, message)), None);
@@ -358,14 +362,19 @@ async fn call_tool(
         )));
         return (Ok(tool_result(refused, false)), None);
     }
-    let room = if tool.reads_texts() {
-        let Ok(room) = rooms.tool(ctx.ident.user.id).await else {
-            let busy = "the server has too many long answers to give; try again in a few seconds";
-            return (Ok(tool_result(Err(api::ToolError::new(busy)), false)), None);
-        };
-        Some(room)
+    let person = ctx.ident.user.id;
+    let place = if tool.changes() {
+        connections::admit_change(request, person)
+            .await
+            .map(|()| None)
+    } else if tool.reads_texts() {
+        rooms.tool(person).await.map(Some)
     } else {
-        None
+        Ok(None)
+    };
+    let Ok(room) = place else {
+        let busy = "the server is busy and did nothing; try again in a few seconds";
+        return (Ok(tool_result(Err(api::ToolError::new(busy)), false)), None);
     };
     let outcome = tool.run(ctx, args).await;
     let marked = outcome.is_err() || tool.returns_text();

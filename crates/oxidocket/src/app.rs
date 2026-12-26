@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
+    Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderName, HeaderValue, StatusCode, header},
     response::IntoResponse,
@@ -60,7 +61,8 @@ pub fn build(state: &AppState) -> Router {
 
 fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
     let (api_router, openapi) = api::router().split_for_parts();
-    let openapi_json = serde_json::to_value(&openapi).unwrap_or_default();
+    // Shared by all who ask for it.
+    let openapi_json = Bytes::from(serde_json::to_vec(&openapi).unwrap_or_default());
 
     let base = mcp.map_or_else(Router::new, crate::mcp::router);
     let mut app = base
@@ -68,7 +70,9 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
         .route("/readyz", get(readyz))
         .route(
             "/api/v1/openapi.json",
-            get(move || async move { Json(openapi_json) }),
+            get(
+                move || async move { ([(header::CONTENT_TYPE, "application/json")], openapi_json) },
+            ),
         )
         .merge(api_router)
         .route("/api", get(api_not_found))
@@ -117,6 +121,7 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
             .layer(security_headers)
             .layer(axum::middleware::from_fn(api_cache_control))
             .layer(CompressionLayer::new())
+            .layer(axum::middleware::map_response(crate::connections::measure))
             // Inside compression, so it reads (and replaces) uncompressed bodies.
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(axum::middleware::from_fn(request_timeout))

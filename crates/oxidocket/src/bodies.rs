@@ -43,6 +43,8 @@ const MAX_LEVELS: usize = 127;
 
 /// Bytes of every body that take no place.
 pub const SMALL: usize = 64 * 1024;
+/// How long the rest of a refused file is read.
+const REFUSED: Duration = Duration::from_secs(20);
 
 /// How much of large bodies a server holds.
 #[derive(Debug, Clone, Copy)]
@@ -298,12 +300,31 @@ pub fn belongs_to(request: &Extensions, person: Uuid) {
 }
 
 /// Route layer, `axum::middleware::from_fn(bodies::streamed)`: the bodies of
-/// these routes are passed on as they arrive, so they take no place.
+/// these routes are passed on as they arrive, so they take no place. If one is
+/// refused, the rest is read all the same (for a while, and not from people who
+/// are not signed on): browsers show an answer only to those who could send
+/// everything.
 pub async fn streamed(req: Request, next: Next) -> Response {
-    if let Some(place) = req.extensions().get::<Place>() {
+    let place = req.extensions().get::<Place>().cloned();
+    if let Some(place) = &place {
         lock(&place.0.state).streamed = true;
     }
-    next.run(req).await
+    let (parts, body) = req.into_parts();
+    let body = Arc::new(tokio::sync::Mutex::new(body.into_data_stream().fuse()));
+    let passed = stream::unfold(body.clone(), |body| async move {
+        let chunk = body.lock().await.next().await?;
+        Some((chunk, body))
+    })
+    .fuse();
+    let req = Request::from_parts(parts, Body::from_stream(passed));
+    let res = next.run(req).await;
+    let known = place.is_some_and(|place| lock(&place.0.state).owner.is_some());
+    if known && !res.status().is_success() {
+        let rest = async { while let Some(Ok(_)) = body.lock().await.next().await {} };
+        // (Whether or not all of it came.)
+        let _ = tokio::time::timeout(REFUSED, rest).await;
+    }
+    res
 }
 
 /// Route layer, for a route that takes large bodies from people who are not
@@ -382,6 +403,11 @@ mod tests {
         assert_eq!(lock(&places.held).total, 0, "free");
         assert_eq!(ada.take(300), Ok(()));
         assert_eq!(ada.take(300), Ok(()));
+        // What was read stays with whom it was counted for, and is given back there.
+        let mut request = Extensions::new();
+        request.insert(ada.clone());
+        belongs_to(&request, Uuid::from_u128(9));
+        drop(request);
         // One person has only a part, in one request or in several.
         assert_eq!(place(&places, 1).take(SMALL + 1), Err(Failure::NoPlace));
         assert_eq!(place(&places, 1).take(SMALL), Ok(()), "small ones pass");

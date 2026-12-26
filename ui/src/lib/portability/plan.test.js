@@ -185,6 +185,7 @@ describe('upload errors', () => {
   it('says what is wrong with the file, as a sentence', () => {
     expect(uploadErrorText(e(422, { archive: ['the archive is not a valid .tar.zst file: Unknown frame descriptor'] }), 'project')).toBe('The archive is not a valid .tar.zst file: Unknown frame descriptor.');
     expect(uploadErrorText(e(413, null, 'too large'), 'project')).toMatch(/larger than this server accepts/);
+    expect(uploadErrorText(e(503, null, 'The server is busy. Wait a minute, then upload the file again.'), 'project')).toBe('The server is busy. Wait a minute, then upload the file again.');
     expect(uploadErrorText({ status: 0, message: 'Network error' }, 'project')).toBe('Network error');
     expect(uploadErrorText({ status: 401, message: 'authentication required' }, 'project')).toBe('Your session expired. Sign on again, then upload the file again.');
   });

@@ -265,6 +265,7 @@ async fn download_export(
             }
         }
     }
+    let room = state.answers.stream(user.id).await?;
     audit::record(
         &state.db,
         audit::Entry {
@@ -307,7 +308,7 @@ async fn download_export(
         HeaderValue::from_str(&format!("attachment; filename=\"{}\"", stored.filename))
             .map_err(anyhow::Error::from)?,
     );
-    Ok(res)
+    Ok(room.keep(res))
 }
 
 // ------------------------------------------------------------------ imports

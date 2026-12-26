@@ -309,6 +309,10 @@ impl Tool {
         !self.destructive
     }
 
+    pub fn changes(&self) -> bool {
+        !self.read_only
+    }
+
     /// Whether it reads long texts that the request does not have.
     pub fn reads_texts(&self) -> bool {
         matches!(
