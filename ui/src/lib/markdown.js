@@ -10,7 +10,7 @@
 //      allowlist and re-checks every URL on the parsed DOM (where entities
 //      are already decoded).
 // Render the output only through components/Markdown.svelte.
-import { Lexer, Marked } from 'marked';
+import { Lexer, Marked, Renderer } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
 import { mapDenseDelimiters } from './denseText.js';
@@ -29,11 +29,16 @@ const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
  * is checked.
  */
 function decode(s) {
-  const field = s.includes('&') && globalThis.document.createElement('textarea');
+  if (!s.includes('&')) return s;
+  const field = globalThis.document.createElement('textarea');
+  const read = new Map();
   return s.replace(/&(?:#\d{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z\d]{1,40});/g, (ref) => {
-    field.innerHTML = ref;
-    // `&notit;` is no reference, though a browser reads the `&not` in it.
-    return field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value;
+    if (!read.has(ref)) {
+      field.innerHTML = ref;
+      // `&notit;` is no reference, though a browser reads the `&not` in it.
+      read.set(ref, field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value);
+    }
+    return read.get(ref);
   });
 }
 
@@ -108,6 +113,9 @@ const marked = new Marked({
       const t = title ? ` title="${escape(decode(title))}"` : '';
       return `<img src="${escape(show.src)}" alt="${escape(alt)}"${t}>`;
     },
+    table(token) {
+      return `<div class="md-grid">${Renderer.prototype.table.call(this, token)}</div>`;
+    },
     // `false`: as marked does it.
     text: ({ type, text }) => markEscapes && type === 'escape' && text === '@' && ESCAPED_AT,
   },
@@ -174,10 +182,10 @@ function sortedTable({ table, attrs }, links) {
   token.rows = sortOrder(token.rows.map((row) => plain(row[column].tokens)), attrs).map((i) => token.rows[i]);
   const html = marked.parser(tokens);
   let n = -1;
-  return html.replace(/<th(?=[ >])/g, (th) => (++n === column ? `${th} aria-sort="${attrs.dir === 'asc' ? 'ascending' : 'descending'}"` : th));
+  return html.replace(/<th(?=[ >])/g, (th) => (++n === column ? `${th} aria-sort="${attrs.dir === 'asc' ? 'ascending' : 'descending'}" class="md-by-${attrs.type}"` : th));
 }
 
-const plain = (tokens) => tokens.map((t) => (t.tokens ? plain(t.tokens) : (t.text ?? ''))).join('');
+const plain = (tokens) => decode(tokens.map((t) => (t.tokens ? plain(t.tokens) : (t.text ?? ''))).join(''));
 
 const ALLOWED_TAGS = [
   'a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
@@ -185,7 +193,7 @@ const ALLOWED_TAGS = [
 ];
 const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align', 'class', 'aria-sort'];
 // The only classes that survive: those of our own layout blocks. Users cannot write any.
-const LAYOUT_CLASS = /^md-(?:figure|table|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
+const LAYOUT_CLASS = /^md-(?:figure|table|grid|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
 
 let purify = null;
 function purifier() {

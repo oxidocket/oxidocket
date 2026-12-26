@@ -32,6 +32,7 @@ function inline(dom, marks = []) {
 }
 
 function blockOf(dom) {
+  if (dom.classList?.contains('md-grid')) return blockOf(dom.firstElementChild);
   const type = BLOCKS[dom.tagName] ?? (/^H\d$/.test(dom.tagName) ? 'heading' : HOLDERS[dom.classList?.[0]]);
   if (!type) return null;
   if (type === 'paragraph') return { type, content: inline(dom) };
