@@ -1112,7 +1112,7 @@ async fn mentions_go_with_pages_that_move(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_move_takes_its_locks_in_order(pool: PgPool) {
     use axum::http::Method;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "OLD").await;
     work_support::create_project(&app, &t.admin, "NEW").await;
     let page = write_page(&app, &t.member, "OLD", "x").await["id"].clone();
@@ -1180,6 +1180,7 @@ async fn a_move_takes_its_locks_in_order(pool: PgPool) {
         };
         tokio::join!(moving, checking);
     }
+    app.db().close().await;
 }
 
 /// Whoever changes who can see something locks the project before anything
@@ -1708,7 +1709,7 @@ async fn changes_at_the_same_time_do_not_fail(pool: PgPool) {
 async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
     use axum::http::Method;
     use oxidocket::pages::trash;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let run = async |conn: &mut sqlx::PgConnection, sql: String| {
         let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
@@ -1788,6 +1789,7 @@ async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
                 .expect("count");
         assert_eq!(left, if what == "comment" { 2 } else { 0 }, "{what}");
     }
+    app.db().close().await;
 }
 
 /// The administrator's own area and the place of the owner's notices are
@@ -1795,7 +1797,7 @@ async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn opening_a_space_locks_areas_by_person(pool: PgPool) {
     use axum::http::Method;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let owner = app.user("owner").await;
     let root = app.admin("root1").await;
     assert!(owner.id < root.id);
@@ -1833,13 +1835,14 @@ async fn opening_a_space_locks_areas_by_person(pool: PgPool) {
         holder.commit().await.expect("commit");
     });
     assert_eq!(unread(&app, &owner).await, 1);
+    app.db().close().await;
 }
 
 /// A job holds a personal space against changes, some of which mark areas more
 /// than once: none is new in between. In a project it need not wait for them.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let space = app
         .post("/api/v1/me/space")
@@ -1865,6 +1868,7 @@ async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
         }
     }
     assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
+    app.db().close().await;
 }
 
 /// A job does not wait for long: whoever holds a space for minutes would have
@@ -1873,7 +1877,7 @@ async fn a_job_waits_for_a_change_of_a_space_only(pool: PgPool) {
 async fn a_job_that_waits_too_long_goes_back_to_the_queue(pool: PgPool) {
     let mut config = oxidocket::config::Config::for_tests("postgres://unused");
     config.notify_wait = std::time::Duration::from_millis(200);
-    let app = TestApp::with_config(pool, config);
+    let app = TestApp::with_config(common::own_pool(pool).await, config);
     let t = team(&app, "MEN").await;
     let space = app
         .post("/api/v1/me/space")
@@ -1910,6 +1914,7 @@ async fn a_job_that_waits_too_long_goes_back_to_the_queue(pool: PgPool) {
         .expect("due");
     drain(&app).await;
     assert_eq!(inbox(&app, &t.viewer).await.len(), 2);
+    app.db().close().await;
 }
 
 /// What a job is about can change while it waits: a page that moved is found
@@ -1917,7 +1922,7 @@ async fn a_job_that_waits_too_long_goes_back_to_the_queue(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_job_copes_with_what_changed_meanwhile(pool: PgPool) {
     use axum::http::Method;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "OLD").await;
     let new = work_support::create_project(&app, &t.admin, "NEW").await;
     add_member(&app, "NEW", &t.admin, &t.outsider, "viewer").await;
@@ -1947,6 +1952,7 @@ async fn a_job_copes_with_what_changed_meanwhile(pool: PgPool) {
         .await
         .expect("jobs");
     assert_eq!(failed, 0);
+    app.db().close().await;
 }
 
 /// Also those that are read already, on their own or of many.
@@ -2195,7 +2201,7 @@ async fn the_number_of_projects_does_not_matter(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
     seed_projects(&app, &t.viewer, "SEE", "internal", 2).await;
@@ -2225,6 +2231,8 @@ async fn a_slow_inbox_is_not_lost_for_good(pool: PgPool) {
     };
     assert!(tries > 1, "not slow enough to test anything");
     assert_eq!((count, marked().await), (2, 2));
+    drop(conn);
+    app.db().close().await;
 }
 
 /// Everything that hides entries and shows them again. Each time their reader
@@ -2367,7 +2375,7 @@ async fn whatever_shows_entries_again_is_noticed_at_once(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn access_given_during_a_look_counts(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let ticket = json!({ "summary": "t", "description": "@men_viewer" });
     create_issue(&app, &t.member, "MEN", ticket).await;
@@ -2422,6 +2430,7 @@ async fn access_given_during_a_look_counts(pool: PgPool) {
     looking.commit().await.expect("commit");
     giving.await.expect("joined").expect("shown");
     assert_eq!(unread(&app, &t.viewer).await, 1);
+    app.db().close().await;
 }
 
 /// Access is given while an area is only just being created: whoever gives it
@@ -2429,7 +2438,7 @@ async fn access_given_during_a_look_counts(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
     use oxidocket::notifications;
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
     let space = app
@@ -2505,6 +2514,7 @@ async fn access_given_while_an_entry_arrives_counts(pool: PgPool) {
         let count = notifications::unread_count(&mut conn, me).await;
         assert_eq!(count.expect("badge"), 1, "{give}");
     }
+    app.db().close().await;
 }
 
 /// Numbers below `n`, always the same for a seed: repeat a failure with it.
@@ -2978,7 +2988,7 @@ async fn notifications_about_a_page_follow_it(pool: PgPool) {
 /// job takes them in the same order, or the two could wait for each other.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
-    let app = TestApp::new(pool);
+    let app = TestApp::new(common::own_pool(pool).await);
     let t = team(&app, "MEN").await;
     let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
     drain(&app).await;
@@ -3004,6 +3014,7 @@ async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
     };
     tokio::join!(drain(&app), delete);
     assert_eq!(inbox(&app, &t.viewer).await[0]["events"], 2);
+    app.db().close().await;
 }
 
 /// Administrators read jobs, also about pages that they cannot open: which one
