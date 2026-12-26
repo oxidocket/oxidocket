@@ -233,8 +233,12 @@ whom it is shared with, or how many pages or files it has.
 **The content.** Each space is one stream of lines:
 
 1. `#people`, then a JSON object in one line: the id of the owner and of each
-   member, with the SHA-256 digest of their account in `users.ndjson` (id, username,
-   email, sign-on source and identity, whether it is active, password hash).
+   member, each with two digests in hexadecimal:
+   - `record`: the SHA-256 digest of their account in `users.ndjson` (id, username,
+     email, sign-on source and identity, whether it is active, password hash).
+   - `sign_on`: of how they sign on (id, email, sign-on source and identity, password
+     hash), also if the archive leaves some of it out. This is an HMAC-SHA-256 with a key
+     derived from `OXIDOCKET_SECRET_KEY`.
 2. For each of `spaces`, `members`, `attachments`, `pages`, `page_versions` and
    `attachment_data`, in this order: a line with `#` and the file name (such as
    `#pages.ndjson`), then the records as described above.
@@ -247,7 +251,11 @@ ciphertext with its tag.
 - The key is derived from `OXIDOCKET_SECRET_KEY` for this purpose alone.
 - Each block is bound to `space_id`, `owner_id`, `seq`, `last` and the nonce of the
   block before it. Blocks that are changed, moved, left out, or taken from another
-  space or archive do not open.
+  space or from another version of the same space do not open.
+- **A whole sealed space from an older archive does open** in a newer one, if the accounts
+  of its people have not changed since. It brings back what the space held then, and shares
+  it with the people it was shared with then, also those who were removed since. An
+  importer cannot detect this. So protect old archives like new ones.
 - The nonce is computed from all of these and the content. So the same data gives the
   same bytes again (see [Round-trip guarantee](#round-trip-guarantee)), and equal
   pages in two spaces look different.
@@ -256,9 +264,16 @@ ciphertext with its tag.
 `manifest.spaces_key` with its own. If they differ, it leaves the spaces out, with a
 warning in the plan that says how many, and imports the rest. If they are the same, every space
 must open, and the account of its owner and of each member in `users.ndjson` must match
-its digest: otherwise someone could change a password in the archive and read the space
+its `record` digest: otherwise someone could change a password in the archive and read the space
 after the import. If not, the **whole archive is refused**, because it was changed or was
-not sealed with the key it names.
+not sealed with the key it names. It is also refused if a project, or anything else
+outside the space, has an id from inside it.
+
+The accounts that are on the instance already count as well. One that was made there is
+the same person if it has the same id. One that came with an earlier import must also have
+the same `sign_on` digest: otherwise someone could first import an account with the id of
+the owner and a password that they know, and then a genuine archive. If it differs for the
+owner, the space is left out. If it differs for a member, the space is not shared with them.
 
 ## Import rules
 
@@ -344,7 +359,8 @@ before any upgrade.
 Export a project, a set of projects or the whole instance, import it into an
 empty instance, then export again. The entity files come out byte-identical.
 This includes the bytes of files and, if the secret key is the same, the sealed
-personal spaces. The archive of a single personal space comes back without the people it was
+personal spaces, provided that the archives include the password hashes (without them,
+people sign on in another way after the import, and the sealed spaces say so). The archive of a single personal space comes back without the people it was
 shared with, and private. The manifest differs only in `created_at`. Accounts that were **matched** to
 existing local accounts (for example the importing administrator) differ too:
 they take the local account's id and profile, and references to them are updated to match. An

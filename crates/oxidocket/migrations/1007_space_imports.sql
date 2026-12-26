@@ -1,3 +1,8 @@
+-- Accounts that an import made. Whoever writes an archive chooses their ids and
+-- how to sign on to them, so the id alone does not say that such an account is
+-- the person that a sealed space belongs to.
+ALTER TABLE users ADD COLUMN imported boolean NOT NULL DEFAULT false;
+
 -- A third notice about a personal space: someone else imported it for its owner.
 -- Like the one about a space that was given away, it is about nothing else.
 ALTER TABLE notifications

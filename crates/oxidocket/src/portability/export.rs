@@ -10,7 +10,7 @@
 //! `Dataset::sort`; encoding, hashing and compression run on blocking
 //! threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
@@ -62,7 +62,7 @@ pub struct ExportJob {
     pub include_password_hashes: bool,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
     username_ct: Vec<u8>,
@@ -128,6 +128,37 @@ impl UserRow {
             }),
         })
     }
+}
+
+impl UserRow {
+    /// Of the whole account, whatever the archive leaves out.
+    fn sign_on_digest(self, key: &SecretKey) -> ApiResult<String> {
+        let whole = ExportJob {
+            scope: ScopeKind::Instance,
+            project_ids: Vec::new(),
+            space_id: None,
+            include_emails: true,
+            include_password_hashes: true,
+        };
+        Ok(sealed::sign_on_digest(key, &self.into_record(&whole, key)?))
+    }
+}
+
+/// Those of `people` whose account here is from an import, with their
+/// [`sealed::sign_on_digest`].
+pub(super) async fn imported_accounts(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    people: &[Uuid],
+) -> ApiResult<HashMap<Uuid, String>> {
+    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ANY($1) AND imported");
+    let rows: Vec<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(people)
+        .fetch_all(conn)
+        .await?;
+    rows.into_iter()
+        .map(|r| Ok((r.id, r.sign_on_digest(key)?)))
+        .collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -698,8 +729,10 @@ async fn sealed_space(
     .await?;
     let mut people = BTreeMap::new();
     for r in readers {
-        let user = r.into_record(p.req, p.key)?;
-        people.insert(user.id, sealed::person_digest(&user));
+        let id = r.id;
+        let sign_on = r.clone().sign_on_digest(p.key)?;
+        let record = sealed::person_digest(&r.into_record(p.req, p.key)?);
+        people.insert(id, sealed::Person { record, sign_on });
     }
     let own = ExportJob {
         scope: ScopeKind::Space,

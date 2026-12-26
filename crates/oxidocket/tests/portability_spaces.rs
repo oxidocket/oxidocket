@@ -25,6 +25,8 @@ use uuid::Uuid;
 use work_support::{add_member, team};
 
 const INSTANCE: &str = "/api/v1/admin/export";
+/// With what people sign on with.
+const WHOLE: &str = "/api/v1/admin/export?include_password_hashes=true";
 const RESTORE: &str = "/api/v1/admin/import";
 const OWN: &str = "/api/v1/me/space/export";
 const IMPORT: &str = "/api/v1/projects/import";
@@ -198,10 +200,12 @@ async fn other_instance(pool: &PgPool, key: u8) -> (TestApp, String) {
 async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
     let a = TestApp::new(pool.clone());
     let w = world(&a).await;
-    let first = export(&a, &w.root, INSTANCE).await;
+    // With the passwords: a space is bound to how people sign on, and without
+    // them, they sign on in another way after the import.
+    let first = export(&a, &w.root, WHOLE).await;
     assert_eq!(
         comparable(&first)[SEALED],
-        comparable(&export(&a, &w.root, INSTANCE).await)[SEALED],
+        comparable(&export(&a, &w.root, WHOLE).await)[SEALED],
         "exporting twice gives the same"
     );
     // What the administrator can see: whose they are, and how much it is.
@@ -237,7 +241,7 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
     let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
     assert_silent(&result.to_string());
     assert_eq!(result["spaces"], 3);
-    let second = export(&b, &importer, INSTANCE).await;
+    let second = export(&b, &importer, WHOLE).await;
     assert_eq!(
         members(&second)[SEALED],
         sealed,
@@ -446,6 +450,125 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
     }
 }
 
+/// The archive without anything but these accounts, after `change`.
+fn only_accounts(archive: &[u8], ids: &[Uuid], change: impl Fn(&mut Value)) -> Vec<u8> {
+    let mut all = unpack(archive);
+    for (name, data) in &mut all {
+        if name != "users.ndjson" && name != "manifest.json" {
+            data.clear();
+        }
+    }
+    rehash(&mut all);
+    altered(&repack(&all), "users.ndjson", |rows| {
+        rows.retain(|r| ids.iter().any(|id| r["id"] == json!(id)));
+        rows.iter_mut().for_each(&change);
+    })
+}
+
+/// Whoever writes an archive chooses the ids in it, and the passwords. So an
+/// account that came with one is not the owner's because it has their id.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_account_from_another_import_gets_no_space(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let w = world(&a).await;
+    let archive = export(&a, &w.root, WHOLE).await;
+    let import = async |b: &TestApp, by: &TestUser, archive: Vec<u8>| {
+        let p = plan(b, by, RESTORE, archive).await;
+        assert_eq!(p["errors"], json!([]), "{p}");
+        apply_import(b, by, p["id"].as_str().unwrap(), json!({})).await;
+        p
+    };
+    let ways: [fn(&mut Value); 3] = [
+        |u| u["email"] = json!("mallory2@example.com"),
+        |u| {
+            u["account"]["password_hash"] =
+                json!("$argon2id$v=19$m=19456,t=2,p=1$bWFsbG9yeQ$bWFsbG9yeW1hbGxvcnk")
+        },
+        |u| {
+            u["auth_source"] = json!("oidc");
+            u["external_id"] = json!("mallory");
+        },
+    ];
+    for (n, change) in ways.into_iter().enumerate() {
+        // The owner, or someone it is shared with.
+        for reader in [false, true] {
+            let who = if reader { &w.bob } else { &w.ada };
+            let (b, db_b) = fresh_instance(&pool).await;
+            let mallory = b.admin("mallory").await;
+            let forged = only_accounts(&archive, &[who.id], change);
+            import(&b, &mallory, forged).await;
+            let p = import(&b, &mallory, archive.clone()).await;
+            let why = if reader {
+                "space_unshared"
+            } else {
+                "space_account_differs"
+            };
+            let mut about = codes(&p["warnings"]);
+            about.retain(|c| c.starts_with("space"));
+            assert_eq!(about, [why], "{n}: {p}");
+            assert!(spaces_of(&p).contains(&(Some("ada"), reader)));
+            assert!(spaces_of(&p).contains(&(Some("carol"), true)));
+            assert_silent(&p.to_string());
+            let theirs = b.key_with(who, &[], &[]).await;
+            assert!(!sees(&b, &theirs, &w.page).await, "{n}");
+            let carol = b.key_with(&w.carol, &[], &[]).await;
+            assert_eq!(sees(&b, &carol, &w.page).await, reader);
+            drop_instance(&pool, b, &db_b).await;
+        }
+    }
+
+    // The accounts as they were, imported first: the spaces are theirs.
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root = b.admin("importer").await;
+    let everyone = [w.ada.id, w.bob.id, w.carol.id];
+    import(&b, &root, only_accounts(&archive, &everyone, |_| ())).await;
+    let p = import(&b, &root, archive.clone()).await;
+    let left_out = codes(&p["warnings"]).iter().any(|c| c.starts_with("space"));
+    assert!(!left_out, "{p}");
+    for who in [&w.ada, &w.bob, &w.carol] {
+        let who = b.key_with(who, &[], &[]).await;
+        assert!(sees(&b, &who, &w.page).await);
+    }
+    drop_instance(&pool, b, &db_b).await;
+
+    // Where the accounts were made, a new password changes nothing.
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(w.space)
+        .execute(a.db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET password_hash = 'another' WHERE id = ANY($1)")
+        .bind(&everyone[..])
+        .execute(a.db())
+        .await
+        .unwrap();
+    let map = json!({ "project_keys": { "OPS": "OPS2" } });
+    let p = plan(&a, &w.root, RESTORE, archive).await;
+    assert!(spaces_of(&p).contains(&(Some("ada"), true)), "{p}");
+    apply_import(&a, &w.root, p["id"].as_str().unwrap(), map).await;
+    assert!(sees(&a, &w.ada, &w.page).await && sees(&a, &w.bob, &w.page).await);
+}
+
+/// What a space holds is nowhere else in the archive: it would be written twice.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_plan_notices_the_id_of_a_space_elsewhere(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let w = world(&a).await;
+    let archive = export(&a, &w.root, INSTANCE).await;
+    let twice = altered(&archive, "projects.ndjson", |rows| {
+        let mut row = rows[0].clone();
+        row["id"] = json!(w.space);
+        row["key"] = json!("TWICE");
+        rows.push(row);
+    });
+    let (b, db_b) = fresh_instance(&pool).await;
+    let root = b.admin("importer").await;
+    let p = plan(&b, &root, RESTORE, twice).await;
+    assert!(codes(&p["errors"]).contains(&"space_damaged"), "{p}");
+    assert_eq!(p["ready"], false);
+    drop_instance(&pool, b, &db_b).await;
+}
+
 /// The visibility and members of all spaces.
 async fn access_of(app: &TestApp) -> Vec<String> {
     sqlx::query_scalar(
@@ -614,6 +737,15 @@ async fn owners_export_their_own_space(pool: PgPool) {
         .unwrap();
     let late = send(&a, &w.ada, Method::GET, &url, Value::Null).await;
     late.assert_status(404);
+    // Nor with a new one of their own.
+    let new = space(&a, &w.ada, json!({})).await;
+    let late = send(&a, &w.ada, Method::GET, &url, Value::Null).await;
+    late.assert_status(404);
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(new)
+        .execute(a.db())
+        .await
+        .unwrap();
     sqlx::query("UPDATE projects SET owner_id = $2 WHERE id = $1")
         .bind(w.space)
         .bind(w.ada.id)
@@ -637,7 +769,19 @@ async fn owners_export_their_own_space(pool: PgPool) {
     assert_eq!(p["errors"], json!([]), "{p}");
     assert_eq!(p["scope"], "space");
     assert_eq!(spaces_of(&p), [(Some("ada"), true)]);
+    assert_eq!(p["counts"]["members"], Value::Null, "it adds nobody");
+    // With a file that nothing refers to, which nobody could find or delete.
+    let spare = Uuid::now_v7();
+    let more = altered(&first, "attachments.ndjson", |rows| {
+        let mut row = rows[0].clone();
+        row["id"] = json!(spare);
+        rows.push(row);
+    });
+    let p = plan(&b, &importer, IMPORT, more).await;
+    assert_eq!(p["errors"], json!([]), "{p}");
     apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    let spare = format!("attachments WHERE id = '{spare}'");
+    assert_eq!(count(b.db(), &spare).await, 0);
     assert!(sees(&b, &ada, &w.page).await && !sees(&b, &importer, &w.page).await);
     let path = format!("/attachments/{}/content", w.file);
     let file = done(&b, &ada, Method::GET, &path, Value::Null).await;

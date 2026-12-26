@@ -262,6 +262,9 @@ pub struct Resolution {
     pub details: HashMap<Uuid, ProjectDetails>,
     /// The personal spaces to import.
     pub spaces: HashSet<Uuid>,
+    /// Accounts here that are from an import and not the ones that the spaces of
+    /// the archive were sealed for: they get no space, and no share in one.
+    pub strangers: HashSet<Uuid>,
     /// Projects and spaces whose ids are regenerated.
     pub remap: HashSet<Uuid>,
     /// Providers to create (ids not configured here yet).

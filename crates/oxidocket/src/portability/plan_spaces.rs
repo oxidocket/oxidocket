@@ -8,6 +8,11 @@
 //! warning and not the space. Giving one away is what
 //! `POST /admin/spaces/{id}/owner` is for, with its rules and its notice.
 //!
+//! The same id is the same person if the account was made on this instance,
+//! whose ids nobody chooses. One that an import made must also sign on in the way that the
+//! space was sealed for: otherwise someone could first import an account with the
+//! owner's id and a password that they know, and then the backup.
+//!
 //! The archive that an owner made of their own space is not sealed, so whoever
 //! has it can read it anyway. It goes to the account that its owner is matched
 //! with, unless the owner's own account is here, and is shared with nobody:
@@ -23,6 +28,7 @@ use uuid::Uuid;
 use super::{
     analysis::{Analysis, Finding},
     analysis_spaces::{SpaceProblem, SpaceSummary},
+    export::imported_accounts,
     format::{ScopeKind, clip},
     plan::{Resolution, UserPlan},
 };
@@ -89,6 +95,9 @@ pub(super) async fn plan_spaces(
     }
     let mut here = here(conn, analysis, res).await?;
     let instance = analysis.manifest.scope.kind == ScopeKind::Instance;
+    if instance {
+        res.strangers = strangers(conn, key, analysis).await?;
+    }
     let named: HashMap<Uuid, &UserPlan> = users.iter().map(|u| (u.archive_id, u)).collect();
     let mut plans = Vec::with_capacity(analysis.spaces.len());
     let mut unshared = false;
@@ -133,7 +142,7 @@ pub(super) async fn plan_spaces(
                 res.remap.insert(s.id);
             }
             res.spaces.insert(s.id);
-            let keeps = |m: &&Uuid| res.users.get(*m) == Some(*m);
+            let keeps = |m: &&Uuid| res.users.get(*m) == Some(*m) && !res.strangers.contains(*m);
             unshared |= instance && !s.members.iter().all(|m| keeps(&m));
             let name = s
                 .record
@@ -168,10 +177,26 @@ pub(super) async fn plan_spaces(
     if unshared {
         warnings.push(Finding::new(
             "space_unshared",
-            "some people have another account here than in the archive: personal spaces that others shared with them are not shared with them any more",
+            "some people have another account here than in the archive, or one from another import that signs on in another way: personal spaces that others shared with them are not shared with them any more",
         ));
     }
     Ok(plans)
+}
+
+/// The accounts here with the id of someone who can read a sealed space, that an
+/// import made, and that are not the ones the space was sealed for.
+async fn strangers(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    analysis: &Analysis,
+) -> ApiResult<HashSet<Uuid>> {
+    let readers = || analysis.spaces.iter().flat_map(|s| &s.sign_ons);
+    let ids: Vec<Uuid> = readers().map(|(id, _)| *id).collect();
+    let here = imported_accounts(conn, key, &ids).await?;
+    Ok(readers()
+        .filter(|(id, sealed)| here.get(id).is_some_and(|here| here != *sealed))
+        .map(|(id, _)| *id)
+        .collect())
 }
 
 /// How many spaces need another key, and what to do about it.
@@ -201,7 +226,7 @@ fn refuse_restore(
         Some(SpaceProblem::Damaged) => {
             return Some((
                 "space_damaged",
-                "does not open with the key that the archive names: it, or the account of someone who can read it, was changed since the export. Such an archive is not imported at all",
+                "does not open with the key that the archive names: it, or the account of someone who can read it, was changed since the export, or something in it is also elsewhere in the archive. Such an archive is not imported at all",
             ));
         }
         // Counted together by the caller.
@@ -215,6 +240,12 @@ fn refuse_restore(
         return Some((
             "space_owner_differs",
             "is left out: a personal space goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let them export the space themselves",
+        ));
+    }
+    if res.strangers.contains(&owner) {
+        return Some((
+            "space_account_differs",
+            "is left out: the account of its owner came from another import, and does not sign on as it did when the space was sealed (password, email address or sign-on identity). Import this archive on an instance without that account, or let its owner export the space themselves",
         ));
     }
     if here.owners.contains_key(&owner) {

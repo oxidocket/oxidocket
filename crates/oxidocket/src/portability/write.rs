@@ -419,14 +419,17 @@ impl<'a> Writer<'a> {
 
     /// Whether the archive's member of a personal space becomes one here: its
     /// owner is none, and a backup does not share a space with another account
-    /// than its owner chose. The archive of one space is not sealed, so nothing
+    /// than its owner chose, or with an account that only has their id. The archive of one space is not sealed, so nothing
     /// proves that its owner chose anyone.
     fn may_share(&self, m: &MemberRecord) -> bool {
         let Some((_, owner)) = self.space_owner.filter(|(id, _)| *id == m.project_id) else {
             return true;
         };
         let local = user(self.res, m.user_id);
-        self.import.scope == ScopeKind::Instance && owner != Some(local) && local == m.user_id
+        self.import.scope == ScopeKind::Instance
+            && owner != Some(local)
+            && local == m.user_id
+            && !self.res.strangers.contains(&local)
     }
 
     /// Records written one by one (few of them).
@@ -1315,9 +1318,9 @@ async fn insert_user(
                             display_name_ct, avatar_url_ct,
                             password_hash, auth_source,
                             external_id_ct, external_id_bidx, external_provider_id,
-                            is_admin, is_active, preferences, created_at, updated_at, last_login_at)
+                            is_admin, is_active, preferences, created_at, updated_at, last_login_at, imported)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 COALESCE($16, now()), COALESCE($17, now()), $18)",
+                 COALESCE($16, now()), COALESCE($17, now()), $18, true)",
     )
     .bind(id)
     .bind(&names.username.ct)

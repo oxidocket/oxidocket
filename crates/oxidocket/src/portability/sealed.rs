@@ -15,12 +15,19 @@
 //! and the content, so exporting twice gives the same bytes; equal pages in two
 //! spaces look different.
 //!
-//! The stream begins with digests of the accounts that the space belongs to or
-//! is shared with. An archive in which one of them was changed (another
-//! password or sign-on identity, to get in as them) does not open.
+//! The stream begins with two digests of each account that the space belongs to
+//! or is shared with. One is of its record in the archive: an archive in which
+//! one was changed (another password or sign-on identity, to get in as them)
+//! does not open. The other is of how the person signs on, which the archive may
+//! leave out: an account that is on the instance already, from another import,
+//! must have the same, or whoever wrote that archive could get in.
+//!
+//! What this cannot tell is how old a sealed space is: a whole one from an older
+//! archive opens in a newer one, with the people it was shared with then.
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -61,6 +68,33 @@ pub fn person_digest(u: &UserRecord) -> String {
     hex::encode(Sha256::digest(identity.to_string()))
 }
 
+/// How this person signs on. `u` has it all, whatever an archive leaves out.
+/// Keyed, as an address alone could be guessed.
+pub fn sign_on_digest(key: &SecretKey, u: &UserRecord) -> String {
+    let account = u.account.as_ref();
+    let sign_on = json!([
+        u.id,
+        u.email,
+        u.auth_source,
+        u.external_id,
+        account.and_then(|a| a.password_hash.as_deref()),
+    ]);
+    let mac = key
+        .derive(PURPOSE)
+        .mac("sign-on", sign_on.to_string().as_bytes());
+    hex::encode(mac)
+}
+
+/// Someone who can read a space, as of the export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Person {
+    /// [`person_digest`] of the record in the archive.
+    pub record: String,
+    /// [`sign_on_digest`] of the account.
+    pub sign_on: String,
+}
+
 /// What a block is bound to.
 fn aad(b: &SealedSpaceRecord, before: &[u8]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(64);
@@ -96,7 +130,7 @@ impl Sealer {
         key: &SecretKey,
         space_id: Uuid,
         owner_id: Option<Uuid>,
-        people: &BTreeMap<Uuid, String>,
+        people: &BTreeMap<Uuid, Person>,
     ) -> Self {
         let mut sealer = Self {
             key: key.derive(PURPOSE),
@@ -174,6 +208,8 @@ pub struct Opener {
     in_people: bool,
     entity: Option<Entity>,
     line: u64,
+    /// Who could read it, with their [`sign_on_digest`].
+    pub sign_ons: HashMap<Uuid, String>,
     /// Records of which a check keeps something.
     pub remembered: u64,
 }
@@ -191,6 +227,7 @@ impl Opener {
             in_people: false,
             entity: None,
             line: 0,
+            sign_ons: HashMap::new(),
             remembered: 0,
         }
     }
@@ -255,9 +292,13 @@ impl Opener {
             return Ok(());
         }
         if self.in_people {
-            let expected: HashMap<Uuid, String> =
+            let expected: HashMap<Uuid, Person> =
                 serde_json::from_slice(line).map_err(|_| unknown())?;
-            return if expected.iter().all(|(id, d)| people.get(id) == Some(d)) {
+            return if (expected.iter()).all(|(id, p)| people.get(id) == Some(&p.record)) {
+                self.sign_ons = expected
+                    .into_iter()
+                    .map(|(id, p)| (id, p.sign_on))
+                    .collect();
                 Ok(())
             } else {
                 Err(FormatError::new(
@@ -297,10 +338,23 @@ mod tests {
         .unwrap()
     }
 
-    fn people() -> BTreeMap<Uuid, String> {
+    fn sealed_people() -> BTreeMap<Uuid, Person> {
         [person(1, "a@x.example"), person(2, "b@x.example")]
             .iter()
-            .map(|p| (p.id, person_digest(p)))
+            .map(|p| {
+                let digests = Person {
+                    record: person_digest(p),
+                    sign_on: sign_on_digest(&key(1), p),
+                };
+                (p.id, digests)
+            })
+            .collect()
+    }
+
+    /// The accounts in the archive.
+    fn people() -> HashMap<Uuid, String> {
+        (sealed_people().into_iter())
+            .map(|(id, p)| (id, p.record))
             .collect()
     }
 
@@ -315,7 +369,7 @@ mod tests {
     /// A few blocks of members.
     fn seal(k: &SecretKey, space: u128, owner: Option<u128>, more: u128) -> Vec<SealedSpaceRecord> {
         let owner = owner.map(Uuid::from_u128);
-        let mut sealer = Sealer::new(k, Uuid::from_u128(space), owner, &people());
+        let mut sealer = Sealer::new(k, Uuid::from_u128(space), owner, &sealed_people());
         sealer.file(Entity::Members);
         let mut blocks = Vec::new();
         for n in 0..20_000 + more {
@@ -328,7 +382,7 @@ mod tests {
     }
 
     fn open(k: &SecretKey, blocks: &[SealedSpaceRecord]) -> Option<usize> {
-        open_with(k, blocks, &people().into_iter().collect())
+        open_with(k, blocks, &people())
     }
 
     fn open_with(
@@ -363,7 +417,7 @@ mod tests {
     #[test]
     fn both_sides_count_the_same_records() {
         let (k, id) = (key(1), Uuid::from_u128(1));
-        let mut sealer = Sealer::new(&k, id, Some(id), &people());
+        let mut sealer = Sealer::new(&k, id, Some(id), &sealed_people());
         sealer.file(Entity::Members);
         let mut lines = Vec::new();
         for n in 0..3 {
@@ -376,8 +430,7 @@ mod tests {
         let written = sealer.remembered;
         let block = sealer.finish();
         let mut opener = Opener::new(&k, &block);
-        let people = people().into_iter().collect();
-        opener.open(&block, &people, &mut |_, _| Ok(())).unwrap();
+        opener.open(&block, &people(), &mut |_, _| Ok(())).unwrap();
         assert_eq!((written, opener.remembered), (3, 3), "not the bytes");
     }
 
@@ -481,7 +534,7 @@ mod tests {
     fn the_accounts_are_those_of_the_export() {
         let k = key(1);
         let blocks = seal(&k, 1, Some(1), 0);
-        let mut other: HashMap<Uuid, String> = people().into_iter().collect();
+        let mut other = people();
         other.insert(Uuid::from_u128(3), "one more is fine".into());
         assert_eq!(open_with(&k, &blocks, &other), Some(20_000));
         let changed = person(2, "mallory@x.example");
@@ -491,11 +544,153 @@ mod tests {
         assert_eq!(open_with(&k, &blocks, &other), None);
     }
 
+    /// Two exports of the same space, which differ in the middle: every block
+    /// that comes after belongs to the one or to the other.
+    #[test]
+    fn a_block_belongs_to_those_before_it() {
+        let k = key(1);
+        let seal = |first: u128| {
+            let id = Uuid::from_u128(1);
+            let mut sealer = Sealer::new(&k, id, Some(id), &sealed_people());
+            sealer.file(Entity::Members);
+            let mut blocks = Vec::new();
+            for n in std::iter::once(first).chain(1..20_000) {
+                let mut line = Vec::new();
+                format::line(&member(7, n), &mut line);
+                blocks.extend(sealer.write(&line));
+            }
+            blocks.push(sealer.finish());
+            blocks
+        };
+        let (one, two) = (seal(100_000), seal(200_000));
+        assert_eq!(one.len(), two.len());
+        assert_eq!(
+            (open(&k, &one), open(&k, &two)),
+            (Some(20_000), Some(20_000))
+        );
+        for at in 1..one.len() {
+            let mixed = [&one[..at], &two[at..]].concat();
+            assert_eq!(open(&k, &mixed), None, "from {at} on");
+        }
+    }
+
+    /// Not at the end, though every record so far is whole.
+    #[test]
+    fn the_end_is_part_of_it() {
+        let k = key(1);
+        let id = Uuid::from_u128(1);
+        let mut sealer = Sealer::new(&k, id, Some(id), &sealed_people());
+        sealer.file(Entity::Members);
+        let mut line = Vec::new();
+        format::line(&member(7, 1), &mut line);
+        sealer.write(&line);
+        let whole = std::mem::take(&mut sealer.buf);
+        let mut first = sealer.block(&whole, false);
+        assert_eq!(
+            open(&k, std::slice::from_ref(&first)),
+            None,
+            "more must come"
+        );
+        first.last = true;
+        assert_eq!(
+            open(&k, std::slice::from_ref(&first)),
+            None,
+            "marked as the end"
+        );
+        let end = sealer.finish();
+        first.last = false;
+        assert_eq!(open(&k, &[first.clone(), end.clone()]), Some(1));
+        let mut more = end;
+        more.last = false;
+        assert_eq!(open(&k, &[first, more]), None, "marked as not the end");
+    }
+
+    /// Every way to get in as someone, and to be let in.
+    #[test]
+    fn digests_say_how_people_sign_on() {
+        let whole = || -> UserRecord {
+            serde_json::from_value(json!({
+                "id": Uuid::from_u128(1), "username": "ada", "display_name": "Ada",
+                "email": "a@x.example", "avatar_url": null,
+                "auth_source": "local", "external_id": "p:1",
+                "account": {
+                    "is_admin": false, "is_active": true, "preferences": {},
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "last_login_at": null, "password_hash": "$argon2id$1",
+                },
+            }))
+            .unwrap()
+        };
+        let digests = |u: &UserRecord| (person_digest(u), sign_on_digest(&key(1), u));
+        let before = digests(&whole());
+        type Change = fn(&mut UserRecord);
+        let changes: [(&str, Change); 5] = [
+            ("id", |u| u.id = Uuid::from_u128(2)),
+            ("email", |u| u.email = Some("m@x.example".into())),
+            ("source", |u| u.auth_source = Some("oidc".into())),
+            ("identity", |u| u.external_id = Some("p:2".into())),
+            ("password", |u| {
+                u.account.as_mut().unwrap().password_hash = Some("$argon2id$2".into());
+            }),
+        ];
+        for (what, change) in changes {
+            let mut u = whole();
+            change(&mut u);
+            let after = digests(&u);
+            assert_ne!(before.0, after.0, "{what}");
+            assert_ne!(before.1, after.1, "{what}");
+        }
+        // Not how they sign on, but whether, and under which name.
+        let changes: [(&str, Change); 2] = [
+            ("active", |u| u.account.as_mut().unwrap().is_active = false),
+            ("username", |u| u.username = "eve".into()),
+        ];
+        for (what, change) in changes {
+            let mut u = whole();
+            change(&mut u);
+            assert_ne!(before.0, digests(&u).0, "{what}");
+            assert_eq!(before.1, digests(&u).1, "{what}");
+        }
+        assert_ne!(before.1, sign_on_digest(&key(2), &whole()));
+        assert_eq!(before, VECTOR_PERSON.map(str::to_owned).into());
+    }
+
+    /// Archives must open in later versions. If this fails, the format changed:
+    /// then it needs a new version, and not new values here.
+    #[test]
+    fn the_format_stays_as_it_is() {
+        let k = key(1);
+        let id = Uuid::from_u128(1);
+        let mut sealer = Sealer::new(&k, id, Some(id), &sealed_people());
+        sealer.file(Entity::Members);
+        let mut line = Vec::new();
+        format::line(&member(1, 2), &mut line);
+        sealer.write(&line);
+        let block = sealer.finish();
+        assert_eq!(key_id(&k), VECTOR_KEY_ID);
+        assert_eq!(hex::encode(Sha256::digest(&block.data)), VECTOR_BLOCK);
+        // With a key for this alone, not the one that everything else uses.
+        let aad = aad(&block, &[]);
+        assert!(k.open(&aad, &block.data).is_err());
+        assert!(
+            k.derive("personal spaces in archives v1")
+                .open(&aad, &block.data)
+                .is_ok()
+        );
+    }
+
+    const VECTOR_PERSON: [&str; 2] = [
+        "6c123aca46b081f70905e8aa78e261b83392ba42af3fbdab889740178691e95c",
+        "a8334db37859169b8ff35ad4754ce156b7783860430af07e1a5a0fcf1965519d",
+    ];
+    const VECTOR_KEY_ID: &str = "dd04ec41bd2d3e5b";
+    const VECTOR_BLOCK: &str = "e9d0768cada66a4e70a9d6279cafa7ee7d914747686f1ceb11c7406b1799bcd2";
+
     #[test]
     fn only_what_a_space_has_can_be_in_it() {
         let k = key(1);
         let sealed = |lines: &[u8]| {
-            let mut sealer = Sealer::new(&k, Uuid::from_u128(1), None, &people());
+            let mut sealer = Sealer::new(&k, Uuid::from_u128(1), None, &sealed_people());
             sealer.write(lines);
             vec![sealer.finish()]
         };

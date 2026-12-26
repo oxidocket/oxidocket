@@ -72,11 +72,15 @@ Someone who also has the secret key can decrypt it, just as they could read the 
 
 **When a backup is restored,** your space goes back to you and nobody else. It needs your
 account with the same id: one that is on the instance, or that the same import restores.
-If you have another account there, your space is left out. If your account was deactivated,
+If you have another account there, your space is left out. It is also left out if your
+account there came with an earlier import and you sign on differently now, for example with
+a new password: it could be someone else's. If your account was deactivated,
 the 7 days start again. If it was deleted before the backup was made, the space has no
 owner there, and an administrator can give it away as described above. An administrator
 cannot give your space to someone else through an import, or by changing an account in the
 file. A backup in which someone changed your password or email address is refused as a whole.
+An older backup brings the space back as it was then, also for people whom you have removed
+since: check **Sharing and settings** after a restore.
 You get a notification that says who restored your space. It cannot be switched off.
 
 A backup does not contain the notifications about who opened your space, nor names on

@@ -182,7 +182,7 @@ pub struct Analyzer {
     issues: HashMap<Uuid, IssueIdx>,
     numbers: HashSet<(Uuid, i64)>,
     ranks: HashSet<(Uuid, u64)>,
-    ids: HashSet<Uuid>,
+    pub(super) ids: HashSet<Uuid>,
     links: HashSet<(Uuid, Uuid, super::format::LinkKind)>,
     watchers: HashSet<(Uuid, Uuid)>,
     counts: BTreeMap<String, u64>,
@@ -968,6 +968,11 @@ impl Analyzer {
             let n = self.suppressed;
             self.errors
                 .push(Finding::new("more_errors", format!("… and {n} more problems")).count(n));
+        }
+        // The owner's own archive says whom they shared their space with, and
+        // adds nobody.
+        if manifest.scope.kind == ScopeKind::Space {
+            self.counts.remove("members");
         }
         Ok(Analysis {
             manifest,

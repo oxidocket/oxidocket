@@ -38,6 +38,8 @@ pub struct SpaceSummary {
     pub record: Option<SpaceRecord>,
     /// The people it is shared with.
     pub members: Vec<Uuid>,
+    /// Of a sealed one: how those who can read it signed on (a digest).
+    pub sign_ons: HashMap<Uuid, String>,
     /// In the trash or not.
     pub pages: u64,
     pub attachment_bytes: i64,
@@ -89,6 +91,7 @@ impl Analyzer {
             owner_id: s.owner_id,
             record: Some(s),
             members: Vec::new(),
+            sign_ons: HashMap::new(),
             pages: 0,
             attachment_bytes: 0,
             problem: None,
@@ -143,12 +146,15 @@ impl Analyzer {
         };
         // Lent for as long as it takes: there can be many.
         std::mem::swap(&mut contents.user_ids, &mut self.user_ids);
+        // No id is in a space and elsewhere: it could not be written twice.
+        std::mem::swap(&mut contents.ids, &mut self.ids);
         let opened = reading.opener.open(b, &sealed.people, &mut |at, record| {
             super::format::check_scope(ScopeKind::Space, at.file(), at.line, &record)?;
             contents.check(at, record);
             Ok(())
         });
         std::mem::swap(&mut contents.user_ids, &mut self.user_ids);
+        std::mem::swap(&mut contents.ids, &mut self.ids);
         if opened.is_err() || !contents.errors.is_empty() {
             let why = contents_problem(contents);
             reading.fail(&why);
@@ -178,13 +184,16 @@ impl Analyzer {
             contents.check_tree();
             contents.finish_pages();
             contents.finish_files();
-            let space = contents.spaces.pop().filter(|s| {
+            let mut space = contents.spaces.pop().filter(|s| {
                 (s.id, s.owner_id) == (reading.space_id, reading.owner_id)
                     && reading.opener.is_complete()
                     && contents.errors.is_empty()
             });
             if space.is_none() {
                 reading.fail(&contents_problem(&contents));
+            }
+            if let Some(space) = &mut space {
+                space.sign_ons = std::mem::take(&mut reading.opener.sign_ons);
             }
             summary = space;
         }
@@ -193,6 +202,7 @@ impl Analyzer {
             owner_id: reading.owner_id,
             record: None,
             members: Vec::new(),
+            sign_ons: HashMap::new(),
             pages: 0,
             attachment_bytes: 0,
             problem: reading.problem.or(Some(SpaceProblem::Damaged)),
