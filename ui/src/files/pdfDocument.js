@@ -29,8 +29,11 @@ const MAX_IMAGE = { phone: 2 ** 25, desktop: 2 ** 27 };
 /** Pieces of text on a page that can be selected, and links that can be followed. */
 const MAX_PIECES = 20_000;
 const MAX_LINKS = 1000;
-/** Orders to draw something on a page. PDF.js keeps them all in the page, and some millions end the tab. */
-const MAX_ORDERS = 1_000_000;
+/** Characters on a page, and in the pages of a document that were searched. */
+const MAX_CHARS = 200_000;
+const MAX_KEPT = 20_000_000;
+/** Characters and pieces of text that are laid out before the browser gets a turn. */
+const PORTION = { chars: 4000, pieces: 200 };
 /** How long PDF.js may work on one thing, not counting the time it waits for the server. */
 const PATIENCE = 30_000;
 /** How long a worker may take to answer after something was stopped. */
@@ -96,17 +99,18 @@ export async function openPdf(url, { signal, onproblem }) {
     each.addEventListener('message', patience.check);
     each.addEventListener('error', () => broken.reject(new FileProblem(started ? 'damaged' : 'code')));
   }
-  /** The pages that are being drawn, and how many orders came since they began. */
-  const drawings = new Map();
+  /** The page that is being drawn, one at a time. Both workers say when it costs too much. */
+  let current = null;
+  /** Pages with images that were left out. */
+  const lacking = new Set();
   reader.addEventListener('message', ({ data }) => {
-    // PDF.js has no limit of its own: this is its message with a part of the list.
-    const more = data?.chunk?.fnArray?.length;
-    if (!more) return;
-    for (const [drawing, orders] of drawings) {
-      drawings.set(drawing, orders + more);
-      if (orders + more > MAX_ORDERS && drawings.delete(drawing)) drawing.stop();
-    }
+    if (data?.lacks !== undefined) lacking.add(data.lacks);
+    if (data?.over !== undefined && data.over === current?.index) current.stop();
   });
+  painter.addEventListener('message', ({ data }) => {
+    if (data?.over !== undefined && data.over === current?.number) current.stop();
+  });
+  let drawings = 0;
   let started = false;
   let closed = false;
   let task;
@@ -218,6 +222,7 @@ export async function openPdf(url, { signal, onproblem }) {
 
   /** @type {Map<number, Promise<import('./findText.js').PageText>>} */
   const texts = new Map();
+  let kept = 0;
   /** Page `index` counts from 0. */
   const pageOf = (index) => patiently(pdf.getPage(index + 1));
 
@@ -244,15 +249,21 @@ export async function openPdf(url, { signal, onproblem }) {
           enqueue(
             distance,
             () => {
+              const number = ++drawings;
+              painter.postMessage({ drawing: number });
               const drawing = draw(page, canvasSize, signal);
-              drawings.set(drawing, 0);
-              return patiently(drawing.done, drawing.stop).finally(() => drawings.delete(drawing));
+              current = { index, number, stop: drawing.stop };
+              return patiently(drawing.done, drawing.stop)
+                .then(({ canvas, complete }) => ({ canvas, complete: complete && !lacking.has(index) }))
+                .finally(() => (current = null));
             },
             signal,
+            pdf,
           ),
-        text(container) {
+        /** Lay its text into `container`, a portion at a time. `whole`: all of it is there. */
+        text(container, signal) {
           const content = contentOf(page);
-          return patiently(layText(page, content.done, container), content.stop);
+          return patiently(layText(page, content.done, container, signal), content.stop);
         },
         links: () => patiently(linksOf(page)),
         /** Give back what drawing took. What is drawn stays, and it can be drawn again. */
@@ -265,7 +276,13 @@ export async function openPdf(url, { signal, onproblem }) {
       if (!texts.has(index)) {
         const text = pageOf(index).then(async (page) => {
           const content = contentOf(page);
-          return joinText((await patiently(content.done, content.stop)).items);
+          const { items, chars } = await patiently(content.done, content.stop);
+          kept += chars;
+          if (kept > MAX_KEPT) {
+            texts.clear();
+            kept = chars;
+          }
+          return joinText(items);
         });
         texts.set(index, text);
         text.catch(() => texts.delete(index));
@@ -342,9 +359,10 @@ export function empty(canvas) {
 /** The text of a page, up to a limit: `items` and their `styles`. `stop` ends it, with what is there by then. */
 function contentOf(page) {
   const reader = page.streamTextContent().getReader();
-  const content = { items: [], styles: Object.create(null), lang: null };
+  const content = { items: [], styles: Object.create(null), lang: null, chars: 0, whole: true };
   const enough = Promise.withResolvers();
   const stop = () => {
+    content.whole = false;
     reader.cancel(new DOMException('Enough text', 'AbortError')).catch(() => {});
     enough.resolve(content);
   };
@@ -354,23 +372,44 @@ function contentOf(page) {
       if (done) return content;
       content.lang ??= value.lang;
       Object.assign(content.styles, value.styles);
-      for (const item of value.items) content.items.push(item);
-      if (content.items.length >= MAX_PIECES) {
-        content.items.length = MAX_PIECES;
-        stop();
-        return content;
+      for (const item of value.items) {
+        const room = MAX_CHARS - content.chars;
+        if (content.items.length >= MAX_PIECES || room <= 0) {
+          stop();
+          return content;
+        }
+        content.items.push(item.str?.length > room ? { ...item, str: item.str.slice(0, room) } : item);
+        content.chars += Math.min(item.str?.length ?? 0, room);
+        if (item.str?.length > room) content.whole = false;
       }
     }
   }
   return { done: Promise.race([read(), enough.promise]), stop };
 }
 
+/** `content` as a stream that lets the browser lay out one portion before the next. */
+function inPortions({ items, styles, lang }, signal) {
+  let next = 0;
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        if (next) await new Promise((resolve) => setTimeout(resolve, 10));
+        if (signal?.aborted || next >= items.length) return controller.close();
+        const from = next;
+        for (let chars = 0; next < items.length && next - from < PORTION.pieces && chars < PORTION.chars; next++) chars += items[next].str?.length ?? 0;
+        controller.enqueue({ items: items.slice(from, next), styles, lang });
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 /** Lay the text over the picture of a page, invisible, so that it can be selected and read aloud. */
-async function layText(page, text, container) {
+async function layText(page, text, container, signal) {
   const content = await text;
-  const layer = new TextLayer({ textContentSource: content, container, viewport: viewportOf(page) });
+  const layer = new TextLayer({ textContentSource: inPortions(content, signal), container, viewport: viewportOf(page) });
   await layer.render();
-  return { ...joinText(content.items), pieces: layer.textDivs };
+  return { ...joinText(content.items), pieces: layer.textDivs, whole: content.whole };
 }
 
 /**

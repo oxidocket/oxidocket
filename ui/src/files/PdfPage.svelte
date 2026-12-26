@@ -28,6 +28,14 @@
   let text = $state.raw(null);
   let links = $state.raw([]);
   let gone = false;
+  const closing = new AbortController();
+  /** It takes long enough to say so. */
+  let slow = $state(false);
+  $effect(() => {
+    if (drawn || failed) return void (slow = false);
+    const wait = setTimeout(() => (slow = true), 500);
+    return () => clearTimeout(wait);
+  });
 
   const fail = (e) => {
     if (gone || e?.name === 'AbortError') return;
@@ -40,6 +48,13 @@
     page = loaded;
     onsize(index, loaded.size);
   }, fail);
+
+  const note = $derived.by(() => {
+    if (!drawn) return '';
+    if (failed) return 'This page could not be drawn again in this size, so it is less sharp. Download the file to see it better.';
+    if (!complete) return 'This page is not complete: there is too much to draw. Download the file to see all of it.';
+    return text && !text.whole ? 'Not all text of this page can be selected and found: there is too much. Download the file to have it all.' : '';
+  });
 
   const wanted = $derived(canvasSize(size, density, maxPixels()));
   $effect(() => {
@@ -72,7 +87,7 @@
   // What can be seen comes first.
   $effect(() => {
     if (!drawn) return;
-    page.text(layer).then((laid) => {
+    page.text(layer, closing.signal).then((laid) => {
       if (gone) return;
       text = laid;
       // Its pictures are in the canvas now.
@@ -87,6 +102,7 @@
 
   onDestroy(() => {
     gone = true;
+    closing.abort();
     empty(canvas);
     page?.release();
   });
@@ -99,8 +115,9 @@
 <svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} />
 
 <div class="leaf" class:drawn role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
+  <p class="busy" aria-live={distance() === 0 ? 'polite' : 'off'}>{#if slow}Drawing page {index + 1}…{/if}</p>
   {#if failed && !drawn}<p class="failed">{failed} Download the file to see it.</p>{/if}
-  {#if !complete}<p class="partly">This page is not complete: there is too much to draw. Download the file to see all of it.</p>{/if}
+  {#if note}<p class="partly">{note}</p>{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
   <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
     <div bind:this={layer}></div>
@@ -139,6 +156,13 @@
     place-items: center;
     margin: 0;
     padding: var(--space-4);
+    color: #4b5d58;
+    text-align: center;
+  }
+  .busy {
+    position: absolute;
+    inset: min(30%, 160px) 0 auto;
+    margin: 0;
     color: #4b5d58;
     text-align: center;
   }

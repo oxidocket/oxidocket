@@ -41,10 +41,16 @@ vi.mock('pdfjs-dist/legacy/build/pdf.min.mjs', () => {
     RenderingCancelledException,
     TextLayer: class {
       static cleanup() {}
+      textDivs = [];
       constructor({ textContentSource }) {
-        this.textDivs = textContentSource.items.map(() => document.createElement('span'));
+        this.source = textContentSource;
       }
-      async render() {}
+      async render() {
+        for await (const { items } of this.source) {
+          pdfjs.portions?.push(items.length);
+          for (const _ of items) this.textDivs.push(document.createElement('span'));
+        }
+      }
     },
     getDocument(options) {
       pdfjs.options = options;
@@ -60,7 +66,9 @@ const fakeWorker = vi.hoisted(() => (name) => ({
       super();
       pdfjs.workers.push(this);
     }
+    asked = [];
     postMessage(data) {
+      this.asked.push(data);
       if (data === 'ping' && !pdfjs.silent.includes(name)) queueMicrotask(() => this.say('pong'));
     }
     say(data) {
@@ -143,11 +151,41 @@ describe('what a document may do', () => {
 
   it('shows at most 1,000 pages', () => expect(MAX_PAGES).toBe(1000));
 
-  it('gives at most 20,000 pieces of text', async () => {
+  it('gives at most 20,000 pieces of text, and 200,000 characters', async () => {
     pdfjs.text = Array.from({ length: 5 }, () => Array.from({ length: 9000 }, () => ({ str: 'a' })));
     await open();
     expect((await opened.textOf(0)).starts).toHaveLength(20_000);
-    expect((await (await opened.page(0)).text(document.createElement('div'))).pieces).toHaveLength(20_000);
+    const lay = async () => {
+      const text = (await opened.page(0)).text(document.createElement('div'));
+      await vi.advanceTimersByTimeAsync(5000);
+      return text;
+    };
+    expect(await lay()).toMatchObject({ whole: false, pieces: { length: 20_000 } });
+    pdfjs.text = [Array.from({ length: 500 }, () => ({ str: 'x'.repeat(500) }))];
+    expect((await opened.textOf(1)).text).toHaveLength(200_000);
+    pdfjs.text = [[{ str: 'x'.repeat(1e6) }]];
+    expect((await opened.textOf(2)).text).toHaveLength(200_000);
+    expect((await lay()).whole).toBe(false);
+    pdfjs.text = [[{ str: 'short' }]];
+    expect((await lay()).whole).toBe(true);
+  });
+
+  it('lays the text in portions, so that the browser gets its turn', async () => {
+    pdfjs.text = [Array.from({ length: 1000 }, () => ({ str: 'x'.repeat(50) }))];
+    await open();
+    const page = await opened.page(0);
+    pdfjs.portions = [];
+    const text = page.text(document.createElement('div'));
+    await vi.advanceTimersByTimeAsync(2000);
+    await text;
+    expect(Math.max(...pdfjs.portions)).toBe(80);
+    pdfjs.portions = [];
+    const passed = new AbortController();
+    const left = page.text(document.createElement('div'), passed.signal);
+    await settle();
+    passed.abort();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await left).pieces.length).toBeLessThan(200);
   });
 
   it('limits pictures and canvases, more so on a phone', async () => {
@@ -229,22 +267,30 @@ describe('a document that takes too long', () => {
     expect(onproblem).not.toHaveBeenCalled();
   });
 
-  it('stops a page with more than a million orders, which would fill the memory of the tab', async () => {
+  it('stops only the page that a worker complains about', async () => {
     await open();
-    const orders = (n) => pdfjs.workers[0].say({ stream: 4, chunk: { fnArray: { length: n }, argsArray: [], length: n } });
+    const [reader, painter] = pdfjs.workers;
     const first = await drawPage();
     first.task.frame();
-    orders(900_000);
-    first.task.finish();
-    expect((await first.drawing).complete).toBe(true);
-    // Each page has its own.
+    reader.say({ over: 1 });
+    painter.say({ over: 99 });
+    expect(first.task.cancel).not.toHaveBeenCalled();
+    reader.say({ over: 0 });
+    expect((await first.drawing).complete).toBe(false);
     const second = await drawPage();
     second.task.frame();
-    orders(900_000);
-    expect(second.task.cancel).not.toHaveBeenCalled();
-    orders(200_000);
+    painter.say({ over: painter.asked.at(-1).drawing });
     expect((await second.drawing).complete).toBe(false);
     expect(onproblem).not.toHaveBeenCalled();
+  });
+
+  it('goes on with a page that lacks images, and says so', async () => {
+    await open();
+    const { drawing, task } = await drawPage();
+    pdfjs.workers[0].say({ lacks: 0 });
+    expect(task.cancel).not.toHaveBeenCalled();
+    task.finish();
+    expect((await drawing).complete).toBe(false);
   });
 
   it('says so for a page of which there is nothing', async () => {

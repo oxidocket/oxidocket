@@ -40,6 +40,23 @@ it('draws no more at once than it may', async () => {
   expect(began).toEqual([1, 2, 3]);
 });
 
+it('draws one at a time of the same owner, and others meanwhile', async () => {
+  const enqueue = createDrawQueue(() => 2);
+  const began = [];
+  const ends = {};
+  for (const [name, owner] of [['a1', 'a'], ['a2', 'a'], ['b1', 'b']]) {
+    enqueue(() => 0, () => new Promise((resolve) => (began.push(name), (ends[name] = resolve))), new AbortController().signal, owner);
+  }
+  await settle();
+  expect(began).toEqual(['a1', 'b1']);
+  ends.b1();
+  await settle();
+  expect(began).toEqual(['a1', 'b1']);
+  ends.a1();
+  await settle();
+  expect(began).toEqual(['a1', 'b1', 'a2']);
+});
+
 it('goes on after a page that failed', async () => {
   const { began, ends, add } = setup();
   const first = add('bad', () => 0);
