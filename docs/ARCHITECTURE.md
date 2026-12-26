@@ -723,9 +723,11 @@ place. On read, each reference is replaced by its address.
   and what someone loses access to goes from the screen (`state/access.svelte.js`).
 - **A file that is not there** says “Not available” in place of its card, image or link, in
   the reading view and in the editor, with nothing to press. Hidden and deleted look the
-  same, and an author must see that readers lack it, so this is said, unlike with links. An answer that says
-  nothing about files is no reason to say it. A file is opened by
-  `links/openFile.js`, which asks first: the address itself would show JSON.
+  same. Unlike with links this is said: a reader would run into it anyway. What the server
+  says of files (`attachments` of an answer, `GET /references`) goes through
+  `state/references.svelte.js`. A file that it says nothing about counts as there, until it does not
+  load or open. Open one with `links/openFile.js`, which asks first: its address
+  would show JSON.
 - **Others never change an author’s sentence.** The words of a link stand; the title and
   place that a page has now are in its tooltip. Only a bare address that stands alone in
   its paragraph or list item shows the title, and an issue key keeps its place before title

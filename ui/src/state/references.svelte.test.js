@@ -208,6 +208,9 @@ describe('files', () => {
     show(files(FILE));
     await pass();
     expect(isGone(FILE)).toBe(true);
+    show(files(FILE));
+    await pass(3000);
+    expect(api.get).toHaveBeenCalledOnce();
     api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
     show(files(FILE));
     await pass();
@@ -221,6 +224,7 @@ describe('files', () => {
     expect(refsKnown(files(FILE, OTHER))).toBe(true);
     expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
     // A lookup that says nothing about files takes nothing back.
+    await pass(3000);
     api.get.mockResolvedValue({ issues: [], pages: [] });
     show(files(FILE, OTHER));
     await pass();

@@ -15,6 +15,8 @@ import { issueStore } from './issues.svelte.js';
 
 /** Something looked up this long ago (ms) is asked for again when a text refers to it. */
 const FRESH = 30_000;
+/** The same for a file that was not there: someone may just have put it into something you can read. */
+const FRESH_GONE = 3_000;
 const WAIT = 30;
 /** The most the API takes of each. */
 const MOST = 100;
@@ -77,9 +79,8 @@ function ask(refs, { again = false } = {}) {
   for (const kind of KINDS) {
     for (const id of refs[kind] ?? []) {
       const name = nameOf(kind, id);
-      // Someone may have put a file that was hidden into something you can read.
-      if (kind === 'files' && untrack(() => isGone(id))) known.get(name).at = 1;
-      if (!again && (asking.has(name) || now - (known.get(name)?.at ?? -Infinity) < FRESH)) continue;
+      const fresh = kind === 'files' && untrack(() => isGone(id)) ? FRESH_GONE : FRESH;
+      if (!again && (asking.has(name) || now - (known.get(name)?.at ?? -Infinity) < fresh)) continue;
       queued.add(name);
     }
   }
