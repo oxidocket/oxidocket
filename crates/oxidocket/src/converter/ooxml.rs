@@ -254,7 +254,7 @@ fn keeps_without_target(ns: &str, element: &str) -> bool {
         (ns, element),
         (W, "hyperlink")
             | (A, "hlinkClick" | "blip")
-            | (P, "oleObj" | "control")
+            | (P, "oleObj")
             | (V, "imagedata" | "fill" | "stroke")
     )
 }

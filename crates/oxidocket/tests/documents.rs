@@ -259,9 +259,9 @@ fn a_presentation_is_made_of_its_slides() {
 /// What names nothing, or something that we leave out, does not take what
 /// readers see with it.
 #[test]
-fn drawings_and_controls_keep_what_readers_see() {
+fn drawings_keep_what_readers_see() {
     let slide = format!(
-        "<p:sld {OFFICE}><a:hlinkClick r:id=\"\"/><p:control r:id=\"rId1\"><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:control><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:lo=\"rId3\"/><lc:lockedCanvas xmlns:lc=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\"><a:sp/></lc:lockedCanvas></p:sld>"
+        "<p:sld {OFFICE}><a:hlinkClick r:id=\"\"/><p:control r:id=\"rId1\"/><p:oleObj r:id=\"rId1\"><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:oleObj><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:lo=\"rId3\"/><lc:lockedCanvas xmlns:lc=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\"><a:sp/></lc:lockedCanvas></p:sld>"
     );
     let layout = "<dgm:layoutDef xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dgm:shape type=\"rect\" r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:shape r:blip=\"SECRET\"/></dgm:layoutDef>";
     let main = format!("<p:presentation {OFFICE}><p:sldId r:id=\"a\"/></p:presentation>");
@@ -286,7 +286,7 @@ fn drawings_and_controls_keep_what_readers_see() {
     .unwrap();
     let slide = inside(&members["ppt/slides/slide.xml"]);
     assert!(
-        slide.starts_with("<a:hlinkClick/><p:control><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:control><dgm:relIds"),
+        slide.starts_with("<a:hlinkClick/><p:oleObj><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:oleObj><dgm:relIds"),
         "{slide}"
     );
     assert!(slide.contains("<a:sp/></lc:lockedCanvas>"), "{slide}");

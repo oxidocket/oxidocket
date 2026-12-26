@@ -909,8 +909,8 @@ or OpenDocument file from the parts that it knows, with the switch on or off:
   drawings, charts with the numbers stored in them, SmartArt, formulas in Office
   files, and pictures (PNG, JPEG, GIF, WebP, TIFF, BMP, EMF, WMF).
 - **Shown as the picture that the document has of them:** embedded files,
-  controls on slides, and charts and formulas in OpenDocument files. If a
-  document has no such picture, readers see nothing there.
+  and charts and formulas in OpenDocument files. If a document has no such
+  picture, readers see nothing there.
 - **Left out:** the embedded files themselves, workbooks behind charts, macros,
   controls and OpenDocument form fields, chart types that are newer than Office
   2013 (such as funnels), embedded fonts (another font takes their place), sound and video, SVG pictures (documents have a PNG next to
