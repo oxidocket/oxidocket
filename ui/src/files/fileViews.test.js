@@ -137,6 +137,26 @@ describe('files in a text', () => {
     expect(document.activeElement).toBe(box.querySelector('.note button'));
   });
 
+  it('gives the focus to the viewer when the click left it on what is around, as in Safari', async () => {
+    await write(block());
+    await show({ kind: 'ready', url: CONTENT });
+    const fail = async () => {
+      doc.opened.at(-1).onproblem(new FileProblem('offline'));
+      await settle();
+    };
+    const elsewhere = document.body.appendChild(document.createElement('input'));
+    for (const [from, to] of [[box, 'Pages of report.pdf'], [elsewhere, null]]) {
+      await fail();
+      from.tabIndex = -1;
+      from.focus();
+      box.querySelector('.note button').click();
+      await settle();
+      await show({ kind: 'ready', url: CONTENT });
+      expect(document.activeElement.getAttribute('aria-label')).toBe(to);
+    }
+    elsewhere.remove();
+  });
+
   it('gives each copy of a file a name of its own', async () => {
     const names = () => [...box.querySelectorAll('[role=region]')].map((n) => n.getAttribute('aria-label'));
     followPreview.mockImplementation((id, onchange) => (onchange({ kind: 'ready', url: CONTENT }), () => {}));
@@ -209,9 +229,17 @@ describe('files in a text', () => {
       const ask = (i) => [...box.querySelectorAll('.md-file')[i].querySelectorAll('button')].find((b) => b.textContent.includes('Show the document'));
       expect(open()).toBe(4);
       expect(ask(4)).toBeTruthy();
+      const opens = doc.open;
+      const ready = Promise.withResolvers();
+      doc.open = async (...args) => (await ready.promise, opens(...args));
       ask(4).focus();
       ask(4).click();
       await settle();
+      // Asked once is enough.
+      expect(ask(4)).toBeFalsy();
+      ready.resolve();
+      await settle();
+      doc.open = opens;
       // The button is gone, and the focus is in what it brought.
       expect(document.activeElement.getAttribute('aria-label')).toBe('Pages of 4.pdf');
       expect([open(), !!ask(4), !!ask(0)]).toEqual([4, false, true]);

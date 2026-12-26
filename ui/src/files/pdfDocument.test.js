@@ -93,8 +93,8 @@ let opened;
 const settle = () => vi.advanceTimersByTimeAsync(0);
 const open = async () => (opened = await openPdf('/api/v1/a', { signal: leaving.signal, onproblem }));
 const problem = () => onproblem.mock.calls[0]?.[0].reason;
-const drawPage = async (signal = leaving.signal) => {
-  const page = await opened.page(0);
+const drawPage = async (signal = leaving.signal, index = 0) => {
+  const page = await opened.page(index);
   const drawing = page.draw(SIZE, () => 0, signal);
   drawing.catch(() => {});
   await settle();
@@ -166,6 +166,9 @@ describe('what a document may do', () => {
     pdfjs.text = [[{ str: 'x'.repeat(1e6) }]];
     expect((await opened.textOf(2)).text).toHaveLength(200_000);
     expect((await lay()).whole).toBe(false);
+    // Nothing more is read then.
+    pdfjs.text = [[{ str: 'x'.repeat(200_000) }, ...Array.from({ length: 9 }, () => ({ str: 'y' }))]];
+    expect(await lay()).toMatchObject({ whole: false, pieces: { length: 1 } });
     pdfjs.text = [[{ str: 'short' }]];
     expect((await lay()).whole).toBe(true);
   });
@@ -245,6 +248,21 @@ describe('drawing', () => {
     expect(pdfjs.workers[0].terminate).not.toHaveBeenCalled();
   });
 
+  it('goes on for one page of a document at a time, so that its costs are its own', async () => {
+    await open();
+    await drawPage();
+    await drawPage(leaving.signal, 1);
+    expect(pdfjs.renders).toHaveLength(1);
+    pdfjs.renders[0].task.finish();
+    await settle();
+    expect(pdfjs.renders).toHaveLength(2);
+  });
+
+  it('shows what is there from time to time, which is all there is of a page that takes too long', async () => {
+    await open();
+    expect((await drawPage()).params.partialFrames).toBe(true);
+  });
+
   it('goes on for at most two pages at once in all documents, and one on a phone', async () => {
     const all = [await open(), await open(), await open()];
     const ends = [];
@@ -287,7 +305,13 @@ describe('a document that takes too long', () => {
       return (await drawing).complete;
     };
     expect(await drawn([reader, 1], [painter, 99])).toBe(true);
-    expect(await drawn([painter, 2])).toBe(false);
+    // The painter answers with what it was told, before PDF.js tells it to draw.
+    const { drawing, task } = await drawPage();
+    const { drawing: number } = painter.asked.findLast((m) => m.drawing);
+    painter.say({ lacks: number });
+    task.finish();
+    expect((await drawing).complete).toBe(false);
+    expect(painter.asked.filter((m) => m.drawing).map((m) => m.drawing)).toEqual([number - 1, number]);
     expect(await drawn()).toBe(true);
     expect(await drawn([reader, 0])).toBe(false);
     // PDF.js may have kept the list, and then the first worker says nothing.

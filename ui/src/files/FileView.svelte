@@ -105,7 +105,9 @@
     if (!follow || !brought) return;
     follow = false;
     tick().then(() => {
-      if (document.activeElement && document.activeElement !== document.body) return;
+      // Safari does not focus a button that is clicked, but what is around it. Anywhere else, someone went on.
+      const { activeElement } = document;
+      if (activeElement && (!activeElement.contains(host) || activeElement.isContentEditable)) return;
       viewer ? viewer.focus() : (holder?.querySelector('button') ?? card).focus();
     });
   });

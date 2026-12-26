@@ -104,6 +104,16 @@ it('says so when a page cannot be drawn again in another size', async () => {
   expect(box.querySelectorAll('canvas')).toHaveLength(1);
 });
 
+it('stops laying out the text of a page that is gone', async () => {
+  doc.pageCount = 1;
+  await show();
+  const [, signal] = doc.aPage.text.mock.calls[0];
+  expect(signal.aborted).toBe(false);
+  unmount(app);
+  app = null;
+  expect(signal.aborted).toBe(true);
+});
+
 it('says so when not all of the text is there', async () => {
   doc.pageCount = 1;
   doc.aPage.text = async () => ({ text: '', starts: [], pieces: [], whole: false });

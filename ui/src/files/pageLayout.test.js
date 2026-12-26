@@ -69,6 +69,8 @@ describe('canvasSize', () => {
   });
 
   it('gives up sharpness before memory', () => {
+    // Safari on a phone ends a tab with canvases of more than 16 megapixels in all.
+    expect(MAX_PIXELS).toEqual({ phone: 2048 * 2048, desktop: 4096 * 4096 });
     for (const page of [{ width: 5000, height: 5000 }, { width: 100_000, height: 20 }, { width: 3, height: 90_000 }]) {
       const { width, height, ratio } = canvasSize(page, 3, MAX_PIXELS.phone);
       expect(width * height).toBeLessThanOrEqual(MAX_PIXELS.phone);
