@@ -628,6 +628,44 @@ async fn the_audit_log_leaves_out_personal_spaces(pool: PgPool) {
         let name = res.header("content-disposition").unwrap();
         assert!(!name.contains("without"), "{name}");
     }
+
+    // Each sign of a space is enough: its owner's account or the space itself
+    // can be gone, and then the others are missing.
+    let owner = w.ada.id.to_string();
+    let plain_before = get(&app, &t.plain, list).await.json["items"].clone();
+    for (action, target_type, project, data, owner) in [
+        ("page.update", "page", None, json!({}), Some(&owner)),
+        ("other.change", "space", None, json!({}), None),
+        ("space.other", "user", None, json!({}), None),
+        (
+            "page.other",
+            "page",
+            None,
+            json!({ "other_side": {} }),
+            None,
+        ),
+        ("project.other", "project", Some(space), json!({}), None),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (action, target_type, target_id, project_id, data, space_owner_id)
+             VALUES ($1, $2, $3, $4::uuid, $5, $6::uuid)",
+        )
+        .bind(action)
+        .bind(target_type)
+        .bind(space)
+        .bind(project)
+        .bind(data)
+        .bind(owner)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+        let seen = get(&app, &t.plain, list).await.json;
+        assert_eq!(seen["items"], plain_before, "{action}");
+        let newest = get(&app, &t.person, list).await.json["items"][0].clone();
+        assert_eq!(newest["action"], action);
+        // What a space is called is not for the log, whoever reads it.
+        assert!(newest["target_name"].is_null(), "{newest}");
+    }
 }
 
 /// A search for personal data that is silently incomplete would be dangerous,
@@ -656,6 +694,11 @@ async fn an_address_in_a_personal_space_is_not_shown_but_erased(pool: PgPool) {
         assert_eq!(places, ["page_versions", "pages", "space_access"]);
         assert!(found["count"].as_i64().unwrap() >= 4, "{found}");
     }
+    // A reason is about a space, whatever else is known of it.
+    sqlx::query("UPDATE pi_values SET project_id = NULL WHERE owner_table = 'space_access'")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
     let found = find(&t.plain, EMAIL).await;
     assert_eq!(found["personal_spaces_included"], false);
     // The page of the project and its version.
