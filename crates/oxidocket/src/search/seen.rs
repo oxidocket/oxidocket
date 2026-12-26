@@ -17,7 +17,10 @@ use std::{
 
 use crate::{
     pi::reference,
-    portability::text::{Block, Piece, Prose, blocks, inline, looked},
+    portability::{
+        look::{Look, last},
+        text::{Block, Piece, Prose, blocks, inline},
+    },
     work::markdown_refs::file_block,
 };
 
@@ -33,7 +36,7 @@ pub fn seen(markdown: &str) -> String {
     blocks(markdown, |block| match block {
         Block::Marks(marks) => {
             item = marks
-                .trim_end_matches([' ', '\t'])
+                .drop_end([' ', '\t'])
                 .ends_with(['-', '+', '*', '.', ')']);
         }
         Block::Code(line) => {
@@ -56,7 +59,7 @@ pub fn seen(markdown: &str) -> String {
 /// The labels that links by reference can use: those of `[label]: address`.
 fn labels(markdown: &str) -> HashSet<String> {
     let mut found = HashSet::new();
-    if !markdown.contains("]:") {
+    if !markdown.has_text("]:") {
         return found;
     }
     blocks(markdown, |block| {
@@ -64,9 +67,9 @@ fn labels(markdown: &str) -> HashSet<String> {
             inline(prose, |piece| {
                 if let Piece::Name(text) = piece
                     && let Some(text) = text.strip_suffix("]:")
-                    && let Some((_, name)) = text.split_once('[')
+                    && let Some(start) = text.to('[')
                 {
-                    found.extend(label(name));
+                    found.extend(label(&text[start + 1..]));
                 }
             });
         }
@@ -76,7 +79,7 @@ fn labels(markdown: &str) -> HashSet<String> {
 
 /// A label as compared, if it can be one: `[A  b]` is `[a B]`.
 fn label(text: &str) -> Option<String> {
-    (looked(text.chars().count()) < 1000).then(|| {
+    (text.first(1000) == text).then(|| {
         let words: Vec<&str> = text.split_whitespace().collect();
         words.join(" ").to_lowercase()
     })
@@ -84,9 +87,9 @@ fn label(text: &str) -> Option<String> {
 
 /// A line that opens or closes one of our blocks: `:::figure{…}`, `:::`.
 fn is_layout(line: &str) -> bool {
-    let line = line.trim();
-    let name = line.trim_start_matches(':');
-    let kind = name.split('{').next().unwrap_or_default();
+    let line = line.core();
+    let name = line.skip(':');
+    let kind = name.until('{');
     line.len() - name.len() >= 3
         && (name.is_empty()
             || matches!(kind, "figure" | "table" | "column" | "columns")
@@ -160,13 +163,13 @@ impl Text {
     }
 
     fn prose(&mut self, prose: Prose<'_>, item: bool) {
-        let mut text = prose.text.trim();
+        let mut text = prose.text.core();
         if item {
             let task = ["[ ]", "[x]", "[X]"];
             text = task
                 .iter()
                 .find_map(|t| text.strip_prefix(t)?.strip_prefix([' ', '\t']))
-                .map(|t| t.trim_start_matches([' ', '\t']))
+                .map(|t| t.skip([' ', '\t']))
                 .filter(|t| !t.is_empty() && !t.starts_with('\n'))
                 .unwrap_or(text);
         }
@@ -197,9 +200,9 @@ impl Text {
                     }
                 }
                 Piece::Code(span) => {
-                    let code = span.trim_matches('`');
+                    let code = span.skip('`').drop_end('`');
                     let inner = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
-                    let inner = inner.filter(|c| !c.trim().is_empty());
+                    let inner = inner.filter(|c| !c.blank());
                     self.shown.push_str(inner.unwrap_or(code));
                 }
                 Piece::Link(link) => {
@@ -246,11 +249,10 @@ impl Text {
                 '\n' => {
                     self.shown.push('\n');
                     // Lines after the first still have the `>` of a quote.
-                    let line = rest[1..].trim_start_matches([' ', '\t', '>']);
-                    used = rest.len() - line.len();
+                    used = 1 + rest[1..].run([' ', '\t', '>']);
                 }
                 '*' | '_' | '~' if !dense => {
-                    used = rest.len() - rest.trim_start_matches(c).len();
+                    used = rest.run(c);
                     self.shown.push_str(&rest[..used]);
                     found.runs.push(Run {
                         at: at..at + used,
@@ -384,9 +386,7 @@ fn pair_up(text: &str, mut runs: Vec<Run>, marks: &mut Vec<Range<usize>>) {
                     }
             };
             let from = nothing.get(&kind).copied().unwrap_or_default();
-            let found = open[from..].iter().rposition(fits).map(|n| from + n);
-            looked(open.len() - found.unwrap_or(from));
-            let Some(found) = found else {
+            let Some(found) = last(&open[from..], fits).map(|n| from + n) else {
                 nothing.insert(kind, open.len());
                 break;
             };
@@ -415,13 +415,11 @@ fn pair_up(text: &str, mut runs: Vec<Run>, marks: &mut Vec<Range<usize>>) {
 /// stands for part of a reference to a personal value stays as written: it
 /// would be taken for one.
 fn entity(text: &str) -> (char, usize) {
-    if let Some(number) = text.strip_prefix("&#")
-        && let Some((number, _)) = number
-            .split_at_checked(9)
-            .unwrap_or((number, ""))
-            .0
-            .split_once(';')
+    // As many digits as there can be, and the `;`.
+    if let Some(number) = text.strip_prefix("&#").map(|text| text.first(9))
+        && let Some(end) = number.to(';')
     {
+        let number = &number[..end];
         let code = match number.strip_prefix(['x', 'X']) {
             Some(hex) => u32::from_str_radix(hex, 16),
             None => number.parse(),
@@ -439,8 +437,8 @@ fn entity(text: &str) -> (char, usize) {
         ("&nbsp;", '\u{a0}'),
     ]
     .into_iter()
-    .find(|(name, _)| text.starts_with(name))
-    .map_or(('&', 1), |(name, c)| (c, name.len()))
+    .find_map(|(name, shown)| text.starts_with(name).then_some((shown, name.len())))
+    .unwrap_or(('&', 1))
 }
 
 #[cfg(test)]
@@ -448,7 +446,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::portability::text::steps;
+    use crate::{
+        portability::{
+            look::steps,
+            text::{rekey_references, relink_pages, rewrite_mentions},
+        },
+        work::markdown_refs::refs,
+    };
 
     /// On one line, as an excerpt is.
     fn line(markdown: &str) -> String {
@@ -612,7 +616,23 @@ mod tests {
         );
     }
 
-    /// Four times the text is four times the work, however it is made.
+    /// `text` with `c`, after `shift` other bytes, before each run of marks.
+    fn widened(text: &str, c: char, shift: usize) -> String {
+        let mut out = String::new();
+        let mut marks = false;
+        for at in text.chars() {
+            if at.is_ascii_punctuation() && !marks {
+                out.extend(std::iter::repeat_n('x', shift));
+                out.push(c);
+            }
+            marks = at.is_ascii_punctuation();
+            out.push(at);
+        }
+        out
+    }
+
+    /// Four times the text is four times the work, however it is made and
+    /// wherever its characters begin.
     #[test]
     fn the_work_grows_with_the_text_and_not_faster() {
         type Make<'a> = &'a dyn Fn(usize) -> String;
@@ -620,7 +640,7 @@ mod tests {
         let after_a_lost_fence = |text: String| format!("- a\n  ```\n\n{text}");
         let shapes: &[(&str, Make)] = &[
             ("closed brackets", &closed),
-            ("groups of brackets", &|n| closed(300).repeat(n / 300)),
+            ("groups of brackets", &|n| closed(100).repeat(n / 100)),
             ("open brackets", &|n| "[".repeat(n)),
             ("brackets and words", &|n| "[a ".repeat(n)),
             ("labels", &|n| "[b][a]".repeat(n)),
@@ -645,7 +665,7 @@ mod tests {
             }),
             ("backticks", &|n| "`".repeat(n)),
             ("runs of backticks", &|n| {
-                after_a_lost_fence((0..n).map(|n| "`".repeat(n % 300) + "a").collect())
+                after_a_lost_fence((0..n).map(|n| "`".repeat(n % 50) + "a").collect())
             }),
             ("<", &|n| "<".repeat(n)),
             ("open autolinks", &|n| "<http://a".repeat(n)),
@@ -665,16 +685,50 @@ mod tests {
             ("lists", &|n| "- ".repeat(n)),
             ("spaces", &|n| format!("- a\n{}b", " ".repeat(n))),
             ("addresses in the text", &|n| "www.a.".repeat(n)),
+            ("addresses and brackets", &|n| "www.a](".repeat(n)),
+            ("addresses and parentheses", &|n| "www.a)".repeat(n)),
+            ("open numbers", &|n| "&#".repeat(n)),
+            ("mentions", &|n| "@a.".repeat(n)),
+            ("keys", &|n| "OXI-4".repeat(n)),
+            ("a table that ends in spaces", &|n| {
+                format!("{}\n{}{}\n", "|a".repeat(n), "|-".repeat(n), " ".repeat(n))
+            }),
+            ("a deep list and empty lines", &|n| {
+                format!("{}a{}", "- ".repeat(n), "\n".repeat(n))
+            }),
+            ("files", &|n| "::file[".repeat(n)),
+            ("attributes of files", &|n| {
+                format!("::file[a]{{{}}}", "view=card ".repeat(n))
+            }),
+            ("groups", &|n| ":::a{\n".repeat(n)),
         ];
         for (name, make) in shapes {
-            let work = |n| {
-                let text = make(n) + "\n\n[a]: /b";
-                assert!(seen(&text).len() <= text.len() + 1, "{name}");
-                (steps(|| drop(seen(&text))), text.len())
+            let check = |name: &str, n: usize, make: &dyn Fn(usize) -> String| {
+                let work = |n| {
+                    let text = make(n) + "\n\n[a]: /b";
+                    assert!(seen(&text).len() <= text.len() + 1, "{name}");
+                    let renamed = [("oxi".to_owned(), "new".to_owned())];
+                    let pages = HashMap::from([("ab2cd3ef".to_owned(), "new".to_owned())]);
+                    let steps = steps(|| {
+                        drop(seen(&text));
+                        drop(refs(&text));
+                        drop(rewrite_mentions(&text, &renamed));
+                        drop(rekey_references(&text, &renamed));
+                        drop(relink_pages(&(text.clone() + "/p/"), &pages));
+                    });
+                    (steps, text.len())
+                };
+                let ((few, _), (many, length)) = (work(n), work(4 * n));
+                assert!(many <= few * 9 / 2 + 1000, "{name}: {few}, then {many}");
+                assert!(many <= length * 300, "{name}: {many} for {length}");
             };
-            let ((few, _), (many, length)) = (work(1500), work(6000));
-            assert!(many <= few * 9 / 2 + 1000, "{name}: {few}, then {many}");
-            assert!(many <= length * 70, "{name}: {many} for {length}");
+            check(name, 1500, make);
+            for c in ['é', '—', '😀'] {
+                for shift in 0..=8 {
+                    let make = |n| widened(&make(n), c, shift);
+                    check(&format!("{name}, {c} after {shift}"), 100, &make);
+                }
+            }
         }
     }
 }
