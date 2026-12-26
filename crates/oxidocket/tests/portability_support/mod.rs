@@ -366,8 +366,7 @@ pub async fn files_of_texts(app: &TestApp) -> Vec<String> {
         "SELECT t.kind || ' ' || t.owner_table || ' ' || t.owner_id || ' ' || t.attachment_id
            FROM (SELECT 'uses' AS kind, owner_table, owner_id, attachment_id FROM attachment_refs
                  UNION ALL
-                 SELECT 'names', owner_table, owner_id, attachment_id FROM attachment_mentions) t
-           JOIN attachments a ON a.id = t.attachment_id ORDER BY 1",
+                 SELECT 'names', owner_table, owner_id, attachment_id FROM attachment_mentions) t ORDER BY 1",
     )
     .fetch_all(app.db())
     .await
