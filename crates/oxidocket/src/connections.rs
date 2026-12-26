@@ -19,8 +19,9 @@
 //!   too much of these ([`Limits::changed`]). Then it has to [`HURRY`].
 //! * **Long answers** keep their [`Room`] until they are sent. One that comes
 //!   without a room gets one here, or 503.
-//! * **Streams of events** ([`Limits::events`]) and **archives** that are sent to
-//!   the server ([`Limits::uploads`]) have limits of their own.
+//! * **Streams of events** ([`Limits::events`]), **archives** that are sent to
+//!   the server ([`Limits::uploads`]), and **files** ([`Limits::files`]) have limits of
+//!   their own.
 //! * **People who are not signed on**, and whoever loads the files of the UI, get
 //!   any number of long answers, as each is only one part. Compressing one
 //!   takes more, so only some are compressed at a time ([`Limits::encoders`]).
@@ -65,7 +66,8 @@ use uuid::Uuid;
 
 use crate::{
     answers::{self, Room, Rooms, Share, Taken},
-    api::portability,
+    api::{attachments, portability},
+    attachments::store::MAX_PARALLEL,
     bodies::{self, SMALL},
     error::{ApiError, ApiResult},
     search::READ_ONLY_POSTS,
@@ -84,7 +86,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const HURRY: Duration = Duration::from_secs(2);
 
 /// Why an archive is refused.
-const UPLOADS: &str = "The server is receiving as many files as it can now. Wait until your other uploads are done, or a minute, then upload the file again.";
+const UPLOADS: &str = "The server is receiving as many archives as it can now, and only one at a time from each person. Upload the archive again when your other upload is done, or in a few minutes.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -102,6 +104,12 @@ pub struct Limits {
     /// Archives that are sent to the server, by all people and by one. Each has a
     /// connection to the database while it arrives.
     pub uploads: (u32, u32),
+    /// Files that are sent to the server, by all people and by one. (All pods
+    /// together let one person send [`MAX_PARALLEL`].)
+    pub files: (u32, u32),
+    /// Requests for the content of a file: a few pages with many pictures at once.
+    /// What is in memory of it has its place in [`Rooms::chunk`].
+    pub downloads: (u32, u32),
     /// Streams of events of all people and of one.
     pub events: (u32, u32),
     /// Long answers to people who are not signed on that are compressed at a
@@ -117,7 +125,7 @@ impl Limits {
         let all = (connections - connections / 4).max(1);
         Self {
             changes: (all, all.div_ceil(4)),
-            uploads: ((connections / 5).clamp(1, 4), 2),
+            uploads: ((connections / 5).clamp(1, 2), 1),
             ..Self::default()
         }
     }
@@ -131,7 +139,9 @@ impl Default for Limits {
             arriving: 64,
             changes: (15, 4),
             changed: (128 << 20, 10 << 20),
-            uploads: (4, 2),
+            uploads: (2, 1),
+            files: (64, MAX_PARALLEL),
+            downloads: (4096, 256),
             events: (4096, 32),
             encoders: 128,
             stalled: STALLED,
@@ -146,10 +156,33 @@ struct Gates {
     changes: Share,
     changed: Rooms,
     uploads: Share,
+    files: Share,
+    downloads: Share,
     events: Share,
     encoders: Share,
     rooms: Rooms,
     stalled: Duration,
+}
+
+/// What takes its time to arrive, and is passed on meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upload {
+    /// To import. It has a connection to the database all the time.
+    Archive,
+    /// For a project.
+    File,
+}
+
+impl Upload {
+    pub fn of(method: &Method, path: &str) -> Option<Self> {
+        if portability::is_upload(method, path) {
+            Some(Self::Archive)
+        } else if attachments::is_upload(method, path) {
+            Some(Self::File)
+        } else {
+            None
+        }
+    }
 }
 
 /// A request with a connection, in its extensions.
@@ -160,7 +193,8 @@ struct Inner {
     gates: Arc<Gates>,
     /// Takes a slot for a change when its sender is known.
     changes: bool,
-    upload: bool,
+    upload: Option<Upload>,
+    download: bool,
     held: Mutex<Held>,
 }
 
@@ -248,17 +282,28 @@ pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
         return Ok(());
     }
     let Inner { gates, upload, .. } = &*ticket.0;
-    let place = if *upload {
-        // It has a connection to the database while it arrives.
-        let place = gates.uploads.take(person, 1, Duration::ZERO).await;
-        place.ok_or(ApiError::OverloadedWith(UPLOADS))?
-    } else {
-        let arriving = gates.arriving.take(person, 1, Duration::ZERO).await;
-        let arriving = arriving.ok_or(ApiError::Overloaded)?;
-        bodies::arrive(request).await?;
-        drop(arriving);
-        let place = gates.request(person).await;
-        place.ok_or(ApiError::Overloaded)?
+    let place = match upload {
+        None if ticket.0.download => {
+            let place = gates.downloads.take(person, 1, Duration::ZERO).await;
+            place.ok_or(ApiError::Overloaded)?
+        }
+        Some(Upload::Archive) => {
+            let place = gates.uploads.take(person, 1, Duration::ZERO).await;
+            place.ok_or(ApiError::OverloadedWith(UPLOADS))?
+        }
+        // (429, as if other pods had the others: clients wait and try again.)
+        Some(Upload::File) => {
+            let place = gates.files.take(person, 1, Duration::ZERO).await;
+            place.ok_or(ApiError::RateLimited)?
+        }
+        None => {
+            let arriving = gates.arriving.take(person, 1, Duration::ZERO).await;
+            let arriving = arriving.ok_or(ApiError::Overloaded)?;
+            bodies::arrive(request).await?;
+            drop(arriving);
+            let place = gates.request(person).await;
+            place.ok_or(ApiError::Overloaded)?
+        }
     };
     {
         let mut held = ticket.held();
@@ -288,6 +333,10 @@ struct Keep {
     _encoder: Option<Taken>,
     /// It keeps others from changing something.
     hurry: bool,
+    /// Where the chunks of a file have their place.
+    file: Option<Rooms>,
+    /// It was short before it was compressed.
+    short: bool,
 }
 
 impl Keep {
@@ -295,6 +344,20 @@ impl Keep {
     fn is_needed(&self) -> bool {
         self.room.as_ref().is_some_and(Room::is_needed) || self.places.iter().any(Taken::is_needed)
     }
+
+    /// The same, of a file whose last chunk is not sent yet.
+    fn chunk_is_needed(&self) -> bool {
+        self.file.as_ref().is_some_and(Rooms::files_wait)
+    }
+}
+
+/// A file is sent, in chunks from [`Rooms::chunk`]; in the extensions of an answer.
+#[derive(Clone)]
+struct SendsFile(Rooms);
+
+/// Let [`answer`] know that this is a file.
+pub fn sends_file(res: &mut Response, rooms: Rooms) {
+    res.extensions_mut().insert(SendsFile(rooms));
 }
 
 /// How long an answer is before it is compressed, in its extensions.
@@ -328,19 +391,19 @@ async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -
     let path = req.uri().path();
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
         || (req.method() == Method::POST && READ_ONLY_POSTS.contains(&path));
-    let upload = portability::is_upload(req.method(), path);
+    let upload = Upload::of(req.method(), path);
     let ticket = Ticket(Arc::new(Inner {
         gates: gates.clone(),
-        // (An archive can take minutes to arrive.)
-        changes: !safe && !upload && path != crate::mcp::PATH,
+        // (These can take minutes to arrive.)
+        changes: !safe && upload.is_none() && path != crate::mcp::PATH,
         upload,
+        download: attachments::is_download(path),
         held: Mutex::default(),
     }));
     req.extensions_mut().insert(ticket.clone());
     let mut res = next.run(req).await;
     let room = answers::room_of(&mut res);
-    let sent = res.body().size_hint().exact();
-    if sent == Some(0) {
+    if res.body().size_hint().exact() == Some(0) {
         return res;
     }
     let held = std::mem::take(&mut *ticket.held());
@@ -348,8 +411,15 @@ async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -
         Ok(keep) => keep,
         Err(e) => return e.into_response(),
     };
-    let (mut parts, body) = res.into_parts();
-    if let Some(sent) = sent {
+    let (mut parts, mut body) = res.into_parts();
+    if keep.short && body.size_hint().exact().is_none() {
+        // The compression has a buffer until its end is read.
+        match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(all) => body = all.into(),
+            Err(e) => return ApiError::Internal(e.into()).into_response(),
+        }
+    }
+    if let Some(sent) = body.size_hint().exact() {
         // The body does not tell its length after this.
         parts
             .headers
@@ -379,6 +449,8 @@ impl Gates {
                 patience: Duration::ZERO,
             }),
             uploads: share(limits.uploads),
+            files: share(limits.files),
+            downloads: share(limits.downloads),
             events: share(limits.events),
             encoders: share((limits.encoders, limits.encoders)),
             rooms,
@@ -405,6 +477,7 @@ impl Gates {
     ) -> ApiResult<Keep> {
         let built = res.extensions_mut().remove::<Built>();
         let built = built.map_or_else(|| res.body().size_hint().exact(), |b| b.0);
+        let file = res.extensions_mut().remove::<SendsFile>();
         let long = built.is_none_or(|n| n > SMALL as u64);
         let (mut places, mut hurry) = (Vec::new(), false);
         if let Some(person) = held.person {
@@ -440,6 +513,8 @@ impl Gates {
             room,
             _encoder: held.encoder,
             hurry,
+            file: file.map(|f| f.0),
+            short: !long,
         })
     }
 }
@@ -485,6 +560,8 @@ struct Sending {
     rest: Bytes,
     waiting: Arc<Waiting>,
     keep: Arc<Keep>,
+    /// When the body gave that.
+    since: Instant,
     /// When to look whether others need the room.
     look: Instant,
     every: Duration,
@@ -508,7 +585,9 @@ impl Sending {
 
     fn look(&mut self) -> io::Result<()> {
         self.look = Instant::now() + self.every;
-        if self.keep.is_needed() {
+        // (A large file may take long, if it gets on.)
+        let slow = self.since.elapsed() >= self.every;
+        if self.keep.is_needed() || slow && self.keep.chunk_is_needed() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
@@ -523,6 +602,7 @@ impl Sending {
                 Ok(bytes) => self.rest = bytes,
                 Err(e) => return Some(Err(e)),
             }
+            self.since = Instant::now();
         }
         let bytes = self.rest.split_to(self.rest.len().min(PART));
         self.waiting.bytes.fetch_add(bytes.len(), Ordering::AcqRel);
@@ -542,6 +622,7 @@ fn in_parts(body: BodyDataStream, keep: Keep, every: Duration) -> Body {
         rest: Bytes::new(),
         waiting: Arc::default(),
         keep: Arc::new(keep),
+        since: Instant::now(),
         look: Instant::now() + every,
         every,
     };
@@ -772,6 +853,63 @@ mod tests {
             let _first = parts.next().await.unwrap().unwrap();
             let next = tokio::time::timeout(soon * 10, parts.next()).await;
             assert_eq!(matches!(next, Ok(Some(Err(_)))), cut, "{places}");
+        }
+    }
+
+    /// The same for a chunk of a file: only if files wait, and not while the file
+    /// gets on, however long all of it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_gets_on_is_not_cut_off() {
+        let every = Duration::from_secs(60);
+        let size = u32::try_from(crate::chunks::CHUNK).unwrap();
+        for full in [false, true] {
+            let rooms = Rooms::default();
+            let mut kept = Vec::new();
+            for person in 0..if full { 4 } else { 1 } {
+                let read = async || Ok::<_, ()>(Bytes::from_static(&[0; 9]));
+                let person = Uuid::from_u128(person);
+                while let Ok(chunk) =
+                    tokio::time::timeout(every, rooms.chunk(person, size, read())).await
+                {
+                    kept.push(chunk);
+                }
+            }
+            assert_eq!(rooms.files_wait(), full);
+            let keep = Keep {
+                file: Some(rooms),
+                ..Keep::default()
+            };
+            let chunks = stream::repeat_with(|| Ok::<_, io::Error>(Bytes::from(vec![0; PART])));
+            let body = Body::from_stream(chunks).into_data_stream();
+            let mut parts = in_parts(body, keep, every).into_data_stream();
+            for n in 0..10 {
+                let part = parts.next().await.unwrap();
+                assert!(part.is_ok(), "{n}");
+                tokio::time::sleep(every / 2).await;
+            }
+            let _part = parts.next().await.unwrap().unwrap();
+            let next = tokio::time::timeout(every * 3, parts.next()).await;
+            assert_eq!(matches!(next, Ok(Some(Err(_)))), full);
+        }
+    }
+
+    /// A short answer that was compressed is whole before it is sent, so nothing is
+    /// left of the compression while nobody reads it.
+    #[tokio::test]
+    async fn a_short_answer_keeps_no_encoder() {
+        let gates = Arc::new(Gates::new(Rooms::default(), Limits::default()));
+        let app = Router::new()
+            .route("/short", get(async || "x".repeat(SMALL)))
+            .route("/long", get(async || "x".repeat(SMALL + 1)))
+            .layer(middleware::from_fn(measure))
+            .layer(tower_http::compression::CompressionLayer::new())
+            .layer(middleware::from_fn_with_state(gates, answer));
+        for (path, whole) in [("/short", true), ("/long", false)] {
+            let req = Request::get(path).header(header::ACCEPT_ENCODING, "gzip");
+            let req = req.body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(res.headers().contains_key(header::CONTENT_LENGTH), whole);
         }
     }
 }

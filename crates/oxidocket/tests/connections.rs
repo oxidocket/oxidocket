@@ -12,6 +12,7 @@ use std::{fmt::Write, net::SocketAddr, time::Duration};
 use common::{TestApp, TestUser};
 use oxidocket::{
     answers::{self, Rooms},
+    attachments::store::MAX_PARALLEL,
     auth::password,
     connections::{self, Limits},
     search::guard,
@@ -544,7 +545,7 @@ async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
     until("a refusal", async || {
         arriving.lock().await.push(import(0).await);
         let answer = whole().await;
-        answer.starts_with("HTTP/1.1 503") && answer.contains("upload the file again")
+        answer.starts_with("HTTP/1.1 503") && answer.contains("Upload the archive again")
     })
     .await;
     drop(arriving);
@@ -552,6 +553,113 @@ async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
         whole().await.starts_with("HTTP/1.1 422")
     })
     .await;
+}
+
+/// Bytes that no two places of a file share.
+fn picture(size: usize) -> Vec<u8> {
+    let mixed = (0..size as u64).map(|n| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8);
+    b"\x89PNG\r\n\x1a\n".iter().copied().chain(mixed).collect()
+}
+
+impl Server {
+    /// Upload a file to `OXI`, of which only `sent` bytes are here.
+    async fn upload(&self, by: &TestUser, file: &[u8], sent: usize) -> Asked {
+        let mut asked = Asked(TcpStream::connect(self.addr).await.unwrap());
+        let (name, value) = by.credential();
+        let head = format!(
+            "POST /api/v1/projects/OXI/attachments?name=x HTTP/1.1\r\nhost: localhost\r\n\
+             connection: close\r\ncontent-length: {}\r\n{name}: {value}\r\n\r\n",
+            file.len()
+        );
+        asked.0.write_all(head.as_bytes()).await.unwrap();
+        asked.0.write_all(&file[..sent]).await.unwrap();
+        asked
+    }
+}
+
+/// Files that arrive slowly keep nobody from saving, and other people none from
+/// uploading. (One change at a time is let through here.)
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn saving_goes_on_beside_uploads(pool: PgPool) {
+    let limits = Limits {
+        changes: (1, 1),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let bob = server.app.admin("bob").await;
+    let path = server.page(&ada).await;
+    // More than one part of a body that is counted, so it has to be passed on.
+    let file = picture(3 << 20);
+    let mut arriving = Vec::new();
+    for _ in 0..MAX_PARALLEL {
+        arriving.push(server.upload(&ada, &file, 2 << 20).await);
+    }
+    until("all arrive", async || {
+        let running: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM attachments WHERE state = 'uploading'")
+                .fetch_one(server.app.db())
+                .await
+                .unwrap();
+        running == i64::from(MAX_PARALLEL)
+    })
+    .await;
+    for version in 1..4 {
+        let change = json!({ "version": version, "body": format!("saved {version}") });
+        let patch = format!("PATCH {path}");
+        assert_eq!(server.status(Some(&ada), &patch, Some(&change)).await, 200);
+    }
+    // (All of it is sent, or the answer could be lost.)
+    let mut more = server.upload(&ada, &file, file.len()).await;
+    assert_eq!(more.status().await, 429);
+    let join = json!({ "user_id": bob.id, "role": "member" });
+    let members = "POST /api/v1/projects/OXI/members";
+    assert_eq!(server.status(Some(&ada), members, Some(&join)).await, 201);
+    let mut other = server.upload(&bob, &file, file.len()).await;
+    assert_eq!(other.status().await, 201);
+    for mut upload in arriving {
+        upload.0.write_all(&file[2 << 20..]).await.unwrap();
+        assert_eq!(upload.status().await, 201);
+    }
+}
+
+/// Three tabs with a page of 30 large pictures, all asked for at once by someone who
+/// takes them slowly: they take turns, and all come whole.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_of_pictures_comes_whole(pool: PgPool) {
+    let server = Server::new(pool, Limits::default(), rooms());
+    let ada = server.app.user("ada").await;
+    server.page(&ada).await;
+    // (Larger ones would only take the time of this test.)
+    let file = picture(500_000);
+    let (answer, _) = server.upload(&ada, &file, file.len()).await.rest().await;
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 201"), "{answer}");
+    let made: Value = serde_json::from_str(body).unwrap();
+    let get = format!("GET {}", made["content_url"].as_str().unwrap());
+    let mut tabs = Vec::new();
+    for _ in 0..90 {
+        let mut asked = Asked(TcpStream::connect(server.addr).await.unwrap());
+        let (name, value) = ada.credential();
+        let head = format!(
+            "{get} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{name}: {value}\r\n\r\n"
+        );
+        asked.0.write_all(head.as_bytes()).await.unwrap();
+        tabs.push(asked);
+    }
+    // Longer than anyone would wait for a room.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.status(Some(&ada), "GET /api/v1/me", None).await, 200);
+    let mut reading = tokio::task::JoinSet::new();
+    for mut picture in tabs {
+        reading.spawn(async move { picture.rest().await });
+    }
+    while let Some(read) = reading.join_next().await {
+        let (answer, ended) = read.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200") && ended);
+        assert!(answer.ends_with(&file), "whole");
+    }
 }
 
 /// Streams of events stay for hours: they have places of their own.

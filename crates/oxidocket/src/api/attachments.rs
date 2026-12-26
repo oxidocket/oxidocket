@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -33,7 +33,9 @@ use crate::{
     },
     audit,
     auth::{AuthUser, authz::ProjectRole},
+    bodies,
     chunks::Chunker,
+    connections,
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     work::access::{self, ProjectKind},
@@ -309,8 +311,8 @@ async fn attachment_content(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let key = &state.config.secret_key;
-    let file = store::readable(&state.db, key, user.viewer(), id).await?;
+    let key = state.config.secret_key.clone();
+    let file = store::readable(&state.db, &key, user.viewer(), id).await?;
     let etag = format!("\"{}\"", file.sha256);
     let size = file.size_bytes.unsigned_abs();
     let part = if conditional::not_modified(&headers, &etag) {
@@ -368,12 +370,10 @@ async fn attachment_content(
         h.insert(header::CONTENT_RANGE, value(&sent)?);
     }
     if method == Method::GET {
-        *res.body_mut() = Body::from_stream(store::stream(
-            state.db.clone(),
-            key.clone(),
-            file.content_id,
-            range,
-        ));
+        let rooms = state.answers.clone();
+        let chunks = store::stream(state.db, key, &file, range, rooms.clone(), user.id);
+        *res.body_mut() = Body::from_stream(chunks);
+        connections::sends_file(&mut res, rooms);
     }
     Ok(res)
 }
@@ -452,6 +452,13 @@ async fn delete_attachment(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether this is the content of a file.
+pub fn is_download(path: &str) -> bool {
+    path.strip_prefix("/api/v1/attachments/")
+        .and_then(|p| p.strip_suffix("/content"))
+        .is_some_and(|id| !id.contains('/'))
+}
+
 /// Uploads get the long upload timeout.
 pub fn is_upload(method: &Method, path: &str) -> bool {
     method == Method::POST
@@ -462,8 +469,13 @@ pub fn is_upload(method: &Method, path: &str) -> bool {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+    // A file is passed on as it arrives; its handler has the limit for its size.
+    let uploads = OpenApiRouter::new()
         .routes(routes!(upload_attachment))
+        .layer(DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn(bodies::streamed));
+    OpenApiRouter::new()
+        .merge(uploads)
         .routes(routes!(attachment_usage))
         .routes(routes!(unused_attachments))
         .routes(routes!(get_attachment, delete_attachment))

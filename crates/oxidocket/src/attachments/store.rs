@@ -4,11 +4,11 @@
 //! content as sealed chunks, which copies in other projects share
 //! ([`super::moves`]). The only module that knows where the bytes are.
 
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, pin::pin, time::Duration};
 
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt, stream::try_unfold};
 use serde::Serialize;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
@@ -16,8 +16,9 @@ use uuid::Uuid;
 
 use super::{live_ref, media, name::NAME};
 use crate::{
+    answers::Rooms,
     auth::Viewer,
-    chunks::ChunkTable,
+    chunks::{CHUNK, ChunkTable},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef},
@@ -28,7 +29,7 @@ pub(crate) const CHUNKS: ChunkTable = ChunkTable {
     owner: "content_id",
 };
 /// Uploads one person can have in progress, on all pods together.
-pub const MAX_PARALLEL: i64 = 4;
+pub const MAX_PARALLEL: u32 = 4;
 /// How long a file is kept after the last reference to it is gone.
 const KEEP_UNUSED: Duration = Duration::from_hours(30 * 24);
 
@@ -139,14 +140,33 @@ pub async fn readable(
     })
 }
 
-/// The bytes `range` of a content, one chunk at a time.
+/// The bytes `range` of `file` for `person`, one chunk at a time, each when there is
+/// a place in `rooms` for it.
 pub fn stream(
     db: PgPool,
     key: SecretKey,
-    content_id: Uuid,
+    file: &Attachment,
     range: Range<u64>,
-) -> impl Stream<Item = sqlx::Result<Bytes>> {
-    CHUNKS.stream(db, key, content_id, range)
+    rooms: Rooms,
+    person: Uuid,
+) -> impl Stream<Item = sqlx::Result<Bytes>> + use<> {
+    let whole = CHUNK as u64;
+    let content_id = file.content_id;
+    let size = u32::try_from(file.size_bytes.unsigned_abs().min(whole)).unwrap_or(u32::MAX);
+    try_unfold(range, move |rest| {
+        let (db, key, rooms) = (db.clone(), key.clone(), rooms.clone());
+        async move {
+            if rest.is_empty() {
+                return Ok(None);
+            }
+            let end = rest.end.min((rest.start / whole + 1) * whole);
+            let mut chunk = pin!(CHUNKS.stream(db, key, content_id, rest.start..end));
+            let read = async { chunk.try_next().await.map(Option::unwrap_or_default) };
+            let bytes = rooms.chunk(person, size, read).await?;
+            // (None is missing but by a mistake; the length says so to the client.)
+            Ok((!bytes.is_empty()).then_some((bytes, end..rest.end)))
+        }
+    })
 }
 
 /// The files of a project and the bytes they take, uploads in progress
@@ -236,7 +256,7 @@ pub async fn begin(
     .bind(user)
     .fetch_one(&mut *tx)
     .await?;
-    if running >= MAX_PARALLEL {
+    if running >= i64::from(MAX_PARALLEL) {
         return Err(ApiError::RateLimited);
     }
     sqlx::query(

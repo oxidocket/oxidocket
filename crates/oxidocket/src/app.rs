@@ -22,7 +22,9 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{api, bodies, coord::jobs::JobRegistry, error::ApiError, state::AppState};
+use crate::{
+    api, bodies, connections::Upload, coord::jobs::JobRegistry, error::ApiError, state::AppState,
+};
 
 /// Bytes of a request, on routes without a limit of their own: the longest
 /// description of an issue, every character escaped as a pair of `\uXXXX`, fits.
@@ -150,12 +152,10 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
 /// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15
 /// minutes), and an archive that says it is large (`size`) gets more.
 fn time_limit(method: &axum::http::Method, path: &str, size: u64) -> Duration {
-    if api::portability::is_upload(method, path) {
-        crate::portability::archive_timeout(size)
-    } else if api::attachments::is_upload(method, path) {
-        crate::portability::upload_timeout()
-    } else {
-        Duration::from_secs(60)
+    match Upload::of(method, path) {
+        Some(Upload::Archive) => crate::portability::archive_timeout(size),
+        Some(Upload::File) => crate::portability::upload_timeout(),
+        None => Duration::from_secs(60),
     }
 }
 

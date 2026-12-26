@@ -11,6 +11,8 @@
 //! * Nobody is locked out by those who fill the rooms: a list without one is
 //!   shorter ([`Rooms::list`]), and a short text needs none ([`Rooms::text`]).
 //!   A person can only have a part of all rooms.
+//! * A file is sent in chunks, and each takes its own part of a share for files
+//!   ([`Rooms::chunk`]), so many files at once take turns, and none is refused.
 //!
 //! A tool takes one room for all it does, before it starts. What it calls takes
 //! none: it would wait for itself.
@@ -23,6 +25,7 @@ use std::{
 
 use axum::{
     Json,
+    body::Bytes,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -33,6 +36,7 @@ use crate::{
     api::pagination::MAX_TEXTS,
     auth::AuthUser,
     bodies::SMALL,
+    chunks::CHUNK,
     error::{ApiError, ApiResult},
 };
 
@@ -46,6 +50,10 @@ const ENCODER: u64 = 300 * 1024;
 /// The longest list without a room: [`SMALL`] bytes of texts at the worst escape,
 /// so only one whose first text is long on its own can have more.
 const MAX_WITHOUT: usize = 6 * SMALL;
+/// Bytes of the chunks of files that are sent, of all people and of one.
+const FILES: (u32, u32) = (48 << 20, 16 << 20);
+/// While a chunk is read it is there twice: sealed and open.
+const COPIES: u32 = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -103,6 +111,12 @@ impl Taken {
     fn left(&self) -> usize {
         self.all.semaphore().available_permits()
     }
+
+    /// Give back all but `needed`.
+    fn shrink(&mut self, needed: usize) {
+        let spare = self.own.num_permits().saturating_sub(needed);
+        drop((self.own.split(spare), self.all.split(spare)));
+    }
 }
 
 impl Share {
@@ -128,13 +142,16 @@ impl Share {
 
     /// `None` if there is not so much free in time.
     pub async fn take(&self, person: Uuid, amount: u32, patience: Duration) -> Option<Taken> {
+        let turn = self.turn(person, amount);
+        tokio::time::timeout(patience, turn).await.ok()?
+    }
+
+    /// The same, however long it takes. (`None` never comes: nothing is closed.)
+    async fn turn(&self, person: Uuid, amount: u32) -> Option<Taken> {
         // The person's own first: who waits for that keeps nobody else waiting.
-        let both = async {
-            let own = self.of(person).acquire_many_owned(amount).await.ok()?;
-            let all = self.all.clone().acquire_many_owned(amount).await.ok()?;
-            Some(Taken { own, all })
-        };
-        tokio::time::timeout(patience, both).await.ok()?
+        let own = self.of(person).acquire_many_owned(amount).await.ok()?;
+        let all = self.all.clone().acquire_many_owned(amount).await.ok()?;
+        Some(Taken { own, all })
     }
 }
 
@@ -145,6 +162,19 @@ pub struct Rooms {
     share: Share,
     /// Lists without a room, which are short but not always very short.
     lists: Share,
+    files: Share,
+}
+
+/// Part of a file on its way to a client, with its part of the share for files.
+struct Chunk {
+    bytes: Bytes,
+    _taken: Taken,
+}
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl Default for Rooms {
@@ -173,7 +203,32 @@ impl Rooms {
             limits,
             share: Share::new(limits.total, limits.each),
             lists: Share::new(32, 4),
+            files: Share::new(FILES.0, FILES.1),
         }
+    }
+
+    /// Read a chunk of a file of at most `size` bytes when it is its turn. What it
+    /// takes is given back when the last byte of it is sent.
+    pub async fn chunk<E>(
+        &self,
+        person: Uuid,
+        size: u32,
+        read: impl Future<Output = Result<Bytes, E>>,
+    ) -> Result<Bytes, E> {
+        let Some(mut taken) = self.files.turn(person, size * COPIES).await else {
+            return read.await;
+        };
+        let bytes = read.await?;
+        taken.shrink(size as usize);
+        Ok(Bytes::from_owner(Chunk {
+            bytes,
+            _taken: taken,
+        }))
+    }
+
+    /// Whether files wait for others, or soon would.
+    pub fn files_wait(&self) -> bool {
+        self.files.all.available_permits() < COPIES as usize * CHUNK
     }
 
     async fn take(&self, person: Uuid, bytes: u32, patience: Duration) -> ApiResult<Room> {
@@ -277,10 +332,8 @@ impl Room {
         if bytes <= SMALL as u64 {
             self.taken = None;
         }
-        if let Some(Taken { own, all }) = &mut self.taken {
-            let needed = usize::try_from(bytes + ENCODER).unwrap_or(usize::MAX);
-            let spare = own.num_permits().saturating_sub(needed);
-            drop((own.split(spare), all.split(spare)));
+        if let Some(taken) = &mut self.taken {
+            taken.shrink(usize::try_from(bytes + ENCODER).unwrap_or(usize::MAX));
         }
     }
 
@@ -327,6 +380,43 @@ mod tests {
         drop(first);
         assert!(waiting.await.unwrap().is_ok());
         assert_eq!(free(&rooms), ROOM as usize);
+    }
+
+    /// Files take turns, one person's among themselves, and a chunk keeps its part
+    /// until the last piece of it is gone.
+    #[tokio::test]
+    async fn chunks_of_files_take_turns() {
+        let rooms = Rooms::default();
+        let size = u32::try_from(CHUNK).unwrap();
+        let read = async |person: Uuid| {
+            let bytes = async { Ok::<_, ()>(Bytes::from(vec![0; CHUNK])) };
+            let chunk = rooms.chunk(person, size, bytes);
+            let chunk = tokio::time::timeout(LIMITS.patience, chunk).await;
+            chunk.ok().map(Result::unwrap)
+        };
+        let (mut kept, ada) = (Vec::new(), Uuid::now_v7());
+        // (The last one needs its two copies too.)
+        for n in 0..15 {
+            kept.push(read(ada).await.unwrap_or_else(|| panic!("{n}")));
+        }
+        assert!(read(ada).await.is_none());
+        assert!(read(Uuid::now_v7()).await.is_some(), "others go on");
+        let mut last = kept.pop().unwrap();
+        let end = last.split_off(CHUNK - 1);
+        drop(last);
+        assert!(read(ada).await.is_none());
+        drop(end);
+        assert!(read(ada).await.is_some());
+        assert!(!rooms.files_wait());
+        for person in [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()] {
+            while let Some(chunk) = read(person).await {
+                kept.push(chunk);
+            }
+        }
+        assert!(rooms.files_wait());
+        drop(kept);
+        let free = rooms.files.all.available_permits();
+        assert_eq!(free, FILES.0 as usize);
     }
 
     #[tokio::test]
