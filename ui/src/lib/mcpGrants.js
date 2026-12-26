@@ -69,7 +69,7 @@ const REST = {
 
 // True with and without personal spaces: signed on as someone, all of theirs is open.
 const RESETS =
-  'It can reset the passwords of others. Whoever has the token can so sign on as them, and see all that is theirs, personal spaces included.';
+  'It can reset the passwords of others. Whoever has the token can then sign on as them and see everything of theirs, personal spaces included.';
 
 /** The grants of a listed key that open tools to agents. */
 export function toolGrants(grants) {
