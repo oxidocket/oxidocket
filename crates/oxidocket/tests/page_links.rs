@@ -199,7 +199,7 @@ async fn nothing_of_an_address_is_kept(pool: PgPool) {
     let root = b.admin("root").await;
     let import = upload(&b, &root, "/api/v1/projects/import", archive).await;
     apply_import(&b, &root, s(&import.json, "id"), json!({})).await;
-    assert_eq!(links(&b).await, expected[..2]);
+    assert_eq!(links(&b).await, expected, "an import finds the same");
     drop_instance(app.db(), b, &name).await;
 }
 
