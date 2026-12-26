@@ -5,6 +5,7 @@
   import IconButton from '../components/IconButton.svelte';
   import Icon from '../components/Icon.svelte';
   import Menu from '../components/Menu.svelte';
+  import { barKeys } from './barKeys.js';
   import { BUTTONS, INSERT, IN_TABLE, STYLES, kindItems, orderItems } from './toolbar.js';
 
   /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu.
@@ -24,35 +25,16 @@
   ]);
 
   /** @type {HTMLElement} */ let bar;
-  const stops = () => [...bar.querySelectorAll(':scope > button, :scope > .group > button')];
-  /** Only one button is in the tab order: the one used last. */
-  let stop = $state(0);
+  const { onkeydown, onfocusin, focus, refresh } = barKeys(() => bar, () => onleave());
+  export { focus };
   $effect(() => {
     narrow;
-    const all = stops();
-    all.forEach((b, i) => (b.tabIndex = i === Math.min(stop, all.length - 1) ? 0 : -1));
+    refresh();
   });
-
-  function onkeydown(e) {
-    const all = stops();
-    const i = all.indexOf(document.activeElement);
-    if (i < 0) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      return onleave();
-    }
-    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: all.length - 1 }[e.key];
-    if (to === undefined) return;
-    e.preventDefault();
-    all[(to + all.length) % all.length].focus();
-  }
-
-  export const focus = () => stops()[stop]?.focus();
 </script>
 
 <!-- svelte-ignore a11y_interactive_supports_focus (its buttons take the focus) -->
-<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-keyshortcuts="Alt+F10" aria-controls={controls} {onkeydown} onfocusin={(e) => (stop = Math.max(0, stops().indexOf(e.target)))}>
+<div bind:this={bar} class="toolbar" role="toolbar" aria-label="Formatting" aria-keyshortcuts="Alt+F10" aria-controls={controls} {onkeydown} {onfocusin}>
   <Menu items={styles} label="Text style: {STYLES.find((s) => s.id === format.style)?.label ?? 'Heading'}" placement="bottom-start" triggerClass="text-style">
     {#snippet trigger()}
       <span class="style-name" class:short={narrow}>{narrow ? (format.style === 'text' ? 'T' : format.style.toUpperCase()) : (STYLES.find((s) => s.id === format.style)?.label ?? 'Heading')}</span>
