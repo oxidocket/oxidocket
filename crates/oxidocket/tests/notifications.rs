@@ -788,48 +788,86 @@ async fn beyond_the_limit_mentions_are_one_entry_and_none_is_lost(pool: PgPool) 
     assert_eq!(entry["more_pages_count"], 3);
     assert_eq!(inbox(&app, &t.viewer).await[1]["more_pages_count"], 0);
 
-    // Another author has entries of their own.
-    mention_in_pages(&app, &t.admin, "MEN", 1).await;
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
-    assert_eq!(first().await["more_pages_count"], 0);
+    // Another author has entries of their own, and one that is shared.
+    let theirs = mention_in_pages(&app, &t.admin, "MEN", MAX_UNREAD + 2).await;
+    assert_eq!(unread(&app, &t.viewer).await, 2 * (MAX_UNREAD + 1));
+    let entry = first().await;
+    assert_eq!(entry["page"]["id"], theirs[single.len() + 1]);
+    assert_eq!(entry["more_pages_count"], 1);
+    let entry = async || {
+        let all = inbox(&app, &t.viewer).await;
+        all[single.len() + 1].clone()
+    };
+    assert_eq!(entry().await["more_pages_count"], 3);
+
+    // A page that the reader can no longer see is not named.
+    let hidden = page_path(&folded[1]);
+    call(&app, &t.admin, Method::DELETE, &hidden, Value::Null).await;
+    let left = entry().await;
+    assert_eq!(
+        ids(&left["more_pages"]),
+        [folded[2].clone(), folded[0].clone()]
+    );
+    assert_eq!(left["more_pages_count"], 2);
+    let restore = format!("{hidden}/restore");
+    call(&app, &t.admin, Method::POST, &restore, Value::Null).await;
+    let space = app.post("/api/v1/me/space").token(&t.admin);
+    let space = space.json(json!({})).send().await.json["id"].clone();
+    for (project, named) in [(space, 1), (json!("MEN"), 3)] {
+        let to = json!({ "project": project, "parent_id": null });
+        for page in [&folded[0], &folded[1]] {
+            let path = format!("{}/move", page_path(page));
+            call(&app, &t.admin, Method::POST, &path, to.clone()).await;
+        }
+        assert_eq!(ids(&entry().await["more_pages"]).len(), named);
+    }
 
     // The page that stands for the others goes: the next one does.
     let gone = page_path(&folded[3]);
     call(&app, &t.admin, Method::DELETE, &gone, Value::Null).await;
-    let entry = inbox(&app, &t.viewer).await[1].clone();
-    assert_eq!(entry["page"]["id"], folded[2]);
-    assert_eq!(ids(&entry["more_pages"]), others[1..]);
+    let seen = entry().await;
+    assert_eq!(seen["page"]["id"], folded[2]);
+    assert_eq!(ids(&seen["more_pages"]), others[1..]);
     let forever = format!("{gone}?permanent=true");
     call(&app, &t.admin, Method::DELETE, &forever, Value::Null).await;
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    assert_eq!(unread(&app, &t.viewer).await, 2 * (MAX_UNREAD + 1));
 
-    // Read together, but not what came after the reader looked.
+    // Read together, but not if something came after the reader looked.
     let late = mention_in_pages(&app, &t.member, "MEN", 1).await;
-    let read = json!({ "ids": [entry["id"]] });
-    call(&app, &t.viewer, Method::POST, "/notifications/read", read).await;
+    let read = async |entry: &Value| {
+        let read = json!({ "ids": [entry["id"]] });
+        call(&app, &t.viewer, Method::POST, "/notifications/read", read).await;
+    };
+    read(&seen).await;
+    assert_eq!(unread(&app, &t.viewer).await, 2 * (MAX_UNREAD + 1));
     let entry = first().await;
-    assert_eq!(
-        (&entry["page"]["id"], &entry["more_pages_count"]),
-        (&late[0], &json!(0))
-    );
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    assert_eq!(entry["page"]["id"], late[0]);
+    assert_eq!(entry["more_pages_count"], 3);
+    read(&entry).await;
+    assert_eq!(unread(&app, &t.viewer).await, 2 * MAX_UNREAD + 1);
+    // Then there is a new one.
+    mention_in_pages(&app, &t.member, "MEN", 1).await;
+    assert_eq!(first().await["more_pages_count"], 0);
     let read: Vec<Value> = inbox(&app, &t.viewer)
         .await
         .into_iter()
         .filter(|n| !n["read_at"].is_null())
         .collect();
     assert_eq!(read.len(), 1);
-    assert_eq!(read[0]["more_pages_count"], 2);
+    assert_eq!(read[0]["more_pages_count"], 3);
     let all = json!({ "all": true });
     call(&app, &t.viewer, Method::POST, "/notifications/read", all).await;
     assert_eq!(unread(&app, &t.viewer).await, 0);
-    let listed = inbox(&app, &t.viewer).await.len();
-    assert_eq!(listed, single.len() + 3);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+        .fetch_one(app.db())
+        .await
+        .expect("count");
+    assert_eq!(rows, 2 * (MAX_UNREAD + 1) + 1);
 }
 
-/// What someone cannot see does not count against what they can.
+/// Whatever someone can no longer see, the next mention arrives.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn hidden_mentions_do_not_use_up_the_limit(pool: PgPool) {
+async fn mentions_arrive_after_many_that_are_hidden(pool: PgPool) {
     use axum::http::Method;
     use oxidocket::notifications::MAX_UNREAD;
     let app = TestApp::new(pool);
@@ -846,9 +884,169 @@ async fn hidden_mentions_do_not_use_up_the_limit(pool: PgPool) {
     assert_eq!(unread(&app, &t.viewer).await, 0);
     let seen = mention_in_pages(&app, &t.member, "MEN", 2).await;
     let got = inbox(&app, &t.viewer).await;
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.len(), 1);
     assert_eq!(got[0]["page"]["id"], seen[1]);
-    assert_eq!(got[0]["more_pages_count"], 0);
+    assert_eq!(got[0]["more_pages"][0]["id"], seen[0]);
+    assert_eq!(got[0]["more_pages_count"], 1);
+}
+
+/// What one author can do to someone's inbox has an end: it is as large, and
+/// as fast, with thousands of mentions as with a few.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn thousands_of_mentions_take_no_more_room_than_a_few(pool: PgPool) {
+    use oxidocket::notifications::{self, Activity, MAX_PAGES, MAX_UNREAD};
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let pages: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "INSERT INTO pages (id, short_id, project_id, title, slug, body, rank, version)
+         SELECT gen_random_uuid(), 'a' || translate(lpad(n::text, 7, '0'), '01', 'xy'), $1, 't', 't' || n, '', n::text, 1
+           FROM generate_series(1, 2000) n RETURNING id",
+    )
+    .bind(t.id().parse::<uuid::Uuid>().expect("id"))
+    .fetch_all(app.db())
+    .await
+    .expect("pages");
+    let mut tx = app.db().begin().await.expect("tx");
+    for page in &pages {
+        let activity = Activity {
+            page_id: Some(*page),
+            actor_id: t.member.id,
+            mentioned: vec![t.viewer.id],
+            at: chrono::Utc::now(),
+            ..Activity::default()
+        };
+        notifications::queue(&mut tx, &activity)
+            .await
+            .expect("queue");
+    }
+    tx.commit().await.expect("commit");
+
+    // They are spread over time, so that somebody else's is next.
+    let due = |wait: &'static str| {
+        let sql = format!("SELECT count(*) FROM jobs WHERE run_at <= now() + interval '{wait}'");
+        let db = app.db().clone();
+        async move {
+            let jobs: sqlx::Result<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&db)
+                .await;
+            jobs.expect("count")
+        }
+    };
+    let all = i64::try_from(pages.len()).expect("count");
+    assert!(due("10 seconds").await < all / 2);
+    assert_eq!(due("1 minute").await, all);
+    let ticket = json!({ "summary": "t", "description": "@men_member" });
+    create_issue(&app, &t.admin, "MEN", ticket).await;
+    let share = usize::try_from(notifications::SHARE).expect("share");
+    let mut before = 0;
+    while unread(&app, &t.member).await == 0 {
+        assert!(jobs::run_once(&app.state, "test").await.expect("a job"));
+        before += 1;
+        assert!(before < 20 * share, "it waits for all of the others");
+    }
+
+    sqlx::query("UPDATE jobs SET run_at = now()")
+        .execute(app.db())
+        .await
+        .expect("now");
+    drain(&app).await;
+    let rows: (i64, i32, i64) = sqlx::query_as(
+        "SELECT count(*), max(cardinality(page_ids)), sum(events) FROM notifications WHERE user_id = $1",
+    )
+    .bind(t.viewer.id)
+    .fetch_one(app.db())
+    .await
+    .expect("rows");
+    assert_eq!(rows, (MAX_UNREAD + 1, MAX_PAGES, all));
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+    let first = async || inbox(&app, &t.viewer).await[0].clone();
+    let entry = first().await;
+    let named = |entry: &Value| entry["more_pages"].as_array().expect("pages").len();
+    assert_eq!(named(&entry), 19);
+    assert_eq!(entry["more_pages_count"], all - MAX_UNREAD - 1);
+
+    // None of the pages that it names is there any more. It says how many
+    // others there were, and nothing of those.
+    let hide = "UPDATE pages SET deleted_at = now(), trash_root_id = id
+                 WHERE id IN (SELECT unnest(page_ids) FROM notifications)";
+    sqlx::query(hide).execute(app.db()).await.expect("trash");
+    let entry = first().await;
+    assert_eq!((&entry["page"], named(&entry)), (&Value::Null, 0));
+    assert_eq!(
+        entry["more_pages_count"],
+        all - MAX_UNREAD - i64::from(MAX_PAGES)
+    );
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+    // Without the project, there is nothing to say.
+    let leave = format!("/projects/MEN/members/{}", t.viewer.id);
+    call(
+        &app,
+        &t.admin,
+        axum::http::Method::DELETE,
+        &leave,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(inbox(&app, &t.viewer).await, Vec::<Value>::new());
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+}
+
+/// Tickets have an entry each, and the badge does not count them all.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn the_badge_counts_up_to_a_limit(pool: PgPool) {
+    use oxidocket::notifications::MAX_COUNTED;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
+    let seed = async |n: i64, read: bool| {
+        sqlx::query(
+            "INSERT INTO notifications (id, user_id, issue_id, project_id, reasons, read_at)
+             SELECT gen_random_uuid(), $1, i.id, i.project_id, ARRAY['updated'],
+                    CASE WHEN $3 THEN now() END
+               FROM issues i, generate_series(1, $2)",
+        )
+        .bind(t.viewer.id)
+        .bind(n)
+        .bind(read)
+        .execute(app.db())
+        .await
+        .expect("seed");
+    };
+    seed(MAX_COUNTED - 1, false).await;
+    seed(10, true).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_COUNTED - 1);
+    seed(1_000, false).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_COUNTED);
+}
+
+/// The worst case is a missing badge, not a connection that stays busy.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_inbox_that_takes_too_long_is_given_up(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    write_page(&app, &t.member, "MEN", "@men_viewer").await;
+    drain(&app).await;
+    let slow = "CREATE OR REPLACE FUNCTION page_role_of(p_user uuid, p_project uuid) RETURNS text
+                LANGUAGE sql VOLATILE AS $$ SELECT 'viewer' FROM pg_sleep(20) $$";
+    sqlx::query(slow).execute(app.db()).await.expect("slow");
+    let started = std::time::Instant::now();
+    for path in ["/notifications", "/notifications/unread-count"] {
+        let path = format!("/api/v1{path}");
+        app.get(&path)
+            .token(&t.viewer)
+            .send()
+            .await
+            .assert_status(503);
+    }
+    assert!(started.elapsed().as_secs() < 15);
+    // A notice about a space arrives without a number.
+    let mut tx = app.db().begin().await.expect("tx");
+    let project = t.id().parse().expect("id");
+    let (events, admin) = (&app.state.events, Some(t.admin.id));
+    oxidocket::notifications::space_reassigned(&mut tx, events, t.viewer.id, admin, project)
+        .await
+        .expect("told");
+    tx.commit().await.expect("commit");
 }
 
 /// People who cannot be told take nobody's place, and everyone else is told,
