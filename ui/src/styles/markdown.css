@@ -112,6 +112,10 @@
 .markdown .md-grid th {
   padding-right: 28px;
 }
+/* With a filter, from five rows on (FILTER_FROM in tables/readerTable.js). */
+.markdown .md-grid:where(.md-filterable, :has(tbody > tr:nth-child(5))) th {
+  padding-right: 48px;
+}
 .markdown :is(th, td)[align='center'] {
   text-align: center;
 }
