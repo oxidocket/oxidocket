@@ -11,9 +11,11 @@ export const LIMITS = {
   pathBytes: 2 ** 25,
   /** Pixels of all images together. */
   pixels: 2 ** 26,
+  /** Its images share this. One alone has all it needs; of many, each is small on the page. */
+  share: 2 ** 25,
+  /** Pixels of images that are unpacked at the same time, unless it is only one. */
+  together: 2 ** 25,
 };
-/** The images of a page share this. One alone has all it needs; of many, each is small on the page. */
-const SHARE = 2 ** 25;
 /** No image gets smaller than this: 512 by 512, and 256 by 256 when there are many. */
 const SMALL = 2 ** 18;
 const SMALLEST = 2 ** 16;
@@ -22,7 +24,7 @@ const ENQUEUE = 4;
 const [GRAY_1BPP, RGB, RGBA] = [1, 2, 3];
 
 /** How many pixels an image may have when the page already has `used`. */
-export const roomFor = (used) => Math.max((SHARE - used) / 2, used < 1.5 * SHARE ? SMALL : SMALLEST);
+export const roomFor = (used, share = LIMITS.share) => Math.max((share - used) / 2, used < 1.5 * share ? SMALL : SMALLEST);
 
 /** An image with at most `most` pixels: each is the average of a square. */
 export function shrink(image, most) {
@@ -67,7 +69,7 @@ export function shrink(image, most) {
  * the same time have no more than `together` pixels, or there is only one, and
  * that has no more than `most`.
  */
-export function createTurns(together = 2 ** 25, most = 2 ** 27) {
+export function createTurns(together, most = 2 ** 27) {
   const waiting = [];
   /** @type {Map<string, number>} */
   const busy = new Map();
@@ -113,7 +115,7 @@ const bytesOf = (args) => {
  * `{ lacks: pageIndex }`.
  */
 export function limitPages(port, limits = LIMITS) {
-  const turns = createTurns();
+  const turns = createTurns(limits.together);
   globalThis.imageTurn = turns.take;
   /** What each page has cost since it was asked for, by the names PDF.js has for it. */
   const pages = new Map();
@@ -159,7 +161,7 @@ export function limitPages(port, limits = LIMITS) {
       turns.done(data[0]);
       const page = action === 'obj' ? (pages.get(data[1]) ?? latest) : latest;
       if (!data.at(-1)) return send(message);
-      const image = shrink(data.at(-1), roomFor(page.pixels));
+      const image = shrink(data.at(-1), roomFor(page.pixels, limits.share));
       // Without an image of several pages, the others would lack it and not know.
       // PDF.js has few of them: ten, or 50 MB. A font can have any number.
       const needed = action === 'commonobj' && !data[0].includes('_type3_');

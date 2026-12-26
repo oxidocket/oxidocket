@@ -118,6 +118,7 @@ it('leaves out what crosses the page too often, and all that such a frame should
   expect(strokes).toHaveLength(0);
   context.fill(line(1.3e6));
   context.stroke(line(1.5e6));
+  context.stroke(line(3e7));
   expect(strokes).toHaveLength(2);
   begin(2);
   context.clip(line(1.5e6));

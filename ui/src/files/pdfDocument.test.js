@@ -170,6 +170,16 @@ describe('what a document may do', () => {
     expect((await lay()).whole).toBe(true);
   });
 
+  it('forgets the text of other pages before a long document fills the memory', async () => {
+    await open();
+    pdfjs.text = [[{ str: 'x'.repeat(200_000) }]];
+    const first = opened.textOf(0);
+    for (let i = 0; i < 100; i++) await opened.textOf(i);
+    expect(opened.textOf(0)).toBe(first);
+    await opened.textOf(100);
+    expect(opened.textOf(0)).not.toBe(first);
+  });
+
   it('lays the text in portions, so that the browser gets its turn', async () => {
     pdfjs.text = [Array.from({ length: 1000 }, () => ({ str: 'x'.repeat(50) }))];
     await open();

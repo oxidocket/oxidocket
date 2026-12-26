@@ -36,11 +36,11 @@ function pdf(contents, [width, height, each = contents.length] = [2, 2]) {
 describe('with the real PDF.js', () => {
   let task;
   afterEach(() => task?.destroy());
-  async function open(contents, limits, image) {
+  async function open(contents, limits, image, options) {
     const [page, reader] = connection();
     limitPages(reader, { ...LIMITS, ...limits });
     WorkerMessageHandler.initializeFromPort(reader);
-    task = getDocument({ data: pdf(contents, image), worker: PDFWorker.create({ port: page, verbosity: VerbosityLevel.ERRORS }), verbosity: VerbosityLevel.ERRORS, useWasm: false });
+    task = getDocument({ data: pdf(contents, image), worker: PDFWorker.create({ port: page, verbosity: VerbosityLevel.ERRORS }), verbosity: VerbosityLevel.ERRORS, useWasm: false, ...options });
     const doc = await task.promise;
     const signs = (sign) => () => reader.sent.filter((m) => sign in m).map((m) => m[sign]);
     return { doc, lacks: signs('lacks'), sent: () => reader.sent };
@@ -48,7 +48,7 @@ describe('with the real PDF.js', () => {
   const LINE = (n) => Array.from({ length: n }, (_, i) => `${i} 0 m 9 9 l S`).join('\n');
 
   it('counts the orders of each page for itself, also of two at a time', async () => {
-    const { doc, lacks } = await open([LINE(1500), LINE(1500), LINE(2500)], { orders: 2000 });
+    const { doc, lacks, sent } = await open([LINE(1500), LINE(1500), LINE(2500)], { orders: 2000 });
     const [first, second] = await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getOperatorList()));
     expect([first, second].map((list) => list.fnArray.length > 1400)).toEqual([true, true]);
     expect(lacks()).toEqual([]);
@@ -57,6 +57,8 @@ describe('with the real PDF.js', () => {
     expect(third.lastChunk).toBe(true);
     expect(third.fnArray.length).toBeLessThanOrEqual(2000);
     expect(lacks()).toEqual([2]);
+    // Once: PDF.js would take what follows for another page.
+    expect(sent().filter((m) => m.chunk?.lastChunk)).toHaveLength(3);
   });
 
   it('counts the points of a path, of which one order can have any number', async () => {
@@ -97,6 +99,24 @@ describe('with the real PDF.js', () => {
     expect(image.data[3]).toBeNull();
   });
 
+  it('gives the turn to the next when an image is on its way', async () => {
+    const { doc, sent } = await open(Array(3).fill('10 0 0 10 0 0 cm /I Do'), { together: 1 }, [20, 20, 1], { maxImageSize: 500 });
+    await Promise.all([1, 2, 3].map(async (n) => (await doc.getPage(n)).getOperatorList()));
+    const images = () => sent().filter((m) => m.action === 'obj');
+    await expect.poll(() => images().length).toBe(3);
+    expect(images().every((m) => m.data[3].width === 20)).toBe(true);
+    // The size of a mask counts too, and PDF.js does not look at that.
+    const dict = (w, more) => ({ get: (...names) => ({ W: w, H: w, ...more })[names[0]] });
+    expect(await globalThis.imageTurn('x', dict(1, { SMask: { dict: dict(30) } }))).toBe(false);
+  });
+
+  it('makes an image smaller before it goes out', async () => {
+    const { doc, sent } = await open(['10 0 0 10 0 0 cm /I Do'], { share: 0 }, [300, 300]);
+    await (await doc.getPage(1)).getOperatorList();
+    const [image] = sent().filter((m) => m.action === 'obj').map((m) => m.data[3]);
+    expect([image.width, image.height, image.data.length]).toEqual([150, 150, 150 * 150 * 3]);
+  });
+
   it('knows an image when it sees one', async () => {
     const { doc, sent } = await open(['10 0 0 10 0 0 cm /I Do'], {}, [20, 20]);
     await (await doc.getPage(1)).getOperatorList();
@@ -107,6 +127,8 @@ describe('with the real PDF.js', () => {
 
 describe('images', () => {
   it('get what is left, the first the most', () => {
+    // As docs/ARCHITECTURE.md says.
+    expect(LIMITS).toMatchObject({ orders: 1_000_000, pathBytes: 32 * 2 ** 20, pixels: 64 * 2 ** 20 });
     let used = 0;
     const sizes = Array.from({ length: 40 }, () => {
       const size = Math.min(roomFor(used), 16e6);
