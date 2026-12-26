@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{issues::Issue, projects::Viewer};
 use crate::{
+    api::pagination::Read,
     crypto::SecretKey,
     error::ApiResult,
     pi::{self, Owner},
@@ -219,10 +220,11 @@ struct Row {
     new_value: Option<Value>,
     body: Option<String>,
     updated_at: Option<DateTime<Utc>>,
+    found: i64,
 }
 
-/// Activity in time order, after the `(at, id)` cursor, at most `limit + 1`
-/// rows. Link changes to issues `viewer` cannot see are left out.
+/// Activity in time order, after the `(at, id)` cursor, at most `limit`
+/// entries and `max_texts` bytes. Link changes to issues `viewer` cannot see are left out.
 pub async fn activity(
     db: &PgPool,
     key: &SecretKey,
@@ -230,10 +232,16 @@ pub async fn activity(
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, String)>,
     limit: u32,
-) -> ApiResult<Vec<Activity>> {
+    max_texts: i64,
+) -> ApiResult<Read<Activity>> {
     let (after_at, after_id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT * FROM (
+    let rows: Vec<Row> = sqlx::query_as(crate::first_rows!(
+        order: "x.at, x.id",
+        bytes: "COALESCE(octet_length(x.body), 0) + COALESCE(octet_length(x.old_value::text), 0)
+              + COALESCE(octet_length(x.new_value::text), 0)",
+        limit: "$4",
+        max: "$6",
+        rows: "SELECT * FROM (
          SELECT 'created' AS kind, lpad('0', 20, '0') AS id, i.created_at AS at,
                 i.reporter_id AS actor_id, u.username_ct AS actor_username_ct,
                 u.display_name_ct AS actor_display_name_ct, u.avatar_url_ct AS actor_avatar_url_ct,
@@ -262,13 +270,14 @@ pub async fn activity(
      ) a
      WHERE $2::timestamptz IS NULL OR (a.at, a.id) > ($2, $3)
      ORDER BY a.at, a.id
-     LIMIT $4",
-    )
+     LIMIT $4"
+    ))
     .bind(issue_id)
     .bind(after_at)
     .bind(after_id)
     .bind(i64::from(limit) + 1)
     .bind(viewer.user_id)
+    .bind(max_texts)
     .fetch_all(db)
     .await?;
     // People are recorded by id: show them as they are now.
@@ -279,8 +288,7 @@ pub async fn activity(
         .filter_map(|v| v.as_ref()?.get("id")?.as_str()?.parse().ok())
         .collect();
     let people = users::refs_by_ids(db, key, &person_ids).await?;
-    let mut feed: Vec<Activity> = rows
-        .into_iter()
+    let mut feed = Read::new(rows, |r| r.found)
         .map(|mut r| {
             if r.field.as_deref() == Some(PERSON_FIELD) {
                 for v in [&mut r.old_value, &mut r.new_value] {
@@ -312,9 +320,8 @@ pub async fn activity(
             old: r.old_value,
             new: r.new_value,
             body: r.body,
-        })
-        .collect();
-    interpolate(&mut *db.acquire().await?, key, &mut feed).await?;
+        });
+    interpolate(&mut *db.acquire().await?, key, &mut feed.rows).await?;
     Ok(feed)
 }
 

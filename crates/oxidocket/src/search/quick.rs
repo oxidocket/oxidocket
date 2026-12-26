@@ -265,8 +265,9 @@ async fn issues(
     .await
     .map_err(guard::db_error)?;
     let ids: Vec<Uuid> = scored.iter().map(|s| s.id).collect();
-    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, key, &ids)
+    let mut by_id: HashMap<Uuid, Issue> = work_issues::get_many(&mut *conn, key, &ids, None)
         .await?
+        .rows
         .into_iter()
         .map(|i| (i.id, i))
         .collect();
@@ -274,10 +275,7 @@ async fn issues(
         .into_iter()
         .filter_map(|s| by_id.remove(&s.id).map(|issue| (s, issue)))
         .map(|(s, issue)| IssueHit {
-            issue: Issue {
-                description: None,
-                ..issue
-            },
+            issue,
             matched: match s.matched.as_str() {
                 "key" => Matched::Key,
                 "summary" => Matched::Summary,

@@ -104,7 +104,10 @@ docs/                    this file, API and admin guides
   the caller (`AuthUser`, `AdminUser`) before the body; the route for SAML responses is the
   exception (`bodies::from_anyone`).
 - Lists: `PageParams` (`?limit&cursor`) and `Page<T>` (`{items, next_cursor}`)
-  from `api::pagination`. Use keyset pagination, never OFFSET.
+  from `api::pagination`. Use keyset pagination, never OFFSET. A list with long texts (over about
+  1,000 characters each) also has a limit in bytes: read it through `first_rows!`, which ends it early,
+  and do not read texts that the answer does not have. Clients go on until `next_cursor` is null,
+  however short a page is.
 - Partial updates use `PATCH` with every field optional. Use
   `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
   only where clearing a value to null is meaningful.

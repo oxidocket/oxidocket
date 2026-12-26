@@ -14,6 +14,7 @@ pub use crate::auth::Viewer;
 
 use super::{FieldErrors, issue_types, publish_project, statuses};
 use crate::{
+    api::pagination::Read,
     audit,
     auth::authz::ProjectRole,
     coord::events::Events,
@@ -79,6 +80,9 @@ struct Row {
     lead_display_name_ct: Option<Vec<u8>>,
     lead_avatar_url_ct: Option<Vec<u8>>,
     my_role: Option<ProjectRole>,
+    /// In lists only.
+    #[sqlx(default)]
+    found: i64,
 }
 
 impl Row {
@@ -167,7 +171,8 @@ pub async fn get(
     Ok(project)
 }
 
-/// Visible projects ordered by key, after `after_key`, at most `limit + 1` rows.
+/// Visible projects ordered by key, after `after_key`, at most `limit` and
+/// `max_texts` bytes of descriptions.
 pub async fn list(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -175,21 +180,29 @@ pub async fn list(
     include_archived: bool,
     after_key: Option<&str>,
     limit: u32,
-) -> ApiResult<Vec<Project>> {
-    let rows: Vec<Row> = sqlx::query_as(select!(
-        "WHERE p.my_role IS NOT NULL
-           AND ($2 OR NOT p.is_archived)
-           AND ($3::text IS NULL OR p.key > $3)
-         ORDER BY p.key LIMIT $4"
+    max_texts: i64,
+) -> ApiResult<Read<Project>> {
+    let rows: Vec<Row> = sqlx::query_as(crate::first_rows!(
+        order: "x.key",
+        bytes: "octet_length(x.description)",
+        limit: "$4",
+        max: "$5",
+        rows: select!(
+            "WHERE p.my_role IS NOT NULL
+               AND ($2 OR NOT p.is_archived)
+               AND ($3::text IS NULL OR p.key > $3)
+             ORDER BY p.key LIMIT $4"
+        )
     ))
     .bind(viewer.user_id)
     .bind(include_archived)
     .bind(after_key)
     .bind(i64::from(limit) + 1)
+    .bind(max_texts)
     .fetch_all(&mut *conn)
     .await?;
-    let mut projects: Vec<Project> = rows.into_iter().map(|r| r.into_project(key)).collect();
-    interpolate(conn, key, &mut projects).await?;
+    let mut projects = Read::new(rows, |r| r.found).map(|r| r.into_project(key));
+    interpolate(conn, key, &mut projects.rows).await?;
     Ok(projects)
 }
 

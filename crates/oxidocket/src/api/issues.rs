@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{MAX_TEXTS, Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem, problem_response},
@@ -210,21 +210,10 @@ async fn list_issues(
         order,
         page.after()?,
         page.limit(),
+        with_description.then_some(MAX_TEXTS),
     )
     .await?;
-    let rows = if with_description {
-        rows
-    } else {
-        rows.into_iter()
-            .map(|i| Issue {
-                description: None,
-                ..i
-            })
-            .collect()
-    };
-    Ok(Json(Page::from_rows(rows, page.limit(), |i| {
-        order.cursor_of(i)
-    })))
+    Ok(Json(Page::from_read(rows, |i| order.cursor_of(i))))
 }
 
 /// Create an issue (members). You are the reporter.
@@ -265,7 +254,8 @@ struct BulkUpdate {
 
 const MAX_BULK: usize = 500;
 
-/// Apply the same changes to many issues (members). All or nothing.
+/// Apply the same changes to many issues (members). All or nothing. The answer
+/// has the issues without their descriptions, like lists.
 #[utoipa::path(
     post, path = "/projects/{key}/issues/bulk-update", tag = "issues", operation_id = "bulkUpdateIssues",
     params(("key" = String, Path, description = "Project key or id")),
@@ -508,11 +498,10 @@ async fn list_activity(
         i.id,
         after,
         page.limit(),
+        MAX_TEXTS,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |a| {
-        (a.at, a.id.clone())
-    })))
+    Ok(Json(Page::from_read(rows, |a| (a.at, a.id.clone()))))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

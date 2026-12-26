@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{MAX_TEXTS, Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
@@ -46,11 +46,10 @@ async fn list_comments(
         i.id,
         after,
         page.limit(),
+        MAX_TEXTS,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |c| {
-        (c.created_at, c.id)
-    })))
+    Ok(Json(Page::from_read(rows, |c| (c.created_at, c.id))))
 }
 
 /// Comment on an issue (members).

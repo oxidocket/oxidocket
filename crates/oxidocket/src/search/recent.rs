@@ -130,7 +130,9 @@ pub async fn list(db: &PgPool, key: &SecretKey, viewer: Viewer, limit: i64) -> A
     let page_ids = ids(true);
     let mut cards = cards::of(&mut conn, key, &page_ids).await?;
     Ok(Recent {
-        items: work_issues::get_many(&mut conn, key, &ids(false)).await?,
+        items: work_issues::get_many(&mut conn, key, &ids(false), None)
+            .await?
+            .rows,
         pages: page_ids.iter().filter_map(|id| cards.remove(id)).collect(),
         order: found.into_iter().map(|(_, id)| id).collect(),
     })

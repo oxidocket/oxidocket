@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::{FieldErrors, publish_issue, watchers};
 use crate::{
+    api::pagination::Read,
     audit,
     coord::events::Events,
     crypto::SecretKey,
@@ -43,6 +44,9 @@ struct Row {
     body: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// In lists only.
+    #[sqlx(default)]
+    found: i64,
 }
 
 impl Row {
@@ -95,27 +99,36 @@ macro_rules! select {
     };
 }
 
-/// Comments in time order after the `(created_at, id)` cursor, `limit + 1` rows.
+/// Comments in time order after the `(created_at, id)` cursor, at most `limit` and
+/// `max_texts` bytes.
 pub async fn list(
     conn: &mut PgConnection,
     key: &SecretKey,
     issue_id: Uuid,
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: u32,
-) -> ApiResult<Vec<Comment>> {
+    max_texts: i64,
+) -> ApiResult<Read<Comment>> {
     let (at, id) = after.unzip();
-    let rows: Vec<Row> = sqlx::query_as(select!(
-        "AND ($2::timestamptz IS NULL OR (c.created_at, c.id) > ($2, $3))
-         ORDER BY c.created_at, c.id LIMIT $4"
+    let rows: Vec<Row> = sqlx::query_as(crate::first_rows!(
+        order: "x.created_at, x.id",
+        bytes: "octet_length(x.body)",
+        limit: "$4",
+        max: "$5",
+        rows: select!(
+            "AND ($2::timestamptz IS NULL OR (c.created_at, c.id) > ($2, $3))
+             ORDER BY c.created_at, c.id LIMIT $4"
+        )
     ))
     .bind(issue_id)
     .bind(at)
     .bind(id)
     .bind(i64::from(limit) + 1)
+    .bind(max_texts)
     .fetch_all(&mut *conn)
     .await?;
-    let mut comments: Vec<Comment> = rows.into_iter().map(|r| r.into_comment(key)).collect();
-    interpolate(conn, key, &mut comments).await?;
+    let mut comments = Read::new(rows, |r| r.found).map(|r| r.into_comment(key));
+    interpolate(conn, key, &mut comments.rows).await?;
     Ok(comments)
 }
 

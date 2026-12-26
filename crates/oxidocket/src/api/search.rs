@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{MAX_TEXTS, Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiError, ApiResult, Problem},
@@ -90,7 +90,7 @@ async fn run(
         let req = Request {
             oql: &oql,
             page: &page,
-            include_description: description,
+            descriptions: description.then_some(MAX_TEXTS),
         };
         issues::search(&db, &ctx, &req).await
     })
@@ -104,7 +104,8 @@ struct SearchRequest {
     /// The OQL query; empty matches every issue you can see.
     #[serde(default)]
     oql: String,
-    /// Page size, 1..=200 (default 50).
+    /// Page size at most, 1..=200 (default 50). With long descriptions a page
+    /// ends earlier: there is more until `next_cursor` is null.
     limit: Option<u32>,
     /// `next_cursor` of the previous page (same query).
     cursor: Option<String>,

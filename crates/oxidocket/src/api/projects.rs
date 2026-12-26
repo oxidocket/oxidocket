@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     api::{
         body::{JsonBody, QueryParams},
-        pagination::{Page, PageParams},
+        pagination::{MAX_TEXTS, Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
     error::{ApiResult, Problem},
@@ -57,9 +57,10 @@ async fn list_projects(
         filter.archived,
         after.as_deref(),
         page.limit(),
+        MAX_TEXTS,
     )
     .await?;
-    Ok(Json(Page::from_rows(rows, page.limit(), |p| p.key.clone())))
+    Ok(Json(Page::from_read(rows, |p| p.key.clone())))
 }
 
 /// Create a project. You become its admin; default issue types and workflow are added.
