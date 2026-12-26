@@ -305,6 +305,11 @@ describe('a comment without an answer', () => {
     next.reject(new ApiError(0, {}));
     await vi.waitFor(() => expect(said()).toContain('may or may not'));
     expect(commented()).toHaveLength(2);
+    // The late answer did not end the wait for the next one.
+    arrived({ id: 'c10', body: 'another one' });
+    emit('comment.created');
+    await vi.waitFor(() => expect(said()).toContain('was posted'));
+    expect(inBox()).not.toContain('another one');
   });
   it('leaves the box when the list has it after all', async () => {
     lost();
