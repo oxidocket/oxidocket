@@ -113,9 +113,9 @@
   // Only projects you can create in: fall back to the first one when the
   // requested project (e.g. the one you are viewing) is not among them.
   $effect(() => {
-    if (!open || !creatable.length || target || (away && !projectKey)) return;
+    if (!open || !creatable.length || target) return;
     // Never quietly into another project than the one it was written for.
-    if (untrack(() => dirty || away)) ended = projectKey;
+    if (untrack(() => projectKey && (dirty || away))) ended = projectKey;
     projectKey = pick();
   });
 

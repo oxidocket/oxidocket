@@ -172,6 +172,19 @@ describe('a text from a page', () => {
     await settle();
     expect(dialog().querySelector('.where button').textContent).toContain('Choose a project');
     expect(dialog().querySelector('[role=alert]').textContent).toBe('You can’t create issues in LOAD any more.');
+    // Still there when the list comes again.
+    projects.items = [{ ...project }];
+    await settle();
+    expect(dialog().querySelector('[role=alert]')).not.toBeNull();
+  });
+  it('goes to its own project also when the list of projects comes later', async () => {
+    const { status } = projects;
+    projects.status = 'loading';
+    await from({ key: 'OXI', name: 'Oxi' }, []);
+    Object.assign(projects, { items: [load, project], status });
+    await settle();
+    expect(notice()).toBeUndefined();
+    expect(dialog().querySelector('.where button').textContent).toContain('Oxi');
   });
   it('is over with the next issue', async () => {
     await from({ key: null, name: 'your space' }, [load]);

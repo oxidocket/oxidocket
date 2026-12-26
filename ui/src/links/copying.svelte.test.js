@@ -116,6 +116,7 @@ describe('pasted HTML', () => {
     ['an address that is all there is to read', `<a href="${at}">${at}</a>`, null],
     ['one that would lead elsewhere without its site', `<a href="${location.origin}//evil.example/x">x</a>`, null],
     ['one with a name in it', `<a href="${location.origin.replace('//', '//good@')}/p/k7m2qx9a">x</a>`, null],
+    ['what is no address at all', '<a href="http://[x">x</a>', null],
     ['no address', '<a name="x">x</a>', null],
     ['what is no key', '<a data-issue="Pay up">OXI-4</a>', null],
     ['an address that is another', '<a href="https://x.example" data-page="k7m2qx9a" data-written="/p/k7m2qx9a">x</a>', '<a href="https://x.example">x</a>'],
