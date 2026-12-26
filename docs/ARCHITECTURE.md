@@ -548,6 +548,21 @@ place. On read, each reference is replaced by its address.
   save is tested with `inAnyOrder` (`components/__fixtures__/orders.js`).
 - State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
   a `$derived` never wakes for state that was made inside it.
+- **What a text refers to** (`lib/references.js`, the same rules as on the server) is
+  shown as it is now, in the reading view (`links/showReferences.svelte.js`) and in the
+  editor (`editor/references.svelte.js`). `state/references.svelte.js` looks it up in
+  batches. The Markdown stays plain links and keys. What the server leaves out stays as
+  written: never hint that there is something hidden, also not in "Mentioned in"
+  (`links/MentionedIn.svelte`). In headings and table cells an issue key keeps its bare
+  words, as do links in headings. What arrives late keeps the reader’s place (`lib/keepPlace.js`).
+- **Picking while writing** (people, pages, issues) is one mechanism for both editor
+  modes: `editor/suggest.svelte.js`, with a source for each kind in `editor/suggestions.js`.
+  Titles go into Markdown through `lib/asMarkdown.js`.
+- A search as you type goes through `Lookup` (`search/lookup.svelte.js`): one request at a
+  time, and the newest query waits. A canceled request keeps its search slot on the
+  server, and each person has two. The palette asks for pages apart from tickets, so
+  that they never delay them.
+- An issue opened from a page stands beside it (`?issue=`, `issues/jump.js`).
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is

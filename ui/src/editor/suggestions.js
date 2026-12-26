@@ -60,7 +60,7 @@ const pages = (viewed) => ({
     // Too little to search for: what you had open last.
     if (q.length < 2) return listed((await viewed()).filter(({ page, issue }) => (page ? page.title : `${issue.key} ${issue.summary}`).toLowerCase().includes(q.toLowerCase())));
     const { pages: found, issues } = await api.get(`/search?q=${encodeURIComponent(q)}&limit=${MOST}&kinds=pages,issues`);
-    return listed([...found.slice(0, MOST - Math.min(3, issues.length)).map((page) => ({ page })), ...issues.map((issue) => ({ issue }))]);
+    return listed([...found.slice(0, MOST - Math.min(3, issues.length)), ...issues]);
   },
   write: ({ page, issue }) => (page ? { text: titleOf(page), href: `/p/${page.short_id}` } : { text: issue.key }),
 });

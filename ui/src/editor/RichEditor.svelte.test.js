@@ -163,9 +163,11 @@ describe('RichEditor', () => {
   });
 
   describe('links to pages', () => {
-    const found = { pages: [{ id: 'p', short_id: 'k7m2qx9a', title: 'Install guide', project: { name: 'Ops' }, space: null, ancestors: [] }], issues: [], items: [], order: ['p'] };
+    const page = { id: 'p', short_id: 'k7m2qx9a', title: 'Install guide', project: { name: 'Ops' }, space: null, ancestors: [] };
+    const found = { pages: [{ page, matched: 'title', snippet: null, score: 1 }], issues: [] };
+    const viewed = { items: [], pages: [page], order: ['p'] };
     const option = () => vi.waitFor(() => (flushSync(), document.querySelector('[role=option]') ?? Promise.reject(new Error('no list'))));
-    beforeEach(() => api.get.mockImplementation(async (path) => (path.startsWith('/references') ? { issues: [], pages: [] } : path.startsWith('/search') ? found : [])));
+    beforeEach(() => api.get.mockImplementation(async (path) => (path.startsWith('/references') ? { issues: [], pages: [] } : path.startsWith('/search/recent') ? viewed : path.startsWith('/search') ? found : [])));
     afterEach(() => api.get.mockImplementation(async () => [{ id: '1', username: 'grace', display_name: 'Grace' }]));
 
     const fromMenu = () => {

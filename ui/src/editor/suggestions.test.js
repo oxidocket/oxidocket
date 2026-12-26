@@ -23,7 +23,7 @@ beforeEach(() => {
   projects.items = [{ id: 'p', key: 'OXI' }];
   answers = {
     '/search/recent': { items: [issue('OXI-7')], pages: [page('aaaa2222', 'Notes')], order: ['id-aaaa2222', 'id-OXI-7'] },
-    '/search?': { issues: [issue('OXI-3')], projects: [], pages: [page('k7m2qx9a', 'Install guide')] },
+    '/search?': { issues: [{ issue: issue('OXI-3'), matched: 'summary', score: 1 }], projects: [], pages: [{ page: page('k7m2qx9a', 'Install guide'), matched: 'title', snippet: null, score: 1 }] },
     '/references': { issues: [issue('OXI-12'), issue('OXI-120')], pages: [] },
     mentionable: [{ id: 'u', username: 'ada', display_name: 'Ada' }],
   };
@@ -137,7 +137,7 @@ describe('the keys', () => {
     api.get.mockReturnValueOnce(first.promise);
     for (const q of ['[[in', '[[ins', '[[inst']) await type(q);
     expect(asked()).toHaveLength(1);
-    first.resolve({ issues: [], pages: [page('zzzz2222', 'Old')] });
+    first.resolve({ issues: [], pages: [{ page: page('zzzz2222', 'Old') }] });
     await pass();
     expect(asked().map((p) => /q=(\w+)/.exec(p)[1])).toEqual(['in', 'inst']);
     expect(listed()).toEqual(['Install guide', 'OXI-3']);
