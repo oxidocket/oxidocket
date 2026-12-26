@@ -4,8 +4,10 @@
 // as it, so the general commands of prosemirror-tables can leave one that
 // cannot be written. These build the table anew, and keep the saved sort of
 // a `:::table` around it on its column.
+import { NodeRange } from '@milkdown/prose/model';
 import { Selection } from '@milkdown/prose/state';
 import { isInTable, selectedRect } from '@milkdown/prose/tables';
+import { kindOf } from '../lib/tableSort.js';
 
 const cellsOf = (node) => Array.from({ length: node.childCount }, (_, i) => node.child(i));
 
@@ -113,3 +115,50 @@ export const addColumnAfter = inTable((rect, rows, state, dispatch) => {
   const wider = rows.map((cells) => [...cells.slice(0, rect.right), cells[rect.right - 1].type.createAndFill({ alignment: null }), ...cells.slice(rect.right)]);
   return rebuild(state, dispatch, rect, wider, { row: rect.top, column: rect.right }, (attrs) => (attrs.sort > rect.right ? { ...attrs, sort: attrs.sort + 1 } : attrs));
 });
+
+/** What a cell says, as in the reading view (tables/readerTable.js): an image says its name. */
+function textOf(cell) {
+  let names = '';
+  cell.descendants((node) => void (node.type.name === 'image' && (names += ` ${node.attrs.alt}`)));
+  return cell.textContent.trim() || names.trim();
+}
+
+/** The name of a column of `table`, for people. In the middle of an edit there may be no such column. */
+export function columnName(table, column) {
+  const head = table.firstChild?.maybeChild(column);
+  return (head && textOf(head)) || `column ${column + 1}`;
+}
+
+/**
+ * The order that readers get, seen from the column with the caret: its `name`
+ * and `kind`, and `dir` if they get it by this one; `written` if there is
+ * none. Null where a table cannot have one (in a list or a quote).
+ */
+export function readersOrder(state) {
+  if (!isInTable(state)) return null;
+  const { table, tableStart, left } = selectedRect(state);
+  const $table = state.doc.resolve(tableStart - 1);
+  const block = blockAround($table);
+  if (!block && !$table.parent.canReplaceWith($table.index(), $table.index() + 1, state.schema.nodes.layout_table)) return null;
+  const { sort = null, dir, type } = block?.attrs ?? {};
+  const isBy = sort === left + 1;
+  return { name: columnName(table, left), kind: isBy ? type : kindOf(cellsOf(table).slice(1).map((row) => textOf(row.child(left)))), dir: isBy ? dir : null, written: sort === null };
+}
+
+/** Save an order for readers by the column with the caret, or (`null`) let them see the rows as they are written. The rows stay where they are. */
+export const orderForReaders = (dir) => (state, dispatch) => {
+  const order = readersOrder(state);
+  if (!order || (!dir && order.written)) return false;
+  if (!dispatch) return true;
+  const { tableStart, left } = selectedRect(state);
+  const $in = state.doc.resolve(tableStart);
+  const around = new NodeRange($in, $in, $in.depth - 1);
+  const isInBlock = !!blockAround(state.doc.resolve(tableStart - 1));
+  const attrs = { sort: left + 1, dir, type: order.kind };
+  const { tr } = state;
+  if (!dir) tr.lift(around, $in.depth - 2);
+  else if (isInBlock) tr.setNodeMarkup($in.before(-1), null, attrs);
+  else tr.wrap(around, [{ type: state.schema.nodes.layout_table, attrs }]);
+  dispatch(tr);
+  return true;
+};

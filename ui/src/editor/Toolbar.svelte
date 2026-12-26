@@ -5,20 +5,22 @@
   import IconButton from '../components/IconButton.svelte';
   import Icon from '../components/Icon.svelte';
   import Menu from '../components/Menu.svelte';
-  import { BUTTONS, INSERT, IN_TABLE, STYLES } from './toolbar.js';
+  import { BUTTONS, INSERT, IN_TABLE, STYLES, orderItems } from './toolbar.js';
 
   /** `format`: what is on at the selection (rich.js). `narrow`: move the rarer buttons into the menu.
-   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean }, narrow: boolean, controls: string,
+   * @type {{ format: { on: Record<string, boolean>, style: string, inTable: boolean, order: () => any }, narrow: boolean, controls: string,
    *          onaction: (id: string) => void, onleave: () => void }} */
   let { format, narrow, controls, onaction, onleave } = $props();
 
   const RARE = ['strike', 'code', 'numbers'];
   const groups = $derived(BUTTONS.map((g) => (narrow ? g.filter((b) => !RARE.includes(b.id)) : g)));
-  const item = ({ id, label, icon, shortcut, danger }) => ({ label, icon, shortcut, danger, onSelect: () => onaction(id) });
+  const item = ({ id, label, icon, shortcut, danger, checked }) => ({ label, icon, shortcut, danger, checked, onSelect: () => onaction(id) });
   const styles = $derived(STYLES.map((s) => ({ ...item(s), checked: format.style === s.id })));
+  // Found when the menu is open: it takes a look at the whole column.
+  const order = $derived(format.inTable ? format.order() : null);
   const more = $derived([
     ...(narrow ? [...BUTTONS.flat().filter((b) => RARE.includes(b.id)).map(item), { separator: true }] : []),
-    ...(format.inTable ? [{ heading: 'Table' }, ...IN_TABLE.map(item)] : INSERT.map(item)),
+    ...(format.inTable ? [{ heading: 'Table' }, ...IN_TABLE.map(item), ...(order ? [{ heading: `For readers, sort by ${order.name}` }, ...orderItems(order).map(item)] : [])] : INSERT.map(item)),
   ]);
 
   /** @type {HTMLElement} */ let bar;

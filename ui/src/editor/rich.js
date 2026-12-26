@@ -38,7 +38,7 @@ import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
 import { expressible, isWhole, pasteWhole } from './expressible.js';
 import { plainEnds } from './keepSource.js';
-import { addColumnAfter, deleteColumn, deleteRow, deleteTable } from './tableCommands.js';
+import { addColumnAfter, deleteColumn, deleteRow, deleteTable, orderForReaders, readersOrder } from './tableCommands.js';
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
@@ -86,13 +86,16 @@ const COMMANDS = {
   deleteRow,
   deleteColumn,
   deleteTable,
+  sortAsc: orderForReaders('asc'),
+  sortDesc: orderForReaders('desc'),
+  sortOff: orderForReaders(null),
 };
 
 /** Which toolbar buttons are on, from Milkdown's description of the selection. */
 function formatOf(ctx, state) {
   const f = getGfmFormat(ctx, state);
   const on = { bold: f.strong, italic: f.emphasis, strike: f.strikethrough, code: f.inlineCode, bullets: f.list === 'bullet', numbers: f.list === 'ordered', tasks: f.list === 'task', quote: f.blockquote, codeblock: f.block === 'code_block', link: !!f.link };
-  return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
+  return { on, style: f.headingLevel ? `h${f.headingLevel}` : 'text', href: f.link?.href ?? '', inTable: isInTable(state), order: () => readersOrder(state), empty: state.doc.childCount === 1 && state.doc.firstChild.type.name === 'paragraph' && !state.doc.content.firstChild.childCount };
 }
 
 /** `---` typed: a rule, and a line after it if no text is. (Milkdown's own selects the block below, which the next letter replaces.) */
@@ -140,10 +143,17 @@ function readText(node) {
   return read;
 }
 
-/** Bare links look like links, and mentions of people who are found like chips. */
+/** Bare links look like links, mentions of people who are found like chips, and the column that readers get a table sorted by has an arrow. */
 const decorate = (doc, lookup) => {
   const found = [];
   doc.descendants((node, pos, parent) => {
+    const head = parent.type.name === 'layout_table' && node.firstChild;
+    // In the middle of an edit the column may be gone.
+    if (head && parent.attrs.sort && parent.attrs.sort <= head.childCount) {
+      let at = pos + 2;
+      for (let i = 1; i < parent.attrs.sort; i++) at += head.child(i - 1).nodeSize;
+      found.push(Decoration.node(at, at + head.child(parent.attrs.sort - 1).nodeSize, { class: `sorted-${parent.attrs.dir}` }));
+    }
     if (!node.isText || parent.type.spec.code || node.marks.some((m) => ['inlineCode', 'escaped_at'].includes(m.type.name))) return;
     const { links, people } = readText(node);
     for (const [from, to] of links) found.push(Decoration.inline(pos + from, pos + to, { class: 'bare-link' }));

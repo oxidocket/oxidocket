@@ -2,6 +2,8 @@
 
 // The editor's toolbar as data. The ids are the actions of rich.js.
 
+import { orderInWords } from '../lib/tableSort.js';
+
 /** Paragraph styles, for the first menu. */
 export const STYLES = [
   { id: 'text', label: 'Text', shortcut: 'mod+alt+0' },
@@ -33,6 +35,14 @@ export const INSERT = [
   { id: 'table', icon: 'table', label: 'Table' },
   { id: 'rule', icon: 'divider', label: 'Divider' },
 ];
+
+/** The order in which readers first see the rows of a table (`order` of rich.js). */
+export const orderItems = ({ kind, dir, written }) => [
+  { id: 'sortAsc', label: sentence(orderInWords(kind, 'asc')), checked: dir === 'asc' },
+  { id: 'sortDesc', label: sentence(orderInWords(kind, 'desc')), checked: dir === 'desc' },
+  { id: 'sortOff', label: 'As written', checked: written },
+];
+const sentence = (words) => words[0].toUpperCase() + words.slice(1);
 
 /** What the Insert menu offers inside a table. */
 export const IN_TABLE = [

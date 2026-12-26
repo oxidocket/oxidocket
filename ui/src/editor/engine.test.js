@@ -356,6 +356,27 @@ describe('tables', () => {
   ])('keeps the saved sort on its column when %s', async (_, cell, actions, opening) => {
     expect((await after(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`, cell, ...actions)).split('\n')[0]).toBe(opening);
   });
+  it.each([
+    ['ascending, with the kind it finds', TABLE, '4', ['sortAsc'], `:::table{sort=1 type=number}\n${TABLE}\n:::`],
+    ['descending', TABLE, '2', ['sortDesc'], `:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`],
+    ['by another column than before', `:::table{sort=3 dir=desc}\n${TABLE}\n:::`, 'b', ['sortAsc'], `:::table{sort=2 type=number}\n${TABLE}\n:::`],
+    ['the other way round, still of the kind the author gave', `:::table{sort=2}\n${TABLE}\n:::`, '2', ['sortDesc'], `:::table{sort=2 dir=desc}\n${TABLE}\n:::`],
+    ['as written again', TABLE, '4', ['sortDesc', 'sortOff'], TABLE],
+    ['as written, which it was', TABLE, '4', ['sortOff'], TABLE],
+    ['not in a list, where no block can be', `- x\n\n  ${TABLE.replaceAll('\n', '\n  ')}`, '4', ['sortAsc'], `- x\n\n  ${TABLE.replaceAll('\n', '\n  ')}`],
+  ])('orders the rows for readers %s', async (_, text, cell, actions, expected) => {
+    expect(await after(text, cell, ...actions)).toBe(expected);
+  });
+  it('says in which order readers see a table, also when the header changes', async () => {
+    const { rich } = await mount(`:::table{sort=2 dir=desc type=number}\n${TABLE}\n:::`);
+    const note = () => rich.view.dom.querySelector('.table-note').textContent;
+    expect(note()).toBe('Readers see this sorted by b, largest first.');
+    expect(rich.view.dom.querySelector('.sorted-desc').textContent).toBe('b');
+    let at = 0;
+    rich.view.state.doc.descendants((node, pos) => void (node.text === 'b' && (at = pos)));
+    rich.view.dispatch(rich.view.state.tr.insertText('Price', at, at + 1));
+    expect(note()).toBe('Readers see this sorted by Price, largest first.');
+  });
   it('keeps the spelling of the rows nobody touched', async () => {
     const text = '|a    |  b|\n|-----|--:|\n|one  |  1|\n|two  | 22|\n|three|333|\n';
     const { rich } = await mount(text);
