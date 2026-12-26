@@ -5,7 +5,7 @@
 
 use std::{
     io::Write,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 /// Everything logged on this thread while the guard lives.
@@ -24,14 +24,22 @@ impl Write for Logs {
 impl Logs {
     /// Capture at the most verbose level an operator can choose.
     pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        // Whether anybody listens is remembered for the whole process. Tests on
+        // other threads, where nobody does, must not switch it off for this one.
+        static LISTEN: Once = Once::new();
+        LISTEN.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
         let writer = self.clone();
-        tracing::subscriber::set_default(
+        let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 .finish(),
-        )
+        );
+        tracing::callsite::rebuild_interest_cache();
+        guard
     }
     /// How many SQL statements were run: a request that does more for what is
     /// hidden than for what is missing tells them apart by its time.
