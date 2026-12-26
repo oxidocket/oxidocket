@@ -48,10 +48,12 @@ afterEach(() => {
 
 describe('shownFor', () => {
   it('has something for every state', () => {
-    expect(shownFor(ready)).toEqual({ kind: 'ready', url: ready.content_url, cut: false, simplified: true });
+    expect(shownFor(ready)).toEqual({ kind: 'ready', url: ready.content_url, cut: false, incomplete: true });
     expect(shownFor({ ...ready, truncated: true }).cut).toBe(true);
-    // A PDF is its own preview.
-    expect(shownFor({ ...ready, content_url: '/api/v1/attachments/a/content' }).simplified).toBe(false);
+    expect(shownFor({ ...ready, incomplete: true }).incomplete).toBe(true);
+    expect(shownFor({ ...ready, incomplete: false }).incomplete).toBe(false);
+    // A server that does not say it yet: every converted one may be. A PDF is its own preview.
+    expect(shownFor({ ...ready, content_url: '/api/v1/attachments/a/content' }).incomplete).toBe(false);
     for (const state of ['none', 'no_converter', 'something new']) expect(shownFor(answer(state))).toEqual({ kind: 'none' });
     for (const state of ['available', 'waiting', 'converting']) expect(shownFor(answer(state)).kind).toBe('busy');
     expect(shownFor(answer('too_large'))).toEqual({ kind: 'failed', note: 'This file is too large for a preview.' });

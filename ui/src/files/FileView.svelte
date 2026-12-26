@@ -205,7 +205,7 @@
         target: document.body,
         props: {
           label,
-          view: { doc, href, cut: !!untrack(() => shown)?.cut, simplified: !!untrack(() => shown)?.simplified, start: untrack(() => at), onpage: (index) => (at = index) },
+          view: { doc, href, cut: !!untrack(() => shown)?.cut, incomplete: !!untrack(() => shown)?.incomplete, start: untrack(() => at), onpage: (index) => (at = index) },
           opener: () => opener,
           onclose() {
             viewer?.show(at);
@@ -225,9 +225,9 @@
 {#if framed}
   <div class="frame">
     {#if doc && PdfView}
-      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} simplified={shown?.simplified} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
+      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} incomplete={shown?.incomplete} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={enlarge} />
     {:else}
-      <ViewerFrame {label} {href} {tall} simplified={!!shown?.simplified && `${uid}-simplified`}>
+      <ViewerFrame {label} {href} {tall} incomplete={!!shown?.incomplete && `${uid}-incomplete`}>
         <div class="paper" style:aspect-ratio="1 / {tall}">{#if crowded}<Button size="sm" onclick={insist}>Show the document</Button>{:else if near}<Spinner size={22} label="Loading {label}" />{/if}</div>
       </ViewerFrame>
     {/if}

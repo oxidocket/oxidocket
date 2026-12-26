@@ -625,8 +625,8 @@ place. On read, each reference is replaced by its address.
     room (`openDocuments.js`). At most 8 pages of a document exist at a time
     and at most 1000 are shown. Canvases, images, pieces of text and links
     have limits too. Each limit has a test that fails without it.
-  - A converted preview says below the document that parts of the file may be
-    missing: it is made from a simplified copy. A PDF is shown as it is.
+  - A converted preview can lack things that the file shows, such as charts.
+    The server knows (`incomplete`), and the viewer says so above the pages.
   - The file is loaded in parts (`Range`), through `lib/api.js`.
   - A new version of PDF.js needs a look at its changes, and the PDFs with JPEG
     2000, PostScript functions and fonts that are not embedded in a real

@@ -13,15 +13,15 @@
   import ViewerFrame from './ViewerFrame.svelte';
 
   /**
-   * @type {{ doc: any, label: string, href: string, cut?: boolean, simplified?: boolean, full?: boolean, paused?: boolean, start?: number,
+   * @type {{ doc: any, label: string, href: string, cut?: boolean, incomplete?: boolean, full?: boolean, paused?: boolean, start?: number,
    *          onpage?: (index: number) => void, ontoggle: (e: MouseEvent) => void }}
-   * `cut`: the document is only the beginning of the file. `simplified`: it was converted, and may lack parts of it. `paused`: the full-screen view shows it now.
+   * `cut`: the document is only the beginning of the file. `incomplete`: it lacks something that the file shows. `paused`: the full-screen view shows it now.
    * `start`: the page to begin with, from 0. `ontoggle`: into or out of the full-screen view.
    */
-  let { doc, label, href, cut = false, simplified = false, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
+  let { doc, label, href, cut = false, incomplete = false, full = false, paused = false, start = 0, onpage, ontoggle } = $props();
 
   const uid = $props.id();
-  const noteId = $derived(simplified && `${uid}-simplified`);
+  const noteId = $derived(incomplete && `${uid}-incomplete`);
   const EDGE = 10;
   const count = untrack(() => Math.min(doc.pageCount, MAX_PAGES));
   const first = untrack(() => doc.size);
@@ -259,7 +259,7 @@
 
 <svelte:window onresize={() => (density = globalThis.devicePixelRatio || 1)} />
 
-<ViewerFrame {label} {href} {full} tall={first.height / first.width} simplified={noteId}>
+<ViewerFrame {label} {href} {full} tall={first.height / first.width} incomplete={noteId}>
   {#snippet pages()}
     <IconButton icon="chevron-left" size="sm" label="Previous page" tip={!full} disabled={current === 0} onclick={() => goTo(current - 1)} />
     <label class="entry">
