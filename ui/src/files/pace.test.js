@@ -300,6 +300,8 @@ it('never owes more than one costly order, however quick all before it was', () 
   reads.mockClear();
   for (let i = 0; i < 540; i++) context.stroke(line(5000));
   expect(reads.mock.calls.length).toBeGreaterThanOrEqual(3);
+  // And no more often than that.
+  expect(reads.mock.calls.length).toBeLessThan(12);
 });
 
 it('rests after what took long, so that the tab gets its turn', () => {

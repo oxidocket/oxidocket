@@ -656,9 +656,12 @@ place. On read, each reference is replaced by its address.
     - Drawing (`pace.js`): each order has a price, the microseconds that it
       takes WebKit. One order may cost 250 ms, since nothing can interrupt it,
       and all dashed lines of a page 5 seconds. What does not fit is left out.
-      A page without the permit may cost 100 ms. After some milliseconds the
-      worker waits for the browser. Only dashes finer than a pixel of the
-      screen are drawn as something else: a solid line, lighter by what the
+      A page without the permit may cost 100 ms. The worker waits for the
+      browser at the latest when 250 ms are owed, and sooner on a slow computer.
+      After a wait of more than 40 ms, it rests for an eighth of that time: to show a
+      frame, the tab needs many short turns, and between orders that follow
+      each other closely it gets only one. Only dashes finer than a pixel of
+      the screen are drawn as something else: a solid line, lighter by what the
       gaps leave free. The prices were measured in WebKit on a Mac, on a canvas
       of 1130 by 1460 pixels, with one input large and the others small:
 
@@ -686,9 +689,10 @@ place. On read, each reference is replaced by its address.
 
       Letters, single lines and boxes, gradients, groups and blending took
       less than 0.1 ms each, a group with transparency 1 ms, and a soft mask
-      0.3 ms, so they have no price. Beside one, two or three documents with
-      20 of the most expensive orders, no frame took longer than 1.2 seconds, also zoomed in,
-      and a plain document showed its first page after 3.3 seconds at most.
+      0.3 ms, so they have no price. A plain document beside one, two or three
+      documents with 20 to 100 of the most expensive orders: no frame took
+      longer than 0.9 seconds, also zoomed in, and its first page was there
+      after 3.2 seconds at most. Not measured: other computers, Safari itself.
       To measure again, add up how long `getImageData` takes in `catchUp`.
     - Any number in a PDF can be zero, negative, enormous or infinite, and a
       browser may count up to it. So each is brought into a range in which the
