@@ -116,8 +116,11 @@ function sender({ anyone = false } = {}) {
   return {
     id: me?.id,
     here,
-    /** The signal for a request: a read ends when the person leaves. */
-    signal: (method, own) => (method !== 'GET' || !me ? own : own ? AbortSignal.any([own, me.left.signal]) : me.left.signal),
+    /**
+     * The signal for a request: a read ends when the person leaves. Safari before 17.4
+     * cannot join signals; there the read goes on, and `keep` drops its answer.
+     */
+    signal: (method, own) => (method !== 'GET' || !me ? own : own ? (AbortSignal.any?.([own, me.left.signal]) ?? own) : me.left.signal),
     /** The outcome of a step, as long as the person is here. @template T @param {Promise<T>} step @returns {Promise<T>} */
     keep: (step) =>
       new Promise((resolve, reject) => {
