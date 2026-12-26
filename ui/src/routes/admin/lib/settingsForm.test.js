@@ -34,7 +34,7 @@ const base = {
   max_attachment_mib: 25,
   max_project_attachments_mib: 5120,
   office_previews_enabled: true,
-  spreadsheet_previews_enabled: false,
+  unsafe_previews_enabled: false,
   maintenance: { enabled: false, message: null, expected_end_at: null },
   effective: { signup: { enabled: false, mode: 'off', allowed_domains: [], source: 'environment' }, session_ttl_hours: 336, session_ttl_source: 'environment', banner_active: false },
   version: 3,
@@ -148,9 +148,9 @@ describe('the attachment limits', () => {
   it('switches previews on and off', () => {
     const f = toForm(base);
     f.office_previews_enabled = false;
-    f.spreadsheet_previews_enabled = true;
-    expect(toPatch(f, base)).toEqual({ office_previews_enabled: false, spreadsheet_previews_enabled: true });
-    expect([true, false].map((on) => describeValue('spreadsheet_previews_enabled', on))).toEqual(['On', 'Off']);
+    f.unsafe_previews_enabled = true;
+    expect(toPatch(f, base)).toEqual({ office_previews_enabled: false, unsafe_previews_enabled: true });
+    expect([true, false].map((on) => describeValue('unsafe_previews_enabled', on))).toEqual(['On', 'Off']);
   });
 
   it('shows errors on their field until it changes, and says the unit', () => {

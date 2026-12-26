@@ -176,7 +176,7 @@ pub struct SettingsPatch {
     /// Needs a converter (`OXIDOCKET_CONVERTER_URL`).
     office_previews_enabled: Option<bool>,
     /// Read "Office previews" in `docs/operations.md` first.
-    spreadsheet_previews_enabled: Option<bool>,
+    unsafe_previews_enabled: Option<bool>,
     /// What happens to the API tokens over the maximum lifetime. Required when
     /// the maximum gets shorter (or is set for the first time). Without a new
     /// maximum it applies the one in force, e.g. after an earlier `keep`. Not

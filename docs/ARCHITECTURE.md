@@ -286,8 +286,7 @@ raw text decides, in code too: a reference that is missed loses the file.
   a connection while the client sends or receives. An upload reserves its space
   in the project first, so the quota holds for parallel uploads.
 - The type comes from the first bytes, never from the name or a header. The
-  server never decodes a file, and unpacks nothing but the list of parts of an
-  office document (at most 1 MiB), to see what it is. Only PNG, JPEG, GIF, WebP and AVIF
+  server unpacks a file only to make its preview (see Previews). Only PNG, JPEG, GIF, WebP and AVIF
   are sent `inline`, and everything has `nosniff` and a `sandbox` policy.
 - File names are personal data: sealed, and never logged or audited. Finding
   and erasing an address does not cover them (see "Known gaps").
@@ -306,10 +305,27 @@ office documents are converted if there is a converter
   name, and no name, address or credential. What comes back is untrusted: its
   size is counted while it arrives, and it must begin like a PDF. The
   viewer treats it like any other untrusted PDF.
-- `converter::Document::new` decides from the content what a file is. If two
-  readings are possible, or if anything in it says that it is a spreadsheet, the
-  stricter one counts. The switch for spreadsheets depends on it, because
-  LibreOffice ignores the name too.
+- **Allow what is known; never look for what is bad.** LibreOffice chooses its
+  importer by the content, so `converter::Document::new` makes a new package from
+  a docx, pptx, odt or odp. It follows the relations from the root through a
+  table of known parts (`ooxml.rs`), or takes a fixed list of members (`odf.rs`),
+  under names and types of its own. XML is parsed and written again (`xml.rs`),
+  so that LibreOffice cannot read it in another way than we did. Only elements
+  in a list may name another part, and only one of the right kind. To support
+  something new, add it to these tables, and a test to `tests/documents.rs`.
+- All other formats cannot be treated so. They are sent as they are, and only if
+  `unsafe_previews_enabled` is on. The detected type decides that
+  (`converter::safety`), before anything is read.
+- This runs in the server itself. So no part or picture is ever held in
+  memory: it goes from the unpacker through the parser into the packer.
+  `zip::Budget` counts what is read, what is written and what has to be kept
+  (`keep`), and the time. Whatever collects something for each element,
+  relation or member must ask it. `tests/converter_memory.rs` measures the peak.
+  The work runs on a blocking thread.
+- A name is looked up once by its namespace. After that only our own prefix is
+  used, also for writing, so a document cannot say one thing to us and another
+  to LibreOffice. `Rules::address` checks each attribute that names something
+  again, as it is written.
 - The rows of `attachment_previews` are the queue, by content: a file and its
   copies are converted once. `claim` gives out as many as the converter can do,
   for all pods, and takes the person whose last conversion is longest ago first.

@@ -39,6 +39,7 @@ idna = "1.1"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 openidconnect = "4.1"
 openssl = "0.10"
+percent-encoding = "2.3"
 prometheus-client = "0.26"
 quick-xml = "0.42"
 rand = "0.10"
@@ -71,5 +72,6 @@ zstd = { version = "0.14", default-features = false }
 [dev-dependencies]
 oxidocket = { path = ".", features = ["testing"] }
 http-body-util = "0.1"
+peak_alloc = "0.3"
 tokio = { version = "1.54", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

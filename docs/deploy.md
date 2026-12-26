@@ -236,6 +236,10 @@ kubectl -n oxidocket port-forward svc/oxidocket 8080:80
    helm upgrade --install oxidocket deploy/helm/oxidocket -n oxidocket -f oxidocket-values.yaml --wait
    ```
 
+   Upgrade the same way, with your values file. Do not use `--reuse-values`: it
+   leaves out the defaults of new settings (such as `converter`), and the chart
+   then fails. `--reset-then-reuse-values` works.
+
 `deploy/helm/oxidocket/ci/*.yaml` contains complete example values files for
 production, evaluation and an external database with a chart-managed Secret.
 

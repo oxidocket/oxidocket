@@ -39,6 +39,8 @@ pub fn detect(head: &[u8]) -> &'static str {
     } else if head.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         // Office documents before 2007.
         "application/x-ole-storage"
+    } else if head.starts_with(b"{\\rtf") {
+        "application/rtf"
     } else if is_text(head) {
         "text/plain"
     } else {
@@ -155,6 +157,7 @@ mod tests {
             (&b"\x89PNG\r\n\x1a\n<html><script>"[..], "image/png"),
             (b"\xff\xd8\xff\xe0JFIF", "image/jpeg"),
             (b"GIF89a<script>", "image/gif"),
+            (b"{\\rtf1\\ansi", "application/rtf"),
             (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
             (b"RIFF\0\0\0\0WAVE", OCTETS),
             (b"\0\0\0\x1cftypavif\0\0\0\0mif1", "image/avif"),

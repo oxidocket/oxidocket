@@ -39,7 +39,7 @@ fn setting(key: &str) -> &str {
         "max_attachment_mib" => "largest attachment",
         "max_project_attachments_mib" => "attachment space per project",
         "office_previews_enabled" => "office previews",
-        "spreadsheet_previews_enabled" => "spreadsheet previews",
+        "unsafe_previews_enabled" => "previews of spreadsheets and old formats",
         "maintenance" => "maintenance mode",
         other => other,
     }

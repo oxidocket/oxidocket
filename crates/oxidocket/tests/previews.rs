@@ -17,14 +17,12 @@ use std::time::Duration;
 use attachment_support::{count, done, id, link, page, send, upload_bytes};
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use converter_support::{
-    Answer, Fake, content_types, docx, office, ole, open_document, pdf, pptx, xlsx, zip,
-};
+use converter_support::{Answer, Fake, docx, ole, open_document, pdf, word, xlsx, zip};
 use oxidocket::{
     attachments::{self, previews},
     bootstrap,
     chunks::CHUNK,
-    converter::{self, Document, Kind},
+    converter,
     coord::jobs,
 };
 use portability_support::run_jobs;
@@ -90,6 +88,7 @@ async fn without_a_converter_everything_works(pool: PgPool) {
         (docx(""), "no_converter"),
         (xlsx(""), "no_converter"),
         (ole(&["WordDocument"]), "no_converter"),
+        (b"{\\rtf1 a}".to_vec(), "no_converter"),
         (b"just text".to_vec(), "none"),
         (b"\x89PNG\r\n\x1a\n".to_vec(), "none"),
         (zip(&[("a", b"b", false)]), "none"),
@@ -97,7 +96,7 @@ async fn without_a_converter_everything_works(pool: PgPool) {
         let file = upload_bytes(&app, &t.member, "OFF", bytes).await;
         let expected = json!({
             "state": state, "reason": null, "content_url": null, "size_bytes": null,
-            "truncated": false, "retry_at": null,
+            "truncated": false, "incomplete": false, "retry_at": null,
         });
         assert_eq!(get(&app, &t.member, file).await, expected);
         assert_eq!(ask(&app, &t.member, file).await, expected);
@@ -344,7 +343,8 @@ async fn the_converter_learns_nothing_but_the_document(pool: PgPool) {
     names.sort();
     assert_eq!(names, ["accept", "content-length", "content-type", "host"]);
     let body = String::from_utf8_lossy(&sent.body).into_owned();
-    assert!(body.contains(marker));
+    let members = sent.members();
+    assert!(members["word/document.xml"].contains(marker));
     assert!(body.contains("filename=\"document.docx\""));
     assert!(body.contains("name=\"nativePages\"\r\n\r\n1-201\r\n"));
     for secret in ["ada", "salary", "SEC", &file.to_string(), t.id()] {
@@ -372,190 +372,136 @@ async fn a_document_cannot_break_out_of_the_form(pool: PgPool) {
     assert_eq!(separators[0].len(), 32);
 }
 
-#[test]
-fn a_document_is_what_its_content_says() {
-    use Kind::{Presentation, Spreadsheet, Text};
-
-    let types = |xml: &str| zip(&[("[Content_Types].xml", xml.as_bytes(), true)]);
-    let main = "wordprocessingml.document.main";
-    let with = |other: &str| {
-        let text = content_types(main).replace("</Types>", other);
-        types(&text)
-    };
-    // None of these says "spreadsheet".
-    let excel_type = |kind: &str| {
-        let xml = if kind.contains("binary") { "" } else { "+xml" };
-        format!(
-            r#"<Override PartName="/xl/workbook" ContentType="application/vnd.ms-excel.{kind}.main{xml}"/>"#
-        )
-    };
-    let excel = |kind: &str| types(&format!("<Types>{}</Types>", excel_type(kind)));
-    let twice = zip(&[
-        ("[Content_Types].xml", content_types(main).as_bytes(), true),
-        ("[content_types].XML", content_types(main).as_bytes(), true),
-    ]);
-    let both = zip(&[
-        (
-            "mimetype",
-            b"application/vnd.oasis.opendocument.text",
-            false,
-        ),
-        ("[Content_Types].xml", content_types(main).as_bytes(), true),
-    ]);
-    let bomb = zip(&[(
-        "[Content_Types].xml",
-        format!("{}{}", content_types(main), " ".repeat(2 << 20)).as_bytes(),
-        true,
-    )]);
-    let mut second_list = docx("");
-    second_list.extend(docx(""));
-    let mut a_byte_more = docx("");
-    a_byte_more.push(0);
-    let inner = xlsx("");
-    let with_a_sheet = zip(&[
-        ("[Content_Types].xml", content_types(main).as_bytes(), true),
-        ("word/embeddings/a.xlsx", &inner, false),
-    ]);
-    let mut cut = docx("");
-    cut.truncate(cut.len() - 30);
-    let mut encrypted = docx("");
-    let at = encrypted
-        .windows(4)
-        .position(|w| w == b"PK\x01\x02")
-        .unwrap();
-    encrypted[at + 8] = 1;
-    for (what, bytes, kind) in [
-        ("docx", docx(""), Some(Text)),
-        ("xlsx", xlsx(""), Some(Spreadsheet)),
-        ("pptx", pptx(""), Some(Presentation)),
-        ("odt", open_document("text"), Some(Text)),
-        ("ods", open_document("spreadsheet"), Some(Spreadsheet)),
-        ("odp", open_document("presentation"), Some(Presentation)),
-        ("a drawing", open_document("graphics"), None),
-        // The parts have the names of a text, and are a spreadsheet.
-        (
-            "disguised",
-            office("spreadsheetml.sheet.main", "word", ""),
-            Some(Spreadsheet),
-        ),
-        (
-            "both types",
-            with(&excel_type("sheet.macroEnabled")),
-            Some(Spreadsheet),
-        ),
-        (
-            "a macro sheet",
-            excel("sheet.macroEnabled"),
-            Some(Spreadsheet),
-        ),
-        (
-            "a binary sheet",
-            excel("sheet.binary.macroEnabled"),
-            Some(Spreadsheet),
-        ),
-        (
-            "a sheet template",
-            excel("template.macroEnabled"),
-            Some(Spreadsheet),
-        ),
-        ("an add-in", excel("addin.macroEnabled"), Some(Spreadsheet)),
-        (
-            "a text with a binary sheet",
-            with(&excel_type("sheet.binary.macroEnabled")),
-            Some(Spreadsheet),
-        ),
-        ("an entity", with("&#115;"), None),
-        ("a document type", with("<!DOCTYPE x>"), None),
-        ("no type", types("<Types/>"), None),
-        ("two lists of types", twice, None),
-        ("both formats", both, None),
-        ("a bomb", bomb, None),
-        ("two archives", second_list, None),
-        ("a byte after the end", a_byte_more, Some(Text)),
-        ("a sheet inside", with_a_sheet, Some(Text)),
-        ("cut off", cut, None),
-        ("encrypted member", encrypted, None),
-        ("doc", ole(&["WordDocument"]), Some(Text)),
-        ("xls", ole(&["Workbook"]), Some(Spreadsheet)),
-        ("old xls", ole(&["Book"]), Some(Spreadsheet)),
-        ("ppt", ole(&["PowerPoint Document"]), Some(Presentation)),
-        (
-            "a sheet in a text",
-            ole(&["WordDocument", "Workbook"]),
-            Some(Spreadsheet),
-        ),
-        (
-            "protected",
-            ole(&["EncryptionInfo", "EncryptedPackage"]),
-            None,
-        ),
-        ("an installer", ole(&["Property"]), None),
-        ("text", b"text".to_vec(), None),
-        ("nothing", Vec::new(), None),
-    ] {
-        assert_eq!(Document::new(bytes).map(|d| d.kind), kind, "{what}");
-    }
-    // Cut or changed anywhere, it never panics.
-    let whole = docx("x");
-    for at in 0..whole.len() {
-        let _ = Document::new(whole[..at].to_vec());
-        for byte in [0, 0xff] {
-            let mut changed = whole.clone();
-            changed[at] = byte;
-            let _ = Document::new(changed);
-        }
-    }
-}
-
+/// Spreadsheets and the formats before 2007 cannot be made safe, so they have a
+/// switch, which is off. The others are made again, whatever it says.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn spreadsheets_have_a_switch_of_their_own(pool: PgPool) {
+async fn unsafe_formats_have_a_switch_of_their_own(pool: PgPool) {
     let fake = Fake::start().await;
     let app = fake.app(pool);
     let t = team(&app, "XLS").await;
-    let plain = upload_bytes(&app, &t.member, "XLS", xlsx("")).await;
-    let hidden = [
-        upload_bytes(
-            &app,
-            &t.member,
-            "XLS",
-            office("spreadsheetml.sheet.main", "word", ""),
-        )
-        .await,
-        upload_bytes(&app, &t.member, "XLS", ole(&["WordDocument", "Workbook"])).await,
-    ];
-    assert_eq!(ask(&app, &t.member, plain).await["state"], "no_converter");
-    for file in hidden {
-        // Nobody knows before it is read. After that, asking again is no use.
-        assert_eq!(ask(&app, &t.member, file).await["state"], "waiting");
-        run_jobs(&app).await;
-        for state in [
-            get(&app, &t.member, file).await,
-            ask(&app, &t.member, file).await,
-        ] {
-            assert_eq!(state["state"], "no_converter");
-            assert_eq!(state["reason"], Value::Null);
-        }
+    let mut files = Vec::new();
+    for (bytes, sent_as) in [
+        (xlsx("a"), "xlsx"),
+        (open_document("spreadsheet", "", &[]), "ods"),
+        (ole(&["Workbook"]), "xls"),
+        // LibreOffice does not mind the case, and neither do we.
+        (ole(&["WORKBOOK", "WordDocument"]), "xls"),
+        (ole(&["WordDocument"]), "doc"),
+        (ole(&["PowerPoint Document"]), "ppt"),
+        (b"{\\rtf1 a}".to_vec(), "rtf"),
+    ] {
+        let file = upload_bytes(&app, &t.member, "XLS", bytes.clone()).await;
+        assert_eq!(
+            converted(&app, &t.member, file).await["state"],
+            "no_converter"
+        );
+        files.push((file, bytes, sent_as));
     }
+    assert_eq!(count(app.db(), "attachment_previews").await, 0);
     assert_eq!(fake.received().len(), 0);
 
-    set(&app, json!({ "spreadsheet_previews_enabled": true })).await;
-    for file in [plain, hidden[0], hidden[1]] {
-        assert_eq!(converted(&app, &t.member, file).await["state"], "ready");
+    let switch = async |on: bool| set(&app, json!({ "unsafe_previews_enabled": on })).await;
+    switch(true).await;
+    for (file, bytes, sent_as) in &files {
+        assert_eq!(
+            converted(&app, &t.member, *file).await["state"],
+            "ready",
+            "{sent_as}"
+        );
+        let sent = fake.received().pop().unwrap().body;
+        assert!(sent.windows(bytes.len()).any(|w| w == bytes), "{sent_as}");
+        let name = format!("filename=\"document.{sent_as}\"");
+        assert!(String::from_utf8_lossy(&sent).contains(&name), "{sent_as}");
     }
-    assert_eq!(fake.received().len(), 3);
-    // Switched off, they are not shown either.
-    set(&app, json!({ "spreadsheet_previews_enabled": false })).await;
-    assert_eq!(get(&app, &t.member, plain).await["state"], "no_converter");
-    content(&app, &t.member, plain).await.assert_status(404);
-    set(
-        &app,
-        json!({ "office_previews_enabled": false, "spreadsheet_previews_enabled": true }),
-    )
-    .await;
-    for bytes in [docx(""), xlsx("")] {
+    // Protected by a password: not sent at all.
+    let before = fake.received().len();
+    let protected = ole(&["EncryptionInfo", "EncryptedPackage"]);
+    let file = upload_bytes(&app, &t.member, "XLS", protected).await;
+    assert_eq!(
+        converted(&app, &t.member, file).await["reason"],
+        "unreadable"
+    );
+    assert_eq!(fake.received().len(), before);
+
+    // Previews that are there follow the switch, and come back with it.
+    switch(false).await;
+    for (file, _, sent_as) in &files {
+        assert_eq!(
+            get(&app, &t.member, *file).await["state"],
+            "no_converter",
+            "{sent_as}"
+        );
+        content(&app, &t.member, *file).await.assert_status(404);
+    }
+    switch(true).await;
+    assert_eq!(get(&app, &t.member, files[0].0).await["state"], "ready");
+
+    // Switched off while it waits.
+    let late = upload_bytes(&app, &t.member, "XLS", xlsx("late")).await;
+    ask(&app, &t.member, late).await;
+    switch(false).await;
+    run_jobs(&app).await;
+    assert_eq!(get(&app, &t.member, late).await["state"], "no_converter");
+    assert_eq!(fake.received().len(), before);
+    switch(true).await;
+    assert_eq!(get(&app, &t.member, late).await["state"], "available");
+
+    set(&app, json!({ "office_previews_enabled": false })).await;
+    for bytes in [docx("off"), xlsx("off")] {
         let file = upload_bytes(&app, &t.member, "XLS", bytes).await;
         assert_eq!(ask(&app, &t.member, file).await["state"], "no_converter");
     }
+}
+
+/// What is sent is the document we made, with the switch off and on. How it is
+/// made is in `tests/documents.rs`.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn documents_are_made_again(pool: PgPool) {
+    let fake = Fake::start().await;
+    let app = fake.app(pool);
+    let t = team(&app, "NEW").await;
+    for on in [false, true] {
+        set(&app, json!({ "unsafe_previews_enabled": on })).await;
+        let hidden = xlsx("in-the-workbook");
+        let body = format!("<w:p><w:r><w:t>seen {on}</w:t></w:r></w:p>");
+        for bytes in [
+            word(&body, &[("word/embeddings/a.xlsx", &hidden)]),
+            open_document(
+                "text",
+                &format!("<text:p>seen {on}</text:p>"),
+                &[("Object 1", &hidden)],
+            ),
+        ] {
+            let file = upload_bytes(&app, &t.member, "NEW", bytes).await;
+            assert_eq!(converted(&app, &t.member, file).await["state"], "ready");
+            let sent = fake.received().pop().unwrap();
+            assert!(!String::from_utf8_lossy(&sent.body).contains("in-the-workbook"));
+            let all = sent.members();
+            assert!(all.values().any(|m| m.contains(&format!("seen {on}"))));
+            assert!(!all.values().any(|m| m.contains("in-the-workbook")));
+            assert!(
+                !all.keys()
+                    .any(|name| name.contains("embed") || name.contains("Object"))
+            );
+        }
+    }
+    // The answer says whether something is missing.
+    let hidden = xlsx("");
+    let chart = "<draw:frame><draw:object xlink:href=\"Object 1\"/></draw:frame>";
+    for (body, incomplete) in [(chart, true), ("<text:p/>", false)] {
+        let bytes = open_document("text", body, &[("Object 1", &hidden)]);
+        let file = upload_bytes(&app, &t.member, "NEW", bytes).await;
+        assert_eq!(get(&app, &t.member, file).await["incomplete"], false);
+        let ready = converted(&app, &t.member, file).await;
+        assert_eq!(ready["incomplete"], incomplete, "{ready}");
+    }
+    // One without a main part is not sent.
+    let before = fake.received().len();
+    let nothing = zip(&[("word/document.xml", b"<w:document/>", true)]);
+    let file = upload_bytes(&app, &t.member, "NEW", nothing).await;
+    let failed = converted(&app, &t.member, file).await;
+    assert_eq!(failed["reason"], "unreadable");
+    assert_eq!(fake.received().len(), before);
 }
 
 // ------------------------------------------------ what the converter answers
@@ -637,7 +583,6 @@ async fn a_converter_that_is_away_can_be_asked_again_later(pool: PgPool) {
         // At once: a proxy without a converter behind it.
         Answer::Now(503, vec![]),
         Answer::Now(502, vec![]),
-        Answer::Now(429, vec![]),
         Answer::Now(404, vec![]),
         Answer::Now(401, vec![]),
         // Never followed.
@@ -665,6 +610,27 @@ async fn a_converter_that_is_away_can_be_asked_again_later(pool: PgPool) {
     fake.answer(Answer::Now(200, pdf(1)));
     run_jobs(&app).await;
     assert_eq!(get(&app, &t.member, file).await["state"], "ready");
+}
+
+/// A converter that has another document refuses this one at once. So nobody's
+/// document runs out of time because of someone else's.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_busy_converter_is_asked_again_for_a_while(pool: PgPool) {
+    let fake = Fake::start().await;
+    let app = fake.app(pool.clone());
+    let t = team(&app, "BSY").await;
+    fake.answer(Answer::Busy(2));
+    let file = upload_bytes(&app, &t.member, "BSY", docx("")).await;
+    assert_eq!(converted(&app, &t.member, file).await["state"], "ready");
+    assert_eq!(fake.received().len(), 3);
+
+    let app = fake.app_with(pool, |c| c.timeout = Duration::from_millis(900));
+    fake.answer(Answer::Now(429, vec![]));
+    let file = upload_bytes(&app, &t.member, "BSY", docx("other")).await;
+    let failed = converted(&app, &t.member, file).await;
+    assert_eq!(failed["reason"], "unavailable");
+    assert!(failed["retry_at"].is_string());
+    assert_eq!(fake.received().len(), 5);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -706,8 +672,8 @@ fn order(fake: &Fake, marks: &[&str]) -> Vec<String> {
     fake.received()
         .iter()
         .map(|r| {
-            let body = String::from_utf8_lossy(&r.body);
-            let found = marks.iter().find(|m| body.contains(&format!("<{m}>")));
+            let body = &r.members()["word/document.xml"];
+            let found = marks.iter().find(|m| body.contains(&format!(">{m}<")));
             (*found.unwrap()).to_owned()
         })
         .collect()
@@ -725,7 +691,7 @@ async fn people_take_turns(pool: PgPool) {
         } else {
             &t.admin
         };
-        let file = upload_bytes(&app, by, "TRN", docx(&format!("<{mark}>"))).await;
+        let file = upload_bytes(&app, by, "TRN", docx(mark)).await;
         ask(&app, by, file).await;
     }
     run_jobs(&app).await;
@@ -781,11 +747,11 @@ async fn what_a_dead_worker_had_is_done_by_another(pool: PgPool) {
         )
     };
     ask(&app, &t.member, file).await;
-    sql(&app, &die(2)).await;
+    sql(&app, &die(1)).await;
     previews::housekeeping(&app.state).await.unwrap();
     assert_eq!(get(&app, &t.member, file).await["state"], "waiting");
-    // A document that kills the workers is given up in the end.
-    sql(&app, &die(3)).await;
+    // A document that kills a second worker is given up.
+    sql(&app, &die(2)).await;
     previews::housekeeping(&app.state).await.unwrap();
     assert_eq!(get(&app, &t.member, file).await["reason"], "unreadable");
     assert_eq!(count(app.db(), "jobs").await, 0);

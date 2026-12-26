@@ -378,7 +378,7 @@ async fn health_checks(
             Some(converter) if converter.is_healthy().await => ConverterState::Ready,
             Some(_) => ConverterState::Unreachable,
         },
-        spreadsheet_previews: current.settings.spreadsheet_previews_enabled,
+        unsafe_previews: current.settings.unsafe_previews_enabled,
     };
     let mut checks = doctor::checks(&facts);
     // Worst first; stable within a status.

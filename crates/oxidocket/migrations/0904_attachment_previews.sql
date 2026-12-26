@@ -9,14 +9,13 @@ CREATE TABLE attachment_previews (
     content_id      uuid PRIMARY KEY REFERENCES attachment_contents (id) ON DELETE CASCADE,
     state           text NOT NULL DEFAULT 'waiting'
                     CHECK (state IN ('waiting', 'converting', 'ready', 'failed')),
-    -- `not_allowed`: it turned out to be a spreadsheet while those were off.
     reason          text CHECK (reason IN ('unreadable', 'timeout', 'out_of_memory',
-                                           'result_too_large', 'unavailable', 'not_allowed')),
+                                           'result_too_large', 'unavailable')),
     -- Who asked first. People take turns.
     requested_by    uuid REFERENCES users (id) ON DELETE SET NULL,
     requested_at    timestamptz NOT NULL DEFAULT now(),
     started_at      timestamptz,
-    -- How often the converter had it and gave no answer about it.
+    -- How often it was begun without an answer about it. Counted before.
     attempts        int NOT NULL DEFAULT 0,
     -- The worker that converts it, until when at most. A result counts only
     -- while the row still has the claim.
@@ -27,6 +26,8 @@ CREATE TABLE attachment_previews (
     size_bytes      bigint NOT NULL DEFAULT 0,
     sha256          text NOT NULL DEFAULT '',
     truncated       boolean NOT NULL DEFAULT false,
+    -- Something was left out that people would see in the document.
+    incomplete      boolean NOT NULL DEFAULT false,
     -- To the day: previews nobody looks at are deleted, and made again if
     -- somebody does.
     last_used_at    timestamptz NOT NULL DEFAULT now(),
