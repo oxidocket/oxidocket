@@ -14,6 +14,7 @@
   import { instance, loadInstance, titleNameStatus } from './state/instance.svelte.js';
   import { rememberTitle } from './lib/tabTitle.js';
   import { initTheme } from './state/theme.svelte.js';
+  import { resetOutbox } from './state/outbox.svelte.js';
   import { loadProjects, resetProjects } from './state/projects.svelte.js';
   import { answerConfirm } from './state/confirm.svelte.js';
   import { boundCommands } from './state/commands.js';
@@ -55,6 +56,7 @@
     if (session.status === 'authed' && !session.user?.must_change_password) loadProjects();
     else if (session.status === 'anon') {
       resetProjects();
+      resetOutbox();
       // A question about the screen that is gone.
       answerConfirm(false);
     }

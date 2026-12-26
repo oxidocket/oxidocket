@@ -465,10 +465,17 @@ place. On read, each reference is replaced by its address.
   was written, to read and copy. What is typed during a save stays unsaved in
   the open editor. A new place for long text follows the same rules: the editor
   and its draft stay until the server has answered, an answer that comes late
-  touches only its own text, and Cancel asks (`askDiscard`). Test it for a slow
-  and a refused save, leaving, another item in the same editor, lost access, a
-  deleted item and signing out (`issues/detail/leaving.svelte.test.js`), with
+  touches only its own text, and Cancel asks (`askDiscard`). What is new (a
+  comment, a page) is sent through `state/outbox.svelte.js`: someone may leave
+  and be back before the answer, which then goes to the screen that shows the
+  draft now, and nothing is sent twice. Test it for a slow and a refused save,
+  leaving, another item in the same editor, lost access, a deleted item and
+  signing out (`issues/detail/leaving.svelte.test.js`), with
   `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- An answer and its live event come in any order, and a list asked for before a
+  change can arrive after it. Add to lists with `lib/lists.js`, which takes
+  each thing once, and ask again when a request was under way. Every kind of
+  save is tested with `inAnyOrder` (`components/__fixtures__/orders.js`).
 - State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
   a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`

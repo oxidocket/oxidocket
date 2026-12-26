@@ -9,6 +9,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { modelModals } from '../components/__fixtures__/modal.js';
 import { focusoutOnRemoval } from '../components/__fixtures__/focusout.js';
 import { fakeLayout } from '../editor/testing.js';
+import { inAnyOrder } from '../components/__fixtures__/orders.js';
 import { writeText } from '../pages/__fixtures__/writing.js';
 
 const listeners = new Set();
@@ -347,4 +348,137 @@ it('keeps everything when the tab reloads or the browser closes it', async () =>
   const stored = Object.values({ ...sessionStorage }).join('\n');
   expect(stored).toContain('my last words');
   expect(stored).toContain('My title');
+});
+
+const kept = () => Object.entries({ ...sessionStorage }).filter(([k]) => k.startsWith('oxidocket.draft.')).map(([, v]) => v).join('\n');
+const asks = () => {
+  const closing = new Event('beforeunload', { cancelable: true });
+  dispatchEvent(closing);
+  return closing.defaultPrevented;
+};
+/** The router hands the address to the screen. */
+const follow = () => {
+  Object.assign(props, { params: { key: project.key, ...nav.params }, query: { ...nav.query } });
+  flushSync();
+};
+const title = (value) => {
+  field().value = value;
+  field().dispatchEvent(new Event('input', { bubbles: true }));
+};
+const settled = () => new Promise((done) => setTimeout(done, 200));
+describe.each([
+  ['a new page', () => writeNew(), 'post', 'Create', 'n', 'page.created'],
+  ['a page', () => edit(), 'patch', 'Save', 'x', 'page.updated'],
+])('%s', (what, start, call, name, id, kind) => {
+  let sent;
+  let made;
+  inAnyOrder(what, {
+    send: async () => {
+      start();
+      await write();
+      sent = Promise.withResolvers();
+      api[call].mockReturnValueOnce(sent.promise);
+      button(name).click();
+      await vi.waitFor(() => expect(api[call]).toHaveBeenCalled());
+      made = { ...page, id, short_id: `${id}2345678`, title: 'My title', body: api[call].mock.lastCall[1].body, version: id === 'n' ? 1 : 2, path: `/projects/${project.key}/pages/my-title-${id}2345678` };
+    },
+    answer: () => {
+      page = made;
+      sent.resolve(structuredClone(made));
+    },
+    event: () => ((page = made), emit(kind, { page_id: id, version: made.version, fields: ['title', 'body'], actor_id: 'me' })),
+    leave,
+    back: async () => {
+      start();
+      await vi.waitFor(() => (flushSync(), expect(text()).toContain('my last words')), { timeout: 4000 });
+      await settled();
+    },
+    saved: () => {
+      expect(kept()).toBe('');
+      expect(asks()).toBe(false);
+      expect(api[call]).toHaveBeenCalledTimes(1);
+    },
+    gone: () => expect(kept()).toBe(''),
+    more: () => writeText(' and more'),
+    rest: async () => {
+      follow();
+      await settled();
+      expect(text()).toContain('and more');
+      expect(kept()).toContain('and more');
+      expect(asks()).toBe(true);
+    },
+    replace: async () => (title('Other title'), await writeText(' other words')),
+    kept: async () => {
+      follow();
+      await settled();
+      expect(field().value).toBe('Other title');
+      expect(text()).toContain('other words');
+      leave();
+      expect(kept()).toContain('other words');
+    },
+  });
+  it('is not called kept once it has arrived, though your rights ended meanwhile', async () => {
+    start();
+    await write();
+    const answer = Promise.withResolvers();
+    api[call].mockReturnValueOnce(answer.promise);
+    button(name).click();
+    await vi.waitFor(() => expect(api[call]).toHaveBeenCalled());
+    project.my_role = 'viewer';
+    emit('member.updated');
+    await shows('What you wrote is kept in this tab');
+    answer.resolve({ ...page, id, title: 'My title', version: 2 });
+    await vi.waitFor(() => expect(text()).not.toContain('kept in this tab'));
+  });
+  it('says what Cancel means while it is being saved', async () => {
+    start();
+    await write();
+    api[call].mockReturnValueOnce(new Promise(() => {}));
+    button(name).click();
+    await vi.waitFor(() => expect(api[call]).toHaveBeenCalled());
+    button('Cancel').click();
+    expect(confirmState.request).toMatchObject({ title: 'Stop editing?', body: expect.stringContaining('still being saved') });
+    answerConfirm(false);
+  });
+});
+it('is on the screen again when you ask, or come back to the tab, after your access returned', async () => {
+  open(page.path, { key: project.key, path: 'install-x2345678' }, {});
+  await shows('Old text');
+  for (const ask of [() => button('Check again').click(), () => dispatchEvent(new Event('focus'))]) {
+    answer = gone;
+    emit('revoked');
+    await shows('You can’t see this page any more');
+    // Not yet: nothing flickers.
+    ask();
+    await settled();
+    expect(text()).toContain('You can’t see this page any more');
+    answer = () => page;
+    ask();
+    await shows('Old text');
+  }
+});
+it('gives back what you wrote when the page is back', async () => {
+  edit();
+  await write();
+  answer = gone;
+  emit('revoked');
+  await shows('What you wrote is kept in this tab');
+  answer = () => page;
+  button('Check again').click();
+  await shows('Restored your unsaved draft.');
+  expect(field().value).toBe('My title');
+});
+it('Undo of a saved page shows what it brought back', async () => {
+  const { toasts } = await import('../state/toasts.svelte.js');
+  edit();
+  await write();
+  api.patch.mockImplementation(async (_, body) => (page = { ...page, ...body, version: page.version + 1 }));
+  button('Save').click();
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.action?.label).toBe('Undo'));
+  Object.assign(props, { params: { key: project.key, path: 'install-x2345678' }, query: {} });
+  await vi.waitFor(() => (flushSync(), expect(field()).toBeNull()));
+  await shows('my last words');
+  toasts.items.at(-1).action.run();
+  await vi.waitFor(() => (flushSync(), expect(document.querySelector('h1').textContent).toContain('Install')));
+  expect(text()).not.toContain('my last words');
 });

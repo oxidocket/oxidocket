@@ -49,6 +49,8 @@
   let parent = $state('');
   let another = $state(false);
   let busy = $state(false);
+  /** Counts the texts written here: an answer to an earlier one leaves this one alone. */
+  let turn = 0;
   /** The project you were writing for and may not create issues in any more. */
   let ended = $state('');
   let errors = $state({});
@@ -73,6 +75,8 @@
     requested = req.projectKey ?? '';
     projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
     ended = '';
+    turn++;
+    busy = false;
     summary = description = '';
     labels = [];
     parent = req.parent ?? '';
@@ -112,7 +116,9 @@
 
   async function requestClose() {
     editor?.flush();
-    if (dirty && !(await askDiscard('Discard this issue?'))) return;
+    if (dirty && !(await askDiscard({ title: 'Discard this issue?', sent: busy }))) return;
+    turn++;
+    busy = false;
     summary = description = '';
     open = false;
   }
@@ -125,6 +131,8 @@
       errors = { summary: ['is required'] };
       return focusFirstInvalid(form);
     }
+    const mine = turn;
+    const project = projectKey;
     busy = true;
     errors = {};
     try {
@@ -139,25 +147,27 @@
         labels,
         parent: parent || undefined,
       };
-      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body));
-      rememberProject(projectKey);
+      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(project)}/issues`, body));
+      rememberProject(project);
+      const toOpen = { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } };
+      if (mine !== turn) return void toast.success(`Created ${issue.key}`, toOpen);
       count += 1;
       // What was written since it was sent waits at the new issue.
       editor?.flush();
       const more = description.trim() && description.trimEnd() !== body.description.trimEnd();
       if (more) saveBasedDraft(issue.key, 'description', description, { updatedAt: issue.updated_at, text: issue.description ?? '' });
-      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}`, { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } });
+      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}`, toOpen);
       if (another) {
         summary = description = '';
         summaryInput?.focus();
       } else open = false;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) {
+      if (mine === turn && err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;
         focusFirstInvalid(form);
       } else failToast(`The issue wasn't created`, err);
     } finally {
-      busy = false;
+      if (mine === turn) busy = false;
     }
   }
 
@@ -209,11 +219,12 @@
         placeholder="What needs doing?"
         error={errors.summary}
         maxlength={255}
+        readonly={busy}
         autofocus
         class="summary"
       />
 
-      <div class="chips" role="group" aria-label="Issue fields">
+      <div class="chips" role="group" aria-label="Issue fields" inert={busy}>
         {#if meta}
           <PickButton variant="chip" label="Type" items={typeItems(meta.types)} value={typeId} onselect={(v) => (typeId = v)}>
             {#if type}<TypeIcon {type} tip={false} />{type.name}{:else}Type{/if}

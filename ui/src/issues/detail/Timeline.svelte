@@ -19,6 +19,8 @@
   import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { showsIssue } from '../../lib/issueKeys.js';
   import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
+  import { onItsWay, sendNew, takeAnswers } from '../../state/outbox.svelte.js';
+  import { withNew } from '../../lib/lists.js';
   import { STILL_UNSAVED, clearDraft, keptText, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
@@ -41,9 +43,8 @@
   let draft = $state('');
   /** The issue `draft` belongs to: switching issues (j/k) loads its own draft. */
   let draftFor = $state(null);
-  /** What was in the box from an earlier visit, and what is being sent. */
+  /** What was in the box from an earlier visit. */
   let found = '';
-  let sending = null;
   $effect(() => {
     const k = key;
     untrack(() => {
@@ -56,7 +57,9 @@
       draftFor = k;
     });
   });
-  let posting = $state(false);
+  /** The comment on its way: from here, or from an earlier visit. */
+  const outgoing = (issueKey) => `comment ${issueKey}`;
+  const sending = $derived(onItsWay(outgoing(key)));
   let editing = $state(null);
   /** The draft of the comment being edited. Not `editing`: an editor that is
    * closed hands over its last words after that has changed. */
@@ -113,8 +116,10 @@ $effect(() => {
   });
 });
   let loadSeq = 0;
+  let loading = false;
   async function load() {
     const mine = ++loadSeq;
+    loading = true;
     try {
       // First page possibly prefetched with the issue; then any further pages.
       const first = issuePaths(key).activity;
@@ -132,9 +137,21 @@ $effect(() => {
       }
       items = list;
       known = true;
+      // What is written here was saved, from an earlier visit.
+      if (editing && !(editing in sent) && list.find((a) => a.id === editing)?.body === editText) {
+        editBase = editText;
+        keepEdit(editText);
+      }
     } catch {
       if (mine === loadSeq) items ??= [];
+    } finally {
+      if (mine === loadSeq) loading = false;
     }
+  }
+  /** Show a change that the server has. A list asked for before it may lack it. */
+  function change(next) {
+    items = next(items ?? []);
+    if (loading) load();
   }
   // Once per change: `rev` bumps on live events; `key` changes with j/k.
   $effect(() => {
@@ -176,27 +193,25 @@ $effect(() => {
   }
 
   async function post(text) {
-    if (!text.trim() || posting) return;
-    posting = true;
+    if (!text.trim() || sending !== null) return;
     const at = key;
-    sending = text;
     try {
-      const c = await api.post(`${base}/comments`, { body: text });
-      if (key !== at) return saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? ''));
-      composer?.flush();
-      const writing = !!document.activeElement?.closest('.composer');
-      draft = restAfter(text, draft);
-      // Another text takes the caret away.
-      if (draft && writing) tick().then(() => composer?.focus());
-      saveDraft(at, 'comment', draft);
-      items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
+      await sendNew(outgoing(at), text, () => api.post(`${base}/comments`, { body: text }), () => saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? '')));
     } catch (e) {
       failToast(`Your comment${on(at)} wasn't posted`, e);
-    } finally {
-      posting = false;
-      sending = null;
     }
   }
+  function posted(c, text) {
+    composer?.flush();
+    const writing = !!document.activeElement?.closest('.composer');
+    draft = restAfter(text, draft);
+    // Another text takes the caret away.
+    if (draft && writing) tick().then(() => composer?.focus());
+    saveDraft(key, 'comment', draft);
+    // The live update may have brought it already.
+    change((list) => withNew(list, { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }));
+  }
+  $effect(() => takeAnswers(outgoing(key), posted));
 
   function startEdit(a) {
     // The last words of another edit belong to that one.
@@ -214,7 +229,7 @@ $effect(() => {
 
   async function cancelEdit() {
     const id = editing;
-    if (editText !== editBase && !(await askDiscard())) return commentEditor?.focus();
+    if (editText !== editBase && !(await askDiscard({ sent: id in sent }))) return commentEditor?.focus();
     if (editing === id) stopEdit();
   }
 
@@ -226,7 +241,7 @@ $effect(() => {
     sent = { ...sent, [id]: text };
     try {
       await api.patch(`${base}/comments/${id}`, { body: text });
-      items = items?.map((x) => (x.id === id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
+      if (showing(at)) change((list) => list.map((x) => (x.id === id ? { ...x, body: text, edited_at: new Date().toISOString() } : x)));
       if (!open()) {
         // What is kept may be newer.
         if (loadDraft(at, editField(id)) === text) clearDraft(at, editField(id));
@@ -248,14 +263,16 @@ $effect(() => {
   }
 
   async function remove(a) {
-    const before = items;
-    items = items.filter((x) => x.id !== a.id);
+    const at = key;
+    const without = (list) => list.filter((x) => x.id !== a.id);
+    items = without(items);
     try {
       await api.delete(`${base}/comments/${a.id}`);
+      if (showing(at)) change(without);
       toast.info('Comment deleted');
     } catch (e) {
-      items = before;
-      failToast(`The comment wasn't deleted`, e);
+      if (showing(at)) change((list) => withNew(list, a).toSorted((x, y) => new Date(x.at) - new Date(y.at)));
+      failToast(`The comment${on(at)} wasn't deleted`, e);
     }
   }
 
@@ -335,7 +352,7 @@ $effect(() => {
     <div class="composer">
       <Avatar user={session.user} size={28} />
       <div class="grow">
-        <RichEditor bind:this={composer} project={issue.project_key} bind:value={draft} ondraft={keepDraft} label="Add a comment" placeholder="Add a comment…" saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
+        <RichEditor bind:this={composer} project={issue.project_key} bind:value={draft} ondraft={keepDraft} label="Add a comment" placeholder="Add a comment…" saveLabel="Comment" saving={sending !== null} onsave={post} minRows={2} />
       </div>
     </div>
   {:else if meta.project}
