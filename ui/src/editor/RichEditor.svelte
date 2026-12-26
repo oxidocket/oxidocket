@@ -289,7 +289,11 @@
   const known = new Set(untrack(() => ids));
   const there = $derived(ids.filter((id) => !moved.has(id)));
   const strangers = $derived(strangersIn(there, project));
+  // In another project they are not: some may have stayed behind.
+  let knownIn = untrack(() => project);
   $effect(() => {
+    if (knownIn !== project) known.clear();
+    knownIn = project;
     follow(there, project);
     askAbout(there.filter((id) => !known.has(id)), project);
   });

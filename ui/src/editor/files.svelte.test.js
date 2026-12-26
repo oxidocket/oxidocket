@@ -262,6 +262,15 @@ it('uploads a file of another project here', async () => {
   expect(at.value).toBe(`Hello ${IMG(1)}`);
 });
 
+it('asks again about the files of a text whose project changed', async () => {
+  others[id(70)] = { id: id(70), name: 'stayed.png', project_id: id(901) };
+  const { at } = await open('source', `Hello ${IMG(70)}`);
+  expect(list()).toBe('');
+  at.move('NEW');
+  await settled(50);
+  expect(list()).toContain('stayed.png This file belongs to another project');
+});
+
 it('leaves the text of an office program alone, and takes the pictures in it', async () => {
   const { at, field } = await open('rich', 'x');
   const data = `data:image/png;base64,${btoa(String.fromCharCode(...PNG))}`;

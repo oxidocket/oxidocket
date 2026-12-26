@@ -96,6 +96,26 @@ describe('saving', () => {
   });
 });
 
+it('waits for files before it saves', async () => {
+  let arrive;
+  api.upload = vi.fn(() => new Promise((ok) => (arrive = () => ok({ id: '0197f0a2-9999-4abc-8def-0123456789ab' }))));
+  api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+  api.patch.mockResolvedValue(page({ version: 2 }));
+  edit();
+  await writeText('x ');
+  const input = document.querySelector('input[type=file]');
+  Object.defineProperty(input, 'files', { value: [new File(['abc'], 'a.txt')] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+  await shows('a.txt');
+  cmdEnter();
+  await shows('Not saved yet: waiting for 1 file.');
+  expect(api.patch).not.toHaveBeenCalled();
+  arrive();
+  await vi.waitFor(() => expect(api.patch).toHaveBeenCalled());
+  expect(api.patch.mock.calls[0][1].body).toContain('::file[a.txt]{ref=0197f0a2-9999-4abc-8def-0123456789ab}');
+});
+
 it('goes on when the page moves to another project, where its files have other ids', async () => {
   const [a, b] = ['1', '2'].map((n) => `0197f0a2-${n.repeat(4)}-4abc-8def-0123456789ab`);
   const text = (id) => `Old text\n\n![x](/api/v1/attachments/${id}/content)`;

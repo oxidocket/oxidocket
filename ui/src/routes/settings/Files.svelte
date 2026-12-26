@@ -13,7 +13,7 @@
   const places = $derived([...projects.items.map(({ id, name }) => ({ id, name })), ...spaces.items.map((s) => ({ id: s.id, name: spaceTitle(s) }))]);
   let counts = $state({});
   const isDone = $derived(projects.status === 'ready' && spaces.status !== 'loading' && places.every(({ id }) => id in counts));
-  const isEmpty = $derived(isDone && places.every(({ id }) => !counts[id]));
+  const isEmpty = $derived(isDone && places.every(({ id }) => counts[id] === 0));
 </script>
 
 <section class="panel card" aria-labelledby="files-title">

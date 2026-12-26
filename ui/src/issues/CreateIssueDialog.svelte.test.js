@@ -153,3 +153,23 @@ it('says nothing in the next one about what was wrong with the first', async () 
   expect(dialog().textContent).not.toContain('is too long');
   expect(toasts.items.at(-1).message).toContain("wasn't created");
 });
+
+it('waits for files before it creates the issue', async () => {
+  const id = '0197f0a2-9999-4abc-8def-0123456789ab';
+  let arrive;
+  api.upload = vi.fn(() => new Promise((ok) => (arrive = () => ok({ id }))));
+  api.post.mockResolvedValue(issue);
+  await open('With a file');
+  await describeIt('x');
+  const input = dialog().querySelector('input[type=file]');
+  Object.defineProperty(input, 'files', { value: [new File(['abc'], 'a.txt')] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+  await vi.waitFor(() => expect(dialog().querySelector('.uploads').textContent).toContain('a.txt'));
+  button('Create issue').click();
+  await vi.waitFor(() => expect(dialog().textContent).toContain('Not saved yet: waiting for 1 file.'));
+  expect(api.post).not.toHaveBeenCalled();
+  arrive();
+  await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+  expect(api.post.mock.calls[0][1].description).toContain(`{ref=${id}}`);
+});

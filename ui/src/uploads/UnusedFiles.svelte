@@ -16,8 +16,8 @@
   import { saved, toast } from '../state/toasts.svelte.js';
 
   /** `project`: key or id. `own`: only yours. `title`: shown above files, if there are any.
-   * `onloaded`: how many there are, each time that is known. `ondeleted`: one is gone.
-   * @type {{ project: string, own?: boolean, title?: string, empty?: string, onloaded?: (count: number) => void, ondeleted?: () => void }} */
+   * `onloaded`: how many there are, each time that is known; null if it cannot be. `ondeleted`: one is gone.
+   * @type {{ project: string, own?: boolean, title?: string, empty?: string, onloaded?: (count: number | null) => void, ondeleted?: () => void }} */
   let { project, own = false, title = '', empty = '', onloaded, ondeleted } = $props();
 
   let files = $state.raw(/** @type {any[] | null} */ (null));
@@ -40,6 +40,7 @@
       for (const { id } of files.filter(isMine)) api.get(`/attachments/${id}`).then((f) => (names[id] = f), () => {});
     } catch (e) {
       problem = errorText(e);
+      onloaded?.(null);
     }
   }
   $effect(() => {

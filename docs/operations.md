@@ -790,7 +790,7 @@ limit them:
 | Setting | Default | Range | Limits |
 |---------|---------|-------|--------|
 | `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
-| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project or personal space, in MiB |
 
 A lower limit deletes nothing: it only refuses new files. The first limit cannot
 be more than the second. Each person can send 4 files at a time. An
