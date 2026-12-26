@@ -37,7 +37,7 @@ use super::{
 use crate::{
     admin::settings::{self, Settings},
     chunks::{CHUNK, ChunkTable},
-    converter::{self, Converter, Document, Failure, Kind, Pdf},
+    converter::{self, Converter, Document, Failure, Pdf, Safety},
     coord::{
         events::{self, Event},
         jobs::{self, Job},
@@ -54,8 +54,9 @@ pub const KEPT_DAYS: i32 = 30;
 const ATTEMPTS: i32 = 3;
 /// How long after the converter was away somebody can ask again.
 const RETRY: Duration = Duration::from_mins(1);
-/// Longer than a conversion with its start and end: then the worker is dead.
-const SLACK: Duration = Duration::from_mins(1);
+/// Longer than a conversion with what comes before (rebuilding, and finding a
+/// free converter) and after: then the worker is dead.
+const SLACK: Duration = Duration::from_secs(90);
 
 const CHUNKS: ChunkTable = ChunkTable {
     table: "attachment_preview_chunks",
@@ -96,9 +97,6 @@ pub enum PreviewFailure {
     ResultTooLarge,
     /// The converter did not answer. Ask again after `retry_at`.
     Unavailable,
-    /// A spreadsheet while those are off. Seen as [`PreviewState::NoConverter`].
-    #[serde(skip)]
-    NotAllowed,
 }
 
 /// The preview of an attachment.
@@ -142,7 +140,8 @@ impl Preview {
 #[derive(Clone, Copy)]
 struct Allowed {
     any: bool,
-    spreadsheets: bool,
+    /// Also the types that are sent as they are.
+    all: bool,
 }
 
 impl Allowed {
@@ -150,15 +149,14 @@ impl Allowed {
         let any = converter.is_some() && settings.office_previews_enabled;
         Self {
             any,
-            spreadsheets: any && settings.spreadsheet_previews_enabled,
+            all: any && settings.unsafe_previews_enabled,
         }
     }
 
-    fn allows(self, kind: Kind) -> bool {
-        if kind == Kind::Spreadsheet {
-            self.spreadsheets
-        } else {
-            self.any
+    fn allows(self, safety: Safety) -> bool {
+        match safety {
+            Safety::Rebuilt => self.any,
+            Safety::Unsafe => self.all,
         }
     }
 }
@@ -191,11 +189,10 @@ pub async fn of(state: &AppState, file: &Attachment) -> ApiResult<Preview> {
             ..Preview::plain(PreviewState::Ready)
         });
     }
-    let Some(kind) = converter::kind_of_type(&file.media_type) else {
+    let Some(safety) = converter::safety(&file.media_type) else {
         return Ok(Preview::plain(PreviewState::None));
     };
-    let allowed = allowed(state).await?;
-    if !allowed.allows(kind) {
+    if !allowed(state).await?.allows(safety) {
         return Ok(Preview::plain(PreviewState::NoConverter));
     }
     if file.size_bytes.unsigned_abs() > converter::MAX_SOURCE {
@@ -221,11 +218,6 @@ pub async fn of(state: &AppState, file: &Attachment) -> ApiResult<Preview> {
             sha256: row.sha256,
             ..Preview::plain(PreviewState::Ready)
         },
-        (_, Some(PreviewFailure::NotAllowed)) => Preview::plain(if allowed.spreadsheets {
-            PreviewState::Available
-        } else {
-            PreviewState::NoConverter
-        }),
         (_, reason) => Preview {
             reason,
             retry_at: row.retry_at,
@@ -249,8 +241,7 @@ pub async fn request(state: &AppState, user: Uuid, file: &Attachment) -> ApiResu
          SELECT id, $2 FROM attachment_contents WHERE id = $1 FOR KEY SHARE
          ON CONFLICT (content_id) DO UPDATE
                 SET state = 'waiting', reason = NULL, retry_at = NULL, requested_at = now()
-              WHERE p.state = 'failed' AND (p.reason = 'not_allowed'
-                    OR (p.reason = 'unavailable' AND p.retry_at <= now()))",
+              WHERE p.state = 'failed' AND p.reason = 'unavailable' AND p.retry_at <= now()",
     )
     .bind(file.content_id)
     .bind(user)
@@ -365,6 +356,8 @@ async fn claim(db: &PgPool, converter: &Converter) -> sqlx::Result<Option<Claime
 enum Outcome {
     Ready(Pdf),
     Failed(PreviewFailure),
+    /// Such files were switched off while it waited.
+    NotAllowed,
     /// Try again later; whether that counts as an attempt.
     Again {
         counts: bool,
@@ -380,7 +373,7 @@ impl Outcome {
             Self::Failed(PreviewFailure::OutOfMemory) => "out_of_memory",
             Self::Failed(PreviewFailure::ResultTooLarge) => "result_too_large",
             Self::Failed(PreviewFailure::Unavailable) => "unavailable",
-            Self::Failed(PreviewFailure::NotAllowed) => "not_allowed",
+            Self::NotAllowed => "not_allowed",
             Self::Again { counts: true } => "broken",
             Self::Again { counts: false } => "interrupted",
         }
@@ -389,7 +382,17 @@ impl Outcome {
 
 /// Read the document and have it converted.
 async fn convert(state: &AppState, converter: &Converter, content: Uuid) -> ApiResult<Outcome> {
-    // Again, now that the content is here: it decides, not the detected type.
+    // All files with this content have the same type: it comes from the content.
+    let media_type: Option<String> =
+        sqlx::query_scalar("SELECT media_type FROM attachments WHERE content_id = $1 LIMIT 1")
+            .bind(content)
+            .fetch_optional(&state.db)
+            .await?;
+    let media_type = media_type.unwrap_or_default();
+    let allowed = allowed(state).await?;
+    if !converter::safety(&media_type).is_some_and(|safety| allowed.allows(safety)) {
+        return Ok(Outcome::NotAllowed);
+    }
     let mut bytes = Vec::new();
     for seq in 0.. {
         let chunk = store::CHUNKS
@@ -404,14 +407,14 @@ async fn convert(state: &AppState, converter: &Converter, content: Uuid) -> ApiR
             break;
         }
     }
-    let Some(document) = Document::new(bytes) else {
-        return Ok(Outcome::Failed(PreviewFailure::Unreadable));
+    let ready = tokio::task::spawn_blocking(move || Document::new(&media_type, bytes)).await;
+    let conversion = async {
+        converter
+            .convert(ready.map_err(|_| Failure::Unreadable)??)
+            .await
     };
-    if !allowed(state).await?.allows(document.kind) {
-        return Ok(Outcome::Failed(PreviewFailure::NotAllowed));
-    }
     let result = tokio::select! {
-        result = converter.convert(document) => result,
+        result = conversion => result,
         () = state.shutdown.triggered() => return Ok(Outcome::Again { counts: false }),
     };
     Ok(match result {
@@ -489,6 +492,14 @@ async fn finish(state: &AppState, it: &Claimed, outcome: Outcome) -> sqlx::Resul
             .await?;
             (PreviewState::Failed, Some(reason))
         }
+        // As if nobody had asked.
+        Outcome::NotAllowed => {
+            sqlx::query("DELETE FROM attachment_previews WHERE content_id = $1")
+                .bind(it.content_id)
+                .execute(&mut *tx)
+                .await?;
+            (PreviewState::NoConverter, None)
+        }
         Outcome::Again { counts } => {
             sqlx::query(
                 "UPDATE attachment_previews
@@ -502,10 +513,6 @@ async fn finish(state: &AppState, it: &Claimed, outcome: Outcome) -> sqlx::Resul
             .await?;
             (PreviewState::Waiting, None)
         }
-    };
-    let (now, reason) = match reason {
-        Some(PreviewFailure::NotAllowed) => (PreviewState::NoConverter, None),
-        other => (now, other),
     };
     announce(&mut tx, it.content_id, now, reason).await?;
     tx.commit().await

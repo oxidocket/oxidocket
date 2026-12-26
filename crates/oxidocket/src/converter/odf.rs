@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! `OpenDocument` texts and presentations, made again from the parts we know:
+//! the content, styles, settings, metadata and pictures.
+//!
+//! Such a file refers to its parts with `xlink:href`, and could load anything
+//! with it. So it is kept only on elements that show a picture, and only for a
+//! picture that we copied. Objects, charts and formulas are files of their own
+//! inside the document. They are left out, and readers see the picture that
+//! programs store next to each. Documents within an element, forms, scripts,
+//! and data that comes from elsewhere are not in the lists below.
+
+use std::{collections::HashMap, fmt::Write as _};
+
+use super::{
+    image,
+    xml::{self, Attribute, Rules, Scope},
+    zip::{Archive, Budget, Refused, Writer},
+};
+
+const OFFICE: &str = "office";
+const DRAW: &str = "draw";
+const STYLE: &str = "style";
+const TEXT: &str = "text";
+const PRESENTATION: &str = "presentation";
+const CONFIG: &str = "config";
+const LOEXT: &str = "loext";
+const XLINK: &str = "xlink";
+/// Elements and attributes: all are kept.
+const PLAIN: &str = "plain";
+/// Only attributes, and the beginnings of formulas.
+const VALUES: &str = "values";
+
+#[rustfmt::skip] // one per line
+const NAMESPACES: &[(&str, &str)] = &[
+    ("urn:oasis:names:tc:opendocument:xmlns:office:1.0", OFFICE),
+    ("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", DRAW),
+    ("urn:oasis:names:tc:opendocument:xmlns:style:1.0", STYLE),
+    ("urn:oasis:names:tc:opendocument:xmlns:text:1.0", TEXT),
+    ("urn:oasis:names:tc:opendocument:xmlns:presentation:1.0", PRESENTATION),
+    ("urn:oasis:names:tc:opendocument:xmlns:config:1.0", CONFIG),
+    ("urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0", LOEXT),
+    ("http://www.w3.org/1999/xlink", XLINK),
+    ("urn:oasis:names:tc:opendocument:xmlns:table:1.0", PLAIN),
+    ("urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0", PLAIN),
+    ("urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", PLAIN),
+    ("urn:oasis:names:tc:opendocument:xmlns:dr3d:1.0", PLAIN),
+    ("urn:oasis:names:tc:opendocument:xmlns:meta:1.0", PLAIN),
+    ("http://purl.org/dc/elements/1.1/", PLAIN),
+    ("urn:openoffice:names:experimental:ooo-ms-interop:xmlns:field:1.0", PLAIN),
+    ("urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0", VALUES),
+    ("urn:oasis:names:tc:opendocument:xmlns:of:1.2", VALUES),
+    ("http://openoffice.org/2004/office", VALUES),
+    ("http://openoffice.org/2004/writer", VALUES),
+    ("http://openoffice.org/2004/calc", VALUES),
+    ("http://openoffice.org/2009/office", VALUES),
+    ("http://openoffice.org/2010/draw", VALUES),
+    ("http://openoffice.org/2009/table", VALUES),
+    ("http://www.w3.org/TR/css3-text/", VALUES),
+];
+
+/// The members besides the pictures, and their first elements.
+const MEMBERS: [(&str, &str); 4] = [
+    ("content.xml", "document-content"),
+    ("styles.xml", "document-styles"),
+    ("settings.xml", "document-settings"),
+    ("meta.xml", "document-meta"),
+];
+
+struct Part<'a, 'b> {
+    archive: &'a Archive<'a>,
+    budget: &'a Budget,
+    out: &'b mut Writer,
+    /// By member: the new name, unless it is not a picture we know.
+    pictures: &'b mut HashMap<String, Option<String>>,
+    /// New names with their media types.
+    types: &'b mut Vec<(String, &'static str)>,
+    root: &'static str,
+    /// Of the format, as the first element says.
+    version: Option<String>,
+    /// What may be in `office:body`.
+    body: &'static str,
+}
+
+impl Part<'_, '_> {
+    /// Whether an element is one we know.
+    fn keeps(&self, ns: &str, name: &str, attributes: &[Attribute]) -> bool {
+        match ns {
+            OFFICE => {
+                name == self.root
+                    || name == self.body
+                    || matches!(
+                        name,
+                        "automatic-styles"
+                            | "styles"
+                            | "master-styles"
+                            | "font-face-decls"
+                            | "body"
+                            | "settings"
+                            | "meta"
+                            | "annotation"
+                            | "annotation-end"
+                            | "change-info"
+                    )
+            }
+            DRAW => matches!(
+                name,
+                "page"
+                    | "frame"
+                    | "image"
+                    | "text-box"
+                    | "rect"
+                    | "line"
+                    | "polyline"
+                    | "polygon"
+                    | "regular-polygon"
+                    | "path"
+                    | "circle"
+                    | "ellipse"
+                    | "g"
+                    | "connector"
+                    | "caption"
+                    | "measure"
+                    | "custom-shape"
+                    | "enhanced-geometry"
+                    | "equation"
+                    | "handle"
+                    | "glue-point"
+                    | "page-thumbnail"
+                    | "layer-set"
+                    | "layer"
+                    | "gradient"
+                    | "hatch"
+                    | "fill-image"
+                    | "opacity"
+                    | "marker"
+                    | "stroke-dash"
+                    | "a"
+                    | "contour-polygon"
+                    | "contour-path"
+            ),
+            LOEXT => matches!(
+                name,
+                "graphic-properties"
+                    | "content-control"
+                    | "gradient-stop"
+                    | "opacity-stop"
+                    | "theme"
+                    | "theme-colors"
+                    | "color"
+                    | "complex-color"
+                    | "transformation"
+                    | "table"
+            ),
+            PRESENTATION => !matches!(name, "sound" | "event-listener"),
+            // Settings of a printer are bytes for its driver.
+            CONFIG => attributes
+                .iter()
+                .find(|a| a.ns == CONFIG && a.name == "type")
+                .is_none_or(|a| {
+                    matches!(
+                        &*a.value,
+                        "boolean" | "short" | "int" | "long" | "double" | "string" | "datetime"
+                    )
+                }),
+            STYLE | TEXT | PLAIN => true,
+            _ => false,
+        }
+    }
+
+    /// The new name of the picture `href`, copied if it is the first time.
+    fn picture(&mut self, href: &str) -> Result<Option<String>, Refused> {
+        let member = super::percent_decoded(href);
+        let member = member.strip_prefix("./").unwrap_or(&member).to_lowercase();
+        if let Some(name) = self.pictures.get(&member) {
+            return Ok(name.clone());
+        }
+        let image = match self.archive.open(&member, self.budget) {
+            Some(input) => image::read(input)?,
+            None => None,
+        };
+        let name = match image {
+            Some(image) => {
+                let name = format!("Pictures/{}.{}", self.pictures.len() + 1, image.extension);
+                self.out.add(&name, &image.bytes)?;
+                self.types.push((name.clone(), image.media_type));
+                Some(name)
+            }
+            None => None,
+        };
+        self.pictures.insert(member, name.clone());
+        Ok(name)
+    }
+}
+
+impl Rules for Part<'_, '_> {
+    fn namespace(uri: &str) -> Option<&'static str> {
+        NAMESPACES
+            .iter()
+            .find(|(known, _)| *known == uri)
+            .map(|(_, name)| *name)
+    }
+
+    fn root(&self, ns: &str, name: &str) -> bool {
+        (ns, name) == (OFFICE, self.root)
+    }
+
+    fn element(
+        &mut self,
+        ns: &str,
+        name: &str,
+        attributes: &mut Vec<Attribute>,
+        _: &Scope,
+    ) -> Result<bool, Refused> {
+        if !self.keeps(ns, name, attributes) {
+            return Ok(false);
+        }
+        if ns == OFFICE && name == self.root {
+            self.version = attributes
+                .iter()
+                .find(|a| a.ns == OFFICE && a.name == "version")
+                .map(|a| a.value.to_string())
+                .filter(|v| v.len() < 8 && v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        }
+        attributes.retain(|a| {
+            a.ns != OFFICE
+                || matches!(
+                    a.name,
+                    "value-type"
+                        | "value"
+                        | "date-value"
+                        | "time-value"
+                        | "boolean-value"
+                        | "string-value"
+                        | "currency"
+                        | "version"
+                        | "mimetype"
+                        | "name"
+                        | "display"
+                )
+        });
+        let Some(at) = attributes
+            .iter()
+            .position(|a| a.ns == XLINK && a.name == "href")
+        else {
+            return Ok(true);
+        };
+        let shows = matches!(
+            (ns, name),
+            (DRAW, "image" | "fill-image")
+                | (STYLE, "background-image")
+                | (TEXT, "list-level-style-image")
+        );
+        if shows {
+            let Some(name) = self.picture(&attributes[at].value)? else {
+                return Ok(false);
+            };
+            attributes[at].value = name.into();
+        } else if !attributes[at].value.starts_with('#') {
+            attributes.remove(at);
+        }
+        Ok(true)
+    }
+}
+
+/// The document made again, at most `most` bytes. `presentation`: what it must
+/// be; otherwise a text.
+pub fn rebuild(
+    archive: &Archive,
+    budget: &Budget,
+    presentation: bool,
+    most: usize,
+) -> Result<Vec<u8>, Refused> {
+    let body = if presentation { "presentation" } else { "text" };
+    let media_type = format!("application/vnd.oasis.opendocument.{body}");
+    let mimetype = archive
+        .open("mimetype", budget)
+        .ok_or(Refused::Broken)?
+        .bytes(100)?;
+    if mimetype != media_type.as_bytes() {
+        return Err(Refused::Broken);
+    }
+    let mut out = Writer::new(most);
+    out.add_stored("mimetype", media_type.as_bytes())?;
+    let mut pictures = HashMap::new();
+    let mut types = Vec::new();
+    let mut version = None;
+    for (member, root) in MEMBERS {
+        let Some(input) = archive.open(member, budget) else {
+            if member == "content.xml" {
+                return Err(Refused::Broken);
+            }
+            continue;
+        };
+        let mut rules = Part {
+            archive,
+            budget,
+            out: &mut out,
+            pictures: &mut pictures,
+            types: &mut types,
+            root,
+            version: None,
+            body,
+        };
+        let content = xml::copy(input, budget, &mut rules)?;
+        if member == "content.xml" {
+            version = rules.version;
+        }
+        out.add(member, &content)?;
+        types.push((member.to_owned(), "text/xml"));
+    }
+    // LibreOffice takes the file for damaged if this is not the same version.
+    let version = version.map_or_else(String::new, |v| format!(" manifest:version=\"{v}\""));
+    let mut manifest = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"{version}><manifest:file-entry manifest:full-path=\"/\"{version} manifest:media-type=\"{media_type}\"/>"
+    );
+    for (name, media_type) in types {
+        let media_type = media_type.replace('"', "&quot;");
+        let _ = write!(
+            manifest,
+            "<manifest:file-entry manifest:full-path=\"{name}\" manifest:media-type=\"{media_type}\"/>"
+        );
+    }
+    manifest.push_str("</manifest:manifest>");
+    out.add("META-INF/manifest.xml", manifest.as_bytes())?;
+    out.finish()
+}

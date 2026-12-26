@@ -118,8 +118,8 @@ pub struct Facts {
     pub settings_problems: Vec<String>,
     pub email: EmailState,
     pub converter: ConverterState,
-    /// `spreadsheet_previews_enabled`.
-    pub spreadsheet_previews: bool,
+    /// `unsafe_previews_enabled`.
+    pub unsafe_previews: bool,
 }
 
 /// Queue waits above these are suspicious / alarming.
@@ -505,15 +505,15 @@ fn converter(f: &Facts) -> Check {
             "The document converter does not answer",
             "OXIDOCKET_CONVERTER_URL is set, but its /health does not answer with 200, so office documents have no previews. Check that the converter runs and that the network policy lets this pod reach it.",
         ),
-        ConverterState::Ready if f.spreadsheet_previews => (
+        ConverterState::Ready if f.unsafe_previews => (
             Status::Warn,
-            "Office previews work, spreadsheets included",
-            "The importer for spreadsheets in LibreOffice had a hole without a fix when this release was made (GHSA-84jm-m229-j23p). Turn spreadsheet previews off unless you trust everyone who can attach files, or run a converter that is fixed.",
+            "Office previews work, unsafe formats included",
+            "Spreadsheets and old formats (.xls, .doc, .ppt, .rtf) go to LibreOffice as they are. It had a hole without a fix when this release was made: a crafted spreadsheet can run code in the converter (GHSA-84jm-m229-j23p). Turn them off unless you trust everyone who can attach files, or run a converter that is fixed.",
         ),
         ConverterState::Ready => (
             Status::Ok,
             "Office previews work",
-            "The document converter answers.",
+            "The document converter answers. Spreadsheets and old formats are off. LibreOffice still reads the text documents and presentations of everyone who can attach files, cleaned by OxiDocket first, so keep the converter without a way out.",
         ),
     };
     let check = check("converter", status, title, hint, PREVIEW_DOCS);
@@ -605,7 +605,7 @@ mod tests {
             settings_problems: vec![],
             email: EmailState::Ready,
             converter: ConverterState::Ready,
-            spreadsheet_previews: false,
+            unsafe_previews: false,
         }
     }
 
@@ -850,12 +850,12 @@ mod tests {
             assert_eq!(seen(&f, "converter"), bad(status, title, None));
         }
         f.converter = ConverterState::Ready;
-        f.spreadsheet_previews = true;
+        f.unsafe_previews = true;
         assert_eq!(
             seen(&f, "converter"),
             bad(
                 Warn,
-                "Office previews work, spreadsheets included",
+                "Office previews work, unsafe formats included",
                 Some("/admin/settings#attachments")
             )
         );

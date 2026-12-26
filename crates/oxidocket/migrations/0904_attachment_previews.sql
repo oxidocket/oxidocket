@@ -9,9 +9,8 @@ CREATE TABLE attachment_previews (
     content_id      uuid PRIMARY KEY REFERENCES attachment_contents (id) ON DELETE CASCADE,
     state           text NOT NULL DEFAULT 'waiting'
                     CHECK (state IN ('waiting', 'converting', 'ready', 'failed')),
-    -- `not_allowed`: it turned out to be a spreadsheet while those were off.
     reason          text CHECK (reason IN ('unreadable', 'timeout', 'out_of_memory',
-                                           'result_too_large', 'unavailable', 'not_allowed')),
+                                           'result_too_large', 'unavailable')),
     -- Who asked first. People take turns.
     requested_by    uuid REFERENCES users (id) ON DELETE SET NULL,
     requested_at    timestamptz NOT NULL DEFAULT now(),

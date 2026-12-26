@@ -2289,6 +2289,7 @@ dependencies = [
  "openidconnect",
  "openssl",
  "oxidocket",
+ "percent-encoding",
  "prometheus-client",
  "quick-xml 0.42.0",
  "rand 0.10.5",

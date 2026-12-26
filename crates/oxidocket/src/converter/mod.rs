@@ -16,6 +16,11 @@
 //!   only if it begins like a PDF. Its error texts are neither stored nor shown.
 
 mod document;
+mod image;
+mod odf;
+mod ooxml;
+mod xml;
+mod zip;
 
 use std::{
     fmt,
@@ -23,10 +28,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::body::Bytes;
 use openidconnect::reqwest::{self, StatusCode, header};
 use uuid::Uuid;
 
-pub use document::{Document, Kind, kind_of_type};
+pub use document::{Document, Safety, safety};
 
 /// The largest document that is converted. It is held in memory.
 pub const MAX_SOURCE: u64 = 25 << 20;
@@ -41,6 +47,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(90);
 
 const CONNECT: Duration = Duration::from_secs(5);
 const HEALTH: Duration = Duration::from_secs(2);
+/// How long to look for a converter that is free: a part of the time limit.
+const BUSY: u32 = 3;
+const BUSY_PAUSE: Duration = Duration::from_millis(500);
 
 /// Where the converter is (`OXIDOCKET_CONVERTER_URL`), and how many documents
 /// it gets at once (`OXIDOCKET_CONVERTER_PARALLEL`).
@@ -126,8 +135,11 @@ impl Converter {
     }
 
     /// Convert `document` to PDF. Holds the document and the PDF in memory.
+    ///
+    /// A converter does one document at a time and refuses others at once (429),
+    /// so its time limit is never used up by someone else's. Behind the address
+    /// there can be several, and one of them is free: ask again.
     pub async fn convert(&self, document: Document) -> Result<Pdf, Failure> {
-        let started = Instant::now();
         let failed = |e: &reqwest::Error| {
             if e.is_connect() {
                 Failure::Unavailable
@@ -140,17 +152,29 @@ impl Converter {
         // Nobody can know it, so no document can end its part of the form and
         // add another file or field.
         let boundary = Uuid::now_v7().simple().to_string();
-        let mut res = CLIENT
-            .post(format!("{}/forms/libreoffice/convert", self.base))
-            .timeout(self.timeout)
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(form(&boundary, &document))
-            .send()
-            .await
-            .map_err(|e| failed(&e))?;
+        let form = Bytes::from(form(&boundary, &document));
+        drop(document);
+        let asked = Instant::now();
+        let (mut res, started) = loop {
+            let started = Instant::now();
+            let res = CLIENT
+                .post(format!("{}/forms/libreoffice/convert", self.base))
+                .timeout(self.timeout)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(form.clone())
+                .send()
+                .await
+                .map_err(|e| failed(&e))?;
+            if res.status() != StatusCode::TOO_MANY_REQUESTS
+                || asked.elapsed() * BUSY > self.timeout
+            {
+                break (res, started);
+            }
+            tokio::time::sleep(BUSY_PAUSE).await;
+        };
         match res.status() {
             StatusCode::OK => {}
             StatusCode::BAD_REQUEST => return Err(Failure::Unreadable),
@@ -182,6 +206,13 @@ impl Converter {
             bytes,
         })
     }
+}
+
+/// A part of a package named in a URL: `%20` is a space.
+fn percent_decoded(text: &str) -> String {
+    percent_encoding::percent_decode_str(text)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// The form with the document, and how to convert it.

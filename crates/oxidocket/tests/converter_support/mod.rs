@@ -7,7 +7,8 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::{
-    io::Write as _,
+    collections::BTreeMap,
+    io::{Read as _, Write as _},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -33,6 +34,8 @@ pub enum Answer {
     After(Duration, u16, Vec<u8>),
     /// 200, and then a byte now and then, without end.
     Drip,
+    /// 429 so many times, then a PDF.
+    Busy(usize),
     /// A redirect to this address.
     Redirect(String),
     /// Close the connection halfway through the answer.
@@ -46,6 +49,14 @@ pub struct Received {
     pub path: String,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+}
+
+impl Received {
+    /// The members of the document that was sent.
+    pub fn members(&self) -> BTreeMap<String, String> {
+        let start = self.body.windows(4).position(|w| w == b"PK\x03\x04");
+        unzip(&self.body[start.unwrap()..])
+    }
 }
 
 #[derive(Clone)]
@@ -145,6 +156,11 @@ async fn receive(
             });
             respond(200, Body::from_stream(pieces))
         }
+        Answer::Busy(0) => respond(200, pdf(1).into()),
+        Answer::Busy(n) => {
+            *fake.answer.lock().unwrap() = Answer::Busy(n - 1);
+            respond(429, Body::empty())
+        }
         Answer::Redirect(to) => Response::builder()
             .status(307)
             .header("location", to)
@@ -221,41 +237,108 @@ pub fn zip(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
     out
 }
 
-/// The list of types in an Office document whose main part has this type.
-pub fn content_types(main: &str) -> String {
-    format!(
-        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/a.xml" ContentType="application/vnd.openxmlformats-officedocument.{main}+xml"/></Types>"#
-    )
+/// The members of a zip file that has their sizes before each, as text.
+pub fn unzip(mut zip: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    while zip.starts_with(b"PK\x03\x04") {
+        let n = |at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+        let (deflated, packed, name) = (n(8) == 8, n(18) + (n(20) << 16), n(26));
+        let data = &zip[30 + name..30 + name + packed];
+        let mut content = Vec::new();
+        if deflated {
+            let mut unpacked = flate2::read::DeflateDecoder::new(data);
+            unpacked.read_to_end(&mut content).unwrap();
+        } else {
+            content.extend(data);
+        }
+        let name = String::from_utf8(zip[30..30 + name].to_vec()).unwrap();
+        let content = String::from_utf8_lossy(&content).into_owned();
+        assert!(out.insert(name, content).is_none());
+        zip = &zip[30 + n(26) + packed..];
+    }
+    out
 }
 
-/// An Office document: the type of the main part, and the directory of its
-/// parts, which decides the detected type. `mark` is found in the request.
-pub fn office(main: &str, dir: &str, mark: &str) -> Vec<u8> {
-    zip(&[
-        ("[Content_Types].xml", content_types(main).as_bytes(), true),
-        (&format!("{dir}/a.xml"), mark.as_bytes(), false),
-    ])
+const RELATIONS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// The namespaces that the documents here use.
+pub const OFFICE: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#;
+pub const OPEN: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+
+/// A list of relations: id, type, target. A type without `:` is one of Office,
+/// a target with one is outside.
+pub fn relations(list: &[(&str, &str, &str)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (id, kind, target) in list {
+        let kind = if kind.contains(':') {
+            (*kind).to_owned()
+        } else {
+            format!("{RELATIONS}/{kind}")
+        };
+        let mode = if target.contains(':') {
+            " TargetMode=\"External\""
+        } else {
+            ""
+        };
+        write!(
+            out,
+            r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"{mode}/>"#
+        )
+        .unwrap();
+    }
+    out + "</Relationships>"
 }
 
+/// A Word file with this body, and more members.
+pub fn word(body: &str, more: &[(&str, &[u8])]) -> Vec<u8> {
+    let main = format!("<w:document {OFFICE}><w:body>{body}</w:body></w:document>");
+    package("word/document.xml", &main, more)
+}
+
+/// An Office file with this main part.
+pub fn package(name: &str, main: &str, more: &[(&str, &[u8])]) -> Vec<u8> {
+    let root = relations(&[("rId1", "officeDocument", name)]);
+    let mut members = vec![
+        ("[Content_Types].xml", &b"<Types/>"[..], true),
+        ("_rels/.rels", root.as_bytes(), true),
+        (name, main.as_bytes(), true),
+    ];
+    members.extend(more.iter().map(|(name, content)| (*name, *content, false)));
+    zip(&members)
+}
+
+/// Word, with the text `mark`.
 pub fn docx(mark: &str) -> Vec<u8> {
-    office("wordprocessingml.document.main", "word", mark)
+    let mark = mark.replace('<', "&lt;");
+    word(&format!("<w:p><w:r><w:t>{mark}</w:t></w:r></w:p>"), &[])
+}
+
+pub fn pptx() -> Vec<u8> {
+    let main = format!("<p:presentation {OFFICE}/>");
+    package("ppt/presentation.xml", &main, &[])
 }
 
 pub fn xlsx(mark: &str) -> Vec<u8> {
-    office("spreadsheetml.sheet.main", "xl", mark)
+    let main = format!("<x:workbook {OFFICE}>{mark}</x:workbook>");
+    package("xl/workbook.xml", &main, &[])
 }
 
-pub fn pptx(mark: &str) -> Vec<u8> {
-    office("presentationml.presentation.main", "ppt", mark)
-}
-
-/// An `OpenDocument` file (`text`, `spreadsheet` or `presentation`).
-pub fn open_document(kind: &str) -> Vec<u8> {
-    let kind = format!("application/vnd.oasis.opendocument.{kind}");
-    zip(&[
-        ("mimetype", kind.as_bytes(), false),
-        ("content.xml", b"<x/>", true),
-    ])
+/// An `OpenDocument` file (`text`, `spreadsheet` or `presentation`) with this
+/// in its body, and more members.
+pub fn open_document(kind: &str, body: &str, more: &[(&str, &[u8])]) -> Vec<u8> {
+    let mimetype = format!("application/vnd.oasis.opendocument.{kind}");
+    let content = format!(
+        "<office:document-content {OPEN}><office:body><office:{kind}>{body}</office:{kind}></office:body></office:document-content>"
+    );
+    let mut members = vec![
+        ("mimetype", mimetype.as_bytes(), false),
+        ("content.xml", content.as_bytes(), true),
+    ];
+    members.extend(more.iter().map(|(name, content)| (*name, *content, false)));
+    zip(&members)
 }
 
 /// A document from before 2007 with these streams in it.
