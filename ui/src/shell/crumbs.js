@@ -47,7 +47,8 @@ export function crumbsFor(nav, page = {}) {
       const href = `/projects/${encodeURIComponent(project)}`;
       const head = [{ label: 'Projects', href: '/projects' }, { label: page.project || project, href, mono: !page.project, short: project }];
       const pages = { label: 'Pages', href: `${href}/pages` };
-      const view = nav.query?.view;
+      // Someone who may not edit reads the page, whatever the address says.
+      const view = page.view ?? nav.query?.view;
       if (!nav.params.path && !nav.params.id) {
         const screen = { new: 'New page', trash: 'Trash' }[view];
         return screen ? [...head, pages, { label: screen }] : [...head, { label: 'Pages' }];

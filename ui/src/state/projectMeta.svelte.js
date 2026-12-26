@@ -5,6 +5,7 @@
 // One instance per project key, shared and kept fresh over SSE while any
 // screen follows it.
 import { api } from '../lib/api.js';
+import { makeShared } from '../lib/shared.svelte.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { loadProjects, projects } from './projects.svelte.js';
@@ -210,6 +211,6 @@ const cache = new Map();
 /** The shared metadata for a project key (case-insensitive). Call `.load()`. */
 export function projectMeta(key) {
   const k = String(key).toUpperCase();
-  if (!cache.has(k)) cache.set(k, new ProjectMeta(k));
+  if (!cache.has(k)) cache.set(k, makeShared(() => new ProjectMeta(k)));
   return cache.get(k);
 }

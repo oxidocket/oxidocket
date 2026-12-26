@@ -4,6 +4,7 @@
 // The tree as a keyboard and a screen reader meet it.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { fakeLayout } from '../editor/testing.js';
 
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), list: vi.fn(async () => []) } }));
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
@@ -38,6 +39,7 @@ async function press(...keys) {
 }
 
 beforeEach(() => {
+  fakeLayout();
   localStorage.clear();
   window.scrollBy = vi.fn();
   api.get.mockResolvedValue([node('a', null, '10', 'Guide'), node('b', 'a', '10', 'Install'), node('c', 'a', '20', 'Backups'), node('d', null, '20', 'Notes')]);
@@ -91,7 +93,23 @@ describe('moving by keyboard', () => {
     expect(api.post).toHaveBeenCalledWith('/pages/d/move', { parent_id: 'a', after_id: 'b' });
     expect(focused()).toBe('Notes');
   });
+  it('puts it back when Tab or a click leads away, and leaves the focus there', async () => {
+    await open();
+    const button = document.body.appendChild(document.createElement('button'));
+    for (const away of [() => press('Tab'), () => button.focus()]) {
+      item('Notes').focus();
+      await press(' ', 'ArrowRight');
+      expect(names()).toEqual(['Guide', '.Install', '.Backups', '.Notes']);
+      await away();
+      await vi.waitFor(() => (flushSync(), expect(spoken()).toBe('Back where it was.')));
+      expect(names().at(-1)).toBe('Notes');
+      expect(document.querySelector('.grabbed')).toBeNull();
+    }
+    expect(document.activeElement).toBe(button);
+    expect(api.post).not.toHaveBeenCalled();
+  });
   it('puts it back with Escape', async () => {
+
     await open();
     item('Notes').focus();
     await press(' ', 'ArrowUp', 'Escape');
@@ -99,6 +117,121 @@ describe('moving by keyboard', () => {
     expect(spoken()).toBe('Back where it was.');
     expect(api.post).not.toHaveBeenCalled();
   });
+});
+
+describe('dragging', () => {
+  const ROW = 30;
+  /** Rows 30px high from the top of the window, 300px wide. */
+  function layout() {
+    const tree = document.querySelector('[role=tree]');
+    tree.getBoundingClientRect = () => new DOMRect(0, 0, 300, items().length * ROW);
+  }
+  function pointer(type, target, x, y) {
+    const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+    Object.assign(e, { pointerType: 'mouse', isPrimary: true });
+    target.dispatchEvent(e);
+    flushSync();
+  }
+  async function drag(name, x, y) {
+    layout();
+    const row = item(name);
+    pointer('pointerdown', row, 40, parseInt(row.style.top) + 15);
+    pointer('pointermove', window, 60, parseInt(row.style.top) + 25);
+    pointer('pointermove', window, x, y);
+  }
+  it('drops a page into another, where it was let go', async () => {
+    await open();
+    await drag('Notes', 60, 15);
+    expect(document.querySelector('.inside').getAttribute('aria-label')).toBe('Guide');
+    pointer('pointerup', window, 60, 15);
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/pages/d/move', expect.objectContaining({ parent_id: 'a' })));
+  });
+  it('changes nothing with Escape, or when let go elsewhere', async () => {
+    await open();
+    await drag('Notes', 60, 15);
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    pointer('pointerup', window, 60, 15);
+    // The button goes up over a row: that is not a click on it.
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+    item('Notes').querySelector('a').dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    await drag('Notes', 900, 15);
+    pointer('pointerup', window, 900, 15);
+    expect(document.querySelector('div.ghost')).toBeNull();
+    expect(api.post).not.toHaveBeenCalled();
+  });
+});
+
+describe('typing a name', () => {
+  it('goes to the next page that starts like it', async () => {
+    api.get.mockResolvedValue(['Notes', 'Backups', 'Networking', 'New hires'].map((t, i) => node(`n${i}`, null, String(i), t)));
+    await open();
+    item('Notes').focus();
+    await press('n');
+    expect(focused()).toBe('Networking');
+    await press('e', 'w');
+    expect(focused()).toBe('New hires');
+    await new Promise((done) => setTimeout(done, 800));
+    await press('b');
+    expect(focused()).toBe('Backups');
+    // The same letter again: the next one.
+    await new Promise((done) => setTimeout(done, 800));
+    await press('n', 'n');
+    expect(focused()).toBe('New hires');
+  });
+  it('never does something to the open page instead of the row', async () => {
+    const seen = vi.fn();
+    window.addEventListener('keydown', seen);
+    await open({}, { currentId: 'a' });
+    item('Notes').focus();
+    await press('m', 'e');
+    expect(seen).not.toHaveBeenCalled();
+    window.removeEventListener('keydown', seen);
+  });
+});
+
+describe('when the focused page goes away', () => {
+  const others = [node('a', null, '10', 'Guide'), node('b', 'a', '10', 'Install'), node('d', null, '20', 'Notes')];
+  it('hands the focus to its neighbor', async () => {
+    await open();
+    home.store.expandAll();
+    flushSync();
+    item('Backups').focus();
+    api.get.mockResolvedValue(others);
+    await home.store.load({ force: true });
+    await vi.waitFor(() => (flushSync(), expect(focused()).toBe('Notes')));
+    api.get.mockResolvedValue(others.slice(0, 2));
+    await home.store.load({ force: true });
+    await vi.waitFor(() => (flushSync(), expect(focused()).toBe('Install')));
+  });
+  it('hands it to the page above when its branch closes', async () => {
+    await open();
+    home.store.expandAll();
+    flushSync();
+    item('Backups').focus();
+    home.store.collapseAll();
+    await vi.waitFor(() => (flushSync(), expect(focused()).toBe('Guide')));
+  });
+  it('takes no focus that was elsewhere', async () => {
+    await open();
+    const button = document.body.appendChild(document.createElement('button'));
+    item('Notes').focus();
+    button.focus();
+    api.get.mockResolvedValue(others.slice(0, 2));
+    await home.store.load({ force: true });
+    flushSync();
+    await new Promise((done) => setTimeout(done, 20));
+    expect(document.activeElement).toBe(button);
+  });
+});
+
+it('Delete moves the page to the trash, and the focus to its neighbor', async () => {
+  await open();
+  item('Guide').focus();
+  await press('Delete');
+  expect(api.delete).toHaveBeenCalledWith('/pages/a');
+  expect(names()).toEqual(['Notes']);
+  await vi.waitFor(() => expect(focused()).toBe('Notes'));
 });
 
 describe('who may change it', () => {

@@ -21,6 +21,7 @@
   import { canCreateIssues } from '../lib/projects.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
   import { confirmAction, confirmState } from '../state/confirm.svelte.js';
+  import { watchUnsaved } from '../state/leaveGuard.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
@@ -97,6 +98,8 @@
 
   /** Typed something? Then closing asks first. */
   const dirty = $derived(!!(summary.trim() || description.trim()));
+
+  $effect(() => watchUnsaved(() => (editor?.flush(), open && dirty)));
 
   async function requestClose() {
     editor?.flush();

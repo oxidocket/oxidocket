@@ -14,7 +14,10 @@
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
   import { api } from '../../lib/api.js';
-  import { clearDraft, loadDraft, saveDraft } from '../../lib/drafts.js';
+  import KeptTexts from './KeptTexts.svelte';
+  import { showsIssue } from '../../lib/issueKeys.js';
+  import { guardUnsaved } from '../../state/leaveGuard.js';
+  import { clearDraft, loadDraft, restAfter, saveDraft } from '../../lib/drafts.js';
   import { writesPaused } from '../../state/instance.svelte.js';
   import { describeChange } from '../../lib/activityText.js';
   import { formatDateTime, relativeTime } from '../../lib/format.js';
@@ -23,8 +26,9 @@
   import { session } from '../../state/session.svelte.js';
   import { toast } from '../../state/toasts.svelte.js';
 
-  /** @type {{ issue: any, meta: any, rev?: number }} */
-  let { issue, meta, rev = 0 } = $props();
+  /** `why`: what keeps you from writing here, if you may not.
+   * @type {{ issue: any, meta: any, rev?: number, why?: string }} */
+  let { issue, meta, rev = 0, why = '' } = $props();
 
   let items = $state.raw(null);
   let show = $state('all');
@@ -33,6 +37,9 @@
   let draft = $state('');
   /** The issue `draft` belongs to: switching issues (j/k) loads its own draft. */
   let draftFor = $state(null);
+  /** What was in the box from an earlier visit, and what is being sent. */
+  let found = '';
+  let sending = null;
   $effect(() => {
     const k = key;
     untrack(() => {
@@ -40,7 +47,7 @@
       composer?.flush();
       commentEditor?.flush();
       editing = null;
-      draft = loadDraft(k, 'comment') ?? '';
+      draft = found = loadDraft(k, 'comment') ?? '';
       draftFor = k;
     });
   });
@@ -120,6 +127,20 @@ $effect(() => {
   $effect(() => keepDraft(draft));
   $effect(() => keepEdit(editText));
 
+  // Leaving asks, unless the text was here before or is on its way.
+  $effect(() =>
+    guardUnsaved('Your comment is not sent yet.', (href) => {
+      if (href && showsIssue(href, key)) return false;
+      composer?.flush();
+      commentEditor?.flush();
+      return (!!composer && !!draft.trim() && draft !== found && !(href && draft === sending)) || (!!editing && editText !== items?.find((a) => a.id === editing)?.body);
+    }),
+  );
+  // Who may not write here any more finds an edit below, too.
+  $effect(() => {
+    if (meta.project && !meta.canContribute) editing = null;
+  });
+
   export function focusComposer() {
     composer?.focus();
   }
@@ -127,15 +148,23 @@ $effect(() => {
   async function post(text) {
     if (!text.trim() || posting) return;
     posting = true;
+    const at = key;
+    sending = text;
     try {
       const c = await api.post(`${base}/comments`, { body: text });
-      draft = '';
-      clearDraft(key, 'comment');
+      if (key !== at) return saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? ''));
+      composer?.flush();
+      const writing = !!document.activeElement?.closest('.composer');
+      draft = restAfter(text, draft);
+      // Another text takes the caret away.
+      if (draft && writing) tick().then(() => composer?.focus());
+      saveDraft(at, 'comment', draft);
       items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
     } catch (e) {
       failToast(`Your comment wasn't posted`, e);
     } finally {
       posting = false;
+      sending = null;
     }
   }
 
@@ -254,6 +283,8 @@ $effect(() => {
         <RichEditor bind:this={composer} project={issue.project_key} bind:value={draft} ondraft={keepDraft} label="Add a comment" placeholder="Add a comment…" saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
       </div>
     </div>
+  {:else if meta.project}
+    <KeptTexts issueKey={key} {why} only={(field) => field !== 'description'} />
   {/if}
 </section>
 

@@ -34,7 +34,6 @@
 
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
   const active = $derived(projects.items.filter((p) => !p.is_archived));
-  const visible = $derived(active.slice(0, MAX_PROJECTS));
   // The project in view lists its boards beneath it (none while its tickets
   // are off) and its pages: the whole tree while you read one of them.
   const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings', 'page']);
@@ -43,6 +42,12 @@
     // A permanent link to a page does not say which project it is in.
     return (nav.params?.key ? String(nav.params.key).toUpperCase() : issueUi.contextProject) || null;
   });
+  // It is always listed: after the first few, and also when it is archived.
+  // Not once your access ended, though its screen may still say so.
+  const known = (key) => (projectMeta(key).status === 'missing' ? null : projectMeta(key).project);
+  const inView = $derived(activeKey ? (projects.items.find((p) => p.key === activeKey) ?? known(activeKey)) : null);
+  const first = $derived(active.slice(0, MAX_PROJECTS));
+  const visible = $derived(!inView || first.some((p) => p.key === inView.key) ? first : [...first, inView]);
   const reading = $derived(nav.route?.name === 'page' && pageUi.openId ? pageUi.openId : null);
   const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);
   $effect(() => {
@@ -98,6 +103,7 @@
               <a {href} class="nav-item project" aria-current={nav.path === href ? 'page' : undefined} {@attach tooltip(collapsed ? `${p.name} (${p.key})` : '', { placement: 'right' })}>
                 <ProjectSwatch project={p} />
                 <span class="label">{p.name}</span>
+                {#if p.is_archived}<Icon name="archive" size={14} /><span class="visually-hidden">{' Archived '}</span>{/if}
                 <span class="key mono">{p.key}</span>
               </a>
               {#if !collapsed && p.key === activeKey && (activeBoards?.length || hasPages(p))}

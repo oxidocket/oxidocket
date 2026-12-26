@@ -60,9 +60,38 @@
   margin: var(--space-8) 0;
 }
 
+/* Right-to-left text: the text as a whole decides the side of marks and lists,
+   and each paragraph runs in its own direction. */
+.page-text .markdown :is(p, h1, h2, h3, h4, h5, h6, li, td, th) {
+  text-align: start;
+  unicode-bidi: plaintext;
+}
+.page-text .markdown pre {
+  direction: ltr;
+  text-align: left;
+}
+.page-text .markdown :is(td, th)[align='center'] {
+  text-align: center;
+}
+.page-text .markdown :is(td, th)[align='right'] {
+  text-align: right;
+}
+.page-text[dir] .markdown :is(ul, ol):not([class]) {
+  padding-inline: var(--space-6) 0;
+}
+.page-text .markdown blockquote {
+  padding-inline: var(--space-3) 0;
+  border-inline: 3px solid var(--border-strong);
+  border-inline-end: 0;
+}
+.page-text .markdown :is(pre, table):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* A heading links to itself; the mark shows when you point at it. */
 .page-text .anchor {
-  margin-left: var(--space-2);
+  margin-inline-start: var(--space-2);
   color: var(--text-faint);
   font-weight: var(--weight-regular);
   text-decoration: none;

@@ -17,6 +17,7 @@ import { canWritePages, hasPages } from '../lib/projects.js';
 
 export const pageUi = $state({
   /** The page on the screen (its id), for the tree in the sidebar. @type {string|null} */ openId: null,
+  /** The paragraph an editor should open at. @type {null | import('../lib/pages/place.js').Place} */ place: null,
   /** The page the move dialog is about. @type {null | { id: string, title: string }} */ moving: null,
 });
 

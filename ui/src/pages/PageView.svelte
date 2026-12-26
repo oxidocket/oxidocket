@@ -9,16 +9,18 @@
   import IconButton from '../components/IconButton.svelte';
   import Menu from '../components/Menu.svelte';
   import PausedNote from '../components/PausedNote.svelte';
-  import { loadBasedDraft } from '../lib/drafts.js';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { buildPath, pagesHref } from '../lib/pages/paths.js';
+  import { placeIn } from '../lib/pages/place.js';
   import { childrenOf } from '../lib/pages/tree.js';
+  import { shouldIntercept } from '../lib/router.js';
   import { tooltip } from '../lib/tooltip.js';
   import { writesPaused } from '../state/instance.svelte.js';
-  import { navigate } from '../state/nav.svelte.js';
+  import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
   import Contents from './Contents.svelte';
+  import KeptDraft from './KeptDraft.svelte';
   import PageText from './PageText.svelte';
   import TrashedNote from './TrashedNote.svelte';
 
@@ -36,9 +38,13 @@
   const trail = $derived(page.ancestors.map((a, i) => ({ id: a.id, title: a.title, href: pathOf(page.ancestors.slice(0, i + 1)) })));
   const children = $derived(page.deleted_at ? [] : childrenOf(home.store.tree, page.id));
   const name = $derived(page.updated_by ? page.updated_by.display_name || page.updated_by.username : 'Someone');
-  const kept = $derived(home.mayWrite ? loadBasedDraft(page.short_id, 'page') : null);
+  /** Why what someone wrote here can't be saved now. */
+  const why = $derived(page.deleted_at ? 'The page is in the trash.' : home.archived ? 'The project is archived.' : !home.mayWrite ? 'You can only read this page now.' : 'Changes are paused for maintenance.');
 
-  const edit = () => navigate(`${page.path}?view=edit`);
+  function edit() {
+    pageUi.place = placeIn(text?.blocks());
+    navigate(`${page.path}?view=edit`);
+  }
   const history = () => navigate(`${page.path}?view=history`);
   async function trash() {
     const up = trail.at(-1)?.href ?? pagesHref(home.base);
@@ -52,6 +58,8 @@
   $effect(() => {
     void id;
     const { hash } = location;
+    // Back leads to where one was, also when the address names a section.
+    if (returningToPlace()) return void tick().then(contentReady);
     if (!hash) return;
     // After the shell has moved focus to the title of the new screen.
     const timers = [60, 400].map((ms, i) => setTimeout(() => (i === 0 || Math.abs(scrollY - was) < 2) && (untrack(() => text?.goTo(hash)), (was = scrollY)), ms));
@@ -60,9 +68,28 @@
   });
   function onClick(e) {
     const a = e.target.closest?.('a[href^="#"]');
-    if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey) tick().then(() => text?.goTo(a.getAttribute('href')));
+    if (!a || !shouldIntercept(e, a, location.origin)) return;
+    // The address first: the place we leave belongs to the one before.
+    e.preventDefault();
+    navigate(a.href);
+    text?.goTo(a.hash);
   }
-  const onPop = () => location.hash && text?.goTo(location.hash);
+  let contentsOpen = $state(false);
+  /** @type {HTMLElement} */ let contents = $state();
+  /** Attention went elsewhere, also to the section one chose. */
+  const closeContents = (e) => contentsOpen && !contents?.contains(e.target) && (contentsOpen = false);
+  /** Safari focuses what surrounds a link that is pressed: that is no turning away. */
+  const onFocusIn = (e) => !e.target.contains?.(contents) && closeContents(e);
+  function onContentsKey(e) {
+    if (e.key !== 'Escape' || !contentsOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    contentsOpen = false;
+    contents.querySelector('summary').focus();
+  }
+
+  // An address typed by hand; Back and Forward have a place to return to.
+  const onPop = () => location.hash && !returningToPlace() && text?.goTo(location.hash);
 
   // Text that changes above what you read must not move it: hold on to the
   // element at the top of the window while a new version comes in.
@@ -101,26 +128,30 @@
   });
 </script>
 
-<svelte:window onpopstate={onPop} />
+<svelte:window onpopstate={onPop} onpointerdown={closeContents} onfocusin={onFocusIn} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys; this only scrolls after them) -->
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (links inside handle keys) -->
 <article class="reading" onclick={onClick} aria-labelledby="page-title">
   <div class="column">
     {#if page.deleted_at}<TrashedNote {home} {open} by={who(open.by)} />{/if}
     <header>
       <div class="top">
         <nav class="trail" aria-label="Pages above this one">
+          <!-- On a phone, one name you can read rather than four you cannot. -->
+          <a class="up" href={trail.at(-1)?.href ?? pagesHref(home.base)}><Icon name="chevron-left" size={14} /><span dir="auto">{trail.at(-1)?.title ?? 'Pages'}</span></a>
+          <span class="all">
           <a href={pagesHref(home.base)}>Pages</a>
           {#each trail.length > 2 ? [trail[0], null, trail.at(-1)] : trail as t (t?.id ?? '')}
             <Icon name="chevron-right" size={13} />
             {#if t}
-              <a href={t.href}>{t.title}</a>
+              <a href={t.href} dir="auto">{t.title}</a>
             {:else}
               <Menu label="{trail.length - 2} more pages above" placement="bottom-start" triggerClass="between" items={trail.slice(1, -1).map((m) => ({ label: m.title, icon: 'page', href: m.href }))}>
                 {#snippet trigger()}<Icon name="more" size={16} />{/snippet}
               </Menu>
             {/if}
           {/each}
+          </span>
         </nav>
         <div class="tools">
           <IconButton icon="link" label="Copy permanent link" shortcut="Y" onclick={() => copyLink(page)} />
@@ -132,23 +163,21 @@
           {#if canEdit}<Button icon="pencil" onclick={edit} {@attach tooltip('Edit page', { shortcut: 'E' })}>Edit</Button>{/if}
         </div>
       </div>
-      <h1 id="page-title" tabindex="-1">{page.title}</h1>
-      <p class="by">
+      <h1 id="page-title" tabindex="-1" dir="auto">{page.title}</h1>
+      <div class="by">
         <Avatar user={page.updated_by} size={20} decorative />
         <span>{name} {page.version > 1 ? 'changed this' : 'wrote this'} <time datetime={page.updated_at} title={formatDateTime(page.updated_at)}>{relativeTime(page.updated_at)}</time></span>
-      </p>
+        {#if long}
+          <!-- Where there is no room beside the text; it opens over it. -->
+          <details class="contents-small" bind:open={contentsOpen} bind:this={contents} onkeydown={onContentsKey}>
+            <summary><Icon name="bullets" size={16} /><span>On this page</span></summary>
+            <div class="drop"><Contents {headings} positions={() => text?.positions() ?? []} label={false} /></div>
+          </details>
+        {/if}
+      </div>
       {#if writesPaused()}<PausedNote />{/if}
-      {#if kept}
-        <p class="kept"><Icon name="refresh" size={14} />{canEdit ? 'You have unsaved changes to this page.' : 'Your unsaved changes are kept in this tab.'}{#if canEdit}<a href="{page.path}?view=edit">Continue editing</a>{/if}</p>
-      {/if}
+      <KeptDraft draft={page.short_id} {why} href={canEdit ? `${page.path}?view=edit` : ''} />
     </header>
-
-    {#if long}
-      <details class="contents-small">
-        <summary>On this page</summary>
-        <Contents {headings} positions={() => text?.positions() ?? []} label={false} />
-      </details>
-    {/if}
 
     {#if page.body.trim()}
       <PageText bind:this={text} bind:headings source={page.body} project={home.project} />
@@ -165,7 +194,7 @@
         <ul role="list">
           {#each children as c (c.id)}
             <li>
-              <a href={pathOf([...page.ancestors, page, c])}><Icon name="page" size={16} /><span class="name">{c.title}</span><time datetime={c.updated_at}>{relativeTime(c.updated_at)}</time></a>
+              <a href={pathOf([...page.ancestors, page, c])}><Icon name="page" size={16} /><span class="name" dir="auto">{c.title}</span><time datetime={c.updated_at}>{relativeTime(c.updated_at)}</time></a>
             </li>
           {/each}
         </ul>
@@ -198,8 +227,9 @@
     max-height: calc(100dvh - var(--topbar-height) - var(--space-16));
     overflow-y: auto;
   }
+  /* As tall as what stands above the text in the editor. */
   header {
-    margin-bottom: var(--space-8);
+    margin-bottom: 38px;
   }
   .top {
     display: flex;
@@ -208,11 +238,14 @@
     gap: var(--space-4);
     margin-bottom: var(--space-4);
   }
-  .trail {
+  .trail,
+  .all {
     display: flex;
     align-items: center;
     gap: var(--space-1-5);
     min-width: 0;
+  }
+  .trail {
     color: var(--text-faint);
     font-size: var(--text-sm);
   }
@@ -225,6 +258,9 @@
     text-decoration: none;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .trail .up {
+    display: none;
   }
   .trail a:hover {
     color: var(--text);
@@ -240,7 +276,7 @@
     line-height: 1.12;
     letter-spacing: -0.03em;
     overflow-wrap: anywhere;
-    text-wrap: balance;
+    text-wrap: wrap; /* as in the editor */
   }
   h1:focus {
     outline: none;
@@ -261,8 +297,7 @@
     background: var(--surface-2);
     color: var(--text);
   }
-  .by,
-  .kept {
+  .by {
     display: flex;
     align-items: center;
     gap: var(--space-2);
@@ -321,19 +356,42 @@
   }
   .contents-small {
     display: none;
-    margin-bottom: var(--space-6);
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    position: relative;
+    margin: -5px 0 -5px auto;
   }
   .contents-small summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    height: 30px;
+    padding: 0 var(--space-2-5);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
     color: var(--text);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-medium);
+    list-style: none;
+    white-space: nowrap;
     cursor: pointer;
   }
+  .contents-small summary::-webkit-details-marker {
+    display: none;
+  }
+  .contents-small summary:hover,
   .contents-small[open] summary {
-    margin-bottom: var(--space-3);
+    background: var(--surface-2);
+  }
+  .drop {
+    position: absolute;
+    top: calc(100% + var(--space-1));
+    right: 0;
+    z-index: 2;
+    width: min(320px, calc(100vw - 2 * var(--space-4)));
+    max-height: 60dvh;
+    padding: var(--space-3);
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--overlay);
+    box-shadow: var(--shadow-3);
   }
   @media (max-width: 1200px) {
     .reading {
@@ -347,6 +405,30 @@
     }
   }
   @media (max-width: 560px) {
+    header {
+      margin-bottom: 34px;
+    }
+    .all {
+      display: none;
+    }
+    .trail .up {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1-5);
+      min-height: 34px;
+    }
+    /* The mark alone: the name of who changed it needs the room. */
+    .contents-small summary span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .up span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     h1 {
       font-size: 1.75rem;
     }

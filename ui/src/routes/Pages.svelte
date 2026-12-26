@@ -10,19 +10,23 @@
   import Skeleton from '../components/Skeleton.svelte';
   import { focusPageHeading } from '../lib/a11y.js';
   import { createAnnouncer } from '../lib/announce.js';
-  import { pagesHref } from '../lib/pages/paths.js';
+  import { newPageKey } from '../lib/pages/drafts.js';
+  import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { MISSING_PROJECT } from '../lib/projects.js';
+  import { takeStrayKeys } from '../lib/strayKeys.js';
   import { pageUi } from '../pages/actions.svelte.js';
   import { projectHome } from '../pages/home.svelte.js';
+  import KeptDraft from '../pages/KeptDraft.svelte';
   import MoveDialog from '../pages/MoveDialog.svelte';
   import Outline from '../pages/Outline.svelte';
   import PageEditor from '../pages/PageEditor.svelte';
   import PageHistory from '../pages/PageHistory.svelte';
   import PageTrash from '../pages/PageTrash.svelte';
   import PageView from '../pages/PageView.svelte';
+  import StaleNote from '../pages/StaleNote.svelte';
   import { issueUi } from '../state/issueUi.svelte.js';
   import { live } from '../state/live.svelte.js';
-  import { nav, page as shellPage } from '../state/nav.svelte.js';
+  import { correctAddress, nav, page as shellPage } from '../state/nav.svelte.js';
   import { OpenPage } from '../state/openPage.svelte.js';
   import { pageTree } from '../state/pageTrees.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
@@ -39,11 +43,21 @@
   $effect(() => {
     void [params.path, params.id];
     if (one) untrack(() => open.load(nav.path));
+    else untrack(() => open.stop());
   });
+  $effect(() => () => open.stop());
 
   // ---- Where the pages live ----
   // A personal space will be the other kind of home (pages/home.svelte.js).
-  const key = $derived(page?.project.key ?? params.key?.toUpperCase() ?? null);
+  const leadsTo = $derived(page?.project.key ?? params.key?.toUpperCase() ?? null);
+  // An open page that moves to another project stays on the screen, with all
+  // that is being written, until we know what you may do there.
+  let settled = $state.raw({ page: null, key: null });
+  const key = $derived(page && settled.page === page.id && ['idle', 'loading'].includes(projectMeta(leadsTo).status) ? settled.key : leadsTo);
+  $effect(() => {
+    if (key === leadsTo) settled = { page: page?.id ?? null, key };
+    else projectMeta(leadsTo).load();
+  });
   const meta = $derived(key ? projectMeta(key) : null);
   const projectId = $derived(meta?.project?.id ?? null);
   const home = $derived(key ? projectHome(key) : null);
@@ -88,7 +102,7 @@
 
   // ---- The shell ----
   const status = $derived(
-    one && open.status !== 'ready' ? (open.status === 'idle' ? 'loading' : open.status) : meta?.status === 'missing' ? 'missing-project' : meta?.status === 'error' ? 'error' : meta?.project && !meta.pagesOn ? 'off' : meta?.status === 'ready' ? 'ready' : 'loading',
+    one && open.status !== 'ready' ? (open.status === 'idle' ? 'loading' : open.status) : meta?.status === 'missing' ? 'missing-project' : meta?.status === 'error' && !meta.project ? 'error' : meta?.project && !meta.pagesOn ? 'off' : meta?.project ? 'ready' : 'loading',
   );
   $effect(() => {
     void nav.path; // the router clears these on every new path
@@ -96,10 +110,42 @@
     shellPage.title = page?.title ?? '';
     shellPage.project = meta?.project?.name ?? '';
     shellPage.projectKey = key ?? '';
+    shellPage.view = status === 'ready' ? view : status === 'loading' ? null : 'read';
     shellPage.missing = ['missing', 'missing-project', 'deleted', 'noaccess'].includes(status);
   });
 
   const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : 'outline');
+
+  // One editor per page, and per visit to "New page". When a new page is
+  // created while someone writes on, the editor stays and the address follows.
+  let visits = 0;
+  let last = '';
+  let made = null;
+  const editor = $derived.by(() => {
+    if (view === 'new' && last !== 'new') visits++;
+    last = view;
+    return view === 'new' || (made && page?.id === made) ? `new-${visits}` : page?.id;
+  });
+  function created(next) {
+    made = next.id;
+    correctAddress(`${next.path}?view=edit`);
+    open.adopt(next);
+  }
+
+  // Writing ended without your doing: what you wrote is shown at the top.
+  const wrote = (v) => ['edit', 'new'].includes(v);
+  let writing = false;
+  let ignoring = () => {};
+  $effect(() => () => ignoring());
+  $effect(() => {
+    const now = status === 'ready' ? view : status;
+    if (writing && !wrote(now) && now !== 'loading' && wrote(query.view)) {
+      scrollTo({ top: 0, behavior: 'instant' });
+      ignoring = takeStrayKeys();
+    }
+    if (now !== 'loading') writing = wrote(now);
+  });
+  const draft = $derived((one ? (page?.short_id ?? params.id ?? shortIdIn(nav.path)) : null) ?? newPageKey(home?.ref ?? key));
 
   // The shell moves focus when the path changes; between the screens of one
   // path that is up to us. The editor focuses itself.
@@ -110,7 +156,7 @@
     if (status !== 'ready') return;
     const [was, wasAt] = before.split('\n');
     before = `${now}\n${place}`;
-    if (was && was !== now && wasAt === place && !['edit', 'new'].includes(view)) tick().then(() => focusPageHeading(document.getElementById('main')));
+    if (was && was !== now && wasAt === place && !wrote(view)) tick().then(() => focusPageHeading(document.getElementById('main')));
   });
 
   const byShortId = (id) => (id ? ([...home.store.tree.byId.values()].find((n) => n.short_id === id) ?? null) : null);
@@ -125,7 +171,7 @@
   });
 </script>
 
-<div class="page page--wide pages" class:narrow={view === 'outline' || view === 'trash'}>
+<div class="page page--wide pages">
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{said}</div>
   {#if GONE[status]}
     <div class="panel">
@@ -136,8 +182,10 @@
         {/snippet}
       </EmptyState>
     </div>
+    <div class="left"><KeptDraft {draft} why="It can’t be saved here any more." /></div>
   {:else if status === 'off'}
     <div class="panel"><AreaOff area="pages" projectKey={key ?? params.key ?? ''} name={meta?.project?.name ?? key ?? 'this project'} isAdmin={meta?.isAdmin} /></div>
+    <div class="left"><KeptDraft {draft} why="It can’t be saved while pages are off." /></div>
   {:else if status === 'error'}
     <div class="panel">
       <EmptyState level={1} icon="alert" title={one ? 'This page didn’t load' : 'The pages didn’t load'}>
@@ -151,19 +199,24 @@
       <Skeleton width="30%" />
       <div class="lines"><Skeleton lines={7} /></div>
     </div>
-  {:else if view === 'read'}
+  {:else}
+  {#if one && open.stale}<StaleNote what="This page" onretry={() => open.refresh()} />{/if}
+  {#if view === 'read'}
     <PageView {home} {open} {who} />
-  {:else if view === 'edit'}
-    {#key page?.id}<PageEditor {home} {open} />{/key}
+  {:else if wrote(view)}
+    <!-- Where a new page goes is known once the tree is. -->
+    {#if treeReady || !(query.parent || query.after)}
+      {#key editor}<PageEditor {home} open={view === 'edit' ? open : null} parent={byShortId(query.parent)} after={byShortId(query.after)} oncreated={created} />{/key}
+    {:else}<Skeleton lines={6} />{/if}
   {:else if view === 'history'}
     <PageHistory {home} {open} {query} />
   {:else if view === 'trash'}
     <PageTrash {home} {projectId} />
-  {:else if view === 'new'}
-    <!-- Where it goes is known once the tree is. -->
-    {#if treeReady || !(query.parent || query.after)}<PageEditor {home} parent={byShortId(query.parent)} after={byShortId(query.after)} />{:else}<Skeleton lines={6} />{/if}
   {:else}
+    {#if home.store.stale}<StaleNote what="This list" onretry={() => home.store.load({ force: true })} />{/if}
+    {#if !home.canEdit}<div class="top"><KeptDraft {draft} why="This page can’t be created now." /></div>{/if}
     <Outline {home} project={meta?.project} />
+  {/if}
   {/if}
 </div>
 
@@ -173,13 +226,17 @@
   .pages {
     max-width: 1240px;
   }
-  .narrow {
-    max-width: var(--content-max);
-  }
   .wait {
     display: grid;
     gap: var(--space-3);
     max-width: 43rem;
+  }
+  .top > :global(.kept) {
+    margin-top: 0;
+  }
+  .left {
+    max-width: 43rem;
+    margin-inline: auto;
   }
   .lines {
     margin-top: var(--space-6);
