@@ -928,8 +928,10 @@ place. On read, each reference is replaced by its address.
     the whole tab down much more than twice. The other one gives up its place
     when it turns out to be costly, and is drawn again later, so a plain page
     does not wait until all costly ones are done.
-  - Costly pages take turns of half a second, and whoever has worked least is
-    next. So a page waits for each other one about as long as it works itself.
+  - Costly pages take turns of half a second, and the document that has worked
+    least is next, with the page nearest to the reader. So a page waits for each
+    other document about as long as it works itself, however many pages that
+    has. A document that comes later starts level with the least of the others.
     One whose turn is over keeps what it has drawn: `pace.js` holds the message
     that PDF.js sends itself between two portions. PDF.js ends a portion only
     after eleven orders, so `ui/vite-pdfjs.js` has it look at the clock after
