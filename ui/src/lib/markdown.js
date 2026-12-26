@@ -10,18 +10,67 @@
 //      allowlist and re-checks every URL on the parsed DOM (where entities
 //      are already decoded).
 // Render the output only through components/Markdown.svelte.
-import { Marked } from 'marked';
+import { Lexer, Marked } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
+import { mapDenseDelimiters } from './denseText.js';
+import { parseAroundBlocks } from './layoutBlocks.js';
+import { extensionOf } from './fileNames.js';
+import { sortOrder } from './tableSort.js';
 import { linkMentions, protectEscapes } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
 
-/** Link targets we allow: http(s), mailto, same-origin paths and fragments. Never javascript:, data:, //host. */
-export const isSafeHref = (u) => typeof u === 'string' && /^(?:https?:\/\/[^/\\\s]|mailto:[^\s]|\/(?![/\\])|#)/i.test(u.trim());
-/** Images only over https (or same-origin), so Markdown can't load mixed content or script-bearing data: URLs. */
-const isSafeSrc = (u) => typeof u === 'string' && /^(?:https:\/\/[^/\\\s]|\/(?![/\\]))/i.test(u.trim());
+// Outside a page (tests of plain functions) no address is ours but a path.
+const here = () => globalThis.location ?? { href: 'https://localhost/', origin: 'https://localhost' };
+
+/**
+ * Where a browser would go for `address`, or null if it is not an address we
+ * allow: http(s), mailto, a path of ours or a fragment. Decided on the parsed
+ * URL, because a browser drops tabs and line ends, trims control characters
+ * and reads `\` as `/`: `/<tab>/host` is another site, not a path.
+ * @returns {{ url: string, scheme: string, ours: boolean }|null} `url`: the address without what a browser drops
+ */
+function resolveAddress(address) {
+  if (typeof address !== 'string') return null;
+  const url = address.replace(/^[\0- ]+|[\0- ]+$/g, '').replace(/[\t\n\r]/g, '');
+  if (!/^(?:https?:\/\/[^/\\]|mailto:[^\s]|\/|#)/i.test(url)) return null;
+  let to;
+  try {
+    to = new URL(url, here().href);
+  } catch {
+    return null;
+  }
+  // `https://good.example@evil.example` goes to evil.example.
+  if (to.username || to.password) return null;
+  const ours = to.origin === here().origin;
+  return /^[/#]/.test(url) && !ours ? null : { url, scheme: to.protocol, ours };
+}
+
+/** The address of a link we allow, as the browser reads it, or null. */
+export const safeHref = (address) => resolveAddress(address)?.url ?? null;
+export const isSafeHref = (address) => safeHref(address) !== null;
+
+/** An image's address: ours, or over https, so Markdown can't load mixed content or script-bearing data: URLs. */
+function safeSrc(address) {
+  const to = resolveAddress(address);
+  return to && (to.ours || to.scheme === 'https:') ? to : null;
+}
+export const isSafeSrc = (address) => safeSrc(address) !== null;
+
+/**
+ * What to show for an image: `{ src }` to load it, `{ href, label }` for a link
+ * in its place, or null (alt text only). Loading a remote image tells its
+ * server your IP address and when you read the text, so remote images are
+ * links unless you allow them.
+ */
+export function imagePolicy(src, alt, remoteImages) {
+  const to = safeSrc(src);
+  if (!to) return null;
+  if (remoteImages || to.ours) return { src: to.url };
+  return { href: to.url, label: `Image: ${alt || 'untitled'} (${new URL(to.url).host})` };
+}
 
 const marked = new Marked({
   gfm: true,
@@ -31,29 +80,94 @@ const marked = new Marked({
     html: ({ text }) => escape(text),
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
-      if (!isSafeHref(href)) return text;
+      const to = safeHref(href);
+      if (to === null) return text;
       const t = title ? ` title="${escape(title)}"` : '';
-      return `<a href="${escape(href.trim())}"${t}>${text}</a>`;
+      return `<a href="${escape(to)}"${t}>${text}</a>`;
     },
     image({ href, title, text }) {
-      if (!isSafeSrc(href)) return escape(text);
-      // Loading a remote image tells its server your IP address and when you
-      // read the issue, so remote images are links unless you allow them.
-      if (!allowRemoteImages && /^https:/i.test(href.trim())) {
-        const host = new URL(href.trim()).host;
-        return `<a href="${escape(href.trim())}">${escape(`Image: ${text || 'untitled'} (${host})`)}</a>`;
-      }
+      const show = imagePolicy(href, text, allowRemoteImages);
+      if (!show) return escape(text);
+      if (show.href) return `<a href="${escape(show.href)}">${escape(show.label)}</a>`;
       const t = title ? ` title="${escape(title)}"` : '';
-      return `<img src="${escape(href.trim())}" alt="${escape(text)}"${t}>`;
+      return `<img src="${escape(show.src)}" alt="${escape(text)}"${t}>`;
     },
   },
+  extensions: [{ name: 'layout', renderer: ({ block, links }) => renderBlock(block, links) }],
 });
 
+/** Markdown to (unsanitized) HTML, layout blocks included. `links`: reference definitions of the text around it. */
+function toHtml(source, links = {}, nested = false) {
+  const { parsed, blocks } = parseAroundBlocks(
+    source,
+    (text) => {
+      const lexer = new Lexer(marked.defaults);
+      Object.assign(lexer.tokens.links, links);
+      const tokens = lexer.lex(text);
+      const breaks = new Map();
+      let offset = 0;
+      tokens.forEach((token, i) => {
+        if (token.type === 'hr') breaks.set(offset + token.raw.search(/\S/), i);
+        offset += token.raw.length;
+      });
+      return { tokens, breaks };
+    },
+    { columns: !nested },
+  );
+  const { tokens, breaks } = parsed;
+  for (const block of blocks) tokens[breaks.get(block.at)] = { type: 'layout', raw: '', block, links: tokens.links };
+  return marked.parser(tokens);
+}
+
+const inline = (text, links) => {
+  const lexer = new Lexer(marked.defaults);
+  Object.assign(lexer.tokens.links, links);
+  return marked.Parser.parseInline(lexer.inlineTokens(text), marked.defaults);
+};
+
+const placed = ({ align, width }) => `md-align-${align} md-w-${width}`;
+
+function renderBlock(block, links) {
+  switch (block.kind) {
+    case 'figure': {
+      const caption = block.caption ? `<figcaption>${inline(block.caption, links)}</figcaption>` : '';
+      return `<figure class="md-figure ${placed(block.attrs)}">${inline(block.image, links)}${caption}</figure>`;
+    }
+    case 'file': {
+      const { ref, view } = block.attrs;
+      const link = `<a href="/api/v1/attachments/${ref}/content"><span class="md-file-type">${escape(extensionOf(block.label))}</span><span class="md-file-name">${escape(block.label)}</span></a>`;
+      return `<div class="md-file md-view-${view} ${placed(block.attrs)}">${link}</div>`;
+    }
+    case 'table':
+      return `<div class="md-table">${sortedTable(block, links)}</div>`;
+    default:
+      return `<div class="md-columns md-cols-${block.columns.length}">${block.columns.map((c) => `<div class="md-column">${toHtml(c, links, true)}</div>`).join('')}</div>`;
+  }
+}
+
+/** The block's table with its rows in the saved default order. Readers' own sorting comes on top of this. */
+function sortedTable({ table, attrs }, links) {
+  const lexer = new Lexer(marked.defaults);
+  Object.assign(lexer.tokens.links, links);
+  const tokens = lexer.lex(table);
+  const token = tokens[0];
+  if (attrs.sort == null || token?.type !== 'table') return marked.parser(tokens);
+  const column = attrs.sort - 1;
+  token.rows = sortOrder(token.rows.map((row) => plain(row[column].tokens)), attrs).map((i) => token.rows[i]);
+  const html = marked.parser(tokens);
+  let n = -1;
+  return html.replace(/<th(?=[ >])/g, (th) => (++n === column ? `${th} aria-sort="${attrs.dir === 'asc' ? 'ascending' : 'descending'}"` : th));
+}
+
+const plain = (tokens) => tokens.map((t) => (t.tokens ? plain(t.tokens) : (t.text ?? ''))).join('');
+
 const ALLOWED_TAGS = [
-  'a', 'blockquote', 'br', 'code', 'del', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
-  'ol', 'p', 'pre', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+  'a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img', 'input', 'li',
+  'ol', 'p', 'pre', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
 ];
-const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align'];
+const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align', 'class', 'aria-sort'];
+// The only classes that survive: those of our own layout blocks. Users cannot write any.
+const LAYOUT_CLASS = /^md-(?:figure|table|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
 
 let purify = null;
 function purifier() {
@@ -61,9 +175,11 @@ function purifier() {
   purify = createDOMPurify(globalThis.window);
   purify.addHook('afterSanitizeAttributes', (node) => {
     const tag = node.nodeName;
+    if (node.hasAttribute('class') && ![...node.classList].every((c) => LAYOUT_CLASS.test(c))) node.removeAttribute('class');
     if (tag === 'A') {
-      if (!isSafeHref(node.getAttribute('href'))) node.removeAttribute('href');
-      else if (!node.getAttribute('href').startsWith('#')) {
+      const to = safeHref(node.getAttribute('href'));
+      if (to === null) node.removeAttribute('href');
+      else if (!to.startsWith('#')) {
         node.setAttribute('target', '_blank');
         node.setAttribute('rel', 'noopener noreferrer nofollow');
       }
@@ -106,41 +222,8 @@ export function capNesting(source) {
     .join('\n');
 }
 
-// Emphasis and code-span matching is superlinear in the number of delimiters
-// per paragraph: 50,000 `_a` pairs take seconds. Real text never has more
-// than a few dozen, so beyond this a paragraph shows its delimiters literally.
-const MAX_DELIMITERS = 300;
-const DELIMITER = /[_*~`]/g;
-
-/** Escape the emphasis and code delimiters of paragraphs that have absurdly many. */
-export function defuseEmphasis(source) {
-  const lines = source.split('\n');
-  let fence = null;
-  let start = 0;
-  const flush = (end) => {
-    if (end <= start) return;
-    let count = 0;
-    for (let i = start; i < end; i++) count += (lines[i].match(DELIMITER) ?? []).length;
-    if (count > MAX_DELIMITERS) for (let i = start; i < end; i++) lines[i] = lines[i].replace(DELIMITER, '\\$&');
-  };
-  for (let i = 0; i < lines.length; i++) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i])?.[1];
-    if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length) {
-        fence = null;
-        start = i + 1;
-      }
-    } else if (marker) {
-      flush(i);
-      fence = marker;
-    } else if (!lines[i].trim()) {
-      flush(i);
-      start = i + 1;
-    }
-  }
-  if (!fence) flush(lines.length);
-  return lines.join('\n');
-}
+/** Escape the delimiters of paragraphs that have absurdly many: they show as they are written. */
+export const defuseEmphasis = (source) => mapDenseDelimiters(source, (c) => `\\${c}`);
 
 /** Run a renderer, falling back to the escaped source if it fails. */
 export function renderSafely(source, render) {
@@ -175,7 +258,7 @@ export function renderMarkdown(source, { remoteImages = false, mentions } = {}) 
 }
 
 function sanitizeMarkdown(source) {
-  const raw = marked.parse(source);
+  const raw = toHtml(source.replace(/\r\n?/g, '\n'));
   return purifier().sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: [...ALLOWED_ATTR, 'target', 'rel', 'loading', 'referrerpolicy'],

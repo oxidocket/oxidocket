@@ -10,7 +10,7 @@
   import IconButton from '../../components/IconButton.svelte';
   import Skeleton from '../../components/Skeleton.svelte';
   import Markdown from '../Markdown.svelte';
-  import MarkdownEditor from '../MarkdownEditor.svelte';
+  import RichEditor from '../../editor/RichEditor.svelte';
   import { tick, untrack } from 'svelte';
   import { nav } from '../../state/nav.svelte.js';
   import { api } from '../../lib/api.js';
@@ -36,15 +36,22 @@
   $effect(() => {
     const k = key;
     untrack(() => {
+      // The last words belong to the issue before.
+      composer?.flush();
+      commentEditor?.flush();
+      editing = null;
       draft = loadDraft(k, 'comment') ?? '';
       draftFor = k;
     });
   });
   let posting = $state(false);
   let editing = $state(null);
+  /** The issue of the comment being edited, for its draft. */
+  let editFor = '';
   let editText = $state('');
   let saving = $state(false);
-  /** @type {HTMLElement} */ let composer = $state();
+  /** @type {RichEditor} */ let composer = $state();
+  /** @type {RichEditor} */ let commentEditor = $state();
 
   const base = $derived(`/issues/${encodeURIComponent(key)}`);
   const matching = $derived((items ?? []).filter((a) => show === 'all' || (show === 'comments' ? a.kind === 'comment' : a.kind !== 'comment')));
@@ -108,15 +115,13 @@ $effect(() => {
     load();
   });
 
-  $effect(() => {
-    if (draftFor) saveDraft(draftFor, 'comment', draft);
-  });
-  $effect(() => {
-    if (editing) saveDraft(key, `comment-${editing}`, editText);
-  });
+  const keepDraft = (text) => draftFor && saveDraft(draftFor, 'comment', text);
+  const keepEdit = (text) => editing && saveDraft(editFor, `comment-${editing}`, text);
+  $effect(() => keepDraft(draft));
+  $effect(() => keepEdit(editText));
 
   export function focusComposer() {
-    composer?.querySelector('textarea')?.focus();
+    composer?.focus();
   }
 
   async function post(text) {
@@ -135,7 +140,10 @@ $effect(() => {
   }
 
   function startEdit(a) {
+    // The last words of another edit belong to that one.
+    commentEditor?.flush();
     editText = loadDraft(key, `comment-${a.id}`) ?? a.body;
+    editFor = key;
     editing = a.id;
   }
 
@@ -148,15 +156,21 @@ $effect(() => {
     if (!text.trim()) return;
     saving = true;
     const before = items;
+    const at = key;
     items = items.map((x) => (x.id === a.id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
     stopEdit(a.id);
     try {
       await api.patch(`${base}/comments/${a.id}`, { body: text });
     } catch (e) {
+      failToast(`Your edit wasn't saved`, e);
+      // On another issue by now: it waits as a draft.
+      if (key !== at) return saveDraft(at, `comment-${a.id}`, text);
       items = before;
+      // What is being written in another comment belongs to that one.
+      commentEditor?.flush();
+      editFor = at;
       editing = a.id;
       editText = text;
-      failToast(`Your edit wasn't saved`, e);
     } finally {
       saving = false;
     }
@@ -215,7 +229,7 @@ $effect(() => {
                 {/if}
               </div>
               {#if editing === a.id}
-                <MarkdownEditor project={issue.project_key} bind:value={editText} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
+                <RichEditor bind:this={commentEditor} project={issue.project_key} bind:value={editText} ondraft={keepEdit} label="Edit comment" autofocus saving={saving} saveLabel="Save" onsave={(t) => saveEdit(a, t)} oncancel={() => stopEdit(a.id)} minRows={3} />
               {:else}
                 <Markdown project={issue.project_key} source={a.body} compact />
               {/if}
@@ -242,10 +256,10 @@ $effect(() => {
 
   <!-- Kept during maintenance (Save is disabled there), so drafts stay in view. -->
   {#if meta.canContribute}
-    <div class="composer" bind:this={composer}>
+    <div class="composer">
       <Avatar user={session.user} size={28} />
       <div class="grow">
-        <MarkdownEditor project={issue.project_key} bind:value={draft} label="Add a comment" placeholder="Add a comment… Markdown works, and ⌘/Ctrl+Enter posts." saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
+        <RichEditor bind:this={composer} project={issue.project_key} bind:value={draft} ondraft={keepDraft} label="Add a comment" placeholder="Add a comment…" saveLabel="Comment" saving={posting} onsave={post} minRows={2} />
       </div>
     </div>
   {/if}

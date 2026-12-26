@@ -456,6 +456,28 @@ place. On read, each reference is replaced by its address.
   (`boards/charts/`, `lib/charts/`) using the `--viz-1..8` series tokens,
   which are validated for color-vision deficiency in both themes; every
   chart has a table view. The issue side panel is `issues/IssuePanel.svelte`.
+- **Text is Markdown.** `issues/Markdown.svelte` shows it and
+  `editor/RichEditor.svelte` edits it, both with `styles/markdown.css`. The
+  editor's value is always Markdown, and text nobody touched is kept byte for
+  byte. The screen shows what will be saved: what Markdown cannot say is
+  changed as it comes in (`editor/expressible.js`), and the only differences
+  allowed are the list in `editor/accepted.js`. A new command, node or way to
+  paste goes into `editor/randomEdits.js`, whose test checks this. Its engine (Milkdown, `editor/rich.js`) is loaded when an editor is
+  used; import it only dynamically. A source mode is always there, and texts
+  too heavy for the engine (`lib/denseText.js`) open in it. Everything that
+  reads a text while someone types or saves takes time in proportion to its
+  length: test new code of this kind with `expectLinear` (`lib/testing.js`).
+  A screen that keeps drafts takes them from `ondraft`, which has the last
+  key also when the screen is left.
+- **Addresses in Markdown** are judged by `lib/markdown.js` by where the
+  browser would go, after its own cleanup of the address. Use that one check
+  for links and images; do not match addresses with patterns.
+- **Layout blocks** (figures, columns, files, sorted tables) are Markdown
+  blocks with one strict grammar in `lib/layoutBlocks.js`; anything not valid
+  stays text. The server finds the attachments, pages and issues a text
+  refers to with `work::markdown_refs`. Both share the test vectors in
+  `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
+  `markdown_generated.json` compares them over generated documents.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

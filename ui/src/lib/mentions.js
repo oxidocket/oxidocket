@@ -9,39 +9,57 @@
 // holds the vectors both test suites run): `@` plus a username at a word
 // boundary, outside code. Escaped `\@` is not a mention; link text is.
 
+import { trimBack } from './bareLinks.js';
+import { fenceTracker } from './codeFences.js';
+import { codeSpans } from './codeSpans.js';
+
 // A mention starts at a boundary (not inside a word, e-mail address or path).
 // U+E000 marks an escaped `\@` while rendering (see protectEscapes).
 const MENTION = /(^|[^\w@.\\/-])@([A-Za-z0-9][A-Za-z0-9._-]*)/g;
 const ESCAPED = '';
-const trimTail = (name) => name.replace(/[._-]+$/, '');
+const trimTail = (name) => name.slice(0, trimBack(name, name.length, '._-'));
 
 /**
  * Rebuild `source`, passing each piece of prose (outside fenced or indented
  * code blocks and code spans) through `fn`.
  */
 function mapProse(source, fn) {
-  let fence = null;
+  const track = fenceTracker();
+  // An indented line is code after a blank line or more code, but not in a list.
+  let list = false;
+  let afterBlank = true;
+  let code = false;
+  const isIndentedCode = (line) => {
+    const blank = !line.trim();
+    const indented = /^(?: {4}|\t)/.test(line);
+    if (!blank) {
+      code = indented && !list && (afterBlank || code);
+      if (!indented) list = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(line) || (list && (!afterBlank || line.startsWith(' ')));
+    }
+    afterBlank = blank;
+    return code;
+  };
   return String(source)
     .split('\n')
     .map((line) => {
-      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-      if (fence) {
-        if (marker && marker[0] === fence[0]) fence = null;
+      if (track(line)) {
+        afterBlank = true;
         return line;
       }
-      if (marker) {
-        fence = marker;
-        return line;
-      }
-      if (/^( {4}|\t)/.test(line)) return line;
-      // split() with captures yields prose, code span, backtick run, prose, …:
-      // only prose goes through `fn`.
-      return line
-        .split(/((`+)[\s\S]*?\2)/)
-        .map((piece, i) => (i % 3 === 0 ? fn(piece) : i % 3 === 1 ? piece : ''))
+      if (isIndentedCode(line)) return line;
+      return codeSpans(line)
+        .map(({ text, code }) => (code ? text : fn(text)))
         .join('');
     })
     .join('\n');
+}
+
+/** The mentions in a piece of prose: the index of each `@` and the name after it. */
+export function* findMentions(text) {
+  for (const m of text.matchAll(MENTION)) {
+    const name = trimTail(m[2]);
+    if (name.length >= 2) yield { start: m.index + m[1].length, name };
+  }
 }
 
 /** Lowercased usernames mentioned in `source`, outside code (deduplicated, sorted). */
@@ -49,10 +67,7 @@ export function mentionNames(source) {
   if (!source || !source.includes('@')) return [];
   const names = new Set();
   mapProse(source, (text) => {
-    for (const m of text.matchAll(MENTION)) {
-      const name = trimTail(m[2]);
-      if (name.length >= 2) names.add(name.toLowerCase());
-    }
+    for (const { name } of findMentions(text)) names.add(name.toLowerCase());
     return text;
   });
   return [...names].sort();
@@ -84,11 +99,9 @@ export function linkMentions(root, lookup) {
     const frag = doc.createDocumentFragment();
     let last = 0;
     let changed = false;
-    for (const m of text.matchAll(MENTION)) {
-      const name = trimTail(m[2]);
-      const user = name.length >= 2 ? lookup(name.toLowerCase()) : null;
+    for (const { start: at, name } of findMentions(text)) {
+      const user = lookup(name.toLowerCase());
       if (!user) continue;
-      const at = m.index + m[1].length;
       frag.append(text.slice(last, at));
       const chip = doc.createElement('span');
       chip.className = 'mention';
