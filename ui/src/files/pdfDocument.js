@@ -89,7 +89,7 @@ function problemOf(e) {
  */
 export async function openPdf(url, { signal, onproblem }) {
   if (!canPaint()) throw new FileProblem('browser');
-  const broken = Promise.withResolvers();
+  const broken = promised();
   broken.promise.catch(() => {});
   const file = await openFile(url, { onproblem: broken.reject });
   signal.throwIfAborted();
@@ -317,6 +317,13 @@ function sizeOf(page) {
   return { width: Math.max(1, width), height: Math.max(1, height) };
 }
 
+/** `Promise.withResolvers`, which Safari has only since 17.4. */
+function promised() {
+  const it = {};
+  it.promise = new Promise((resolve, reject) => Object.assign(it, { resolve, reject }));
+  return it;
+}
+
 /** Draw a page. `stop` ends it, with what is there by then. `giveUp` ends it with nothing: it will be drawn again. */
 function draw(page, { width, height }, signal) {
   const canvas = document.createElement('canvas');
@@ -372,7 +379,7 @@ export function empty(canvas) {
 function contentOf(page) {
   const reader = page.streamTextContent().getReader();
   const content = { items: [], styles: Object.create(null), lang: null, chars: 0, whole: true };
-  const enough = Promise.withResolvers();
+  const enough = promised();
   const stop = () => {
     content.whole = false;
     reader.cancel(new DOMException('Enough text', 'AbortError')).catch(() => {});

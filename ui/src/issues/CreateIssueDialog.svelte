@@ -5,6 +5,7 @@
   // Type a summary and press Enter; pick type, status, assignee, priority and
   // labels without leaving the keyboard. "Create another" keeps the dialog
   // open with the same choices for a quick run of issues.
+  import { untrack } from 'svelte';
   import Dialog from '../components/Dialog.svelte';
   import Button from '../components/Button.svelte';
   import Input from '../components/Input.svelte';
@@ -12,15 +13,20 @@
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
   import PickButton from './PickButton.svelte';
+  import KeptDraft from '../components/KeptDraft.svelte';
   import RichEditor from '../editor/RichEditor.svelte';
+  import HeldSave from '../uploads/HeldSave.svelte';
   import TypeIcon from './TypeIcon.svelte';
   import PriorityIcon from './PriorityIcon.svelte';
   import { api, ApiError } from '../lib/api.js';
+  import { inWords } from '../lib/text.js';
+  import { STILL_UNSAVED, saveBasedDraft } from '../lib/drafts.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { pickCreateProject } from '../lib/home.js';
-  import { canCreateIssues } from '../lib/projects.js';
+  import { canCreateIssues, visibilityOf } from '../lib/projects.js';
   import { issueUi, rememberProject } from '../state/issueUi.svelte.js';
-  import { confirmAction, confirmState } from '../state/confirm.svelte.js';
+  import { confirmState } from '../state/confirm.svelte.js';
+  import { askDiscard, watchUnsaved } from '../state/leaveGuard.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { projects, loadProjects } from '../state/projects.svelte.js';
@@ -29,12 +35,19 @@
   import { issueStore, priorityOf, errorText, failToast } from '../state/issues.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
   import { toast } from '../state/toasts.svelte.js';
+  import { homeOf } from '../pages/cards.js';
   import { statusItems, typeItems, priorityItems, labelItems, validLabel } from './pickerItems.js';
 
   let open = $state(false);
   let projectKey = $state('');
   /** The project the dialog was opened for (the current screen's), if any. */
   let requested = '';
+  /** The project or space of the page that the text is from. @type {{ key: string|null, name: string } | null} */
+  let from = $state(null);
+  /** What it was opened with: nobody typed that. */
+  let given = $state({ summary: '', description: '' });
+  /** Who opened it wants to know of each issue. @type {((issue: any) => void) | undefined} */
+  let oncreated;
   let summary = $state('');
   let description = $state('');
   let typeId = $state(null);
@@ -45,6 +58,10 @@
   let parent = $state('');
   let another = $state(false);
   let busy = $state(false);
+  /** Counts the texts written here: an answer to an earlier one leaves this one alone. */
+  let turn = 0;
+  /** The project you were writing for and may not create issues in any more. */
+  let ended = $state('');
   let errors = $state({});
   let count = $state(0);
   /** @type {HTMLFormElement} */ let form = $state();
@@ -53,9 +70,22 @@
 
   const meta = $derived(projectKey ? projectMeta(projectKey) : null);
   const creatable = $derived(projects.items.filter(canCreateIssues));
+  const target = $derived(creatable.find((p) => p.key === projectKey));
+  /** The text goes to other readers: nobody sends it there by accident. */
+  const away = $derived(!!from && projectKey !== from.key);
   const type = $derived(meta?.types.find((t) => t.id === typeId));
   const status = $derived(meta?.statuses.find((s) => s.id === statusId));
   const assignee = $derived(assigneeId ? (meta?.user(assigneeId) ?? null) : null);
+
+  /** The project to start with; none for a text from a place that takes no issues. */
+  const pick = () => (from && !creatable.some((p) => p.key === from.key) ? '' : pickCreateProject({ requested, last: issueUi.lastProject, creatable }));
+  const askWhere = () => /** @type {HTMLElement} */ (form?.querySelector('.where button'))?.focus();
+  function onkeydown(e) {
+    if (!away || e.key !== 'Enter' || e.metaKey || e.ctrlKey || e.isComposing || e.target !== summaryInput) return;
+    e.preventDefault();
+    if (projectKey) /** @type {HTMLElement} */ (document.querySelector('[type=submit][form=create-issue]')).focus();
+    else askWhere();
+  }
 
   // Open from the shared request (shortcut, palette, "add sub-issue").
   $effect(() => {
@@ -64,9 +94,13 @@
     issueUi.create = null;
     loadProjects();
     loadPeople();
-    requested = req.projectKey ?? '';
-    projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
-    summary = description = '';
+    from = req.from ?? null;
+    requested = from?.key ?? req.projectKey ?? '';
+    projectKey = untrack(pick);
+    ended = '';
+    given = { summary: req.summary ?? '', description: req.description ?? '' };
+    ({ summary, description } = given);
+    ({ oncreated } = req);
     labels = [];
     parent = req.parent ?? '';
     statusId = req.statusId ?? null;
@@ -81,7 +115,10 @@
   // Only projects you can create in: fall back to the first one when the
   // requested project (e.g. the one you are viewing) is not among them.
   $effect(() => {
-    if (open && creatable.length && !creatable.some((p) => p.key === projectKey)) projectKey = pickCreateProject({ requested, last: issueUi.lastProject, creatable });
+    if (!open || !creatable.length || target) return;
+    // Never quietly into another project than the one it was written for.
+    if (untrack(() => projectKey && (dirty || away))) ended = projectKey;
+    projectKey = pick();
   });
 
   // Defaults from the project: first standard type and first status.
@@ -96,23 +133,34 @@
   const knownLabels = $derived(open ? issueStore.knownLabels() : []);
 
   /** Typed something? Then closing asks first. */
-  const dirty = $derived(!!(summary.trim() || description.trim()));
+  const dirty = $derived(!!editor?.isWaiting() || [[summary, given.summary], [description, given.description]].some(([now, was]) => now.trim() && now.trim() !== was.trim()));
+
+  $effect(() => watchUnsaved(() => (editor?.flush(), open && dirty)));
 
   async function requestClose() {
     editor?.flush();
-    if (dirty && !(await confirmAction({ title: 'Discard this issue?', body: 'What you typed will be lost.', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true }))) return;
+    if (dirty && !(await askDiscard({ title: 'Discard this issue?', sent: busy, files: editor?.missing() }))) return;
+    turn++;
+    busy = false;
     summary = description = '';
     open = false;
   }
 
   async function submit(e) {
     e?.preventDefault();
+    if (away && !projectKey) return askWhere();
     if (busy || !meta) return;
     editor?.flush();
     if (!summary.trim()) {
       errors = { summary: ['is required'] };
       return focusFirstInvalid(form);
     }
+    const mine = turn;
+    // Files on their way: the editor says so, and lets people decide.
+    if (editor && !(await editor.ready())) return;
+    if (busy || mine !== turn) return;
+    const project = projectKey;
+    const tell = oncreated;
     busy = true;
     errors = {};
     try {
@@ -127,21 +175,32 @@
         labels,
         parent: parent || undefined,
       };
-      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(projectKey)}/issues`, body));
-      rememberProject(projectKey);
+      const issue = issueStore.put(await api.post(`/projects/${encodeURIComponent(project)}/issues`, body));
+      rememberProject(project);
+      tell?.(issue);
+      const toOpen = { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } };
+      if (mine !== turn) return void toast.success(`Created ${issue.key}`, toOpen);
       count += 1;
-      toast.success(`Created ${issue.key}`, { action: { label: 'Open', run: () => navigate(`/issues/${encodeURIComponent(issue.key)}`) } });
+      // What was written since it was sent waits at the new issue.
+      editor?.flush();
+      const more = description.trim() && description.trimEnd() !== body.description.trimEnd();
+      if (more) saveBasedDraft(issue.key, 'description', description, { updatedAt: issue.updated_at, text: issue.description ?? '' });
+      const late = editor?.missing() ?? [];
+      toast.success(`Created ${issue.key}${more ? `. ${STILL_UNSAVED}` : ''}${late.length ? `. Without ${inWords(late)}: add ${late.length === 1 ? 'it' : 'them'} there.` : ''}`, toOpen);
       if (another) {
-        summary = description = '';
+        from = null;
+        summary = '';
+        // First, or the new description would keep the focus.
         summaryInput?.focus();
+        editor?.startFrom('');
       } else open = false;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) {
+      if (mine === turn && err instanceof ApiError && err.status === 422) {
         errors = err.fieldErrors;
         focusFirstInvalid(form);
       } else failToast(`The issue wasn't created`, err);
     } finally {
-      busy = false;
+      if (mine === turn) busy = false;
     }
   }
 
@@ -153,26 +212,29 @@
     if (open && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       form?.requestSubmit();
-    } else if (open && dirty && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request) {
+    } else if (open && e.key === 'Escape' && !e.defaultPrevented && !confirmState.request && (editor?.flush(), dirty)) {
       // Pickers and editors handle their own Escape first.
       e.preventDefault();
-      requestClose();
+      if (editor?.held()) editor.held().stay();
+      else requestClose();
     }
   }}
 />
 
 <Dialog bind:open dismissible={!dirty} title="Create issue" size="lg" class="create-issue">
-  <form bind:this={form} id="create-issue" class="form" onsubmit={submit} novalidate>
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Enter in the summary) -->
+  <form bind:this={form} id="create-issue" class="form" onsubmit={submit} {onkeydown} novalidate>
     <div class="where">
-      {#if creatable.length > 1}
+      {#if creatable.length > 1 || away}
         <PickButton
           variant="chip"
           label="Project"
           items={creatable.map((p) => ({ id: p.key, label: p.name, hint: p.key }))}
           value={projectKey}
-          onselect={(k) => (projectKey = k)}
+          describedby={away ? 'goes-to' : undefined}
+          onselect={(k) => ((projectKey = k), (ended = ''))}
         >
-          <Icon name="projects" size={15} />{creatable.find((p) => p.key === projectKey)?.name ?? 'Choose a project'}
+          <Icon name="projects" size={15} />{target?.name ?? 'Choose a project'}
         </PickButton>
       {:else if meta?.project}
         <span class="proj"><Icon name="projects" size={15} />{meta.project.name}</span>
@@ -182,7 +244,21 @@
 
     {#if !creatable.length && projects.status === 'ready'}
       <p class="muted">You need to be a member of a project to create issues in it.</p>
+      <KeptDraft draft={projectKey} load={() => (dirty ? { title: summary, body: description } : null)} clear={() => (summary = description = '')} why="You can’t create this issue any more." />
     {:else}
+      {#if ended}<p class="error" role="alert">You can’t create issues in {ended} any more.{#if target}{' '}This one now goes to {homeOf({ project: target, space: null })}.{/if}</p>{/if}
+      <div role="status">
+        {#if away}
+          <p class="notice" id="goes-to">
+            <Icon name="alert" size={16} />
+            {#if target}
+              <span>This text, with the title of its page, goes from {from.name} to <strong>{homeOf({ project: target, space: null })}</strong>. {target.visibility === 'private' ? 'The members of that project' : visibilityOf(target.visibility).label} can read it there.</span>
+            {:else}
+              <span>This text is from {from.name}. Choose the project where the issue goes.</span>
+            {/if}
+          </p>
+        {/if}
+      </div>
       <Input
         bind:ref={summaryInput}
         bind:value={summary}
@@ -191,11 +267,12 @@
         placeholder="What needs doing?"
         error={errors.summary}
         maxlength={255}
+        readonly={busy}
         autofocus
         class="summary"
       />
 
-      <div class="chips" role="group" aria-label="Issue fields">
+      <div class="chips" role="group" aria-label="Issue fields" inert={busy}>
         {#if meta}
           <PickButton variant="chip" label="Type" items={typeItems(meta.types)} value={typeId} onselect={(v) => (typeId = v)}>
             {#if type}<TypeIcon {type} tip={false} />{type.name}{:else}Type{/if}
@@ -228,7 +305,7 @@
         <p class="error" role="alert">{[errors.labels, errors.assignee_id, errors.type_id, errors.status_id, errors.parent].flat().filter(Boolean).join(' ')}</p>
       {/if}
 
-      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" hideActions minRows={5} error={errors.description?.join(' ')} />
+      <RichEditor bind:this={editor} project={projectKey} bind:value={description} label="Description" saveLabel="Create" hideActions minRows={5} error={errors.description?.join(' ')} />
     {/if}
   </form>
   {#snippet footer()}
@@ -238,7 +315,8 @@
       {#if count && another}<span class="muted">({count} created)</span>{/if}
     </label>
     <Button variant="ghost" onclick={requestClose}>Cancel</Button>
-    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={!meta || writesPaused()}>Create issue</Button>
+    <Button variant="primary" type="submit" form="create-issue" loading={busy} disabled={(!meta && !away) || !creatable.length || writesPaused()}>{away && target ? `Create in ${target.key}` : 'Create issue'}</Button>
+    <HeldSave held={editor?.held() ?? null} />
   {/snippet}
 </Dialog>
 
@@ -260,6 +338,25 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
+  }
+  .notice {
+    display: flex;
+    gap: var(--space-2);
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
+    color: var(--text);
+    font-size: var(--text-sm);
+  }
+  .notice :global(.icon) {
+    flex: none;
+    margin-top: 2px;
+    color: var(--warn);
+  }
+  /* Without a notice it takes no room, and it is there to be heard. */
+  .form > [role='status'] {
+    display: contents;
   }
   .form :global(.summary input) {
     height: 46px;

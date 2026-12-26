@@ -436,7 +436,7 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
         p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
         let start = Instant::now();
-        let (prune, _) = statements(&pool, edit(&app, &t.member, &p, "x")).await;
+        let (prune, _) = statements(edit(&app, &t.member, &p, "x")).await;
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
         // The same trigger, for all the others at once.
@@ -456,7 +456,7 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         let path = format!("/pages/{}?permanent=true", id(&top));
         let start = Instant::now();
         let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-        let (purge, _) = statements(&pool, delete).await;
+        let (purge, _) = statements(delete).await;
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         assert_eq!(count(app.db(), refs).await, 0);
         counts.push([prune, purge]);
@@ -839,7 +839,7 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
         children(&app, id(&top), n, &[own, shared]).await;
         own_files(&app, id(&top), n).await;
         let start = Instant::now();
-        let (took, res) = statements(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+        let (took, res) = statements(move_to(&app, &t.admin, &top, "NEW")).await;
         res.assert_status(200);
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         counts.push(took);
@@ -899,4 +899,106 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
         id(&top)
     );
     assert_eq!(count(app.db(), &left).await, 0);
+}
+
+/// Files, links and words, all three, follow a page to another project.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_moved_page_keeps_its_files_links_and_words(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let file = upload(&app, &t.member, "OLD").await;
+    page(&app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    let target = page(&app, &t.member, "OLD", &Value::Null, "x").await;
+    let body = format!(
+        "turbine {} [t](/p/{})",
+        link(file),
+        target["short_id"].as_str().unwrap()
+    );
+    let moved = page(&app, &t.member, "OLD", &Value::Null, &body).await;
+    move_to(&app, &t.admin, &moved, "NEW")
+        .await
+        .assert_status(200);
+    let copy = copy_of(&app, file).await;
+    assert!(reads(&app, &t.admin, copy).await);
+
+    let found = async |by: &TestUser, q: &str| {
+        let path = format!("/search?kinds=pages&q={q}");
+        let res = done(&app, by, Method::GET, &path, Value::Null).await;
+        res.json["pages"].as_array().unwrap().len()
+    };
+    assert_eq!(found(&t.admin, "turbine").await, 1);
+    assert_eq!(found(&t.member, "turbine").await, 0);
+    // The address of a file is not text, so a copy leaves nothing behind.
+    for id in [file, copy] {
+        assert_eq!(found(&t.admin, &id.to_string()[..13]).await, 0);
+    }
+    assert_eq!(found(&t.admin, "attachments").await, 0);
+    let path = format!("/pages/{}/backlinks", id(&target));
+    for (by, n) in [(&t.admin, 1), (&t.member, 0)] {
+        let links = done(&app, by, Method::GET, &path, Value::Null).await.json;
+        assert_eq!(links["items"].as_array().unwrap().len(), n, "{links}");
+    }
+}
+
+/// A personal space has files like a project, for the people in it only.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_personal_space_has_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let (ada, ben, eve) = (
+        app.user("ada").await,
+        app.user("ben").await,
+        app.user("eve").await,
+    );
+    let space = done(&app, &ada, Method::POST, "/me/space", json!({}))
+        .await
+        .json;
+    let space = space["id"].as_str().unwrap();
+    let files = format!("/projects/{space}/attachments");
+    for by in [&root, &ben] {
+        for path in ["usage", "unused"] {
+            send(
+                &app,
+                by,
+                Method::GET,
+                &format!("{files}/{path}"),
+                Value::Null,
+            )
+            .await
+            .assert_status(404);
+        }
+        app.post(&format!("/api/v1{files}?name=a"))
+            .token(by)
+            .body("", b"x".to_vec())
+            .send()
+            .await
+            .assert_status(404);
+    }
+    let file = upload(&app, &ada, space).await;
+    let spare = upload(&app, &ada, space).await;
+    page(&app, &ada, space, &Value::Null, &link(file)).await;
+    assert!(!reads(&app, &ben, file).await);
+    work_support::add_member(&app, space, &ada, &ben, "viewer").await;
+    for (by, sees) in [(&ada, true), (&ben, true), (&eve, false), (&root, false)] {
+        assert_eq!(reads(&app, by, file).await, sees);
+    }
+    app.post(&format!("/api/v1{files}?name=a"))
+        .token(&ben)
+        .body("", b"x".to_vec())
+        .send()
+        .await
+        .assert_status(403);
+    // An administrator who opened the space reads it like a viewer.
+    let access = format!("/admin/spaces/{space}/access");
+    let why = json!({ "reason": "ticket 7" });
+    done(&app, &root, Method::POST, &access, why).await;
+    assert!(reads(&app, &root, file).await);
+    assert!(!reads(&app, &root, spare).await);
+    let path = format!("/attachments/{spare}");
+    done(&app, &ada, Method::DELETE, &path, Value::Null).await;
+    // The log that administrators read says nothing of files in a space.
+    assert_eq!(
+        count(app.db(), "audit_log WHERE target_type = 'attachment'").await,
+        0
+    );
 }

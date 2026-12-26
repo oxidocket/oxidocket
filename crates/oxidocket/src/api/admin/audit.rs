@@ -125,6 +125,7 @@ struct Row {
     target_type: String,
     target_id: String,
     project_id: Option<Uuid>,
+    space_owner_id: Option<Uuid>,
     data: Value,
 }
 
@@ -144,6 +145,11 @@ pub struct AuditEntry {
     pub data: Value,
     /// Human-readable sentence, e.g. "alice deactivated bob".
     pub summary: String,
+    /// For an entry about a personal space: whose it was at the time (the space
+    /// may belong to someone else now). `null` if nobody's, or if that account
+    /// is deleted.
+    pub space_owner: Option<UserRef>,
+    pub space_owner_id: Option<Uuid>,
     /// The target's display name at the time (a board's or token's name, an
     /// issue key, `Name (KEY)` for projects, a username): what the entry
     /// recorded, else its current name. `null` when unknown, e.g. a deleted
@@ -152,14 +158,15 @@ pub struct AuditEntry {
     /// The target's name now, when it was renamed since (differs from
     /// `target_name`).
     pub target_current_name: Option<String>,
-    /// Key of the project the entry belongs to, if it still exists.
+    /// Key of the project the entry belongs to, if it still exists and is not a
+    /// personal space.
     pub project_key: Option<String>,
 }
 
 /// Newest first, keyset on `id` (unique and insertion-ordered).
 async fn fetch(db: &PgPool, f: &Resolved, before: Option<i64>, limit: i64) -> ApiResult<Vec<Row>> {
     Ok(sqlx::query_as(
-        "SELECT id, at, actor_id, action, target_type, target_id, project_id, data
+        "SELECT id, at, actor_id, action, target_type, target_id, project_id, space_owner_id, data
            FROM audit_log
           WHERE ($1::uuid IS NULL OR actor_id = $1)
             AND ($2::text IS NULL OR (action ~>=~ $2 AND ($10::text IS NULL OR action ~<~ $10)
@@ -216,7 +223,7 @@ fn subject_id(r: &Row) -> Option<Uuid> {
 const TARGET_NAMES: [(&str, &str); 11] = [
     (
         "project",
-        "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1)",
+        "SELECT id::text, name || ' (' || key || ')' FROM projects WHERE id = ANY($1) AND kind = 'team'",
     ),
     (
         "board",
@@ -347,7 +354,10 @@ async fn entries(
     let full = resolve == Resolve::Full;
     let mut ids: Vec<Uuid> = rows
         .iter()
-        .flat_map(|r| [r.actor_id, subject_id(r).filter(|_| full)])
+        .flat_map(|r| {
+            let named = [subject_id(r), r.space_owner_id].map(|id| id.filter(|_| full));
+            [r.actor_id, named[0], named[1]]
+        })
         .flatten()
         .collect();
     ids.sort_unstable();
@@ -370,15 +380,18 @@ async fn entries(
         .collect();
     project_ids.sort_unstable();
     project_ids.dedup();
-    let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
+    // `None`: a personal space, which has no key to show.
+    let keys: HashMap<Uuid, Option<String>> = if project_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
-            .bind(&project_ids)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect()
+        sqlx::query_as::<_, (Uuid, Option<String>)>(
+            "SELECT id, CASE kind WHEN 'team' THEN key END FROM projects WHERE id = ANY($1)",
+        )
+        .bind(&project_ids)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
     };
     Ok(rows
         .into_iter()
@@ -400,7 +413,16 @@ async fn entries(
                 .clone()
                 .filter(|c| recorded.as_ref().is_some_and(|n| n != c));
             let target_name = recorded.or(current);
-            let project_key = r.project_id.and_then(|id| keys.get(&id).cloned());
+            let project = r.project_id.and_then(|id| keys.get(&id).cloned());
+            let space_owner = r.space_owner_id.and_then(|id| refs.get(&id).cloned());
+            let project_name = match &project {
+                Some(None) => Some(audit_text::whose_space(
+                    r.space_owner_id,
+                    space_owner.as_ref(),
+                    r.actor_id,
+                )),
+                other => other.clone().flatten(),
+            };
             let summary = audit_text::summarize(&audit_text::Context {
                 actor: actor.as_ref().map(|a| a.username.as_str()),
                 subject: subject.map(|u| u.username.as_str()),
@@ -408,7 +430,7 @@ async fn entries(
                 action: &r.action,
                 target_type: &r.target_type,
                 target: target_name.as_deref(),
-                project: project_key.as_deref(),
+                project: project_name.as_deref(),
                 data: &r.data,
             });
             AuditEntry {
@@ -422,9 +444,11 @@ async fn entries(
                 project_id: r.project_id,
                 data: r.data,
                 summary,
+                space_owner,
+                space_owner_id: r.space_owner_id,
                 target_name,
                 target_current_name,
-                project_key,
+                project_key: project.flatten(),
             }
         })
         .collect())
@@ -483,7 +507,7 @@ pub struct ExportParams {
 }
 
 const CSV_HEADER: &str =
-    "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data\r\n";
+    "id,at,actor_id,actor_username,action,target_type,target_id,project_id,data,space_owner_id\r\n";
 
 /// Leading characters that make spreadsheets evaluate a cell as a formula,
 /// including the full-width forms some of them normalise.
@@ -513,6 +537,7 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
                     "actor_username": e.actor.as_ref().map(|a| &a.username),
                     "action": e.action, "target_type": e.target_type, "target_id": e.target_id,
                     "project_id": e.project_id, "data": e.data,
+                    "space_owner_id": e.space_owner_id,
                 });
                 out.push_str(&line.to_string());
                 out.push('\n');
@@ -532,6 +557,7 @@ fn render(format: ExportFormat, entries: &[AuditEntry]) -> String {
                     e.target_id.clone(),
                     opt(e.project_id),
                     e.data.to_string(),
+                    opt(e.space_owner_id),
                 ];
                 let row: Vec<String> = cells.iter().map(|c| csv_cell(c)).collect();
                 out.push_str(&row.join(","));

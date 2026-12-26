@@ -115,6 +115,12 @@ function valueOf(digits, mark) {
   return Number(`${whole.replace(/\D/g, '') || 0}.${rest || 0}`);
 }
 
+/** An amount in a column of money whose points were taken for thousands with nothing to go by (`$3.459, $4`), or null. */
+export function guessedThousands(column) {
+  const numbers = column.map((text) => numberIn(plainDigits(text.trim()))).filter(Boolean);
+  return !votesFor(numbers) && pointsGroup(numbers) ? numbers.find(({ digits }) => digits.includes('.')).digits : null;
+}
+
 /**
  * A column where `1.10` comes after `1.9`: nobody pads one decimal and not the
  * other, and `3.8`, `3.9`, `3.11` count on past the 9.

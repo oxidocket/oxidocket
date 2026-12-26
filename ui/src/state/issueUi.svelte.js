@@ -2,6 +2,7 @@
 
 // Cross-screen issue UI state: the create dialog, and the project it
 // defaults to (the one you're looking at, else the last one you used).
+import { onForget } from '../lib/forget.js';
 import { projects } from './projects.svelte.js';
 import { toast } from './toasts.svelte.js';
 import { writesPaused, WRITES_PAUSED } from './instance.svelte.js';
@@ -9,7 +10,7 @@ import { nav } from './nav.svelte.js';
 import { canCreateIssues, hasTickets } from '../lib/projects.js';
 
 // Screens that belong to one project (and set `contextProject`).
-const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue']);
+const PROJECT_SCREENS = new Set(['project', 'projectSettings', 'board', 'issue', 'page']);
 
 /** The project of the screen you are on, if it belongs to one (never a stale one from earlier). */
 export const currentProject = () => (PROJECT_SCREENS.has(nav.route?.name) ? issueUi.contextProject : '');
@@ -25,11 +26,21 @@ function readLast() {
 }
 
 export const issueUi = $state({
-  /** @type {null | { projectKey?: string, parent?: string, statusId?: string, typeId?: string }} */
+  /** @type {null | { projectKey?: string, parent?: string, statusId?: string, typeId?: string,
+   *   summary?: string, description?: string, from?: { key: string|null, name: string }, oncreated?: (issue: any) => void }} */
   create: null,
   /** The project the current screen shows (set by project and issue screens). */
   contextProject: '',
   lastProject: readLast(),
+});
+
+onForget(() => {
+  Object.assign(issueUi, { create: null, contextProject: '', lastProject: '' });
+  try {
+    localStorage.removeItem(LAST_KEY);
+  } catch {
+    /* nothing kept */
+  }
 });
 
 /**
@@ -50,13 +61,16 @@ export function createIssueRefusal(key) {
   return null;
 }
 
-/** Open the create-issue dialog. */
+/**
+ * Open the create-issue dialog. `from`: the project or space that the summary
+ * and description are from; into another one they go only if you choose it.
+ */
 export function openCreateIssue(defaults = {}) {
   if (writesPaused()) {
     toast.info(WRITES_PAUSED, { claim: true });
     return;
   }
-  const key = defaults.projectKey || currentProject();
+  const key = defaults.from ? '' : defaults.projectKey || currentProject();
   const refusal = createIssueRefusal(key);
   if (refusal) {
     toast.info(refusal);

@@ -363,6 +363,11 @@ async fn swap_password(
         .bind(user.id)
         .execute(&mut *tx)
         .await?;
+    // All of them, by id: this one gives its proof, and the others end.
+    sqlx::query("SELECT 1 FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     if proven && !consume_session_proof(tx, user, jar, stored).await? {
         return Err(ApiError::invalid("current_password", "is required"));
     }
@@ -823,7 +828,7 @@ async fn max_token_lifetime(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
 ) -> ApiResult<Option<u32>> {
-    let stored = settings::hold(tx, state.config.settings_wait).await?;
+    let stored = settings::hold(tx, settings::Lock::Share, state.config.settings_wait).await?;
     Ok(stored.settings.max_token_lifetime_days)
 }
 

@@ -806,6 +806,8 @@ pub fn to_dataset(mut issues: Vec<JiraIssue>, ctx: &mut Ctx<'_>) -> Result<Datas
         icon: None,
         is_archived: false,
         transitions_restricted: false,
+        tickets_enabled: true,
+        pages_enabled: true,
         issue_seq,
         created_by: None,
         created_at: created_min,

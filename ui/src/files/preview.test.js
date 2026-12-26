@@ -116,6 +116,25 @@ describe('followPreview', () => {
     expect(topics.size).toBe(0);
   });
 
+  it('asks once when the stream is refused, and goes on without it', async () => {
+    says = answer('waiting');
+    await follow();
+    // Another file of the page may have been the reason: this one is still there.
+    await event('revoked');
+    expect(asked()).toHaveLength(2);
+    expect(topics.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(4900);
+    expect(asked()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(asked()).toHaveLength(3);
+    expect(topics.size).toBe(0);
+    says = new ApiError(404, {});
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(shown.at(-1)).toEqual({ kind: 'gone' });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(asked()).toHaveLength(4);
+  });
+
   it('knows a file that is gone, and asks for signing on', async () => {
     says = new ApiError(404, {});
     await follow();

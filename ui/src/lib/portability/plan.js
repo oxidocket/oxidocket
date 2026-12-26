@@ -21,6 +21,9 @@ const ORDER = [
   'links',
   'history',
   'watchers',
+  'pages',
+  'page_versions',
+  'attachments',
   'boards',
   'board_columns',
   'board_ranks',
@@ -35,6 +38,8 @@ const ORDER = [
 const LABELS = {
   issue_types: 'Issue types',
   history: 'History entries',
+  page_versions: 'Versions of pages',
+  attachments: 'Files',
   board_columns: 'Board columns',
   board_ranks: 'Card positions',
   sprint_issues: 'Sprint issues',
@@ -44,6 +49,8 @@ const LABELS = {
   providers: 'Sign-on providers',
   settings: 'Instance settings',
 };
+// Pieces of files and of sealed personal spaces: their number means nothing to a person.
+const PIECES = new Set(['attachment_data', 'sealed_spaces', 'spaces']);
 const humanize = (key) => {
   const s = String(key).replaceAll('_', ' ');
   return s.charAt(0).toUpperCase() + s.slice(1);
@@ -53,7 +60,7 @@ const humanize = (key) => {
 export function countRows(counts = {}) {
   const rank = (k) => (ORDER.includes(k) ? ORDER.indexOf(k) : ORDER.length);
   return Object.entries(counts)
-    .filter(([, n]) => n > 0)
+    .filter(([k, n]) => n > 0 && !PIECES.has(k))
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
     .map(([key, count]) => ({ key, label: LABELS[key] ?? humanize(key), count }));
 }
@@ -87,8 +94,8 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 }
 
 // What each warning risks if applied without a look.
-const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin']);
-const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped']);
+const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'unsafe_previews_on', 'matches_admin', 'space_other_key']);
+const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped', 'too_many_attachments', 'space_owner_differs', 'space_account_differs', 'space_owner_has_one', 'space_owner_inactive', 'space_unshared']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
   { level: 'medium', title: 'Worth checking' },
@@ -101,9 +108,18 @@ export function groupWarnings(warnings = []) {
   return LEVELS.map((l) => ({ ...l, items: warnings.filter((w) => riskOf(w.code) === l.level).map((w) => ({ ...w, where: locate(w) })) })).filter((g) => g.items.length);
 }
 
+/** The personal spaces of an archive, in a sentence (`''`: it has none). */
+export function spacesText(spaces = []) {
+  if (!spaces.length) return '';
+  const come = spaces.filter((s) => s.imported).length;
+  const count = (n) => `${formatCount(n)} personal space${n === 1 ? '' : 's'}`;
+  if (come === spaces.length) return `${count(come)} will be imported.`;
+  return `${formatCount(come)} of ${count(spaces.length)} will be imported. The notes say why the others are left out.`;
+}
+
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v == null || (Array.isArray(v) && !v.length) ? 'none' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : JSON.stringify(v));
-const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days)/;
+const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days|unsafe_previews_enabled)/;
 
 /** The instance settings an import changes, as before → after rows (nested settings flattened). */
 export function settingsRows(changes = {}) {
@@ -228,6 +244,8 @@ export function plainMessage(text = '') {
     plainText(text)
       .replace(/^users\.ndjson \([^)]*\): /, '')
       .replace(/[:;] (confirm with|map this user explicitly with) user_mapping \([^)]*\)/, ': choose whether this is the same person')
+      .replace(/Map the owner to "create" with user_mapping/, 'Under People, create an account for the owner')
+      .replace(/, or map its owner to an existing account with user_mapping$/, ', or choose an existing account for its owner under People')
       .replace(/; check it, or map this user with user_mapping$/, '. Check it under People')
       .replace(/ \(option [^)]*\)/g, '')
       .replace(/ \(or pass "retry": true\)/, ''),
@@ -298,6 +316,7 @@ export function resultRows(result = {}) {
   const projects = (result.projects ?? []).map((p) => (p.key && p.key !== p.archive_key ? `${p.archive_key} → ${p.key}` : p.archive_key));
   if (projects.length) rows.push({ label: 'Projects', value: projects.join(', ') });
   for (const r of countRows(result.counts).filter((r) => r.key !== 'projects' && r.key !== 'users')) rows.push({ label: r.label, value: formatCount(r.count) });
+  if (result.spaces) rows.push({ label: 'Personal spaces', value: formatCount(result.spaces) });
   // Each {id, archive_id, archive_username, username}: a different username
   // means the archived one was taken here.
   const created = result.users_created;
@@ -317,6 +336,7 @@ export function uploadErrorText(err, kind) {
   if (err?.status === 413) return 'The file is larger than this server accepts. An administrator can raise OXIDOCKET_IMPORT_MAX_BYTES.';
   const first = err?.fieldErrors ? Object.values(err.fieldErrors).flat()[0] : null;
   const text = first ?? err?.problem?.detail ?? err?.message ?? 'The upload failed.';
+  if (/\barchive of a personal space\b/i.test(text) && kind !== 'project') return 'This is the archive of a personal space. Choose “Project archive” above and upload it again.';
   if (/\bproject archive\b/i.test(text) && kind !== 'project') return 'This is a project archive. Choose “Project archive” above and upload it again.';
   if (/\binstance archive\b/i.test(text) && kind !== 'instance') return 'This is a whole-instance archive. Choose “Whole instance” above and upload it again.';
   return first ? sentence(text.replace(/: import it with [A-Z]+ \/\S+/, '')) : text;

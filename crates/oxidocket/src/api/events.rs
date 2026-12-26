@@ -16,11 +16,12 @@ use axum::{
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Utc};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::{sync::broadcast::error::RecvError, time::Instant};
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -169,13 +170,27 @@ const ACCESS_EVENTS: [&str; 7] = [
     "session.revoked",
 ];
 
+/// Whether `ev` names this field among those that changed.
+fn changed(ev: &Event, field: &str) -> bool {
+    ev.data["fields"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|f| f == field))
+}
+
+/// A text may no longer refer to a file, which ends the access of those who
+/// read the file through it. (Old versions of a page still refer to it.)
+fn may_drop_files(ev: &Event) -> bool {
+    match ev.kind.as_str() {
+        "comment.deleted" | "comment.updated" => true,
+        "issue.updated" => changed(ev, "description"),
+        _ => false,
+    }
+}
+
 /// A page moved to another project, with other members. (Moves in a project
 /// are frequent and change nobody's access.)
 fn left_project(ev: &Event) -> bool {
-    ev.kind == "page.moved"
-        && ev.data["fields"]
-            .as_array()
-            .is_some_and(|fields| fields.iter().any(|f| f == "project"))
+    ev.kind == "page.moved" && changed(ev, "project")
 }
 
 async fn authorize_all(
@@ -229,13 +244,54 @@ async fn projects_of(db: &PgPool, topics: &[(String, Uuid)]) -> ApiResult<HashSe
     Ok(projects.map(|id| format!("project:{id}")).collect())
 }
 
+/// What about the personal spaces among these projects can end access without
+/// an event on their topics.
+#[derive(Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+struct Spaces {
+    /// There is one: the instance setting that switches them off matters.
+    any: bool,
+    /// When the first of an administrator's hours is over.
+    access_ends: Option<DateTime<Utc>>,
+}
+
+impl Spaces {
+    async fn among(db: &PgPool, user: Uuid, projects: &HashSet<String>) -> ApiResult<Self> {
+        let ids: Vec<Uuid> = projects
+            .iter()
+            .filter_map(|topic| topic.strip_prefix("project:")?.parse().ok())
+            .collect();
+        Ok(sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = ANY($1) AND kind = 'personal') AS any,
+                    (SELECT min(ends) FROM (
+                        SELECT max(expires_at) AS ends FROM space_access
+                         WHERE user_id = $2 AND project_id = ANY($1) AND expires_at > now()
+                         GROUP BY project_id) a) AS access_ends",
+        )
+        .bind(&ids)
+        .bind(user)
+        .fetch_one(db)
+        .await?)
+    }
+
+    /// When to look again. (Never: far away, as a timer needs a time.)
+    fn deadline(&self) -> Instant {
+        let wait = self.access_ends.map_or(Duration::from_hours(24), |at| {
+            // A little later, so that it is over then.
+            (at - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(50)
+        });
+        Instant::now() + wait
+    }
+}
+
 struct Subscription {
     events: Events,
     from: Subscriber,
-    /// `project:<id>` of every followed project and of every followed issue's
-    /// and page's project: their access changes (e.g. going private) re-check at once.
+    /// `project:<id>` of every followed project and of every followed issue's,
+    /// page's and attachment's project: their access changes (e.g. going private) re-check at once.
     /// Followed pages can move to another one: see [`Self::watch`].
     watched_projects: HashSet<String>,
+    spaces: Spaces,
+    access_ends: Instant,
     /// Ends the stream on SIGTERM, so open streams do not hold up graceful
     /// shutdown (clients reconnect to another pod).
     shutdown: Shutdown,
@@ -252,14 +308,19 @@ impl Subscription {
     /// Could `ev` change what this subscriber may see? (A membership change
     /// of this user anywhere, or an access-relevant change on a followed topic.)
     fn affects_access(&self, ev: &Event) -> bool {
-        (ACCESS_EVENTS.contains(&ev.kind.as_str()) || left_project(ev))
+        let kind = ev.kind.as_str();
+        if self.spaces.any && kind == crate::admin::settings::UPDATED {
+            return true;
+        }
+        let follows_files = || self.parsed.iter().any(|(kind, _)| kind == "attachment");
+        (ACCESS_EVENTS.contains(&kind) || left_project(ev) || may_drop_files(ev) && follows_files())
             && (self.watched_projects.contains(&ev.topic)
                 || self.topics.contains(&ev.topic)
                 || ev.topic == format!("user:{}", self.user.id)
                 || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
     }
 
-    /// Watch the projects that the followed issues and pages are in now. Look
+    /// Watch the projects that the followed issues, pages and files are in now. Look
     /// again after subscribing: a page may have moved on before.
     async fn watch(&mut self) -> ApiResult<()> {
         loop {
@@ -268,9 +329,10 @@ impl Subscription {
                 return Ok(());
             }
             // The topics delivered, plus those only watched for access changes
-            // (these projects, and our own `user:` topic).
+            // (these projects, our own `user:` topic, and the settings).
             let own = format!("user:{}", self.user.id);
-            let all = self.topics.iter().chain(&now).cloned().chain([own]);
+            let extra = [own, INSTANCE.to_owned()];
+            let all = self.topics.iter().chain(&now).cloned().chain(extra);
             self.events.set_topics(&self.from, all);
             self.watched_projects = now;
         }
@@ -280,6 +342,9 @@ impl Subscription {
     /// noticed, as the projects are watched before.
     async fn authorize(&mut self) -> ApiResult<()> {
         self.watch().await?;
+        // Before looking at access, so that what ends after that is noticed.
+        self.spaces = Spaces::among(&self.state.db, self.user.id, &self.watched_projects).await?;
+        self.access_ends = self.spaces.deadline();
         authorize_all(&self.state, &self.user, &self.parsed).await
     }
 
@@ -341,6 +406,11 @@ impl Subscription {
                         return Some((Ok(revoked), self));
                     }
                 }
+                () = tokio::time::sleep_until(self.access_ends) => {
+                    if let Some(revoked) = self.still_allowed().await {
+                        return Some((Ok(revoked), self));
+                    }
+                }
             }
         }
     }
@@ -366,6 +436,9 @@ async fn stream_events(
     QueryParams(params): QueryParams<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let parsed = parse_topics(&params.topics)?;
+    // First, as finding out what to watch takes longer for a hidden page than for
+    // one that does not exist.
+    authorize_all(&state, &user, &parsed).await?;
     let topics: HashSet<String> = parsed.iter().map(|(k, id)| topic_name(k, *id)).collect();
     let own = [format!("user:{}", user.id)];
     let mut recheck = tokio::time::interval(RECHECK);
@@ -375,6 +448,8 @@ async fn stream_events(
         from: state.events.subscriber(own.iter().chain(&topics).cloned()),
         shutdown: state.shutdown.clone(),
         watched_projects: HashSet::new(),
+        spaces: Spaces::default(),
+        access_ends: Instant::now(),
         topics,
         parsed,
         state,
@@ -397,7 +472,20 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_topics;
+    use serde_json::json;
+
+    use super::{Event, may_drop_files, parse_topics};
+
+    #[test]
+    fn only_a_change_of_a_text_can_drop_files() {
+        let event = |kind: &str, fields: &[&str]| {
+            may_drop_files(&Event::new("issue:1", kind, json!({ "fields": fields })))
+        };
+        assert!(event("comment.updated", &[]));
+        assert!(event("issue.updated", &["rank", "description"]));
+        assert!(!event("issue.updated", &["rank", "status"]));
+        assert!(!event("page.updated", &["body"]));
+    }
 
     #[test]
     fn parses_and_validates_topics() {

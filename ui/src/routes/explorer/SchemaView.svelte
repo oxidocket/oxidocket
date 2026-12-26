@@ -35,7 +35,7 @@
           <span class="type">{typeLabel(doc, p.schema)}</span>
           {#if p.required}<span class="req">required</span>{/if}
         </div>
-        {#if r?.description}<div class="desc"><Markdown source={r.description} compact /></div>{/if}
+        {#if r?.description}<div class="desc"><Markdown source={r.description} compact references={false} /></div>{/if}
         {#if r?.enum}<p class="enum">One of {#each r.enum as v, i}{#if i}, {/if}<code>{JSON.stringify(v)}</code>{/each}</p>{/if}
         {#if r?.pattern}<p class="enum">Pattern <code>{r.pattern}</code></p>{/if}
         {#if child}

@@ -98,3 +98,11 @@ pub async fn count(db: &PgPool, table: &str) -> i64 {
         .await
         .expect("count")
 }
+
+/// The projects whose space counter is not what their files take.
+pub async fn wrongly_counted(db: &PgPool) -> i64 {
+    let wrong = "projects p LEFT JOIN attachment_usage u ON u.project_id = p.id
+                  WHERE (COALESCE(u.files, 0), COALESCE(u.bytes, 0)) <> (
+                      SELECT count(*), COALESCE(sum(size_bytes), 0) FROM attachments WHERE project_id = p.id)";
+    count(db, wrong).await
+}

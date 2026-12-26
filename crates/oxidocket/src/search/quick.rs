@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Global quick search for the command palette: issues (exact key first,
-//! then text matches ranked by where and how well they match) and projects.
+//! then text matches ranked by where and how well they match), projects, and
+//! pages (see [`super::pages`]).
 //!
 //! Text matching uses `ILIKE` on summary and description, which the `pg_trgm`
 //! GIN indexes (migration 0301) serve. Each kind of hit is its own branch of
@@ -10,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -19,6 +20,7 @@ use super::{
     guard,
     issues::bind_all,
     oql::compile::{Param, Sql, text_match},
+    pages::{self, PageHit},
     prefix_pattern,
 };
 use crate::{
@@ -67,6 +69,25 @@ pub struct QuickResults {
     pub issues: Vec<IssueHit>,
     /// Best first.
     pub projects: Vec<ProjectHit>,
+    /// Best first; empty unless asked for.
+    pub pages: Vec<PageHit>,
+    /// Looking through the texts of the pages took too long: `pages` has only
+    /// those found by their title or id.
+    pub pages_incomplete: bool,
+}
+
+/// What to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Issues,
+    Projects,
+    Pages,
+}
+
+impl Kind {
+    /// Pages cost the most, and not every client shows them.
+    pub const DEFAULT: [Self; 2] = [Self::Issues, Self::Projects];
 }
 
 #[derive(sqlx::FromRow)]
@@ -76,39 +97,43 @@ struct Scored {
     matched: String,
 }
 
-/// Search issues and projects visible to `user_id`.
+/// Search what `user_id` can see.
 pub async fn search(
     db: &PgPool,
     key: &SecretKey,
     user_id: Uuid,
     q: &str,
+    kinds: &[Kind],
     limit: u32,
 ) -> ApiResult<QuickResults> {
-    let q: String = q.trim().chars().take(MAX_QUERY_LEN).collect();
-    if q.is_empty() {
-        return Ok(QuickResults {
-            query: q,
-            issues: Vec::new(),
-            projects: Vec::new(),
-        });
+    let mut found = QuickResults {
+        query: q.trim().chars().take(MAX_QUERY_LEN).collect(),
+        issues: Vec::new(),
+        projects: Vec::new(),
+        pages: Vec::new(),
+        pages_incomplete: false,
+    };
+    if found.query.is_empty() {
+        return Ok(found);
     }
+    let q = found.query.clone();
     let mut tx = guard::timed(db).await?;
-    let scope = guard::scope(&mut tx, user_id).await?;
-    if scope.all_projects.is_empty() {
-        return Ok(QuickResults {
-            query: q,
-            issues: Vec::new(),
-            projects: Vec::new(),
-        });
+    if kinds.contains(&Kind::Issues) || kinds.contains(&Kind::Projects) {
+        let scope = guard::scope(&mut tx, user_id).await?;
+        if kinds.contains(&Kind::Issues) && !scope.all_projects.is_empty() {
+            found.issues = issues(&mut tx, key, user_id, &scope, &q, limit).await?;
+        }
+        if kinds.contains(&Kind::Projects) && !scope.all_projects.is_empty() {
+            found.projects = projects(&mut tx, &scope, &q, limit.min(10)).await?;
+        }
     }
-    let issues = issues(&mut tx, key, user_id, &scope, &q, limit).await?;
-    let projects = projects(&mut tx, &scope, &q, limit.min(10)).await?;
+    // Last: it may only add restrictions.
+    if kinds.contains(&Kind::Pages) {
+        let pages = pages::search(&mut tx, key, user_id, &q, limit).await?;
+        (found.pages, found.pages_incomplete) = (pages.hits, pages.incomplete);
+    }
     tx.commit().await?;
-    Ok(QuickResults {
-        query: q,
-        issues,
-        projects,
-    })
+    Ok(found)
 }
 
 /// Candidates per tier before scoring (see [`issue_statement`]).

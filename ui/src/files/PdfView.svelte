@@ -174,7 +174,11 @@
   /** @type {HTMLInputElement} */ let field = $state();
   let search = 0;
   let timer;
-  const hitsByPage = $derived(Map.groupBy(hits, (h) => h.page));
+  const hitsByPage = $derived.by(() => {
+    const pages = new Map();
+    for (const h of hits) pages.get(h.page)?.push(h) ?? pages.set(h.page, [h]);
+    return pages;
+  });
   const outcome = $derived.by(() => {
     if (!readQuery(query)) return '';
     if (hits.length) return `${hits.indexOf(found) + 1} of ${hits.length}${hits.length === MAX_HITS ? '+' : ''}`;

@@ -22,10 +22,11 @@ import {
 import { history } from '@milkdown/plugin-history';
 import * as commonmark from '@milkdown/preset-commonmark';
 import * as gfm from '@milkdown/preset-gfm';
-import { EditorState } from '@milkdown/prose/state';
+import { EditorState, Selection } from '@milkdown/prose/state';
 import { visit } from 'unist-util-visit';
 import { keepDefinitions, keepEnds, keepLines, plainEnds } from './keepSource.js';
 import { trimBack } from '../lib/bareLinks.js';
+import { movedBy } from '../lib/typeInto.js';
 import { oxidocketMarkdown } from './remarkOxidocket.js';
 import { nodesAndMarks, without } from './schema.js';
 
@@ -47,6 +48,16 @@ function plugins(markdown) {
     ...markdown.plugin,
     ...history,
   ];
+}
+
+/** The caret of `state` in `doc`, another text: in what stays of the old one. */
+function samePlace({ doc: old, selection }, doc) {
+  const start = old.content.findDiffStart(doc.content) ?? old.content.size;
+  const { a, b } = old.content.findDiffEnd(doc.content) ?? { a: start, b: start };
+  // What repeats can count for both ends.
+  const over = Math.max(0, start - Math.min(a, b));
+  const at = movedBy({ start, end: a + over, until: b + over }, selection.head);
+  return Selection.near(doc.resolve(Math.min(at, doc.content.size)));
 }
 
 /**
@@ -138,7 +149,10 @@ export async function createEngine({ root, value, view: viewProps = {}, extend =
   function setMarkdown(text) {
     const { doc } = ctx.get(sourceParserCtx)(plainEnds(text));
     original = text;
-    view.updateState(EditorState.create({ doc, plugins: view.state.plugins }));
+    // Plugins begin again with a new state, and one takes the focus away with it.
+    const within = view.hasFocus();
+    view.updateState(EditorState.create({ doc, plugins: view.state.plugins, ...(within && { selection: samePlace(view.state, doc) }) }));
+    if (within && !view.hasFocus()) view.focus();
     last = { doc: view.state.doc, text };
   }
 

@@ -7,6 +7,8 @@
 //
 // One dialog for the whole app (shell/ConfirmHost.svelte).
 
+import { onForget } from '../lib/forget.js';
+
 export const confirmState = $state({
   /** @type {null | { title: string, body: string, confirmLabel: string, cancelLabel: string, danger: boolean }} */
   request: null,
@@ -36,3 +38,5 @@ export function answerConfirm(yes) {
   settle = null;
   s?.(!!yes);
 }
+// A question about a screen that is gone.
+onForget(() => answerConfirm(false));

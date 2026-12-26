@@ -44,6 +44,7 @@ use crate::{
         staged,
         store::{self, ChannelReader, NewArchive, StoredArchive},
     },
+    spaces,
     state::AppState,
     work::access,
 };
@@ -86,7 +87,10 @@ async fn queue_export(state: &AppState, user: &AuthUser, req: ExportJob) -> ApiR
             action: "export.request",
             target_type: "export",
             target_id: job_id.to_string(),
-            project_id: (req.project_ids.len() == 1).then(|| req.project_ids[0]),
+            project_id: match req.project_ids[..] {
+                [project] => Some(project),
+                _ => req.space_id,
+            },
             data: json!({
                 "scope": req.scope.as_str(),
                 "project_ids": req.project_ids,
@@ -148,6 +152,7 @@ async fn export_project(
     let req = ExportJob {
         scope: ScopeKind::Project,
         project_ids,
+        space_id: None,
         include_emails: emails_allowed(&user, params.include_emails)?,
         include_password_hashes: false,
     };
@@ -184,6 +189,7 @@ async fn export_projects(
     let req = ExportJob {
         scope: ScopeKind::Project,
         project_ids,
+        space_id: None,
         include_emails: emails_allowed(&user, body.include_emails)?,
         include_password_hashes: false,
     };
@@ -216,10 +222,36 @@ async fn export_instance(
     let req = ExportJob {
         scope: ScopeKind::Instance,
         project_ids: Vec::new(),
+        space_id: None,
         include_emails: true,
         include_password_hashes: params.include_password_hashes,
     };
     Ok(started(queue_export(&state, &admin, req).await?, true))
+}
+
+/// Export your own personal space: its pages with their versions and trash, its
+/// files, and whom it is shared with. Also while spaces are switched off. The
+/// archive is not sealed: whoever has it, or imports it for you, can read
+/// everything in it.
+#[utoipa::path(
+    post, path = "/me/space/export", tag = TAG, operation_id = "exportMySpace",
+    responses((status = 202, body = JobStarted), (status = 401, body = Problem), (status = 404, body = Problem))
+)]
+async fn export_my_space(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<(StatusCode, Json<JobStarted>)> {
+    let mut conn = state.db.acquire().await?;
+    let space_id = spaces::store::own_id(&mut conn, user.id).await?;
+    drop(conn);
+    let req = ExportJob {
+        scope: ScopeKind::Space,
+        project_ids: Vec::new(),
+        space_id: Some(space_id),
+        include_emails: false,
+        include_password_hashes: false,
+    };
+    Ok(started(queue_export(&state, &user, req).await?, true))
 }
 
 /// Download a finished export. Only its requester may download it, while
@@ -255,6 +287,14 @@ async fn download_export(
         ScopeKind::Project => {
             for project in &stored.project_ids {
                 authz::require_project_role(&state.db, &user, *project, ProjectRole::Admin).await?;
+            }
+        }
+        // Also while spaces are switched off, but not once it is another's.
+        ScopeKind::Space => {
+            let mut conn = state.db.acquire().await?;
+            let own = spaces::store::own_id(&mut conn, user.id).await.ok();
+            if own.is_none() || own != stored.project_ids.first().copied() {
+                return Err(ApiError::not_found("export"));
             }
         }
         ScopeKind::Instance => {
@@ -470,12 +510,13 @@ async fn store_upload(
     .await?;
     let limits = limits_for(source);
     let (feed, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    let key = state.config.secret_key.clone();
     let analyzer = tokio::task::spawn_blocking(move || {
         let mut source = Hashing {
             inner: ChannelReader::new(rx),
             hash: Sha256::new(),
         };
-        let mut visitor = Analyzer::new(scope);
+        let mut visitor = Analyzer::new(scope, &key);
         codec::read(&mut source, &limits, &mut visitor)?;
         // Anything after the archive still counts towards the hash.
         std::io::copy(&mut source, &mut std::io::sink())
@@ -872,6 +913,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(export_project))
         .routes(routes!(export_projects))
         .routes(routes!(export_instance))
+        .routes(routes!(export_my_space))
         .routes(routes!(download_export))
         .routes(routes!(get_import, delete_import))
         .routes(routes!(plan_import))

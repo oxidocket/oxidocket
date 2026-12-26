@@ -37,7 +37,7 @@ use crate::{
     chunks::Chunker,
     error::{ApiError, ApiResult, Problem},
     state::AppState,
-    work::access,
+    work::access::{self, ProjectKind},
 };
 
 const TAG: &str = "attachments";
@@ -103,7 +103,7 @@ async fn next_piece<E: std::fmt::Display>(
 #[utoipa::path(
     post, path = "/projects/{key}/attachments", tag = TAG, operation_id = "uploadAttachment",
     params(
-        ("key" = String, Path, description = "Project key or id"),
+        ("key" = String, Path, description = "Project key or id, or the id of a personal space"),
         UploadParams,
         ("Content-Disposition" = Option<String>, Header, description = "`attachment; filename*=UTF-8''report.pdf`"),
         ("Content-Length" = Option<u64>, Header, description = "Without it, space for the largest allowed file must be free in the project"),
@@ -214,7 +214,7 @@ async fn upload_attachment(
 /// The space a project's attachments take, and the limits.
 #[utoipa::path(
     get, path = "/projects/{key}/attachments/usage", tag = TAG, operation_id = "getAttachmentUsage",
-    params(("key" = String, Path, description = "Project key or id")),
+    params(("key" = String, Path, description = "Project key or id, or the id of a personal space")),
     responses((status = 200, body = AttachmentUsage), (status = 404, body = Problem))
 )]
 async fn attachment_usage(
@@ -222,7 +222,7 @@ async fn attachment_usage(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<AttachmentUsage>> {
-    let project = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let project = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let (files, bytes) = store::usage(&state.db, project.id).await?;
     let limits = settings::current(&state).await?;
     Ok(Json(AttachmentUsage {
@@ -238,7 +238,7 @@ async fn attachment_usage(
 /// names are not here. To delete one, use `?unused_only=true`.
 #[utoipa::path(
     get, path = "/projects/{key}/attachments/unused", tag = TAG, operation_id = "listUnusedAttachments",
-    params(("key" = String, Path, description = "Project key or id"), PageParams),
+    params(("key" = String, Path, description = "Project key or id, or the id of a personal space"), PageParams),
     responses(
         (status = 200, body = Page<UnusedAttachment>),
         (status = 404, body = Problem),
@@ -250,7 +250,7 @@ async fn unused_attachments(
     Path(key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<UnusedAttachment>>> {
-    let project = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let project = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let everyone = project.role >= ProjectRole::Admin;
     let limit = page.limit();
     let rows = store::unused(
@@ -539,24 +539,28 @@ async fn delete_attachment(
             "a text refers to this file; remove it there first".into(),
         ));
     }
-    audit::record(
-        &mut *tx,
-        audit::Entry {
-            actor_id: Some(user.id),
-            action: "attachment.delete",
-            target_type: "attachment",
-            target_id: id.to_string(),
-            project_id: Some(project.id),
-            // Never the name: it can be personal, and the log is permanent.
-            data: json!({
-                "uploaded_by": file.uploaded_by,
-                "media_type": file.media_type,
-                "size_bytes": file.size_bytes,
-                "in_use": in_use,
-            }),
-        },
-    )
-    .await?;
+    // What people do with the pages and files of their space is not for the log
+    // that administrators read.
+    if project.kind == ProjectKind::Team {
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor_id: Some(user.id),
+                action: "attachment.delete",
+                target_type: "attachment",
+                target_id: id.to_string(),
+                project_id: Some(project.id),
+                // Never the name: it can be personal, and the log is permanent.
+                data: json!({
+                    "uploaded_by": file.uploaded_by,
+                    "media_type": file.media_type,
+                    "size_bytes": file.size_bytes,
+                    "in_use": in_use,
+                }),
+            },
+        )
+        .await?;
+    }
     // Last, because it locks the project's space counter.
     store::remove(&mut tx, id).await?;
     tx.commit().await?;

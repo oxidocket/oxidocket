@@ -74,6 +74,8 @@ export function followPreview(id, onchange) {
   let stopped = false;
   let timer = null;
   let unfollow = null;
+  /** The stream has refused this file for good. */
+  let refusedByStream = false;
   let failures = 0;
   /** After it was asked and still says no. Longer each time: our clock may be wrong. */
   let pause = POLL_LIVE;
@@ -86,15 +88,18 @@ export function followPreview(id, onchange) {
   };
   const look = () => ask('get');
   const listen = (on) => {
-    if (on) unfollow ??= live.subscribe([`attachment:${id}`], heard);
+    if (on && !refusedByStream) unfollow ??= live.subscribe([`attachment:${id}`], heard);
     else {
       unfollow?.();
       unfollow = null;
     }
   };
   function heard({ kind, data }) {
-    // The stream of the whole tab stops for a topic that is refused. Leave it, so that it starts again.
-    if (kind === 'revoked') listen(false);
+    // Final for this file, or for another topic: the stream of the whole tab stops, and starts again without ours.
+    if (kind === 'revoked') {
+      refusedByStream = true;
+      listen(false);
+    }
     if (kind === 'attachment.preview' && data?.state === 'converting') onchange(shownFor(data));
     else look();
   }
@@ -113,10 +118,10 @@ export function followPreview(id, onchange) {
     failures = 0;
     const { state, reason, retry_at: retryAt } = answer;
     const busy = state === 'waiting' || state === 'converting';
-    const first = busy && !unfollow;
+    const first = busy && !unfollow && !refusedByStream;
     listen(busy);
     onchange(shownFor(answer));
-    if (busy) later(first ? POLL_FIRST : liveState.status === 'live' ? POLL_LIVE : POLL, look);
+    if (busy) later(first ? POLL_FIRST : unfollow && liveState.status === 'live' ? POLL_LIVE : POLL, look);
     // Once: if the server still says so after we asked, there is no use in asking on.
     else if (state === 'available') method === 'get' ? ask('post') : later(POLL, look);
     else if (state === 'failed' && reason === 'unavailable') {

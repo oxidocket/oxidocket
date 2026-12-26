@@ -2,6 +2,8 @@
 
 //! Read, create and edit pages.
 
+use std::collections::HashMap;
+
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,18 +22,14 @@ use crate::{
     auth::authz::ProjectRole,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications,
     pi::{self, Owner},
+    search, spaces,
+    text_links::{self, Source},
     user_ref_columns,
     users::{self, UserRef},
-    work::{FieldErrors, rank::Placement},
+    work::{FieldErrors, access::ProjectKind, rank::Placement},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectKind {
-    /// A project that a team works in.
-    Team,
-}
 
 /// The project a page belongs to.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -47,6 +45,15 @@ pub struct PageProject {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PageSpace {
     pub name: String,
+}
+
+impl PageSpace {
+    pub(super) fn of(base: Base) -> Option<Self> {
+        match base {
+            Base::Project(_) => None,
+            Base::Space(name) => Some(Self { name }),
+        }
+    }
 }
 
 /// A page above another one.
@@ -94,8 +101,10 @@ struct Row {
     id: Uuid,
     short_id: String,
     project_id: Uuid,
-    project_key: String,
+    project_key: Option<String>,
     project_name: String,
+    project_kind: ProjectKind,
+    space_name_ct: Option<Vec<u8>>,
     parent_id: Option<Uuid>,
     title: String,
     slug: String,
@@ -115,8 +124,52 @@ struct Row {
     my_role: Option<ProjectRole>,
 }
 
-pub(super) fn owner(page: Uuid, column: &'static str) -> Owner {
+pub(crate) fn owner(page: Uuid, column: &'static str) -> Owner {
     Owner::new("pages", page, column)
+}
+
+/// What the addresses of a project's pages start with; `key` is `None` in a
+/// personal space.
+pub(super) fn base(
+    secret: &SecretKey,
+    project_id: Uuid,
+    key: Option<&String>,
+    space_name_ct: Option<&[u8]>,
+) -> Base {
+    match key {
+        Some(key) => Base::Project(key.clone()),
+        None => Base::Space(spaces::open_name(secret, project_id, space_name_ct)),
+    }
+}
+
+/// The pages above each of these, from the top level down. Their titles are
+/// as stored.
+pub(super) async fn ancestors(
+    conn: &mut PgConnection,
+    pages: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Vec<Ancestor>>> {
+    #[derive(sqlx::FromRow)]
+    struct Above {
+        below: Uuid,
+        #[sqlx(flatten)]
+        page: Ancestor,
+    }
+    let rows: Vec<Above> = sqlx::query_as(
+        "WITH RECURSIVE up AS (
+             SELECT id AS below, parent_id, 0 AS n FROM pages WHERE id = ANY($1)
+             UNION ALL
+             SELECT up.below, p.parent_id, up.n + 1 FROM up JOIN pages p ON p.id = up.parent_id)
+         SELECT up.below, p.id, p.short_id, p.title, p.slug
+           FROM up JOIN pages p ON p.id = up.parent_id ORDER BY up.n DESC",
+    )
+    .bind(pages)
+    .fetch_all(conn)
+    .await?;
+    let mut out: HashMap<Uuid, Vec<Ancestor>> = HashMap::new();
+    for row in rows {
+        out.entry(row.below).or_default().push(row.page);
+    }
+    Ok(out)
 }
 
 /// A page as `user` sees it. Access is the caller's to check.
@@ -127,7 +180,8 @@ pub async fn get(
     id: Uuid,
 ) -> ApiResult<Page> {
     let mut r: Row = sqlx::query_as(concat!(
-        "SELECT g.id, g.short_id, g.project_id, p.key AS project_key, p.name AS project_name,
+        "SELECT g.id, g.short_id, g.project_id, p.name AS project_name, p.kind AS project_kind,
+                CASE p.kind WHEN 'team' THEN p.key END AS project_key, n.name_ct AS space_name_ct,
                 g.parent_id, g.title, g.slug, g.body, g.version, ",
         user_ref_columns!("c", "creator"),
         ", ",
@@ -135,6 +189,7 @@ pub async fn get(
         ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id) AS my_role
            FROM pages g
            JOIN projects p ON p.id = g.project_id
+      LEFT JOIN space_names n ON n.project_id = p.id
       LEFT JOIN users c ON c.id = g.created_by
       LEFT JOIN users e ON e.id = g.updated_by
           WHERE g.id = $1"
@@ -144,17 +199,10 @@ pub async fn get(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("page"))?;
-    let mut ancestors: Vec<Ancestor> = sqlx::query_as(
-        "WITH RECURSIVE up AS (
-             SELECT parent_id, 0 AS n FROM pages WHERE id = $1
-             UNION ALL
-             SELECT p.parent_id, up.n + 1 FROM up JOIN pages p ON p.id = up.parent_id)
-         SELECT p.id, p.short_id, p.title, p.slug
-           FROM up JOIN pages p ON p.id = up.parent_id ORDER BY up.n DESC",
-    )
-    .bind(id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let mut ancestors = ancestors(conn, &[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
     let mut batch = pi::Batch::new();
     batch.text(owner(r.id, "title"), &mut r.title);
     batch.text(owner(r.id, "body"), &mut r.body);
@@ -163,22 +211,24 @@ pub async fn get(
     }
     batch.resolve(conn, secret).await?;
 
-    let slugs = ancestors.iter().map(|a| a.slug.as_str());
-    let path = paths::build(
-        &Base::Project(r.project_key.clone()),
-        slugs.chain([r.slug.as_str()]),
-        &r.short_id,
+    let base = base(
+        secret,
+        r.project_id,
+        r.project_key.as_ref(),
+        r.space_name_ct.as_deref(),
     );
+    let slugs = ancestors.iter().map(|a| a.slug.as_str());
+    let path = paths::build(&base, slugs.chain([r.slug.as_str()]), &r.short_id);
     Ok(Page {
         path,
         ancestors,
         project: PageProject {
             id: r.project_id,
-            key: Some(r.project_key),
+            key: r.project_key,
             name: r.project_name,
-            kind: ProjectKind::Team,
+            kind: r.project_kind,
         },
-        space: None,
+        space: PageSpace::of(base),
         created_by: users::user_ref(
             secret,
             r.creator_id,
@@ -242,7 +292,7 @@ pub async fn tree(
 }
 
 fn check_title(errors: &mut FieldErrors, title: &str) -> String {
-    errors.text("title", title, 1, MAX_TITLE)
+    errors.title("title", title, MAX_TITLE)
 }
 
 fn check_body(errors: &mut FieldErrors, body: &str) {
@@ -264,9 +314,10 @@ pub(super) struct Text<'a> {
 /// Write the title and body of a page, and the same as a new version. Every
 /// save goes through here with its final Markdown: a new page, an edit and a
 /// restored version. Whatever is derived from the text of a page (the files
-/// it refers to, the pages it links to) belongs here, once for the page and
-/// once for the version. (A move to another project changes the ids of copied
-/// files in place, see `attachments::moves`.)
+/// it refers to) belongs here, once for the page and once for the version.
+/// What it links to and its words are kept for the page only. (A move to
+/// another project changes the ids of copied files in place, see
+/// `attachments::moves`; neither the links nor the words depend on them.)
 ///
 /// Both texts are tokenized on their own: a stored reference only opens for
 /// the row it was written for, so one cannot be copied to the other.
@@ -317,6 +368,8 @@ pub(super) async fn save_text(
     .bind(PRUNE_LIMIT)
     .fetch_all(&mut *w.conn)
     .await?;
+    text_links::sync(w.conn, Source::Page(page_id), &stored[1]).await?;
+    search::pages::keep_words(w.conn, page_id, &stored[0], &stored[1]).await?;
     let mut owners = vec![Files::Page(page_id)];
     owners.extend(old.iter().copied().map(Files::PageVersion));
     attachments::lock_files(w.conn, project_id, text.body, &owners).await?;
@@ -391,6 +444,7 @@ pub async fn create(w: &mut Writer<'_>, project_id: Uuid, new: NewPage) -> ApiRe
         before: &[],
     };
     save_text(w, project_id, id, 1, &text).await?;
+    notifications::page_written(w.conn, w.secret, w.actor, id, None, &new.body).await?;
     let data = json!({ "parent_id": new.parent_id, "rank": rank, "version": 1 });
     w.publish(project_id, id, "page.created", data).await?;
     Ok(id)
@@ -420,15 +474,25 @@ pub enum Edited {
     Stale(Page),
 }
 
+/// Where the text of an edit comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFrom {
+    /// The user wrote it. People it mentions who were not mentioned before are
+    /// told, and files it names are the user's own words.
+    Author,
+    /// An old version. It tells nobody, and someone else may have written the
+    /// ids of the files in it.
+    Version,
+}
+
 /// Edit a live page. The writer holds the project's lock. An edit that changes
-/// nothing makes no version. `restored`: the text is an old version, not
-/// something that the user wrote.
+/// nothing makes no version.
 pub async fn update(
     w: &mut Writer<'_>,
     user: Uuid,
     page_id: Uuid,
     patch: PagePatch,
-    restored: bool,
+    from: TextFrom,
 ) -> ApiResult<Edited> {
     let mut errors = FieldErrors::default();
     let title = patch.title.as_deref().map(|t| check_title(&mut errors, t));
@@ -498,7 +562,7 @@ pub async fn update(
     }
     let version = current.version + i32::from(text_changed);
     if text_changed {
-        let restored = restored.then_some(body);
+        let restored = (from == TextFrom::Version).then_some(body);
         let before: Vec<&str> = [current.body.as_str()]
             .into_iter()
             .chain(restored)
@@ -509,6 +573,10 @@ pub async fn update(
             before: &before,
         };
         save_text(w, current.project.id, page_id, version, &text).await?;
+        if from == TextFrom::Author {
+            let before = Some(current.body.as_str());
+            notifications::page_written(w.conn, w.secret, w.actor, page_id, before, body).await?;
+        }
     }
     let data = json!({ "version": version, "fields": fields });
     w.publish(current.project.id, page_id, "page.updated", data)

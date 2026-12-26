@@ -13,6 +13,7 @@ import FileView from './FileView.svelte';
 export function showFile(host, file) {
   const props = $state({ host, ...file });
   const holder = document.createElement('div');
+  holder.className = 'md-file-view';
   host.append(holder);
   const app = mount(FileView, { target: holder, props });
   return {

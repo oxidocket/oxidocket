@@ -102,13 +102,52 @@ function ticked(before, after, box) {
   return show(expected) === show(after) ? null : `${show(after)} after a click on the box at ${at}`;
 }
 
+/** The first of `old` that is not in `now`, in the same order; null if all are. */
+function missing(old, now, inLists = true) {
+  let at = 0;
+  for (const piece of old) {
+    at = now.findIndex((n, i) => i >= at && n.text === piece.text && (!inLists || (n.list === piece.list && (n.checked ?? null) === (piece.checked ?? null)))) + 1;
+    if (!at) return `not there any more, or not in this order: ${piece.text}`;
+  }
+  return null;
+}
+const inOrder = (list) => list.map((piece) => piece.text).sort().join('\n');
+
+/** Edits that put, move or remove whole blocks: what may change is known by what it is, not where. */
+const BLOCK_EDITS = {
+  /** Adds the files, and may divide the text they come into. */
+  files({ what, from, to, old, now }) {
+    if (now.length > old.length + what.length + 1) return 'more than the files was added';
+    // Lists at the ends of what they replace become one.
+    return missing(old.filter((piece) => piece.to <= from || piece.from >= to), now, false);
+  },
+  remove: ({ what, old, now }) => missing(old.filter((piece) => !piece.text.includes(what)), now),
+  arrange({ what: [action], from, to, old, now }) {
+    if (!/^(?:move|beside|column)/.test(action)) return undefined;
+    if (inOrder(old) !== inOrder(now)) return 'not the same blocks';
+    // Moved to another column, all that is in both changes places.
+    return /^column/.test(action) ? null : missing(old.filter((piece) => piece.to <= from || piece.from >= to), now);
+  },
+  action({ what, state, old, now }) {
+    if (what !== 'deleteColumns') return undefined;
+    const { $from } = state.selection;
+    let depth = $from.depth;
+    while (depth && $from.node(depth).type.name !== 'layout_column') depth--;
+    const gone = depth ? [$from.before(depth), $from.after(depth)] : [0, 0];
+    const left = old.filter((piece) => piece.to <= gone[0] || piece.from >= gone[1]);
+    return left.length === now.length ? missing(left, now) : `${left.length} blocks should be left, not ${now.length}`;
+  },
+};
+
 /** What an edit changed outside its place, in words, or null. */
 export function strayed({ kind, what, state, size, box }, doc) {
   const { selection } = state;
   if (kind === 'task') return ticked(state.doc, doc, box);
+  const place = { from: selection.$from.depth ? selection.$from.before() : selection.from, to: selection.$to.depth ? selection.$to.after() : selection.to };
+  const judged = BLOCK_EDITS[kind]?.({ what, state, ...place, old: pieces(state.doc), now: pieces(doc) });
+  if (judged !== undefined) return judged;
   const tables = tablesOf(state.doc);
-  let from = selection.$from.depth ? selection.$from.before() : selection.from;
-  let to = selection.$to.depth ? selection.$to.after() : selection.to;
+  let { from, to } = place;
   const at = tables.findIndex((table) => table.from < selection.from && selection.to < table.to);
   const reshapes = kind === 'action' && NEW_TABLE_SHAPE.has(what);
   if (at >= 0 && isInTable(state) && !reshapes) {

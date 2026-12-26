@@ -5,6 +5,7 @@
 //!
 //! * [`access`]: who may see or change a page, and the one gate every write
 //!   goes through ([`access::begin`]).
+//! * [`cards`]: a page as other screens show it.
 //! * [`paths`]: slugs, short ids and the addresses of pages.
 //! * [`store`]: read, create and edit; [`store::save_text`] is where every
 //!   title and body is written.
@@ -18,6 +19,8 @@
 //! true until it commits.
 
 pub mod access;
+pub mod cards;
+pub mod import;
 pub mod moves;
 pub mod paths;
 pub mod store;
@@ -107,7 +110,9 @@ impl Writer<'_> {
     }
 
     /// `data` must not hold a title or a slug: administrators read the log,
-    /// also of pages they cannot open.
+    /// also of pages they cannot open. What happens to the pages of a personal
+    /// space is not for them, so it is not recorded. (A page that moves between
+    /// a space and a project leaves its entry in the log of the project.)
     async fn audit(
         &mut self,
         action: &'static str,
@@ -115,6 +120,15 @@ impl Writer<'_> {
         page_id: Uuid,
         data: Value,
     ) -> ApiResult<()> {
+        let in_a_space: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND kind = 'personal')",
+        )
+        .bind(project_id)
+        .fetch_one(&mut *self.conn)
+        .await?;
+        if in_a_space {
+            return Ok(());
+        }
         audit::record(
             &mut *self.conn,
             audit::Entry {

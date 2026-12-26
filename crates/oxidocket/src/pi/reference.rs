@@ -31,6 +31,11 @@ const DIGIT0: u32 = 0xE010;
 /// Characters in a reference: `OPEN`, 32 digits, `CLOSE`.
 const LEN: usize = 34;
 
+/// Whether `c` can be part of a reference.
+pub fn is_part(c: char) -> bool {
+    c == OPEN || c == CLOSE || nibble(c).is_some()
+}
+
 /// The text for the stored reference to row `id`.
 pub fn encode(id: Uuid) -> String {
     let mut out = String::with_capacity(LEN * 3);

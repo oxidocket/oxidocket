@@ -6,10 +6,22 @@
 
 use std::{
     io::Write,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
-use sqlx::PgPool;
+use tracing::{Dispatch, level_filters::LevelFilter};
+
+/// `tracing` keeps for the whole process whether a line of code logs. With one
+/// subscriber, the thread that gets there first decides that by its own, and a
+/// test that captures nothing says no: a capture on another thread then stays
+/// empty. With several, all are asked. These two are there before the first
+/// capture, and let nothing through.
+static SEVERAL: LazyLock<[Dispatch; 2]> = LazyLock::new(|| {
+    [(); 2].map(|()| {
+        let silent = tracing_subscriber::fmt().with_max_level(LevelFilter::OFF);
+        Dispatch::new(silent.finish())
+    })
+});
 
 /// Everything logged on this thread while the guard lives.
 #[derive(Clone, Default)]
@@ -27,6 +39,7 @@ impl Write for Logs {
 impl Logs {
     /// Capture at the most verbose level an operator can choose.
     pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        LazyLock::force(&SEVERAL);
         let writer = self.clone();
         tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -36,31 +49,35 @@ impl Logs {
                 .finish(),
         )
     }
+    /// How many SQL statements were run: a request that does more for what is
+    /// hidden than for what is missing tells them apart by its time.
+    pub fn statements(&self) -> usize {
+        self.text().matches("sqlx::query:").count()
+    }
     pub fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
 
 /// How many statements `work` sends to the database.
-pub async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
-    // What is logged at all is decided for the process: one at a time, and
-    // other tests may just have switched it off.
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
-    for _ in 0..100 {
-        let logs = Logs::default();
-        let guard = logs.capture();
-        let count = || logs.text().matches("sqlx::query: ").count();
-        sqlx::query("SELECT 1").execute(pool).await.unwrap();
-        if count() == 0 {
-            continue;
-        }
-        let before = count();
-        let out = work.await;
-        let n = count() - before;
-        drop(guard);
-        assert!(n > 3, "statements are logged");
-        return (n, out);
+pub async fn statements<T>(work: impl Future<Output = T>) -> (usize, T) {
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let out = work.await;
+    let n = logs.statements();
+    assert!(n > 0, "statements are logged");
+    (n, out)
+}
+
+/// Otherwise a test that something is not logged can pass because nothing is.
+#[test]
+fn a_thread_that_captures_nothing_does_not_stop_a_capture() {
+    fn say() {
+        tracing::debug!("said");
     }
-    panic!("statements are not logged");
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    std::thread::spawn(say).join().unwrap();
+    say();
+    assert_eq!(logs.text().matches("said").count(), 1);
 }

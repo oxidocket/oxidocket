@@ -5,7 +5,7 @@
   // export or import), then download it (the button stays as a fallback).
   // The latest export is remembered per user until its archive expires, so
   // leaving and coming back (in any tab) offers it again.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Button from '../components/Button.svelte';
   import Icon from '../components/Icon.svelte';
   import JobProgress from './JobProgress.svelte';
@@ -49,6 +49,13 @@
     a.remove();
   }
 
+  let panel = $state(/** @type {HTMLElement|null} */ (null));
+  /** The button you pressed is gone: the keyboard goes on with what came in its place. */
+  async function goOn() {
+    await tick();
+    if (document.activeElement === document.body) panel?.querySelector('.done a, .row button')?.focus({ preventScroll: true });
+  }
+
   function follow(jobId, url, auto = false) {
     watcher?.stop();
     downloadUrl = url ?? null;
@@ -56,6 +63,7 @@
     watcher = watchJob({ api, id: jobId, onUpdate: (j) => (job = j) });
     watcher.promise.then(
       (j) => {
+        if (auto) goOn();
         downloadUrl = j.result?.download_url ?? downloadUrl;
         if (j.status !== 'succeeded') return remember(null);
         remember({ ...saved, job_id: jobId, download_url: downloadUrl, expires_at: j.result?.expires_at });
@@ -65,6 +73,7 @@
         error = errorText(e);
         job = null;
         remember(null);
+        if (auto) goOn();
       },
     );
   }
@@ -103,13 +112,14 @@
     job = null;
     downloadUrl = null;
     remember(null);
+    goOn();
   }
 
   const result = $derived(job?.status === 'succeeded' ? job.result : null);
   const busy = $derived(!!job && !['succeeded', 'failed', 'cancelled'].includes(job.status));
 </script>
 
-<div class="export">
+<div class="export" bind:this={panel}>
   {#if !job || job.status === 'cancelled'}
     {#if options.length}
       <div class="options">
@@ -147,6 +157,7 @@
 <style>
   .export {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-3);
   }
   .options {

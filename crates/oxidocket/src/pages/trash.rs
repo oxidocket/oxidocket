@@ -23,7 +23,7 @@ use crate::{
     coord::jobs::{self, Job},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
-    pi,
+    notifications, pi,
     state::AppState,
     user_ref_columns,
     users::{self, UserRef},
@@ -218,13 +218,15 @@ async fn remove(
             .fetch_one(&mut *w.conn)
             .await?;
     tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
-    // Before the pages: their deletion would take the versions one page at a
-    // time. The current text is a version too, so this one statement also locks
-    // all files of the pages at once, by id (`attachment_refs_owned_delete`).
-    sqlx::query("DELETE FROM page_versions WHERE page_id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *w.conn)
-        .await?;
+    notifications::before_delete(w.conn, notifications::Subject::Pages, &ids).await?;
+    // Before the pages: their deletion would take these one page at a time.
+    for sql in [
+        "DELETE FROM page_versions WHERE page_id = ANY($1)",
+        "DELETE FROM text_links WHERE page_id = ANY($1)",
+        "DELETE FROM page_words WHERE page_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&ids).execute(&mut *w.conn).await?;
+    }
     sqlx::query("DELETE FROM pages WHERE id = ANY($1)")
         .bind(&ids)
         .execute(&mut *w.conn)
@@ -237,12 +239,14 @@ async fn remove(
 }
 
 /// SQL: page `g` of project `p` is the root of a batch whose time is up. While
-/// a project is archived, or its pages are off, they are kept as they are.
+/// nobody could restore them they are kept as they are: when the project is
+/// archived, its pages are off, or it is a space that can only be read.
 macro_rules! due {
     () => {
         "g.trash_root_id = g.id
          AND g.deleted_at < statement_timestamp() - make_interval(days => $1)
-         AND p.pages_enabled AND NOT p.is_archived"
+         AND p.pages_enabled AND NOT p.is_archived
+         AND (p.kind = 'team' OR project_role_of(p.owner_id, p.id) = 'admin')"
     };
 }
 

@@ -5,7 +5,8 @@
 // anyone can write. (One pattern for an email address would try every
 // character of a long word as its start.)
 
-const URL_START = /(?:https?:\/\/|www\.)[^\s<]+/gi;
+// Only what the reading view links: a host starts with one of these.
+const URL_START = /(?:https?:\/\/|www\.)[a-z\d-][^\s<]*/gi;
 const LOCAL = /[\p{L}\p{N}\p{M}._%+-]/u;
 const DOMAIN = /[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/uy;
 
@@ -42,6 +43,11 @@ export function* bareLinks(text) {
     yield { start: url.index, end: at };
   }
   yield* emails(text, at, text.length);
+}
+
+/** The same as readers see them: without the punctuation after them. @returns {Generator<{ start: number, end: number }>} */
+export function* linkedAddresses(text) {
+  for (const { start, end } of bareLinks(text)) yield { start, end: trimBack(text, end, '.,:;!?\'")]*_~') };
 }
 
 /** Whether all of `text` is one address. */

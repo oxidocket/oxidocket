@@ -3,7 +3,7 @@
 //! Authorization: what the caller may do in a project.
 //!
 //! Roles are ordered `Viewer < Member < Admin`. System administrators act as
-//! project admins everywhere. `internal` projects grant `Viewer` to every
+//! project admins everywhere but in personal spaces. `internal` projects grant `Viewer` to every
 //! signed-in user. Missing access to a private project is reported as 404 so
 //! project existence is not leaked.
 
@@ -41,7 +41,7 @@ impl ProjectRole {
 
 /// The caller's effective role in a project, or `None` if they cannot see it.
 /// The rule lives in one place, the SQL function `project_role_of` (migration
-/// 0301), which queries embedding visibility checks reuse too.
+/// 1003), which queries embedding visibility checks reuse too.
 pub async fn project_role(
     db: &PgPool,
     user: &AuthUser,
@@ -66,14 +66,4 @@ pub async fn require_project_role(
         .ok_or_else(|| ApiError::not_found("project"))?;
     role.require(min)?;
     Ok(role)
-}
-
-/// IDs of every project the caller can see.
-pub async fn visible_project_ids(db: &PgPool, user: &AuthUser) -> ApiResult<Vec<Uuid>> {
-    Ok(sqlx::query_scalar(
-        "SELECT p.id FROM projects p WHERE project_role_of($1, p.id) IS NOT NULL",
-    )
-    .bind(user.id)
-    .fetch_all(db)
-    .await?)
 }

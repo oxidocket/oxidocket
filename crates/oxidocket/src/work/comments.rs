@@ -15,7 +15,9 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
+    text_links::{self, Source},
     users::{self, UserRef},
 };
 
@@ -177,6 +179,14 @@ pub async fn create(
     body: &str,
 ) -> ApiResult<Comment> {
     let body = validate(body)?;
+    // The ticket before the files of the comment: see the lock order.
+    let touched = sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
+        .bind(issue_id)
+        .execute(&mut *conn)
+        .await?;
+    if touched.rows_affected() == 0 {
+        return Err(ApiError::not_found("issue"));
+    }
     let id = Uuid::now_v7();
     let stored = pi::tokenise(
         conn,
@@ -194,11 +204,8 @@ pub async fn create(
         .bind(&stored)
         .execute(&mut *conn)
         .await?;
+    text_links::add(conn, [(Source::Comment(id), stored.as_str())]).await?;
     sync_refs(conn, project_id, id, actor, None, &body).await?;
-    sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
-        .bind(issue_id)
-        .execute(&mut *conn)
-        .await?;
     watchers::add_silently(conn, issue_id, actor).await?;
     let comment = get(&mut *conn, key, issue_id, id).await?;
     crate::notifications::comment_written(
@@ -305,6 +312,7 @@ pub async fn update(
     .bind(&stored)
     .execute(&mut *conn)
     .await?;
+    text_links::sync(conn, Source::Comment(id), &stored).await?;
     sync_refs(conn, project_id, id, actor, Some(&before), &body).await?;
     crate::notifications::comment_written(
         conn,
@@ -346,6 +354,7 @@ pub async fn delete(
         "comment.moderate_delete",
     )
     .await?;
+    before_delete(conn, Subject::Comment, &[id]).await?;
     sqlx::query("DELETE FROM comments WHERE issue_id = $1 AND id = $2")
         .bind(issue_id)
         .bind(id)

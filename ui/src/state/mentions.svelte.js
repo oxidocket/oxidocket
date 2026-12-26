@@ -5,6 +5,7 @@
 // mention of anyone else stays plain text and reveals nothing. Lookups are
 // batched per project and cached for the session.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 
 /** `${project}\n${username}` -> user, or null when not mentionable there. */
 const known = $state({});
@@ -13,6 +14,11 @@ const queued = new Map();
 let timer = null;
 
 const keyOf = (project, name) => `${project}\n${name}`;
+
+onForget(() => {
+  for (const k in known) delete known[k];
+  queued.clear();
+});
 
 /** Ask for any of `names` (lowercased) not looked up yet in `project`. */
 export function requestMentions(project, names) {

@@ -31,7 +31,9 @@ pub mod projects;
 pub mod search;
 pub(crate) mod secrets;
 pub mod serde_util;
+pub mod spaces;
 pub mod sso;
+pub mod text_links;
 pub mod users;
 pub mod workflows;
 
@@ -95,10 +97,12 @@ fn v1() -> OpenApiRouter<AppState> {
         .merge(links::router())
         .merge(me::router())
         .merge(notifications::router())
+        .merge(text_links::router())
         .merge(pages::router())
         .merge(portability::router())
         .merge(projects::router())
         .merge(search::router())
+        .merge(spaces::router())
         .merge(sso::router())
         .merge(users::router())
         .merge(workflows::router())

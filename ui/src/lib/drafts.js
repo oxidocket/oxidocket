@@ -8,6 +8,9 @@
 // different user signs in to the tab, so nobody ever sees someone else's
 // unsent text (session.svelte.js calls setDraftOwner / clearAllDrafts).
 
+/** Said when a save is done and writing went on meanwhile. */
+export const STILL_UNSAVED = 'What you wrote since then is not saved yet.';
+
 const PREFIX = 'oxidocket.draft.';
 /** Other things that are kept for the person, not a text that waits to be saved. */
 const KEPT = 'oxidocket.kept.';
@@ -24,17 +27,41 @@ function storage() {
   }
 }
 
+/** The names of the stored entries with this beginning. */
+function stored(prefix) {
+  const s = storage();
+  return Array.from({ length: s?.length ?? 0 }, (_, i) => s.key(i)).filter((k) => k?.startsWith(prefix));
+}
+
+/** Whether anything unsaved is kept in this tab, for any screen. */
+export function hasDrafts() {
+  try {
+    return !!owner && stored(`${PREFIX}${owner}.`).some((k) => !k.endsWith(baseField('')));
+  } catch {
+    return false;
+  }
+}
+
+/** The fields of an issue that have a draft. @returns {string[]} */
+export function draftFields(issueKey) {
+  try {
+    const start = key(issueKey, '');
+    return owner ? stored(start).map((k) => k.slice(start.length)).filter((f) => !f.endsWith(baseField(''))).sort((a, b) => b.localeCompare(a)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The text of a field, as `KeptDraft` shows it. @returns {{ title: string, body: string } | null} */
+export function keptText(issueKey, field) {
+  const body = loadDraft(issueKey, field);
+  return body === null ? null : { title: '', body };
+}
+
 /** Remove every draft in this tab and what else is kept for the person (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
-    const s = storage();
-    if (!s) return;
-    const doomed = [];
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k?.startsWith(PREFIX) || k?.startsWith(KEPT)) doomed.push(k);
-    }
-    doomed.forEach((k) => s.removeItem(k));
+    [...stored(PREFIX), ...stored(KEPT)].forEach((k) => storage()?.removeItem(k));
   } catch {
     /* nothing stored */
   }
@@ -57,6 +84,13 @@ export function setDraftOwner(userId) {
   owner = userId ?? null;
 }
 
+const watchers = new Set();
+/** Hear of every change to a draft: a late answer clears one under those who show it. Returns the cleanup. */
+export function watchDrafts(fn) {
+  watchers.add(fn);
+  return () => watchers.delete(fn);
+}
+
 export function saveDraft(issueKey, field, text) {
   if (!owner) return;
   try {
@@ -65,6 +99,7 @@ export function saveDraft(issueKey, field, text) {
   } catch {
     /* storage unavailable: drafts just won't survive */
   }
+  watchers.forEach((fn) => fn());
 }
 
 /** @returns {string|null} */
@@ -77,13 +112,23 @@ export function loadDraft(issueKey, field) {
   }
 }
 
-export function clearDraft(issueKey, field) {
-  if (!owner) return;
-  try {
-    storage()?.removeItem(key(issueKey, field));
-  } catch {
-    /* nothing to clear */
-  }
+export const clearDraft = (issueKey, field) => saveDraft(issueKey, field, '');
+
+// A new text that was sent and has no answer (yet): `{ text, since }`, with the
+// time of the server. Nobody knows whether it arrived, also after a reload.
+export const noteSent = (issueKey, field, sent) => saveDraft(issueKey, baseField(field), JSON.stringify(sent));
+export const clearSent = (issueKey, field) => clearDraft(issueKey, baseField(field));
+/** @returns {{ text: string, since: number } | null} */
+export const loadSent = (issueKey, field) => JSON.parse(loadDraft(issueKey, baseField(field)) ?? 'null');
+
+/**
+ * `sent` was saved, and more was written meanwhile: what is left to send, if
+ * it only follows it. A text that changed in other ways stays whole.
+ */
+export function restAfter(sent, now) {
+  const start = sent.trimEnd();
+  if (now.trimEnd() === start) return '';
+  return now.startsWith(start) && /^\s/.test(now.slice(start.length)) ? now.slice(start.length).trimStart() : now;
 }
 
 /**

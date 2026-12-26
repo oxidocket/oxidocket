@@ -2,7 +2,7 @@
 
 <script>
   // ⌘K / Ctrl-K command palette: fuzzy search over actions, navigation,
-  // projects and API operations. ARIA combobox + listbox pattern.
+  // issues, projects, pages and API operations. ARIA combobox + listbox pattern.
   import Dialog from '../components/Dialog.svelte';
   import Icon from '../components/Icon.svelte';
   import Kbd from '../components/Kbd.svelte';
@@ -15,15 +15,18 @@
   import { navigate } from '../state/nav.svelte.js';
   import { ui } from '../state/ui.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
+  import { loadSpaces } from '../state/spaces.svelte.js';
   import { issueJumpCommand } from '../issues/jump.js';
   import { paletteSearch } from '../search/palette.svelte.js';
+  import { loadPageCommands, pageCommands } from '../pages/actions.svelte.js';
   import { looksLikeEndpoint, paletteOrder } from '../lib/oql/quick.js';
 
   const RECENTS_KEY = 'oxidocket.palette.recent';
   let uid = $props.id();
 
   let query = $state('');
-  let active = $state(0);
+  /** The entry the arrow keys or the pointer chose, by id: results come in above and below it. */
+  let chosen = $state(/** @type {string|null} */ (null));
   let recents = $state(readRecents());
   let apiCommands = $state([]);
   /** @type {HTMLInputElement} */ let input = $state();
@@ -42,27 +45,33 @@
 
   // Typing an issue key (OXI-42, or just 42 inside a project) offers it first.
   const jump = $derived(issueJumpCommand(query));
-  // Search adds starred filters as commands, and issues and projects found by quick search.
-  const found = $derived(paletteSearch.sections(query, jump ? jump.id.replace(/^jump-/, '') : null));
+  const localPages = $derived(pageCommands(query));
+  // Search adds starred filters as commands, what you viewed last, and the issues, projects and pages it finds.
+  const found = $derived(paletteSearch.sections(query, { jumpKey: jump ? jump.id.replace(/^jump-/, '') : null, knownPages: new Set(localPages.map((c) => c.pageId)) }));
   const apiFirst = $derived(!query.trim() || looksLikeEndpoint(query));
   const sections = $derived(
     paletteOrder({
       jump: jump ? { group: 'Issue', items: [{ command: jump, indices: [] }] } : null,
       // Endpoints rank with the commands when the query names one (or is empty),
       // otherwise after the issues found.
-      commands: searchCommands(query, paletteCommands([...(apiFirst ? visibleApi : []), ...found.commands]), recents),
+      commands: searchCommands(query, paletteCommands([...(apiFirst ? visibleApi : []), ...found.commands, ...localPages]), recents),
       api: apiFirst ? [] : searchCommands(query, visibleApi, []).map((s) => ({ ...s, group: 'API endpoints' })),
+      viewed: found.viewed,
       quick: found.sections,
     }),
   );
   const flat = $derived(sections.flatMap((s) => s.items));
+  const active = $derived(Math.max(0, flat.findIndex((i) => i.command.id === chosen)));
+  const choose = (index) => (chosen = flat[index]?.command.id ?? null);
 
   $effect(() => {
     if (!ui.paletteOpen) return;
     query = '';
-    active = 0;
+    chosen = null;
     loadProjects();
+    loadSpaces();
     paletteSearch.opened();
+    loadPageCommands();
     if (!apiCommands.length) {
       loadOpenApi()
         .then((doc) => {
@@ -85,7 +94,7 @@
 
   $effect(() => {
     paletteSearch.request(query);
-    active = 0;
+    chosen = null;
   });
 
   $effect(() => {
@@ -109,16 +118,17 @@
   function onKey(e) {
     if (e.isComposing || e.keyCode === 229) return;
     const n = flat.length;
-    if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) active = n ? (active + 1) % n : 0;
-    else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) active = n ? (active - 1 + n) % n : 0;
-    else if (e.key === 'Home' && e.ctrlKey) active = 0;
-    else if (e.key === 'End' && e.ctrlKey) active = n - 1;
+    if (e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n')) choose((active + 1) % n);
+    else if (e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p')) choose((active - 1 + n) % n);
+    else if (e.key === 'Home' && e.ctrlKey) choose(0);
+    else if (e.key === 'End' && e.ctrlKey) choose(n - 1);
     else if (e.key === 'Enter') run(flat[active]);
     else return;
     e.preventDefault();
   }
-
 </script>
+
+{#snippet marked(parts)}{#each parts as part}{#if part.match}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{/snippet}
 
 <Dialog bind:open={ui.paletteOpen} title="Command palette" bare class="palette-dialog" size="lg">
   <div class="palette">
@@ -133,8 +143,8 @@
         aria-controls="{uid}-list"
         aria-activedescendant={flat.length ? `${uid}-opt-${active}` : undefined}
         aria-autocomplete="list"
-        aria-label="Search issues, commands, projects and API endpoints"
-        placeholder="Search issues, or type a command…"
+        aria-label="Search issues, pages, projects, commands and API endpoints"
+        placeholder="Search issues and pages, or type a command…"
         autocomplete="off"
         spellcheck="false"
         onkeydown={onKey}
@@ -144,7 +154,7 @@
 
     <div class="results" id="{uid}-list" role="listbox" aria-label="Results" bind:this={listEl}>
       {#if !flat.length}
-        <p class="none">No matches for “{query}”. Try fewer letters.</p>
+        <p class="none">{found.looking ? 'Searching…' : `No matches for “${query}”. Try fewer letters.`}</p>
       {/if}
       {#each sections as section, si (section.group)}
         {@const base = sections.slice(0, si).reduce((n, s) => n + s.items.length, 0)}
@@ -158,16 +168,17 @@
               tabindex="-1"
               aria-selected={index === active}
               class="option"
-              onpointermove={() => (active = index)}
+              onpointermove={() => choose(index)}
               onclick={() => run(item)}
               onkeydown={() => {}}
             >
               <span class="opt-icon"><Icon name={item.command.icon ?? 'arrow-right'} size={16} /></span>
               <span class="text">
                 <span class="title" class:mono={item.command.group === 'API'}>
-                  {#each highlight(item.command.title, item.indices) as seg}{#if seg.match}<mark>{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+                  {@render marked(highlight(item.command.title, item.indices))}
                 </span>
                 {#if item.command.subtitle}<span class="subtitle">{item.command.subtitle}</span>{/if}
+                {#if item.command.snippet?.length}<span class="snippet" dir="auto">{@render marked(item.command.snippet)}</span>{/if}
               </span>
               {#if item.command.hint}<span class="hint" class:mono={item.command.group === 'Projects'}>{item.command.hint}</span>{/if}
               {#if item.command.keys}<Kbd keys={item.command.keys} subtle />{/if}
@@ -177,6 +188,7 @@
       {/each}
     </div>
 
+    <p class="note" role="status">{found.note}</p>
     <footer>
       <span><Kbd keys="arrowup" subtle /><Kbd keys="arrowdown" subtle /> to move</span>
       <span><Kbd keys="enter" subtle /> to run</span>
@@ -263,6 +275,26 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .snippet {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin-top: 2px;
+    font-size: var(--text-sm);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .note {
+    margin: 0;
+    padding: var(--space-2) var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .note:empty {
+    padding: 0;
   }
   .title {
     min-width: 0;

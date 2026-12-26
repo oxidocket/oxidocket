@@ -11,7 +11,7 @@
 //! (`api::sso::identities`).
 
 use serde_json::json;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Connection as _, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{ExternalIdentity, Provider};
@@ -19,6 +19,7 @@ use crate::{
     audit::{self, Entry},
     crypto::SecretKey,
     error::ApiError,
+    spaces,
     users::{directory, email as user_email, external, name},
 };
 
@@ -193,6 +194,8 @@ async fn create_user(
     let stored = email.map(|e| user_email::seal(key, id, e));
     let ext = external::seal(key, id, ext_id);
     let names = name::seal(key, id, &username, &display_name, None);
+    // In a savepoint: the name can still be taken by a personal space.
+    let mut savepoint = tx.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO users (id, username_ct, username_bidx, email_ct, email_bidx,
                             display_name_ct, auth_source,
@@ -210,11 +213,19 @@ async fn create_user(
     .bind(&ext.stored.bidx)
     .bind(provider.id)
     .bind(is_admin)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    if inserted == 0 {
-        return Ok(None);
+    .execute(&mut *savepoint)
+    .await;
+    match inserted {
+        Ok(done) if done.rows_affected() > 0 => savepoint.commit().await?,
+        Ok(_) => return Ok(None),
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(sqlx::error::DatabaseError::is_unique_violation) =>
+        {
+            savepoint.rollback().await?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     }
     directory::announce_users(&mut **tx, &[id]).await?;
     audit::record(
@@ -360,11 +371,7 @@ async fn unique_username(
         .iter()
         .map(|c| name::username_index(key, c).to_vec())
         .collect();
-    let taken: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT username_bidx FROM users WHERE username_bidx = ANY($1)")
-            .bind(&indexes)
-            .fetch_all(&mut **tx)
-            .await?;
+    let taken = spaces::names::unavailable(&mut **tx, &indexes).await?;
     Ok(candidates
         .into_iter()
         .zip(indexes)

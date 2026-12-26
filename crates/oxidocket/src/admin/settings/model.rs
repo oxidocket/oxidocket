@@ -104,6 +104,10 @@ pub struct Settings {
     /// maximum. Existing tokens keep their expiry unless `existing_tokens`
     /// says otherwise.
     pub max_token_lifetime_days: Option<u32>,
+    /// Everyone may have a personal space. Off: nothing is deleted, and only
+    /// the owner of a space can still open it, to read. (The SQL function
+    /// `personal_spaces_on` reads this too.)
+    pub personal_spaces_enabled: bool,
     /// The largest file people can attach, in MiB (1 to 1024).
     pub max_attachment_mib: u32,
     /// The space the attachments of one project may take, in MiB (1 to
@@ -132,6 +136,7 @@ impl Default for Settings {
             default_project_visibility: Visibility::Private,
             session_ttl_hours: None,
             max_token_lifetime_days: None,
+            personal_spaces_enabled: true,
             max_attachment_mib: 25,
             max_project_attachments_mib: 5 * 1024,
             office_previews_enabled: true,
@@ -295,6 +300,12 @@ impl Settings {
         );
         field(
             map,
+            "personal_spaces_enabled",
+            &mut s.personal_spaces_enabled,
+            &mut problems,
+        );
+        field(
+            map,
             "max_attachment_mib",
             &mut s.max_attachment_mib,
             &mut problems,
@@ -387,6 +398,7 @@ impl Settings {
                 "default_project_visibility" => set(key, &mut n.default_project_visibility, value),
                 "session_ttl_hours" => set(key, &mut n.session_ttl_hours, value),
                 "max_token_lifetime_days" => set(key, &mut n.max_token_lifetime_days, value),
+                "personal_spaces_enabled" => set(key, &mut n.personal_spaces_enabled, value),
                 "max_attachment_mib" => set(key, &mut n.max_attachment_mib, value),
                 "max_project_attachments_mib" => {
                     set(key, &mut n.max_project_attachments_mib, value)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Archive format v1: the records (one NDJSON file per entity type), the
+//! Archive format v2: the records (one NDJSON file per entity type), the
 //! manifest, and their canonical encoding. `docs/export-format.md` is the
 //! normative description; keep the two in sync.
 //!
@@ -28,7 +28,7 @@ use crate::{
 /// `format` in every manifest.
 pub const FORMAT: &str = "oxidocket-archive";
 /// The archive format this build writes (and upgrades older ones to).
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const MANIFEST: &str = "manifest.json";
 
 /// An archive or format violation, reported to the importer as a 422.
@@ -126,6 +126,7 @@ pub struct ProviderRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // the project's switches
 pub struct ProjectRecord {
     pub id: Uuid,
     pub key: String,
@@ -137,6 +138,9 @@ pub struct ProjectRecord {
     pub icon: Option<String>,
     pub is_archived: bool,
     pub transitions_restricted: bool,
+    /// The areas that are on: tickets, pages, or both.
+    pub tickets_enabled: bool,
+    pub pages_enabled: bool,
     /// The last allocated issue number (may exceed the highest number left).
     pub issue_seq: i64,
     pub created_by: Option<Uuid>,
@@ -185,6 +189,119 @@ pub struct TransitionRecord {
     pub project_id: Uuid,
     pub from_status_id: Uuid,
     pub to_status_id: Uuid,
+}
+
+/// A personal space (`project_id` of its members, files and pages is its id).
+/// Plain only in the archive that its owner asked for; in a full-instance
+/// archive it is sealed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub owner_id: Option<Uuid>,
+    pub visibility: Visibility,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A piece of a personal space in a full-instance archive (see
+/// [`sealed`](super::sealed)): at most 1 MiB, sealed, in base64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedSpaceRecord {
+    pub space_id: Uuid,
+    pub owner_id: Option<Uuid>,
+    /// From 0, without gaps.
+    pub seq: i32,
+    /// Nothing of the space comes after this one.
+    pub last: bool,
+    #[serde(with = "base64_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// A file that a text of its project refers to. Its media type is not here: it
+/// is found from the bytes again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentRecord {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    /// Its bytes, in `attachment_data.ndjson`. Copies of a file share them.
+    pub content_id: Uuid,
+    pub uploaded_by: Option<Uuid>,
+    pub name: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A page, in the trash or not. Its title and body are those of its current
+/// version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct PageRecord {
+    pub id: Uuid,
+    /// The id in links (`/p/<short id>`).
+    pub short_id: String,
+    pub project_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub slug: String,
+    /// The slug was chosen and does not follow the title.
+    pub slug_is_custom: bool,
+    pub rank: String,
+    /// The current version.
+    pub version: i32,
+    pub created_by: Option<Uuid>,
+    pub updated_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_by: Option<Uuid>,
+    /// The page that was moved to the trash and took this one along.
+    pub trash_root_id: Option<Uuid>,
+}
+
+/// A saved title and body of a page. The numbers can have gaps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
+pub struct PageVersionRecord {
+    pub id: Uuid,
+    pub page_id: Uuid,
+    pub version: i32,
+    pub title: String,
+    pub body: String,
+    pub author_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A piece of the bytes of files, at most 1 MiB, in base64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentDataRecord {
+    pub content_id: Uuid,
+    /// From 0, without gaps.
+    pub seq: i32,
+    #[serde(with = "base64_bytes")]
+    pub data: Vec<u8>,
+}
+
+mod base64_bytes {
+    use std::borrow::Cow;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = Cow::<str>::deserialize(d)?;
+        STANDARD
+            .decode(text.as_bytes())
+            .map_err(|_| D::Error::custom("is not valid base64"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -305,7 +422,7 @@ pub struct NotificationSettingsRecord {
 
 macro_rules! define_entities {
     ($($variant:ident, $field:ident, $ty:ident, $file:literal;)*) => {
-        /// The entity files of format v1, in archive order.
+        /// The entity files, in archive order.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Entity { $($variant),* }
 
@@ -377,10 +494,13 @@ define_entities! {
     Settings, settings, SettingsRecord, "instance_settings.ndjson";
     Providers, providers, ProviderRecord, "auth_providers.ndjson";
     Projects, projects, ProjectRecord, "projects.ndjson";
+    Spaces, spaces, SpaceRecord, "spaces.ndjson";
     Members, members, MemberRecord, "members.ndjson";
     IssueTypes, issue_types, IssueTypeRecord, "issue_types.ndjson";
     Statuses, statuses, StatusRecord, "statuses.ndjson";
     Transitions, transitions, TransitionRecord, "transitions.ndjson";
+    Attachments, attachments, AttachmentRecord, "attachments.ndjson";
+    Pages, pages, PageRecord, "pages.ndjson";
     Issues, issues, IssueRecord, "issues.ndjson";
     Comments, comments, CommentRecord, "comments.ndjson";
     Links, links, LinkRecord, "links.ndjson";
@@ -394,13 +514,46 @@ define_entities! {
     SavedFilters, saved_filters, SavedFilterRecord, "saved_filters.ndjson";
     FilterStars, filter_stars, FilterStarRecord, "saved_filter_stars.ndjson";
     NotificationSettings, notification_settings, NotificationSettingsRecord, "notification_settings.ndjson";
+    PageVersions, page_versions, PageVersionRecord, "page_versions.ndjson";
+    AttachmentData, attachment_data, AttachmentDataRecord, "attachment_data.ndjson";
+    SealedSpaces, sealed_spaces, SealedSpaceRecord, "sealed_spaces.ndjson";
 }
 
 impl Entity {
     /// Files written only to instance archives (project archives leave them
     /// out entirely, so readers that predate them see nothing new).
     pub fn instance_only_file(self) -> bool {
-        matches!(self, Self::NotificationSettings)
+        matches!(self, Self::NotificationSettings | Self::SealedSpaces)
+    }
+
+    /// What a personal space consists of.
+    pub fn in_a_space(self) -> bool {
+        matches!(
+            self,
+            Self::Spaces
+                | Self::Members
+                | Self::Attachments
+                | Self::Pages
+                | Self::PageVersions
+                | Self::AttachmentData
+        )
+    }
+
+    /// Mostly text or bytes that may well repeat, in few and long records:
+    /// that they compress a lot does not make an archive suspicious.
+    pub fn is_bulk(self) -> bool {
+        matches!(
+            self,
+            Self::PageVersions | Self::AttachmentData | Self::SealedSpaces
+        )
+    }
+
+    /// The check of an archive keeps something of each record.
+    pub fn is_remembered(self) -> bool {
+        !matches!(
+            self,
+            Self::History | Self::AttachmentData | Self::SealedSpaces
+        )
     }
 }
 
@@ -444,6 +597,25 @@ impl Weight for CommentRecord {
     }
 }
 
+impl Weight for PageVersionRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + self.title.len() + self.body.len()
+    }
+}
+
+impl Weight for AttachmentDataRecord {
+    fn weight(&self) -> usize {
+        // Its line holds it a second time, in base64.
+        ROW_WEIGHT + self.data.len() * 3
+    }
+}
+
+impl Weight for SealedSpaceRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + self.data.len() * 3
+    }
+}
+
 impl Weight for HistoryRecord {
     fn weight(&self) -> usize {
         ROW_WEIGHT
@@ -466,10 +638,13 @@ small_records!(
     UserRecord,
     ProviderRecord,
     ProjectRecord,
+    SpaceRecord,
     MemberRecord,
     IssueTypeRecord,
     StatusRecord,
     TransitionRecord,
+    AttachmentRecord,
+    PageRecord,
     LinkRecord,
     WatcherRecord,
     BoardRecord,
@@ -523,6 +698,8 @@ impl Dataset {
         self.users.sort_by_key(|u| u.id);
         self.providers.sort_by_key(|p| p.id);
         self.projects.sort_by(|a, b| a.key.cmp(&b.key));
+        self.spaces.sort_by_key(|s| s.id);
+        self.sealed_spaces.sort_by_key(|b| (b.space_id, b.seq));
         self.members.sort_by_key(|m| (m.project_id, m.user_id));
         self.issue_types
             .sort_by_key(|t| (t.project_id, t.position, t.id));
@@ -530,6 +707,10 @@ impl Dataset {
             .sort_by_key(|s| (s.project_id, s.position, s.id));
         self.transitions
             .sort_by_key(|t| (t.project_id, t.from_status_id, t.to_status_id));
+        self.attachments.sort_by_key(|a| (a.project_id, a.id));
+        self.pages.sort_by_key(|p| (p.project_id, p.id));
+        self.page_versions.sort_by_key(|v| (v.page_id, v.version));
+        self.attachment_data.sort_by_key(|d| (d.content_id, d.seq));
         self.issues.sort_by_key(|i| (i.project_id, i.number));
         self.comments
             .sort_by_key(|c| (c.issue_id, c.created_at, c.id));
@@ -563,9 +744,8 @@ impl Dataset {
 /// What a record carries that only a full-instance archive may contain:
 /// instance settings, SSO providers, account state and sign-in identities,
 /// saved filters that are not shared with a project, and notification
-/// settings. A project archive
-/// with any of these is refused, on upload and again at apply.
-pub fn instance_only(record: &Record) -> Option<&'static str> {
+/// settings.
+fn instance_only(record: &Record) -> Option<&'static str> {
     match record {
         Record::Settings(_) => Some("instance settings"),
         Record::Providers(_) => Some("single sign-on providers"),
@@ -584,12 +764,44 @@ pub fn instance_only(record: &Record) -> Option<&'static str> {
     }
 }
 
-/// The refusal for [`instance_only`] data in a project archive.
-pub fn scope_error(file: &str, line: u64, what: &str) -> FormatError {
-    FormatError::new(format!(
+/// Refuse a record that an archive of this scope cannot have, on upload and
+/// again at apply: a project archive never touches instance-wide data, that of a
+/// space nothing else, and spaces are never plain in a full-instance archive.
+pub fn check_scope(
+    scope: ScopeKind,
+    file: &str,
+    line: u64,
+    record: &Record,
+) -> Result<(), FormatError> {
+    if scope == ScopeKind::Instance {
+        return match record {
+            Record::Spaces(_) => Err(FormatError::new(format!(
+                "{file} line {line}: personal spaces in a full-instance archive must be sealed"
+            ))),
+            _ => Ok(()),
+        };
+    }
+    let entity = record.entity();
+    let what = match instance_only(record) {
+        Some(what) => what,
+        None if entity == Entity::SealedSpaces => "sealed personal spaces",
+        None if scope == ScopeKind::Project && entity == Entity::Spaces => {
+            return Err(FormatError::new(format!(
+                "{file} line {line}: a project archive cannot have personal spaces"
+            )));
+        }
+        None if scope == ScopeKind::Space && !(entity.in_a_space() || entity == Entity::Users) => {
+            return Err(FormatError::new(format!(
+                "{file} line {line}: the archive of a personal space cannot have this"
+            )));
+        }
+        None => return Ok(()),
+    };
+    Err(FormatError::new(format!(
         "{file} line {line}: {what} can only come from a full-instance archive \
-         (POST /admin/import); this project archive was refused"
-    ))
+         (POST /admin/import); this {} archive was refused",
+        scope.as_str()
+    )))
 }
 
 /// Whether a JSON line, once decoded, holds a NUL character (which Postgres
@@ -640,6 +852,8 @@ pub fn without_nul(v: &mut Value) {
 #[serde(rename_all = "snake_case")]
 pub enum ScopeKind {
     Project,
+    /// A personal space, for its owner.
+    Space,
     Instance,
 }
 
@@ -647,15 +861,16 @@ impl ScopeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Project => "project",
+            Self::Space => "space",
             Self::Instance => "instance",
         }
     }
 
     pub fn parse(s: &str) -> Self {
-        if s == "instance" {
-            Self::Instance
-        } else {
-            Self::Project
+        match s {
+            "instance" => Self::Instance,
+            "space" => Self::Space,
+            _ => Self::Project,
         }
     }
 }
@@ -696,6 +911,10 @@ pub struct Manifest {
     pub scope: Scope,
     pub created_at: DateTime<Utc>,
     pub includes: Includes,
+    /// Full-instance archives: names the key that personal spaces are sealed
+    /// with. Only an instance with the same secret key can open them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spaces_key: Option<String>,
     /// Records per entity type.
     pub counts: BTreeMap<String, u64>,
     /// Every other member of the archive, with its size and SHA-256 (hex).
@@ -706,15 +925,32 @@ pub struct Manifest {
 
 /// One format upgrade: `UPGRADES[i]` turns version `i + 1` into `i + 2`.
 /// Archives are read as a stream, so an upgrade rewrites the manifest and
-/// then each record (as JSON) of each file as it is read. Format v2 adds its
-/// step here; readers only ever see the current version. Hashes are verified
+/// then each record (as JSON) of each file as it is read. A new version
+/// adds its step here; readers only ever see the current one. Hashes are verified
 /// on the original bytes.
 pub struct Upgrade {
     pub manifest: fn(&mut Value) -> Result<(), FormatError>,
     pub record: fn(&str, &mut Value) -> Result<(), FormatError>,
 }
 
-pub const UPGRADES: &[Upgrade] = &[];
+pub const UPGRADES: &[Upgrade] = &[Upgrade {
+    manifest: |_| Ok(()),
+    record: projects_have_areas,
+}];
+
+/// Version 2: the areas of a project can be switched off. (Pages and
+/// attachments came along, in files that a version 1 archive does not have.)
+#[allow(clippy::unnecessary_wraps)] // must match `Upgrade`
+fn projects_have_areas(file: &str, record: &mut Value) -> Result<(), FormatError> {
+    if file == Entity::Projects.file()
+        && let Some(project) = record.as_object_mut()
+    {
+        for area in ["tickets_enabled", "pages_enabled"] {
+            project.insert(area.to_owned(), Value::Bool(true));
+        }
+    }
+    Ok(())
+}
 
 /// Check `manifest["format"]` and bring the manifest to [`FORMAT_VERSION`]
 /// with `steps`. Returns the version the archive was written in.

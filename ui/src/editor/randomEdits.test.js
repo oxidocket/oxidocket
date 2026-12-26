@@ -11,6 +11,38 @@ import { seenIn, seenInHtml } from './readingView.js';
 import { mountRich } from './rich.js';
 import { fakeLayout } from './testing.js';
 
+// Known failures, about 1 in 4,000 to 7,000 edits, where no text is lost:
+//   - A table right after a line of text in a list in a list, as in
+//     `- 1. x` and `  | a | b |`: the editor shows its rows as lines of text,
+//     the reading view as a table. The saved text stays as it was written.
+//   - `&amp;` typed at the end of an address, or in one: it is saved as typed,
+//     and the reading view shows `&`. The editor shows addresses as they are
+//     written, so it cannot tell it from one that was there.
+//   - A heading that starts with a line break is saved without it.
+//   - A space at the edge of bold or italic text is saved outside of it.
+//   - An address pasted into a tag (`<https://x.org/b>`) is a link to readers only.
+//   - Two lines inserted into what is left of a tag show as one until saved.
+//   - `[r]` typed in an address is a link to the reader if the text has a
+//     definition for it.
+//   - Delete at the end of a task takes in the next one, which then has
+//     the tick of the first.
+//   - Two links to the same address side by side become one.
+//   - `+@example.com` is a mail address to the reading view only, and so is
+//     `ada+@example.com`.
+//   - Bullets or numbers for a selection that ends in a quote take in the whole
+//     quote, with what else is in it.
+//   - Bullets for tasks, and numbers for tasks that have numbers, take the tick
+//     off each item that is selected. One undo brings them back. (Numbers for
+//     tasks with bullets keep them.)
+//   - `![` typed at the end of an address, or another address with `&#58;` in the
+//     middle of one: the reading view takes it into the link.
+//   - `{sort=…}` in code that shows a sorted table, in a text with one: only the
+//     comparison here takes it out (`read`), readers see it.
+//   - `<b>` typed inside a mail link: the rest of its text is no longer in the link.
+//   - A list pasted into a list can get the marks of the list it lands in.
+//   - After an empty item at the end of a list in a list, the reading view puts
+//     the next paragraph one level further in.
+
 // EDITS=20000 EDITS_FROM=100000 EDITS_OUT=/tmp/failed.json looks further.
 const COUNT = Number(process.env.EDITS ?? 300);
 const FROM = Number(process.env.EDITS_FROM ?? 0);

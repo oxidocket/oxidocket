@@ -143,9 +143,12 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
 }
 
 /// How long a request may take: 60 seconds; archive and attachment uploads,
-/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15 minutes).
-fn time_limit(method: &axum::http::Method, path: &str) -> Duration {
-    if api::portability::is_upload(method, path) || api::attachments::is_upload(method, path) {
+/// which stream large bodies, get `OXIDOCKET_UPLOAD_TIMEOUT_SECS` (default 15
+/// minutes), and an archive that says it is large (`size`) gets more.
+fn time_limit(method: &axum::http::Method, path: &str, size: u64) -> Duration {
+    if api::portability::is_upload(method, path) {
+        crate::portability::archive_timeout(size)
+    } else if api::attachments::is_upload(method, path) {
         crate::portability::upload_timeout()
     } else {
         Duration::from_secs(60)
@@ -157,7 +160,9 @@ async fn request_timeout(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let limit = time_limit(req.method(), req.uri().path());
+    let size = req.headers().get(header::CONTENT_LENGTH);
+    let size = size.and_then(|v| v.to_str().ok()?.parse().ok());
+    let limit = time_limit(req.method(), req.uri().path(), size.unwrap_or(0));
     tokio::time::timeout(limit, next.run(req))
         .await
         .unwrap_or_else(|_| {
@@ -252,7 +257,6 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 /// The address of a page (served to a browser that opens it) holds the titles
 /// of private pages, and that of a personal space also a username.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
-    const USERS: &str = "/api/v1/users/";
     if path.starts_with("/u/") {
         return "/u/:path".into();
     }
@@ -263,7 +267,14 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
     {
         return format!("/projects/{project}/pages/:path").into();
     }
-    let Some(rest) = path.strip_prefix(USERS) else {
+    let named = [
+        ("/api/v1/users/", ":username"),
+        ("/api/v1/spaces/", ":name"),
+    ];
+    let Some((prefix, mask, rest)) = named
+        .iter()
+        .find_map(|(prefix, mask)| Some((prefix, mask, path.strip_prefix(prefix)?)))
+    else {
         return path.into();
     };
     let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
@@ -271,9 +282,9 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         return path.into();
     }
     if tail.is_empty() {
-        format!("{USERS}:username").into()
+        format!("{prefix}{mask}").into()
     } else {
-        format!("{USERS}:username/{tail}").into()
+        format!("{prefix}{mask}/{tail}").into()
     }
 }
 
@@ -311,8 +322,13 @@ mod tests {
                 Duration::from_secs(60),
             ),
         ] {
-            assert_eq!(time_limit(&method, path), limit, "{path}");
+            assert_eq!(time_limit(&method, path, 0), limit, "{path}");
         }
+        // As much as an archive can be, at 2 MiB in a second, and not more.
+        let large = time_limit(&Method::POST, "/api/v1/projects/import", u64::MAX);
+        assert_eq!(large, upload + Duration::from_secs(8192));
+        let file = time_limit(&Method::POST, "/api/v1/projects/OXI/attachments", u64::MAX);
+        assert_eq!(file, upload);
     }
 
     #[test]
@@ -329,6 +345,10 @@ mod tests {
         let path = format!("/api/v1/users/{id}/tokens");
         assert_eq!(loggable_path(&path), path);
         assert_eq!(loggable_path("/api/v1/users"), "/api/v1/users");
+        assert_eq!(
+            loggable_path("/api/v1/spaces/alice"),
+            "/api/v1/spaces/:name"
+        );
         assert_eq!(
             loggable_path("/api/v1/projects/OXI"),
             "/api/v1/projects/OXI"

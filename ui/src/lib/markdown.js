@@ -11,7 +11,7 @@
 //      last step checks every address as it stands there. Nothing may change
 //      the HTML after that: `/x/evil.example` without its `x` is another site.
 // Render the output only through components/Markdown.svelte.
-import { Lexer, Marked, Renderer } from 'marked';
+import { Lexer, Marked, Renderer, Tokenizer } from 'marked';
 import createDOMPurify from 'dompurify';
 import { stripBidi } from './text.js';
 import { mapDenseDelimiters } from './denseText.js';
@@ -135,14 +135,29 @@ const marked = new Marked({
   extensions: [{ name: 'layout', renderer: ({ block, links }) => renderBlock(block, links) }],
 });
 
+/** `~` is punctuation beside `*` as well, as in CommonMark and in the editor: `**[a](/b)**~~c~~` is bold. */
+class Strict extends Tokenizer {
+  #masked = ['', ''];
+  emStrong(src, masked, previous) {
+    if (!/^[*_]/.test(src)) return undefined;
+    if (this.#masked[0] !== masked) this.#masked = [masked, masked.replaceAll('~', '!')];
+    return super.emStrong(src, this.#masked[1], previous === '~' ? '!' : previous);
+  }
+}
+/** What reads `text`. `links`: reference definitions of the text around it. */
+function lexerFor(text, links) {
+  // Not for every text: with a tokenizer of its own, marked is slow on many `[`.
+  const lexer = new Lexer(text.includes('~') ? { ...marked.defaults, tokenizer: new Strict(marked.defaults) } : marked.defaults);
+  Object.assign(lexer.tokens.links, links);
+  return lexer;
+}
+
 /** Markdown to (unsanitized) HTML, layout blocks included. `links`: reference definitions of the text around it. */
 function toHtml(source, links = {}, nested = false) {
   const { parsed, blocks } = parseAroundBlocks(
     source,
     (text) => {
-      const lexer = new Lexer(marked.defaults);
-      Object.assign(lexer.tokens.links, links);
-      const tokens = lexer.lex(text);
+      const tokens = lexerFor(text, links).lex(text);
       const breaks = new Map();
       let offset = 0;
       tokens.forEach((token, i) => {
@@ -158,11 +173,7 @@ function toHtml(source, links = {}, nested = false) {
   return marked.parser(tokens);
 }
 
-const inline = (text, links) => {
-  const lexer = new Lexer(marked.defaults);
-  Object.assign(lexer.tokens.links, links);
-  return marked.Parser.parseInline(lexer.inlineTokens(text), marked.defaults);
-};
+const inline = (text, links) => marked.Parser.parseInline(lexerFor(text, links).inlineTokens(text), marked.defaults);
 
 const placed = ({ align, width }) => `md-align-${align} md-w-${width}`;
 
@@ -186,9 +197,7 @@ function renderBlock(block, links) {
 
 /** The block's table with its rows in the saved default order. Readers' own sorting comes on top of this. */
 function sortedTable({ table, attrs }, links) {
-  const lexer = new Lexer(marked.defaults);
-  Object.assign(lexer.tokens.links, links);
-  const tokens = lexer.lex(table);
+  const tokens = lexerFor(table, links).lex(table);
   const token = tokens[0];
   if (attrs.sort == null || token?.type !== 'table') return marked.parser(tokens);
   const column = attrs.sort - 1;
@@ -232,7 +241,11 @@ function purifier() {
     } else if (tag === 'INPUT') {
       // Only GFM task-list checkboxes, and never interactive.
       if (node.getAttribute('type') !== 'checkbox') node.remove();
-      else node.setAttribute('disabled', '');
+      else {
+        node.setAttribute('disabled', '');
+        // Its text comes next, and is not read twice.
+        node.setAttribute('aria-label', node.hasAttribute('checked') ? 'Done' : 'To do');
+      }
     }
   });
   return purify;

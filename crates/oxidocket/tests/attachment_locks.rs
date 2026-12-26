@@ -13,11 +13,12 @@ mod work_support;
 
 use std::time::Duration;
 
-use attachment_support::{comment, count, id, link, page, upload};
+use attachment_support::{comment, count, id, link, page, upload, wrongly_counted};
 use axum::http::Method;
 use common::{TestApp, TestResponse, own_pool, rows_read};
 use oxidocket::{
     attachments::{self, By, Owner},
+    notifications::{Subject, before_delete},
     work,
 };
 use serde_json::{Value, json};
@@ -196,9 +197,9 @@ async fn an_issue_with_many_comments_and_its_file_are_deleted_together(pool: PgP
     }
 }
 
-/// Whoever has the project's space counter never waits for the project. An
-/// edit of the project locks it `FOR UPDATE`, and may itself be waited for by
-/// a text that waits for a file, whose deletion waits for the counter.
+/// Whoever has the project's space counter never waits for the project. Its
+/// deletion locks it `FOR UPDATE` and then waits for its files, and a deletion of
+/// one of them waits for the counter.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn counting_the_space_never_waits_for_the_project(pool: PgPool) {
     let app = TestApp::new(pool);
@@ -214,15 +215,15 @@ async fn counting_the_space_never_waits_for_the_project(pool: PgPool) {
         .token(&t.member)
         .body("", axum::body::Body::from_stream(pieces))
         .send();
-    let mut editing = app.db().begin().await.unwrap();
+    let mut going = app.db().begin().await.unwrap();
     let rest = async {
         while count(app.db(), "attachments").await < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // As PATCH /projects does.
+        // As the project's deletion does.
         sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
             .bind(project)
-            .execute(&mut *editing)
+            .execute(&mut *going)
             .await
             .unwrap();
         send.send(Ok("a file")).await.unwrap();
@@ -243,12 +244,134 @@ async fn counting_the_space_never_waits_for_the_project(pool: PgPool) {
         sqlx::query(sql).execute(&mut *several).await.unwrap();
     }
     several.commit().await.unwrap();
-    editing.commit().await.unwrap();
+    going.commit().await.unwrap();
     let left: (i64, i64) = sqlx::query_as("SELECT files, bytes FROM attachment_usage")
         .fetch_one(app.db())
         .await
         .unwrap();
     assert_eq!(left, (0, 0));
+}
+
+/// Tickets come before files, also the one that a new comment is about and those
+/// that make room for another. Someone else edits one of them with the same file.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn whoever_waits_for_a_file_has_the_tickets(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "TBF").await;
+    let member = &t.member;
+    for summary in ["a", "b", "c"] {
+        issue(&app, member, "TBF", summary).await;
+    }
+    for what in ["a comment", "a new place"] {
+        // No room for another one between them.
+        sqlx::query("UPDATE issues SET rank = lpad(number::text, $1, '0')")
+            .bind(i32::try_from(work::rank::WIDTH).unwrap())
+            .execute(app.db())
+            .await
+            .unwrap();
+        let file = upload(&app, member, "TBF").await;
+        let request = if what == "a comment" {
+            app.post("/api/v1/issues/TBF-1/comments")
+                .json(json!({ "body": link(file) }))
+        } else {
+            let to = json!({ "description": link(file), "rank": { "after": "TBF-1" } });
+            app.patch("/api/v1/issues/TBF-3").json(to)
+        };
+        let mut tx = app.db().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE")
+            .bind(file)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let rest = async {
+            app.someone_waits_for_a_lock().await;
+            let free: Vec<i32> = sqlx::query_scalar(
+                "SELECT number::int FROM issues WHERE number < 3 FOR NO KEY UPDATE SKIP LOCKED",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            free
+        };
+        let (res, free) = tokio::join!(request.token(member).send(), rest);
+        assert!(res.status.is_success(), "{what}: {}", res.text());
+        // The comment has its own ticket only.
+        let others: &[i32] = if what == "a comment" { &[2] } else { &[] };
+        assert_eq!(free, others, "{what}");
+    }
+    drop(app);
+    own.close().await;
+}
+
+/// Files come before notifications, as in a move of pages: a deletion that waits
+/// for a file has no notification yet that someone else could wait for.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_deletion_has_the_files_before_the_notifications(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "FBN").await;
+    let member = &t.member;
+    for what in ["comment", "issue", "page", "version"] {
+        let file = upload(&app, member, "FBN").await;
+        let issue = issue(&app, member, "FBN", "x").await;
+        let said = comment(&app, member, &issue, &link(file)).await;
+        let page = page(&app, member, "FBN", &Value::Null, &link(file)).await;
+        let (page_id, key) = (id(&page), issue["key"].as_str().unwrap());
+        if what == "version" {
+            // Only an old version still refers to the file.
+            attachment_support::edit(&app, member, &page, "x").await;
+        }
+        let path = match what {
+            "comment" => format!("/api/v1/issues/{key}/comments/{said}"),
+            "issue" => format!("/api/v1/issues/{key}"),
+            _ => {
+                let path = format!("/api/v1/pages/{page_id}");
+                let trashed = app.delete(&path).token(&t.admin).send().await;
+                trashed.assert_status(204);
+                format!("{path}?permanent=true")
+            }
+        };
+        sqlx::query("DELETE FROM notifications")
+            .execute(app.db())
+            .await
+            .unwrap();
+        let about_page = matches!(what, "page" | "version");
+        sqlx::query(
+            "INSERT INTO notifications (id, user_id, page_id, issue_id, comment_id, project_id, actor_id, reasons)
+             VALUES (gen_random_uuid(), $1, $2, $3, $4, $5::uuid, $6, ARRAY['mentioned'])",
+        )
+        .bind(t.viewer.id)
+        .bind(about_page.then_some(page_id))
+        .bind((!about_page).then(|| id(&issue)))
+        .bind((!about_page).then_some(said))
+        .bind(t.id())
+        .bind(member.id)
+        .execute(app.db())
+        .await
+        .unwrap();
+        let mut tx = app.db().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE")
+            .bind(file)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let rest = async {
+            app.someone_waits_for_a_lock().await;
+            let free = sqlx::query("SELECT 1 FROM notifications FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            free.is_some()
+        };
+        let (deleted, free) = tokio::join!(app.delete(&path).token(&t.admin).send(), rest);
+        deleted.assert_status(204);
+        assert!(free, "{what}: notifications before files");
+    }
+    drop(app);
+    own.close().await;
 }
 
 // ------------------------------------- pages that move to another project
@@ -517,26 +640,37 @@ async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
             assert_eq!(read, 0, "{what}");
         }
     }
-    for (what, sql, row) in [
+    for (what, sql, row, subject) in [
         (
             "an issue with files",
             "DELETE FROM issues WHERE id = $1",
             id(&issue),
+            Some(Subject::Issue),
         ),
         (
             "an empty issue",
             "DELETE FROM issues WHERE id = $1",
             id(&empty),
+            Some(Subject::Issue),
         ),
         (
             "versions",
             "DELETE FROM page_versions WHERE page_id = $1",
             id(&m.page),
+            None,
         ),
-        ("a page", "DELETE FROM pages WHERE id = $1", id(&m.page)),
+        (
+            "a page",
+            "DELETE FROM pages WHERE id = $1",
+            id(&m.page),
+            Some(Subject::Pages),
+        ),
     ] {
         let mut tx = app.db().begin().await.unwrap();
         let start = rows_read(&mut tx, &TABLES).await;
+        if let Some(subject) = subject {
+            before_delete(&mut tx, subject, &[row]).await.unwrap();
+        }
         sqlx::query(sql).bind(row).execute(&mut *tx).await.unwrap();
         let read = rows_read(&mut tx, &TABLES).await - start;
         assert!(read < 100, "{what}: {read}");
@@ -721,10 +855,7 @@ async fn moves_saves_uploads_and_deletions_do_not_deadlock(pool: PgPool) {
             );
         }
     }
-    let wrong = "projects p LEFT JOIN attachment_usage u ON u.project_id = p.id
-                  WHERE (COALESCE(u.files, 0), COALESCE(u.bytes, 0)) <> (
-                      SELECT count(*), COALESCE(sum(size_bytes), 0) FROM attachments WHERE project_id = p.id)";
-    assert_eq!(count(app.db(), wrong).await, 0);
+    assert_eq!(wrongly_counted(app.db()).await, 0);
     let orphans = "attachment_contents c WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE content_id = c.id)";
     assert_eq!(count(app.db(), orphans).await, 0);
 }

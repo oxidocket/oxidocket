@@ -108,7 +108,9 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
     for (file, line, what) in cases {
         let mut files = good.clone();
         if !files.iter().any(|(n, _)| n == file) {
-            files.push((file.to_owned(), Vec::new())); // last in archive order
+            // In archive order.
+            let at = files.iter().position(|(n, _)| n == "page_versions.ndjson");
+            files.insert(at.unwrap(), (file.to_owned(), Vec::new()));
         }
         let target = member(&mut files, file);
         if file == "users.ndjson" {
@@ -202,7 +204,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     .unwrap();
     sqlx::query(
         r#"UPDATE instance_settings SET settings = '{"instance_name": "Acme", "signup": {"mode": "open"},
-               "session_ttl_hours": 2000, "banner": {"message": "Hello **all**", "severity": "info"},
+               "session_ttl_hours": 2000, "unsafe_previews_enabled": true, "banner": {"message": "Hello **all**", "severity": "info"},
                "maintenance": {"enabled": true, "message": "Back soon"}}'"#,
     )
     .execute(a.db())
@@ -247,6 +249,7 @@ async fn providers_arrive_disabled_with_their_risks_named_and_settings_as_a_diff
     for code in [
         "signup_open",
         "long_sessions",
+        "unsafe_previews_on",
         "banner",
         "maintenance_on",
         "replaces_settings",

@@ -15,6 +15,8 @@ describe('bareLinks', () => {
     ['a@b a@b.c@d.e @x.y foo@ @', ['a@b.c']],
     ['<ada@example.com>', ['ada@example.com']],
     ['nothing here', []],
+    // The reading view links none of these.
+    ['https://über.de www.<b> https://**b** https:// http://-x', ['http://-x']],
   ])('%s', (text, links) => expect(found(text)).toEqual(links));
 
   it('knows a whole address', () => {

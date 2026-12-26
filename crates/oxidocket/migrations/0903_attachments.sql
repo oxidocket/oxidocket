@@ -92,29 +92,11 @@ CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON issues
 CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON comments
     REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION attachment_refs_delete_owned();
 
--- An issue goes with its comments, whose references are released first. So the
--- files of all of them are locked before, at once and by id: someone who locks
--- several files (a page that moves) must never meet the deletion halfway. The
--- comments are locked first, so that none gets another reference meanwhile.
--- Each lookup has its own index: with an OR over both, PostgreSQL reads the
--- references of all texts there are.
-CREATE FUNCTION attachments_lock_of_issue() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-    of_comments uuid[];
-    files uuid[];
-BEGIN
-    PERFORM 1 FROM comments WHERE issue_id = OLD.id ORDER BY id FOR UPDATE;
-    of_comments := ARRAY(SELECT id FROM comments WHERE issue_id = OLD.id);
-    files := ARRAY(
-        SELECT attachment_id FROM attachment_refs WHERE owner_table = 'issues' AND owner_id = OLD.id
-        UNION SELECT attachment_id FROM attachment_refs
-               WHERE owner_table = 'comments' AND owner_id = ANY(of_comments));
-    PERFORM 1 FROM attachments WHERE id = ANY(files) ORDER BY id FOR KEY SHARE;
-    RETURN OLD;
-END
-$$;
-CREATE TRIGGER attachments_lock BEFORE DELETE ON issues
-    FOR EACH ROW EXECUTE FUNCTION attachments_lock_of_issue();
+-- That trigger locks the files of one statement. An issue goes with its comments,
+-- and a page with its versions, whose references are released first. So whoever
+-- deletes one locks the files of all of them before, at once and by id
+-- (`notifications::before_delete`): someone who locks several files (a page that
+-- moves) must never meet the deletion halfway.
 
 -- A project's files go with it, by id: the order in which texts lock them.
 CREATE FUNCTION attachments_lock_of_project() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -131,8 +113,8 @@ CREATE TRIGGER attachments_lock BEFORE DELETE ON projects
 -- the project's row here, which makes the quota hold for parallel uploads.
 --
 -- Copy this shape for other counters of a project: whoever has a counter must
--- never wait for the project, because an edit of the project (FOR UPDATE) can
--- be waited for by someone who has a file whose deletion waits for the counter.
+-- never wait for the project, because a deletion of the project has it (FOR
+-- UPDATE) while it waits for a file, whose own deletion waits for the counter.
 -- So `project_id` is NOT a foreign key. PostgreSQL checks a foreign key again,
 -- and locks the project for that, each time a transaction updates a row that
 -- it wrote itself, even if the key stays the same. (The same goes for

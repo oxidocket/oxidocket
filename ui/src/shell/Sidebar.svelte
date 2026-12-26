@@ -10,12 +10,21 @@
   import { tooltip } from '../lib/tooltip.js';
   import { isActive, nav } from '../state/nav.svelte.js';
   import { ui, toggleSidebar } from '../state/ui.svelte.js';
-  import { projects } from '../state/projects.svelte.js';
+  import { followProjects, projects } from '../state/projects.svelte.js';
   import { baseCommands } from '../state/commands.js';
   import { session } from '../state/session.svelte.js';
   import { instance } from '../state/instance.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { boardHref } from '../boards/links.js';
+  import { hasPages } from '../lib/projects.js';
+  import { pagesHref } from '../lib/pages/paths.js';
+  import { issueUi } from '../state/issueUi.svelte.js';
+  import { pageUi } from '../pages/actions.svelte.js';
+  import { projectHome, spaceHome } from '../pages/home.svelte.js';
+  import { basePath } from '../lib/pages/paths.js';
+  import { followSpaces, loadSpaces, mySpace, sharedSpaces, spaceMeta, spaces, spaceTitle } from '../state/spaces.svelte.js';
+  import Avatar from '../components/Avatar.svelte';
+  import PageTree from '../pages/PageTree.svelte';
 
   const MAX_PROJECTS = 8;
   const primary = [
@@ -28,15 +37,44 @@
 
   const collapsed = $derived(ui.sidebarCollapsed && !ui.mobileNavOpen);
   const active = $derived(projects.items.filter((p) => !p.is_archived));
-  const visible = $derived(active.slice(0, MAX_PROJECTS));
-  // The project in view lists its boards beneath it (none while its tickets are off).
-  const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings']);
-  const activeKey = $derived(PROJECT_ROUTES.has(nav.route?.name) && nav.params?.key ? String(nav.params.key).toUpperCase() : null);
+  // The project in view lists its boards beneath it (none while its tickets
+  // are off) and its pages: the whole tree while you read one of them.
+  const PROJECT_ROUTES = new Set(['project', 'board', 'projectSettings', 'page']);
+  const activeKey = $derived.by(() => {
+    if (!PROJECT_ROUTES.has(nav.route?.name)) return null;
+    // A permanent link to a page does not say which project it is in.
+    return (nav.params?.key ? String(nav.params.key).toUpperCase() : issueUi.contextProject) || null;
+  });
+  // It is always listed: after the first few, and also when it is archived.
+  const inView = $derived(activeKey ? (projects.items.find((p) => p.key === activeKey) ?? projectMeta(activeKey).project) : null);
+  const first = $derived(active.slice(0, MAX_PROJECTS));
+  const visible = $derived(!inView || first.some((p) => p.key === inView.key) ? first : [...first, inView]);
+  const reading = $derived(nav.route?.name === 'page' && pageUi.openId ? pageUi.openId : null);
   const activeBoards = $derived(activeKey ? projectMeta(activeKey).boards : null);
   $effect(() => {
     if (activeKey) projectMeta(activeKey).loadBoards().catch(() => {});
   });
+  $effect(() => {
+    if (session.user?.id) return followProjects(session.user.id);
+  });
   const createProject = () => baseCommands().find((c) => c.id === 'new-project')?.run();
+
+  // Personal spaces: your own, or the way to it, and those shared with you.
+  const MAX_SPACES = 5;
+  $effect(() => {
+    if (!session.user?.id) return;
+    loadSpaces();
+    return followSpaces(session.user.id);
+  });
+  const mine = $derived(mySpace());
+  const shared = $derived(sharedSpaces());
+  const spacesOn = $derived(instance.personal_spaces_enabled !== false);
+  /** The one on the screen, listed also when nobody shared it with you. */
+  const inSpace = $derived(nav.route?.name === 'page' && pageUi.space ? spaceMeta(pageUi.space).space : null);
+  const listedSpaces = $derived.by(() => {
+    const first = [mine, ...shared.slice(0, MAX_SPACES)].filter(Boolean);
+    return !inSpace || first.some((s) => s.id === inSpace.id) ? first : [...first, inSpace];
+  });
 
   // Close the mobile drawer after navigating.
   $effect(() => {
@@ -52,7 +90,7 @@
   </a>
 {/snippet}
 
-<nav class="sidebar" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
+<nav class="sidebar stays" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
   <div class="head">
     <a href="/" class="brand" aria-label="{instance.name} home">
       <Logo size={26} wordmark={!collapsed} name={instance.name} src={instance.logo_url} />
@@ -86,11 +124,12 @@
               <a {href} class="nav-item project" aria-current={nav.path === href ? 'page' : undefined} {@attach tooltip(collapsed ? `${p.name} (${p.key})` : '', { placement: 'right' })}>
                 <ProjectSwatch project={p} />
                 <span class="label">{p.name}</span>
+                {#if p.is_archived}<Icon name="archive" size={14} /><span class="visually-hidden">{' Archived '}</span>{/if}
                 <span class="key mono">{p.key}</span>
               </a>
-              {#if !collapsed && p.key === activeKey && activeBoards?.length}
-                <ul class="boards" role="list" aria-label="{p.name} boards">
-                  {#each activeBoards as b (b.id)}
+              {#if !collapsed && p.key === activeKey && (activeBoards?.length || hasPages(p))}
+                <ul class="boards" role="list" aria-label="In {p.name}">
+                  {#each activeBoards ?? [] as b (b.id)}
                     {@const bh = boardHref(p.key, b.id)}
                     <li>
                       <a href={bh} class="nav-item board" aria-current={nav.path === bh || nav.path.startsWith(`${bh}/`) ? 'page' : undefined}>
@@ -99,7 +138,17 @@
                       </a>
                     </li>
                   {/each}
+                  {#if hasPages(p)}
+                    {@const ph = pagesHref({ project: p.key })}
+                    <li>
+                      <a href={ph} class="nav-item board" aria-current={nav.path === ph ? 'page' : undefined}>
+                        <Icon name="page" size={14} />
+                        <span class="label">Pages</span>
+                      </a>
+                    </li>
+                  {/if}
                 </ul>
+                {#if reading}<div class="page-tree"><PageTree home={projectHome(p.key)} currentId={reading} label="Pages of {p.name}" /></div>{/if}
               {/if}
             </li>
           {/each}
@@ -111,6 +160,36 @@
         <p class="none">No projects yet.</p>
       {/if}
     </div>
+
+    {#if spaces.status === 'ready' && (spacesOn || mine)}
+      <div class="section">
+        <div class="section-head">
+          <span class="section-title">Spaces</span>
+          <a class="all" href="/u" aria-label="All spaces" aria-current={nav.path === '/u' ? 'page' : undefined} {@attach tooltip('All spaces')}><Icon name="arrow-right" size={14} /></a>
+        </div>
+        <ul class="group" role="list">
+          {#if !mine}
+            <li>{@render link('/u', 'Create my space', 'plus', nav.path === '/u')}</li>
+          {/if}
+          {#each listedSpaces as s (s.id)}
+            {@const href = basePath({ space: s.name })}
+            {@const label = s === mine ? spaceTitle(s) : s.name}
+            <li>
+              <a {href} class="nav-item project" aria-current={nav.path === href ? 'page' : undefined} {@attach tooltip(collapsed ? label : '', { placement: 'right' })}>
+                <Avatar user={s.owner} size={20} decorative />
+                <span class="label">{label}</span>
+                {#if s.access_expires_at}<Icon name="eye" size={14} /><span class="visually-hidden">{' Opened as an administrator '}</span>{/if}
+              </a>
+              {#if !collapsed && reading && s.id === inSpace?.id}
+                {@const home = spaceHome(pageUi.space ?? s.name)}
+                {#if home}<div class="page-tree under"><PageTree {home} currentId={reading} label="Pages of {home.name}" /></div>{/if}
+              {/if}
+            </li>
+          {/each}
+        </ul>
+        {#if shared.length > MAX_SPACES && !collapsed}<a class="more" href="/u">All {shared.length} shared with you</a>{/if}
+      </div>
+    {/if}
   </div>
 
   <div class="foot">
@@ -243,6 +322,28 @@
   }
   .nav-item.board[aria-current='page']::before {
     left: calc(-8px - var(--space-5) - var(--space-2) - 1px);
+  }
+  /* Goes on with the line of the list above. */
+  .page-tree {
+    margin: calc(-1 * var(--space-1)) 0 var(--space-2) var(--space-5);
+    padding: var(--space-1) 0 0 var(--space-1);
+    border-left: 1px solid var(--border);
+  }
+  .page-tree.under {
+    margin-top: 1px;
+    padding-top: 0;
+  }
+  .all {
+    display: grid;
+    place-items: center;
+    width: var(--control-sm);
+    height: var(--control-sm);
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+  }
+  .all:hover {
+    background: var(--surface-2);
+    color: var(--text);
   }
   .key {
     flex-shrink: 0;
