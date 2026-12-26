@@ -32,6 +32,9 @@ it('says which plan was reviewed, and shows the new one if the settings changed 
   importButton().click();
   await vi.waitFor(() => expect(text()).toContain('The archived settings open sign-up'));
   expect(text()).toContain('The settings changed since you looked. Review the import again.');
+  // Above the plan, where the reader is taken: not below it, out of sight.
+  expect(text().indexOf('The settings changed')).toBeLessThan(text().indexOf('Ready to import'));
+  await vi.waitFor(() => expect(document.activeElement.textContent).toBe('Review the plan'));
   importButton().click();
   await vi.waitFor(() => expect(api.post.mock.calls.filter(([path]) => path === '/imports/i1/apply').map(([, options]) => options)).toEqual([{ fingerprint: 'f1' }, { fingerprint: 'f2' }]));
 });
