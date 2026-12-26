@@ -272,7 +272,7 @@ async fn bootstrap_state(state: &AppState) -> ApiResult<Bootstrap> {
     let still = if let Some(v) = state.instance.bootstrap_verdict(&hash) {
         v
     } else {
-        let v = password::verify(By::SignedOn, pw, hash.clone()).await?;
+        let v = password::verify(By::SERVER, pw, hash.clone()).await?;
         state.instance.remember_bootstrap_verdict(hash, v);
         v
     };

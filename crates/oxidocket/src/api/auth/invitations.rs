@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     api::body::JsonBody,
-    auth::password::{self, By},
+    auth::password,
     error::{ApiError, ApiResult, Problem},
     invitations,
     sso::local_login_enabled,
@@ -167,7 +167,7 @@ async fn accept(
     {
         return Err(unusable());
     }
-    let hashed = password::hash(By::Anyone, req.password).await;
+    let hashed = password::hash(attempt.by(), req.password).await;
     let password_hash = attempt.counted(&state.db, hashed).await?;
     let mut tx = state.db.begin().await?;
     let invitation = invitations::find_usable(&mut *tx, key, &req.token, true)

@@ -332,7 +332,7 @@ async fn create_user(
         req.display_name.as_deref(),
         req.password.as_deref(),
     )?;
-    let password = users::choose_password(req.password).await?;
+    let password = users::choose_password(admin.hashes(), req.password).await?;
     let mut tx = state.db.begin().await?;
     let user = NewUser {
         username,
@@ -521,7 +521,7 @@ async fn reset_password(
             target.auth_source
         )));
     }
-    let password = users::choose_password(req.new_password).await?;
+    let password = users::choose_password(admin.hashes(), req.new_password).await?;
     let must_change = req
         .must_change_password
         .unwrap_or(password.generated.is_some());

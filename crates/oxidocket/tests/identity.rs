@@ -460,6 +460,29 @@ async fn only_attempts_that_were_tried_count(pool: PgPool) {
     assert!(admit().await.is_none());
 }
 
+/// Whoever knows the password cannot have any number of attempts at once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn success_clears_no_attempt_that_still_runs(pool: PgPool) {
+    use oxidocket::api::auth::limiter::{self, Kind};
+
+    let app = TestApp::new(pool);
+    let limits = LoginLimits {
+        per_user: 3,
+        ..LoginLimits::default()
+    };
+    let admit = async || {
+        let key = &app.state.config.secret_key;
+        let admitted = limiter::admit(app.db(), key, &limits, Kind::Login, "name:x", None);
+        admitted.await.unwrap()
+    };
+    let (_failed, right) = (admit().await.unwrap(), admit().await.unwrap());
+    let _runs = admit().await.unwrap();
+    right.succeeded(app.db()).await.unwrap();
+    assert!(admit().await.is_some());
+    assert!(admit().await.is_some());
+    assert!(admit().await.is_none(), "one still runs, and two more");
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn login_is_rate_limited_per_client_ip(pool: PgPool) {
     let app = app_with(pool, |c| {

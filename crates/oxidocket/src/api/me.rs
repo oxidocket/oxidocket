@@ -484,10 +484,11 @@ async fn change_password(
     }
     let mut errs = FieldErrors::default();
     errs.add("new_password", users::password_errors(&req.new_password));
+    let by = By::Person(user.id);
     let same = match &req.current_password {
         Some(current) => *current == req.new_password,
         // Proven by the session: compare with the stored one instead.
-        None => password::verify(By::SignedOn, req.new_password.clone(), stored.clone()).await?,
+        None => password::verify(by, req.new_password.clone(), stored.clone()).await?,
     };
     if same {
         errs.add(
@@ -512,7 +513,7 @@ async fn change_password(
         None => proven,
         Some(current) if current.len() > users::MAX_PASSWORD || users::has_nul(&current) => false,
         Some(current) => {
-            let tried = password::verify(By::SignedOn, current, stored.clone()).await;
+            let tried = password::verify(by, current, stored.clone()).await;
             attempt.counted(&state.db, tried).await?
         }
     };
@@ -533,7 +534,7 @@ async fn change_password(
     }
     attempt.succeeded(&state.db).await?;
 
-    let new_hash = password::hash(By::SignedOn, req.new_password).await?;
+    let new_hash = password::hash(by, req.new_password).await?;
     let keep = current_session_hash(&user, &jar);
     let mut tx = state.db.begin().await?;
     swap_password(&mut tx, &user, &jar, &stored, new_hash, proven).await?;

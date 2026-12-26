@@ -1185,9 +1185,10 @@ in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
 Checking a password takes about 19 MiB of memory, so each pod checks at most 3 at a time for
 people who sign on, sign up or accept an invitation, and 1 for those who are signed on. The
 others wait. Whoever waits for 10 seconds gets `503` with `Retry-After`, and that does not count
-as a failed attempt. The limits above come first: one address can have at most
-`OXIDOCKET_LOGIN_MAX_PER_IP` (50) wrong passwords checked in a window, so it cannot hold up the
-others for long.
+as a failed attempt. The turns are fair: at most 2 passwords from a client IP address (IPv6: /64),
+and 1 of them for the same account, are in the queue at a time, whether they are right or wrong, so
+nobody can fill it alone. An attack from very many addresses can still make it long. If all clients
+seem to have one address, because `OXIDOCKET_TRUSTED_PROXY_HOPS` is not set, they share those 2.
 
 ### Temporary passwords
 

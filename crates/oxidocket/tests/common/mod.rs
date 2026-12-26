@@ -72,7 +72,7 @@ pub struct TestUser {
 pub async fn password_hash() -> &'static str {
     static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
     let make = || async {
-        let hash = password::hash(By::SignedOn, "password123!".into());
+        let hash = password::hash(By::SERVER, "password123!".into());
         hash.await.expect("hash")
     };
     HASH.get_or_init(make).await

@@ -477,6 +477,14 @@ pub enum AdminUser {
 }
 
 impl AdminUser {
+    /// Whose turn it is when they have a password hashed.
+    pub fn hashes(&self) -> password::By<'static> {
+        match self {
+            Self::User(user) => password::By::Person(user.id),
+            Self::MasterKey => password::By::SERVER,
+        }
+    }
+
     /// Who to record as the author of a change.
     pub fn actor(&self) -> Actor {
         match self {
