@@ -421,10 +421,10 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | What is kept | Limit per person | Limit per pod | Where |
 |---|---|---|---|
 | Request with a caller, when all of it is here, until its answer is sent | 64 | 1,024, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
-| Request that is still arriving | up to 64 KiB each, then the next row | by the number of connections | `bodies::arrive` |
+| Request that is still arriving: up to 64 KiB of its body, about 180 KiB with what reads it (from someone unknown 105 KiB) | 64 | by the number of people, and of connections of those who are unknown | `Limits::arriving`, `bodies::arrive` |
 | Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 64 MiB | `bodies::limit` |
 | Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB of their own. Others: only by the number of connections | `bodies` |
-| Password that is hashed (19 MiB each) | | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds | `auth::password::By` |
+| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
 | Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 48 MiB | `answers::Rooms` |
@@ -456,7 +456,8 @@ Who could use up a limit that all share, and what the others can still do then:
 | Answers to changes that nobody reads | 13 people | have their changes made, and get long answers to them if they read these within 2 seconds |
 | Rooms for long answers | 4 people who do not read, until they are cut off after 60 seconds | get shorter lists, and texts up to 64 KiB; save as always |
 | Lists without a room | 8 people | get lists up to 64 KiB |
-| Hashes for people who are not signed on | many addresses at once: each has only 50 wrong passwords in 15 minutes | wait to sign on, for up to 10 seconds; whoever is signed on notices nothing |
+| Hashes for people who are not signed on | very many addresses at once: each has 2 in the queue, right or wrong | wait to sign on, for up to 10 seconds, then `503`; whoever is signed on notices nothing |
+| Hashes for people who are signed on | very many people who change passwords at once: each has 1 in the queue | wait to change a password, for up to 10 seconds, then `503`; everything else goes on, and people sign on as always |
 | SAML responses over 64 KiB | anyone | sign on with a smaller response, or in another way |
 | Compressed answers without sign-on | anyone | get the same files uncompressed |
 | Searches | 5 people whose searches really run | wait for up to 1.5 seconds, then `429` |

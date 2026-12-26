@@ -92,6 +92,9 @@ pub struct Limits {
     pub always: u32,
     /// Those beyond [`always`](Self::always), of all people and of one.
     pub unfinished: (u32, u32),
+    /// Requests of one person of which a part is here. (The first 64 KiB of each body
+    /// take no place in [`bodies`], but memory: up to 180 KiB with what reads them.)
+    pub arriving: u32,
     /// Changes of all people and of one at a time.
     pub changes: (u32, u32),
     /// Bytes of long answers to changes, of all people and of one.
@@ -125,6 +128,7 @@ impl Default for Limits {
         Self {
             always: 8,
             unfinished: (1024, 56),
+            arriving: 64,
             changes: (15, 4),
             changed: (128 << 20, 10 << 20),
             uploads: (4, 2),
@@ -138,6 +142,7 @@ impl Default for Limits {
 struct Gates {
     always: Share,
     unfinished: Share,
+    arriving: Share,
     changes: Share,
     changed: Rooms,
     uploads: Share,
@@ -248,7 +253,10 @@ pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
         let place = gates.uploads.take(person, 1, Duration::ZERO).await;
         place.ok_or(ApiError::OverloadedWith(UPLOADS))?
     } else {
+        let arriving = gates.arriving.take(person, 1, Duration::ZERO).await;
+        let arriving = arriving.ok_or(ApiError::Overloaded)?;
         bodies::arrive(request).await?;
+        drop(arriving);
         let place = gates.request(person).await;
         place.ok_or(ApiError::Overloaded)?
     };
@@ -363,6 +371,7 @@ impl Gates {
         Self {
             always: share((u32::MAX, limits.always)),
             unfinished: share(limits.unfinished),
+            arriving: share((u32::MAX, limits.arriving)),
             changes: share(limits.changes),
             changed: Rooms::new(answers::Limits {
                 total: limits.changed.0,

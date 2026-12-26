@@ -12,6 +12,7 @@ use std::{fmt::Write, net::SocketAddr, time::Duration};
 use common::{TestApp, TestUser};
 use oxidocket::{
     answers::{self, Rooms},
+    auth::password,
     connections::{self, Limits},
     search::guard,
 };
@@ -226,6 +227,75 @@ async fn a_request_that_is_not_here_yet_takes_no_place(pool: PgPool) {
     let mut first = sending.swap_remove(0);
     first.0.write_all(&rename.as_bytes()[1..]).await.unwrap();
     assert_eq!(first.status().await, 200);
+}
+
+/// What has arrived of a request takes memory, so one person has only so many
+/// of these.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_person_sends_only_so_many_requests_at_a_time(pool: PgPool) {
+    let limits = Limits {
+        arriving: 2,
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let (ada, bob) = (server.app.admin("ada").await, server.app.admin("bob").await);
+    let create = "POST /api/v1/projects";
+    let project = |key: &str| json!({ "key": key, "name": key });
+    let text = project("OXI").to_string();
+    let mut first = server.begin(Some(&ada), create, &text, 1).await;
+    let _second = server.begin(Some(&ada), create, &text, 1).await;
+    until("both are known", async || {
+        let more = server.status(Some(&ada), create, Some(&json!({}))).await;
+        more == 503
+    })
+    .await;
+    let other = project("BOB");
+    assert_eq!(server.status(Some(&bob), create, Some(&other)).await, 201);
+    first.0.write_all(&text.as_bytes()[1..]).await.unwrap();
+    assert_eq!(first.status().await, 201);
+    let next = project("ADA");
+    assert_eq!(server.status(Some(&ada), create, Some(&next)).await, 201);
+}
+
+/// Whoever waits for the hash of a password does not keep others from changing
+/// something.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn changes_that_wait_for_a_hash_have_no_slot(pool: PgPool) {
+    let limits = Limits {
+        changes: (1, 1),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let root = server.app.admin("root").await;
+    let ada = server.app.user("ada").await;
+    let eve = server.app.user("eve").await;
+    let eve = server.app.in_person(&eve).await;
+    // Someone who is signed on has the only turn, and the next ones wait.
+    let hash = async || {
+        let by = password::By::Person(uuid::Uuid::new_v4());
+        password::hash(by, "correct horse battery".into()).await
+    };
+    let busy = tokio::spawn(async move { futures_util::join!(hash(), hash(), hash(), hash()) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let reset = format!("POST /api/v1/users/{}/reset-password", ada.id);
+    let change = json!({ "current_password": "password123!", "new_password": "correct horse" });
+    let mut waiting = Vec::new();
+    for (by, what, body) in [
+        (&root, reset.as_str(), json!({})),
+        (&root, "POST /api/v1/users", json!({ "username": "bob" })),
+        (&eve, "POST /api/v1/me/password", change),
+    ] {
+        waiting.push(server.ask(Some(by), what, Some(&body)).await);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let project = json!({ "key": "OXI", "name": "Oxi" });
+    let created = server.status(Some(&ada), "POST /api/v1/projects", Some(&project));
+    assert_eq!(created.await, 201);
+    assert!(!busy.is_finished(), "nothing had to wait");
+    for (mut asked, status) in waiting.into_iter().zip([200, 201, 204]) {
+        assert_eq!(asked.status().await, status);
+    }
+    drop(busy.await);
 }
 
 /// Changes that wait for their turn in a project do not keep others from

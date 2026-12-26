@@ -39,6 +39,7 @@ use crate::{
         token_policy::{self, Lifetime},
     },
     bodies,
+    connections::Slot,
     crypto::SecretKey,
     error::{ApiError, ApiResult, MAX_MESSAGES, Problem},
     pi,
@@ -437,36 +438,24 @@ pub(crate) fn current_session_hash(user: &AuthUser, jar: &CookieJar) -> Option<V
         .flatten()
 }
 
-/// Change your password. Signs out every other session; with
-/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
-///
-/// Wrong current passwords are audited and limited per account, separately
-/// from anonymous login failures. `current_password` may be omitted only
-/// during a forced change, once, from the session that just signed on with
-/// the temporary password (within 5 minutes, and only while that password is
-/// still current). The change applies only if the verified password is
-/// still the current one.
-#[utoipa::path(
-    post, path = "/me/password", tag = "me", operation_id = "changePassword",
-    request_body = ChangePassword,
-    responses(
-        (status = 204, description = "Password changed; other sessions revoked"),
-        (status = 401, body = Problem),
-        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
-        (status = 409, body = Problem, description = "Account has no local password (SSO)"),
-        (status = 422, body = Problem),
-        (status = 429, body = Problem),
-    )
-)]
-#[allow(clippy::too_many_lines)]
-async fn change_password(
-    State(state): State<AppState>,
-    user: AuthUser,
-    client: ClientInfo,
-    jar: CookieJar,
-    Json(req): Json<ChangePassword>,
-) -> ApiResult<StatusCode> {
-    require_session(&user)?;
+/// A password change that was checked.
+struct NewPassword {
+    /// The hash of the password that was checked.
+    stored: String,
+    /// By the session, not by the password.
+    proven: bool,
+    new_hash: String,
+}
+
+/// Check a password change and hash the new password. It waits for its turn, so the
+/// request has no slot for changes meanwhile.
+async fn new_password(
+    state: &AppState,
+    user: &AuthUser,
+    client: &ClientInfo,
+    jar: &CookieJar,
+    req: ChangePassword,
+) -> ApiResult<NewPassword> {
     let stored: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user.id)
@@ -478,7 +467,7 @@ async fn change_password(
         ));
     };
     let proven =
-        req.current_password.is_none() && session_proves(&state.db, &user, &jar, &stored).await?;
+        req.current_password.is_none() && session_proves(&state.db, user, jar, &stored).await?;
     if req.current_password.is_none() && !proven {
         return Err(ApiError::invalid("current_password", "is required"));
     }
@@ -521,7 +510,7 @@ async fn change_password(
         audit::record(
             &state.db,
             audit_self(
-                &user,
+                user,
                 "user.password_change_failed",
                 client.sealed_into(
                     &state.config.secret_key,
@@ -535,6 +524,51 @@ async fn change_password(
     attempt.succeeded(&state.db).await?;
 
     let new_hash = password::hash(by, req.new_password).await?;
+    Ok(NewPassword {
+        stored,
+        proven,
+        new_hash,
+    })
+}
+
+/// Change your password. Signs out every other session; with
+/// `revoke_tokens` also revokes all API tokens. Browser sessions only.
+///
+/// Wrong current passwords are audited and limited per account, separately
+/// from anonymous login failures. `current_password` may be omitted only
+/// during a forced change, once, from the session that just signed on with
+/// the temporary password (within 5 minutes, and only while that password is
+/// still current). The change applies only if the verified password is
+/// still the current one.
+#[utoipa::path(
+    post, path = "/me/password", tag = "me", operation_id = "changePassword",
+    request_body = ChangePassword,
+    responses(
+        (status = 204, description = "Password changed; other sessions revoked"),
+        (status = 401, body = Problem),
+        (status = 403, body = Problem, description = "Not a browser session, or missing CSRF header"),
+        (status = 409, body = Problem, description = "Account has no local password (SSO)"),
+        (status = 422, body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn change_password(
+    State(state): State<AppState>,
+    user: AuthUser,
+    client: ClientInfo,
+    jar: CookieJar,
+    slot: Slot,
+    Json(req): Json<ChangePassword>,
+) -> ApiResult<StatusCode> {
+    require_session(&user)?;
+    let revoke_tokens = req.revoke_tokens;
+    let NewPassword {
+        stored,
+        proven,
+        new_hash,
+    } = slot
+        .after(new_password(&state, &user, &client, &jar, req))
+        .await?;
     let keep = current_session_hash(&user, &jar);
     let mut tx = state.db.begin().await?;
     swap_password(&mut tx, &user, &jar, &stored, new_hash, proven).await?;
@@ -546,7 +580,7 @@ async fn change_password(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let tokens_revoked = if req.revoke_tokens {
+    let tokens_revoked = if revoke_tokens {
         users::announce_revocation(&mut tx, &state.events, user.id, "token.revoked").await?;
         users::revoke_all_tokens(&mut tx, user.id).await?
     } else {
