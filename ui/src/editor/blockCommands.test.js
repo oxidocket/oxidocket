@@ -186,6 +186,14 @@ describe('columns', () => {
     rich.run('deleteColumns');
     expect(format.columns).toBe(3);
   });
+  it('leaves four columns alone: a fifth would be too narrow', async () => {
+    const four = `::::columns\n${['a', 'b', 'c', 'd'].map((t) => `:::column\n${t}\n:::`).join('\n')}\n::::`;
+    await mount(`${CARD}\n\n${four}`);
+    pick('layout_file');
+    expect(format.block.after).toBeFalsy();
+    rich.run('besideNext');
+    expect(text()).toBe(`${CARD}\n\n${four}`);
+  });
   it('starts two empty ones, and is gone with the last but one', async () => {
     await mount('');
     rich.run('columns');
