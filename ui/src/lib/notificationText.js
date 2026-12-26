@@ -22,10 +22,18 @@ export function fieldList(fields = []) {
   return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 }
 
+// Mentions are counted, not pages: one page can be among them twice.
+const times = (count) => (count === 1 ? 'once' : `${formatCount(count)} times`);
+
+/** The server counts so far and no further. */
+const COUNTED = 1000;
+/** "12 unread", "1,000 or more unread" */
+export const unreadText = (count) => `${formatCount(count)}${count >= COUNTED ? ' or more' : ''} unread`;
+
 function phrase(reason, n) {
   switch (reason) {
     case 'mentioned':
-      if (n.more_pages_count) return `mentioned you here and in ${formatCount(n.more_pages_count)} other ${n.more_pages_count === 1 ? 'page' : 'pages'}`;
+      if (n.more_pages_count) return n.page ? `mentioned you here and ${times(n.more_pages_count)} more` : `mentioned you ${times(n.more_pages_count)} in pages`;
       return n.comment_id ? 'mentioned you in a comment' : 'mentioned you';
     case 'assigned':
       return 'assigned it to you';
@@ -67,8 +75,8 @@ export function describeNotification(n) {
   const said = (r) => (r === 'updated' && resolved && !fields.length) || (r === 'commented' && first === 'mentioned' && n.comment_id);
   const others = rest.filter((r) => !said(r));
   if (others.length) parts.push(`also ${others.map((r) => phrase(r, { ...n, fields })).join(', ')}`);
-  // For a page these are more mentions, which the text counts by page.
-  if (n.events > 1 && !n.page) parts.push(eventCount(n));
+  // For pages these are more mentions, which the text counts.
+  if (n.events > 1 && !n.page && !n.more_pages_count) parts.push(eventCount(n));
   return { who, text, more: parts.join(' · ') };
 }
 
@@ -89,8 +97,8 @@ export function eventCount({ events, comments = 0 }) {
 /**
  * What a notification is about: an issue, a page or a personal space.
  * `mine`: your personal space, as you may have lost the one it is about (null), or undefined while we do not know.
- * @returns {{ id: string, title: string, key?: string, page?: any, home: string|null, href: string }}
- *   `home` where the thing itself is, `href` where this notification leads
+ * @returns {{ id: string, title: string, key?: string, page?: any, home: string|null, href: string|null }}
+ *   `home` where the thing itself is, `href` where this notification leads, if anywhere
  */
 export function subjectOf(n, mine) {
   if (n.space) {
@@ -98,6 +106,8 @@ export function subjectOf(n, mine) {
     return { id: n.space.id, title: mine === undefined || home ? 'Your personal space' : 'Your former personal space', home, href: home ?? '/u' };
   }
   if (n.page) return { id: n.page.id, title: stripBidi(n.page.title), page: n.page, home: n.page.path, href: n.page.path };
+  // Mentions in pages, none of which can be named any more.
+  if (!n.issue) return { id: n.id, title: 'Several pages', home: null, href: null };
   const home = `/issues/${encodeURIComponent(n.issue.key)}`;
   return { id: n.issue.id, key: n.issue.key, title: n.issue.summary, home, href: home + (n.comment_id ? `#comment-${n.comment_id}` : '') };
 }

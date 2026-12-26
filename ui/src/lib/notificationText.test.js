@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from 'vitest';
-import { describeNotification, eventCount, fieldList, groupBySubject, sortReasons, subjectOf } from './notificationText.js';
+import { describeNotification, eventCount, fieldList, groupBySubject, sortReasons, subjectOf, unreadText } from './notificationText.js';
 
 const ada = { display_name: 'Ada', username: 'ada' };
 
@@ -112,8 +112,17 @@ describe('mentions in pages', () => {
     expect(subjectOf(n)).toEqual({ id: 'g', title: 'Backups', page, home: page.path, href: page.path });
   });
   it('say how many other pages an entry stands for', () => {
-    expect(describeNotification({ ...n, more_pages_count: 1, events: 2 }).text).toBe('mentioned you here and in 1 other page');
-    expect(describeNotification({ ...n, more_pages_count: 1234, events: 1235 })).toMatchObject({ text: 'mentioned you here and in 1,234 other pages', more: '' });
+    expect(describeNotification({ ...n, more_pages_count: 1, events: 2 }).text).toBe('mentioned you here and once more');
+    expect(describeNotification({ ...n, more_pages_count: 1234, events: 1235 })).toMatchObject({ text: 'mentioned you here and 1,234 times more', more: '' });
+  });
+  it('make sense without a page that can be named, each on its own', () => {
+    const [a, b] = [{ ...n, page: null, more_pages_count: 1, events: 21 }, { ...n, id: 2, page: null, more_pages_count: 40, events: 60 }];
+    expect(describeNotification(a)).toEqual({ who: 'Ada', text: 'mentioned you once in pages', more: '' });
+    expect(describeNotification(b)).toEqual({ who: 'Ada', text: 'mentioned you 40 times in pages', more: '' });
+    expect(groupBySubject([a, b]).map((g) => [g.subject.title, g.items[0].href])).toEqual([['Several pages', null], ['Several pages', null]]);
+  });
+  it('are counted up to where the server counts', () => {
+    expect([1, 999, 1000].map(unreadText)).toEqual(['1 unread', '999 unread', '1,000 or more unread']);
   });
   it('stand beside those about issues', () => {
     const issue = { id: 3, issue: { id: 'i', key: 'OXI-1', summary: 'Fix it' }, page: null, space: null, comment_id: null, read_at: null };

@@ -17,17 +17,22 @@ export const notifications = $state({
   /** @type {string|null} */ next: null,
   loading: false,
   loaded: false,
+  /** What did not load: the list, or `older` entries. @type {null | 'list' | 'older'} */
+  failed: null,
   /** Bumped whenever the server says something changed (the inbox refetches). */
   rev: 0,
   /** Bumped when a new notification arrives live (the bell announces it). */
   arrived: 0,
 });
 
+/** The number the server gave, or the last one: it can be too busy to count. */
+const counted = (unread) => unread ?? notifications.unread;
+
 /** Fetch the unread count (bell badge). */
 export async function refreshUnread() {
   try {
     const { unread } = await api.get('/notifications/unread-count');
-    notifications.unread = unread ?? 0;
+    notifications.unread = counted(unread);
   } catch {
     /* the badge keeps its last value */
   }
@@ -46,11 +51,12 @@ export function followNotifications(userId) {
       return;
     }
     if (ev.kind === 'notification.created') {
-      notifications.unread = ev.data?.unread ?? notifications.unread + 1;
+      // Without a number: it may belong to an entry that is counted already.
+      notifications.unread = ev.data?.unread ?? Math.max(1, notifications.unread);
       notifications.rev++;
       notifications.arrived++;
     } else if (ev.kind === 'notifications.read') {
-      notifications.unread = ev.data?.unread ?? notifications.unread;
+      notifications.unread = counted(ev.data?.unread);
       notifications.rev++;
     }
   });
@@ -58,13 +64,17 @@ export function followNotifications(userId) {
 
 /** Load the first page (or `more` for the next one). */
 let seq = 0;
+/** Whether the list has only what is unread. */
+let ofUnread = false;
 onForget(() => {
-  Object.assign(notifications, { unread: 0, items: [], next: null, loading: false, loaded: false });
+  Object.assign(notifications, { unread: 0, items: [], next: null, loading: false, loaded: false, failed: null });
 });
 export async function loadInbox({ more = false, unreadOnly = false } = {}) {
   if (more && notifications.loading) return;
   const mine = ++seq; // the latest request wins (tab switches, live refreshes)
   notifications.loading = true;
+  // The other list stays until this one is there, or will not come.
+  const other = ofUnread !== unreadOnly;
   try {
     const q = new URLSearchParams({ limit: '50' });
     if (unreadOnly) q.set('unread', 'true');
@@ -74,8 +84,12 @@ export async function loadInbox({ more = false, unreadOnly = false } = {}) {
     notifications.items = more ? withMore(notifications.items, page.items) : page.items;
     notifications.next = page.next_cursor ?? null;
     notifications.loaded = true;
-  } catch (e) {
-    if (mine === seq) failToast(`Couldn't load notifications`, e);
+    notifications.failed = null;
+    ofUnread = unreadOnly;
+  } catch {
+    if (mine !== seq) return;
+    if (other) Object.assign(notifications, { items: [], next: null, loaded: false });
+    notifications.failed = more ? 'older' : 'list';
   } finally {
     if (mine === seq) notifications.loading = false;
   }
@@ -93,7 +107,7 @@ export async function markRead(ids) {
   notifications.unread = ids === null ? 0 : Math.max(0, unreadBefore - changed);
   try {
     const res = await api.post('/notifications/read', ids === null ? { all: true } : { ids });
-    notifications.unread = res.unread;
+    notifications.unread = counted(res.unread);
   } catch (e) {
     notifications.items = before;
     notifications.unread = unreadBefore;

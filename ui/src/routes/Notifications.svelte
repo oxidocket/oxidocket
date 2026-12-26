@@ -20,7 +20,7 @@
   import { registerCommands } from '../state/registry.svelte.js';
 
     $effect(() => {
-      page.title = notifications.unread ? `Notifications (${notifications.unread})` : 'Notifications';
+      page.title = notifications.unread ? `Notifications (${notifications.unread >= 1000 ? '1000+' : notifications.unread})` : 'Notifications';
     });
 
     const TABS = [
@@ -36,15 +36,15 @@
     // Load on open, when the tab changes, and when something new arrives.
     $effect(() => {
       notifications.rev;
-      const unreadOnly = tab === 'unread';
-      loadInbox({ unreadOnly });
+      load();
     });
+    const load = (more = false) => loadInbox({ more, unreadOnly: tab === 'unread' });
 
     const groups = $derived(groupBySubject(notifications.items, spaces.status === 'ready' ? mySpace() : undefined));
 
     function open(n) {
       if (!n.read_at) markRead([n.id]);
-      navigate(n.href);
+      if (n.href) navigate(n.href);
     }
     const plainClick = (e) => !(e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0);
 
@@ -80,6 +80,10 @@
   }
 </script>
 
+{#snippet retry(what, more = false)}
+  <p class="failed" role="alert">{what} <Button size="sm" loading={notifications.loading} onclick={() => load(more)}>Try again</Button></p>
+{/snippet}
+
 <div class="page">
   <header class="page-header">
     <div>
@@ -92,7 +96,10 @@
   <Tabs tabs={TABS} bind:value={tab} label="Notifications">
     {#snippet panel()}
       <p class="keys muted" aria-hidden="true"><Kbd keys="j" subtle /><Kbd keys="k" subtle /> move · <Kbd keys="enter" subtle /> open · <Kbd keys="r" subtle /> mark read</p>
-      {#if !notifications.loaded}
+      {#if notifications.failed === 'list' && notifications.loaded}{@render retry('The newest notifications didn’t load.')}{/if}
+      {#if notifications.failed && !notifications.loaded}
+        <EmptyState icon="alert" title="Notifications didn’t load">Nothing is lost: they are still there.{#snippet actions()}<Button icon="refresh" loading={notifications.loading} onclick={() => load()}>Try again</Button>{/snippet}</EmptyState>
+      {:else if !notifications.loaded}
         <div class="groups" aria-busy="true" aria-label="Loading notifications">
           {#each { length: 3 } as _, i (i)}
             <div class="group sk"><Skeleton width="30%" /><Skeleton lines={2} /></div>
@@ -124,10 +131,13 @@
                 {#each g.items as n (n.id)}
                   {@const d = describeNotification(n)}
                   <li>
-                    <a
+                    <!-- Without a page to open, it can still be marked read. -->
+                    <svelte:element
+                      this={n.href ? 'a' : 'button'}
                       class="entry"
                       class:unread={!n.read_at}
-                      href={n.href}
+                      href={n.href ?? undefined}
+                      type={n.href ? undefined : 'button'}
                       data-entry={n.id}
                       onclick={(e) => {
                         if (!plainClick(e)) return;
@@ -144,7 +154,7 @@
                       </span>
                       <time datetime={n.updated_at} {@attach tooltip(formatDateTime(n.updated_at))}>{relativeTime(n.updated_at)}</time>
                       <span class="visually-hidden">{n.read_at ? '' : ', unread'}</span>
-                    </a>
+                    </svelte:element>
                     {#if n.more_pages?.length}
                       <details class="others">
                         <summary>Other pages</summary>
@@ -153,7 +163,7 @@
                             <li><a href={p.path} onclick={(e) => plainClick(e) && markRead([n.id])}>{titleOf(p)}</a> <span class="place">{placeOf(p)}</span></li>
                           {/each}
                         </ul>
-                        {#if n.more_pages_count > n.more_pages.length}<p>and {formatCount(n.more_pages_count - n.more_pages.length)} more</p>{/if}
+                        {#if n.more_pages_count > n.more_pages.length}<p>and {formatCount(n.more_pages_count - n.more_pages.length)} more {n.more_pages_count - n.more_pages.length === 1 ? 'mention' : 'mentions'}</p>{/if}
                       </details>
                     {/if}
                   </li>
@@ -163,7 +173,9 @@
           {/each}
         </div>
         {#if notifications.next}
-          <div class="more-wrap"><Button variant="ghost" size="sm" loading={notifications.loading} onclick={() => loadInbox({ more: true, unreadOnly: tab === 'unread' })}>Show older</Button></div>
+          {#if notifications.failed === 'older'}{@render retry('Older notifications didn’t load.', true)}{:else}
+            <div class="more-wrap"><Button variant="ghost" size="sm" loading={notifications.loading} onclick={() => load(true)}>Show older</Button></div>
+          {/if}
         {/if}
       {/if}
     {/snippet}
@@ -287,6 +299,23 @@
     padding: var(--space-3) var(--space-4) var(--space-3) var(--space-3);
     color: var(--text-muted);
     text-decoration: none;
+  }
+  button.entry {
+    width: 100%;
+    border: 0;
+    background: none;
+    font: inherit;
+    text-align: start;
+  }
+  .failed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    margin: var(--space-3) 0;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
   .entry:hover {
     background: var(--surface-2);
