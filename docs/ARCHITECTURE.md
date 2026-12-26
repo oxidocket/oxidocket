@@ -650,23 +650,24 @@ place. On read, each reference is replaced by its address.
       `ui/vite-pdfjs.js` changes two places in it, and the build fails when
       one of them is gone.
     - Drawing (`pace.js`): 10,000,000 dashes, 500,000 of them in one line
-      (a dash on a curve counts as eight, and a wide one as more), and a limit for how often the edges
-      of one shape cross the page. What does not fit is left out. Only dashes
-      finer than a pixel of the screen are drawn as something else: a solid
-      line, lighter by what the gaps leave free.
+      (a dash on a curve counts as eight, and a wide one as more), and a limit
+      for how often the edges of one shape cross the page. What does not fit is
+      left out. Only dashes finer than a pixel of the screen are drawn as
+      something else: a solid line, lighter by what the gaps leave free.
     - Text (`pdfDocument.js`): 200,000 characters in 20,000 pieces, laid out in
       portions. What is beyond cannot be selected or found by the search.
   - Not everything can be counted cheaply. What a gradient, a pattern or a
     blend costs depends on the browser and its graphics processor. For these
     there is only the time limit, and waiting for the browser after some
     orders. A page of large meshes shows only a note after 30 seconds. One
-    such order that takes seconds can still stop the page for that long. Unpacking one very large image takes several hundred
-    megabytes.
+    such order that takes seconds can still stop the page for that long.
+    Unpacking one very large image takes several hundred megabytes.
   - Memory, measured in WebKit on a Mac: a page with 40 images of 16 megapixels
     takes 2 to 3 GB for a moment, and the worst file we know (40 images of 100
     megapixels, 500 KB in all) 4 GB. After 30 seconds it is 0.1 and 1.4 GB. We
     did not try that on a computer with 8 GB. WebKit does not say how much
-    memory there is, so there is no smaller limit for those.
+    memory there is. Chromium does, but a smaller limit would leave out large
+    scans that work today, so there is none.
   - The budgets read messages of PDF.js that are no public interface.
     `readerBudget.test.js` runs the real PDF.js and fails when they change.
     Each limit has a test that fails without it.
