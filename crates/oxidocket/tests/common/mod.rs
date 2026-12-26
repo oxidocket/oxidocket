@@ -457,15 +457,15 @@ impl RequestBuilder<'_> {
         self
     }
 
-    pub async fn send(self) -> TestResponse {
+    /// The answer as it comes, with its body not read yet.
+    pub async fn response(self) -> axum::response::Response {
         let req = self.builder.body(self.body).expect("request");
-        let res = self
-            .app
-            .router
-            .clone()
-            .oneshot(req)
-            .await
-            .expect("infallible");
+        let answered = self.app.router.clone().oneshot(req).await;
+        answered.expect("infallible")
+    }
+
+    pub async fn send(self) -> TestResponse {
+        let res = self.response().await;
         let status = res.status();
         let headers = res.headers().clone();
         let bytes = res

@@ -27,7 +27,7 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -61,7 +61,7 @@ pub struct Limits {
     /// as long.
     pub patience: Duration,
     /// How long a client may take no part of its answer. A slow one that reads
-    /// gets all of it, however long that takes.
+    /// gets all of it, unless there is no room for others after this time.
     pub sending: Duration,
 }
 
@@ -100,6 +100,7 @@ pub struct Room {
     /// The person's part and that of all, of the same size. `None`: nothing
     /// is counted.
     taken: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    all: Arc<Semaphore>,
     /// The most bytes of an answer.
     max: usize,
     sending: Duration,
@@ -129,6 +130,7 @@ impl Rooms {
     fn none(&self) -> Room {
         Room {
             taken: None,
+            all: self.all.clone(),
             max: usize::MAX,
             sending: self.limits.sending,
         }
@@ -215,7 +217,7 @@ impl Room {
 
     /// `bytes` as a body in parts, so that it is known how far it got.
     fn send(self, bytes: Bytes) -> Body {
-        let sending = self.sending;
+        let (sending, all) = (self.sending, self.all.clone());
         let sent = Arc::new(Mutex::new(Some(Sending {
             rest: bytes,
             last: Instant::now(),
@@ -229,9 +231,11 @@ impl Room {
             loop {
                 tokio::time::sleep_until(last + sending).await;
                 let Some(sent) = late.upgrade() else { return };
+                // Then a few slow ones would keep all others from reading.
+                let full = all.available_permits() < TOOL_ROOM as usize;
                 let mut sent = lock(&sent);
                 match sent.as_ref() {
-                    Some(s) if s.last > last => last = s.last,
+                    Some(s) if s.last > last && !full => last = s.last,
                     _ => {
                         sent.take();
                         return;
@@ -239,7 +243,8 @@ impl Room {
                 }
             }
         });
-        Body::from_stream(stream::unfold(Some(sent), |sent| async move {
+        // Fused, because compression asks once more after the end.
+        let parts = stream::unfold(Some(sent), |sent| async move {
             let sent = sent?;
             let part = match lock(&sent).as_mut() {
                 Some(s) if s.rest.is_empty() => return None,
@@ -252,7 +257,8 @@ impl Room {
             };
             let next = part.is_ok().then_some(sent);
             Some((part, next))
-        }))
+        });
+        Body::from_stream(parts.fuse())
     }
 }
 
@@ -341,14 +347,37 @@ mod tests {
         let text = "x".repeat(6 * PART);
         let room = rooms.take(Uuid::now_v7(), ROOM, LIMITS.patience).await;
         let mut body = room.unwrap().answer(&text).into_body();
-        let (began, mut length) = (Instant::now(), 0);
-        while let Some(part) = body.frame().await {
-            length += part.unwrap().into_data().unwrap().len();
-            tokio::time::sleep(LIMITS.sending / 3).await;
-        }
-        assert_eq!(length, text.len() + 2);
+        let began = Instant::now();
+        assert_eq!(read_slowly(&mut body).await, Some(text.len() + 2));
         assert!(began.elapsed() > LIMITS.sending * 2);
         assert_eq!(free(&rooms), all);
+        // It ends once and for all: compression asks again.
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_readers_do_not_keep_all_room() {
+        let rooms = Rooms::new(LIMITS);
+        let text = "x".repeat(20 * PART);
+        let room = rooms.take(Uuid::now_v7(), ROOM, LIMITS.patience).await;
+        let mut slow = room.unwrap().answer(&text).into_body();
+        let mut others = Vec::new();
+        while let Ok(room) = rooms.take(Uuid::now_v7(), ROOM, LIMITS.patience).await {
+            others.push(room);
+        }
+        let began = Instant::now();
+        assert_eq!(read_slowly(&mut slow).await, None);
+        assert!(began.elapsed() > LIMITS.sending / 2);
+    }
+
+    /// The bytes that came, or `None` if it was cut off.
+    async fn read_slowly(body: &mut Body) -> Option<usize> {
+        let mut length = 0;
+        while let Some(part) = body.frame().await {
+            length += part.ok()?.into_data().ok()?.len();
+            tokio::time::sleep(LIMITS.sending / 3).await;
+        }
+        Some(length)
     }
 
     #[tokio::test]

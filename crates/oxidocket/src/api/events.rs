@@ -450,8 +450,8 @@ async fn stream_events(
     // Before replying, so nothing published after `ready` is missed.
     sub.authorize().await?;
     let ready = sse_event("ready", &json!({ "topics": sub.topics }));
-    let stream =
-        stream::once(async move { Ok(ready) }).chain(stream::unfold(sub, Subscription::next));
+    let stream = stream::once(async move { Ok(ready) })
+        .chain(stream::unfold(sub, Subscription::next).fuse());
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(HEARTBEAT).text("heartbeat")))
 }
 

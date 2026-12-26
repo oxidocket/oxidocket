@@ -338,7 +338,8 @@ pub async fn limit(State(places): State<Places>, req: Request, next: Next) -> Re
             let chunk = place.next(&mut body).await?;
             Some((chunk, (body, place)))
         },
-    );
+    )
+    .fuse();
     let res = next
         .run(Request::from_parts(parts, Body::from_stream(counted)))
         .await;

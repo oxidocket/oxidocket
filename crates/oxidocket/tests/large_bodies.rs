@@ -464,3 +464,86 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
     }
     assert_eq!(tool("get_page", id).await["isError"], false);
 }
+
+/// Browsers and most clients take compressed answers. Long ones go through all
+/// layers then, whole, and give their room back, also if the client stops early.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn long_answers_arrive_compressed(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let ada = app.user("ada").await;
+    // Not to be compressed much, so that it comes in many parts.
+    let text = |bytes: usize| -> String {
+        let ids = std::iter::repeat_with(|| Uuid::new_v4().to_string());
+        ids.take(bytes / 36).collect()
+    };
+    let create = async |path: &str, body: Value| {
+        let res = app
+            .post(&format!("/api/v1{path}"))
+            .token(&ada)
+            .json(body)
+            .send()
+            .await;
+        res.assert_status(201);
+        res.json
+    };
+    create("/projects", json!({ "key": "OXI", "name": "Oxi" })).await;
+    let page = json!({ "title": "Page", "body": text(190_000) });
+    let page = create("/projects/OXI/pages", page).await;
+    let page = page["id"].as_str().unwrap().to_owned();
+    let new = json!({ "summary": "Issue", "description": text(90_000) });
+    create("/projects/OXI/issues", new).await;
+    for _ in 0..3 {
+        create("/issues/OXI-1/comments", json!({ "body": text(45_000) })).await;
+    }
+    let key = app.mcp_key(&ada, &["issues.read"]).await;
+    let ask = |path: &str, encoding: &str| {
+        let req = if path == "/mcp" {
+            let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "get_issue", "arguments": { "issue": "OXI-1" } } });
+            app.post("/mcp")
+                .token(&key)
+                .header("accept", "application/json, text/event-stream")
+                .json(call)
+        } else {
+            app.get(&format!("/api/v1{path}")).token(&ada)
+        };
+        req.header("accept-encoding", encoding)
+    };
+    for path in [
+        &format!("/pages/{page}"),
+        &format!("/pages/{page}/versions/1"),
+        "/issues/OXI-1",
+        "/issues/OXI-1/comments",
+        "/issues/OXI-1/activity",
+        "/projects/OXI/issues?include=description",
+        "/mcp",
+    ] {
+        let plain = ask(path, "identity").send().await;
+        plain.assert_status(200);
+        assert!(plain.bytes.len() > 80_000, "{path}: {}", plain.bytes.len());
+        let gzip = ask(path, "gzip").send().await;
+        gzip.assert_status(200);
+        assert_eq!(gzip.header("content-encoding"), Some("gzip"), "{path}");
+        let mut unpacked = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(&gzip.bytes[..]),
+            &mut unpacked,
+        )
+        .unwrap();
+        assert!(unpacked == plain.bytes, "{path}");
+        let br = ask(path, "gzip, br").send().await;
+        br.assert_status(200);
+        assert!(br.bytes.len() < plain.bytes.len(), "{path}");
+        assert!(br.bytes.len() > 1000, "{path}");
+    }
+
+    // Who stops in the middle leaves the room to others.
+    let res = ask(&format!("/pages/{page}"), "gzip").response().await;
+    let mut parts = res.into_body().into_data_stream();
+    assert!(!parts.next().await.unwrap().unwrap().is_empty());
+    drop(parts);
+    let mut rooms = Vec::new();
+    for _ in 0..8 {
+        rooms.push(app.state.answers.tool(Uuid::now_v7()).await.unwrap());
+    }
+}

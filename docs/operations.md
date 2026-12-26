@@ -334,7 +334,8 @@ rest. The long answers that a pod builds or sends at once take at most 48 MiB, a
 person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
 shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
 begins with a very long one. A slow client gets its whole answer, but one that takes nothing of
-it for a minute is disconnected.
+it for a minute is disconnected. So is one that reads for longer than a minute while there is no
+room for the answers of others.
 
 Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
 SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
