@@ -880,7 +880,7 @@ for hostile:
 | Where | How |
 |-------|-----|
 | Compose | `OXIDOCKET_CONVERTER_URL=http://converter:3000 podman compose -f deploy/compose.yaml --profile converter up -d` |
-| Chart | `converter.enabled=true`. `converter.replicas` is the number of documents converted at once. |
+| Chart | `converter.enabled=true`. `converter.replicas` pods convert up to as many documents at once; two may get to the same pod, and then one waits. |
 | Your own Gotenberg | `OXIDOCKET_CONVERTER_URL` (chart: `converter.url`). Take the environment of `converter` in `deploy/compose.yaml`, and isolate it. |
 
 The address comes only from the environment, so an administrator of the
