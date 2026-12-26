@@ -605,13 +605,26 @@ place. On read, each reference is replaced by its address.
   untrusted, also one that our converter made:
   - The CSP stays as it is: no WebAssembly, no eval, a worker from our own
     address. PDF.js has JavaScript versions of its decoders. `ui/vite-pdfjs.js`
-    copies them, its fonts and its character maps next to our own files.
+    copies them, its fonts, its character maps and all their licenses next to
+    our own files.
   - Scripts, forms and XFA are off. Do not use PDF.js's own viewer, which
     brings them back. Links go through `safeHref`, only to `http(s)` and
     `mailto`, and only when the reader clicks them.
-  - Each document has its own worker, which is ended if it takes longer than
-    30 seconds. At most 8 pages exist at a time and at most 1000 are shown.
-    Canvases, images, pieces of text and links have limits too.
+  - Each document has two workers of its own: one reads it, one draws it
+    (`pdfReader.worker.js`, `pdfPainter.worker.js`). A page can take minutes to
+    draw, however small the file is, so nothing is ever drawn in the page
+    itself. A browser that cannot draw in a worker shows the card.
+  - A page may take 30 seconds. Then it is shown as far as it is drawn, with a
+    note. The limit counts real time and is also checked for each message from
+    the workers, because a document can keep timers from running
+    (`patience.js`). A worker that does not answer after that is ended.
+  - The worker waits for the browser to finish drawing before it goes on
+    (`pace.js`). Without that, WebKit freezes the page for 15 seconds.
+  - At most two pages are drawn at once in all documents, and one on a phone.
+    At most four documents are open, two on a phone; those out of view make
+    room (`openDocuments.js`). At most 8 pages of a document exist at a time
+    and at most 1000 are shown. Canvases, images, pieces of text and links
+    have limits too. Each limit has a test that fails without it.
   - The file is loaded in parts (`Range`), through `lib/api.js`.
   - A new version of PDF.js needs a look at its changes, and the PDFs with JPEG
     2000, PostScript functions and fonts that are not embedded in a real
