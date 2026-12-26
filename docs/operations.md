@@ -812,7 +812,9 @@ deletes nothing.
   removed from a description is gone from its history after 30 days. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
 - **Unused files**, which no text refers to now, can be read only by the person
-  who uploaded them. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
+  who uploaded them. People find and delete their own in their settings, under
+  Files; project administrators see everyone's, and the space in use, in the
+  project settings. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
   size, uploader and date of your own, and for project administrators of
   everyone's. Delete one with
   `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by

@@ -95,8 +95,10 @@
     {#if hold}
       <div class="hold" role="alert">
         <p>{busy.length ? `Not saved yet: waiting for ${files(busy.length)}.` : `Not saved yet: ${files(missing.length)} could not be uploaded.`}</p>
-        <Button size="sm" onclick={onskip}>{saveLabel} without {missing.length === 1 ? 'it' : 'them'}</Button>
-        <Button size="sm" variant="ghost" onclick={onstay}>Keep editing</Button>
+        <div class="do">
+          <Button size="sm" onclick={onskip}>{saveLabel} without {missing.length === 1 ? 'it' : 'them'}</Button>
+          <Button size="sm" variant="ghost" onclick={onstay}>Keep editing</Button>
+        </div>
       </div>
     {:else if isNew}
       <p class="note"><Icon name="lock" size={14} /> Only you can open new files until the text is saved.</p>
