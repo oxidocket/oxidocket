@@ -33,8 +33,14 @@ export const issueUi = $state({
   lastProject: readLast(),
 });
 
-// The last project stays: a key that is only used by those who see it.
-onForget(() => Object.assign(issueUi, { create: null, contextProject: '' }));
+onForget(() => {
+  Object.assign(issueUi, { create: null, contextProject: '', lastProject: '' });
+  try {
+    localStorage.removeItem(LAST_KEY);
+  } catch {
+    /* nothing kept */
+  }
+});
 
 /**
  * Why creating an issue (in project `key`, or anywhere) isn't possible, or

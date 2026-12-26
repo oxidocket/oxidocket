@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// @vitest-environment jsdom
 // Palette commands that depend on who you are and where you are.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { baseCommands, paletteCommands } from './commands.js';
 import { adminCommands } from './adminCommands.js';
 import { session } from './session.svelte.js';
 import { projects } from './projects.svelte.js';
-import { issueUi, createIssueRefusal } from './issueUi.svelte.js';
+import { issueUi, createIssueRefusal, rememberProject } from './issueUi.svelte.js';
+import { lastBoardAnywhere, rememberBoard } from '../boards/links.js';
+import { forgetPerson } from '../lib/forget.js';
+import { navigate } from './nav.svelte.js';
 import { searchCommands } from '../lib/palette.js';
 import { registerCommands } from './registry.svelte.js';
 import { adoptSpace, resetSpaces } from './spaces.svelte.js';
@@ -156,5 +160,36 @@ describe('personal spaces in the palette', () => {
   it('include those shared with you', () => {
     adoptSpace(space('s2', 'grace', 'u2'));
     expect(ids(paletteCommands())).toContain('space-s2');
+  });
+});
+
+describe('going where you were last', () => {
+  const press = (keys) => baseCommands().find((c) => c.keys === keys).run();
+  beforeEach(() => {
+    projects.items = [project('ONE', 'One', 'member')];
+    rememberBoard('ONE', 'b1');
+    rememberProject('ONE');
+  });
+
+  it('opens the last board, or the pages of the last project', () => {
+    press('g b');
+    expect(location.pathname).toBe('/projects/ONE/boards/b1');
+    press('g d');
+    expect(location.pathname).toBe('/projects/ONE/pages');
+  });
+
+  it('never leads into a project you cannot see', () => {
+    projects.items = [project('TWO', 'Two', 'member')];
+    for (const keys of ['g b', 'g d']) {
+      press(keys);
+      expect(location.pathname, keys).toBe('/projects');
+      navigate('/');
+    }
+  });
+
+  it('is forgotten when you sign out', () => {
+    forgetPerson();
+    expect([lastBoardAnywhere(), issueUi.lastProject]).toEqual([null, '']);
+    expect(Object.keys(localStorage).filter((k) => /last/i.test(k))).toEqual([]);
   });
 });
