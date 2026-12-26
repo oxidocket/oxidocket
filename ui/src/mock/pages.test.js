@@ -118,9 +118,10 @@ describe('the pages of the mock API', () => {
     expect((await ok('GET', '/issues/PAY-7/pages')).items.map((p) => p.id)).toEqual([source.id]);
     expect((await ok('GET', '/issues/PAY-77/pages')).items).toEqual([]);
     expect((await ok('GET', `/references?issues=PAY-7&pages=${target.short_id},zzzzzzzz`)).pages.map((p) => p.id)).toEqual([target.id]);
-    expect((await ok('GET', '/search?q=turbine')).pages).toMatchObject([{ matched: 'title', snippet: null, page: { id: target.id } }]);
-    expect((await ok('GET', '/search?q=manual%20oil')).pages[0]).toMatchObject({ matched: 'body', snippet: expect.stringContaining('about oil') });
-    expect((await ok('GET', '/search?q=turbine&kinds=issues')).pages).toEqual([]);
+    expect((await ok('GET', '/search?kinds=pages&q=turbine')).pages).toMatchObject([{ matched: 'title', snippet: null, page: { id: target.id } }]);
+    expect((await ok('GET', '/search?kinds=pages&q=manual%20oil')).pages[0]).toMatchObject({ matched: 'body', snippet: expect.stringContaining('about oil') });
+    expect((await ok('GET', '/search?kinds=pages&q=anual%20oil')).pages).toEqual([]);
+    expect((await ok('GET', '/search?q=turbine')).pages).toEqual([]);
     for (const page of [source, target]) await ok('POST', '/search/recent', { page: page.short_id });
     expect(await ok('GET', '/search/recent')).toMatchObject({ items: [], pages: [{ id: target.id }, { id: source.id }], order: [target.id, source.id] });
     expect((await call('POST', '/search/recent', {})).status).toBe(422);

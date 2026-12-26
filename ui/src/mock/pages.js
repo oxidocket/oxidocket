@@ -128,14 +128,15 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
   const mentions = (page, link) => page.body.split(/[^\w/-]+/).some((word) => word === link);
   const onePage = (items) => ({ items, next_cursor: null });
 
-  /** The pages with every word of `q` in the title or the text, titles first. */
+  /** The pages with every word of `q`: in the title, or beginning a word of the title or the text. */
   function find(db, q) {
     if (q.length < 3) return [];
     const words = q.toLowerCase().split(/\s+/);
-    const has = (text) => words.every((w) => text.toLowerCase().includes(w));
+    const inside = (text) => words.every((w) => text.toLowerCase().includes(w));
+    const begins = (text) => words.every((w) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ')}`.includes(` ${w.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}`));
     const hit = (p, matched, score) => ({ page: card(db, p), matched, snippet: matched === 'body' ? excerpt(p.body, words[0]) : null, score });
     return readable(db)
-      .map((p) => (p.short_id === q ? hit(p, 'id', 100) : has(p.title) ? hit(p, 'title', 4) : has(`${p.title} ${p.body}`) ? hit(p, 'body', 0.5) : null))
+      .map((p) => (p.short_id === q ? hit(p, 'id', 100) : inside(p.title) ? hit(p, 'title', 4) : begins(`${p.title} ${p.body}`) ? hit(p, 'body', 0.5) : null))
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
   }
@@ -239,9 +240,9 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       const ids = (query.pages ?? '').split(',');
       return { issues: [], pages: readable(db).filter((p) => ids.includes(p.short_id)).map((p) => card(db, p)) };
     }, { tag: 'search', query: ['issues', 'pages'] }),
-    route('GET', '/search', 'quickSearch', 'Quick search: issues, projects and pages.', ({ db, query }) => {
+    route('GET', '/search', 'quickSearch', 'Quick search: issues, projects and, if asked for, pages.', ({ db, query }) => {
       const q = (query.q ?? '').trim();
-      const kinds = (query.kinds ?? 'issues,projects,pages').split(',');
+      const kinds = (query.kinds ?? 'issues,projects').split(',');
       const pages = kinds.includes('pages') ? find(db, q).slice(0, Number(query.limit) || 10) : [];
       return { query: q, issues: [], projects: [], pages, pages_incomplete: false };
     }, { tag: 'search', query: ['q', 'limit', 'kinds'] }),

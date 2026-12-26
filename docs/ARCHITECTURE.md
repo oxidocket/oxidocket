@@ -253,9 +253,10 @@ and related functions in their transaction. That call only enqueues a
 the new assignee and watchers. It never notifies the actor, and it notifies
 only people who can see the project. It pushes `notification.created` on
 `user:<id>`. Events by the same actor on one issue are merged into one unread
-entry. A page only tells people who are newly mentioned in it, within limits that
-keep it from being used to flood someone (the module docs have them); an import
-or a restored version tells nobody. `@mentions` stay plain Markdown text. The server and UI parsers share
+entry. A page only tells people who are newly mentioned in it; an import or a
+restored version tells nobody. Many unread mentions in pages by one author
+become one entry, and none is dropped (the module docs have the rules).
+`@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
 **Pages** (`crate::pages`; the module docs have the details)
@@ -293,9 +294,15 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - To show a page outside its own screen, use `pages::cards::of`.
 
 **Finding pages** (`crate::search::pages`)
-- Quick search covers the titles of all pages the caller can see, and the texts
-  of the last changed ones up to 16 MiB. There is no trigram index on pages:
-  the module docs say why.
+- Quick search (`kinds=pages`) covers the title and text of every page the
+  caller can see. It finds the beginnings of words, not parts of them, and any
+  part of a sentence in Chinese, Japanese and other scripts without spaces.
+- The words are in `page_words`, written by `pages::store::save_text` and
+  nowhere else; they hold nothing of an email address. There is no index on
+  them: its lists would hold hidden pages.
+- Ids and titles are found by a statement of their own. If the one for the texts
+  takes too long, the answer has those hits and `pages_incomplete`. Never limit
+  a search in another way without saying so in the answer.
 - `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
