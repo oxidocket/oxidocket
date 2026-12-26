@@ -203,18 +203,18 @@
 .markdown .ref-bare.is-done {
   color: var(--text-muted);
 }
-/* In the editor, what is not in the text itself. */
+/* In the editor, what is not in the text itself. It begins with a space, which goes away where a line breaks. */
 .markdown .ref-now {
-  margin-left: 0.3em;
+  white-space: normal;
   user-select: none;
 }
 .markdown .ref-now .ref-title {
   text-decoration: none;
 }
-.markdown .ref-renamed {
+.markdown .ref-leads {
   color: var(--text-muted);
 }
-.markdown .ref-renamed::before {
+.markdown .ref-leads::before {
   content: '→ ' / '';
 }
 .markdown-empty {

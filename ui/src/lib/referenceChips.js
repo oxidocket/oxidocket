@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
-// Links to pages and issue keys in a rendered text, shown with the title and
-// status they have now. This works on the document the sanitized Markdown
-// became, with DOM calls only: a title is never read as HTML. What is not
-// resolved stays, or becomes again, exactly what was written.
+// Links to pages and issue keys in a rendered text, with the title and status
+// they have now. The words of the author always stand: others can change a
+// title, never a sentence. So a title is in the tooltip of a link, beside an
+// issue key, and in the text only where a bare address would be. This works on
+// the document the sanitized Markdown became, with DOM calls only: a title is
+// never read as HTML. What is not resolved stays, or becomes again, exactly
+// what was written, and `asWritten` gives that for a copy.
 import { icons } from '../components/icons.js';
-import { findIssueKeys, pageInHref } from './references.js';
+import { findIssueKeys, isAddressOf, pageInHref } from './references.js';
 import { stripBidi } from './text.js';
 
 /** Longer titles are cut; the whole one is in the tooltip. */
 const MOST = 80;
-/** Where the words must stay as they are: headings are linked by them, and columns sorted. */
+/** Where also a key or an address keeps its text: headings are linked by it, and columns sorted. */
 const KEEPS_WORDS = 'h1, h2, h3, h4, h5, h6, th, td';
 
 export const el = (tag, className, ...inside) => {
@@ -46,6 +49,7 @@ function issueChip(written, issue, bare) {
   a.href = `/issues/${encodeURIComponent(issue.key)}`;
   a.title = issueInWords(issue);
   a.dataset.issue = issue.key;
+  a.dataset.written = written;
   if (bare) {
     a.classList.add('ref-bare');
     a.append(written);
@@ -88,6 +92,9 @@ class Prose {
   }
 }
 
+/** What a tooltip says about a page. */
+export const pageInWords = (card, place) => `${stripBidi(card.title)} (${place(card)})`;
+
 /** A link to a page. */
 class PageLink {
   #a;
@@ -96,6 +103,10 @@ class PageLink {
   constructor(a, id) {
     this.#a = a;
     this.id = id;
+    const words = a.textContent;
+    /** The address, if that is all there is to read. */
+    this.address = isAddressOf(words, id) && !a.closest(KEEPS_WORDS) && !a.querySelector('img, code') ? words : null;
+    this.icon = !a.querySelector('img, code') && !a.closest('h1, h2, h3, h4, h5, h6');
     this.#before = { inside: [...a.childNodes], attrs: ['title', 'target', 'rel'].map((name) => [name, a.getAttribute(name)]) };
   }
   show({ page, place }) {
@@ -109,12 +120,17 @@ class PageLink {
       a.classList.toggle('ref-page', !!card);
       if (!card) {
         if (!a.classList.length) a.removeAttribute('class');
+        for (const name of ['page', 'written', 'title']) delete a.dataset[name];
         for (const [name, value] of this.#before.attrs) value === null ? a.removeAttribute(name) : a.setAttribute(name, value);
         return a.replaceChildren(...this.#before.inside);
       }
-      const title = stripBidi(card.title);
-      a.replaceChildren(pageIcon(), el('span', 'ref-title', refTitle(title)));
-      a.title = `${title} (${place(card)})`;
+      a.dataset.page = this.id;
+      if (this.address) a.dataset.written = this.address;
+      const inside = this.address ? [refTitle(stripBidi(card.title))] : this.#before.inside;
+      a.replaceChildren(...(this.icon ? [pageIcon()] : []), el('span', 'ref-title', ...inside));
+      const [[, title]] = this.#before.attrs;
+      if (title) a.dataset.title = title;
+      a.title = [title, pageInWords(card, place)].filter(Boolean).join('\n');
       // It is a place in this app.
       a.removeAttribute('target');
       a.removeAttribute('rel');
@@ -122,8 +138,31 @@ class PageLink {
   }
 }
 
-/** Whether a link says what is behind it and no more: not a section of it, nor a picture or code, nor part of a heading. */
-const isPlainLink = (a) => !a.hash && !a.querySelector('img, code') && !a.closest('h1, h2, h3, h4, h5, h6');
+/**
+ * Turn the chips in a copy of a rendered text back into what was written: keys,
+ * and links with their own words, address and tooltip. The copy can come from
+ * the clipboard, so a chip counts only as what it can be.
+ * @template {ParentNode} T @param {T} copy @returns {T}
+ */
+export function asWritten(copy) {
+  for (const a of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('a[data-issue]'))) {
+    const written = a.dataset.written ?? a.dataset.issue;
+    const [key] = findIssueKeys(written);
+    if (key?.end === written.length && !key.start) a.replaceWith(written);
+  }
+  for (const a of /** @type {NodeListOf<HTMLElement>} */ (copy.querySelectorAll('a[data-page]'))) {
+    const { page, written, title } = a.dataset;
+    if (written && isAddressOf(written, page) && pageInHref(a.getAttribute('href')) === page) a.textContent = written;
+    else {
+      a.querySelector('.ref-icon')?.remove();
+      const words = a.querySelector('.ref-title');
+      words?.replaceWith(...words.childNodes);
+    }
+    for (const name of ['class', 'title', 'data-page', 'data-written', 'data-title']) a.removeAttribute(name);
+    if (title) a.title = title;
+  }
+  return copy;
+}
 
 /**
  * What in `root` can become a chip.
@@ -140,7 +179,7 @@ export function chipsIn(root) {
     const id = pageInHref(a.getAttribute('href'));
     if (!id) continue;
     pages.add(id);
-    if (isPlainLink(a)) spots.push(new PageLink(a, id));
+    spots.push(new PageLink(a, id));
   }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {

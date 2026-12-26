@@ -28,14 +28,7 @@ export const showReferences = (html) => (/** @type {HTMLElement} */ root) => {
   const patience = setTimeout(show, PATIENCE);
   $effect(() => {
     const change = chips.show({ issue: issueRef, page: pageRef, place: placeOf });
-    if (change)
-      untrack(() =>
-        keepPlace(root, () => {
-          change();
-          // Who read the words before reads them again (tables/TableReader.svelte).
-          root.dispatchEvent(new CustomEvent('reworded'));
-        }),
-      );
+    if (change) untrack(() => keepPlace(root, change));
     if (refsKnown(chips)) show();
   });
 

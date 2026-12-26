@@ -49,7 +49,7 @@ const settle = async (ms = 80) => {
   await new Promise((done) => setTimeout(done, ms));
   flushSync();
 };
-const now = (root) => [...root.querySelectorAll('.ref-now')].map((n) => n.textContent);
+const now = (root) => [...root.querySelectorAll('.ref-now')].map((n) => n.textContent.trim());
 
 describe('the Markdown never knows of the chips', () => {
   it.each(vectors.cases.map((c) => [c.name, c.markdown]))('%s', async (_, markdown) => {
@@ -61,15 +61,15 @@ describe('the Markdown never knows of the chips', () => {
   it('nor when something is typed beside them', async () => {
     const { rich, root } = await mount('See OXI-4 and [the guide](/p/k7m2qx9a)');
     await settle();
-    expect(now(root)).toHaveLength(2);
+    expect(now(root)).toHaveLength(1);
     rich.focus('end');
     rich.insertText(' today');
     expect(rich.getMarkdown()).toBe('See OXI-4 and [the guide](/p/k7m2qx9a) today');
   });
 });
 
-it('says nothing beside a link to a part of a page, or beside the words you are writing', async () => {
-  const { rich, root } = await mount('[that part](/p/k7m2qx9a#setup), [the guide](/p/k7m2qx9b)');
+it('says nothing beside an address to a part of a page, or beside one you are writing', async () => {
+  const { rich, root } = await mount(`${location.origin}/p/k7m2qx9a#setup, <${location.origin}/p/k7m2qx9b>`);
   await settle();
   expect(now(root)).toEqual(['Install guide']);
   const { view } = rich;
@@ -78,11 +78,25 @@ it('says nothing beside a link to a part of a page, or beside the words you are 
   await settle();
   expect(now(root)).toEqual([]);
 });
-it('shows title and status after a key, and the title a page has now after a link that says something else', async () => {
+it('shows the title of a page beside its bare address, in brackets or not, but not in headings and cells', async () => {
+  const at = `${location.origin}/p/k7m2qx9a`;
+  const { rich, root } = await mount(`See ${at}, <${at}>\n\n## ${at}\n\n| a |\n|---|\n| ${at} |`);
+  await settle();
+  expect(now(root)).toEqual(['Install guide', 'Install guide']);
+  expect(root.querySelector('td').textContent).toBe(at);
+  expect(rich.getMarkdown()).toContain(`See ${at}, <${at}>`);
+});
+it('sees no issue in an address, as readers', async () => {
+  const { root } = await mount('https://x.example/OXI-4');
+  await settle();
+  expect(root.querySelector('.ref')).toBeNull();
+});
+it('shows title and status after a key, and beside a link only its own words', async () => {
   const { root } = await mount('OXI-4, [the guide](/p/k7m2qx9a), [Install guide](/p/k7m2qx9b)\n\n## OXI-5\n\n`OXI-6` [OXI-7](https://x.io)\n\n```\nOXI-8\n```\n\n| a |\n|---|\n| OXI-5 |');
   await settle();
   expect(api.get.mock.calls.map(([p]) => decodeURIComponent(p))).toEqual(['/references?issues=OXI-4,OXI-5&pages=k7m2qx9a,k7m2qx9b']);
-  expect(now(root)).toEqual(['Rotate the keys Done', 'Install guide']);
+  expect(now(root)).toEqual(['Rotate the keys Done']);
+  expect(root.querySelector('.ref-page').title).toBe('Install guide (Operations)');
   expect(root.querySelectorAll('.ref-icon')).toHaveLength(2);
   expect(root.querySelector('td').textContent).toBe('OXI-5');
   expect(root.querySelector('h2 .ref-issue').title).toBe('OXI-5 Rotate the keys (Done)');

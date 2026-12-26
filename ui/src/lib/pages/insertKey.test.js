@@ -50,6 +50,9 @@ describe('the key goes after the words you selected', () => {
     ['a **bold word** b', 'bold word', 0, 'a **bold word** OXI-9 b'],
     ['see [the docs](https://x.io/a_b) now', 'the docs', 0, 'see [the docs](https://x.io/a_b) OXI-9 now'],
     ['see [the docs](https://x.io/a) now', 'see the docs now', 0, 'see [the docs](https://x.io/a) now OXI-9'],
+    ['needs [approval by the board](/p/k7m2qx9a) first', 'approval by', 0, 'needs [approval by the board](/p/k7m2qx9a) OXI-9 first'],
+    ['needs [approval by **the** board](/p/k7m2qx9a) first', 'needs approval by the', 0, 'needs [approval by **the** board](/p/k7m2qx9a) OXI-9 first'],
+    ['run `make all now` first', 'make all', 0, 'run `make all now` OXI-9 first'],
     ['run `make all` first', 'make all', 0, 'run `make all` OXI-9 first'],
     ['one two\n\none two\n\none two', 'one two', 1, 'one two\n\none two OXI-9\n\none two'],
     ['- one\n- two\n', 'one', 0, '- one OXI-9\n- two\n'],
@@ -96,6 +99,15 @@ describe('what is quoted', () => {
     expect(again.textContent.trim()).toBe(render(body).textContent.trim());
     expect(again.querySelector('ol, ul, h1, em, b, code, a')).toBeNull();
     expect(markdownOf(all(body))).not.toMatch(/(^|[^\\])@/);
+  });
+  it('is the key and the address, not what a chip shows for them', () => {
+    const root = render('Fix OXI-4, see /p/k7m2qx9a');
+    root.querySelector('p').innerHTML = `Fix <a class="ref" data-issue="OXI-4">OXI-4 <span>Rotate</span> <span>Done</span></a>, see <a class="ref" href="/p/k7m2qx9a" data-page="k7m2qx9a" data-written="${location.origin}/p/k7m2qx9a"><svg></svg><span class="ref-title">Guide</span></a>`;
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    const lines = linesOf(range.cloneContents());
+    expect(markdownOf(lines)).toBe(`Fix OXI-4, see ${location.origin}/p/k7m2qx9a`);
+    expect(summaryOf(lines)).toBe(`Fix OXI-4, see ${location.origin}/p/k7m2qx9a`);
   });
   it('is short in the summary', () => {
     expect(summaryOf(all('First   line\n\nSecond'))).toBe('First line');

@@ -44,6 +44,11 @@ export function* bareLinks(text) {
   yield* emails(text, at, text.length);
 }
 
+/** The same as readers see them: without the punctuation after them. @returns {Generator<{ start: number, end: number }>} */
+export function* linkedAddresses(text) {
+  for (const { start, end } of bareLinks(text)) yield { start, end: trimBack(text, end, '.,:;!?\'")]*_~') };
+}
+
 /** Whether all of `text` is one address. */
 export function isBareLink(text) {
   const { value } = bareLinks(text).next();

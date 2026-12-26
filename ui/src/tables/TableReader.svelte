@@ -122,12 +122,6 @@
   });
 
   $effect(() => {
-    const reread = () => tables.forEach((table) => table.reread());
-    box.addEventListener('reworded', reread);
-    return () => box.removeEventListener('reworded', reread);
-  });
-
-  $effect(() => {
     const button = openTable?.control(open.column, 'filter');
     button?.setAttribute('aria-expanded', 'true');
     return () => button?.setAttribute('aria-expanded', 'false');

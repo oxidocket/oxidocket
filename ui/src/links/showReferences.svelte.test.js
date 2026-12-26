@@ -55,48 +55,56 @@ describe('a text shows what it refers to', () => {
     expect(a.className).toContain('is-doing');
     expect(a.title).toBe('OXI-4 Rotate the keys (In progress)');
   });
-  it.each(['/p/k7m2qx9a', `${location.origin}/p/k7m2qx9a`])('a link to a page: with its title now, and where it is (%s)', async (href) => {
-    await show(`See [the old name](${href}).`);
+  it.each(['/p/k7m2qx9a', `${location.origin}/p/k7m2qx9a`])('a link to a page: in the words of its author, with title and place in the tooltip (%s)', async (href) => {
+    await show(`Needs [approval by **the board**](${href}).`);
     const a = box().querySelector('a.ref-page');
-    expect(box().textContent.trim()).toBe('See Install guide.');
+    expect(box().textContent.trim()).toBe('Needs approval by the board.');
+    expect(a.querySelector('strong').textContent).toBe('the board');
     expect(a.getAttribute('href')).toBe(href);
     expect(a.title).toBe('Install guide (Operations / Runbooks)');
     expect(a.hasAttribute('target')).toBe(false);
   });
-  it('a table is sorted by the titles that it shows, also when they change', async () => {
-    pages.a2345678 = { ...card('Alpha'), id: 'p2', short_id: 'a2345678' };
-    await show('| Page | x |\n|---|---|\n| [a](/p/k7m2qx9a) | 1 |\n| [z](/p/a2345678) | 2 |\n| Beta | 3 |');
-    await vi.waitFor(() => expect(document.querySelector('.md-sort')).not.toBeNull());
-    const names = () => (flushSync(), [...box().querySelectorAll('tbody tr')].map((r) => r.cells[0].textContent.trim()));
-    document.querySelector('.md-sort').click();
-    expect(names()).toEqual(['Alpha', 'Beta', 'Install guide']);
-    pages.a2345678.title = 'Zulu';
-    refsHeard({ kind: 'page.updated', data: { id: 'p2' }, page_id: 'p2', id: 'p2' });
+  it('nobody changes a sentence by renaming a page', async () => {
+    await show('Payments over 10,000 need [approval by the board](/p/k7m2qx9a "Ask early").');
+    pages.k7m2qx9a = card('no approval at all');
     refsHeard({ kind: 'resync' });
-    await vi.waitFor(() => expect(names()).toEqual(['Beta', 'Install guide', 'Zulu']));
+    await settle(480);
+    expect(box().textContent.trim()).toBe('Payments over 10,000 need approval by the board.');
+    expect(box().querySelector('a').title).toBe('Ask early\nno approval at all (Operations / Runbooks)');
   });
-  it('a table sorts titles as words, though the links were written as numbers', async () => {
-    pages.a2345678 = { ...card('Alpha 3'), id: 'p2', short_id: 'a2345678' };
-    const answer = Promise.withResolvers();
-    api.get.mockReturnValueOnce(answer.promise);
-    await show('| Page | x |\n|---|---|\n| [1](/p/k7m2qx9a) | 1 |\n| [2](/p/a2345678) | 2 |\n| [3](/p/b2345678) | 3 |');
+  it.each([
+    ['an address', `${location.origin}/p/k7m2qx9a`],
+    ['one in brackets', `<${location.origin}/p/k7m2qx9a>`],
+    ['one that is its own text', '[/p/k7m2qx9a](/p/k7m2qx9a)'],
+  ])('%s without words: with the title it has now', async (_, link) => {
+    await show(`See ${link} now`);
+    expect(box().textContent.trim()).toBe('See Install guide now');
+    pages.k7m2qx9a = card('Setup');
+    refsHeard({ kind: 'resync' });
+    await settle(480);
+    expect(box().textContent.trim()).toBe('See Setup now');
+  });
+  it('an address that says it leads to another page keeps its words', async () => {
+    await show(`[${location.origin}/p/a2345678](/p/k7m2qx9a)`);
+    expect(box().textContent.trim()).toBe(`${location.origin}/p/a2345678`);
+  });
+  it('a table is sorted by the words in it, whatever the pages are called', async () => {
+    await show(`| Page | x |\n|---|---|\n| [b](/p/k7m2qx9a) | 1 |\n| [a](/p/k7m2qx9a) | 2 |\n| ${location.origin}/p/k7m2qx9a | 3 |`);
     await vi.waitFor(() => expect(document.querySelector('.md-sort')).not.toBeNull());
-    const status = () => (flushSync(), document.querySelector('[role=status]').textContent);
     document.querySelector('.md-sort').click();
-    expect(status()).toContain('smallest first');
-    answer.resolve({ issues: [], pages: [pages.k7m2qx9a, pages.a2345678, { ...card('Beta'), id: 'p3', short_id: 'b2345678' }] });
-    await settle();
-    expect([...box().querySelectorAll('tbody tr')].map((r) => r.cells[0].textContent.trim())).toEqual(['Alpha 3', 'Beta', 'Install guide']);
+    expect((flushSync(), [...box().querySelectorAll('tbody tr')].map((r) => r.cells[0].textContent.trim()))).toEqual(['a', 'b', `${location.origin}/p/k7m2qx9a`]);
+    expect(box().querySelector('td a').title).toBe('Install guide (Operations / Runbooks)');
   });
   it('leaves everything else as it was written', async () => {
     const before = await show(['`OXI-4` OXI-5 [gone](/p/zzzzzzz2) [OXI-4](https://x.example) https://x.example/OXI-4', '', '```', 'OXI-4', '```'].join('\n'));
     expect(box().innerHTML).toBe(before);
   });
   it('keeps your words where they say more than the page', async () => {
-    await show('[this part](/p/k7m2qx9a#setup) [`cmd`](/p/k7m2qx9a) ![x](/p/k7m2qx9a)');
+    await show('[this part](/p/k7m2qx9a#setup) [`cmd`](/p/k7m2qx9a) [![x](/i.png)](/p/k7m2qx9a)');
     expect(box().textContent).toContain('this part');
     expect(box().querySelector('code').textContent).toBe('cmd');
-    expect(box().querySelector('.ref')).toBeNull();
+    expect([...box().querySelectorAll('a')].map((a) => a.title)).toEqual(Array(3).fill('Install guide (Operations / Runbooks)'));
+    expect(box().querySelector('img').parentElement.querySelector('svg')).toBeNull();
   });
   it('keeps the words of headings, which are linked by them, and of tables', async () => {
     await show('## Fix OXI-4 as in [the guide](/p/k7m2qx9a)\n\n| Key |\n| --- |\n| OXI-4 |', PageText);
@@ -119,10 +127,12 @@ it('a title is never read as HTML', async () => {
   issues['OXI-4'].summary = evil;
   issues['OXI-4'].status.name = '<b>x</b>';
   pages.k7m2qx9a = card(evil);
-  await show('OXI-4 and [x](/p/k7m2qx9a)');
+  await show(`OXI-4 and [x](/p/k7m2qx9a) and ${location.origin}/p/k7m2qx9a`);
   expect(box().querySelector('img, b, strong')).toBeNull();
   expect(box().textContent).toContain('<img src=x onerror=alert(1)> **b** evil');
   expect(box().textContent).not.toContain('\u202E');
+  expect([...box().querySelectorAll('a')].map((a) => a.title).join()).not.toMatch(/\u202E|undefined/);
+  expect(box().querySelectorAll('a[title*=evil]')).toHaveLength(3);
 });
 it('cuts a long title, and has all of it in the tooltip', async () => {
   issues['OXI-4'].summary = 'word '.repeat(60).trim();
@@ -131,7 +141,7 @@ it('cuts a long title, and has all of it in the tooltip', async () => {
   expect(box().querySelector('.ref').title).toContain(issues['OXI-4'].summary);
 });
 it('follows changes, and is the text as written again when it is gone', async () => {
-  const before = await show('See OXI-4 and [the guide](/p/k7m2qx9a) now.');
+  const before = await show(`See OXI-4 and [the guide](/p/k7m2qx9a "Mine") or ${location.origin}/p/k7m2qx9a now.`);
   issues['OXI-4'] = { ...issues['OXI-4'], summary: 'Renamed', status: { name: 'Done', category: 'done' } };
   refsHeard({ kind: 'issue.updated', data: { key: 'OXI-4' } });
   await settle(480);

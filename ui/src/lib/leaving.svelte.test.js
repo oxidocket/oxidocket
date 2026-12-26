@@ -114,5 +114,6 @@ it('does not search for what someone typed who is gone', async () => {
   expect(waiting).toEqual([]);
   paletteSearch.request('plans');
   await vi.advanceTimersByTimeAsync(1000);
-  expect(waiting).toHaveLength(1);
+  // Pages are asked for apart from tickets.
+  expect(waiting.map((w) => new URL(w.path, 'http://x').searchParams.get('q'))).toEqual(['plans', 'plans']);
 });

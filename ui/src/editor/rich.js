@@ -32,7 +32,7 @@ import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { commandsCtx, inputRulesCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
-import { bareLinks, trimBack } from '../lib/bareLinks.js';
+import { linkedAddresses } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
 import { createEngine } from './engine.js';
@@ -140,10 +140,7 @@ const readings = new WeakMap();
 function readText(node) {
   let read = readings.get(node);
   if (read) return read;
-  const links = [];
-  if (!node.marks.some((m) => m.type.name === 'link')) {
-    for (const { start, end } of bareLinks(node.text)) links.push([start, trimBack(node.text, end, '.,:;!?\'")]*_~')]);
-  }
+  const links = node.marks.some((m) => m.type.name === 'link') ? [] : [...linkedAddresses(node.text)].map(({ start, end }) => [start, end]);
   const people = findMentions(node.text).map(({ start, name }) => [start, start + 1 + name.length, name.toLowerCase()]);
   read = { links, people };
   readings.set(node, read);

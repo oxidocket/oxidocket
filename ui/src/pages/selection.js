@@ -4,13 +4,14 @@
 // line, and where it ends. Chips count as what was written, not as the title
 // and status they show (lib/referenceChips.js).
 import { escapeText, linkTo } from '../lib/asMarkdown.js';
+import { asWritten } from '../lib/referenceChips.js';
 import { pageInHref } from '../lib/references.js';
 
 const BLOCKS = new Set(['ADDRESS', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR', 'LI', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'TBODY', 'THEAD', 'TR', 'UL']);
 /** Not part of the text: icons, and what links a heading to itself. */
 const isExtra = (el) => ['svg', 'BUTTON', 'SELECT', 'INPUT'].includes(el.nodeName) || el.matches('a[href^="#"]');
 
-/** Each paragraph, item or row in `fragment`. @param {Node} fragment @returns {{ md: string, plain: string, item: boolean }[]} */
+/** Each paragraph, item or row in `fragment`, a copy of what is on the screen. @param {Node} fragment @returns {{ md: string, plain: string, item: boolean }[]} */
 export function linesOf(fragment) {
   const lines = [];
   let now = { md: '', plain: '', item: false };
@@ -40,7 +41,8 @@ export function linesOf(fragment) {
     if (node.nodeName === 'CODE' && !text.includes('`')) return add(`\`${text}\``, text);
     if (node.nodeName === 'IMG') return add(escapeText(node.alt), node.alt);
     if (node.nodeName === 'BR') return add(' ', ' ');
-    if (node.dataset.issue) return add(node.dataset.issue, node.dataset.issue);
+    // An address without words of its own.
+    if (node.nodeName === 'A' && node.href === text.trim()) return add(node.href, node.href);
     if (node.nodeName === 'A' && text.trim()) return add(linkTo(text.trim(), pageInHref(node.getAttribute('href')) ? node.getAttribute('href') : node.href), text);
     const block = BLOCKS.has(node.nodeName);
     if (block) end();
@@ -49,7 +51,7 @@ export function linesOf(fragment) {
     if (block) end();
     if (['TD', 'TH'].includes(node.nodeName)) add('  ', ' ');
   };
-  read(fragment);
+  read(asWritten(fragment));
   end();
   return lines;
 }
@@ -67,13 +69,15 @@ export function summaryOf(lines) {
 }
 
 /**
- * The text in `root` as it was written, and how far into it `range` ends. What
- * was written for a link to a page is not known here.
+ * The text in `root` as it was written, and how far into it `range` ends: after
+ * the whole of a link or code that it ends in.
  * @param {Element} root @param {Range} range @returns {{ text: string, end: number }}
  */
 export function endOf(root, range) {
   let text = '';
   let end = 0;
+  const { endContainer } = range;
+  const inside = (/** @type {Element} */ (endContainer.nodeType === Node.ELEMENT_NODE ? endContainer : endContainer.parentElement)).closest('a, code');
   const read = (node) => {
     if (node.nodeType === Node.TEXT_NODE) {
       if (node === range.endContainer) end = text.length + range.endOffset;
@@ -82,14 +86,16 @@ export function endOf(root, range) {
       return;
     }
     if (isExtra(node)) return;
-    if (node.dataset.issue || node.classList.contains('ref-page')) {
-      text += node.dataset.issue ?? '\0';
+    const written = node.dataset.written ?? node.dataset.issue;
+    if (written) {
+      text += written;
       if (range.comparePoint(node, 0) <= 0) end = text.length;
       return;
     }
     const block = BLOCKS.has(node.nodeName) || ['TD', 'TH', 'BR'].includes(node.nodeName);
     if (block) text += '\n';
     node.childNodes.forEach(read);
+    if (node === inside) end = text.length;
     if (block) text += '\n';
   };
   root.childNodes.forEach(read);

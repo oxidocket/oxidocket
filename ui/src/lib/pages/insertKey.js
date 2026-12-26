@@ -28,7 +28,7 @@ function findPlace(body, { text, end }) {
     if (inBody.length !== inText.length) continue;
     let at = source[inBody[inText.indexOf(last)]].end;
     // After what closes bold text, a link or the selected sentence.
-    const closing = [...(/^[^\p{L}\p{N}\s\0]*/u.exec(text.slice(read[last].end, Math.max(end, read[last].end)))?.[0] ?? '')];
+    const closing = [...(/^[^\p{L}\p{N}\s]*/u.exec(text.slice(read[last].end, Math.max(end, read[last].end)))?.[0] ?? '')];
     for (;;) {
       const rest = body.slice(at);
       const markup = /^(?:\]\((?:<[^>\n]*>|[^()\s]*)\)|\]\[[^\]\n]*\]|[*_~`]+)/.exec(rest)?.[0];

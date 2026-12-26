@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Page links and issue keys in the rich editor show what they lead to, as in
-// the reading view (lib/referenceChips.js). Only decorations: the document,
-// and with it the Markdown, never knows of them.
+// the reading view (lib/referenceChips.js), and beside a bare address the title
+// that readers get for it. Only decorations: the document, and with it the
+// Markdown, never knows of them.
 import { untrack } from 'svelte';
 import { Plugin, PluginKey } from '@milkdown/prose/state';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { keepPlace } from '../lib/keepPlace.js';
-import { el, issueInWords, issueNow, pageIcon, refTitle, statusClass } from '../lib/referenceChips.js';
-import { findIssueKeys, pageInHref } from '../lib/references.js';
+import { linkedAddresses } from '../lib/bareLinks.js';
+import { el, issueInWords, issueNow, pageIcon, pageInWords, refTitle, statusClass } from '../lib/referenceChips.js';
+import { findIssueKeys, isAddressOf, pageInHref } from '../lib/references.js';
 import { stripBidi } from '../lib/text.js';
 import { placeOf } from '../pages/cards.js';
 import { issueRef, pageRef, showRefs } from '../state/references.svelte.js';
 
-/** @typedef {{ kind: 'issues'|'pages', id: string, start: number, end: number, text?: string }} Found */
+/** @typedef {{ kind: 'issues'|'pages', id: string, start: number, end: number, text?: string, plain?: boolean }} Found `plain`: words only, no picture or code */
 
 /** What a paragraph, heading or cell refers to, from its start. Nodes never change. @type {WeakMap<import('@milkdown/prose/model').Node, Found[]>} */
 const readings = new WeakMap();
@@ -29,21 +31,32 @@ function readBlock(block) {
     if (link && mark && link.end === start && mark.eq(link.mark)) {
       link.end = end;
       link.text += node.text ?? '';
-      link.whole &&= node.isText && !isCode(node);
+      link.plain &&= node.isText && !isCode(node);
     } else if (mark) {
       const id = pageInHref(mark.attrs.href);
-      link = { mark, kind: 'pages', id, start, end, text: node.text ?? '', whole: node.isText && !isCode(node) && !mark.attrs.href.includes('#') };
+      link = { mark, kind: 'pages', id, start, end, text: node.text ?? '', plain: node.isText && !isCode(node) };
       if (id) found.push(link);
     } else link = null;
     if (!node.isText || mark || isCode(node)) return;
-    for (const k of findIssueKeys(node.text)) found.push({ kind: 'issues', id: k.key, start: start + k.start, end: start + k.end });
+    const addresses = [...linkedAddresses(node.text)];
+    for (const { start: from, end: to } of addresses) {
+      const text = node.text.slice(from, to);
+      const id = pageInHref(text);
+      if (isAddressOf(text, id)) found.push({ kind: 'pages', id, start: start + from, end: start + to, text, plain: true });
+    }
+    let next = 0;
+    for (const k of findIssueKeys(node.text)) {
+      while (addresses[next]?.end <= k.start) next++;
+      // A key in an address is part of that.
+      if (!(addresses[next]?.start < k.end)) found.push({ kind: 'issues', id: k.key, start: start + k.start, end: start + k.end });
+    }
   });
   readings.set(block, found);
   return found;
 }
 const isCode = (node) => node.marks.some((m) => ['inlineCode', 'raw_html'].includes(m.type.name));
 
-/** All of them, where they are in the document. `heading`, `bare`: where a link, or a key, keeps only its own words, as readers see it. */
+/** All of them, where they are in the document. `bare`: where nothing stands beside a key or an address, as readers see it. */
 function readDoc(doc) {
   const all = [];
   doc.descendants((node, pos, parent) => {
@@ -65,16 +78,15 @@ function decorate(doc, all, typing) {
       if (!issue) continue;
       shown.push(Decoration.inline(f.from, f.to, { class: `ref ref-issue ${f.bare ? 'ref-bare' : 'ref-key'}`, title: issueInWords(issue) }));
       if (f.bare || f.from === typing) continue;
-      shown.push(beside(f.to, `${f.id} ${issue.summary} ${issue.status.name}`, () => el('span', `ref ref-now ${statusClass(issue)}`, ...issueNow(issue))));
+      shown.push(beside(f.to, `${f.id} ${issue.summary} ${issue.status.name}`, () => el('span', `ref ref-now ${statusClass(issue)}`, ' ', ...issueNow(issue))));
     } else {
       const card = pageRef(f.id);
       if (!card) continue;
-      const title = stripBidi(card.title);
-      shown.push(Decoration.inline(f.from, f.to, { class: 'ref-page', title: `${title} (${placeOf(card)})` }));
-      if (!f.whole || f.heading) continue;
+      const title = refTitle(stripBidi(card.title));
+      shown.push(Decoration.inline(f.from, f.to, { class: 'ref-page', title: pageInWords(card, placeOf) }));
+      if (!f.plain || f.heading) continue;
       shown.push(beside(f.from, `page ${f.id}`, pageIcon, -1));
-      // Readers see the title it has now.
-      if (f.text.trim() !== title.trim() && f.from !== typing) shown.push(beside(f.to, `now ${title}`, () => el('span', 'ref ref-now ref-renamed', refTitle(title))));
+      if (!f.bare && f.from !== typing && isAddressOf(f.text, f.id)) shown.push(beside(f.to, `now ${title}`, () => el('span', 'ref ref-now ref-leads', ' ', title)));
     }
   }
   return DecorationSet.create(doc, shown);

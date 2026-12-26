@@ -30,3 +30,6 @@ export function pageInHref(href) {
   if (to.origin !== location.origin || to.username || to.password) return null;
   return parsePath(to.pathname)?.permanent ?? null;
 }
+
+/** Whether the text of a link to page `id` is only its address: then its author chose no words for it. */
+export const isAddressOf = (text, id) => !!id && /^\s*(?:https?:\/\/|\/)[^\s#]+\s*$/i.test(text) && pageInHref(text.trim()) === id;
