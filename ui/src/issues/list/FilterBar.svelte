@@ -30,6 +30,11 @@
     clearTimeout(timer);
     timer = setTimeout(() => onchange({ ...filters, q: text }), 250);
   }
+  // The words are for this project; the bar stays when someone goes to another.
+  $effect(() => {
+    meta.key;
+    return () => clearTimeout(timer);
+  });
 
   export function focusSearch() {
     input?.focus();
