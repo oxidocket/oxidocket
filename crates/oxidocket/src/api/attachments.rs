@@ -631,6 +631,20 @@ mod tests {
     }
 
     #[test]
+    fn the_content_of_files_and_previews_has_places_of_its_own() {
+        for (path, expected) in [
+            ("1/content", true),
+            ("1/preview/content", true),
+            ("1/preview", false),
+            ("1", false),
+            ("1/other/content", false),
+        ] {
+            let path = format!("/api/v1/attachments/{path}");
+            assert_eq!(is_download(&path), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn only_uploads_get_the_long_timeout() {
         let post = |path| is_upload(&Method::POST, path);
         assert!(post("/api/v1/projects/OXI/attachments"));

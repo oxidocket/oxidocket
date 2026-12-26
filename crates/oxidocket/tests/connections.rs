@@ -591,6 +591,7 @@ impl Server {
 async fn saving_goes_on_beside_uploads(pool: PgPool) {
     let limits = Limits {
         changes: (1, 1),
+        files: (MAX_PARALLEL + 1, MAX_PARALLEL),
         ..Limits::default()
     };
     let server = Server::new(pool, limits, rooms());
@@ -625,6 +626,13 @@ async fn saving_goes_on_beside_uploads(pool: PgPool) {
     assert_eq!(server.status(Some(&ada), members, Some(&join)).await, 201);
     let mut other = server.upload(&bob, &file, file.len()).await;
     assert_eq!(other.status().await, 201);
+    // A server takes only so many from all people.
+    arriving.push(server.upload(&bob, &file, 2 << 20).await);
+    until("the server has all it takes", async || {
+        let mut more = server.upload(&bob, &file, file.len()).await;
+        more.status().await == 429
+    })
+    .await;
     for mut upload in arriving {
         upload.0.write_all(&file[2 << 20..]).await.unwrap();
         assert_eq!(upload.status().await, 201);

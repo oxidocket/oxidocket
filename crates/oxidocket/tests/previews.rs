@@ -202,6 +202,18 @@ async fn a_document_is_converted_once_when_somebody_asks(pool: PgPool) {
     let middle = with("range", format!("bytes={}-{}", CHUNK - 2, CHUNK + 1)).await;
     middle.assert_status(206);
     assert!(middle.bytes == result[CHUNK - 2..CHUNK + 2]);
+    // It is read in the same turns as any file.
+    let (rooms, size) = (app.state.answers.clone(), u32::try_from(CHUNK).unwrap());
+    let soon = Duration::from_millis(100);
+    let chunk = || rooms.chunk(t.viewer.id, size, async { Ok::<_, ()>(vec![0].into()) });
+    let mut unread = Vec::new();
+    while let Ok(chunk) = tokio::time::timeout(soon, chunk()).await {
+        unread.push(chunk);
+    }
+    let waiting = content(&app, &t.viewer, file);
+    assert!(tokio::time::timeout(soon * 5, waiting).await.is_err());
+    drop(unread);
+    assert!(content(&app, &t.viewer, file).await.bytes == result);
 
     // Sealed at rest, and not in the quota.
     assert_eq!(
