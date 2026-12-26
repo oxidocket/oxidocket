@@ -77,7 +77,7 @@ export function pageRoutes({ Problem, invalid, notFound, findProject, publish })
       up = p.parent_id;
     }
     const { id, short_id, parent_id, title, slug, body, version, created_by, updated_by, created_at, updated_at, deleted_at } = page;
-    const home = { project: { id: project.id, key: project.key, name: project.name, kind: 'team' }, space: null };
+    const home = { project: { id: project.id, key: project.key, name: project.name, kind: project.kind ?? 'team' }, space: project.space ? { name: project.name, owner: project.space.owner } : null };
     const path = buildPath(baseOf(home), [...ancestors.map((a) => a.slug), slug], short_id);
     return { id, short_id, ...home, parent_id, ancestors, title, slug, body, version, path, created_by, updated_by, created_at, updated_at, deleted_at, my_role: project.my_role };
   }

@@ -19,6 +19,7 @@ import { compile } from '../lib/router.js';
 import { BASE } from '../lib/api.js';
 import { reasonPhrase } from '../lib/http.js';
 import { pageRoutes } from './pages.js';
+import { spaceAsProject, spaceRoutes } from './spaces.js';
 import { schemas, ref } from './schemas.js';
 import { id, load, publicUser, resetDb, save, userRef } from './db.js';
 
@@ -67,6 +68,8 @@ function scenario() {
   }
   return sessionStorage.getItem(SCENARIO_KEY) ?? 'default';
 }
+
+const spaces = spaceRoutes({ Problem, invalid, notFound, adminOnly: (user) => adminOnly(user), publish });
 
 /**
  * Route table. `body`/`response` name schemas for the generated OpenAPI doc.
@@ -258,6 +261,7 @@ const routes = [
     method: 'GET', path: '/projects/{key}/members', tag: 'projects', op: 'listProjectMembers', summary: 'List project members.',
     handler: ({ db, user, params }) => {
       const p = findProject(db, params.key);
+      if (p.space) return spaces.membersOf(db, user, p.id);
       return db.users.map((u) => ({ user: userRef(u), role: u.id === user.id ? p.my_role : 'member' }));
     },
   },
@@ -276,6 +280,7 @@ const routes = [
       return Object.assign(p, body, { updated_at: new Date().toISOString() });
     },
   },
+  ...spaces.routes,
   ...pageRoutes({ Problem, invalid, notFound, findProject, publish }),
   // ---- admin: the settings, and what a maximum token lifetime affects
   { method: 'GET', path: '/admin/settings', tag: 'admin', op: 'getInstanceSettings', summary: 'Instance settings. Administrators only.', etag: settingsEtag, handler: ({ db, user }) => (adminOnly(user), settingsView(db)) },
@@ -398,7 +403,7 @@ function areaErrors(body, now) {
   return Object.fromEntries(fields.filter((f) => body[f] === false).map((f) => [f, ['a project needs tickets or pages: leave one of them on']]));
 }
 function findProject(db, key) {
-  const p = db.projects.find((x) => x.key === key || x.id === key);
+  const p = db.projects.find((x) => x.key === key || x.id === key) ?? spaceAsProject(db, key);
   if (!p) throw notFound();
   return p;
 }
