@@ -287,6 +287,9 @@ const labelOf = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase().toUpp
 function withoutBidi(tree) {
   visit(tree, (node) => {
     for (const part of [node, node.image]) for (const key of ['value', 'alt', 'title', 'label']) if (part?.[key] && node.type !== 'definition') part[key] = stripBidi(part[key]);
+  });
+  // The editor has no empty texts.
+  visit(tree, (node) => {
     if (node.children) node.children = node.children.filter((n) => n.type !== 'text' || n.value);
   });
 }

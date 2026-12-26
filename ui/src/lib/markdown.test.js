@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { capNesting, defuseEmphasis, imagePolicy, isSafeHref, isSafeSrc, renderMarkdown, renderSafely } from './markdown.js';
+import { capNesting, defuseEmphasis, imagePolicy, isSafeHref, safeHref, isSafeSrc, renderMarkdown, renderSafely } from './markdown.js';
 
 const html = (md) => renderMarkdown(md);
 /** Parse output into a fragment so assertions don't depend on serialisation details. */
@@ -324,7 +324,8 @@ describe('addresses that say one thing and go elsewhere', () => {
 
   it('writes the address the browser will use', () => {
     // `\` ends the host: this goes to evil.example, and says so.
-    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false).host).toBe('evil.example');
+    expect(imagePolicy('https:/\t/evil.example\\@good.example/x.png', 'x', false)).toMatchObject({ host: 'evil.example', href: 'https://evil.example/@good.example/x.png' });
+    expect(safeHref('/a\\b?c=\\#\\')).toBe('/a/b?c=\\#\\');
     expect(dom('[a](<https://exa\tmple.com/x>)').querySelector('a').getAttribute('href')).toBe('https://example.com/x');
     for (const ok of ['/projects/A?x=1#y', '#top', 'https://example.com/a@b', 'http://example.com', 'mailto:ada@example.com']) expect(isSafeHref(ok)).toBe(true);
     for (const no of ['x/y', '?a', 'http://example.com/a.png', 'mailto:', '']) expect(isSafeSrc(no)).toBe(false);

@@ -67,7 +67,9 @@ function resolveAddress(address) {
   // `https://good.example@evil.example` goes to evil.example.
   if (to.username || to.password) return null;
   const ours = to.origin === here().origin;
-  return /^[/#]/.test(url) && !ours ? null : { url, scheme: to.protocol, ours };
+  if (/^[/#]/.test(url) && !ours) return null;
+  // `https://evil.example\@good.example` is a path at evil.example: write it so.
+  return { url: to.protocol === 'mailto:' ? url : url.replace(/^[^?#]*/, (path) => path.replaceAll('\\', '/')), scheme: to.protocol, ours };
 }
 
 /** The address of a link we allow, as the browser reads it, or null. */
