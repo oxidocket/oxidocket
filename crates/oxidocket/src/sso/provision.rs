@@ -128,7 +128,7 @@ async fn resolve_once(
 
     let linked: Option<Existing> = sqlx::query_as(
         "SELECT id, is_active, is_admin, email_bidx, display_name_ct FROM users
-          WHERE auth_source = $1 AND external_id_bidx = $2 FOR UPDATE",
+          WHERE auth_source = $1 AND external_id_bidx = $2 FOR NO KEY UPDATE",
     )
     .bind(source)
     .bind(external::blind_index(key, &ext_id).as_slice())

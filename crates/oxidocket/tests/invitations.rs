@@ -896,6 +896,47 @@ async fn a_provider_that_hangs_up_gets_few_copies(pool: PgPool) {
     assert!(error.contains("may have been sent"), "{error}");
 }
 
+/// The limit is for messages that may have arrived. One that the provider
+/// refused for now did not.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn only_unanswered_sends_count_towards_the_limit(pool: PgPool) {
+    let (app, root) = bare(pool, |_| ()).await;
+    let read = start_hanging_up(&app).await;
+    invited(&app, &root, ADA).await;
+    // As after four sends that were throttled.
+    sqlx::query("UPDATE jobs SET attempts = 4")
+        .execute(app.db())
+        .await
+        .unwrap();
+    for (sends, status) in [(1, "queued"), (2, "queued"), (3, "failed"), (3, "failed")] {
+        run_jobs(&app).await;
+        assert_eq!(read.load(Ordering::SeqCst), sends);
+        let all: Vec<String> = sqlx::query_scalar("SELECT status FROM jobs")
+            .fetch_all(app.db())
+            .await
+            .unwrap();
+        assert_eq!(all, [status], "after {sends} sends");
+        sqlx::query("UPDATE jobs SET run_at = now()")
+            .execute(app.db())
+            .await
+            .unwrap();
+    }
+
+    // An administrator who starts one again gets as many tries as before.
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM jobs")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    app.post(&format!("/api/v1/admin/jobs/{id}/retry"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
+    run_jobs(&app).await;
+    let job = jobs::get(app.db(), id).await.unwrap().unwrap();
+    assert_eq!(job.status, "queued");
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_provider_that_hangs_does_not_hold_up_other_jobs(pool: PgPool) {
     let (app, root, provider) = hanging(pool).await;
@@ -957,7 +998,7 @@ async fn finished_invitations_are_deleted_after_90_days(pool: PgPool) {
     };
     assert_eq!(left().await, 7);
     let period = Duration::from_millis(50);
-    let housekeeping = bootstrap::spawn_housekeeping_every(app.db().clone(), period);
+    let housekeeping = bootstrap::spawn_housekeeping_every(app.state.clone(), period);
     let pruned = async {
         while left().await == 7 {
             tokio::time::sleep(period).await;

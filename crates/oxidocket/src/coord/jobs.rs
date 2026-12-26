@@ -264,6 +264,21 @@ pub async fn cancel<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<bool>
         == 1)
 }
 
+/// Delete jobs of a kind that ended in one of these ways more than a week
+/// ago (jobs are retried within hours, never weeks).
+pub async fn prune<'e>(db: impl PgExecutor<'e>, kind: &str, statuses: &[&str]) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM jobs WHERE id IN (
+             SELECT id FROM jobs WHERE kind = $1 AND status = ANY($2)
+                AND finished_at < now() - interval '7 days' LIMIT 500)",
+    )
+    .bind(kind)
+    .bind(statuses)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Report progress (0..=1) from inside a handler; drives UI progress bars.
 pub async fn set_progress(db: &PgPool, id: Uuid, progress: f32) -> sqlx::Result<()> {
     sqlx::query("UPDATE jobs SET progress = $2, locked_until = now() + make_interval(secs => $3) WHERE id = $1")

@@ -4,24 +4,32 @@
   // The instance announcement strip. Used above every page (shell) and as the
   // live preview in the admin settings. The message is Markdown from an
   // administrator; lib/markdown.js sanitises it before it becomes HTML.
+  // Other notices in the same strip pass `children` instead of a message.
   import Icon from './Icon.svelte';
   import IconButton from './IconButton.svelte';
+  import { pageMain } from '../lib/a11y.js';
   import { renderBanner } from '../lib/banner.js';
 
   const ICONS = { info: 'info', warning: 'alert', critical: 'alert' };
   const LABELS = { info: 'Announcement', warning: 'Warning', critical: 'Important' };
 
-  /** @type {{ banner: { message: string, severity: 'info'|'warning'|'critical' }, ondismiss?: () => void, preview?: boolean }} */
-  let { banner, ondismiss, preview = false } = $props();
+  /** @type {{ banner: { message?: string, severity: 'info'|'warning'|'critical' }, ondismiss?: () => void, preview?: boolean,
+   *           label?: string, dismissLabel?: string, role?: string, children?: import('svelte').Snippet }} */
+  let { banner, ondismiss, preview = false, label, dismissLabel = 'Dismiss announcement', role, children } = $props();
   const severity = $derived(ICONS[banner.severity] ? banner.severity : 'info');
-  const html = $derived(renderBanner(banner.message));
+  const html = $derived(children ? '' : renderBanner(banner.message));
+  // The button goes away with the notice: focus moves on to the page.
+  function dismiss() {
+    ondismiss();
+    pageMain()?.focus({ preventScroll: true });
+  }
 </script>
 
-<div class="banner {severity}" class:preview role={preview ? undefined : severity === 'info' ? 'status' : 'alert'} aria-label={LABELS[severity]}>
+<div class="banner {severity}" class:preview role={preview ? undefined : (role ?? (severity === 'info' ? 'status' : 'alert'))} aria-label={label ?? LABELS[severity]}>
   <Icon name={ICONS[severity]} size={16} class="lead" />
-  <div class="msg">{@html html}</div>
+  <div class="msg">{#if children}{@render children()}{:else}{@html html}{/if}</div>
   {#if ondismiss}
-    <IconButton icon="x" label="Dismiss announcement" size="sm" class="dismiss" onclick={ondismiss} />
+    <IconButton icon="x" label={dismissLabel} size="sm" class="dismiss" onclick={dismiss} />
   {/if}
 </div>
 

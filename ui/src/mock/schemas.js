@@ -49,6 +49,9 @@ export const schemas = {
     expires_at: nullable(time),
   }),
   NewApiToken: obj({ name: { ...str, example: 'CI pipeline' }, scopes: { type: 'array', items: { type: 'string', enum: ['read', 'write', 'admin'] }, example: ['read'] }, expires_at: nullable(time) }, ['name', 'scopes']),
+  UpdateApiToken: obj({ expires_at: nullable(time) }, []),
+  TokenPolicy: obj({ max_lifetime_days: nullable({ type: 'integer' }) }),
+  TokenPolicyPreview: obj({ max_lifetime_days: { type: 'integer' }, tokens: { type: 'integer' }, owners: { type: 'integer' } }),
   CreatedApiToken: { allOf: [ref('ApiToken'), obj({ token: { ...str, description: 'Plaintext token. Shown once.' } })] },
   Session: obj({ id: str, created_at: time, last_seen_at: time, expires_at: time, user_agent: nullable(str), ip: nullable(str), current: { type: 'boolean' } }),
   Project: obj({

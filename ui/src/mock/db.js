@@ -3,9 +3,10 @@
 // In-memory mock data, persisted to localStorage so reloads keep state.
 const KEY = 'oxidocket.mock.db';
 // Bump when the seed data or its shape changes; stale saved data is discarded.
-const SEED_VERSION = 2;
+const SEED_VERSION = 3;
 
 const now = Date.now();
+const ahead = (days) => new Date(now + days * 864e5).toISOString();
 const ago = (days, hours = 0) => new Date(now - days * 864e5 - hours * 36e5).toISOString();
 let n = 0;
 export const id = () => {
@@ -73,14 +74,31 @@ function seed(scenario) {
     projects,
     prefs: { [ada.id]: { theme: 'dark' } },
     tokens: [
-      { id: id(), user_id: ada.id, name: 'CI pipeline', token_prefix: 'odk_7Hq2', scopes: ['read', 'write'], created_at: ago(40), last_used_at: ago(0, 3), expires_at: new Date(now + 50 * 864e5).toISOString() },
+      { id: id(), user_id: ada.id, name: 'CI pipeline', token_prefix: 'odk_7Hq2', scopes: ['read', 'write'], created_at: ago(40), last_used_at: ago(0, 3), expires_at: ahead(50) },
+      { id: id(), user_id: ada.id, name: 'Nightly backup', token_prefix: 'odk_t4Wc', scopes: ['read'], created_at: ago(27), last_used_at: ago(0, 9), expires_at: ahead(2.5) },
+      { id: id(), user_id: ada.id, name: 'Old laptop', token_prefix: 'odk_Zp3e', scopes: ['read'], created_at: ago(95), last_used_at: ago(12), expires_at: ago(5) },
       { id: id(), user_id: ada.id, name: 'Grafana dashboard', token_prefix: 'odk_Lm9X', scopes: ['read'], created_at: ago(200), last_used_at: ago(31), expires_at: null },
+      { id: id(), user_id: grace.id, name: 'Compiler bot', token_prefix: 'odk_c0Bo', scopes: ['read'], created_at: ago(10), last_used_at: null, expires_at: ahead(355) },
     ],
     sessions: [
       { id: 's-current', user_id: ada.id, created_at: ago(0, 1), last_seen_at: ago(0), expires_at: new Date(now + 14 * 864e5).toISOString(), user_agent: navigator.userAgent, ip: '127.0.0.1', current: true },
       { id: 's-phone', user_id: ada.id, created_at: ago(6), last_seen_at: ago(0, 5), expires_at: new Date(now + 8 * 864e5).toISOString(), user_agent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1', ip: '10.0.4.18', current: false },
       { id: 's-work', user_id: ada.id, created_at: ago(11), last_seen_at: ago(2), expires_at: new Date(now + 3 * 864e5).toISOString(), user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0', ip: '192.168.1.44', current: false },
     ],
+    settings: {
+      instance_name: 'OxiDocket',
+      logo_url: null,
+      default_theme: 'dark',
+      banner: null,
+      signup: null,
+      default_project_visibility: 'private',
+      session_ttl_hours: null,
+      max_token_lifetime_days: null,
+      maintenance: { enabled: false, message: null, expected_end_at: null },
+      version: 1,
+      updated_at: ago(3),
+      updated_by: ref(ada),
+    },
     currentUser: null,
     failedLogins: 0,
   };

@@ -166,11 +166,12 @@ async fn counts(db: &PgPool) -> ApiResult<Counts> {
     } else {
         None
     };
-    let (active_sessions, active_api_tokens): (i64, i64) = sqlx::query_as(
+    let (active_sessions, active_api_tokens): (i64, i64) = sqlx::query_as(concat!(
         "SELECT (SELECT count(*) FROM sessions WHERE expires_at > now()),
-                (SELECT count(*) FROM api_tokens
-                  WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
-    )
+                (SELECT count(*) FROM api_tokens t WHERE ",
+        crate::auth::token_policy::active!(),
+        ")"
+    ))
     .fetch_one(db)
     .await?;
     Ok(Counts {
@@ -318,7 +319,7 @@ async fn health_checks(
         .collect();
     let m = migrations(db).await?;
     // Read the database: the doctor must not judge a stale copy.
-    let current = settings::load(db, false).await?;
+    let current = settings::load(db, settings::Lock::None).await?;
     let signup = current.settings.effective_signup(state.config.allow_signup);
     let recent = state
         .instance

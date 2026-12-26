@@ -9,7 +9,7 @@
   const req = $derived(confirmState.request);
 </script>
 
-<Dialog open={!!req} title={req?.title ?? ''} description={req?.body} size="sm" onclose={() => answerConfirm(false)}>
+<Dialog open={!!req} title={req?.title ?? ''} description={req?.body} size="sm" returnFocus={() => confirmState.returnFocus?.()} onclose={() => answerConfirm(false)}>
   {#snippet footer()}
     <Button variant="ghost" onclick={() => answerConfirm(false)}>{req?.cancelLabel}</Button>
     <!-- Focus starts on the confirm action, except for destructive ones (then Cancel, so Enter can't destroy). -->

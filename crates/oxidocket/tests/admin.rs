@@ -80,7 +80,7 @@ fn error_fields(res: &TestResponse) -> Vec<String> {
 // Access control
 // ---------------------------------------------------------------------------
 
-const ADMIN_GETS: [&str; 9] = [
+const ADMIN_GETS: [&str; 10] = [
     "/api/v1/admin/settings",
     "/api/v1/admin/audit",
     "/api/v1/admin/audit/export",
@@ -89,6 +89,7 @@ const ADMIN_GETS: [&str; 9] = [
     "/api/v1/admin/system",
     "/api/v1/admin/system/health-checks",
     "/api/v1/admin/sessions",
+    "/api/v1/admin/token-policy/preview?max_lifetime_days=90",
     "/api/v1/admin/jobs/00000000-0000-0000-0000-000000000000",
 ];
 
@@ -2220,4 +2221,23 @@ async fn preferences_stay_writable_during_maintenance(pool: PgPool) {
     let doc = app.get("/api/v1/openapi.json").send().await.json;
     assert!(doc["paths"]["/api/v1/me/preferences"]["put"]["responses"]["503"].is_null());
     assert!(doc["paths"]["/api/v1/me"]["patch"]["responses"]["503"].is_object());
+}
+
+/// Every payload is an object today, but the console takes what is there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_job_without_a_payload_can_be_retried(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let id = oxidocket::coord::jobs::enqueue(app.db(), "unknown", Value::Null, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET status = 'failed', finished_at = now()")
+        .execute(app.db())
+        .await
+        .unwrap();
+    app.post(&format!("/api/v1/admin/jobs/{id}/retry"))
+        .token(&root)
+        .send()
+        .await
+        .assert_status(200);
 }

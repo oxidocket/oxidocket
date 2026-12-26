@@ -419,7 +419,7 @@ async fn update_user(
     // Lock every active admin row first: concurrent demotions serialise here,
     // so two admins cannot demote each other into an admin-less instance.
     let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR UPDATE",
+        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -440,7 +440,7 @@ async fn update_user(
         // Kill every credential: sessions are deleted, tokens revoked (not
         // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
-        data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut *tx, id).await?);
+        data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut tx, id).await?);
         users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     }
     if !before.is_active && after.is_active {
@@ -527,7 +527,7 @@ async fn reset_password(
     .execute(&mut *tx)
     .await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
-    let tokens_revoked = users::revoke_all_tokens(&mut *tx, id).await?;
+    let tokens_revoked = users::revoke_all_tokens(&mut tx, id).await?;
     users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     let attempts_cleared = limiter::clear_account(&mut *tx, id).await?;
     audit::record(
@@ -625,14 +625,14 @@ async fn revoke_user_token(
     Path((id, token_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let mut tx = state.db.begin().await?;
-    let (name, _) = me::lock_token(&mut tx, &state.config.secret_key, id, token_id).await?;
+    let token = me::lock_token(&mut tx, &state.config.secret_key, id, token_id).await?;
     me::finish_revoke(
         &mut tx,
         &state.events,
         id,
         admin.actor(),
         token_id,
-        &name,
+        &token.name,
         "admin",
     )
     .await?;

@@ -72,12 +72,50 @@ impl From<Row> for Stored {
     }
 }
 
-/// Read the settings row; `lock` takes `FOR UPDATE` (inside a transaction).
-pub async fn load<'e>(db: impl PgExecutor<'e>, lock: bool) -> sqlx::Result<Stored> {
-    let sql = if lock {
-        "SELECT settings, version, updated_at, updated_by FROM instance_settings WHERE id FOR UPDATE"
-    } else {
-        "SELECT settings, version, updated_at, updated_by FROM instance_settings WHERE id"
+/// The row lock [`load`] takes (inside a transaction).
+///
+/// The settings come first in the lock order; docs/ARCHITECTURE.md (Database)
+/// has the rest of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    None,
+    /// The settings cannot change before the transaction ends, so what it
+    /// decides by them stays right. The cached settings do not promise that.
+    Share,
+    /// To change them.
+    Update,
+}
+
+/// [`load`] with [`Lock::Share`], for requests. An import holds the settings
+/// until it ends, which can be minutes; a request that waited for it would keep
+/// its database connection from everyone else. So this gives up after `wait`
+/// (`Config::settings_wait`), with
+/// [`ApiError::Overloaded`](crate::error::ApiError::Overloaded). Later locks of
+/// the transaction wait as long as before.
+pub async fn hold(tx: &mut sqlx::PgConnection, wait: Duration) -> sqlx::Result<Stored> {
+    let set = "SELECT set_config('lock_timeout', $1, true)";
+    let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+        .fetch_one(&mut *tx)
+        .await?;
+    let wait = format!("{}ms", wait.as_millis());
+    sqlx::query(set).bind(wait).execute(&mut *tx).await?;
+    let stored = load(&mut *tx, Lock::Share).await?;
+    sqlx::query(set).bind(before).execute(&mut *tx).await?;
+    Ok(stored)
+}
+
+/// Read the settings row.
+pub async fn load<'e>(db: impl PgExecutor<'e>, lock: Lock) -> sqlx::Result<Stored> {
+    let sql = match lock {
+        Lock::None => {
+            "SELECT settings, version, updated_at, updated_by FROM instance_settings WHERE id"
+        }
+        Lock::Share => {
+            "SELECT settings, version, updated_at, updated_by FROM instance_settings WHERE id FOR SHARE"
+        }
+        Lock::Update => {
+            "SELECT settings, version, updated_at, updated_by FROM instance_settings WHERE id FOR UPDATE"
+        }
     };
     let row: Option<Row> = sqlx::query_as(sql).fetch_optional(db).await?;
     Ok(row.map_or_else(
@@ -140,7 +178,7 @@ pub async fn current(state: &AppState) -> ApiResult<Arc<Stored>> {
     if let Some(s) = inst.fresh() {
         return Ok(s);
     }
-    match load(&state.db, false).await {
+    match load(&state.db, Lock::None).await {
         Ok(stored) => Ok(inst.store(stored)),
         Err(e) => match inst.last_known() {
             Some(last) => {

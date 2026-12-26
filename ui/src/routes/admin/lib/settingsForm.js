@@ -11,8 +11,13 @@
 // * Nested objects (`banner`, `signup`, `maintenance`) are replaced whole.
 // * Only changed top-level keys are sent: re-sending an untouched banner or
 //   maintenance window whose time has passed would fail validation.
+// * `existing_tokens` is no setting but an action, required when the maximum
+//   token lifetime gets shorter: `requestBody` alone adds it, so it never
+//   counts as an unsaved change and never goes out on its own.
 
-export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'banner', 'signup', 'session_ttl_hours', 'maintenance'];
+import { lifetimeText } from '../../../lib/tokenExpiry.js';
+
+export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'maintenance'];
 
 export const KEY_LABELS = {
   instance_name: 'Instance name',
@@ -22,6 +27,7 @@ export const KEY_LABELS = {
   banner: 'Announcement banner',
   signup: 'Sign-up',
   session_ttl_hours: 'Session length',
+  max_token_lifetime_days: 'Maximum API token lifetime',
   maintenance: 'Maintenance mode',
 };
 
@@ -36,12 +42,15 @@ export const FIELD_LABELS = {
   'signup.mode': 'Who can sign up',
   'signup.allowed_domains': 'Allowed domains',
   session_ttl_hours: 'Session length',
+  max_token_lifetime_days: 'Maximum API token lifetime',
+  'existing_tokens.action': 'Existing API tokens',
+  'existing_tokens.days': 'Grace period',
   'maintenance.enabled': 'Maintenance mode',
   'maintenance.message': 'Message for users',
   'maintenance.expected_end_at': 'Expected end',
 };
 /** A bare nested key's errors show on its main field. */
-const ALIASES = { banner: 'banner.message', signup: 'signup.mode', maintenance: 'maintenance.enabled' };
+const ALIASES = { banner: 'banner.message', signup: 'signup.mode', maintenance: 'maintenance.enabled', existing_tokens: 'existing_tokens.action' };
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -61,6 +70,9 @@ export function localToIso(local) {
 
 export const parseDomains = (text) => String(text ?? '').split(/[\s,]+/).map((d) => d.trim()).filter(Boolean);
 
+/** No decision yet: nothing is preselected. */
+const undecided = () => ({ action: '', days: '30' });
+
 /** The editable form model for a settings document (`GET /admin/settings`). */
 export function toForm(s) {
   const eff = s.effective ?? {};
@@ -76,6 +88,8 @@ export function toForm(s) {
     signup: { mode: signup.mode ?? 'off', domains: (signup.allowed_domains ?? []).join('\n') },
     ttl_source: s.session_ttl_hours == null ? 'environment' : 'settings',
     session_ttl_hours: String(s.session_ttl_hours ?? eff.session_ttl_hours ?? ''),
+    max_token_lifetime: String(s.max_token_lifetime_days ?? 'none'),
+    existing_tokens: undecided(),
     maintenance: {
       enabled: !!s.maintenance?.enabled,
       message: s.maintenance?.message ?? '',
@@ -97,6 +111,7 @@ export function formValues(f) {
     signup: f.signup_source === 'settings' ? { mode: f.signup.mode, allowed_domains: f.signup.mode === 'domains' ? parseDomains(f.signup.domains) : [] } : null,
     // A non-number goes to the server as typed, so its message shows inline.
     session_ttl_hours: f.ttl_source === 'settings' ? (/^\d+$/.test(ttl) ? Number(ttl) : ttl) : null,
+    max_token_lifetime_days: f.max_token_lifetime === 'none' ? null : Number(f.max_token_lifetime),
     maintenance: { enabled: !!f.maintenance.enabled, message: f.maintenance.message.trim() || null, expected_end_at: localToIso(f.maintenance.end) },
   };
 }
@@ -109,6 +124,36 @@ export function toPatch(form, base) {
   // Compare through the same conversions, so formatting never counts as a change.
   const was = formValues(toForm(base));
   return Object.fromEntries(KEYS.filter((k) => !same(mine[k], was[k])).map((k) => [k, mine[k]]));
+}
+
+/**
+ * Choose another maximum token lifetime. A decision about existing tokens
+ * was for the maximum before it, so it has to be made again.
+ */
+export function chooseMaximum(form, value) {
+  if (form.max_token_lifetime === value) return;
+  form.max_token_lifetime = value;
+  form.existing_tokens = undecided();
+}
+
+/** Does a request with `patch` shorten the maximum token lifetime of `doc`? */
+function tightens(patch, doc) {
+  const before = doc.max_token_lifetime_days ?? null;
+  const after = patch.max_token_lifetime_days ?? null;
+  return after !== null && (before === null || after < before);
+}
+
+/** Does the form shorten the maximum token lifetime of `base`? Then the administrator decides about existing tokens. */
+export const mustDecide = (form, base) => tightens(toPatch(form, base), base);
+
+/** `existing_tokens` of a request. */
+export const tokenAction = ({ action, days }) => (action === 'grace' ? { action, days: Number(days) } : { action });
+
+/** What is wrong with a decision about existing tokens (`path -> messages`). */
+export function tokenActionErrors({ action, days }) {
+  if (!action) return { 'existing_tokens.action': ['Choose what happens to existing tokens.'] };
+  const n = /^\d+$/.test(String(days).trim()) ? Number(days) : 0;
+  return action === 'grace' && (n < 1 || n > 365) ? { 'existing_tokens.days': ['must be between 1 and 365'] } : {};
 }
 
 const NOT_A_DOMAIN = /^(".*") is not a domain name (\(.*\))$/;
@@ -138,11 +183,12 @@ function markdownErrors(s, max) {
 }
 
 /** The checks the browser can make before saving (same rules and words as the server). */
-export function localErrors(f) {
+export function localErrors(f, base) {
   const out = {};
   const add = (path, messages) => messages.length && (out[path] = messages);
   if (f.banner_on) add('banner.message', markdownErrors(f.banner.message, MAX_BANNER));
   if (f.maintenance.message.trim()) add('maintenance.message', markdownErrors(f.maintenance.message, MAX_MAINTENANCE_MESSAGE));
+  if (mustDecide(f, base)) Object.assign(out, tokenActionErrors(f.existing_tokens));
   return out;
 }
 
@@ -168,6 +214,9 @@ function fieldValue(f, path) {
     'signup.mode': [f.signup_source, f.signup.mode],
     'signup.allowed_domains': f.signup.domains,
     session_ttl_hours: [f.ttl_source, f.session_ttl_hours],
+    max_token_lifetime_days: f.max_token_lifetime,
+    'existing_tokens.action': [f.max_token_lifetime, f.existing_tokens.action],
+    'existing_tokens.days': [f.max_token_lifetime, f.existing_tokens],
     'maintenance.enabled': f.maintenance.enabled,
     'maintenance.message': f.maintenance.message,
     'maintenance.expected_end_at': f.maintenance.end,
@@ -189,7 +238,8 @@ export function currentErrors(byField, atSave, now) {
 }
 
 /** Is a field on screen for this form state? (Nested fields hide with their section.) */
-function shown(path, f) {
+function shown(path, f, base) {
+  if (path.startsWith('existing_tokens.')) return mustDecide(f, base) && (path !== 'existing_tokens.days' || f.existing_tokens.action === 'grace');
   if (path.startsWith('banner.')) return f.banner_on;
   if (path === 'signup.allowed_domains') return f.signup_source === 'settings' && f.signup.mode === 'domains';
   if (path.startsWith('signup.')) return f.signup_source === 'settings';
@@ -197,9 +247,9 @@ function shown(path, f) {
 }
 
 /** Field errors whose field isn't on screen, for the form-level summary. */
-export function hiddenFieldErrors(byField, f) {
+export function hiddenFieldErrors(byField, f, base) {
   return Object.entries(byField)
-    .filter(([path]) => !shown(path, f))
+    .filter(([path]) => !shown(path, f, base))
     .map(([path, messages]) => ({ path, label: FIELD_LABELS[path] ?? path, messages }));
 }
 
@@ -229,6 +279,8 @@ export function describeValue(key, v) {
       return v.mode === 'domains' ? `Allowed domains: ${v.allowed_domains.join(', ')}` : SIGNUP_MODES[v.mode] ?? v.mode;
     case 'session_ttl_hours':
       return v == null ? 'Follow the environment' : `${v} ${Number(v) === 1 ? 'hour' : 'hours'}`;
+    case 'max_token_lifetime_days':
+      return v == null ? 'No maximum' : lifetimeText(v);
     case 'maintenance':
       if (!v?.enabled) return 'Off';
       return ['On', v.message && quoted(v.message), v.expected_end_at && `until ${when(v.expected_end_at)}`].filter(Boolean).join(', ');
@@ -323,10 +375,34 @@ export function mergePatch(base, theirs, form) {
   return Object.fromEntries(Object.entries(mergedValues(base, theirs, form)).filter(([k, v]) => !same(v, t[k])));
 }
 
-/** Your unsaved edits moved onto a newer document (e.g. after toggling maintenance elsewhere). */
-export function rebaseForm(form, oldBase, newBase) {
-  return toForm({ ...newBase, ...mergedValues(oldBase, newBase, form) });
+/**
+ * The PATCH body to save the form: what you changed since `base`, on top of
+ * `theirs` (after a 409), and the decision about existing tokens if one is due.
+ */
+export function requestBody(form, base, theirs = base) {
+  const patch = mergePatch(base, theirs, form);
+  return tightens(patch, theirs) ? { ...patch, existing_tokens: tokenAction(form.existing_tokens) } : patch;
 }
+
+const sameMaximum = (a, b) => (a.max_token_lifetime_days ?? null) === (b.max_token_lifetime_days ?? null);
+
+/**
+ * Your unsaved edits moved onto a newer document (e.g. after toggling
+ * maintenance elsewhere). A decision about existing tokens stays only if the
+ * maximum it was made against does.
+ */
+export function rebaseForm(form, oldBase, newBase) {
+  const next = toForm({ ...newBase, ...mergedValues(oldBase, newBase, form) });
+  if (sameMaximum(oldBase, newBase)) next.existing_tokens = { ...form.existing_tokens };
+  return next;
+}
+
+/**
+ * Both you and they changed the maximum token lifetime: what you decided
+ * about existing tokens may no longer be needed, or a decision may be needed
+ * that you were not asked for. Yours can't simply be saved on top.
+ */
+export const maximumMoved = (base, theirs, form) => 'max_token_lifetime_days' in toPatch(form, base) && !sameMaximum(base, theirs);
 
 /** 'on' or 'off' when a patch switches maintenance mode, else null. */
 export function maintenanceChange(patch, base) {
@@ -337,8 +413,8 @@ export function maintenanceChange(patch, base) {
 
 /**
  * The rows of the "someone else changed these settings" dialog: every
- * setting (nested ones field by field) they or you changed since `base`,
- * flagging true clashes.
+ * setting (nested ones field by field) that differs between theirs and yours,
+ * flagging those both of you changed. None when you made the same changes.
  * @param {any} base the document you started editing
  * @param {any} theirs the current document (from the 409)
  * @param {any} form your edits
@@ -350,8 +426,8 @@ export function conflictRows(base, theirs, form) {
   const row = (key, label, bv, tv, mv, describe) => {
     const byThem = !same(tv, bv);
     const byYou = !same(mv, bv);
-    if (!byThem && !byYou) return [];
-    return [{ key, label, theirs: describe(tv), mine: describe(mv), changedBy: byThem && byYou ? 'both' : byThem ? 'them' : 'you', clash: byThem && byYou && !same(tv, mv) }];
+    if (same(tv, mv)) return [];
+    return [{ key, label, theirs: describe(tv), mine: describe(mv), changedBy: byThem && byYou ? 'both' : byThem ? 'them' : 'you', clash: byThem && byYou }];
   };
   return KEYS.flatMap((key) => {
     const fields = NESTED[key];

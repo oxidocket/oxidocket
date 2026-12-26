@@ -88,7 +88,7 @@ export function groupErrors(errors = [], { except = [] } = {}) {
 
 // What each warning risks if applied without a look.
 const HIGH = new Set(['email_differs', 'provider_review', 'creates_administrators', 'creates_password_logins', 'signup_open', 'matches_admin']);
-const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'banner', 'provider_skipped']);
+const MEDIUM = new Set(['matched_by_username', 'replaces_settings', 'provider_disabled', 'creates_sso_logins', 'local_login_kept', 'long_sessions', 'maintenance_on', 'tokens_over_maximum', 'banner', 'provider_skipped']);
 const LEVELS = [
   { level: 'high', title: 'Review before applying' },
   { level: 'medium', title: 'Worth checking' },
@@ -103,7 +103,7 @@ export function groupWarnings(warnings = []) {
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v == null || (Array.isArray(v) && !v.length) ? 'none' : typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : JSON.stringify(v));
-const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours)/;
+const RISKY_SETTINGS = /^(banner|signup|maintenance|session_ttl_hours|max_token_lifetime_days)/;
 
 /** The instance settings an import changes, as before → after rows (nested settings flattened). */
 export function settingsRows(changes = {}) {

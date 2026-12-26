@@ -9,17 +9,22 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     admin::settings::{
-        self, Banner, EffectiveSignup, Maintenance, Settings, Source, Stored, Theme, Visibility,
+        self, Banner, EffectiveSignup, Errors, Lock, Maintenance, Settings, Source, Stored, Theme,
+        Visibility,
     },
+    api::body::QueryParams,
     audit,
-    auth::AdminUser,
+    auth::{
+        AdminUser,
+        token_policy::{self, Existing},
+    },
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, UserRef},
@@ -46,6 +51,10 @@ pub struct AdminSettings {
     pub version: i64,
     pub updated_at: DateTime<Utc>,
     pub updated_by: Option<UserRef>,
+    /// Only in the answer to a change with `existing_tokens`: how many API
+    /// tokens got an earlier expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_changed: Option<i64>,
 }
 
 async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSettings> {
@@ -66,6 +75,7 @@ async fn admin_view(state: &AppState, stored: &Stored) -> ApiResult<AdminSetting
         version: stored.version,
         updated_at: stored.updated_at,
         updated_by: users::get_ref(&state.db, &state.config.secret_key, stored.updated_by).await?,
+        tokens_changed: None,
     })
 }
 
@@ -134,7 +144,7 @@ pub struct VersionConflict {
 )]
 async fn get_settings(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Response> {
     // Always read the database here: the console must never show stale values.
-    let stored = settings::load(&state.db, false).await?;
+    let stored = settings::load(&state.db, Lock::None).await?;
     Ok(respond(
         StatusCode::OK,
         stored.version,
@@ -143,8 +153,8 @@ async fn get_settings(State(state): State<AppState>, _admin: AdminUser) -> ApiRe
 }
 
 /// Request body of `PATCH /admin/settings`, for documentation. Every field
-/// is optional; send `null` to clear `logo_url`, `banner`, `signup` or
-/// `session_ttl_hours`. `banner`, `signup` and `maintenance` are replaced whole.
+/// is optional; send `null` to clear `logo_url`, `banner`, `signup`,
+/// `session_ttl_hours` or `max_token_lifetime_days`. `banner`, `signup` and `maintenance` are replaced whole.
 #[derive(ToSchema)]
 #[allow(dead_code)]
 pub struct SettingsPatch {
@@ -157,7 +167,42 @@ pub struct SettingsPatch {
     signup: Option<settings::SignupPolicy>,
     default_project_visibility: Option<Visibility>,
     session_ttl_hours: Option<u32>,
+    /// 30, 90 or 365.
+    max_token_lifetime_days: Option<u32>,
+    /// What happens to the API tokens over the maximum lifetime. Required when
+    /// the maximum gets shorter (or is set for the first time). Without a new
+    /// maximum it applies the one in force, e.g. after an earlier `keep`. Not
+    /// a setting: it is not stored.
+    existing_tokens: Option<Existing>,
     maintenance: Option<Maintenance>,
+}
+
+/// Take `existing_tokens` out of the patch: what to do to the tokens over the
+/// maximum lifetime.
+fn existing_tokens(patch: &mut Map<String, Value>) -> Result<Option<Existing>, Errors> {
+    patch
+        .remove("existing_tokens")
+        .filter(|v| !v.is_null())
+        .map(|v| Existing::parse(&v))
+        .transpose()
+}
+
+/// Whether `existing` fits a change of the maximum lifetime: a tighter one
+/// needs a decision, and a decision needs a maximum.
+fn check_existing(
+    before: Option<u32>,
+    after: Option<u32>,
+    existing: Option<Existing>,
+) -> ApiResult<()> {
+    let tighter = after.is_some_and(|a| before.is_none_or(|b| a < b));
+    let problem = match existing {
+        None if tighter => token_policy::CHOOSE,
+        Some(_) if after.is_none() => {
+            "needs a maximum: set max_token_lifetime_days as well, or leave this out"
+        }
+        _ => return Ok(()),
+    };
+    Err(ApiError::invalid("existing_tokens", problem))
 }
 
 /// Change instance settings. Takes effect on every pod within seconds,
@@ -186,9 +231,10 @@ async fn update_settings(
     Json(mut patch): Json<Map<String, Value>>,
 ) -> ApiResult<Response> {
     let expected = expected_version(&headers, &mut patch)?;
+    let existing = existing_tokens(&mut patch);
     let mut tx = state.db.begin().await?;
     // The row lock serialises edits, so the version check cannot race.
-    let before = settings::load(&mut *tx, true).await?;
+    let before = settings::load(&mut *tx, Lock::Update).await?;
     if let Some(v) = expected
         && v != before.version
     {
@@ -213,7 +259,23 @@ async fn update_settings(
         );
         return Ok(res);
     }
-    let next = before.settings.patched(&patch)?;
+    let (next, existing) = match (before.settings.patched(&patch), existing) {
+        (Ok(next), Ok(existing)) => {
+            check_existing(
+                before.settings.max_token_lifetime_days,
+                next.max_token_lifetime_days,
+                existing,
+            )?;
+            (next, existing)
+        }
+        // Every mistake is reported together.
+        (Err(ApiError::Validation(mut errors)), Err(more)) => {
+            errors.extend(more);
+            return Err(ApiError::Validation(errors));
+        }
+        (Err(e), _) => return Err(e),
+        (_, Err(errors)) => return Err(ApiError::Validation(errors)),
+    };
     let mut changes = before.settings.diff(&next);
     // Re-saving a key whose stored value was unusable repairs it, even when
     // the new value equals the default it was falling back to.
@@ -223,7 +285,7 @@ async fn update_settings(
             json!({ "before": "(unreadable)", "after": repaired.get(key).cloned().unwrap_or(Value::Null) })
         });
     }
-    if changes.is_empty() {
+    if changes.is_empty() && existing.is_none() {
         tx.rollback().await?;
         return Ok(respond(
             StatusCode::OK,
@@ -231,29 +293,85 @@ async fn update_settings(
             &admin_view(&state, &before).await?,
         ));
     }
-    let stored = settings::save(&mut *tx, &next, &changes, admin.actor().user_id()).await?;
+    let actor = admin.actor();
+    let stored = if changes.is_empty() {
+        before
+    } else {
+        settings::save(&mut *tx, &next, &changes, actor.user_id()).await?
+    };
+    let mut data = json!({ "changes": changes, "version": stored.version });
+    let mut tokens_changed = None;
+    if let (Some(action), Some(max)) = (existing, next.max_token_lifetime_days) {
+        let count = token_policy::apply(&mut tx, &state.events, max, action).await?;
+        data["existing_tokens"] = action.audit_data(count);
+        tokens_changed = Some(count);
+    }
     audit::record(
         &mut *tx,
-        admin.actor().entry(
-            "instance.settings_update",
-            "instance",
-            &"settings",
-            json!({ "changes": changes, "version": stored.version }),
-        ),
+        actor.entry("instance.settings_update", "instance", &"settings", data),
     )
     .await?;
-    state
-        .events
-        .publish(&mut *tx, &settings::updated_event(stored.version))
-        .await?;
+    if !changes.is_empty() {
+        state
+            .events
+            .publish(&mut *tx, &settings::updated_event(stored.version))
+            .await?;
+    }
     tx.commit().await?;
     // This pod sees its own change immediately; others on the event.
     let stored = state.instance.store(stored);
-    Ok(respond(
-        StatusCode::OK,
-        stored.version,
-        &admin_view(&state, &stored).await?,
-    ))
+    let view = AdminSettings {
+        tokens_changed,
+        ..admin_view(&state, &stored).await?
+    };
+    Ok(respond(StatusCode::OK, stored.version, &view))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PreviewParams {
+    /// The maximum to try: 30, 90 or 365.
+    max_lifetime_days: u32,
+}
+
+/// What a maximum API token lifetime would affect.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TokenPolicyPreview {
+    pub max_lifetime_days: u32,
+    /// Working tokens that never expire, or expire later than this maximum
+    /// after their creation.
+    pub tokens: i64,
+    /// How many people they belong to.
+    pub owners: i64,
+}
+
+/// How many API tokens are over a maximum lifetime, before setting it. With
+/// the maximum in force: how many an earlier `keep` or grace period left.
+#[utoipa::path(
+    get, path = "/admin/token-policy/preview", tag = "admin", operation_id = "previewTokenPolicy",
+    params(PreviewParams),
+    responses(
+        (status = 200, body = TokenPolicyPreview),
+        (status = 401, body = Problem), (status = 403, body = Problem),
+        (status = 422, body = Problem),
+    ),
+    extensions(("x-oxidocket-admin" = json!(true))),
+)]
+async fn preview_token_policy(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    QueryParams(params): QueryParams<PreviewParams>,
+) -> ApiResult<Json<TokenPolicyPreview>> {
+    let max = params.max_lifetime_days;
+    if let Some(problem) = token_policy::days_error(max) {
+        return Err(ApiError::invalid("max_lifetime_days", problem));
+    }
+    let over = token_policy::over_limit(&state.db, max).await?;
+    Ok(Json(TokenPolicyPreview {
+        max_lifetime_days: max,
+        tokens: over.tokens,
+        owners: over.owners,
+    }))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -319,5 +437,6 @@ async fn get_instance(State(state): State<AppState>) -> ApiResult<Json<InstanceI
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_settings, update_settings))
+        .routes(routes!(preview_token_policy))
         .routes(routes!(get_instance))
 }

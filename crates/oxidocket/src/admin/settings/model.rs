@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 use super::signup::{SignupPolicy, normalize_entry, rule_errors};
 use crate::{
+    auth::token_policy,
     error::{ApiError, ApiResult},
     users,
     work::projects::Visibility,
@@ -97,6 +98,10 @@ pub struct Settings {
     pub default_project_visibility: Visibility,
     /// `null`: follow `OXIDOCKET_SESSION_TTL_HOURS`. Applies to new sessions.
     pub session_ttl_hours: Option<u32>,
+    /// The longest an API token may live, in days: 30, 90 or 365. `null`: no
+    /// maximum. Existing tokens keep their expiry unless `existing_tokens`
+    /// says otherwise.
+    pub max_token_lifetime_days: Option<u32>,
     pub maintenance: Maintenance,
 }
 
@@ -110,6 +115,7 @@ impl Default for Settings {
             signup: None,
             default_project_visibility: Visibility::Private,
             session_ttl_hours: None,
+            max_token_lifetime_days: None,
             maintenance: Maintenance::default(),
         }
     }
@@ -261,6 +267,12 @@ impl Settings {
             &mut s.session_ttl_hours,
             &mut problems,
         );
+        field(
+            map,
+            "max_token_lifetime_days",
+            &mut s.max_token_lifetime_days,
+            &mut problems,
+        );
         field(map, "maintenance", &mut s.maintenance, &mut problems);
         // Values that parse but break the rules (e.g. edited by hand) are
         // not trusted either.
@@ -282,6 +294,9 @@ impl Settings {
             "banner" => self.banner.clone_from(&d.banner),
             "signup" => self.signup.clone_from(&d.signup),
             "session_ttl_hours" => self.session_ttl_hours = d.session_ttl_hours,
+            "max_token_lifetime_days" => {
+                self.max_token_lifetime_days = d.max_token_lifetime_days;
+            }
             "maintenance" => self.maintenance.clone_from(&d.maintenance),
             _ => {}
         }
@@ -323,6 +338,7 @@ impl Settings {
                 "signup" => set(key, &mut n.signup, value),
                 "default_project_visibility" => set(key, &mut n.default_project_visibility, value),
                 "session_ttl_hours" => set(key, &mut n.session_ttl_hours, value),
+                "max_token_lifetime_days" => set(key, &mut n.max_token_lifetime_days, value),
                 "maintenance" => set(key, &mut n.maintenance, value),
                 _ => Err((key.clone(), "is not a known setting".to_owned())),
             };
@@ -421,6 +437,13 @@ impl Settings {
                 [format!("must be between 1 and {MAX_SESSION_TTL_HOURS}")],
             );
         }
+        if let Some(days) = self.max_token_lifetime_days {
+            add(
+                &mut errs,
+                "max_token_lifetime_days",
+                token_policy::days_error(days),
+            );
+        }
         let m = &self.maintenance;
         if let Some(msg) = &m.message {
             add(
@@ -493,14 +516,24 @@ mod tests {
             "default_theme": "neon",
             "future_setting": true,
             "session_ttl_hours": 0,
+            "max_token_lifetime_days": 31,
             "signup": { "mode": "domains", "allowed_domains": [] },
         }));
         assert_eq!(s.instance_name, "Acme");
         assert_eq!(s.default_theme, Theme::Dark);
         assert_eq!(s.session_ttl_hours, None, "invalid values are not trusted");
+        assert_eq!(s.max_token_lifetime_days, None);
         assert!(s.signup.is_none());
         let keys: Vec<&String> = problems.keys().collect();
-        assert_eq!(keys, ["default_theme", "session_ttl_hours", "signup"]);
+        assert_eq!(
+            keys,
+            [
+                "default_theme",
+                "max_token_lifetime_days",
+                "session_ttl_hours",
+                "signup"
+            ]
+        );
         assert!(problems["default_theme"].contains("must be one of dark, light, system"));
         let (d, none) = Settings::from_stored(&Value::Null);
         assert_eq!(d, Settings::default());

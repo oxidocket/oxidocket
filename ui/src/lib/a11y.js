@@ -68,3 +68,16 @@ export function focusPageHeading(root) {
   target.focus({ preventScroll: true });
   return target;
 }
+
+/** The page below the shell: gets focus when what had it is gone for good. */
+export const pageMain = () => document.getElementById('main');
+
+/**
+ * Give focus back to `el`, or to the page when it is gone or in a part that is
+ * switched off. A disabled button is only busy: whoever disabled it sees to it.
+ * @param {HTMLElement | null | undefined} el
+ */
+export function giveFocus(el) {
+  if (!el || (el.isConnected && /** @type {any} */ (el).disabled)) return;
+  (el.isConnected && !el.closest('[inert]') ? el : pageMain())?.focus({ preventScroll: true });
+}

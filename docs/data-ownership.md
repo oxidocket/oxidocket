@@ -359,6 +359,9 @@ Guidance:
    - The plan warns that the instance settings will be replaced, and that
      each SSO provider arrives disabled: review it, enter its secret if it
      needs one (Admin → Authentication), then enable it.
+   - If the archive sets a [maximum API token
+     lifetime](operations.md#maximum-api-token-lifetime), API tokens that exist
+     here keep their expiry. The plan warns how many are over it.
    - If the old instance had username/password sign-on switched off, the
      import leaves it **on**: the providers arrive without secrets, so
      switching it off would lock everyone out. Enter the secrets, check that

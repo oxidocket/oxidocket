@@ -9,6 +9,9 @@ use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
 use crate::auth::master_key::MasterKeyHash;
 
+/// [`Config::settings_wait`]: a change of the settings takes milliseconds.
+const SETTINGS_WAIT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct Config {
     /// `OXIDOCKET_DATABASE_URL` (falls back to `DATABASE_URL`).
@@ -52,6 +55,9 @@ pub struct Config {
     /// (ingress, load balancer) append to `X-Forwarded-For`. The client IP is
     /// taken that many entries from the right; 0 ignores the header.
     pub trusted_proxy_hops: usize,
+    /// How long a request waits for the instance settings while they change
+    /// ([`SETTINGS_WAIT`]; only tests have another value).
+    pub settings_wait: Duration,
     /// Brute-force limits for login and signup.
     pub login_limits: LoginLimits,
     /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
@@ -268,6 +274,7 @@ impl Config {
             force_local_login: flag("OXIDOCKET_FORCE_LOCAL_LOGIN", false)?,
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
+            settings_wait: SETTINGS_WAIT,
             login_limits: LoginLimits {
                 per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
                 per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
@@ -298,6 +305,7 @@ impl Config {
             force_local_login: false,
             allow_signup: false,
             trusted_proxy_hops: 0,
+            settings_wait: SETTINGS_WAIT,
             login_limits: LoginLimits::default(),
             metrics_listen: None,
             metrics_token: None,

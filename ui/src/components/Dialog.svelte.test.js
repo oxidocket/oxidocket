@@ -4,19 +4,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import DialogHarness from './__fixtures__/DialogHarness.svelte';
+import { modelModals } from './__fixtures__/modal.js';
 
-// jsdom has <dialog> but not its modal behaviour. Model what browsers do on
-// showModal(): open it and focus the first focusable element (the ×).
-beforeAll(() => {
-  HTMLDialogElement.prototype.showModal = function () {
-    this.setAttribute('open', '');
-    this.querySelector('button, input, select, textarea, a[href]')?.focus();
-  };
-  HTMLDialogElement.prototype.close = function () {
-    this.removeAttribute('open');
-    this.dispatchEvent(new Event('close'));
-  };
-});
+beforeAll(modelModals);
 
 let component;
 afterEach(() => {

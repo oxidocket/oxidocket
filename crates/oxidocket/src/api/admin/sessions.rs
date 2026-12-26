@@ -190,7 +190,7 @@ async fn sign_out_everywhere(
     users::require(&mut *tx, id).await?;
     let sessions_revoked = session::destroy_all_for_user(&mut *tx, id).await?;
     let tokens_revoked = if params.revoke_tokens {
-        users::revoke_all_tokens(&mut *tx, id).await?
+        users::revoke_all_tokens(&mut tx, id).await?
     } else {
         0
     };

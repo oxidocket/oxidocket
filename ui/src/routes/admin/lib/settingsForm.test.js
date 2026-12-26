@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  chooseMaximum,
   conflictRows,
   describeValue,
   fieldErrors,
@@ -11,9 +12,12 @@ import {
   isoToLocal,
   localToIso,
   maintenanceChange,
+  maximumMoved,
   mergePatch,
+  mustDecide,
   parseDomains,
   rebaseForm,
+  requestBody,
   toForm,
   toPatch,
 } from './settingsForm.js';
@@ -26,6 +30,7 @@ const base = {
   signup: null,
   default_project_visibility: 'private',
   session_ttl_hours: null,
+  max_token_lifetime_days: null,
   maintenance: { enabled: false, message: null, expected_end_at: null },
   effective: { signup: { enabled: false, mode: 'off', allowed_domains: [], source: 'environment' }, session_ttl_hours: 336, session_ttl_source: 'environment', banner_active: false },
   version: 3,
@@ -115,6 +120,112 @@ describe('toPatch', () => {
   });
 });
 
+describe('the maximum token lifetime', () => {
+  const with90 = { ...base, max_token_lifetime_days: 90 };
+  /** The form over `b` with another maximum and a decision. */
+  const edited = (b, max, tokens) => {
+    const f = toForm(b);
+    chooseMaximum(f, max);
+    Object.assign(f.existing_tokens, tokens);
+    return f;
+  };
+
+  it('asks for a decision only when it gets shorter', () => {
+    const ask = (b, max) => mustDecide(edited(b, max), b);
+    expect([ask(base, 'none'), ask(base, '365'), ask(with90, '30')]).toEqual([false, true, true]);
+    expect([ask(with90, '90'), ask(with90, '365'), ask(with90, 'none')]).toEqual([false, false, false]);
+  });
+
+  it('has nothing preselected, and refuses to save without a decision', () => {
+    const f = edited(base, '90');
+    expect(f.existing_tokens.action).toBe('');
+    expect(localErrors(f, base)).toEqual({ 'existing_tokens.action': ['Choose what happens to existing tokens.'] });
+    for (const days of ['', '0', '366', '1.5', 'x']) {
+      expect(localErrors(edited(base, '90', { action: 'grace', days }), base)).toEqual({ 'existing_tokens.days': ['must be between 1 and 365'] });
+    }
+    expect(localErrors(edited(base, '90', { action: 'grace', days: '365' }), base)).toEqual({});
+    expect(localErrors(edited(with90, 'none'), with90)).toEqual({});
+  });
+
+  it('sends the decision with the change, but does not count it as a change', () => {
+    const f = edited(base, '90', { action: 'grace', days: '14' });
+    expect(toPatch(f, base)).toEqual({ max_token_lifetime_days: 90 });
+    expect(requestBody(f, base)).toEqual({ max_token_lifetime_days: 90, existing_tokens: { action: 'grace', days: 14 } });
+    expect(requestBody(edited(base, '90', { action: 'expire_now' }), base).existing_tokens).toEqual({ action: 'expire_now' });
+    expect(requestBody(edited(with90, '365', { action: 'expire_now' }), with90)).toEqual({ max_token_lifetime_days: 365 });
+  });
+
+  it('undoing the change leaves nothing to save, and choosing it again asks again', () => {
+    const f = edited(base, '90', { action: 'expire_now' });
+    chooseMaximum(f, 'none');
+    expect(requestBody(f, base)).toEqual({});
+    chooseMaximum(f, '90');
+    expect(f.existing_tokens.action).toBe('');
+  });
+
+  it('after a save, does not repeat the decision', () => {
+    const f = toForm(with90);
+    f.instance_name = 'Acme';
+    expect(requestBody(f, with90)).toEqual({ instance_name: 'Acme' });
+  });
+
+  it('an error goes away once the maximum or the decision changes', () => {
+    const f = edited(base, '90');
+    const errors = fieldErrors(localErrors(f, base)).byField;
+    expect(hiddenFieldErrors(errors, f, base)).toEqual([]);
+    expect(currentErrors(errors, structuredClone(f), f)).toEqual(errors);
+    expect(currentErrors(errors, structuredClone(f), edited(base, '90', { action: 'keep' }))).toEqual({});
+    expect(currentErrors(errors, structuredClone(f), edited(base, '30'))).toEqual({});
+    expect(fieldErrors({ existing_tokens: ['x'] }).byField).toEqual({ 'existing_tokens.action': ['x'] });
+  });
+
+  it('keeps the decision when other settings change underneath, drops it when the maximum does', () => {
+    const f = edited(base, '30', { action: 'grace', days: '7' });
+    const named = { ...base, instance_name: 'Theirs' };
+    expect(maximumMoved(base, named, f)).toBe(false);
+    expect(requestBody(rebaseForm(f, base, named), named)).toEqual(requestBody(f, base));
+
+    expect(maximumMoved(base, with90, f)).toBe(true);
+    const moved = rebaseForm(f, base, with90);
+    expect(moved.max_token_lifetime).toBe('30');
+    expect(localErrors(moved, with90)).toHaveProperty(['existing_tokens.action']);
+  });
+
+  it('saves the decision on top of theirs, and none for a maximum only they changed', () => {
+    const f = edited(base, '30', { action: 'expire_now' });
+    expect(requestBody(f, base, { ...base, instance_name: 'Theirs' })).toEqual({ max_token_lifetime_days: 30, existing_tokens: { action: 'expire_now' } });
+    const other = toForm(with90);
+    other.instance_name = 'Mine';
+    expect(requestBody(other, with90, base)).toEqual({ instance_name: 'Mine' });
+  });
+
+  it('notices a decision that became necessary or pointless meanwhile', () => {
+    const looser = edited(with90, '365');
+    expect(mustDecide(looser, with90)).toBe(false);
+    expect(maximumMoved(with90, base, looser)).toBe(true);
+    expect(mustDecide(rebaseForm(looser, with90, base), base)).toBe(true);
+
+    const same = edited(base, '90', { action: 'expire_now' });
+    expect(requestBody(rebaseForm(same, base, with90), with90)).toEqual({});
+
+    const other = toForm(base);
+    other.instance_name = 'Mine';
+    expect(maximumMoved(base, with90, other)).toBe(false);
+  });
+
+  it('is no difference to review when both chose the same', () => {
+    expect(conflictRows(base, with90, edited(base, '90', { action: 'keep' }))).toEqual([]);
+    const mine = edited(base, '90', { action: 'keep' });
+    mine.instance_name = 'Mine';
+    expect(conflictRows(base, with90, mine).map((r) => r.key)).toEqual(['instance_name']);
+  });
+
+  it('is described in words', () => {
+    expect([null, 30, 365].map((v) => describeValue('max_token_lifetime_days', v))).toEqual(['No maximum', '30 days', '1 year']);
+    expect(conflictRows(base, with90, edited(base, '30'))).toMatchObject([{ label: 'Maximum API token lifetime', theirs: '90 days', mine: '30 days', clash: true }]);
+  });
+});
+
 describe('fieldErrors', () => {
   it('maps nested API paths onto form fields and collects the rest', () => {
     const { byField, other } = fieldErrors({
@@ -151,11 +262,11 @@ describe('hiddenFieldErrors', () => {
   it('collects errors for fields the form is not showing', () => {
     const f = toForm(base);
     const byField = { 'banner.expires_at': ['must be in the future'], instance_name: ['x'], 'signup.allowed_domains': ['bad'] };
-    expect(hiddenFieldErrors(byField, f).map((e) => e.path)).toEqual(['banner.expires_at', 'signup.allowed_domains']);
+    expect(hiddenFieldErrors(byField, f, base).map((e) => e.path)).toEqual(['banner.expires_at', 'signup.allowed_domains']);
     f.banner_on = true;
     f.signup_source = 'settings';
     f.signup.mode = 'domains';
-    expect(hiddenFieldErrors(byField, f)).toEqual([]);
+    expect(hiddenFieldErrors(byField, f, base)).toEqual([]);
   });
 });
 
@@ -167,27 +278,27 @@ describe('localErrors', () => {
     return f;
   };
   it('checks the banner message as the server does (length, control characters)', () => {
-    expect(localErrors(form())).toEqual({});
+    expect(localErrors(form(), base)).toEqual({});
     const empty = form();
     empty.banner.message = '   ';
-    expect(localErrors(empty)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
+    expect(localErrors(empty, base)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
     const long = form();
     long.banner.message = '😀'.repeat(4001);
-    expect(localErrors(long)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
+    expect(localErrors(long, base)).toEqual({ 'banner.message': ['must be 1 to 4000 characters'] });
     long.banner.message = '😀'.repeat(4000); // characters, not UTF-16 units
-    expect(localErrors(long)).toEqual({});
+    expect(localErrors(long, base)).toEqual({});
     const ctrl = form();
     ctrl.banner.message = 'Hi\u0007 there\nand\ttabs';
-    expect(localErrors(ctrl)).toEqual({ 'banner.message': ['must not contain control characters'] });
+    expect(localErrors(ctrl, base)).toEqual({ 'banner.message': ['must not contain control characters'] });
   });
   it('ignores a banner that is off and checks a non-empty maintenance message', () => {
     const f = form();
     f.banner_on = false;
     f.banner.message = '';
     f.maintenance.message = 'x'.repeat(1001);
-    expect(localErrors(f)).toEqual({ 'maintenance.message': ['must be 1 to 1000 characters'] });
+    expect(localErrors(f, base)).toEqual({ 'maintenance.message': ['must be 1 to 1000 characters'] });
     f.maintenance.message = '  ';
-    expect(localErrors(f)).toEqual({});
+    expect(localErrors(f, base)).toEqual({});
   });
 });
 

@@ -23,6 +23,7 @@ pub mod master_key;
 pub mod password;
 pub mod session;
 pub mod token;
+pub mod token_policy;
 
 use axum::{
     extract::{FromRequestParts, OptionalFromRequestParts},
@@ -112,8 +113,10 @@ pub struct TokenIdentity {
 /// not revoked, not expired. One text for both ways of reading it.
 macro_rules! usable_token {
     () => {
-        "t.token_hash = ANY($1) AND u.id = t.user_id AND u.is_active
-            AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())"
+        concat!(
+            "t.token_hash = ANY($1) AND u.id = t.user_id AND u.is_active AND ",
+            token_policy::active!()
+        )
     };
 }
 

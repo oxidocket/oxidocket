@@ -66,6 +66,7 @@ crates/oxidocket/
     auth/                AuthUser/AdminUser extractors, sessions, tokens, passwords, authz
     email/               outgoing email: email::send, SendGrid and SES clients, SigV4
     invitations.rs       invitations by email: token, send job (admin side: api/admin, accepting: api/auth)
+    token_warnings.rs    email before API tokens expire (their maximum lifetime: auth/token_policy.rs)
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
@@ -127,6 +128,16 @@ docs/                    this file, API and admin guides
   builds must not need a live database.
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
+- **Lock order.** A transaction that locks several of these takes them in this
+  order: the settings row; people (the active administrators by id, if it needs
+  them, and then the person it changes); that person's sessions; `api_tokens`
+  rows (by id). A new row that refers to a token locks it too, so insert several
+  in the order of the token ids.
+- Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
+  waits for everyone who only refers to a person, such as an audit entry or an
+  import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
+  person never waits, so it has no place in the order. `tests/lock_order.rs`
+  checks both rules.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 

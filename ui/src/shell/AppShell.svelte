@@ -3,6 +3,7 @@
 <script>
   import Sidebar from './Sidebar.svelte';
   import InstanceNotices from './InstanceNotices.svelte';
+  import TokenNotice from './TokenNotice.svelte';
   import TopBar from './TopBar.svelte';
   import CommandPalette from './CommandPalette.svelte';
   import ShortcutsHelp from './ShortcutsHelp.svelte';
@@ -61,6 +62,7 @@
   {/if}
   <div class="main-col">
     <InstanceNotices />
+    <TokenNotice />
     <TopBar />
     <main id="main" tabindex="-1">
       {@render children()}

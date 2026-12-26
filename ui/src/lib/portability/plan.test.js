@@ -61,12 +61,17 @@ describe('plan review', () => {
     expect(groups[0].title).toBe('Review before applying');
   });
 
+it('asks to check a maximum that existing API tokens are over', () => {
+  expect(groupWarnings([{ code: 'tokens_over_maximum', message: 'x' }])[0].title).toBe('Worth checking');
+});
+
 it('shows the settings diff in words, nested settings one field at a time', () => {
   const rows = settingsRows({
     instance_name: { before: 'OxiDocket', after: 'Acme Tracker' },
     signup: { before: { mode: 'open', allowed_domains: [] }, after: { mode: 'off', allowed_domains: [] } },
     session_ttl_hours: { before: 24, after: 2000 },
     banner: { before: null, after: { message: '**Welcome**', severity: 'info' } },
+    max_token_lifetime_days: { before: null, after: 90 },
     default_project_visibility: { before: 'private', after: 'internal' },
     future_thing: { before: null, after: { a_b: 1 } },
   });
@@ -76,6 +81,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     { key: 'default_project_visibility', label: 'New project visibility', before: 'Members only', after: 'Everyone signed on', risky: false },
     { key: 'future_thing.a_b', label: 'Future thing › a b', before: 'none', after: '1', risky: false },
     { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
+    { key: 'max_token_lifetime_days', label: 'Maximum API token lifetime', before: 'No maximum', after: '90 days', risky: true },
     { key: 'session_ttl_hours', label: 'Session length', before: '24 hours', after: '2000 hours', risky: true },
     { key: 'signup.mode', label: 'Who can sign up', before: 'Open to anyone', after: 'Off', risky: true },
   ]);

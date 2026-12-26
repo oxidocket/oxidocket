@@ -14,6 +14,7 @@
   import { describeAgent, formatDateTime, relativeTime } from '../../lib/format.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
+  import { loadTokens } from '../../state/tokens.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 
@@ -45,6 +46,7 @@
       await api.post('/me/password', { current_password: current, new_password: next, revoke_tokens: revokeTokens }, { auth: false });
       saved('Password', { verb: 'changed', detail: revokeTokens ? 'Your other sessions were signed out and your API tokens revoked.' : 'Your other sessions were signed out.' });
       current = next = confirm = '';
+      if (revokeTokens) loadTokens({ force: true });
       revokeTokens = false;
       loadSessions();
     } catch (err) {

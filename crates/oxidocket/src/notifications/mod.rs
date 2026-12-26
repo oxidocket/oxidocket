@@ -283,7 +283,7 @@ pub async fn run_job(state: AppState, job: Job) -> anyhow::Result<Value> {
 }
 
 /// Keep bookkeeping bounded: forget processed events and finished fan-out
-/// jobs after a week (jobs are retried within hours, never weeks).
+/// jobs after a week.
 async fn prune(conn: &mut PgConnection) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM notification_events WHERE id IN (
@@ -291,15 +291,7 @@ async fn prune(conn: &mut PgConnection) -> sqlx::Result<()> {
     )
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "DELETE FROM jobs WHERE id IN (
-             SELECT id FROM jobs WHERE kind = $1 AND status = 'succeeded'
-                AND finished_at < now() - interval '7 days' LIMIT 500)",
-    )
-    .bind(JOB)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    jobs::prune(&mut *conn, JOB, &["succeeded"]).await
 }
 
 /// Who should hear about `a`, and why (before visibility and settings).
