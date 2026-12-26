@@ -354,7 +354,7 @@ pub(super) async fn insert(
                                tickets_enabled, pages_enabled, created_at, updated_at)
          VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true,
                  COALESCE($6, now()), COALESCE($7, now()))
-         ON CONFLICT (owner_id) DO NOTHING",
+         ON CONFLICT (owner_id) WHERE owner_id IS NOT NULL DO NOTHING",
     )
     .bind(id)
     .bind(format!("~{}", Uuid::new_v4().simple()))

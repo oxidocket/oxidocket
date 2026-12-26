@@ -137,6 +137,9 @@ pub async fn add(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
+    // The project first, here and below: what a member can see follows by a
+    // trigger, which locks more (docs/ARCHITECTURE.md, Database).
+    lock_project(conn, project_id).await?;
     if !super::is_active_user(&mut *conn, user_id).await? {
         return Err(ApiError::invalid("user_id", "no such active user"));
     }
@@ -166,13 +169,13 @@ pub async fn add(
     get(&mut *conn, key, project_id, user_id).await
 }
 
-/// Fails if removing `user_id`'s admin role would leave no admin member.
+/// Fails if removing `user_id`'s admin role would leave no admin member. The
+/// caller holds the project's lock.
 async fn ensure_other_admin(
     conn: &mut PgConnection,
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    lock_project(conn, project_id).await?;
     let others: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM project_members m JOIN users u ON u.id = m.user_id
           WHERE m.project_id = $1 AND m.role = 'admin' AND m.user_id <> $2 AND u.is_active",
@@ -196,6 +199,7 @@ pub async fn change_role(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
+    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == role {
         return Ok(current);
@@ -230,6 +234,7 @@ pub async fn remove(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
+    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == ProjectRole::Admin {
         ensure_other_admin(conn, project_id, user_id).await?;

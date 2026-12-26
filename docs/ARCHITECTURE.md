@@ -141,8 +141,9 @@ docs/                    this file, API and admin guides
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
 - **Lock order.** A transaction that locks several of these takes them in this
-  order: the settings row; people (the active administrators by id, if it needs
-  them, and then the person it changes); that person's sessions; `api_tokens`
+  order: the settings row; people (the person it changes and, if it needs them,
+  the active administrators, in one statement by id: `guards::lock_admins`);
+  that person's sessions; `api_tokens`
   rows (by id). A new row that refers to a token locks it too, so insert several
   in the order of the token ids. Attachments come last: after
   the project row, the row whose text refers to the files and its `pi` values
@@ -175,11 +176,23 @@ docs/                    this file, API and admin guides
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
-- Inside projects the order is: the project rows by id (`work::lock_project`),
-  then their content, then the counters kept by triggers (`page_text_usage`),
-  then `space_names`, then `pi_values`. Every write to a page holds its
-  project's lock, and a move to another project holds both.
+- After people come projects: the project rows by id (`work::lock_project`),
+  then their content, then `notification_areas` (by person, project and area),
+  then `notifications` (by id), then the counters kept by triggers
+  (`page_text_usage`), then `space_names`, then `pi_values`. Every write to a
+  page holds its project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
+- **Whatever changes who can see something locks the project first**: its
+  settings, members, sharing and owner. A trigger then marks the notifications
+  that come into view, which locks rows of many people (migration 1005). The
+  settings row and a person's row do the same for what is changed there, so
+  change them after everything else that locks people, tokens or projects.
+- Never lock a project `FOR UPDATE` either, and keep unique indexes on
+  `projects` and `users` partial, unless the column never changes: otherwise
+  a change of it waits for all references, and they for it.
+- A reader's look at the inbox locks as well (`notification_areas_hold`), but
+  never waits. A deadlock is not tried again in a request, only in a job: there
+  is no one place that begins all transactions.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 

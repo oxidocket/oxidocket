@@ -418,11 +418,7 @@ async fn update_user(
     let mut tx = state.db.begin().await?;
     // Lock every active admin row first: concurrent demotions serialise here,
     // so two admins cannot demote each other into an admin-less instance.
-    let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let admins = crate::sso::guards::lock_admins(&mut tx, Some(id)).await?;
     let before = users::get(&mut *tx, &state.config.secret_key, id).await?;
     let loses_admin = changes.is_admin == Some(false) || changes.is_active == Some(false);
     if loses_admin && admins == [id] {

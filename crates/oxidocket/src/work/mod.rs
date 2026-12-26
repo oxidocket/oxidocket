@@ -174,7 +174,8 @@ pub async fn publish_item(
 }
 
 /// Take the per-project write lock. Serialises key allocation, ranking,
-/// hierarchy changes and last-admin checks within one project.
+/// hierarchy changes, members and last-admin checks within one project. Before
+/// anything else of the project; the order is in docs/ARCHITECTURE.md (Database).
 pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> ApiResult<()> {
     sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR NO KEY UPDATE")
         .bind(project_id)

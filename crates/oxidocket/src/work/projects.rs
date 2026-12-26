@@ -440,11 +440,7 @@ pub async fn update(
     errors.finish()?;
 
     // The project row first (see `comments::update`): then its values.
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| ApiError::not_found("project"))?;
+    super::lock_project(conn, id).await?;
     let before = get(&mut *conn, secret, actor, id).await?;
     // Under the lock: another request may just have switched the other one off.
     let mut errors = FieldErrors::default();
