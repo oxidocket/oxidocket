@@ -90,7 +90,7 @@
   </a>
 {/snippet}
 
-<nav class="sidebar" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
+<nav class="sidebar stays" class:collapsed class:open={ui.mobileNavOpen} aria-label="Main">
   <div class="head">
     <a href="/" class="brand" aria-label="{instance.name} home">
       <Logo size={26} wordmark={!collapsed} name={instance.name} src={instance.logo_url} />

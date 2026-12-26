@@ -171,12 +171,74 @@ describe('issues while a key is typed', () => {
   });
 });
 
+// The list has the arrow keys and Enter: it may not open while someone only reads or moves about.
+describe('opens for what is typed, and only that', () => {
+  /** `|` is the caret. */
+  const see = async (text, how) => {
+    const [before, after] = text.split('|');
+    suggest.check(before, how, { at: before.length, after });
+    await pass();
+    return suggest.open;
+  };
+  it.each(['caret', 'change', 'delete'])('not for a %s that ends at a word', async (how) => {
+    await see('Ask @ada now|', 'caret');
+    expect(await see('Ask @ada| now', how)).toBe(false);
+    expect(press('Enter')).toEqual([false, false]);
+    expect(press('ArrowUp')).toEqual([false, false]);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+  it('closes when the caret leaves the word, or moves in it, and stays closed on the way back', async () => {
+    for (const to of ['Ask| @a', 'Ask @|a']) {
+      expect(await see('Ask @a|', 'insert')).toBe(true);
+      expect(await see(to, 'caret')).toBe(false);
+      expect(await see('Ask @a|', 'caret')).toBe(false);
+      await see('|', 'caret');
+    }
+  });
+  it('stays for a key that moved nothing', async () => {
+    await see('Ask @a|', 'insert');
+    expect(await see('Ask @a|', 'caret')).toBe(true);
+  });
+  it('opens again for the next letter, at the end of the word', async () => {
+    await see('Ask @a|', 'caret');
+    expect(await see('Ask @ad|', 'insert')).toBe(true);
+  });
+  it('not in the middle of a word that was there', async () => {
+    await see('Ask @a|da', 'caret');
+    expect(await see('Ask @ax|da', 'insert')).toBe(false);
+  });
+  it('for letters taken back in the word, but not for a space taken back after it', async () => {
+    await see('Ask @adx|', 'caret');
+    expect(await see('Ask @ad|', 'delete')).toBe(true);
+    await see('Ask @ad now|', 'caret');
+    await see('Ask @ad |', 'delete');
+    expect(await see('Ask @ad|', 'delete')).toBe(false);
+  });
+  it('follows undo and a paste while it is open, and closes when they lead elsewhere', async () => {
+    await see('Ask @a|', 'insert');
+    expect(await see('Ask @ad|', 'change')).toBe(true);
+    expect(await see('Ask @ad and @a|', 'change')).toBe(false);
+  });
+  it('not for a new line or list before the same words', async () => {
+    await see('@ada|', 'caret');
+    suggest.check('@ada', 'insert', { at: 12 });
+    await pass();
+    expect(suggest.open).toBe(false);
+  });
+});
+
 describe('the keys', () => {
   it('belong to the input method while a word is composed', async () => {
     await type('[[');
     const e = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, isComposing: true });
     expect(suggest.key(e)).toBe(false);
     expect(e.defaultPrevented).toBe(false);
+    expect(picked).toEqual([]);
+  });
+  it('and so does the Enter that ended it, which WebKit sends after the composition', async () => {
+    await type('[[');
+    const e = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, cancelable: true });
+    expect(suggest.key(e)).toBe(false);
     expect(picked).toEqual([]);
   });
   it('Enter before the answer waits for it, and takes the best for all you typed', async () => {

@@ -19,6 +19,7 @@
   import { isHeavy } from '../lib/denseText.js';
   import { fileIds, replaceIds, withoutFiles } from '../lib/attachments.js';
   import { mentionNames } from '../lib/mentions.js';
+  import { reveal } from '../lib/reveal.js';
   import { typedText } from '../lib/typeahead.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
@@ -342,9 +343,13 @@
   const isAdding = $derived(looking > 0 || toPut.length > 0);
   let dragging = $state(false);
   /** @type {HTMLInputElement} */ let picker = $state();
+  /** Another text: what is still being looked at belongs to the last one. */
+  let added = 0;
   async function add(list, point) {
+    const text = added;
     looking++;
     const taken = await take(list, project).finally(() => looking--);
+    if (text !== added) return taken.forEach((u) => u.stop());
     if (!taken.length || !editor) return;
     queue(taken);
     if (rich || plain) putHeld(point);
@@ -354,6 +359,14 @@
     }
   }
   const queue = (uploads) => (toPut = [...toPut, ...uploads.map(({ id, name, isImage }) => ({ id, name, isImage }))]);
+  /** Begin again with another text. Files that are not there yet belong to the old one, which `value` may not show. */
+  export function startFrom(other) {
+    added++;
+    toPut = [];
+    coming.forEach((u) => u.stop());
+    value = other;
+    takeOver();
+  }
   /** The text is saved: go on with `rest`, and with the files that were added since. */
   export async function goOn(rest) {
     const since = coming;
@@ -413,7 +426,8 @@
       flush();
       rich.removeFile(id);
       flush();
-    } else write(withoutFiles(text, [id]));
+    } else if (source) source.change(withoutFiles(text, [id]));
+    else write(withoutFiles(text, [id]));
   }
   async function bring(stranger) {
     try {
@@ -430,6 +444,9 @@
   let blockSpot = $state.raw(null);
   let blockBar = $state();
   /** @type {HTMLElement} */ let top = $state();
+  let topHeight = $state(0);
+  /** How high the toolbar is (px). */
+  export const barHeight = () => topHeight;
   function placeBar() {
     const at = within && format.block && rich?.blockRect();
     if (!at) return void (blockSpot = null);
@@ -514,16 +531,22 @@
       stay: () => (settleSave(false), focus()),
     };
 
-  function selected(next) {
+  function selected(next, how) {
     format = next;
-    lookForPicks();
-  }
-  function lookForPicks() {
-    if (!rich || rich.composing) return;
-    suggest.check(rich.focused ? rich.textBeforeCaret() : null);
+    if (!rich) return;
+    suggest.check(rich.focused ? rich.textBeforeCaret() : null, how, rich.caret);
     if (suggest.current) placeList();
     else fromMenu = false;
   }
+  // A list below the end of the screen helps nobody.
+  $effect(() => {
+    if (!rich || !suggest.open) return;
+    const frame = requestAnimationFrame(() => {
+      const list = document.getElementById(suggest.id);
+      if (rich && list) reveal(holder, { top: rich.caretRect().top, bottom: list.getBoundingClientRect().bottom + 8 });
+    });
+    return () => cancelAnimationFrame(frame);
+  });
   const placeList = () => (spot = besideCaret(suggest.current.source.id === 'people' ? 240 : 440));
   /** Under the caret, and inside the editor on both sides, also when its width changes. */
   function besideCaret(room) {
@@ -668,7 +691,7 @@
   ondragleave={(e) => !editor.contains(e.relatedTarget) && (dragging = false)}
   onpointerenter={() => mode === RICH && phase === 'idle' && import('./rich.js').catch(() => {})}
 >
-  <div class="bar" bind:this={top}>
+  <div class="bar stays" bind:this={top} bind:offsetHeight={topHeight}>
     {#if mode === RICH && !unavailable}
       <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
     {:else}
@@ -706,7 +729,6 @@
       hidden={phase !== 'ready'}
       bind:this={holder}
       onfocusout={() => (flush(), setTimeout(() => !rich?.focused && suggest.close(), 150))}
-      oncompositionend={() => setTimeout(lookForPicks, 30)}
       onscroll={() => (placeBar(), suggest.current && placeList())}
       onloadcapture={placeBar}
     ></div>

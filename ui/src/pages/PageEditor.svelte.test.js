@@ -10,6 +10,7 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} }, liveState: { status: 'live' } }));
 vi.mock('../state/nav.svelte.js', async (original) => ({ ...(await original()), navigate: vi.fn() }));
 
+const { rememberMode } = await import('../editor/mode.js');
 const { fakeLayout } = await import('../editor/testing.js');
 const { api, ApiError } = await import('../lib/api.js');
 const { setDraftOwner } = await import('../lib/drafts.js');
@@ -288,6 +289,43 @@ it('opens at the paragraph someone was reading, with the caret in it', async () 
     vi.unstubAllGlobals();
   }
 });
+it('puts the caret below the bars when they cover where that paragraph starts', async () => {
+  const box = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    if (this.matches('.editor > .bar')) return new DOMRect(0, 100, 100, 40);
+    const at = this.parentElement?.matches('.ProseMirror, .markdown') ? [...this.parentElement.children].indexOf(this) : 0;
+    return new DOMRect(0, 60 + at * 100, 100, 100);
+  };
+  vi.stubGlobal('scrollBy', vi.fn());
+  try {
+    opened = new Opened(page({ body: 'One\n\nTwo\n\nThree' }));
+    pageUi.place = { index: 0, of: 3, y: 60 };
+    edit();
+    await vi.waitFor(() => (flushSync(), expect(document.activeElement?.classList.contains('ProseMirror')).toBe(true)), { timeout: 4000 });
+    const at = getSelection().anchorNode;
+    expect((at.nodeType === 1 ? at : at.parentElement).textContent).toBe('Two');
+  } finally {
+    Element.prototype.getBoundingClientRect = box;
+    vi.unstubAllGlobals();
+  }
+});
+it('says how far down its bars reach while it is open', () => {
+  edit();
+  expect(document.documentElement.style.getPropertyValue('--covered')).toMatch(/^calc\(var\(--topbar-height\) \+ \d+px\)$/);
+  stop();
+  expect(document.documentElement.style.getPropertyValue('--covered')).toBe('');
+});
+it('takes a pasted title as one line, as something to undo', () => {
+  document.execCommand = vi.fn(() => false);
+  edit();
+  field().select();
+  const paste = Object.assign(new Event('paste', { bubbles: true, cancelable: true }), { clipboardData: { getData: () => ' Set\r\nup \n' } });
+  field().dispatchEvent(paste);
+  expect(paste.defaultPrevented).toBe(true);
+  expect(document.execCommand).toHaveBeenCalledWith('insertText', false, 'Set up');
+  expect(field().value).toBe('Set up');
+  delete document.execCommand;
+});
 it('Cancel asks only when there is something to lose', async () => {
   edit();
   await writeText('last words ');
@@ -338,6 +376,29 @@ describe('drafts', () => {
     stop();
     edit();
     expect(document.body.textContent).not.toContain('Restored');
+  });
+  it.each(['rich', 'source'])('can be discarded with a file on its way, which is gone with it (%s)', async (mode) => {
+    const signals = [];
+    api.upload = vi.fn((_, __, { signal } = {}) => (signals.push(signal), new Promise(() => {})));
+    api.get.mockResolvedValue({ max_file_bytes: 1e6 });
+    edit();
+    retitle('Half a tit');
+    stop();
+    rememberMode(mode);
+    edit();
+    const input = document.querySelector('input[type=file]');
+    Object.defineProperty(input, 'files', { value: [new File(['abc'], 'late.txt')] });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(api.upload).toHaveBeenCalled());
+    await vi.waitFor(() => (flushSync(), expect(document.querySelector('.editor').textContent + (document.querySelector('.editor textarea')?.value ?? '')).toContain('late.txt')));
+    button('Discard it').click();
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(field().value).toBe('Install')));
+    await tick();
+    flushSync();
+    const editor = document.querySelector('.editor');
+    expect(editor.textContent).not.toContain('late.txt');
+    expect(mode === 'rich' ? editor.querySelector('.ProseMirror').textContent : editor.querySelector('textarea').value).toBe('Old text');
   });
   it('are gone once saved', async () => {
     api.patch.mockImplementation(async () => page({ version: 2, title: 'Set up' }));

@@ -6,7 +6,7 @@
 const scrolls = (el) => /auto|scroll/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight;
 
 /** What scrolls `el`: a panel, or the page. @param {Element} el @returns {Element} */
-function scrollerOf(el) {
+export function scrollerOf(el) {
   for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) if (scrolls(up)) return up;
   return document.scrollingElement ?? document.documentElement;
 }

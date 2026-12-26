@@ -26,6 +26,7 @@ import {
 } from '@milkdown/preset-gfm';
 import { dropCursor } from '@milkdown/prose/dropcursor';
 import { gapCursor } from '@milkdown/prose/gapcursor';
+import { isHistoryTransaction } from '@milkdown/prose/history';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, Slice } from '@milkdown/prose/model';
 import { NodeSelection, Plugin, PluginKey, Selection, TextSelection } from '@milkdown/prose/state';
@@ -37,6 +38,7 @@ import { contentUrl, fileIdIn } from '../lib/attachments.js';
 import { linkedAddresses } from '../lib/bareLinks.js';
 import { isSafeHref } from '../lib/markdown.js';
 import { findMentions } from '../lib/mentions.js';
+import { reveal } from '../lib/reveal.js';
 import { addColumn, arrangedAt, arrangementOf, beside, columnsAt, deleteColumns, insertColumns, insertFiles, moveBlock, moveColumn, naturalSize, placeForBlocks, removeBlock, removeFile, setBlock, stackColumns, widthFor, writeCaption } from './blockCommands.js';
 import { namedFiles } from './copying.js';
 import { createEngine } from './engine.js';
@@ -220,10 +222,20 @@ function typeBelow(view) {
   view.dispatch(tr.setSelection(Selection.atEnd(tr.doc)));
 }
 
+const edited = new PluginKey('EDITED');
+/** What someone picked is put in. */
+const PICKED = 'oxidocket.picked';
+/** How a transaction changed the text, for the suggestions. @returns {import('./suggest.svelte.js').How} */
+function howOf(tr) {
+  if (!tr.docChanged) return 'caret';
+  if (isHistoryTransaction(tr) || tr.getMeta(PICKED) || /^(paste|drop|cut)$/.test(tr.getMeta('uiEvent'))) return 'change';
+  return tr.steps.some((s) => s.slice?.size) ? 'insert' : 'delete';
+}
+
 /**
  * @param {{ root: HTMLElement, value: string, attributes: () => Record<string, string>, files?: import('./views.js').Files & { ofData?: (html: string) => string, outside?: (text: string) => string, missing?: (id: string) => string },
  *   remoteImages: () => boolean, lookup: (name: string) => any,
- *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any) => void }} options
+ *   onkey: (e: KeyboardEvent) => boolean, onchange: () => void, onselect: (format: any, how: import('./suggest.svelte.js').How) => void }} options
  */
 export async function mountRich({ root, value, attributes, remoteImages, lookup, files, onkey, onchange, onselect }) {
   let engine = null;
@@ -246,11 +258,25 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   const watch = $prose(
     () =>
       new Plugin({
+        key: edited,
+        // What other plugins add to an edit does not change what it was.
+        state: { init: () => 'caret', apply: (tr, how) => (tr.getMeta('appendedTransaction') ? how : howOf(tr)) },
+        // A pasted item belongs to the list it is in. Milkdown goes by what it
+        // was, and would change the whole list at the next key.
+        appendTransaction(transactions, _, { doc, tr }) {
+          if (!transactions.some((t) => t.docChanged && !t.isGeneric)) return null;
+          doc.descendants((node, pos, parent) => {
+            const listType = parent.type.name === 'ordered_list' ? 'ordered' : 'bullet';
+            if (node.type.name === 'list_item' && node.attrs.listType !== listType) tr.setNodeAttribute(pos, 'listType', listType);
+            return !node.isTextblock;
+          });
+          return tr.docChanged ? tr : null;
+        },
         view: () => ({
           update(view, before) {
             if (view.state.doc !== before.doc) onchange();
             const { state } = view;
-            if (state.doc !== before.doc || !state.selection.eq(before.selection) || state.storedMarks !== before.storedMarks) onselect(formatOf(engine.ctx, state));
+            if (state.doc !== before.doc || !state.selection.eq(before.selection) || state.storedMarks !== before.storedMarks) onselect(formatOf(engine.ctx, state), edited.getState(state));
           },
         }),
       }),
@@ -311,8 +337,12 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
         }
         return pasteWhole(view, slice);
       },
-      // The editor goes on from there: it scrolls to the caret.
-      handleScrollToSelection: (view) => (showCell(view), false),
+      // The editor goes on from there: it scrolls to the caret, and knows nothing of bars.
+      handleScrollToSelection: (view) => {
+        showCell(view);
+        queueMicrotask(() => !view.isDestroyed && reveal(view.dom, view.coordsAtPos(view.state.selection.head)));
+        return false;
+      },
       handleClick: (_, __, e) => {
         const link = (e.metaKey || e.ctrlKey) && e.target.closest?.('a[href], .bare-link');
         // A bare address is no link here, but readers get one.
@@ -351,7 +381,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
   // Milkdown makes every editor a plain text box.
   const { role } = attributes();
   if (role) view.dom.setAttribute('role', role);
-  onselect(formatOf(engine.ctx, view.state));
+  onselect(formatOf(engine.ctx, view.state), 'caret');
 
   return {
     /** For controls of their own (images, tables); everything else goes through the calls below. */
@@ -473,17 +503,19 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       if (!/^[\s.,;:!?)\]}'"]/.test(next)) put.push(schema.text(' ', marks));
       if (text) tr.replaceWith(from - length, from, put);
       else tr.delete(from - length, from);
-      view.dispatch(tr.scrollIntoView());
+      view.dispatch(tr.setMeta(PICKED, true).scrollIntoView());
       view.focus();
+    },
+    /** Where the caret is in the text, and what follows it there. */
+    get caret() {
+      const { $from } = view.state.selection;
+      return { at: $from.pos, after: $from.nodeAfter?.text?.slice(0, 2) ?? '' };
     },
     caretRect: () => view.coordsAtPos(view.state.selection.from),
     refreshLooks: () => view.dispatch(view.state.tr.setMeta(looks, true)),
     refreshAttributes: () => view.setProps({}),
     get focused() {
       return view.hasFocus();
-    },
-    get composing() {
-      return view.composing;
     },
   };
 }

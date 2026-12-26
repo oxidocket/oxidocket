@@ -13,6 +13,12 @@ const SLOW = 400;
 
 const NOTHING = { query: null, items: [] };
 
+/**
+ * What happened before the caret: `insert` and `delete` as someone types;
+ * `change` by anything else (a paste, undo, a button); `caret`: it only moved.
+ * @typedef {'insert' | 'delete' | 'change' | 'caret'} How
+ */
+
 export class Suggest {
   /** What is being written, and which of the items is marked (-1: none). @type {(import('./suggestions.js').At & { source: import('./suggestions.js').Source, active: number }) | null} */
   current = $state.raw(null);
@@ -41,6 +47,10 @@ export class Suggest {
   #eager = false;
   /** Closed with Escape: it stays so for this one. */
   #dismissed = '';
+  /** Where the caret was at the last look: in the text, and in what could be picked for, if anything. */
+  #at = -1;
+  #place = '';
+  #before = '';
 
   /**
    * @param {{ id: string, project: () => string, onpick: (picked: import('./suggestions.js').Picked, at: { start: number, length: number }) => void,
@@ -76,16 +86,30 @@ export class Suggest {
     this.#found = NOTHING;
   };
 
-  /** Look at the text before the caret (null: nothing can be picked here). */
-  check(before) {
+  /**
+   * Look at the text before the caret (null: nothing can be picked here). The
+   * list has the arrow keys and Enter while it is open, so only typing opens it.
+   * @param {string | null} before @param {How} [how]
+   * @param {{ at?: number, after?: string }} [caret] where it is in the whole text, and what follows it
+   */
+  check(before, how = 'insert', { at: caret = before?.length ?? -1, after = '' } = {}) {
     let at = null;
     const source = before === null ? null : this.#sources.find((s) => (at = s.at(before)));
     const place = source ? `${source.id} ${at.start}` : '';
+    const wasThere = place === this.#place;
+    const stood = caret === this.#at && before === this.#before;
+    // A new paragraph, a list: the words before the caret are the same.
+    if (how !== 'caret' && before === this.#before) how = 'change';
+    [this.#at, this.#place, this.#before] = [caret, place, before];
     if (place !== this.#dismissed) this.#dismissed = '';
     if (!source || this.#dismissed) return this.current && this.close();
     const was = this.current;
+    if (how === 'caret') return stood || this.close();
     const same = was?.source === source && was.start === at.start;
     if (same && was.query === at.query) return;
+    if (!same && how === 'change') return was && this.close();
+    // Back at the end of a word that was there, or in the middle of one.
+    if (!same && ((how === 'delete' && !wasThere) || (wasThere && /^[\p{L}\p{N}_]/u.test(after)))) return was && this.close();
     if (!same) {
       this.close();
       this.#slowTimer = setTimeout(() => (this.#slow = true), SLOW);
@@ -114,7 +138,8 @@ export class Suggest {
 
   /** Whether the list used the key. */
   key(e) {
-    if (e.isComposing || !(this.open || (this.#looking && ['Enter', 'Escape'].includes(e.key)))) return false;
+    // 229: it belongs to the input method; WebKit has ended the composition by then.
+    if (e.isComposing || e.keyCode === 229 || !(this.open || (this.#looking && ['Enter', 'Escape'].includes(e.key)))) return false;
     const { active, source } = this.current;
     const { items } = this;
     const to = { ArrowDown: active + 1, ArrowUp: active < 1 ? items.length - 1 : active - 1 }[e.key];

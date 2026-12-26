@@ -144,16 +144,27 @@ describe('RichEditor', () => {
       expect(topOf('.block-bar')).toBe(before - 100);
     });
 
-    it('the suggestions come once a composition has ended', async () => {
+    it('the suggestions, also while a word is composed: a phone composes every word', async () => {
       show('Hi', { project: 'OXI' });
       const text = await ready();
       mounted.app.focus();
       text.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
       mounted.app.insertText(' @gr');
-      await pause(60);
-      expect(document.querySelector('.suggest')).toBeNull();
-      text.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
       await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+      text.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      await pause(50);
+    });
+
+    it('the page scrolls until the suggestions show', async () => {
+      vi.stubGlobal('scrollBy', vi.fn());
+      vi.stubGlobal('innerHeight', 604);
+      show('Hi', { project: 'OXI' });
+      await ready();
+      moveTo(300);
+      mounted.app.focus();
+      mounted.app.insertText(' @gr');
+      // The list ends at 600, and has a little air below it.
+      await vi.waitFor(() => expect(scrollBy).toHaveBeenLastCalledWith({ top: 4, behavior: 'instant' }));
     });
 
     it('the suggestions, on scroll', async () => {
@@ -213,6 +224,106 @@ describe('RichEditor', () => {
     area.value = 'a\nbc';
     area.dispatchEvent(new Event('input', { bubbles: true }));
     expect(at.value).toBe('a\r\nbc');
+  });
+
+  describe('the Markdown field', () => {
+    /** As a browser: what `insertText` does can be undone, and a value from outside forgets that. */
+    let undoable;
+    let area;
+    beforeEach(() => {
+      rememberMode('source');
+      undoable = [];
+      document.execCommand = vi.fn((_, __, text) => {
+        undoable.push([area.value.slice(area.selectionStart, area.selectionEnd), text]);
+        area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+        area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        return true;
+      });
+    });
+    afterEach(() => void delete document.execCommand);
+    const open = (value, more) => {
+      const at = show(value, more);
+      area = document.querySelector('textarea');
+      const set = vi.fn();
+      const { get, set: real } = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+      Object.defineProperty(area, 'value', { get, set: (v) => (set(v), real.call(area, v)), configurable: true });
+      return { at, set };
+    };
+    const typed = (text) => {
+      area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+      area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+      flushSync();
+    };
+    const option = () => vi.waitFor(() => (flushSync(), document.querySelector('[role=option]') ?? Promise.reject(new Error('no list'))));
+
+    it('puts in who was picked so that it can be undone', async () => {
+      const { at, set } = open('', { project: 'OXI' });
+      area.focus();
+      typed('hi  now');
+      area.setSelectionRange(3, 3);
+      typed('@gr');
+      await option();
+      press(area, 'Enter');
+      flushSync();
+      await pause(200);
+      expect(at.value).toBe('hi @grace now');
+      expect(undoable).toEqual([['@gr', '@grace']]);
+      expect(set).not.toHaveBeenCalled();
+      // The pick is no reason to suggest it again.
+      expect(document.querySelector('[role=option]')).toBeNull();
+    });
+    it('takes a text from outside as something to undo while someone is in it', () => {
+      const { at, set } = open('One two');
+      area.focus();
+      at.set('One 2');
+      expect(area.value).toBe('One 2');
+      expect(undoable).toEqual([['two', '2']]);
+      expect(set).not.toHaveBeenCalled();
+      expect(document.querySelector('textarea')).toBe(area);
+    });
+    it('is a new field for a text from outside otherwise, with nothing to undo', () => {
+      const { at } = open('One two');
+      at.set('Another');
+      expect(document.querySelector('textarea')).not.toBe(area);
+      expect(document.querySelector('textarea').value).toBe('Another');
+      expect(undoable).toEqual([]);
+    });
+    it('suggests nothing when the caret comes to a name, or for undo', async () => {
+      open('Ask @gr now @gr', { project: 'OXI' });
+      area.focus();
+      area.setSelectionRange(7, 7);
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setSelectionRange(6, 6);
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setSelectionRange(15, 15);
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: 'End', bubbles: true }));
+      await pause(200);
+      expect(document.querySelector('.suggest')).toBeNull();
+      area.setRangeText('', 7, 11, 'end');
+      area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'historyUndo' }));
+      await pause(250);
+      expect(document.querySelector('.suggest')).toBeNull();
+    });
+  });
+
+  it('suggests nothing in the rich text when the caret comes to a name, or for undo', async () => {
+    show('Ask @gr', { project: 'OXI' });
+    const text = await ready();
+    mounted.app.focus();
+    await pause(200);
+    expect(document.querySelector('.suggest')).toBeNull();
+    mounted.app.insertText('x');
+    await vi.waitFor(() => expect(document.querySelector('.suggest')).not.toBeNull());
+    press(text, 'Escape');
+    mounted.app.insertText(' now');
+    await pause(20);
+    press(text, 'z', { ctrlKey: true });
+    await pause(200);
+    expect(document.querySelector('.suggest')).toBeNull();
   });
 
   it('suggests people and puts in who was picked', async () => {

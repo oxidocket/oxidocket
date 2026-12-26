@@ -2,7 +2,9 @@
 
 <script>
   // Markdown as text: the editor's source mode.
+  import { untrack } from 'svelte';
   import { fenceTracker } from '../lib/codeFences.js';
+  import { typeChanges, typeInto } from '../lib/typeInto.js';
   import { filesAsText } from './fileText.js';
   import { keepEnds } from './keepSource.js';
   import SuggestList from './SuggestList.svelte';
@@ -21,12 +23,11 @@
     id: `${id}-suggest`,
     project: () => project,
     onpick(picked, { start, length }) {
-      const next = putIn(area.value, start, start + length, markdownOf(picked));
-      write(next.value);
-      queueMicrotask(() => {
-        area?.focus();
-        area?.setSelectionRange(next.caret, next.caret);
-      });
+      const caret = start + length;
+      const next = putIn(area.value, start, caret, markdownOf(picked));
+      byUs(() => typeInto(area, next.value.slice(start, next.value.length - (area.value.length - caret)), start, caret));
+      area.focus();
+      area.setSelectionRange(next.caret, next.caret);
     },
   });
 
@@ -40,6 +41,29 @@
     value = keepEnds(ended, text);
   }
 
+  /** Another field in its place forgets what could be undone. */
+  let fields = $state(0);
+  // The text from outside. What is typed comes back as it stands here already.
+  $effect(() => {
+    const next = value.replace(/\r\n?/g, '\n');
+    untrack(() => {
+      if (!area || next === area.value) return;
+      ended = value;
+      // Someone is in it: the field stays, and they can undo this too.
+      if (document.activeElement === area) byUs(() => typeChanges(area, next));
+      else fields++;
+    });
+  });
+  /** Whether the text changes by our hand: nothing is suggested for that. */
+  let ours = false;
+  function byUs(run) {
+    ours = true;
+    run();
+    ours = false;
+  }
+  /** Change the text to `next`, which can be undone. */
+  export const change = (next) => byUs(() => typeChanges(area, next.replace(/\r\n?/g, '\n')));
+
   // Grow with the text, up to a comfortable height.
   $effect(() => {
     value;
@@ -48,10 +72,16 @@
     area.style.height = `${Math.min(area.scrollHeight, 560)}px`;
   });
 
-  function check() {
-    if (composing || !area) return;
-    const before = area.value.slice(0, area.selectionStart);
-    suggest.check(area.selectionStart === area.selectionEnd && !isInFence(before) ? before : null);
+  /** @param {import('./suggest.svelte.js').How} how */
+  function check(how) {
+    if (!area) return;
+    const { value: now, selectionStart: at, selectionEnd: end } = area;
+    const before = now.slice(0, at);
+    suggest.check(at === end && !isInFence(before) ? before : null, how, { at, after: now.slice(at, at + 2) });
+  }
+  function howTyped({ inputType = 'insertText' }) {
+    if (ours || /^history|Paste|Drop|Yank/.test(inputType)) return 'change';
+    return inputType.startsWith('delete') ? 'delete' : 'insert';
   }
   function isInFence(before) {
     if (!/`{3}|~{3}/.test(before)) return false;
@@ -103,10 +133,9 @@
   }
   /** Insert text at the caret as if typed: one undoable insertion. */
   export function insertText(text) {
-    area?.focus();
-    if (document.execCommand?.(text ? 'insertText' : 'delete', false, text)) return;
-    const { value: now, selectionStart, selectionEnd } = area;
-    write(now.slice(0, selectionStart) + text + now.slice(selectionEnd));
+    if (!area) return;
+    area.focus();
+    byUs(() => typeInto(area, text));
   }
 </script>
 
@@ -115,28 +144,30 @@
      flags role=combobox on <textarea> (ARIA in HTML lists no roles for
      it); this is a deliberate, recorded exception: a multi-line combobox
      is the pattern that tells screen readers suggestions are available. -->
+{#key fields}
 <textarea
   bind:this={area}
   {id}
   {rows}
   {placeholder}
-  {value}
   spellcheck="true"
-  oninput={() => (write(area.value), check())}
+  {@attach (node) => void (node.value = untrack(() => value))}
+  oninput={(e) => (write(area.value), check(howTyped(e)))}
   onkeydown={(e) => suggest.key(e) || onkey(e)}
-  onclick={check}
+  onclick={() => check('caret')}
   {oncopy}
   oncut={oncopy}
   {onpaste}
-  onkeyup={(e) => (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') && !suggest.open && check()}
+  onkeyup={() => check('caret')}
   onblur={() => setTimeout(suggest.close, 150)}
   oncompositionstart={() => (composing = true)}
-  oncompositionend={() => ((composing = false), check())}
+  oncompositionend={() => (composing = false)}
   role="combobox"
   aria-expanded={suggest.open}
   {...suggest.aria}
   {...field}
 ></textarea>
+{/key}
 <SuggestList {suggest} style="left: var(--space-2)" />
 
 <style>

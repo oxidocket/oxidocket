@@ -19,6 +19,8 @@
   import { baseFrom, changedFields, clashes, rebase, savePage } from '../lib/pages/edit.js';
   import { pagesHref, shortIdIn } from '../lib/pages/paths.js';
   import { goToPlace } from '../lib/pages/place.js';
+  import { cover } from '../lib/reveal.js';
+  import { typeInto } from '../lib/typeInto.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
@@ -130,7 +132,10 @@
       const block = goToPlace(surface ?? writing?.querySelector('.markdown'), at);
       if (surface && block) {
         surface.focus({ preventScroll: true });
-        getSelection()?.collapse(block, 0);
+        // The bars may cover where that paragraph starts: then the next one.
+        const covered = writing.querySelector('.editor > .bar').getBoundingClientRect().bottom;
+        const seen = [...surface.children].slice([...surface.children].indexOf(block)).find((b) => b.getBoundingClientRect().top >= covered);
+        getSelection()?.collapse(seen ?? block, 0);
         goToPlace(surface, at);
         return stop();
       }
@@ -148,6 +153,10 @@
     frame = requestAnimationFrame(look);
     return stop;
   }
+
+  // Our bar and the toolbar stay over the text, with a little air below them.
+  let barHeight = $state(0);
+  $effect(() => cover(barHeight + (editor?.barHeight() ?? 0) + 8));
 
   // The title grows with its text.
   $effect(() => {
@@ -289,9 +298,9 @@
   async function startOver() {
     const yes = await confirmAction({ title: 'Discard your draft?', body: 'What you wrote will be gone.', confirmLabel: 'Discard', cancelLabel: 'Keep it', danger: true });
     if (!yes) return;
-    settle();
     base = page ? baseFrom(page) : EMPTY;
     ({ title, body } = base);
+    editor?.startFrom(body);
     restored = false;
     editor?.focus();
   }
@@ -315,6 +324,13 @@
       else cancel();
     }
   }
+  /** A title is one line, and what is pasted can be undone. */
+  function onTitlePaste(e) {
+    const text = e.clipboardData.getData('text/plain');
+    if (!/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    typeInto(titleField, text.trim().replace(/[\r\n]+/g, ' '));
+  }
   function onTitleKey(e) {
     // A title is one line; Enter goes on to the text.
     if (e.key !== 'Enter' || e.metaKey || e.ctrlKey || e.isComposing) return;
@@ -331,8 +347,8 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Cmd+Enter and Esc work in the whole form) -->
-<form class="editing" aria-label={page ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey}>
-  <div class="bar">
+<form class="editing" aria-label={page ? 'Edit page' : 'New page'} onsubmit={(e) => (e.preventDefault(), save())} onkeydown={onKey} style:--bar="{barHeight - 1}px">
+  <div class="bar stays" bind:offsetHeight={barHeight}>
     <h1 class="what" tabindex="-1">{page ? 'Editing' : 'New page'}</h1>
     {#if !page && (parent || after)}
       <p class="place">
@@ -368,6 +384,7 @@
     bind:this={titleField}
     bind:value={() => title, (v) => ((title = v.replace(/[\r\n]+/g, ' ')), (titleError = ''), keep())}
     onkeydown={onTitleKey}
+    onpaste={onTitlePaste}
   ></textarea>
   {#if titleError}<p class="error" id="page-title-error" role="alert">{titleError}</p>{/if}
 
@@ -394,6 +411,9 @@
   /* A save that waits says why in a line of its own. */
   .bar:has(> :global(.hold)) {
     flex-wrap: wrap;
+  }
+  .bar :global(.hold) {
+    scroll-margin-top: calc(-1 * var(--covered, 0px));
   }
   .what {
     font-family: var(--font-sans);
@@ -481,8 +501,11 @@
   }
   .writing :global(.editor > .bar) {
     position: sticky;
-    top: calc(var(--topbar-height) + 58px);
+    top: calc(var(--topbar-height) + var(--bar));
     z-index: 2;
+  }
+  .writing :global(:is(h1, h2, h3, h4, h5, h6)) {
+    scroll-margin-top: 0;
   }
   /* Each paragraph runs in its own direction, as when it is read. */
   .writing :global(.ProseMirror > *) {

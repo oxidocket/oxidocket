@@ -160,6 +160,25 @@ describe.each(['rich', 'source'])('%s', (mode) => {
     expect(sent.map((s) => s.file.name).sort()).toEqual(['a.png', 'r.pdf']);
   });
 
+  it('begins again with another text, or the same one, without the files on their way', async () => {
+    const { at, field } = await open(mode, 'Hello');
+    const shown = () => (mode === 'rich' ? field().textContent : field().value);
+    for (const other of ['Hello', 'Other']) {
+      send('paste', field(), { files: [pdf('late.pdf')] });
+      await settled();
+      // This one is still being looked at.
+      send('paste', field(), { files: [png('later.png')] });
+      expect(shown()).toMatch(mode === 'rich' ? /late\.pdf/ : /::file/);
+      at.app.startFrom(other);
+      await settled(80);
+      expect(shown()).toBe(other);
+      expect(sent.every((s) => s.signal.aborted)).toBe(true);
+      expect(at.app.isWaiting()).toBe(false);
+      at.app.flush();
+      expect(at.value).toBe(other);
+    }
+  });
+
   it('can be canceled, tried again and removed', async () => {
     const { at, field } = await open(mode, 'Hello');
     send('paste', field(), { files: [png()] });
@@ -458,6 +477,23 @@ it('says that the place was removed, and can keep it', async () => {
   await settled();
   expect(at.value).toContain(IMG(2));
   expect(list()).toContain('Remove the place');
+});
+
+it('takes a file out of the Markdown so that it can be undone', async () => {
+  const { at, field } = await open('source', 'Hello');
+  send('paste', field(), { files: [pdf()] });
+  await settled();
+  button('Cancel the upload of r.pdf').click();
+  await settled();
+  document.execCommand = vi.fn(() => false);
+  const before = field();
+  button('Remove r.pdf from the text').focus();
+  button('Remove r.pdf from the text').click();
+  await settled();
+  expect(document.execCommand).toHaveBeenCalledOnce();
+  expect(area()).toBe(before);
+  expect(at.value.trim()).toBe('Hello');
+  delete document.execCommand;
 });
 
 it('goes on after posting with a file that was added since', async () => {
