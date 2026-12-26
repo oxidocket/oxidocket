@@ -52,8 +52,10 @@ async fn my_space(State(state): State<AppState>, user: AuthUser) -> ApiResult<Js
 }
 
 /// Create your personal space. Everyone can have one (409 `space_exists`),
-/// unless they are switched off (409 `personal_spaces_off`). An administrator
-/// can read it for an hour, which you are told. One who resets your password,
+/// unless they are switched off (409 `personal_spaces_off`). While someone else
+/// takes or gives up the name, or an import adds an account with it, the answer
+/// is 409 `name_busy`: try again in a few minutes. An administrator can read it
+/// for an hour, which you are told. One who resets your password,
 /// links your account to another sign-on identity or runs the server can act as
 /// you, and you are not told of that.
 #[utoipa::path(
@@ -73,7 +75,8 @@ async fn create_my_space(
 }
 
 /// Rename your personal space, or change whether everyone who is signed on can
-/// read it. Share it with single people as members of `/projects/{id}`.
+/// read it. Share it with single people as members of `/projects/{id}`. The new
+/// name can be busy for a few minutes (409 `name_busy`), as in `createMySpace`.
 #[utoipa::path(
     patch, path = "/me/space", tag = "spaces", operation_id = "updateMySpace",
     request_body = SpacePatch,
@@ -234,8 +237,9 @@ async fn open_space(
 
 /// Give the personal space of someone who left to someone else. Only when its
 /// owner is deleted, or has been deactivated for 7 days without a break (409
-/// `owner_recently_active`). The former owner gets a notification that waits
-/// for them.
+/// `owner_recently_active`). If it needs a new name, that can be busy for a few
+/// minutes (409 `name_busy`). The former owner gets a notification that waits for
+/// them.
 #[utoipa::path(
     post, path = "/admin/spaces/{id}/owner", tag = "spaces", operation_id = "reassignSpace",
     params(("id" = Uuid, Path, description = "Space id")),

@@ -1151,6 +1151,89 @@ async fn an_administrator_reads_a_space_for_an_hour(pool: PgPool) {
 }
 
 /// Their own space needs no permission, and the master key opens none.
+/// An import holds the names of its new accounts until it ends. Whoever wants
+/// one is told soon to try again, and cleaning up passes over them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nobody_waits_long_for_a_name(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let key = &app.state.config.secret_key;
+    let claim = async |conn: &mut sqlx::PgConnection, name: &str| {
+        sqlx::query("SELECT claim_name($1, $2, NULL, NULL)")
+            .bind(oxidocket::users::name::username_index(key, name).as_slice())
+            .bind(w.root.id)
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    let mut held = app.db().begin().await.unwrap();
+    claim(&mut held, "old").await;
+    sqlx::query(
+        "UPDATE space_names SET released_at = now() - interval '1 year', user_id = NULL
+          WHERE name_bidx = $1",
+    )
+    .bind(oxidocket::users::name::username_index(key, "old").as_slice())
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    held.commit().await.unwrap();
+
+    let mut import = app.db().begin().await.unwrap();
+    claim(&mut import, "old").await;
+    claim(&mut import, "newcomer").await;
+    let soon = std::time::Duration::from_secs(5);
+    let named = json!({ "name": "newcomer", "visibility": "internal" });
+    let made = tokio::time::timeout(soon, post(&app, &w.mem, "/me/space", named.clone())).await;
+    assert_code(&made.expect("a new space waited"), 409, "name_busy");
+    let changed = tokio::time::timeout(soon, patch(&app, &w.ada, "/me/space", named.clone())).await;
+    assert_code(&changed.expect("a change waited"), 409, "name_busy");
+    let pruned = tokio::time::timeout(soon, oxidocket::spaces::prune(app.db())).await;
+    pruned.expect("cleaning up waited").unwrap();
+    import.rollback().await.unwrap();
+
+    post(&app, &w.mem, "/me/space", named)
+        .await
+        .assert_status(201);
+    oxidocket::spaces::prune(app.db()).await.unwrap();
+    let old: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM space_names WHERE released_at < now() - interval '90 days'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(old, 0);
+    app.db().close().await;
+}
+
+/// Twice at the same time: the second request sees the access of the first, and
+/// the owner is told once.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_administrator_opens_a_space_once(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let w = world(&app).await;
+    let s = &w.space;
+    let mut held = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1::uuid FOR UPDATE")
+        .bind(id(s))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (one, two, ()) = tokio::join!(ask(&app, &w.root, s), ask(&app, &w.root, s), async {
+        app.waiting_for_a_lock(2).await;
+        held.rollback().await.unwrap();
+    });
+    let (first, second) = if one.status == 201 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    first.assert_status(201);
+    assert_code(&second, 409, "space_open");
+    let inbox = get(&app, &w.ada, "/notifications").await.json;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1, "{inbox}");
+    app.db().close().await;
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn an_administrator_has_a_space_too(pool: PgPool) {
     let app = TestApp::new(pool);
@@ -1790,7 +1873,7 @@ async fn hidden_and_missing_spaces_look_the_same(pool: PgPool) {
     let p = page(&app, &w.ada, id(&w.space), SENTINEL).await;
     let missing = Uuid::now_v7().to_string();
     let logs = Logs::default();
-    let _guard = logs.capture_statements(app.db()).await;
+    let _guard = logs.capture();
     let counted = async |by: &TestUser, path: &str| {
         let before = logs.statements();
         let res = get(&app, by, &path.replace(' ', "%20")).await;

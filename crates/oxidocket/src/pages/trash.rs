@@ -23,7 +23,7 @@ use crate::{
     coord::jobs::{self, Job},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
-    pi,
+    notifications, pi,
     state::AppState,
     user_ref_columns,
     users::{self, UserRef},
@@ -218,9 +218,8 @@ async fn remove(
             .fetch_one(&mut *w.conn)
             .await?;
     tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
+    notifications::before_delete(w.conn, notifications::Subject::Pages, &ids).await?;
     // Before the pages: their deletion would take these one page at a time.
-    // The current text is a version too, so the first statement also locks all
-    // files of the pages at once, by id (`attachment_refs_owned_delete`).
     for sql in [
         "DELETE FROM page_versions WHERE page_id = ANY($1)",
         "DELETE FROM text_links WHERE page_id = ANY($1)",

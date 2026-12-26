@@ -436,7 +436,7 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         assert_eq!(count(app.db(), refs).await, i64::from(n) * 5);
         p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
         let start = Instant::now();
-        let (prune, _) = statements(&pool, edit(&app, &t.member, &p, "x")).await;
+        let (prune, _) = statements(edit(&app, &t.member, &p, "x")).await;
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
         // The same trigger, for all the others at once.
@@ -456,7 +456,7 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         let path = format!("/pages/{}?permanent=true", id(&top));
         let start = Instant::now();
         let delete = done(&app, &t.admin, Method::DELETE, &path, Value::Null);
-        let (purge, _) = statements(&pool, delete).await;
+        let (purge, _) = statements(delete).await;
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         assert_eq!(count(app.db(), refs).await, 0);
         counts.push([prune, purge]);
@@ -839,7 +839,7 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
         children(&app, id(&top), n, &[own, shared]).await;
         own_files(&app, id(&top), n).await;
         let start = Instant::now();
-        let (took, res) = statements(&pool, move_to(&app, &t.admin, &top, "NEW")).await;
+        let (took, res) = statements(move_to(&app, &t.admin, &top, "NEW")).await;
         res.assert_status(200);
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         counts.push(took);

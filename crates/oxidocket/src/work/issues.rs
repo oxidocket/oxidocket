@@ -20,6 +20,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications::{Subject, before_delete},
     pi::{self, Owner},
     text_links::{self, Source},
     users::{self, UserRef},
@@ -1155,6 +1156,10 @@ pub async fn apply(
     if let Some(text) = &description {
         text_links::sync(conn, Source::Issue(issue_id), text).await?;
     }
+    // Other tickets may make room: they come before the files in the lock order.
+    if let Some(p) = placement {
+        place(conn, events, before.project_id, issue_id, p).await?;
+    }
     if description.is_some() {
         let (owner, by) = (
             attachments::Owner::Issue(issue_id),
@@ -1170,9 +1175,6 @@ pub async fn apply(
             &v.description,
         )
         .await?;
-    }
-    if let Some(p) = placement {
-        place(conn, events, before.project_id, issue_id, p).await?;
     }
     if let Some(pending) = pending {
         hooks::check_written(conn, ctx, pending).await?;
@@ -1405,7 +1407,8 @@ pub async fn delete(
     actor: Uuid,
     issue_id: Uuid,
 ) -> ApiResult<()> {
-    let issue = get_for_update(conn, key, issue_id).await?;
+    before_delete(conn, Subject::Issue, &[issue_id]).await?;
+    let issue = get(&mut *conn, key, issue_id).await?;
     sqlx::query("DELETE FROM issues WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)

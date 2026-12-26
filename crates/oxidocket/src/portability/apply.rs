@@ -28,13 +28,14 @@ use super::{
     Heartbeat,
     analysis::Analysis,
     codec::{self, At},
-    format::{FormatError, clip},
+    format::{FormatError, ScopeKind, clip},
     limits_for,
     plan::{self, Failure, ImportOptions, Upload},
     store,
     write::{Forward, InFlight, Writer},
 };
 use crate::{
+    admin::settings::{self, Lock},
     audit,
     coord::jobs::{Job, Permanent},
     error::ApiError,
@@ -190,6 +191,10 @@ pub async fn apply(
         .into());
     }
 
+    // First in the lock order, and written last (`Writer::finish`).
+    if plan.scope == ScopeKind::Instance {
+        settings::load(&mut *tx, Lock::Update).await?;
+    }
     let (tx_records, mut rx) = tokio::sync::mpsc::channel::<InFlight>(64);
     let source = store::ChunkReader::new(
         state.portability_db.clone(),

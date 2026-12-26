@@ -419,11 +419,7 @@ async fn update_user(
     let mut tx = state.db.begin().await?;
     // Lock every active admin row first: concurrent demotions serialise here,
     // so two admins cannot demote each other into an admin-less instance.
-    let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE is_admin AND is_active ORDER BY id FOR NO KEY UPDATE",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let admins = crate::sso::guards::lock_admins(&mut tx, Some(id)).await?;
     let before = users::get(&mut *tx, &state.config.secret_key, id).await?;
     let loses_admin = changes.is_admin == Some(false) || changes.is_active == Some(false);
     if loses_admin && admins == [id] {
@@ -431,19 +427,21 @@ async fn update_user(
             "this is the last active administrator; promote another user first",
         ));
     }
-    let after = changes
-        .apply(&mut *tx, &state.config.secret_key, id)
-        .await?;
-    // Names, address and the account's state all feed the directory.
-    users::directory::announce_users(&mut *tx, &[id]).await?;
     let mut data = changes.audit_data(&state.config.secret_key, &before);
-    if before.is_active && !after.is_active {
+    // Before the change: a new administrator may see more notifications, and
+    // what a trigger locks for that comes after sessions and tokens.
+    if before.is_active && changes.is_active == Some(false) {
         // Kill every credential: sessions are deleted, tokens revoked (not
         // merely inert), so reactivation does not resurrect them.
         data["sessions_revoked"] = json!(session::destroy_all_for_user(&mut *tx, id).await?);
         data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut tx, id).await?);
         users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     }
+    let after = changes
+        .apply(&mut *tx, &state.config.secret_key, id)
+        .await?;
+    // Names, address and the account's state all feed the directory.
+    users::directory::announce_users(&mut *tx, &[id]).await?;
     if before.is_active != after.is_active {
         let mut writer = spaces::Writer {
             conn: &mut tx,

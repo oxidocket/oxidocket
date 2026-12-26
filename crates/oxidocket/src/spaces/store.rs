@@ -355,13 +355,18 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
         None => users::get(&mut *w.conn, w.secret, user).await?.username,
     };
     check_name(&name)?;
+    // Whoever gives them a space at the same time locks them first, too.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user)
+        .execute(&mut *w.conn)
+        .await?;
     let id = Uuid::now_v7();
     let visibility = new.visibility.unwrap_or(Visibility::Private);
     let inserted = sqlx::query(
         "INSERT INTO projects (id, kind, key, name, owner_id, created_by, visibility,
                                tickets_enabled, pages_enabled)
          VALUES ($1, 'personal', $2, $3, $4, $4, $5, false, true)
-         ON CONFLICT (owner_id) DO NOTHING",
+         ON CONFLICT (owner_id) WHERE owner_id IS NOT NULL DO NOTHING",
     )
     .bind(id)
     .bind(format!("~{}", Uuid::new_v4().simple()))
@@ -377,7 +382,7 @@ pub async fn create(w: &mut Writer<'_>, user: Uuid, new: NewSpace) -> ApiResult<
             "you already have a personal space".into(),
         ));
     }
-    if !names::set(w.conn, w.secret, id, user, &name).await? {
+    if !names::set_soon(w.conn, w.secret, id, user, &name).await? {
         return Err(name_taken());
     }
     let data = json!({ "visibility": visibility });
@@ -404,14 +409,9 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     // Still theirs, now that nobody else changes it?
     let before = own(w.conn, w.secret, user).await?;
     let mut changes = Map::new();
-    if let Some(name) = patch.name.as_deref().map(str::trim)
-        && name != before.name
-    {
+    let name = (patch.name.as_deref().map(str::trim)).filter(|name| *name != before.name);
+    if let Some(name) = name {
         check_name(name)?;
-        if !names::set(w.conn, w.secret, id, user, name).await? {
-            return Err(name_taken());
-        }
-        names::check_held(w.conn, user).await?;
         // The log says that it changed, not from what to what.
         changes.insert("name".into(), json!("changed"));
     }
@@ -423,6 +423,12 @@ pub async fn update(w: &mut Writer<'_>, user: Uuid, patch: SpacePatch) -> ApiRes
     }
     if changes.is_empty() {
         return Ok(before);
+    }
+    if let Some(name) = name {
+        if !names::set_soon(w.conn, w.secret, id, user, name).await? {
+            return Err(name_taken());
+        }
+        names::check_held(w.conn, user).await?;
     }
     sqlx::query(
         "UPDATE projects SET visibility = COALESCE($2, visibility), updated_at = now() WHERE id = $1",

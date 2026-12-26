@@ -141,45 +141,81 @@ docs/                    this file, API and admin guides
 - Multi-statement changes go in one transaction. Audit entries and
   `events.publish` go in the same transaction.
 - **Lock order.** A transaction that locks several of these takes them in this
-  order: the settings row; people (the active administrators by id, if it needs
-  them, and then the person it changes); that person's sessions; `api_tokens`
-  rows (by id). A new row that refers to a token locks it too, so insert several
-  in the order of the token ids. Attachments come last: after
-  the project row, the row whose text refers to the files and its `pi` values
-  come the `attachments` rows by id, their `attachment_refs`, the
-  `attachment_contents` by id, and the `attachment_usage` rows by project.
-  A move of pages to another project locks the files before the pages: it holds
-  both projects, and who writes to a page waits for its project first.
-- **Counters of a project** (`attachment_usage`) are locked last. A transaction
-  that has one never waits for the project, so `project_id` is no foreign key
-  there: migration 0903 says why. Copy that shape for other counters.
+  order:
+  1. the settings row;
+  2. people: the person it changes and, if it needs them, the active
+     administrators, in one statement by id (`guards::lock_admins`);
+  3. that person's sessions (by id);
+  4. `api_tokens` rows (by id). A new row that refers to a token locks it too, so
+     insert several in the order of the token ids;
+  5. project rows (by id: `work::lock_project`);
+  6. their content: boards and sprints, then tickets, comments and pages;
+  7. the files that the content refers to: `attachments` rows (by id), their
+     `attachment_refs`, `attachment_contents` (by id), and `attachment_usage`
+     (by project);
+  8. `space_names`;
+  9. `notification_areas` (by person, project and area);
+  10. `notifications` (by id).
+
+  One exception: a move of pages to another project locks the files before the
+  pages. It holds both projects, and whoever has a page and waits for a file
+  holds its project too. `page_text_usage` has no place in the order, because only
+  whoever holds the project changes it. Nor have `pi_values`: only whoever holds
+  what a value belongs to writes it. There the exception is an erasure, which
+  deletes values everywhere: beside the deletion of something with many of them it
+  can end in a deadlock, and has to be tried again.
+- Every write to a page holds its project's lock, and a move to another project
+  holds both. `pages::access::begin` takes them and checks access again under them.
+- **The space counter of a project** (`attachment_usage`): a transaction that has
+  one never waits for a project, a ticket, a comment or a file, so `project_id` is
+  no foreign key there: migration 0903 says why. Copy that shape for other counters.
 - **References to attachments.** Whatever adds or removes `attachment_refs` rows
   first locks the files they point to, by id, `FOR KEY SHARE`. A transaction that
   does so for several texts locks all of their files at once, before the first:
-  `attachments::lock_files` (a page save that prunes, a bulk edit) and the
-  `attachments_lock` trigger on `issues` (an issue with its comments).
-  `sync_refs` does, and so does the `attachment_refs_owned_delete` trigger, for
-  single deletes and cascades alike. That is enough for a permanent deletion of
-  pages: one statement deletes their versions, which use all of their files. A
-  deletion of a file locks it `FOR UPDATE`, so once it has the
-  file nobody else holds a reference to it, and it never waits for one. It takes
-  one file at a time; a project's deletion takes all of its files by id
-  (`attachments_lock` trigger), and a move those of the moved pages. Whoever
-  waited for a file checks that it is still in its project. A deletion that writes an audit entry locks the
-  project `FOR KEY SHARE` before the file. `tests/attachment_locks.rs` checks
-  this. Nothing in the application deletes a project yet. Whatever does so first
-  needs the edits and deletions of issues and comments to lock the project
-  before the issue, which not all of them do today.
+  `attachments::lock_files` (a page save that prunes, a bulk edit) and
+  `notifications::before_delete` (a deletion of pages with their versions, or of a
+  ticket with its comments). `sync_refs` does it for one text, and so does the
+  `attachment_refs_owned_delete` trigger. A deletion of a file locks it
+  `FOR UPDATE`, so once it has the file nobody else holds a reference to it, and it
+  never waits for one. It takes one file at a time; a project's deletion takes all
+  of its files by id (`attachments_lock` trigger), and a move those of the moved
+  pages. Whoever waited for a file checks that it is still in its project. A
+  deletion that writes an audit entry locks the project `FOR KEY SHARE` before the
+  file. `tests/attachment_locks.rs` checks this.
 - Lock people with `FOR NO KEY UPDATE`, never `FOR UPDATE`. `FOR UPDATE` also
   waits for everyone who only refers to a person, such as an audit entry or an
   import, which can take minutes. With `FOR NO KEY UPDATE` a reference to a
   person never waits, so it has no place in the order. `tests/lock_order.rs`
   checks both rules.
-- Inside projects the order is: the project rows by id (`work::lock_project`),
-  then their content, then the counters kept by triggers (`page_text_usage`),
-  then `space_names`, then `pi_values`. Every write to a page holds its
-  project's lock, and a move to another project holds both.
-  `pages::access::begin` takes them and checks access again under them.
+- **An import** of an instance locks the settings first and holds them until it
+  ends, which can take minutes. Requests that need them give up soon
+  (`settings::hold`). It writes them last, because that can lock everyone's
+  `notification_areas`. It also holds what it wrote: new rows with their unique
+  values (usernames, which are also `space_names`, email addresses, project keys,
+  names of providers and filters), people's notification settings, and references
+  to people. Whoever holds areas must not wait for any of these: a name is taken
+  before, and the other unique values are checked before a trigger locks areas.
+- **Whatever changes who can see something locks the project first**: its
+  settings, members, sharing and owner. A trigger then marks the notifications
+  that come into view, which locks rows of many people (migration 1005). The
+  settings row and a person's row do the same for what is changed there, so
+  change them after everything else that locks people, tokens or projects.
+- A foreign key with `ON DELETE CASCADE` or `SET NULL` locks rows in any order.
+  Before you delete a page, a ticket or a comment, call
+  `notifications::before_delete`: it locks them, then their files, and then their
+  notifications, each by id. Nothing deletes people, projects or `space_access`
+  yet; what does so one day needs the same. To delete a project, edits and
+  deletions of tickets and comments must also lock the project before the ticket,
+  which not all of them do today.
+- Never lock a project `FOR UPDATE` either, and keep unique indexes on
+  `projects` and `users` partial, unless the column never changes: otherwise
+  a change of it waits for all references, and they for it.
+- A reader's look at the inbox locks as well (`notification_areas_hold`), but
+  never waits. A deadlock is not tried again in a request, only in a job: there
+  is no one place that begins all transactions.
+- A job that needs a lock which others can hold for long limits its wait
+  (`db::wait_for_locks`) and returns `jobs::Busy`. It then goes back to the queue
+  instead of keeping a worker, and that does not count as an attempt.
 - Each team owns a migration number range and creates files named
   `NNNN_description.sql` inside it. Never edit a migration after it is merged.
 
@@ -346,12 +382,23 @@ in pages by one author, one entry per project stands for the others
 (`notification_pages`).
 - A delivery does not count. `notification.created` on `user:<id>` says that
   something is new, and the client asks for the badge, every 2 s at most.
-- The inbox and the badge find the areas (tickets, pages) of the projects that
-  someone has entries in, check access once for each, and read the entries of
-  the visible ones only. For this, the `project_id` of an entry must be right:
-  whoever moves pages calls `notifications::pages_moved`.
+- The inbox and the badge go through the areas (tickets, pages) of the projects
+  that someone has entries in, those with the newest entries first, and only as
+  far as they need. `notification_area_open` (SQL) decides who can open an area,
+  every time and nowhere else. For this, the `project_id` of an entry follows its
+  page.
+- `notification_areas` remembers in which areas a look found nothing to show, so
+  that hidden projects cost their former reader nothing. **Whatever can let someone
+  see more must mark these areas again, in the same transaction**, and hold the row
+  of the person, the project or the settings until the end. Triggers do it
+  for new entries, for pages that are moved or restored, and for all tables that
+  the role functions read (migration 1005): if a role function comes to depend on something else, add it there and
+  to the test `whatever_shows_entries_again_is_noticed_at_once`.
+  Only what the person cannot see is left out, never what only their token cannot reach.
 - Hidden entries stay as they are, also when their reader marks all read, and
   come back with the access.
+- Everything has a time limit (reading 2 s, "mark all read" 3 s). What was found
+  out until then is kept, so whoever tries again gets further.
 
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
@@ -437,7 +484,10 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Workers
 take turns by person and kind, and one person's jobs of a kind get at most half
 of a pod's workers. So always say who caused a job. If administrators must not
-see who it was, use `enqueue_unnamed`. Clients
+see who it was, use `enqueue_unnamed`. Finding out
+whose turn it is takes a few microseconds for each person who waits. With thousands, a
+pod uses the list for ten times as long as it took, so someone new can wait that
+much longer. Clients
 poll `GET /api/v1/jobs/{id}` for `progress` and `result`. Handlers must be
 idempotent because they are retried with backoff.
 

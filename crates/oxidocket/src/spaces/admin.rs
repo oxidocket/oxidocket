@@ -226,6 +226,10 @@ pub async fn reassign(
     // Before the change: the log keeps whose space it was.
     let data = json!({ "from": old_owner, "user_id": new_owner });
     w.audit(actor, "space.reassign", id, data).await?;
+    // Its name first: what follows locks notifications.
+    if named_after_a_person(w.conn, id).await? {
+        rename_after(w, id, new_owner).await?;
+    }
     sqlx::query("UPDATE projects SET owner_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(new_owner)
@@ -237,9 +241,6 @@ pub async fn reassign(
         .execute(&mut *w.conn)
         .await?;
     end_access(w.conn, id, None).await?;
-    if named_after_a_person(w.conn, id).await? {
-        rename_after(w, id, new_owner).await?;
-    }
     if let Some(old_owner) = old_owner {
         notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
     }
@@ -266,7 +267,8 @@ async fn rename_after(w: &mut Writer<'_>, id: Uuid, owner: Uuid) -> ApiResult<()
     let stem: String = username.chars().take(users::MAX_USERNAME - 4).collect();
     let numbered = (2..1000).map(|n| format!("{stem}-{n}"));
     for name in std::iter::once(username).chain(numbered) {
-        if names::errors(&name).is_empty() && names::set(w.conn, w.secret, id, owner, &name).await?
+        if names::errors(&name).is_empty()
+            && names::set_soon(w.conn, w.secret, id, owner, &name).await?
         {
             return Ok(());
         }

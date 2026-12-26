@@ -6,10 +6,22 @@
 
 use std::{
     io::Write,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, LazyLock, Mutex},
 };
 
-use sqlx::PgPool;
+use tracing::{Dispatch, level_filters::LevelFilter};
+
+/// `tracing` keeps for the whole process whether a line of code logs. With one
+/// subscriber, the thread that gets there first decides that by its own, and a
+/// test that captures nothing says no: a capture on another thread then stays
+/// empty. With several, all are asked. These two are there before the first
+/// capture, and let nothing through.
+static SEVERAL: LazyLock<[Dispatch; 2]> = LazyLock::new(|| {
+    [(); 2].map(|()| {
+        let silent = tracing_subscriber::fmt().with_max_level(LevelFilter::OFF);
+        Dispatch::new(silent.finish())
+    })
+});
 
 /// Everything logged on this thread while the guard lives.
 #[derive(Clone, Default)]
@@ -27,36 +39,15 @@ impl Write for Logs {
 impl Logs {
     /// Capture at the most verbose level an operator can choose.
     pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        // Whether anybody listens is remembered for the whole process. Tests on
-        // other threads, where nobody does, must not switch it off for this one.
-        static LISTEN: Once = Once::new();
-        LISTEN.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        });
+        LazyLock::force(&SEVERAL);
         let writer = self.clone();
-        let guard = tracing::subscriber::set_default(
+        tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 .finish(),
-        );
-        tracing::callsite::rebuild_interest_cache();
-        guard
-    }
-    /// Capture, once it is certain that statements are logged. The first time
-    /// one is, another thread may be deciding just then, for the whole process
-    /// and as of before [`Self::capture`], that nobody listens.
-    pub async fn capture_statements(&self, pool: &PgPool) -> tracing::subscriber::DefaultGuard {
-        let guard = self.capture();
-        for _ in 0..100 {
-            sqlx::query("SELECT 1").execute(pool).await.unwrap();
-            if self.statements() > 0 {
-                return guard;
-            }
-            tracing::callsite::rebuild_interest_cache();
-        }
-        panic!("statements are not logged");
+        )
     }
     /// How many SQL statements were run: a request that does more for what is
     /// hidden than for what is missing tells them apart by its time.
@@ -69,10 +60,24 @@ impl Logs {
 }
 
 /// How many statements `work` sends to the database.
-pub async fn statements<T>(pool: &PgPool, work: impl Future<Output = T>) -> (usize, T) {
+pub async fn statements<T>(work: impl Future<Output = T>) -> (usize, T) {
     let logs = Logs::default();
-    let _guard = logs.capture_statements(pool).await;
-    let before = logs.statements();
+    let _guard = logs.capture();
     let out = work.await;
-    (logs.statements() - before, out)
+    let n = logs.statements();
+    assert!(n > 0, "statements are logged");
+    (n, out)
+}
+
+/// Otherwise a test that something is not logged can pass because nothing is.
+#[test]
+fn a_thread_that_captures_nothing_does_not_stop_a_capture() {
+    fn say() {
+        tracing::debug!("said");
+    }
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    std::thread::spawn(say).join().unwrap();
+    say();
+    assert_eq!(logs.text().matches("said").count(), 1);
 }

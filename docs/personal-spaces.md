@@ -61,6 +61,9 @@ up is held for 90 days: only the person who had it can take it back. One person 
 have five names on hold. Some names (`admin`, `support`, `system` and others) are not
 allowed for spaces. Accounts can use them, but then need another name for their space.
 
+If someone else is just taking or giving up a name, or an import adds an account with
+it, you get `409` (`name_busy`) after half a second. Try again in a few minutes.
+
 `GET /me/space/name?name=...` says whether you could have a name, and nothing else.
 
 **What others can find out.** Someone who tries a name learns whether it is taken, but
