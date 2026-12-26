@@ -15,6 +15,7 @@ const NOT_PERSONAL = {
   'editor/rich.js': 'goes with the text it was made from',
   'files/names.js': 'viewers give their names back when they close',
   'files/openDocuments.js': 'viewers give their places back when they close',
+  'files/canvases.js': 'belongs to the worker of one document',
   'files/pace.js': 'belongs to the worker of one document',
   'files/pdfDocument.js': 'what this browser can do, and whose turn it is to draw',
   'lib/api.js': 'handlers, and the signed-on user, whom state/session sets',

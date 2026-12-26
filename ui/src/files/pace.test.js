@@ -9,6 +9,8 @@ let cost;
 let waiting;
 let most;
 let strokes;
+/** Canvases that no page has: they stay when one ends. */
+let Plain;
 beforeEach(async () => {
   [time, cost, waiting, most] = [0, 0, 0, 0];
   strokes = [];
@@ -28,20 +30,27 @@ beforeEach(async () => {
   }
   for (const name of ['fill', 'fillRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip']) Context.prototype[name] = Context.prototype.stroke;
   class Canvas {
-    width = 9;
-    height = 9;
+    #size;
+    constructor(width = 9, height = 9) { this.#size = [width, height]; }
+    get width() { return this.#size[0]; }
+    set width(width) { this.#size[0] = width; }
+    get height() { return this.#size[1]; }
+    set height(height) { this.#size[1] = height; }
     context = new Context(this);
     getContext() { return this.context; }
     transferToImageBitmap() { return { waiting }; }
   }
+  Plain = Canvas;
   vi.stubGlobal('OffscreenCanvasRenderingContext2D', Context);
-  vi.stubGlobal('OffscreenCanvas', Canvas);
-  page = Object.assign(new EventTarget(), { MessageChannel: class { port1 = {}; port2 = { postMessage: (data) => this.port1.onmessage?.({ data }) }; }, createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
+  page = Object.assign(new EventTarget(), { OffscreenCanvas: Canvas, MessageChannel: class { port1 = {}; port2 = { postMessage: (data) => this.port1.onmessage?.({ data }) }; }, createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
   vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} rect() {} addPath() {} });
   vi.stubGlobal('performance', { now: () => (time += 0.01) });
+  vi.stubGlobal('OffscreenCanvas', Canvas);
   vi.resetModules();
   await import('./pace.js');
+  // In a worker, they are the same.
+  vi.stubGlobal('OffscreenCanvas', page.OffscreenCanvas);
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -49,7 +58,7 @@ afterEach(() => {
 });
 
 it('does not get far ahead of slow drawing', () => {
-  const { context } = new OffscreenCanvas();
+  const { context } = new Plain();
   cost = 20;
   for (let i = 0; i < 1000; i++) context.stroke();
   // It finds out with the first ones, and then waits after every few.
@@ -60,7 +69,7 @@ it('does not get far ahead of slow drawing', () => {
 });
 
 it('rarely waits when drawing is quick', () => {
-  const { context } = new OffscreenCanvas();
+  const { context } = new Plain();
   const reads = vi.spyOn(context, 'getImageData');
   for (let i = 0; i < 100_000; i++) context.fill();
   expect(reads.mock.calls.length).toBeLessThan(40);
@@ -85,7 +94,7 @@ const line = (length, corners = 1) => {
 const begin = (drawing) => page.dispatchEvent(new MessageEvent('message', { data: { drawing } }));
 
 it('draws dashes that nobody can see as the line they look like', () => {
-  const canvas = new OffscreenCanvas();
+  const canvas = new Plain();
   canvas.width = canvas.height = 1000;
   const { context } = canvas;
   context.setLineDash([0.1, 0.3]);
@@ -108,7 +117,7 @@ it('draws dashes that nobody can see as the line they look like', () => {
 
 /** A canvas on which the lines of these tests cross the page a few times only. */
 const large = () => {
-  const canvas = new OffscreenCanvas();
+  const canvas = new Plain();
   canvas.width = canvas.height = 1000;
   return canvas.context;
 };
@@ -313,7 +322,7 @@ it('rests after what took long, so that the tab gets its turn', () => {
     cost = each;
     context.fillText('a', 0, 0);
     const before = time;
-    new OffscreenCanvas().transferToImageBitmap.call(context.canvas);
+    new Plain().transferToImageBitmap.call(context.canvas);
     return time - before;
   };
   expect(wait(200)).toBeCloseTo(225, 0);
@@ -354,7 +363,7 @@ it('leaves out what crosses the page too often, and all that such a frame should
 });
 
 it('counts a path with many corners as many orders, also when it is part of another', () => {
-  const { context } = new OffscreenCanvas();
+  const { context } = new Plain();
   const reads = vi.spyOn(context, 'getImageData');
   const outer = new Path2D();
   outer.addPath(line(100, 60_000));
@@ -633,4 +642,96 @@ it('fills a grid of thin strips, which costs little as long as no edge is slante
   mixed.addPath(strips(800, { slant: 5 }));
   expect(draws('fill', strips(1600, { slant: 5 }))).toBe(true);
   expect(draws('fill', mixed)).toBe(false);
+});
+
+describe('the canvases of a page', () => {
+  const ask = (data) => page.dispatchEvent(new MessageEvent('message', { data }));
+  const said = () => page.postMessage.mock.calls.splice(0).map(([message]) => message);
+  const canvas = (pixels) => new OffscreenCanvas(pixels / 10, 10);
+
+  it('have room for so many pixels together, and one that has no room is not made', () => {
+    ask({ drawing: 1, room: 1000 });
+    const first = canvas(600);
+    canvas(400).context.fill();
+    expect(said()).toEqual([]);
+    // PDF.js gives one back like this.
+    first.width = first.height = 0;
+    const second = canvas(590);
+    expect(said()).toEqual([]);
+    const third = canvas(20);
+    expect(third.width * third.height).toBe(1);
+    expect([second.width, second.height]).toEqual([59, 10]);
+    // It is drawn again, with more room, so there is no need to go on.
+    expect(said()).toEqual([{ large: 1 }]);
+    canvas(20);
+    expect(said()).toEqual([]);
+    const { length } = strokes;
+    second.context.fill();
+    expect(strokes).toHaveLength(length);
+  });
+
+  it('end the page with the note when there is no room left for a large one', () => {
+    ask({ drawing: 2, room: 1000, large: true });
+    canvas(1000);
+    for (let i = 0; i < 5; i++) canvas(1000);
+    expect(said()).toEqual([{ lacks: 2 }]);
+  });
+
+  it('count when one gets another size, and do not let it', () => {
+    ask({ drawing: 3, room: 1000, large: true });
+    const each = new OffscreenCanvas(1, 1);
+    [each.width, each.height] = [50, 10];
+    const other = canvas(500);
+    // One gives its old pixels back for the new ones.
+    [each.width, other.height] = [50, 10];
+    expect(said()).toEqual([]);
+    each.height = 11;
+    expect(each.height).toBe(1);
+    expect(said()).toEqual([{ lacks: 3 }]);
+    ask({ drawing: 4, room: 1000, large: true });
+    const wide = canvas(1000);
+    wide.width = 101;
+    expect(wide.width).toBe(1);
+    expect(said()).toEqual([{ lacks: 4 }]);
+  });
+
+  it('tell the garbage collector how large the copy is that a pattern keeps', () => {
+    const made = vi.fn();
+    vi.stubGlobal('ArrayBuffer', class { constructor(bytes) { made(bytes); } });
+    canvas(100).context.createPattern({ width: 30, height: 20 }, 'no-repeat');
+    expect(made).toHaveBeenCalledWith(2400);
+  });
+
+  it('are given back when the page ends, also what PDF.js forgets', () => {
+    // It keeps this one, to look at colors.
+    const pixel = new OffscreenCanvas(1, 1);
+    for (const end of [{ ended: 4 }, { drawing: 5, room: 1000 }]) {
+      ask({ drawing: 4, room: 1000 });
+      const forgotten = [canvas(500), canvas(500)];
+      ask(end);
+      expect(forgotten.map(({ width }) => width)).toEqual([0, 0]);
+      ask({ drawing: 5, room: 1000 });
+      canvas(1000);
+      expect(said()).toEqual([]);
+    }
+    expect(pixel.width).toBe(1);
+  });
+
+  it('are given back when a page ends that is held', () => {
+    const channel = new self.MessageChannel();
+    channel.port1.onmessage = vi.fn();
+    ask({ drawing: 6, room: 1000 });
+    const held = canvas(500);
+    ask({ hold: 6 });
+    channel.port2.postMessage(null);
+    expect(held.width).toBe(50);
+    ask({ ended: 6 });
+    expect(held.width).toBe(0);
+    // PDF.js goes on, to find out that it is over.
+    expect(channel.port1.onmessage).toHaveBeenCalledOnce();
+    ask({ drawing: 7, room: 1000 });
+    const next = canvas(500);
+    ask({ ended: 6 });
+    expect(next.width).toBe(50);
+  });
 });

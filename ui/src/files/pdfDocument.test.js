@@ -361,6 +361,34 @@ describe('a document that takes too long', () => {
     return { first, second };
   }
 
+  it('draws a page again when it needs more memory, one such page at a time in all documents', async () => {
+    const all = [];
+    for (let i = 0; i < 2; i++) {
+      await open();
+      const painter = pdfjs.workers.at(-1);
+      all.push({ painter, ...(await drawPage()), told: () => painter.asked.splice(0).filter((m) => m !== 'ping') });
+    }
+    const [first, second] = all;
+    const [{ room }] = first.told();
+    expect(room).toBe(2 ** 25);
+    second.told();
+    first.painter.say({ large: 7 });
+    await settle();
+    expect(first.told()).toEqual([]);
+    first.painter.say({ large: 1 });
+    await settle();
+    // It gives back what it had, and has three times the room.
+    expect(first.told()).toEqual([{ ended: 1 }, { drawing: 2, permit: expect.any(Boolean), large: true, room: 3 * room }]);
+    second.painter.say({ large: 1 });
+    await settle();
+    expect(second.told()).toEqual([{ ended: 1 }]);
+    pdfjs.renders.at(-1).task.finish();
+    expect((await first.drawing).complete).toBe(true);
+    await settle();
+    expect(second.told()).toEqual([expect.objectContaining({ drawing: 2, large: true })]);
+    pdfjs.renders.at(-1).task.finish();
+    await second.drawing;
+  });
   it('lets costly pages take turns, and counts only the time they work', async () => {
     const { first, second } = await rivals();
     await vi.advanceTimersByTimeAsync(500);
@@ -371,7 +399,7 @@ describe('a document that takes too long', () => {
     expect(second.told()).toEqual([]);
     first.painter.say({ held: 1 });
     await settle();
-    expect(second.told()).toEqual([{ drawing: 2, permit: true }]);
+    expect(second.told()).toEqual([expect.objectContaining({ drawing: 2, permit: true })]);
     first.task.frame();
     pdfjs.renders.at(-1).task.frame();
     let turns = 0;

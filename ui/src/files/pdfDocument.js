@@ -14,7 +14,7 @@
 // This module is large. Import it only dynamically, when a preview is in view.
 import { AnnotationMode, getDocument, GlobalWorkerOptions, PDFDataRangeTransport, PDFWorker, RenderingCancelledException, TextLayer, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
 import { safeHref } from '../lib/markdown.js';
-import { COSTLY, createDrawQueue } from './drawQueue.js';
+import { COSTLY, createDrawQueue, LARGE } from './drawQueue.js';
 import { joinText } from './findText.js';
 import { MAX_PIXELS } from './pageLayout.js';
 import { createPatience } from './patience.js';
@@ -47,6 +47,9 @@ const FILES = __PDFJS_FILES__;
 const device = () => (globalThis.matchMedia('(pointer: coarse)').matches ? 'phone' : 'desktop');
 /** The most pixels of one canvas on this device. */
 export const maxPixels = () => MAX_PIXELS[device()];
+
+/** Pixels of all canvases that a page has open while it is drawn, its own too: for each page, and for the only one at a time that needs more. */
+const ROOM = { phone: [2 ** 23, 2 ** 25], desktop: [2 ** 25, 3 * 2 ** 25] };
 
 /** One line for all documents: each drawing takes a processor and the memory of a page. */
 const enqueue = createDrawQueue(() => (device() === 'phone' ? 1 : 2));
@@ -110,7 +113,8 @@ export async function openPdf(url, { signal, onproblem }) {
   });
   painter.addEventListener('message', ({ data }) => {
     if (data?.lacks !== undefined && data.lacks === current?.number) current.lacks = true;
-    if (data?.costly !== undefined && data.costly === current?.number) current.giveUp();
+    if (data?.costly !== undefined && data.costly === current?.number) current.giveUp(COSTLY);
+    if (data?.large !== undefined && data.large === current?.number) current.giveUp(LARGE);
     if (data?.held !== undefined && data.held === current?.number) current.held();
   });
   let drawings = 0;
@@ -251,9 +255,9 @@ export async function openPdf(url, { signal, onproblem }) {
         draw: (canvasSize, distance, signal) =>
           enqueue(
             distance,
-            (permit) => {
+            (permit, large) => {
               const number = ++drawings;
-              painter.postMessage({ drawing: number, permit });
+              painter.postMessage({ drawing: number, permit, large, room: ROOM[device()][+large] });
               const drawing = draw(page, canvasSize, signal);
               /** Others have their turn. */
               let resting = false;
@@ -262,7 +266,10 @@ export async function openPdf(url, { signal, onproblem }) {
               return {
                 done: patiently(working, drawing.stop, PATIENCE_IN_ALL)
                   .then(({ canvas, complete }) => ({ canvas, complete: complete && !mine.lacks && !lacking.has(index) }))
-                  .finally(() => (current = null)),
+                  .finally(() => {
+                    current = null;
+                    painter.postMessage({ ended: number });
+                  }),
                 hold: () =>
                   new Promise((resolve) => {
                     // Its message has just been counted: `patience.check`.
@@ -340,7 +347,7 @@ function promised() {
   return it;
 }
 
-/** Draw a page. `stop` ends it, with what is there by then. `giveUp` ends it with nothing: it will be drawn again. */
+/** Draw a page. `stop` ends it, with what is there by then. `giveUp` ends it with nothing, and a reason: it will be drawn again. */
 function draw(page, { width, height }, signal) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -357,7 +364,7 @@ function draw(page, { width, height }, signal) {
   Canvases.drawings.set(canvas, drawing);
   let begun = false;
   let stopped = false;
-  let givenUp = false;
+  let givenUp = null;
   drawing.onFrame = () => (begun = true);
   const cancel = () => drawing.cancel();
   signal.addEventListener('abort', cancel, { once: true });
@@ -368,7 +375,7 @@ function draw(page, { width, height }, signal) {
         if (stopped && begun && !signal.aborted) return { canvas, complete: false };
         empty(canvas);
         if (signal.aborted) throw signal.reason;
-        if (givenUp) throw COSTLY;
+        if (givenUp) throw givenUp;
         throw stopped || e instanceof RenderingCancelledException ? new FileProblem('slow') : e;
       },
     )
@@ -379,8 +386,8 @@ function draw(page, { width, height }, signal) {
       stopped = true;
       cancel();
     },
-    giveUp() {
-      givenUp = true;
+    giveUp(reason) {
+      givenUp = reason;
       cancel();
     },
   };

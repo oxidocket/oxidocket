@@ -1017,9 +1017,17 @@ place. On read, each reference is replaced by its address.
     scans that work today, so there is none. Four costly pages at the largest
     zoom, three of them held, take 2.1 GB in WebKit and 1.5 GB in Chromium for
     the whole browser, and one takes 1.2 GB in WebKit. That does not grow while
-    they wait. Groups inside each other have no limit: each one with
-    transparency takes another canvas as large as the page, held or not. One
-    page with 20 of them took 1.7 GB in Chromium.
+    they wait.
+  - Canvases: PDF.js makes one more for each group, mask, pattern and scaled
+    image, inside of each other as deep as a file says. `canvases.js` counts
+    the pixels of all that are open in a worker, the page included. A page has
+    room for 34 megapixels (a phone: 8). One that needs more is drawn again
+    with room for 101 (34), and only one such page at a time in the tab, also
+    while it is held. What does not fit there is not made, and the page says
+    that it is not complete. A page of 16.8 megapixels at the largest zoom
+    needs 19 with the transparency that we saw in real exports. All canvases
+    are given back when a drawing ends, however it ends. 1000 groups inside
+    each other passed 8 GB in Chromium before, and take 0.7 GB now.
   - The budgets read messages of PDF.js that are no public interface.
     `readerBudget.test.js` runs the real PDF.js and fails when they change.
     Each limit has a test that fails without it.

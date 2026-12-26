@@ -2,6 +2,8 @@
 
 /** What a drawing without the permit fails with when it turns out to be costly: it is drawn again later. */
 export const COSTLY = new Error('This drawing needs the permit');
+/** The same for one that needs more memory than each page has. */
+export const LARGE = new Error('This drawing needs much memory');
 
 /** Milliseconds: how long one with the permit works while others wait for a turn, and one without it. */
 export const [TURN, BRIEF] = [500, 3000];
@@ -28,10 +30,13 @@ export const [TURN, BRIEF] = [500, 3000];
  * have and however long those need. An owner is known while it has pages here. A
  * new one starts level with the least that the others have worked: it does not
  * push ahead of them, nor wait until they have done as much as it did before.
+ *
+ * Only one at a time is large, and keeps its memory until it is done, also while
+ * it is held.
  * @param {() => number} [atOnce]
  */
 export function createDrawQueue(atOnce = () => 1) {
-  /** @typedef {{ distance: () => number, owner: Owner, costly: boolean, work: Work<any>|null, count: () => void, begin: (permit: boolean) => void }} Job */
+  /** @typedef {{ distance: () => number, owner: Owner, costly: boolean, large: boolean, work: Work<any>|null, count: () => void, begin: (permit: boolean) => void }} Job */
   /** `worked`: milliseconds. `begun`: the job of it that has begun. @typedef {{ jobs: number, worked: number, begun: Job|null }} Owner */
   /** @type {Set<Job>} Those that have not begun, and those that are held. */
   const waiting = new Set();
@@ -41,10 +46,12 @@ export function createDrawQueue(atOnce = () => 1) {
   const owners = new Map();
   /** Who may be costly now. */
   let permitted = null;
+  /** Who has much memory. */
+  let largest = null;
 
   /** Those that could work now, if `leaving` stopped. */
   const ready = (leaving) =>
-    [...waiting].filter((job) => (job.owner.begun ?? job) === job && !(job.costly && permitted && permitted !== leaving));
+    [...waiting].filter((job) => (job.owner.begun ?? job) === job && !(job.costly && permitted && permitted !== leaving) && !(job.large && largest && largest !== job));
 
   function ownerOf(key) {
     let owner = owners.get(key);
@@ -67,6 +74,7 @@ export function createDrawQueue(atOnce = () => 1) {
     busy.add(job);
     job.owner.begun = job;
     if (permit) permitted = job;
+    if (job.large) largest = job;
     job.begin(permit);
     next();
   }
@@ -74,7 +82,7 @@ export function createDrawQueue(atOnce = () => 1) {
   /**
    * @template T
    * @param {() => number} distance from the reader, asked when it matters
-   * @param {(permit: boolean) => Work<T>} draw
+   * @param {(permit: boolean, large: boolean) => Work<T>} draw
    * @param {AbortSignal} signal before its turn, the job is dropped; `draw` sees to the rest
    * @param {any} [key] the owner
    * @returns {Promise<T>}
@@ -99,6 +107,7 @@ export function createDrawQueue(atOnce = () => 1) {
       const end = () => {
         leave();
         waiting.delete(job);
+        if (largest === job) largest = null;
         owner.begun = null;
         job.work = null;
       };
@@ -119,6 +128,7 @@ export function createDrawQueue(atOnce = () => 1) {
         distance,
         owner,
         costly: false,
+        large: false,
         work: null,
         count() {
           const now = performance.now();
@@ -130,12 +140,13 @@ export function createDrawQueue(atOnce = () => 1) {
           timer = setInterval(look, permit ? TURN : BRIEF);
           if (job.work) return job.work.go();
           signal.removeEventListener('abort', drop);
-          job.work = draw(permit);
+          job.work = draw(permit, job.large);
           job.work.done
             .finally(end)
             .then(resolve, (e) => {
-              if (e !== COSTLY) return reject(e);
-              job.costly = true;
+              if (e === COSTLY) job.costly = true;
+              else if (e === LARGE) job.large = true;
+              else return reject(e);
               wait();
             })
             .finally(next);

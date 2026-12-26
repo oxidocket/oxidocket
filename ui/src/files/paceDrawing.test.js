@@ -11,7 +11,7 @@ const Context = Object.getPrototypeOf(createCanvas(1, 1).getContext('2d')).const
 const { stroke: plain, strokeText: plainText } = Context.prototype;
 let page;
 beforeAll(async () => {
-  page = Object.assign(new EventTarget(), { MessageChannel, createImageBitmap: async () => ({}), postMessage: vi.fn() });
+  page = Object.assign(new EventTarget(), { OffscreenCanvas: Canvas, MessageChannel, createImageBitmap: async () => ({}), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
   vi.stubGlobal('Path2D', RealPath);
   vi.stubGlobal('OffscreenCanvasRenderingContext2D', Context);

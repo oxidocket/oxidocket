@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BRIEF, COSTLY, createDrawQueue, TURN } from './drawQueue.js';
+import { BRIEF, COSTLY, createDrawQueue, LARGE, TURN } from './drawQueue.js';
 
 /** Jobs that end when told to, and the order in which they began. */
 function setup(atOnce) {
@@ -94,8 +94,8 @@ describe('costly pages', () => {
     const add = (name, { distance = 0, signal = new AbortController().signal, owner = name, slow = false } = {}) =>
       enqueue(
         () => distance,
-        (permit) => {
-          log.push(`${name} ${permit ? 'permit' : 'cheap'}`);
+        (permit, large) => {
+          log.push(`${name} ${permit ? 'permit' : 'cheap'}${large ? ' large' : ''}`);
           return {
             done: new Promise((resolve, reject) => {
               ends[name] = { resolve, reject };
@@ -288,6 +288,41 @@ describe('costly pages', () => {
     await after(0);
     ends.a2.reject(COSTLY);
     expect(await after(100)).toEqual(['b hold', 'a2 permit']);
+  });
+  it('that need much memory are drawn one after the other, and held ones keep it', async () => {
+    const { add, ends, after } = pages();
+    add('a');
+    add('b', { distance: 1 });
+    await after(0);
+    ends.a.reject(LARGE);
+    expect(await after(0)).toEqual(['a permit large']);
+    ends.b.reject(LARGE);
+    // It waits for the other one to be done, and not only to be held.
+    expect(await after(10 * TURN)).toEqual([]);
+    add('small');
+    await after(0);
+    ends.small.reject(COSTLY);
+    expect(await after(TURN)).toEqual(['a hold', 'small permit']);
+    expect(await after(TURN)).toEqual([]);
+    ends.a.resolve();
+    expect(await after(0)).toEqual(['b cheap large']);
+    ends.b.reject(COSTLY);
+    expect(await after(0)).toEqual([]);
+    ends.small.resolve();
+    expect(await after(0)).toEqual(['b permit large']);
+  });
+  it('that are large go on after they were held', async () => {
+    const { add, ends, after } = pages();
+    add('a');
+    await after(0);
+    ends.a.reject(LARGE);
+    await after(0);
+    add('b');
+    await after(0);
+    ends.b.reject(COSTLY);
+    expect(await after(TURN)).toEqual(['a hold', 'b permit']);
+    ends.b.resolve();
+    expect(await after(0)).toEqual(['a go']);
   });
   it('make room for others where only one is drawn at a time', async () => {
     const { add, ends, after } = pages(() => 1);

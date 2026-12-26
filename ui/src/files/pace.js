@@ -11,6 +11,8 @@
 // Dashes finer than a pixel are drawn as the solid line that they look like.
 // All others are drawn as they are, or left out when there are too many, and
 // the page says so.
+import { emptyCanvases, giveRoom } from './canvases.js';
+
 const ORDERS = ['stroke', 'fill', 'fillRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];
 /** Milliseconds: a wait is to be shorter than `LONG`, and is worth it from `SHORT` on. */
 const [SHORT, LONG] = [5, 40];
@@ -94,7 +96,7 @@ function catchUp(context) {
 }
 
 // ---- the budget of the page ------------------------------------------------
-/** The page tells which drawing begins, and whether it may be costly; `lacks` and `costly` answer with that. */
+/** The page tells which drawing begins and ends, whether it may be costly, and how much room its canvases have. `lacks`, `costly` and `large` answer with that. */
 let drawing = null;
 let permit = true;
 let spent = 0;
@@ -125,11 +127,18 @@ self.addEventListener('message', ({ data }) => {
     permit = true;
     release();
   }
-  if (data?.drawing === undefined) return;
+  if (data?.drawing === undefined && data?.ended !== drawing) return;
   release();
-  ({ drawing, permit = true } = data);
+  emptyCanvases();
+  ({ drawing = null, permit = true } = data);
   spent = dashed = 0;
   over = said = false;
+  giveRoom(data.room ?? Infinity, () => {
+    if (over) return;
+    over = true;
+    // With more room, it is drawn again. One that had it ends here.
+    data.large ? lacks() : self.postMessage({ large: drawing });
+  });
 });
 
 // ---- taking turns ----------------------------------------------------------
@@ -347,6 +356,9 @@ context.setLineDash = function (pattern) {
 context.createPattern = function (tile, repeat) {
   // PDF.js makes one for each order that it is for.
   if (repeat === 'repeat') pay(this, ((this.canvas.width * this.canvas.height) / Math.max(1, tile.width * tile.height)) * PRICE.tile);
+  // It keeps a copy of the tile until the garbage is collected, and Chromium does not count that: 1000 of them took over 4 GB.
+  // This has the same size, is never written to, and is garbage at once. So it comes sooner.
+  new ArrayBuffer(tile.width * tile.height * 4);
   return createPattern.call(this, tile, repeat);
 };
 
