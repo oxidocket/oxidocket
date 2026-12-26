@@ -717,6 +717,18 @@ describe('the canvases of a page', () => {
     expect(pixel.width).toBe(1);
   });
 
+  it('are not made any more when the page has ended, until the next one begins', () => {
+    ask({ drawing: 1, room: 1000 });
+    ask({ ended: 1 });
+    // PDF.js may not know yet.
+    const late = canvas(500);
+    late.context.fill();
+    expect([late.width * late.height, strokes.length]).toEqual([1, 0]);
+    ask({ drawing: 2, room: 1000 });
+    canvas(500).context.fill();
+    expect(strokes).toHaveLength(1);
+    expect(said()).toEqual([]);
+  });
   it('are given back when a page ends that is held', () => {
     const channel = new self.MessageChannel();
     channel.port1.onmessage = vi.fn();

@@ -132,8 +132,10 @@ self.addEventListener('message', ({ data }) => {
   emptyCanvases();
   ({ drawing = null, permit = true } = data);
   spent = dashed = 0;
-  over = said = false;
-  giveRoom(data.room ?? Infinity, () => {
+  said = false;
+  // Nothing is drawn between two pages.
+  over = drawing === null;
+  giveRoom(over ? 0 : data.room ?? Infinity, () => {
     if (over) return;
     over = true;
     // With more room, it is drawn again. One that had it ends here.
