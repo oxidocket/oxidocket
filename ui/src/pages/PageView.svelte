@@ -17,6 +17,7 @@
   import { tooltip } from '../lib/tooltip.js';
   import { writesPaused } from '../state/instance.svelte.js';
   import { contentReady, navigate, returningToPlace } from '../state/nav.svelte.js';
+  import MentionedIn from '../links/MentionedIn.svelte';
   import { recordView } from '../search/recent.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { copyLink, newPage, pageMenu, pageUi } from './actions.svelte.js';
@@ -25,8 +26,8 @@
   import PageText from './PageText.svelte';
   import TrashedNote from './TrashedNote.svelte';
 
-  /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string }} */
-  let { home, open, who } = $props();
+  /** @type {{ home: import('./home.svelte.js').Home, open: import('../state/openPage.svelte.js').OpenPage, who: (id: string|null) => string, beside?: boolean }} `beside`: an issue is open beside it, whose shortcuts count */
+  let { home, open, who, beside = false } = $props();
   const page = $derived(open.page);
   const canEdit = $derived(home.canEdit && !page.deleted_at);
 
@@ -118,6 +119,7 @@
 
   $effect(() => {
     const can = canEdit;
+    if (beside) return;
     return registerCommands([
       ...(can
         ? [
@@ -205,6 +207,7 @@
         </ul>
       </section>
     {/if}
+    {#if !page.deleted_at}<MentionedIn path="/pages/{page.id}/backlinks" project={page.project.id} big />{/if}
   </div>
   <aside class="rail">
     {#if long}<Contents {headings} positions={() => text?.positions() ?? []} />{/if}

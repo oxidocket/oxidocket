@@ -6,13 +6,14 @@ import { issueUi } from '../state/issueUi.svelte.js';
 import { parseIssueKey, toSearch } from '../lib/issueFilters.js';
 
 /**
- * Open an issue: in the side panel when you're on its project's list (so you
- * keep your place), otherwise on its own page.
+ * Open an issue: in the side panel when you're on its project's list or read a
+ * page (so you keep your place), otherwise on its own page.
  * @param {string} key
  */
 export function openIssue(key) {
   const project = key.split('-')[0];
-  if (nav.route?.name === 'project' && nav.params.key?.toUpperCase() === project) {
+  const reading = nav.route?.name === 'page' && !nav.query.view && (nav.params.path || nav.params.id);
+  if (reading || (nav.route?.name === 'project' && nav.params.key?.toUpperCase() === project)) {
     navigate(`${nav.path}${toSearch({ ...nav.query, issue: key })}`, { scroll: false });
   } else {
     navigate(`/issues/${encodeURIComponent(key)}`);

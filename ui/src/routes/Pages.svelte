@@ -26,9 +26,12 @@
   import StaleNote from '../pages/StaleNote.svelte';
   import OpenedNote from '../spaces/OpenedNote.svelte';
   import SpaceSettings from '../spaces/SpaceSettings.svelte';
+  import IssuePanel from '../issues/IssuePanel.svelte';
+  import { toSearch } from '../lib/issueFilters.js';
+  import { registerCommands } from '../state/registry.svelte.js';
   import { issueUi } from '../state/issueUi.svelte.js';
   import { live } from '../state/live.svelte.js';
-  import { correctAddress, nav, page as shellPage } from '../state/nav.svelte.js';
+  import { correctAddress, nav, navigate, page as shellPage } from '../state/nav.svelte.js';
   import { OpenPage } from '../state/openPage.svelte.js';
   import { session } from '../state/session.svelte.js';
   import { adoptSpace, mySpace, spaces } from '../state/spaces.svelte.js';
@@ -145,6 +148,20 @@
 
   const view = $derived(one ? (query.view === 'history' ? 'history' : query.view === 'edit' && home?.mayWrite && !page?.deleted_at ? 'edit' : 'read') : query.view === 'trash' && home?.mayWrite ? 'trash' : query.view === 'new' && home?.mayWrite ? 'new' : query.view === 'settings' && space && home?.isAdmin ? 'settings' : 'outline');
 
+  // An issue from the text or from "Mentioned in", beside the page one reads.
+  const issueKey = $derived(one && view === 'read' && query.issue ? String(query.issue).toUpperCase() : null);
+  let panelOpen = $state(false);
+  function closeIssue() {
+    const key = issueKey;
+    const { issue: _, ...rest } = nav.query;
+    navigate(`${nav.path}${toSearch(rest)}`, { scroll: false });
+    tick().then(() => (document.querySelector(`.reading a[href="/issues/${key}"]`) ?? document.getElementById('page-title'))?.focus({ preventScroll: true }));
+  }
+  $effect(() => {
+    if (!panelOpen) return;
+    return registerCommands([{ id: 'list-close', title: 'Close the issue', group: 'Open issue', keys: 'escape', palette: false, run: closeIssue }]);
+  });
+
   // One editor per page, and per visit to "New page". When a new page is
   // created while someone writes on, the editor stays and the address follows.
   let visits = 0;
@@ -208,7 +225,7 @@
   });
 </script>
 
-<div class="page page--wide pages">
+<div class="page page--wide pages" class:with-panel={panelOpen}>
   <div class="visually-hidden" aria-live="polite" aria-atomic="true">{said}</div>
   {#if GONE[status]}
     <div class="panel">
@@ -240,7 +257,7 @@
   {#if space?.access_expires_at}<OpenedNote {space} onover={() => meta.load({ force: true })} />{/if}
   {#if one && open.stale}<StaleNote what="This page" onretry={() => open.refresh()} />{/if}
   {#if view === 'read'}
-    <PageView {home} {open} {who} />
+    <PageView {home} {open} {who} beside={panelOpen} />
   {:else if wrote(view)}
     <!-- Where a new page goes is known once the tree is. -->
     {#if treeReady || !(query.parent || query.after)}
@@ -261,10 +278,17 @@
 </div>
 
 {#if home}<MoveDialog {home} />{/if}
+<IssuePanel {issueKey} onclose={closeIssue} available={status === 'ready'} bind:open={panelOpen} />
 
 <style>
   .pages {
     max-width: 1240px;
+  }
+  @media (min-width: 1280px) {
+    .pages.with-panel {
+      max-width: none;
+      padding-right: calc(var(--panel-w) + var(--space-6));
+    }
   }
   .wait {
     display: grid;
