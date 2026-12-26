@@ -73,6 +73,19 @@ describe('dashes on a real canvas', () => {
     for (const each of seen) expect(draw(Context.prototype.stroke, each), JSON.stringify(each)).toEqual(draw(plain, each));
   });
 
+  it('stay as they are wherever they begin', () => {
+    for (const dash of PATTERNS.filter((each) => each.reduce((a, b) => a + b) >= 1)) {
+      const long = period({ dash, scale: 1 });
+      for (const phase of [-0.5, 0.5 + long, 7 * long + 0.25, -9 * long - 0.25]) {
+        const each = { dash, cap: 'butt', width: 2, phase };
+        expect(apart(draw(Context.prototype.stroke, each), draw(plain, each)), JSON.stringify(each)).toBeLessThan(1e-3);
+      }
+    }
+    // Far away, a multiple of the period.
+    const [ours, theirs] = [4e6 + 1, 1].map((phase) => draw(Context.prototype.stroke, { dash: [3, 1], width: 2, phase }));
+    expect(ours).toEqual(theirs);
+  });
+
   it('look the same as a line where they are finer than a pixel, with the ends that they have', { timeout: 60_000 }, () => {
     // PDF.js makes each line at least a pixel wide. A canvas is bad at dashes that are this
     // fine, so the picture to compare with is drawn larger, where they can be seen.

@@ -14,13 +14,16 @@ beforeEach(async () => {
   strokes = [];
   class Context {
     constructor(canvas) { this.canvas = canvas; }
-    stroke() { strokes.push([this.dash, this.globalAlpha]); most = Math.max(most, ++waiting); }
+    stroke() { strokes.push([this.dash, this.globalAlpha, this.lineDashOffset]); most = Math.max(most, ++waiting); }
     dash = [];
+    lineDashOffset = 0;
     globalAlpha = 1;
     lineWidth = 0;
+    font = '100px sans-serif';
     setLineDash(dash) { this.dash = dash; }
     getLineDash() { return this.dash; }
     getTransform() { return { a: 2, b: 0, c: 0, d: 2 }; }
+    createPattern() { return {}; }
     getImageData() { time += waiting * cost; waiting = 0; }
   }
   for (const name of ['fill', 'fillRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip']) Context.prototype[name] = Context.prototype.stroke;
@@ -35,7 +38,7 @@ beforeEach(async () => {
   vi.stubGlobal('OffscreenCanvas', Canvas);
   page = Object.assign(new EventTarget(), { createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
-  vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} addPath() {} });
+  vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} rect() {} addPath() {} });
   vi.spyOn(performance, 'now').mockImplementation(() => time);
   vi.resetModules();
   await import('./pace.js');
@@ -86,12 +89,12 @@ it('draws dashes that nobody can see as the line they look like', () => {
   context.setLineDash([0.1, 0.3]);
   context.globalAlpha = 0.8;
   context.stroke(line(100));
-  expect(strokes).toEqual([[[], 0.2]]);
+  expect(strokes).toEqual([[[], 0.2, 0]]);
   expect([context.dash, context.globalAlpha]).toEqual([[0.1, 0.3], 0.8]);
   // Others stay as they are, however many.
   context.setLineDash([0.25, 0.25]);
   context.stroke(line(2e5));
-  expect(strokes.slice(1)).toEqual([[[0.25, 0.25], 0.8]]);
+  expect(strokes.slice(1)).toEqual([[[0.25, 0.25], 0.8, 0]]);
 });
 
 /** A canvas on which the lines of these tests cross the page a few times only. */
@@ -171,9 +174,9 @@ it('waits after a line with many dashes, and one that crosses the page often', (
   expect(reads).toHaveBeenCalledTimes(1);
   context.setLineDash([]);
   // It was quick, so the next wait is after twice as much: 64, for which it crosses 2,048 times.
-  context.stroke(line(1.3e6));
+  context.stroke(line(1.3e6, 1000));
   expect(reads).toHaveBeenCalledTimes(1);
-  context.stroke(line(1.3e6));
+  context.stroke(line(1.3e6, 1000));
   expect(reads).toHaveBeenCalledTimes(2);
 });
 
@@ -183,22 +186,28 @@ it('leaves out what crosses the page too often, and all that such a frame should
   const { context } = canvas;
   begin(1);
   // Two pixels for one, and a page is 1414 across.
-  context.fill(line(1.5e6));
+  context.fill(line(1.5e6, 1000));
   expect(page.postMessage.mock.calls).toEqual([[{ lacks: 1 }]]);
   expect(strokes).toHaveLength(0);
-  context.fill(line(1.3e6));
-  context.stroke(line(1.5e6));
-  context.stroke(line(3e7));
+  context.fill(line(1.3e6, 1000));
+  context.stroke(line(1.5e6, 1000));
+  context.stroke(line(6e7, 20_000));
   expect(strokes).toHaveLength(2);
+  // A single shape does not cross it often, however large it is.
+  begin(4);
+  const box = new Path2D();
+  box.rect(-1e38, -1e38, 2e38, 2e38);
+  for (const name of ['clip', 'fill', 'stroke']) context[name](box);
+  expect(strokes).toHaveLength(5);
   begin(2);
-  context.clip(line(1.5e6));
+  context.clip(line(1.5e6, 1000));
   context.fill(line(1));
-  expect(strokes).toHaveLength(2);
+  expect(strokes).toHaveLength(5);
   expect(page.postMessage).toHaveBeenLastCalledWith({ lacks: 2 });
   // The next page begins anew.
   begin(3);
   context.fill(line(1));
-  expect(strokes).toHaveLength(3);
+  expect(strokes).toHaveLength(6);
 });
 
 it('counts a path with many corners as many orders, also when it is part of another', () => {
@@ -209,5 +218,126 @@ it('counts a path with many corners as many orders, also when it is part of anot
   context.fill(line(100, 100));
   expect(reads).not.toHaveBeenCalled();
   context.fill(outer);
+  expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it('begins a dashed line at most one period in: a browser may count all dashes before that', () => {
+  const context = large();
+  const begun = (dash, phase, order = 'stroke') => {
+    Object.assign(context, { lineDashOffset: phase });
+    context.setLineDash(dash);
+    context[order](line(100));
+    return strokes.at(-1)[2];
+  };
+  expect(begun([1, 1], 1e12 + 1.5)).toBe(1.5);
+  expect(begun([1, 1], -1e12 - 0.5)).toBe(1.5);
+  expect(begun([1, 1], 1.5)).toBe(1.5);
+  expect(begun([1, 1], 2)).toBe(0);
+  expect(begun([2, 2], 1e38, 'strokeText')).toBeLessThan(4);
+  expect(begun([2, 2], 1e38, 'strokeRect')).toBeLessThan(4);
+  // A canvas may hold a number in fewer bits, in which this one is too large.
+  expect(begun([1, 1], Infinity)).toBe(0);
+  expect(begun([1, 1], -Infinity)).toBe(0);
+});
+
+it('counts the line that closes a path, and goes on from where the path began', () => {
+  const context = large();
+  context.setLineDash([1, 1]);
+  const loops = (n) => {
+    const path = new Path2D();
+    path.moveTo(0, 0);
+    for (let i = 0; i < n; i++) (path.lineTo(1e4, 0), path.closePath());
+    return path;
+  };
+  context.stroke(loops(49));
+  expect(strokes).toHaveLength(1);
+  context.stroke(loops(51));
+  expect(strokes).toHaveLength(1);
+  // A rectangle is four lines, and what comes after it begins at its corner.
+  const box = new Path2D();
+  box.rect(0, 0, 2.4e5, 2.4e5);
+  context.stroke(box);
+  expect(strokes).toHaveLength(2);
+  box.lineTo(5e4, 0);
+  context.stroke(box);
+  expect(strokes).toHaveLength(2);
+});
+
+it('does not let numbers through that cannot be compared', () => {
+  const context = large();
+  // The canvas ignores a point that is nowhere, so it counts for nothing.
+  const path = line(100);
+  path.lineTo(Infinity, 0);
+  path.bezierCurveTo(NaN, 0, 0, 0, 0, 0);
+  path.rect(0, 0, -Infinity, 1);
+  path.addPath(line(1e9, 9000), { a: NaN });
+  context.fill(path);
+  expect(strokes).toHaveLength(1);
+  expect(page.postMessage).not.toHaveBeenCalled();
+  // A page made larger again and again.
+  context.getTransform = () => ({ a: 1e200, b: 0, c: 0, d: 1e200 });
+  context.fill(line(100, 9000));
+  expect(strokes).toHaveLength(1);
+  context.setLineDash([1, 1]);
+  context.stroke(line(1e30));
+  expect(strokes).toHaveLength(1);
+  context.lineWidth = Infinity;
+  context.stroke(line(0));
+  expect(strokes).toHaveLength(1);
+  expect(page.postMessage).toHaveBeenCalledTimes(1);
+  begin(1);
+  context.setLineDash([]);
+  context.getTransform = () => ({ a: Infinity, b: NaN, c: NaN, d: Infinity });
+  context.fill(line(100, 9000));
+  expect(strokes).toHaveLength(1);
+});
+
+it('gives the canvas no dash that is too long for it', () => {
+  const context = large();
+  context.setLineDash([3, 1e300]);
+  expect(context.getLineDash()).toEqual([3, 1e30]);
+  context.setLineDash([3, Infinity]);
+  expect(context.getLineDash()).toEqual([3, 1e30]);
+  context.setLineDash([0.1, 0.2]);
+  expect(context.getLineDash()).toEqual([0.1, 0.2]);
+});
+
+it('leaves out letters that are thousands of pages large', () => {
+  const context = large();
+  const orders = ['fillText', 'strokeText'];
+  context.getTransform = () => ({ a: 0, b: 9e3, c: -9e3, d: 0 });
+  for (const name of orders) context[name]('a', 0, 0);
+  expect(strokes).toHaveLength(2);
+  expect(page.postMessage).not.toHaveBeenCalled();
+  context.getTransform = () => ({ a: 0, b: 1.1e4, c: -1.1e4, d: 0 });
+  for (const name of orders) context[name]('a', 0, 0);
+  context.getTransform = () => ({ a: NaN, b: 0, c: 0, d: 1 });
+  for (const name of orders) context[name]('a', 0, 0);
+  expect(strokes).toHaveLength(2);
+  expect(page.postMessage).toHaveBeenCalledTimes(1);
+});
+
+it('counts the dashes around letters, too', () => {
+  const context = large();
+  context.getTransform = () => ({ a: 1000, b: 0, c: 0, d: 1000 });
+  // The edge of a letter is about five times as long as the letter is high, and curved.
+  context.setLineDash([0.005, 0.005]);
+  context.strokeText('a', 0, 0);
+  expect(strokes).toHaveLength(1);
+  context.strokeText('ab', 0, 0);
+  expect(strokes).toHaveLength(1);
+  expect(page.postMessage).toHaveBeenCalledTimes(1);
+});
+
+it('waits sooner when a page is tiled with small pieces', () => {
+  const context = large();
+  const reads = vi.spyOn(context, 'getImageData');
+  const tiled = (side) => {
+    context.createPattern({ width: side, height: side }, 'repeat');
+    context.fillRect(0, 0, 1, 1);
+  };
+  for (let i = 0; i < 20; i++) tiled(100);
+  expect(reads).not.toHaveBeenCalled();
+  tiled(1);
   expect(reads).toHaveBeenCalledTimes(1);
 });

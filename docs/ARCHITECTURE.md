@@ -654,6 +654,13 @@ place. On read, each reference is replaced by its address.
       for how often the edges of one shape cross the page. What does not fit is
       left out. Only dashes finer than a pixel of the screen are drawn as
       something else: a solid line, lighter by what the gaps leave free.
+    - Any number in a PDF can be zero, negative, enormous or infinite, and a
+      browser may count up to it. So each is brought into a range in which the
+      picture stays the same (where a dashed line begins, the length of a
+      dash), or is left out with the note (letters more than 1,000,000 pixels
+      high), and what cannot be compared with a limit is over it. When you
+      let another number through to the canvas, try 0, 1e38 and infinity in
+      WebKit first.
     - Text (`pdfDocument.js`): 200,000 characters in 20,000 pieces, laid out in
       portions. What is beyond cannot be selected or found by the search.
   - Not everything can be counted cheaply. What a gradient, a pattern or a
