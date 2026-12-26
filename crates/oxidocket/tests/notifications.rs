@@ -1183,8 +1183,8 @@ async fn hidden_entries_cost_nothing_and_hide_nothing(pool: PgPool) {
         assert!(many < 200, "{many} rows with many hidden, {few} with few");
     }
 
-    // Read at once, the hidden ones too, and only the others are counted. What
-    // arrives after the request stays unread.
+    // Read at once, except for what arrives after the request, and what is
+    // hidden: nobody saw it.
     sqlx::query(
         "UPDATE notifications SET arrived_at = now() + interval '1 minute'
           WHERE id = (SELECT id FROM notifications WHERE page_id IS NOT NULL LIMIT 1)",
@@ -1199,11 +1199,9 @@ async fn hidden_entries_cost_nothing_and_hide_nothing(pool: PgPool) {
         .send()
         .await;
     assert_eq!(res.json, json!({ "marked": 4, "unread": 1 }));
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications WHERE read_at IS NULL")
-        .fetch_one(app.db())
-        .await
-        .expect("left");
-    assert_eq!(left, 1);
+    let on = json!({ "tickets_enabled": true });
+    call(&app, &t.member, Method::PATCH, "/projects/OFF", on).await;
+    assert_eq!(unread(&app, &t.viewer).await, notifications::MAX_COUNTED);
 }
 
 /// Tickets have an entry each, and the badge does not count them all.
