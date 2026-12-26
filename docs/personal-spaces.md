@@ -1,7 +1,7 @@
 # Personal spaces
 
-Everyone can have one personal space for pages, at `/u/<name>`. This page is for
-the people who keep one, and for administrators.
+Everyone can have one personal space for [pages](pages.md), at `/u/<name>`. This page is
+for the people who keep one, and for administrators.
 
 You find yours in the sidebar as **My space** (or press `g` then `m`), and those shared with
 you below it. **Spaces** (`/u`) also has those that everyone can read. The gear in your space
@@ -36,6 +36,12 @@ and you did not change it, or you are signed out everywhere, ask who reset it.
 Do not keep anything in a personal space that nobody who runs this server may ever
 see.
 
+**What acts for you can read it too.** An [API token](mcp.md#1-create-an-api-token-with-grants)
+with REST access reads whatever you can read, your space included. An AI agent
+connected through MCP cannot even see that a space exists, unless you create its token with
+**Include personal spaces**. An administrator's hour in your space is for that person:
+it never opens the space to their agents, but their REST tokens can use it.
+
 ## When you leave
 
 While your account is deactivated, the people your space is shared with can still
@@ -52,7 +58,9 @@ you, but you can create a new one.
 ## In the API
 
 `GET /spaces` lists the spaces of others that you can read. `shared_with=me` leaves out
-those that you can read only because everyone can, and `own=true` adds your own.
+those that you can read only because everyone can, and `own=true` adds your own. For its
+pages, use the same endpoints as for a project, with the id of the space, `~<name>` or, for
+your own, `~me` in place of the project key: `GET /projects/~me/pages`.
 
 ## Names
 

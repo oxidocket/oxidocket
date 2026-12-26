@@ -1,7 +1,7 @@
 # OxiDocket Architecture
 
 OxiDocket is an API-first project manager (issues, workflows, boards, sprints,
-search), written in Rust (axum + sqlx), with PostgreSQL as its only required
+pages, search), written in Rust (axum + sqlx), with PostgreSQL as its only required
 dependency. It is packaged as one stateless container that scales horizontally
 on Kubernetes. The web UI (Svelte 5, plain JavaScript) uses only the public
 API.
@@ -37,7 +37,7 @@ API.
    scripts. Private projects return 404 to outsiders. Every privileged change
    is written to `audit_log` in the same transaction. Dynamic SQL needs
    `sqlx::AssertSqlSafe` and bound parameters only, never user input in SQL text.
-   Markdown (issue descriptions, comments) is stored and returned raw: every
+   Markdown (issue descriptions, comments, pages) is stored and returned raw: every
    client must render it through a sanitizer, never as trusted HTML.
    Images from other sites reveal a reader's IP address and reading time to
    that site, so the web UI shows them as links unless the user opts in
@@ -71,6 +71,9 @@ crates/oxidocket/
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
     spaces/              personal spaces: names, sharing, and what administrators can do
+    text_links.rs        links between issues and pages, found in their texts
+    search/              OQL, quick search, the words of pages, and who may find what
+    notifications/       who is told of what, and the inbox
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
@@ -114,6 +117,11 @@ docs/                    this file, API and admin guides
   business logic to `crate::mcp`: a tool names a route from the table in
   `auth::grants` and the REST handler decides. A key with grants and no scopes
   is stored with the scope `mcp` and is refused on every REST route.
+- A request made by a tool has `AuthUser::is_tool()`. It reaches personal spaces only with
+  the grant `spaces.include`, and never through an administrator's hour. `pages::access`
+  and `search::guard::page_scope_of` see to that, so a handler for pages passes them the
+  `AuthUser`, not an id. Do not give a grant a route that shows issues and pages together
+  (backlinks, references, quick search), or one that deletes for good.
 - Project access: `work::access`. `access::project` is for the project itself
   (settings, members, exports), `access::ticket_project` and `access::issue`
   for its tickets, and `pages::access` for its pages. Use `Viewer` for reads, `Member` for edits, and `Admin` for
@@ -195,9 +203,8 @@ address and user agent.
   for an unclassified one.
 
 **Free text** (summaries, descriptions, comments, history values, pages and
-their versions, project
-descriptions, sprint goals, saved filters, board scopes, token names) goes
-through `crate::pi`.
+their versions, project descriptions, sprint goals, saved filters, board
+scopes, token names) goes through `crate::pi`.
 - Write: use `pi::tokenise` (or `tokenise_in_place`, `tokenise_json`, and
   `tokenise_new_batch` for imports).
 - Read: collect every text of a response in a `pi::Batch` and resolve them all
@@ -235,7 +242,8 @@ through `crate::pi`.
 (migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
 spaces, where administrators have no role of their own: never replace it by a
 check of `is_admin`. It runs for every project in lists and searches, so the rule
-for spaces is in `space_role_of`. `auth::authz` and
+for spaces is in `space_role_of` (migration 1006), which can also leave out the
+administrator's hour. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -261,7 +269,8 @@ become one entry, and none is dropped (the module docs have the rules).
 `@mentions` stay plain Markdown text. The server and UI parsers share
 the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 
-**Pages** (`crate::pages`; the module docs have the details)
+**Pages** (`crate::pages`; the module docs have the details, and [pages.md](pages.md)
+what people see)
 - A page is found by its short id. The slugs in its address are for people and
   change with the title, so never store an address: store the id and build the
   address with `pages::paths`. The server and the UI share the test vectors in
@@ -306,6 +315,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   takes too long, the answer has those hits and `pages_incomplete`. Never limit
   a search in another way without saying so in the answer.
 - `guard::page_scope` is `guard::scope` for pages. It counts personal spaces.
+  `guard::page_scope_of` is the one for a request, which may come from a tool.
 
 **Personal spaces** (`crate::spaces`; the module docs have the details)
 - A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
@@ -313,7 +323,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   `work::access::project` does not find it, `project_or_space` does. A query that
   lists or counts projects needs `kind = 'team'`.
 - Its `projects.key` is internal. No response, event, log or export may show it:
-  use the id, and the name from `space_names`.
+  use the id, and the name from `space_names`. The page endpoints of a project also take
+  `~name` and `~me` for a space.
 - `space_names` is one namespace for usernames and names of spaces, ignoring
   case. Triggers on `users` keep it for every way an account is written; a
   conflict is a unique violation of `space_names_taken`. To look for a free

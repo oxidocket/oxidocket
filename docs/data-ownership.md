@@ -6,6 +6,9 @@ backing up, moving between instances, importing from Jira, and sizing a server f
 large archives. The archive format is specified in
 [export-format.md](export-format.md).
 
+**[Pages](pages.md) and personal spaces are not in archives yet.** Until they are, only a
+[database backup](operations.md#1-database-backups-disaster-recovery) keeps them.
+
 The examples use `curl` with an API token (create one under
 **Settings → Tokens**, or `POST /api/v1/me/tokens`):
 

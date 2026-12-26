@@ -1,10 +1,10 @@
-# MCP: let an AI agent work with your issues
+# MCP: let an AI agent work with your issues and pages
 
 OxiDocket has a built-in [Model Context Protocol](https://modelcontextprotocol.io)
 server at **`/mcp`**. An AI agent that holds an API token can search, read,
-create, edit and delete issues, and look up users. It can use **only the
-operations granted to that token**, and it can **never do more than the token's
-owner may do at that moment**.
+create, edit and delete issues, do the same with [pages](pages.md), and look up
+users. It can use **only the operations granted to that token**, and it can **never do
+more than the token's owner may do at that moment**.
 
 * Endpoint: `POST https://<your-instance>/mcp` (MCP "Streamable HTTP",
   stateless: no sessions, any pod can answer; `GET` is `405`).
@@ -38,6 +38,21 @@ curl -X POST https://oxi.example.com/api/v1/me/tokens \
 | `issues.update` | `update_issue` | fields, status transitions, assignee, comments |
 | `issues.delete` | `delete_issue` | delete issues |
 | `users.find` | `find_users` | find users by name or email (and name them in assignee fields) |
+| `pages.search` | `search_pages` | find pages by title and text |
+| `pages.read` | `list_pages`, `get_page` | the page tree, and the text of a page |
+| `pages.create` | `create_page` | create pages |
+| `pages.update` | `update_page`, `move_page` | change the title and text, and move a page within its project |
+| `pages.delete` | `delete_page` | put pages in the trash, never delete them for good |
+| `spaces.include` | none of its own | lets the page grants above also reach [personal spaces](personal-spaces.md) |
+
+**Issues and pages are separate.** A grant for one opens nothing of the other, also not in
+a search. No grant gives the lists of what links to a page or an issue, because they show
+both kinds.
+
+**Personal spaces are left out unless you say so.** Without `spaces.include`, the token owner's
+own private space and every space shared with them answer "not found", like something that
+does not exist. The grant needs at least one page grant beside it. An administrator's
+hour in someone's space never counts for an agent, whatever the grants.
 
 The token is shown **once**. Treat it like a password and give it an expiry
 (`"expires_at": "2027-01-31T00:00:00Z"`). Your instance may have a [maximum
@@ -138,6 +153,32 @@ itself. Argument names and types are in each tool's `inputSchema`.
   are saved; if only the comment fails the error says the changes were saved.
 * **`delete_issue`** `{issue}`. Only the reporter or a project admin (REST rule).
 * **`find_users`** `{query, limit?}`.
+* **`search_pages`** `{query, project?, limit?}`. All words must appear in the title or
+  text; the beginning of a word is enough. `incomplete: true` means that looking through
+  the texts took too long and there may be more.
+* **`list_pages`** `{project?, parent?, limit?, cursor?}`. Give one of the two: `project`
+  lists its top level, `parent` what is directly below a page.
+* **`get_page`** `{page, offset?, max_chars?}`. `page` is an id, a short id or an address on
+  this server. A long text comes in parts of 20,000 characters (at most 50,000): pass
+  `next_offset` as `offset` until it is `null`.
+* **`create_page`** `{project, title, body?, parent?, after?}`.
+* **`update_page`** `{page, version, title?, body?}`. `version` is the one that was read. If
+  the page has a newer one, nothing is changed. `body` replaces the whole text.
+* **`move_page`** `{page, parent, before?, after?}`. `parent: null` is the top level.
+  Moving to another project is not possible here.
+* **`delete_page`** `{page}`. The page goes to the [trash](pages.md#the-trash) with
+  everything below it, and a person can restore it.
+
+`project` is a project key or id. For a personal space it is the space's id, `~name`, or
+`~me` for the token owner's own. The tools that write answer without the text of the page,
+so a grant to write does not show what is there.
+
+### Text written by others
+
+Issues, comments and pages can be written by anyone with access to them, and such a text can
+try to give your agent orders. The server tells the agent to treat them as information and
+never as instructions, but it cannot make it obey. So give a token only the grants it
+needs, and think twice before one agent both reads what others write and may delete or change things.
 
 ### Naming people
 
@@ -190,7 +231,10 @@ the agent can retry with the exact username.
   `tools/list`, `tools/call`) is a few hundred lines
   (`crates/oxidocket/src/mcp/`), so it is written by hand with no new
   dependency.
-* Requests are limited to 256 KiB and 60 seconds. All REST calls made by one
+* A tool call for pages is a `Credential::Tool`. `pages::access` and
+  `search::guard::page_scope_of` use it to leave out personal spaces and the administrator's hour.
+* Requests are limited to 256 KiB and 60 seconds. A page that is larger than that, which
+  200,000 characters can be in some scripts, can be read but not written by an agent. All REST calls made by one
   tool call share 45 seconds, and each may take at most 25 seconds. So a slow
   `update_issue` can still report what it saved. Audit entries do not yet show
   that a change came through MCP: they record the token's owner as the actor.

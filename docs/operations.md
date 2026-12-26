@@ -392,7 +392,7 @@ usernames, display names and avatar URLs (`users.username_ct`,
 (`email_settings.from_address_ct`, `from_name_ct`, `reply_to_ct`), the addresses of
 invitations (`invitations.email_ct`), the personal values in audit payloads and
 import results, and the staged export and import archives. Email addresses that
-people write into free text (descriptions, comments, history, filter queries,
+people write into free text (descriptions, comments, history, pages, filter queries,
 token names) are sealed too, see [Free text and erasure](#free-text-and-erasure).
 `src/pii.rs` classifies every text,
 jsonb, bytea and text-array column, and a test fails when a column is added
@@ -472,7 +472,7 @@ generates one if you leave it empty.
 ### Free text and erasure
 
 Email addresses written into summaries, descriptions, comments, issue history,
-project descriptions, sprint goals, saved filters, board scopes and token names
+pages and their versions, project descriptions, sprint goals, saved filters, board scopes and token names
 are found when the text is saved, sealed in the `pi_values` table, and replaced
 in the text by an opaque reference; reading interpolates them back, so nothing
 changes for users. The database holds no readable address (a database dump shows
@@ -518,6 +518,9 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   kind and count, never the address. A lookup lists at most 500 places (and
   the total). It does not touch the account of a user with that address, also
   one created with an invitation: deactivate or delete the user separately.
+- **Pages** are named in `find` by their `page` short id, so open `/p/<short id>`.
+  A page in someone's personal space is
+  [counted, but not shown](personal-spaces.md#for-administrators).
 - **Archives** carry the text as written (users own their data); an archive
   made before an erasure still contains the address.
 - **Cost.** Reading a page of issues or comments costs one extra query to
