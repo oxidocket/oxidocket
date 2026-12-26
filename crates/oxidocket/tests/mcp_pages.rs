@@ -886,6 +886,70 @@ async fn every_result_is_marked_and_hides_nothing(pool: PgPool) {
     assert!(r.ok().to_string().contains("a[U+200B]b"), "{}", r.data);
 }
 
+/// Names of people, statuses and the like can be in an error too.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hidden_characters_are_shown_in_errors(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let k = app.mcp_key(&t.admin, &ALL_GRANTS).await;
+    let status = json!({ "name": "Rea\u{202E}dy\u{E0041}\u{E0042}", "category": "todo",
+        "color": "#112233" });
+    let made = rest(
+        &app,
+        &t.admin,
+        Method::POST,
+        "/projects/OXI/statuses",
+        status,
+    )
+    .await;
+    assert!(made["id"].is_string(), "{made}");
+    create_issue(&app, &t.member, "OXI", json!({ "summary": "one" })).await;
+    // The error lists the statuses there are.
+    let args = json!({ "issue": "OXI-1", "status": "nothing like it" });
+    let r = call(&app, &k, "update_issue", args).await;
+    assert!(r.marked);
+    let shown = "Rea[U+202E]dy[U+E0041 and 1 more hidden character]";
+    assert!(r.err().contains(shown), "{}", r.text);
+    assert!(!r.text.contains(['\u{202E}', '\u{E0041}']));
+}
+
+/// What scripts and emoji need is not hidden, so honest text stays what it was
+/// when an agent reads a page and writes it back.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn honest_text_survives_reading_and_writing_back(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "OXI").await;
+    let k = key(&app, &t.member).await;
+    let body = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} \
+        🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} \
+        🏴\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}\n\n\
+        葛\u{E0100}飾区 渡邉\u{E0101}\n\n\
+        שלום (HTML)\u{200F}! C++\u{200E} في \u{200F}2026\n\n\
+        می\u{200C}خواهم ه\u{200D} ᠠ\u{180B}ᠨ\u{180E}ᠠ ᠠ\u{200D} क्\u{200D}ष\n\n\
+        ខ្មែរ\u{200B}ភាសា 👩\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 1\u{FE0F}\u{20E3}";
+    let p = page(
+        &app,
+        &t.member,
+        "OXI",
+        json!({ "title": "葛\u{E0100}", "body": body }),
+    )
+    .await;
+    let path = format!("/pages/{}", id(&p));
+    let before = rest(&app, &t.member, Method::GET, &path, json!({})).await;
+    let r = call(&app, &k, "get_page", json!({ "page": id(&p) })).await;
+    let page = &r.ok()["page"];
+    assert_eq!(
+        (&page["title"], &page["body"]),
+        (&before["title"], &before["body"])
+    );
+    let args = json!({ "page": id(&p), "version": page["version"],
+        "title": page["title"], "body": format!("{} ", page["body"].as_str().unwrap()) });
+    call(&app, &k, "update_page", args).await.ok();
+    let after = rest(&app, &t.member, Method::GET, &path, json!({})).await;
+    assert_eq!(after["title"], before["title"]);
+    assert_eq!(after["body"], format!("{body} "));
+}
+
 /// A search takes what the server can find: one character of some scripts.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn short_words_of_dense_scripts_are_found(pool: PgPool) {
