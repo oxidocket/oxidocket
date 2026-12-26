@@ -144,6 +144,9 @@ it('leaves out a line with more dashes than can be drawn in one go: fewer on cur
   expect(drawn(curve('bezierCurveTo', 7e4, 0, 1.4e5, 0, 2.1e5, 0))).toBe(true);
   expect(drawn(curve('bezierCurveTo', 9e4, 0, 1.8e5, 0, 2.7e5, 0))).toBe(false);
   expect(drawn(curve('quadraticCurveTo', 1.3e5, 0, 2.7e5, 0))).toBe(false);
+  // A quarter of a circle, 1.57 of its radius long, and not 1.77 as its points are apart.
+  const quarter = (r) => curve('bezierCurveTo', 0.5523 * r, 0, r, 0.4477 * r, r, r);
+  expect([drawn(quarter(1.55e5)), drawn(quarter(1.65e5))]).toEqual([true, false]);
   // Also when it is a part of another, made larger.
   expect([drawn(joined(line(1.9e6))), drawn(joined(line(2.1e6)))]).toEqual([true, false]);
   expect(drawn(joined(line(1.1e6), { a: 0, b: 2, c: -2, d: 0 }))).toBe(false);

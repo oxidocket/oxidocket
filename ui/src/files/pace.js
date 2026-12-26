@@ -74,12 +74,18 @@ for (const [name, points] of [['moveTo', 1], ['lineTo', 1], ['quadraticCurveTo',
   Path2D.prototype[name] = function (...args) {
     const size = sizeOf(this);
     size.corners++;
+    const { x, y } = size;
+    let length = 0;
     for (let i = 0; i < 2 * points; i += 2) {
-      const step = name === 'moveTo' ? 0 : Math.hypot(args[i] - size.x, args[i + 1] - size.y);
-      size.length += step;
-      if (points > 1) size.curved += step;
+      if (name !== 'moveTo') length += Math.hypot(args[i] - size.x, args[i + 1] - size.y);
       [size.x, size.y] = [args[i], args[i + 1]];
     }
+    if (points > 1) {
+      // A curve is longer than the way straight to its end, and shorter than the one along its points.
+      length = (length + Math.hypot(size.x - x, size.y - y)) / 2;
+      size.curved += length;
+    }
+    size.length += length;
     return order.apply(this, args);
   };
 }
