@@ -11,6 +11,8 @@ vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: () => () => {} },
 
 const { api, ApiError } = await import('../lib/api.js');
 const { default: ProjectSettings } = await import('./ProjectSettings.svelte');
+const { answerConfirm, confirmState } = await import('../state/confirm.svelte.js');
+const { navigate } = await import('../state/nav.svelte.js');
 const { toasts } = await import('../state/toasts.svelte.js');
 const { default: Board } = await import('./Board.svelte');
 const { default: Project } = await import('./Project.svelte');
@@ -92,6 +94,26 @@ describe('the area switches', () => {
     type(name, ' Manual ');
     document.querySelector('form').requestSubmit();
     await vi.waitFor(() => expect(name.value).toBe('Manual'));
+  });
+
+  it('leaving asks about changed details, but not on the way to another tab', async () => {
+    open(ProjectSettings);
+    await shows('Tickets and pages');
+    navigate('/projects');
+    expect(confirmState.request).toBeNull();
+    const description = document.querySelector('form textarea');
+    description.value = 'What it is about';
+    description.dispatchEvent(new Event('input', { bubbles: true }));
+    navigate(`/projects/${project.key}/settings/members`);
+    expect(confirmState.request).toBeNull();
+    navigate('/projects');
+    expect(confirmState.request?.body).toBe('Your changes to this project are not saved yet.');
+    answerConfirm(false);
+    document.querySelector('form').requestSubmit();
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Saved'));
+    flushSync();
+    navigate('/projects');
+    expect(confirmState.request).toBeNull();
   });
 
   it('go back and say why when the server refuses', async () => {

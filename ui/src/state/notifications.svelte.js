@@ -5,6 +5,8 @@
 // what (mentions, assignments, comments, changes and resolution on issues you
 // watch) and hides notifications about projects you can no longer see.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
+import { withMore } from '../lib/lists.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { failToast } from './issues.svelte.js';
@@ -24,7 +26,8 @@ export const notifications = $state({
 /** Fetch the unread count (bell badge). */
 export async function refreshUnread() {
   try {
-    notifications.unread = (await api.get('/notifications/unread-count')).unread ?? 0;
+    const { unread } = await api.get('/notifications/unread-count');
+    notifications.unread = unread ?? 0;
   } catch {
     /* the badge keeps its last value */
   }
@@ -55,6 +58,9 @@ export function followNotifications(userId) {
 
 /** Load the first page (or `more` for the next one). */
 let seq = 0;
+onForget(() => {
+  Object.assign(notifications, { unread: 0, items: [], next: null, loading: false, loaded: false });
+});
 export async function loadInbox({ more = false, unreadOnly = false } = {}) {
   if (more && notifications.loading) return;
   const mine = ++seq; // the latest request wins (tab switches, live refreshes)
@@ -65,7 +71,7 @@ export async function loadInbox({ more = false, unreadOnly = false } = {}) {
     if (more && notifications.next) q.set('cursor', notifications.next);
     const page = await api.get(`/notifications?${q}`);
     if (mine !== seq) return;
-    notifications.items = more ? [...notifications.items, ...page.items] : page.items;
+    notifications.items = more ? withMore(notifications.items, page.items) : page.items;
     notifications.next = page.next_cursor ?? null;
     notifications.loaded = true;
   } catch (e) {

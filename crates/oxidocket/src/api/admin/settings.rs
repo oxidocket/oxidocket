@@ -178,6 +178,7 @@ pub struct SettingsPatch {
     /// maximum it applies the one in force, e.g. after an earlier `keep`. Not
     /// a setting: it is not stored.
     existing_tokens: Option<Existing>,
+    personal_spaces_enabled: Option<bool>,
     maintenance: Option<Maintenance>,
 }
 
@@ -401,6 +402,8 @@ pub struct InstanceInfo {
     pub default_theme: Theme,
     /// Preselect this when creating a project.
     pub default_project_visibility: Visibility,
+    /// Whether people can have a personal space.
+    pub personal_spaces_enabled: bool,
     /// The announcement banner, unless unset or expired.
     pub banner: Option<Banner>,
     pub signup: PublicSignup,
@@ -424,6 +427,7 @@ async fn get_instance(State(state): State<AppState>) -> ApiResult<Json<InstanceI
         logo_url: s.logo_url.clone(),
         default_theme: s.default_theme,
         default_project_visibility: s.default_project_visibility,
+        personal_spaces_enabled: s.personal_spaces_enabled,
         banner: s.active_banner().cloned(),
         signup: PublicSignup {
             enabled: signup.enabled,

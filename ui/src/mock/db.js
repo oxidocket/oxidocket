@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { seedPages } from './pages.js';
+import { seedSpaces } from './spaces.js';
+
 // In-memory mock data, persisted to localStorage so reloads keep state.
 const KEY = 'oxidocket.mock.db';
 // Bump when the seed data or its shape changes; stale saved data is discarded.
-const SEED_VERSION = 4;
+const SEED_VERSION = 6;
 
 const now = Date.now();
 const ahead = (days) => new Date(now + days * 864e5).toISOString();
@@ -71,9 +74,12 @@ function seed(scenario) {
           project('DOCS', 'Documentation', 'Guides, API reference and the handbook.', ken, '#d4b13f', { visibility: 'internal', tickets_enabled: false }),
           project('SEC', 'Security', 'Audits, pentest findings and hardening.', ada, '#d9594f'),
         ];
+  const docs = projects.find((p) => p.key === 'DOCS');
   return {
     users,
     projects,
+    pages: docs ? seedPages(docs, users.map(ref), ago(2)) : [],
+    spaces: scenario === 'empty' ? [] : seedSpaces(users.map(ref), ago(2)),
     prefs: { [ada.id]: { theme: 'dark' } },
     tokens: [
       { id: id(), user_id: ada.id, name: 'CI pipeline', token_prefix: 'odk_7Hq2', scopes: ['read', 'write'], created_at: ago(40), last_used_at: ago(0, 3), expires_at: ahead(50) },
@@ -98,6 +104,7 @@ function seed(scenario) {
       max_token_lifetime_days: null,
       max_attachment_mib: 25,
       max_project_attachments_mib: 5120,
+      personal_spaces_enabled: true,
       maintenance: { enabled: false, message: null, expected_end_at: null },
       version: 1,
       updated_at: ago(3),

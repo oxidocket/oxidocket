@@ -5,6 +5,7 @@
 // The palette calls `opened()` when it opens, `request(query)` as you type
 // and renders `sections(query, jumpKey)`.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 import { quickSections } from '../lib/oql/quick.js';
 import { searchHref } from '../lib/oql/url.js';
 import { navigate } from '../state/nav.svelte.js';
@@ -18,6 +19,11 @@ const MIN_LENGTH = 2;
 const state = $state({ results: /** @type {any} */ (null), starred: /** @type {any[]} */ ([]) });
 let timer = 0;
 let ctrl = null;
+onForget(() => {
+  clearTimeout(timer);
+  ctrl?.abort();
+  Object.assign(state, { results: null, starred: [] });
+});
 
 const actions = {
   openIssue,
@@ -29,9 +35,7 @@ export const paletteSearch = {
   opened() {
     state.results = null;
     api.get('/filters?scope=starred&limit=20').then(
-      (page) => {
-        state.starred = page.items ?? [];
-      },
+      (page) => (state.starred = page.items ?? []),
       () => {},
     );
   },

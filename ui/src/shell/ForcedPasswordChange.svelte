@@ -12,7 +12,8 @@
   import { api, ApiError } from '../lib/api.js';
   import { focusFirstInvalid } from '../lib/forms.js';
   import { DEFAULT_MIN_LENGTH, newPasswordErrors, passwordPolicy } from '../lib/password.js';
-  import { logout, passwordChanged, session } from '../state/session.svelte.js';
+  import { passwordChanged, session } from '../state/session.svelte.js';
+  import { signOut } from '../state/signOut.js';
   import { saved } from '../state/toasts.svelte.js';
 
   let min = $state(DEFAULT_MIN_LENGTH);
@@ -75,7 +76,7 @@
     {/if}
     <Button type="submit" variant="primary" size="lg" block loading={busy}>Save and continue</Button>
   </form>
-  <p class="auth-foot">Signed on as <strong>{session.user?.username}</strong> · <button type="button" class="link" onclick={() => logout()}>Sign out</button></p>
+  <p class="auth-foot">Signed on as <strong>{session.user?.username}</strong> · <button type="button" class="link" onclick={() => signOut()}>Sign out</button></p>
 </AuthCard>
 
 <style>

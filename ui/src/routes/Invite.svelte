@@ -14,7 +14,8 @@
   import { api, ApiError } from '../lib/api.js';
   import { instance, loadInstance, DEFAULT_NAME } from '../state/instance.svelte.js';
   import { nav, navigate } from '../state/nav.svelte.js';
-  import { acceptInvitation, logout, session } from '../state/session.svelte.js';
+  import { acceptInvitation, session } from '../state/session.svelte.js';
+  import { signOut } from '../state/signOut.js';
 
   $effect(() => {
     loadInstance();
@@ -76,10 +77,9 @@
   }
 
   let leaving = $state(false);
-  async function signOut() {
+  async function leave() {
     leaving = true;
-    // Signed out here either way (see logout).
-    await logout().catch(() => {});
+    await signOut();
     leaving = false;
   }
 </script>
@@ -99,7 +99,7 @@
       <Icon name="info" size={16} />
       <span>You are signed on as {session.user?.display_name || session.user?.username}. To create a new account for {invitation.email}, sign out first.</span>
     </p>
-    <Button size="lg" block loading={leaving} onclick={signOut}>Sign out</Button>
+    <Button size="lg" block loading={leaving} onclick={leave}>Sign out</Button>
     <Button href="/" variant="ghost" size="lg" block>Stay signed on and go back</Button>
   {:else}
     <AccountForm min={invitation.password_min_length} {refused} {create}>

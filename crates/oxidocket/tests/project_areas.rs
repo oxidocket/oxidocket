@@ -231,6 +231,7 @@ fn is_other_tag(tag: &str) -> bool {
             "portability",
             "projects",
             "search",
+            "spaces",
             "users",
         ]
         .contains(&tag)

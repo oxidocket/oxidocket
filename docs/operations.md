@@ -657,7 +657,7 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   after two full 60-second rescans. A rename updates one entry, so the
   directory is not rebuilt; the full rescan is the only time two copies exist.
 - **Logs** never contain names, addresses or user agents at info level or above
-  (request logs show `/users/:username` instead of the name).
+  (request logs show `/users/:username`, `/spaces/:name` and `/u/:path` instead).
 
 ## Upgrading
 
@@ -719,7 +719,8 @@ name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
 lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), the
-[attachment limits](#attachments) and maintenance mode. `GET /instance` is public and gives the sign-on
+[attachment limits](#attachments), whether people can have a
+[personal space](#personal-spaces), and maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
 settings change is written to the audit log with a before/after diff. Two
 settings override environment variables when set, and fall back to them when
@@ -745,6 +746,10 @@ accounts as an administrator or [invite people](#inviting-people). `domains` mod
 here: addresses are not verified, so anyone can type an allowed address and
 probe usernames the same way.
 
+Usernames and the names of [personal spaces](#personal-spaces) share one
+namespace, so the same answer can mean that a space has the name, or had it in
+the last 90 days. It does not say which.
+
 **Maintenance mode** makes API writes by anyone but an administrator fail
 with `503` and a `Retry-After` header (from `expected_end_at`, else 5
 minutes); the problem `detail` is your message followed by "Try again in
@@ -762,6 +767,8 @@ an issue by its key, and a board, sprint, status, issue type or saved filter by
 its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
+Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
+and nothing about its pages is recorded.
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
@@ -839,6 +846,13 @@ deletes nothing.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.
+
+### Personal spaces
+
+The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
+for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
+see, how to give the space of someone who left to another person, and what the audit log
+and the search for email addresses show about them.
 
 ### Maximum API token lifetime
 

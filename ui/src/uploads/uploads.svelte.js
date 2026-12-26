@@ -9,6 +9,7 @@
 // that are not there yet. Undo can bring back an id at any time, so it means
 // the same file as long as the tab is open.
 import { api } from '../lib/api.js';
+import { onForget } from '../lib/forget.js';
 import { disposition, newFileId, replaceIds, sizeText, withoutFiles } from '../lib/attachments.js';
 import { errorText } from '../state/issues.svelte.js';
 import { aboutPhoto, kindOfFile, smallerCopy } from './photos.js';
@@ -21,6 +22,8 @@ const TRIES = 6;
 
 /** @type {Upload[]} */
 let all = $state.raw([]);
+/** The uploads of the person who is signed on: how many run, and who waits. Someone else gets a new one. */
+let turns = { running: 0, queue: [] };
 const listeners = new Set();
 
 /** Be told of every change, outside of Svelte. @returns {() => void} the way to stop */
@@ -119,12 +122,14 @@ export class Upload {
   /** Go on with a copy for the screen, without the place it was taken. */
   async useSmaller() {
     const before = this.attachment;
+    const mine = turns;
     try {
       this.file = await smallerCopy(this.file);
     } catch (e) {
       this.#set(this.state, { about: { ...this.about, failed: errorText(e) } });
       return;
     }
+    if (mine !== turns) return;
     URL.revokeObjectURL(this.#preview);
     this.#preview = '';
     this.about = null;
@@ -150,10 +155,10 @@ const discard = ({ id }) => api.delete(`/attachments/${id}?unused_only=true`).ca
 
 // ---- in turn ----------------------------------------------------------------
 
-let running = 0;
-const queue = [];
 async function inTurn(signal, run) {
-  if (running >= AT_ONCE) {
+  const mine = turns;
+  const { queue } = mine;
+  if (mine.running >= AT_ONCE) {
     await new Promise((go, stop) => {
       queue.push(go);
       signal.addEventListener('abort', () => {
@@ -162,14 +167,14 @@ async function inTurn(signal, run) {
         stop(new DOMException('canceled', 'AbortError'));
       });
     });
-  } else running++;
+  } else mine.running++;
   try {
     return await run();
   } finally {
     // The place goes to the next one, or becomes free.
     const next = queue.shift();
     if (next) next();
-    else running--;
+    else mine.running--;
   }
 }
 const pause = (ms, signal) =>
@@ -225,12 +230,17 @@ function add(what) {
 
 /** Take files for a text in `project`. They start at once. @param {Iterable<File>} files @returns {Promise<Upload[]>} */
 export async function take(files, project) {
+  const mine = turns;
   const kinds = await Promise.all([...files].map(async (file) => ({ file, kind: await kindOfFile(file).catch(() => null) })));
-  return kinds.map(({ file, kind }) => {
-    const upload = add({ id: newFileId(), project, file, kind });
-    upload.lookAt();
-    return upload;
-  });
+  // Whoever chose them has signed out.
+  if (mine !== turns) return [];
+  return kinds.map(({ file, kind }) => takeKnown(file, kind, project));
+}
+/** The same for one file whose kind is known. */
+export function takeKnown(file, kind, project) {
+  const upload = add({ id: newFileId(), project, file, kind });
+  upload.lookAt();
+  return upload;
 }
 
 /**
@@ -249,8 +259,13 @@ export function follow(ids, project) {
 
 /** Upload `file` in place of the one that a text calls `id`. */
 export async function replaceFile(id, project, file) {
-  return add({ id, project, file, kind: await kindOfFile(file) });
+  const mine = turns;
+  const kind = await kindOfFile(file);
+  return mine === turns ? add({ id, project, file, kind }) : null;
 }
+
+/** Text with the ids that the server gave, for use outside of its editor (the clipboard). */
+export const withRealIds = (text, project) => all.filter((u) => u.project === project && u.state === 'done').reduce((t, u) => t.replaceAll(u.id, u.attachment.id), text);
 
 /** The text to save, from the one in an editor. */
 export function cleanText(text, project) {
@@ -260,9 +275,10 @@ export function cleanText(text, project) {
   return replaceIds(without, new Map(mine.filter((u) => u.state === 'done').map((u) => [u.id, u.attachment.id])));
 }
 
-/** Someone else may sign on in this tab: nothing of this person's files stays. */
-export function forgetUploads() {
+/** Someone else may sign on in this tab: what runs is stopped, and nothing of this person's files stays. */
+export const forgetUploads = onForget(() => {
+  turns = { running: 0, queue: [] };
   all.forEach((u) => u.forget());
   all = [];
   usages.clear();
-}
+});

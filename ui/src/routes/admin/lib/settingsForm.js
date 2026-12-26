@@ -17,13 +17,14 @@
 
 import { lifetimeText } from '../../../lib/tokenExpiry.js';
 
-export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'max_attachment_mib', 'max_project_attachments_mib', 'maintenance'];
+export const KEYS = ['instance_name', 'logo_url', 'default_theme', 'default_project_visibility', 'personal_spaces_enabled', 'banner', 'signup', 'session_ttl_hours', 'max_token_lifetime_days', 'max_attachment_mib', 'max_project_attachments_mib', 'maintenance'];
 
 export const KEY_LABELS = {
   instance_name: 'Instance name',
   logo_url: 'Logo',
   default_theme: 'Default theme',
   default_project_visibility: 'New project visibility',
+  personal_spaces_enabled: 'Personal spaces',
   banner: 'Announcement banner',
   signup: 'Sign-up',
   session_ttl_hours: 'Session length',
@@ -38,6 +39,7 @@ export const FIELD_LABELS = {
   logo_url: 'Logo URL',
   default_theme: 'Default theme',
   default_project_visibility: 'New project visibility',
+  personal_spaces_enabled: 'Personal spaces',
   'banner.message': 'Message',
   'banner.severity': 'Severity',
   'banner.expires_at': 'Hide after',
@@ -86,6 +88,7 @@ export function toForm(s) {
     logo_url: s.logo_url ?? '',
     default_theme: s.default_theme ?? 'dark',
     default_project_visibility: s.default_project_visibility ?? 'private',
+    personal_spaces_enabled: s.personal_spaces_enabled !== false,
     banner_on: !!s.banner,
     banner: { message: s.banner?.message ?? '', severity: s.banner?.severity ?? 'info', expires: isoToLocal(s.banner?.expires_at) },
     signup_source: s.signup ? 'settings' : 'environment',
@@ -117,6 +120,7 @@ export function formValues(f) {
     logo_url: f.logo_url.trim() || null,
     default_theme: f.default_theme,
     default_project_visibility: f.default_project_visibility,
+    personal_spaces_enabled: !!f.personal_spaces_enabled,
     banner: f.banner_on ? { message: f.banner.message, severity: f.banner.severity, expires_at: localToIso(f.banner.expires) } : null,
     // The list is only edited (and shown) in `domains` mode.
     signup: f.signup_source === 'settings' ? { mode: f.signup.mode, allowed_domains: f.signup.mode === 'domains' ? parseDomains(f.signup.domains) : [] } : null,
@@ -293,6 +297,8 @@ export function describeValue(key, v) {
       return cap(v);
     case 'default_project_visibility':
       return VISIBILITY_LABELS[v] ?? cap(v);
+    case 'personal_spaces_enabled':
+      return v ? 'On' : 'Off';
     case 'banner':
       return v ? `${cap(v.severity)}: ${quoted(v.message)}${v.expires_at ? ` until ${when(v.expires_at)}` : ''}` : 'No banner';
     case 'signup':

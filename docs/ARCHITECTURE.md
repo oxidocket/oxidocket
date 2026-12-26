@@ -72,6 +72,7 @@ crates/oxidocket/
     coord/               events (LISTEN/NOTIFY fan-out), jobs (SKIP LOCKED queue), locks
     api/                 one module per feature; api/mod.rs merges their routers
     pages/               pages: access, tree, versions, moves, trash and addresses
+    spaces/              personal spaces: names, sharing, and what administrators can do
     mcp/                 the MCP server at /mcp (docs/mcp.md): tools call the REST handlers in-process
   tests/common/mod.rs    TestApp harness (real router + fresh DB per test)
 ui/                      Svelte 5 + Vite SPA (JavaScript), built to ui/dist
@@ -176,7 +177,7 @@ docs/                    this file, API and admin guides
   checks both rules.
 - Inside projects the order is: the project rows by id (`work::lock_project`),
   then their content, then the counters kept by triggers (`page_text_usage`),
-  then `pi_values`. Every write to a page holds its
+  then `space_names`, then `pi_values`. Every write to a page holds its
   project's lock, and a move to another project holds both.
   `pages::access::begin` takes them and checks access again under them.
 - Each team owns a migration number range and creates files named
@@ -301,6 +302,8 @@ raw text decides, in code too: a reference that is missed loses the file.
   `issue:<id>`, `page:<id>` and `user:<id>`. Keep `data` small (ids and changed fields);
   the UI fetches again what it needs. Issue, comment and page events carry
   `actor_id` (who made the change). Never put the title of a page in one.
+- Someone who gets access to something follows no topic of it yet, so also tell them on
+  `user:<id>`, as `work::members` (`member.*`) and `spaces::Writer` (`space.updated`) do.
 - To announce one change on several topics, publish copies made with
   `event.on_topic(other)`. Events with the same `id` must differ only in
   `topic`, because clients drop duplicates by `id`.
@@ -315,7 +318,10 @@ raw text decides, in code too: a reference that is missed loses the file.
   issue lists.
 
 **Project access in SQL**: the SQL function `project_role_of(user_id, project_id)`
-(migration 0301) returns `admin`, `member`, `viewer` or NULL. `auth::authz` and
+(migration 1003) returns `admin`, `member`, `viewer` or NULL. It covers personal
+spaces, where administrators have no role of their own: never replace it by a
+check of `is_admin`. It runs for every project in lists and searches, so the rule
+for spaces is in `space_role_of`. `auth::authz` and
 every query that filters by visibility use it, so the rule lives in one place.
 A query that shows ticket content of several projects uses `ticket_role_of`
 instead (migration 1000): the same role, but NULL while the tickets are off.
@@ -360,6 +366,36 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   must leave them out.
 - Titles and slugs of pages stay out of logs, events and audit entries. Use the
   short id.
+
+**Personal spaces** (`crate::spaces`; the module docs have the details)
+- A space is a row in `projects` with `kind = 'personal'` and an `owner_id`. It
+  has pages and members; to everything else it is not a project.
+  `work::access::project` does not find it, `project_or_space` does. A query that
+  lists or counts projects needs `kind = 'team'`.
+- Its `projects.key` is internal. No response, event, log or export may show it:
+  use the id, and the name from `space_names`.
+- `space_names` is one namespace for usernames and names of spaces, ignoring
+  case. Triggers on `users` keep it for every way an account is written; a
+  conflict is a unique violation of `space_names_taken`. To look for a free
+  username, ask `spaces::names::unavailable`, not `users`.
+- The names of spaces are personal data (most are usernames): sealed, masked in
+  logs, and never in an event or an audit entry.
+- Who a space is shared with is for its owner only. No response or event may tell
+  the others who follow it.
+- A hidden space, or a page in one, must cost the same number of queries as one that
+  does not exist. Find and check it in one query (`work::access::find_space`,
+  `pages::access::page`). `tests/spaces.rs` counts the statements.
+- When a space or its owner changes, `Writer::tell_all` sends `space.updated` with its id to
+  the owner and to everyone it is shared with, each on their own topic. Never send it more
+  widely: that would tell of a space that was private. Who only reads a space because
+  everyone can hears of it while it is open (`project:<id>`), and `/u` asks on each visit.
+- The notices `space_opened` and `space_reassigned` belong to the person who owned the
+  space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
+  Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
+- `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
+  about pages in a space: that is not for administrators.
+- What ends access to a space without an event on its topic must end open
+  streams too (`api::events`: an administrator's hour, the instance setting).
 
 **Background work**: register a handler in `app::job_registry()` and enqueue it
 with `coord::jobs::enqueue(&mut *tx, "kind", payload, Some(user.id))`. Clients
@@ -540,6 +576,48 @@ place. On read, each reference is replaced by its address.
   single-key shortcuts and focus-visible styling. It should feel fast through
   optimistic updates and live updates over SSE, and meet WCAG AA contrast in
   both themes.
+- Pages live in `ui/src/pages/` (screens) and `ui/src/lib/pages/` (tested
+  logic: addresses, tree, conflicts, version diffs, heading links). A screen
+  works on a `Home` (`pages/home.svelte.js`) and never asks what kind of place
+  the pages belong to. Trash, history and editing are `?view=` in the address,
+  so no title can collide with them. `state/pageTrees.svelte.js` holds the
+  shared tree of each project, `state/openPage.svelte.js` the page on screen.
+- Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
+  (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
+  the list and each space. Never say that something is shared with nobody, or why a
+  name is not available, unless the server said so.
+- State that outlives a screen must not show to the next person who signs on in the tab:
+  empty it with `onForget` (`lib/forget.js`). `lib/forget.test.js` finds what does not.
+- A request belongs to the person who sent it. Once they have signed out, its promise
+  never settles, so nothing after the `await` runs for the next person, not even a
+  `finally` (`sender` in `lib/api.js`). So no caller has to check, but whatever outlives a
+  screen and notes that a request is on its way must also forget that note. Send every
+  request through `lib/api.js`, uploads too, and mark what is the same for everyone
+  `anyone: true`.
+- Judge what expires with `serverNow()` (`lib/clock.js`), never with `Date.now()`.
+- The router returns to the reading position on Back, on every screen
+  (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
+  once it is there, and does not scroll while `returningToPlace()`.
+- Nobody loses text, on pages and on issues alike. Drafts are kept per tab
+  (`lib/drafts.js`). `guardUnsaved` asks before leaving, `signOut` before
+  signing out; a session that ends by itself does not ask. When an editor has
+  to close (access, trash, move, switched off), `KeptDraft.svelte` shows what
+  was written, to read and copy. What is typed during a save stays unsaved in
+  the open editor. A new place for long text follows the same rules: the editor
+  and its draft stay until the server has answered, an answer that comes late
+  touches only its own text, and Cancel asks (`askDiscard`). What is new (a
+  comment, a page) is sent through `state/outbox.svelte.js`: someone may leave
+  and be back before the answer, which then goes to the screen that shows the
+  draft now, and nothing is sent twice. Test it for a slow and a refused save,
+  leaving, another item in the same editor, lost access, a deleted item and
+  signing out (`issues/detail/leaving.svelte.test.js`), with
+  `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
+- An answer and its live event come in any order, and a list asked for before a
+  change can arrive after it. Add to lists with `lib/lists.js`, which takes
+  each thing once, and ask again when a request was under way. Every kind of
+  save is tested with `inAnyOrder` (`components/__fixtures__/orders.js`).
+- State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
+  a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
   (framework-free, tested logic: the board model, the live store, keyboard
   drag, backlog, column editor). Drag and drop (pointer and keyboard) is

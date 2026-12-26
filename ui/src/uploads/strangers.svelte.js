@@ -6,7 +6,7 @@
 // asks about each file that comes into a text, and says what is wrong.
 import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../lib/api.js';
-import { contentUrl } from '../lib/attachments.js';
+import { onForget } from '../lib/forget.js';
 import { replaceFile, uploadOf } from './uploads.svelte.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -50,13 +50,12 @@ export const strangersIn = (ids, project) =>
 
 /** Upload a file of another project to this one, in its place in the text. */
 export async function bringHere({ id, name }, project) {
-  const answer = await fetch(contentUrl(id));
-  if (!answer.ok) throw new Error('The file could not be read.');
-  return replaceFile(id, project, new File([await answer.blob()], name));
+  const content = await api.get(`/attachments/${id}/content`, { blob: true });
+  return replaceFile(id, project, new File([content], name));
 }
 
 /** For the next person who signs on in this tab. */
-export function forgetStrangers() {
+export const forgetStrangers = onForget(() => {
   known.clear();
   homes.clear();
-}
+});

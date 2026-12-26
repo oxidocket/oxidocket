@@ -21,17 +21,10 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi::{self, Owner},
-    user_ref_columns,
+    spaces, user_ref_columns,
     users::{self, UserRef},
-    work::{FieldErrors, rank::Placement},
+    work::{FieldErrors, access::ProjectKind, rank::Placement},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectKind {
-    /// A project that a team works in.
-    Team,
-}
 
 /// The project a page belongs to.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -94,8 +87,10 @@ struct Row {
     id: Uuid,
     short_id: String,
     project_id: Uuid,
-    project_key: String,
+    project_key: Option<String>,
     project_name: String,
+    project_kind: ProjectKind,
+    space_name_ct: Option<Vec<u8>>,
     parent_id: Option<Uuid>,
     title: String,
     slug: String,
@@ -127,7 +122,8 @@ pub async fn get(
     id: Uuid,
 ) -> ApiResult<Page> {
     let mut r: Row = sqlx::query_as(concat!(
-        "SELECT g.id, g.short_id, g.project_id, p.key AS project_key, p.name AS project_name,
+        "SELECT g.id, g.short_id, g.project_id, p.name AS project_name, p.kind AS project_kind,
+                CASE p.kind WHEN 'team' THEN p.key END AS project_key, n.name_ct AS space_name_ct,
                 g.parent_id, g.title, g.slug, g.body, g.version, ",
         user_ref_columns!("c", "creator"),
         ", ",
@@ -135,6 +131,7 @@ pub async fn get(
         ", g.created_at, g.updated_at, g.deleted_at, project_role_of($2, p.id) AS my_role
            FROM pages g
            JOIN projects p ON p.id = g.project_id
+      LEFT JOIN space_names n ON n.project_id = p.id
       LEFT JOIN users c ON c.id = g.created_by
       LEFT JOIN users e ON e.id = g.updated_by
           WHERE g.id = $1"
@@ -163,22 +160,29 @@ pub async fn get(
     }
     batch.resolve(conn, secret).await?;
 
+    let base = match &r.project_key {
+        Some(key) => Base::Project(key.clone()),
+        None => Base::Space(spaces::open_name(
+            secret,
+            r.project_id,
+            r.space_name_ct.as_deref(),
+        )),
+    };
     let slugs = ancestors.iter().map(|a| a.slug.as_str());
-    let path = paths::build(
-        &Base::Project(r.project_key.clone()),
-        slugs.chain([r.slug.as_str()]),
-        &r.short_id,
-    );
+    let path = paths::build(&base, slugs.chain([r.slug.as_str()]), &r.short_id);
     Ok(Page {
         path,
         ancestors,
         project: PageProject {
             id: r.project_id,
-            key: Some(r.project_key),
+            key: r.project_key,
             name: r.project_name,
-            kind: ProjectKind::Team,
+            kind: r.project_kind,
         },
-        space: None,
+        space: match base {
+            Base::Project(_) => None,
+            Base::Space(name) => Some(PageSpace { name }),
+        },
         created_by: users::user_ref(
             secret,
             r.creator_id,

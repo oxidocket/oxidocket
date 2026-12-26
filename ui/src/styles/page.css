@@ -1,0 +1,122 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+
+/* The text of a page: larger and airier than an issue's description, the same
+   whether it is read or written. */
+.page-text {
+  --measure: 43rem;
+}
+.page-text .markdown {
+  max-width: var(--measure);
+  font-size: var(--text-lg);
+  line-height: 1.7;
+}
+.page-text .markdown :is(p, ul, ol, blockquote, pre, table) {
+  margin-bottom: var(--space-4);
+}
+.page-text .markdown :is(li > ul, li > ol, li > p) {
+  margin-bottom: var(--space-1);
+}
+.page-text .markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-family: var(--font-display);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+  scroll-margin-top: calc(var(--topbar-height) + var(--space-6));
+}
+.page-text .markdown h1 {
+  margin: var(--space-12) 0 var(--space-3);
+  font-size: 1.625rem;
+}
+.page-text .markdown h2 {
+  margin: var(--space-10) 0 var(--space-3);
+  font-size: 1.375rem;
+}
+.page-text .markdown h3 {
+  margin: var(--space-8) 0 var(--space-2);
+  font-size: 1.125rem;
+}
+.page-text .markdown :is(h4, h5, h6) {
+  margin: var(--space-6) 0 var(--space-2);
+  font-size: var(--text-lg);
+}
+.page-text .markdown > :first-child {
+  margin-top: 0;
+}
+.page-text .markdown :is(code, pre) {
+  font-size: 0.875em;
+}
+.page-text .markdown pre code {
+  font-size: inherit;
+}
+.page-text .markdown pre {
+  padding: var(--space-4);
+  line-height: 1.6;
+}
+.page-text .markdown table {
+  font-size: var(--text-md);
+  line-height: 1.5;
+}
+.page-text .markdown hr {
+  margin: var(--space-8) 0;
+}
+
+/* Right-to-left text: the text as a whole decides the side of marks and lists,
+   and each paragraph runs in its own direction. */
+.page-text .markdown :is(p, h1, h2, h3, h4, h5, h6, li, td, th) {
+  text-align: start;
+  unicode-bidi: plaintext;
+}
+.page-text .markdown pre {
+  direction: ltr;
+  text-align: left;
+}
+.page-text .markdown :is(td, th)[align='center'] {
+  text-align: center;
+}
+.page-text .markdown :is(td, th)[align='right'] {
+  text-align: right;
+}
+.page-text[dir] .markdown :is(ul, ol):not([class]) {
+  padding-inline: var(--space-6) 0;
+}
+.page-text .markdown blockquote {
+  padding-inline: var(--space-3) 0;
+  border-inline: 3px solid var(--border-strong);
+  border-inline-end: 0;
+}
+.page-text .markdown :is(pre, table):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* A heading links to itself; the mark shows when you point at it. */
+.page-text .anchor {
+  margin-inline-start: var(--space-2);
+  color: var(--text-faint);
+  font-weight: var(--weight-regular);
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+.page-text .anchor::before {
+  content: '#';
+}
+.page-text :is(h1, h2, h3, h4, h5, h6):hover .anchor,
+.page-text .anchor:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .page-text .anchor {
+    opacity: 0.6;
+  }
+}
+/* The heading a link led to. */
+.page-text .arrived {
+  animation: page-arrived 1.6s var(--ease-out);
+}
+@keyframes page-arrived {
+  from {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 var(--space-1-5) var(--accent-soft);
+  }
+}

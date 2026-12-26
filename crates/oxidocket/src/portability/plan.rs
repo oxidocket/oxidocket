@@ -23,6 +23,7 @@ use crate::{
     auth::token_policy,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    spaces::names,
     users::{self, email, external},
     work::projects::valid_key,
 };
@@ -574,8 +575,8 @@ fn admin_match_needs_review(u: &UserRecord, l: &Local, how: &str, scope: ScopeKi
     l.is_admin && how != "override" && (differs || scope == ScopeKind::Project)
 }
 
-/// The first of `name-imported`, `name-imported-2`, … that no account here
-/// and no other created user has.
+/// The first of `name-imported`, `name-imported-2`, … that is free here and
+/// that no other created user has.
 async fn free_username(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -593,12 +594,9 @@ async fn free_username(
             .take(users::MAX_USERNAME - suffix.len())
             .collect();
         let candidate = format!("{stem}{suffix}");
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username_bidx = $1)")
-                .bind(users::name::username_index(key, &candidate).as_slice())
-                .fetch_one(&mut *conn)
-                .await?;
-        if !exists && !taken.contains(&candidate.to_lowercase()) {
+        let index = users::name::username_index(key, &candidate).to_vec();
+        let taken_here = !names::unavailable(&mut *conn, &[index]).await?.is_empty();
+        if !taken_here && !taken.contains(&candidate.to_lowercase()) {
             return Ok(candidate);
         }
     }
@@ -634,7 +632,7 @@ async fn plan_outside_refs(
         for name in &r.projects {
             let local: Option<(String, String)> = sqlx::query_as(
                 "SELECT key, name FROM projects
-                  WHERE lower(key) = lower($1) OR lower(name) = lower($1)
+                  WHERE kind = 'team' AND (lower(key) = lower($1) OR lower(name) = lower($1))
                   ORDER BY lower(key) = lower($1) DESC, key LIMIT 1",
             )
             .bind(name)
@@ -697,6 +695,11 @@ async fn plan_users(
         ));
     }
 
+    // Also names of personal spaces, and those on hold.
+    let indexes: Vec<Vec<u8>> = (analysis.users.iter())
+        .map(|u| users::name::username_index(key, &u.record.username).to_vec())
+        .collect();
+    let unavailable = names::unavailable(&mut *conn, &indexes).await?;
     let mut plans = Vec::new();
     let mut created_names: HashSet<String> = HashSet::new();
     let mut created_emails: HashSet<String> = HashSet::new();
@@ -786,9 +789,8 @@ async fn plan_users(
         let full = scope == ScopeKind::Instance && u.account.is_some();
         let mut problems = field_problems(u);
         let mut username = u.username.clone();
-        if locals
-            .iter()
-            .any(|l| lower(&l.username) == lower(&u.username))
+        let index = users::name::username_index(key, &u.username);
+        if unavailable.iter().any(|n| n[..] == index[..])
             || created_names.contains(&lower(&u.username))
         {
             username = free_username(conn, key, &u.username, &created_names).await?;

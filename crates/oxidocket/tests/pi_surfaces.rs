@@ -43,6 +43,7 @@ pub struct Addresses {
     pub job: &'static str,
     pub page_title: &'static str,
     pub page_body: &'static str,
+    pub space_reason: &'static str,
 }
 
 pub const A: Addresses = Addresses {
@@ -63,6 +64,7 @@ pub const A: Addresses = Addresses {
     job: "Job.pi7q@zz-pi-test.example",
     page_title: "PageTitle.pi7q@zz-pi-test.example",
     page_body: "PageBody.pi7q@zz-pi-test.example",
+    space_reason: "SpaceReason.pi7q@zz-pi-test.example",
 };
 
 impl Addresses {
@@ -85,6 +87,7 @@ impl Addresses {
             self.job,
             self.page_title,
             self.page_body,
+            self.space_reason,
         ]
     }
 }
@@ -219,6 +222,22 @@ pub async fn fixture(pool: PgPool) -> Fx {
     app.post("/api/v1/projects/PIT/pages")
         .token(member)
         .json(json!({ "title": "Below", "parent_id": page_id }))
+        .send()
+        .await
+        .assert_status(201);
+
+    // An administrator opens someone's space, and says why.
+    let space = app
+        .post("/api/v1/me/space")
+        .token(member)
+        .json(json!({}))
+        .send()
+        .await;
+    space.assert_status(201);
+    let space = space.json["id"].as_str().unwrap().to_owned();
+    app.post(&format!("/api/v1/admin/spaces/{space}/access"))
+        .token(&root)
+        .json(json!({ "reason": format!("Asked by {}", A.space_reason) }))
         .send()
         .await
         .assert_status(201);
@@ -1271,13 +1290,13 @@ async fn deleting_an_owner_deletes_its_values(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(issues_left, 0);
-    // A token, and a whole project (a cascade through issues and comments).
+    // A token, a whole project (a cascade through issues and comments) and a space.
     sqlx::query("DELETE FROM api_tokens")
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(count("api_tokens").await, 0);
-    sqlx::query("DELETE FROM projects WHERE key = 'PIT'")
+    sqlx::query("DELETE FROM projects")
         .execute(&pool)
         .await
         .unwrap();

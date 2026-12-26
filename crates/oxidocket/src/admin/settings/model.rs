@@ -109,6 +109,10 @@ pub struct Settings {
     /// The space the attachments of one project may take, in MiB (1 to
     /// 1048576, which is 1 TiB). A lower limit deletes nothing.
     pub max_project_attachments_mib: u32,
+    /// Everyone may have a personal space. Off: nothing is deleted, and only
+    /// the owner of a space can still open it, to read. (The SQL function
+    /// `personal_spaces_on` reads this too.)
+    pub personal_spaces_enabled: bool,
     pub maintenance: Maintenance,
 }
 
@@ -125,6 +129,7 @@ impl Default for Settings {
             max_token_lifetime_days: None,
             max_attachment_mib: 25,
             max_project_attachments_mib: 5 * 1024,
+            personal_spaces_enabled: true,
             maintenance: Maintenance::default(),
         }
     }
@@ -294,6 +299,12 @@ impl Settings {
             &mut s.max_project_attachments_mib,
             &mut problems,
         );
+        field(
+            map,
+            "personal_spaces_enabled",
+            &mut s.personal_spaces_enabled,
+            &mut problems,
+        );
         field(map, "maintenance", &mut s.maintenance, &mut problems);
         // Values that parse but break the rules (e.g. edited by hand) are
         // not trusted either.
@@ -368,6 +379,7 @@ impl Settings {
                 "max_project_attachments_mib" => {
                     set(key, &mut n.max_project_attachments_mib, value)
                 }
+                "personal_spaces_enabled" => set(key, &mut n.personal_spaces_enabled, value),
                 "maintenance" => set(key, &mut n.maintenance, value),
                 _ => Err((key.clone(), "is not a known setting".to_owned())),
             };

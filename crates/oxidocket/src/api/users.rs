@@ -27,6 +27,7 @@ use crate::{
     audit,
     auth::{AdminUser, AuthUser, session},
     error::{ApiError, ApiResult, Problem},
+    spaces,
     state::AppState,
     user_columns,
     users::{self, NewUser, User, UserChanges},
@@ -443,6 +444,14 @@ async fn update_user(
         data["tokens_revoked"] = json!(users::revoke_all_tokens(&mut tx, id).await?);
         users::announce_revocation(&mut tx, &state.events, id, "token.revoked").await?;
     }
+    if before.is_active != after.is_active {
+        let mut writer = spaces::Writer {
+            conn: &mut tx,
+            events: &state.events,
+            secret: &state.config.secret_key,
+        };
+        spaces::store::owner_changed(&mut writer, id).await?;
+    }
     if !before.is_active && after.is_active {
         data["login_attempts_cleared"] = json!(limiter::clear_account(&mut *tx, id).await?);
     }
@@ -675,7 +684,7 @@ async fn list_user_projects(
     let rows: Vec<UserProject> = sqlx::query_as(
         "SELECT p.id, p.key, p.name, m.role, p.is_archived
            FROM project_members m JOIN projects p ON p.id = m.project_id
-          WHERE m.user_id = $1 AND ($2::text IS NULL OR p.key > $2)
+          WHERE m.user_id = $1 AND p.kind = 'team' AND ($2::text IS NULL OR p.key > $2)
           ORDER BY p.key LIMIT $3",
     )
     .bind(id)

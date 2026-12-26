@@ -29,6 +29,7 @@ const base = {
   banner: null,
   signup: null,
   default_project_visibility: 'private',
+  personal_spaces_enabled: true,
   session_ttl_hours: null,
   max_token_lifetime_days: null,
   max_attachment_mib: 25,
@@ -68,6 +69,13 @@ describe('toPatch', () => {
     f.instance_name = 'Acme Tracker';
     f.default_theme = 'light';
     expect(toPatch(f, base)).toEqual({ instance_name: 'Acme Tracker', default_theme: 'light' });
+  });
+
+  it('switches personal spaces on and off', () => {
+    const f = toForm(base);
+    f.personal_spaces_enabled = false;
+    expect(toPatch(f, base)).toEqual({ personal_spaces_enabled: false });
+    expect([true, false].map((v) => describeValue('personal_spaces_enabled', v))).toEqual(['On', 'Off']);
   });
 
   it('keeps "follow the environment" as null, never the effective value', () => {

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
-use log_support::statements;
+use log_support::{Logs, statements};
 use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, MAX_VERSIONS, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
@@ -195,13 +195,12 @@ async fn assert_sound(pool: &PgPool) {
 /// Every operation on pages with a body that is valid, and who may do it.
 fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
     let at = |rest: &str| format!("/pages/{}{rest}", id(p));
+    // By its key; a space has only an id.
+    let project = &p["project"];
+    let project = project["key"].as_str().or(project["id"].as_str());
+    let of_project = |rest: &str| format!("/projects/{}/pages{rest}", project.unwrap_or("SEC"));
     vec![
-        (
-            Method::GET,
-            "/projects/SEC/pages".into(),
-            Value::Null,
-            "viewer",
-        ),
+        (Method::GET, of_project(""), Value::Null, "viewer"),
         (Method::GET, at(""), Value::Null, "viewer"),
         (Method::GET, at("/versions"), Value::Null, "viewer"),
         (Method::GET, at("/versions/1"), Value::Null, "viewer"),
@@ -213,7 +212,7 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
         ),
         (
             Method::POST,
-            "/projects/SEC/pages".into(),
+            of_project(""),
             json!({ "title": "n" }),
             "member",
         ),
@@ -235,12 +234,7 @@ fn operations(p: &Value) -> Vec<(Method, String, Value, &'static str)> {
             Value::Null,
             "member",
         ),
-        (
-            Method::GET,
-            "/projects/SEC/pages/trash".into(),
-            Value::Null,
-            "member",
-        ),
+        (Method::GET, of_project("/trash"), Value::Null, "member"),
         (Method::DELETE, at(""), Value::Null, "member"),
         (Method::POST, at("/restore"), Value::Null, "member"),
         (Method::DELETE, at("?permanent=true"), Value::Null, "admin"),
@@ -266,37 +260,101 @@ async fn every_operation_checks_the_role(pool: PgPool) {
     // `DELETE` is in the table twice.
     assert_eq!(documented, ops.len() - 1);
 
-    for (method, path, body, min) in ops {
-        let run = |by| send(&app, by, method.clone(), &path, body.clone());
+    check_roles(&app, &p, &[&t.outsider], &[&t.viewer], &t.member, &t.admin).await;
+}
+
+/// Each operation on the page `p` in turn, by everyone who may not and then by
+/// the least who may. `outsiders` must not learn that there is anything.
+async fn check_roles(
+    app: &TestApp,
+    p: &Value,
+    outsiders: &[&TestUser],
+    viewers: &[&TestUser],
+    member: &TestUser,
+    admin: &TestUser,
+) {
+    for (method, path, body, min) in operations(p) {
+        let run = |by| send(app, by, method.clone(), &path, body.clone());
         let anonymous = app
             .request(method.clone(), &format!("/api/v1{path}"))
             .send()
             .await;
         anonymous.assert_status(401);
-        run(&t.outsider).await.assert_status(404);
-        if min != "viewer" {
-            let res = run(&t.viewer).await;
-            assert!(
-                [403, 404].contains(&res.status.as_u16()),
-                "{path}: {}",
-                res.text()
-            );
+        for by in outsiders {
+            let res = run(by).await;
+            res.assert_status(404);
             assert!(!res.text().contains(SENTINEL));
         }
-        if min == "admin" {
-            run(&t.member).await.assert_status(403);
+        if min == "viewer" {
+            for by in viewers {
+                run(by).await.assert_status(200);
+            }
+            continue;
         }
-        let by = match min {
-            "viewer" => &t.viewer,
-            "member" => &t.member,
-            _ => &t.admin,
+        for by in viewers {
+            let res = run(by).await;
+            let status = res.status.as_u16();
+            assert!([403, 404].contains(&status), "{path}: {}", res.text());
+            assert!(!res.text().contains(SENTINEL));
+        }
+        let by = if min == "admin" {
+            run(member).await.assert_status(403);
+            delete(app, member, p).await.assert_status(204);
+            admin
+        } else {
+            member
         };
-        if min == "admin" {
-            delete(&app, &t.member, &p).await.assert_status(204);
-        }
         let res = run(by).await;
         assert!(res.status.is_success(), "{method} {path}: {}", res.text());
     }
+}
+
+/// An administrator is an outsider in someone's space, and a viewer for the
+/// hour that they asked for.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn every_operation_checks_the_role_in_a_space(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "SEC").await;
+    let root = app.admin("root1").await;
+    let visitor = app.admin("root2").await;
+    let space = post(&app, &t.admin, "/me/space", json!({})).await.json;
+    let space = id(&space);
+    add_member(&app, space, &t.admin, &t.member, "member").await;
+    add_member(&app, space, &t.admin, &t.viewer, "viewer").await;
+    let p = page(&app, &t.member, space, SENTINEL, None).await;
+    let access = format!("/admin/spaces/{space}/access");
+    post(&app, &visitor, &access, json!({ "reason": "r" }))
+        .await
+        .assert_status(201);
+    // Hidden, the page and the space look like none at all.
+    let none = json!({
+        "id": uuid::Uuid::now_v7(), "short_id": "zzzzzzz9",
+        "project": { "key": null, "id": uuid::Uuid::now_v7() }
+    });
+    let logs = Logs::default();
+    let _guard = logs.capture_statements(app.db()).await;
+    let counted = async |by: &TestUser, method: &Method, path: &str, body: &Value| {
+        let before = logs.statements();
+        let res = send(&app, by, method.clone(), path, body.clone()).await;
+        let statements = logs.statements() - before;
+        assert!(statements > 0);
+        (res, statements)
+    };
+    for by in [&t.outsider, &root] {
+        // What a token does the first time it is used.
+        get(&app, by, "/me").await;
+        for (hidden, missing) in operations(&p).into_iter().zip(operations(&none)) {
+            let (method, path, body, _) = hidden;
+            let (a, work) = counted(by, &method, &path, &body).await;
+            let (b, same_work) = counted(by, &method, &missing.1, &body).await;
+            b.assert_status(404);
+            assert_eq!(fingerprint(&a), fingerprint(&b), "{path}: {}", a.text());
+            assert_eq!(work, same_work, "{method} {path}: statements");
+        }
+    }
+    let outsiders = [&t.outsider, &root];
+    let viewers = [&t.viewer, &visitor];
+    check_roles(&app, &p, &outsiders, &viewers, &t.member, &t.admin).await;
 }
 
 /// A private page, one in the trash (for viewers), one of a project whose
@@ -1878,7 +1936,10 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
         res.assert_status(409);
         assert_eq!(res.json["type"], "page_text_quota_exceeded");
         // How to recover without losing anything.
-        assert!(res.text().contains("move pages to another project"));
+        assert!(
+            res.text()
+                .contains("the owner of the space can move pages elsewhere")
+        );
     }
     assert_eq!(
         titles(&app, &t.viewer, "SEC").await,

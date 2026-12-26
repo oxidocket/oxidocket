@@ -33,6 +33,33 @@ afterEach(() => {
 });
 const id = (n) => `0197f0a2-0000-4abc-8def-${String(n).padStart(12, '0')}`;
 
+describe('when the person signs out', () => {
+  it('stops what runs, and starts afresh for the next one', async () => {
+    const mine = await take([png(), png(), png(), png()], 'OXI');
+    await settled();
+    expect(sent).toHaveLength(3);
+    const text = `![](${contentUrl(mine[0].id)})`;
+    forgetUploads();
+    expect(sent.every((s) => s.signal.aborted)).toBe(true);
+    await settled();
+    // The one that waited is not sent.
+    expect(sent).toHaveLength(3);
+    expect(uploadOf(mine[0].id, 'OXI')).toBeNull();
+    expect(cleanText(text, 'OXI')).toBe(text);
+    // Three at once again, and no more.
+    await take([png(), png(), png(), png()], 'OXI');
+    await settled();
+    expect(sent).toHaveLength(6);
+  });
+  it('drops files that were being looked at', async () => {
+    const taking = take([png()], 'OXI');
+    forgetUploads();
+    expect(await taking).toEqual([]);
+    await settled();
+    expect(sent).toEqual([]);
+  });
+});
+
 describe('an upload', () => {
   it('goes from start to end, and tells of each step', async () => {
     const seen = [];

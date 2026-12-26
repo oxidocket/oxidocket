@@ -2,7 +2,6 @@
 
 <script>
   import { untrack } from 'svelte';
-  import { MISSING_PROJECT } from '../lib/projects.js';
   // A project's boards: `/projects/KEY/boards` opens the last board you
   // used (or the first); `/projects/KEY/boards/ID/:tab` shows one board's
   // Board, Backlog (scrum), Reports and Settings (admins). Issues open in
@@ -36,6 +35,7 @@
   import { nav, navigate, page } from '../state/nav.svelte.js';
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
+  import NoProject from './projects/NoProject.svelte';
   import TicketsOff from './projects/TicketsOff.svelte';
 
   /** @type {{ params: { key: string, board?: string, tab?: string } }} */
@@ -57,6 +57,13 @@
       : [],
   );
   const tab = $derived(tabs.some((t) => t.id === params.tab) ? params.tab : 'board');
+  /** Whether the side panel is there. */
+  let panelOpen = $state(false);
+  /** Seen on this visit: losing it means access was lost. */
+  let hadAccess = $state(false);
+  $effect(() => {
+    if (meta.status === 'ready') hadAccess = true;
+  });
   const openKey = $derived(nav.query.issue ? String(nav.query.issue).toUpperCase() : null);
   const sprintParam = $derived(nav.query.sprint ? String(nav.query.sprint) : null);
 
@@ -162,15 +169,12 @@
   const progress = $derived(totals?.points ? Math.round((totals.donePoints / totals.points) * 100) : totals?.count ? Math.round((totals.done / totals.count) * 100) : 0);
 </script>
 
-<div class="board-page" class:with-panel={!!openKey}>
+<div class="board-page" class:with-panel={panelOpen}>
   {#if meta.status === 'loading' || meta.status === 'idle' || (meta.status === 'ready' && !boards)}
     <div class="head"><Skeleton width="36px" height="36px" radius="10px" /><Skeleton width="260px" height="24px" /></div>
     <Skeleton lines={6} />
   {:else if meta.status === 'missing'}
-    <EmptyState level={1} icon="search" title="No project called {params.key}">
-      {MISSING_PROJECT}
-      {#snippet actions()}<Button href="/projects">See all projects</Button>{/snippet}
-    </EmptyState>
+    <NoProject projectKey={params.key} had={hadAccess} onretry={meta.recheck} />
   {:else if meta.status === 'error'}
     <EmptyState level={1} icon="alert" title="This project didn't load">
       {meta.error}
@@ -260,9 +264,7 @@
   {/if}
 </div>
 
-{#if openKey && meta.status === 'ready' && board}
-  <IssuePanel issueKey={openKey} onclose={closePanel} />
-{/if}
+<IssuePanel issueKey={openKey} onclose={closePanel} available={meta.status === 'ready' && meta.ticketsOn && !!board} bind:open={panelOpen} />
 
 {#if project}
   <CreateBoardDialog bind:open={createOpen} projectKey={project.key} oncreated={(b) => meta.loadBoards({ force: true }).then(() => navigate(boardHref(meta.key, b.id)))} />

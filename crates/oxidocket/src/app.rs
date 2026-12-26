@@ -245,7 +245,6 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 /// The address of a page (served to a browser that opens it) holds the titles
 /// of private pages, and that of a personal space also a username.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
-    const USERS: &str = "/api/v1/users/";
     if path.starts_with("/u/") {
         return "/u/:path".into();
     }
@@ -256,7 +255,14 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
     {
         return format!("/projects/{project}/pages/:path").into();
     }
-    let Some(rest) = path.strip_prefix(USERS) else {
+    let named = [
+        ("/api/v1/users/", ":username"),
+        ("/api/v1/spaces/", ":name"),
+    ];
+    let Some((prefix, mask, rest)) = named
+        .iter()
+        .find_map(|(prefix, mask)| Some((prefix, mask, path.strip_prefix(prefix)?)))
+    else {
         return path.into();
     };
     let (first, tail) = rest.split_once('/').map_or((rest, ""), |(a, b)| (a, b));
@@ -264,9 +270,9 @@ fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
         return path.into();
     }
     if tail.is_empty() {
-        format!("{USERS}:username").into()
+        format!("{prefix}{mask}").into()
     } else {
-        format!("{USERS}:username/{tail}").into()
+        format!("{prefix}{mask}/{tail}").into()
     }
 }
 
@@ -322,6 +328,10 @@ mod tests {
         let path = format!("/api/v1/users/{id}/tokens");
         assert_eq!(loggable_path(&path), path);
         assert_eq!(loggable_path("/api/v1/users"), "/api/v1/users");
+        assert_eq!(
+            loggable_path("/api/v1/spaces/alice"),
+            "/api/v1/spaces/:name"
+        );
         assert_eq!(
             loggable_path("/api/v1/projects/OXI"),
             "/api/v1/projects/OXI"

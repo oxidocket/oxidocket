@@ -26,6 +26,7 @@
   import { projectMeta } from '../state/projectMeta.svelte.js';
   import { loadProjects } from '../state/projects.svelte.js';
   import { errorText, failToast } from '../state/issues.svelte.js';
+  import { guardUnsaved } from '../state/leaveGuard.js';
   import { saved, toast } from '../state/toasts.svelte.js';
   import ExportPanel from '../portability/ExportPanel.svelte';
   import { session } from '../state/session.svelte.js';
@@ -107,6 +108,15 @@
     });
     loaded = { id: p.id, ...now };
   });
+
+  // Leaving with unsaved edits asks first.
+  $effect(() =>
+    guardUnsaved('Your changes to this project are not saved yet.', (href) => {
+      // Its other tabs keep the form.
+      if (href && new URL(href, 'http://x').pathname.startsWith(`${base}/settings`)) return false;
+      return !!meta.project && loaded.id === meta.project.id && Object.keys(form).some((field) => form[field] !== loaded[field]);
+    }),
+  );
 
   $effect(() => {
     const p = meta.project;

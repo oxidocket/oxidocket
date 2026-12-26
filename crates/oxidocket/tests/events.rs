@@ -7,7 +7,7 @@ mod work_support;
 
 use std::time::Duration;
 
-use common::TestApp;
+use common::{TestApp, TestUser};
 use oxidocket::coord::events::Event;
 use serde_json::json;
 use sqlx::PgPool;
@@ -318,6 +318,61 @@ async fn losing_membership_ends_the_stream_at_once(pool: PgPool) {
     assert!(sse.ended().await);
 }
 
+/// Someone who is added follows no topic of the project yet, so they hear of it
+/// on their own; nobody else does there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_change_of_membership_reaches_the_person_too(pool: PgPool) {
+    let app = TestApp::new(pool);
+    listen(&app).await;
+    let t = team(&app, "OWN").await;
+    caught_up(&app).await;
+    let new = app.user("newcomer").await;
+    let other = app.user("other").await;
+    let own = async |who: &TestUser| {
+        let (_, mut sse, _) = open(&app, Some(who), &format!("user:{}", who.id)).await;
+        assert_eq!(sse.next().await.0, "ready");
+        sse
+    };
+    let (mut theirs, mut others) = (own(&new).await, own(&other).await);
+    let members = "/api/v1/projects/OWN/members".to_owned();
+    let member = format!("{members}/{}", new.id);
+    let add = async |who: &TestUser| {
+        app.post(&members)
+            .token(&t.admin)
+            .json(json!({ "user_id": who.id, "role": "viewer" }))
+            .send()
+            .await
+            .assert_status(201);
+    };
+    add(&new).await;
+    app.patch(&member)
+        .token(&t.admin)
+        .json(json!({ "role": "member" }))
+        .send()
+        .await
+        .assert_status(200);
+    app.delete(&member)
+        .token(&t.admin)
+        .send()
+        .await
+        .assert_status(204);
+    for (kind, role) in [
+        ("member.added", Some("viewer")),
+        ("member.updated", Some("member")),
+        ("member.removed", None),
+    ] {
+        let (heard, event) = theirs.next().await;
+        assert_eq!(heard, kind);
+        assert_eq!(event["data"]["project_id"], json!(t.id()), "{kind}");
+        assert_eq!(event["data"]["user_id"], json!(new.id), "{kind}");
+        assert_eq!(event["data"]["role"], json!(role), "{kind}");
+    }
+    // The first that someone else hears is about themselves.
+    add(&other).await;
+    let (_, event) = others.next().await;
+    assert_eq!(event["data"]["user_id"], json!(other.id));
+}
+
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn member_removed_events_name_the_user(pool: PgPool) {
     let app = TestApp::new(pool);
@@ -335,7 +390,10 @@ async fn member_removed_events_name_the_user(pool: PgPool) {
             .unwrap()
             .unwrap();
         if ev.kind == "member.removed" {
-            assert_eq!(ev.data, json!({ "user_id": t.viewer.id }));
+            assert_eq!(
+                ev.data,
+                json!({ "project_id": t.id(), "user_id": t.viewer.id })
+            );
             break;
         }
     }
