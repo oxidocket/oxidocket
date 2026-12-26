@@ -33,6 +33,17 @@ describe('exporting a personal space', () => {
     expect(api.post).toHaveBeenCalledWith('/me/space/export');
   });
 
+  it('leads the keyboard to the download, and back to the start', async () => {
+    api.get.mockResolvedValue({ id: 'j1', status: 'succeeded', result: { filename: 'space.tar.zst', bytes: 1, download_url: '/api/v1/exports/j1/download', expires_at: '2030-01-01T00:00:00Z' } });
+    start(ExportSpace);
+    const label = () => (flushSync(), document.activeElement?.textContent.trim());
+    const press = (what) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === what).click();
+    press('Export your space');
+    await vi.waitFor(() => expect(label()).toBe('Download'));
+    press('Export again');
+    await vi.waitFor(() => expect(label()).toBe('Export your space'));
+  });
+
   it('tells administrators that a backup needs the same secret key', () => {
     start(Data, { params: {}, query: {} });
     expect(text()).toContain('Only a server with the same OXIDOCKET_SECRET_KEY can bring them back');

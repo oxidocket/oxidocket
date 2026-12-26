@@ -144,6 +144,7 @@
   }
   .content {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-5);
     min-width: 0;
     max-width: 820px;
