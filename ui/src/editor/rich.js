@@ -4,7 +4,6 @@
 // (the engine, its node views and its keys). RichEditor sees only this API.
 import {
   createCodeBlockCommand,
-  insertHrCommand,
   removeLinkCommand,
   setLinkCommand,
   splitListItemCommand,
@@ -43,6 +42,27 @@ import { addColumnAfter, deleteColumn, deleteRow, deleteTable } from './tableCom
 import { viewedNode } from './schema.js';
 import { nodeViews } from './views.js';
 
+/**
+ * A rule at the caret and a line to type on after it; after the table or
+ * figure where neither can stand in it. (Milkdown's command fails in an empty
+ * item and on a selection.)
+ */
+function insertRule({ tr, schema }, dispatch) {
+  const { hr, paragraph } = schema.nodes;
+  tr.deleteSelection();
+  let { $from } = tr.selection;
+  let depth = $from.depth;
+  while (depth > 1 && !$from.node(depth - 1).canReplaceWith($from.indexAfter(depth - 1), $from.indexAfter(depth - 1), hr)) depth--;
+  const { parent, parentOffset } = $from;
+  if (parent.isTextblock && depth === $from.depth && !parent.type.spec.code && parentOffset < parent.content.size) {
+    tr.split($from.pos);
+    $from = tr.doc.resolve($from.pos);
+  }
+  const after = depth ? $from.after(depth) : $from.pos;
+  tr.insert(after, [hr.create(), paragraph.create()]);
+  dispatch(tr.setSelection(Selection.near(tr.doc.resolve(after + 2))).scrollIntoView());
+}
+
 /** Toolbar actions (toolbar.js) as Milkdown commands or ProseMirror ones. */
 const COMMANDS = {
   bold: [toggleStrongCommand],
@@ -54,7 +74,7 @@ const COMMANDS = {
   tasks: [toggleTaskListCommand],
   quote: [toggleBlockquoteCommand],
   codeblock: [createCodeBlockCommand],
-  rule: [insertHrCommand],
+  rule: insertRule,
   text: [turnIntoTextCommand],
   h1: [wrapInHeadingCommand, 1],
   h2: [wrapInHeadingCommand, 2],

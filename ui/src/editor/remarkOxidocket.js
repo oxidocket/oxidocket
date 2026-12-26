@@ -41,11 +41,14 @@ const hideAddresses = (text) => text.replace(/(https?):(?=\/\/)/gi, '$1&#58;').r
  * `out`, the text of `node` as written, with the address at its end in `<…>`
  * if what follows (`joinedTo`, see `note`) would become part of it.
  */
-function closeAddress(out, node, state) {
+function closeAddress(out, node, state, before) {
   // The start of an address, which goes on after it.
   if (node.goesOn && /(?:https?:\/\/|www\.)$/i.test(node.value)) return hideStart(out);
   if (!node.joinedTo || !endsInAddress(node.value)) return out;
-  const address = node.value.slice([...bareLinks(node.value)].at(-1).start);
+  const { start } = [...bareLinks(node.value)].at(-1);
+  const address = node.value.slice(start);
+  // After a letter it is no address to the parser.
+  if (/[\p{L}\p{N}]$/u.test(node.value.slice(0, start) || before)) return out;
   if (address.includes('@') || address.includes('>')) return out;
   const written = writeAddress(address, state);
   return out.slice(0, out.length - written.length) + (/^www\./i.test(address) ? `[${written}](http://${written})` : `<${written}>`);
@@ -105,19 +108,22 @@ function keepItem(node, written) {
   const [first] = node.children;
   // `* ***` would be a rule and no list, and layout blocks do not see that `- ```` starts code.
   if (first?.type === 'html') return written.replace(/^(\* +)\*{3}/, '$1---');
+  // As would three bullets with nothing after them.
+  if (first?.type === 'list') return written.replace(/^([-*]) (?=\1 \1[ \t]*(?:\n|$))/, '$1\n  ');
   return first?.type === 'code' ? written.replace(/^\S+ +/, (marker) => `${marker.trimEnd()}\n${' '.repeat(marker.length)}`) : written;
 }
 
-/** Whether the first line of a list has bullets only. */
-function startsEmpty({ children: [{ children: [first] }] }) {
-  return !first || (first.type === 'list' && startsEmpty(first));
+/** Whether the first line of a list or quote has bullets only. (Code starts on the next, see `keepItem`.) */
+function startsEmpty({ type, children }) {
+  if (['list', 'listItem', 'blockquote'].includes(type)) return !children.length || startsEmpty(children[0]);
+  return type === 'code';
 }
 
 /** What needs a blank line after a paragraph: a list that starts with an empty item or not with 1, and anything after HTML; and a table after a list, whose last text would take it in. */
 function blankLineBefore(left, right) {
   if (left.type === 'list' && right.type === 'table') return 1;
   if (left.type !== 'paragraph') return undefined;
-  const late = right.type === 'list' && (startsEmpty(right) || (right.ordered && (right.start ?? 1) !== 1));
+  const late = ['list', 'blockquote'].includes(right.type) && (startsEmpty(right) || (right.ordered && (right.start ?? 1) !== 1));
   return late || left.children[0]?.type === 'html' || /^</.test(left.children[0]?.value) ? 1 : undefined;
 }
 
@@ -469,7 +475,7 @@ function toMarkdownExtension(reader) {
         at = end;
       }
       piece(at, value.length);
-      return at || out ? closeAddress(out, node, state) : write(node, parent, state, info);
+      return at || out ? closeAddress(out, node, state, info.before) : write(node, parent, state, info);
     },
   };
 }

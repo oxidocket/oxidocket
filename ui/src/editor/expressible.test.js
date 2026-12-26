@@ -122,6 +122,7 @@ function node(type, ...content) {
 }
 const p = (...content) => node('paragraph', ...content);
 const item = (...content) => node('list_item', ...content);
+const tight = (...content) => rich.view.state.schema.nodes.list_item.create({ spread: false }, content);
 const image = () => rich.view.state.schema.nodes.image.create({ src: '/a.png', alt: 'i' });
 const bare = 'https://x.io/ab';
 
@@ -133,6 +134,11 @@ it.each([
   ['a table after a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
   ['a heading after HTML in an item', () => [node('bullet_list', item(p(['<b>', 'raw_html']), node('heading', 'h')))]],
   ['nested bullets with nothing in them', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p())))))), p('x')]],
+  ['nested bullets with nothing in the first', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p()))), item(p('b')))))]],
+  ['nested bullets with nothing in the innermost first', () => [node('bullet_list', item(p('z'))), p('y'), node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p()), item(p('b'))))))), p('x')]],
+  ['code that starts an item right after a text', () => [node('bullet_list', tight(p('a'), node('bullet_list', tight(p(), node('code_block', 'x')))))]],
+  ['an empty item in a quote in an item', () => [node('bullet_list', tight(p('a'), node('blockquote', node('ordered_list', item(p()))), node('bullet_list', item(p('b')))))]],
+  ['an address after a letter, which is none', () => [p('OXI-12https://x.io/a', ['no', 'strike_through'])]],
   ['a `~` before a strikethrough', () => [p('~', ['gone', 'strike_through'])]],
   ['`~~` typed as text', () => [p('x~~s~~')]],
   ['`**` typed as text before a space in bold', () => [p(['b** c', 'strong'])]],
@@ -151,6 +157,25 @@ it.each([
   const shown = accepted(view.state.doc);
   rich.setMarkdown(rich.getMarkdown());
   expect(accepted(view.state.doc)).toEqual(shown);
+});
+
+it.each([['a', 'a', '- a\n\n  ---'], ['', null, '- ***']])('puts a rule in an item with the text %j', (text, at, expected) => {
+  if (at) caretAfter(`- ${text}`, at);
+  else {
+    rich.setMarkdown('-');
+    rich.view.dispatch(rich.view.state.tr.setSelection(TextSelection.create(rich.view.state.doc, 3)));
+  }
+  rich.run('rule');
+  type(rich.view, 'b');
+  expect(rich.getMarkdown().replace(/\n+ *b$/, '')).toBe(expected);
+});
+
+it('puts a rule in place of what is selected', () => {
+  rich.setMarkdown('- one two');
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 3, 10)));
+  rich.run('rule');
+  expect(rich.getMarkdown()).toBe('- ***');
 });
 
 it('makes a task without a text an item', () => {
