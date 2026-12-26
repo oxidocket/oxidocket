@@ -376,6 +376,168 @@ fn an_open_document_keeps_only_its_text_and_pictures() {
     );
 }
 
+/// A name has a meaning, not a spelling: two addresses on one element are never
+/// told apart by the prefix.
+#[test]
+fn a_second_address_cannot_hide_behind_another_prefix() {
+    const LINK: &str = "xmlns:y=\"http://www.w3.org/1999/xlink\"";
+    let picture: &[(&str, &[u8])] = &[("Pictures/a.png", PNG)];
+    for element in [
+        format!("<draw:image {LINK} xlink:href=\"Pictures/a.png\" y:href=\"file:///SECRET\"/>"),
+        format!("<draw:image {LINK} y:href=\"file:///SECRET\" xlink:href=\"Pictures/a.png\"/>"),
+        format!("<text:section-source {LINK} xlink:href=\"#a\" y:href=\"SECRET\"/>"),
+    ] {
+        let bytes = open_document("text", &element, picture);
+        assert_eq!(rebuilt(bytes), Err(Failure::Unreadable), "{element}");
+    }
+    // Alone it is what it means, and is written with our prefix.
+    let element =
+        format!("<draw:image {LINK} y:href=\"Pictures/a.png\"/><text:a {LINK} y:href=\"SECRET\"/>");
+    let members = rebuilt(open_document("text", &element, picture)).unwrap();
+    assert_eq!(
+        inside(&members["content.xml"]),
+        "<office:body><office:text><draw:image xlink:href=\"Pictures/1.png\"/><text:a/></office:text></office:body>"
+    );
+    // The same in Office files, also with the other URI of a namespace.
+    let list = relations(&[("rId1", "image", "a.png")]);
+    for uri in [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships",
+    ] {
+        let blip = |attributes: &str| {
+            rebuilt(word(
+                &format!("<a:blip xmlns:y=\"{uri}\" {attributes}/>"),
+                &[
+                    ("word/_rels/document.xml.rels", list.as_bytes()),
+                    ("word/a.png", PNG),
+                ],
+            ))
+        };
+        let both = blip("r:embed=\"rId1\" y:embed=\"SECRET\"");
+        assert_eq!(both, Err(Failure::Unreadable));
+        let members = blip("y:embed=\"rId1\"").unwrap();
+        assert_eq!(
+            inside(&members["word/document.xml"]),
+            "<w:body><a:blip r:embed=\"rId1\"/></w:body>"
+        );
+    }
+}
+
+/// Files within an attribute or a value, and addresses outside that look as if
+/// they were in the package.
+#[test]
+fn nothing_hides_in_attributes_values_or_relations() {
+    let list = relations(&[
+        ("rId1", "image", "media/a.png"),
+        ("rId2", "image", "media/b.png"),
+    ])
+    .replace("media/b.png\"", "media/b.png\" TargetMode=\"External\"");
+    let custom = "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><property name=\"a\"><vt:blob>SECRET</vt:blob><vt:stream>SECRET</vt:stream><vt:vstream>SECRET</vt:vstream><vt:oblob>SECRET</vt:oblob><vt:cf>SECRET</vt:cf><vt:lpwstr>text</vt:lpwstr></property></Properties>";
+    let root = relations(&[
+        ("rId1", "officeDocument", "word/document.xml"),
+        ("rId2", "custom-properties", "custom.xml"),
+    ]);
+    let main = format!(
+        "<w:document {OFFICE}><v:shape o:gfxdata=\"SECRET\" o:href=\"SECRET\" o:spid=\"a\"><v:imagedata r:id=\"rId1\" o:relid=\"SECRET\"/></v:shape><o:OLEObject ProgID=\"SECRET\"/><a:blip r:embed=\"rId2\"/></w:document>"
+    );
+    let members = rebuilt(zip(&[
+        ("_rels/.rels", root.as_bytes(), true),
+        ("word/document.xml", main.as_bytes(), true),
+        ("word/_rels/document.xml.rels", list.as_bytes(), true),
+        ("word/media/a.png", PNG, true),
+        ("word/media/b.png", b"\x89PNG\r\n\x1a\nSECRET", true),
+        ("custom.xml", custom.as_bytes(), true),
+    ]))
+    .unwrap();
+    assert_eq!(
+        inside(&members["word/document.xml"]),
+        "<v:shape o:spid=\"a\"><v:imagedata r:id=\"rId1\"/></v:shape><a:blip/>"
+    );
+    assert_eq!(
+        inside(&members["docProps/custom.xml"]),
+        "<cust:property name=\"a\"><vt:lpwstr>text</vt:lpwstr></cust:property>"
+    );
+}
+
+/// People should know if a preview lacks something, and not be bothered if it
+/// does not.
+#[test]
+fn it_is_known_when_readers_miss_something() {
+    let list = relations(&[
+        ("rId1", "image", "a.png"),
+        ("rId2", "chart", "SECRET.xml"),
+        ("rId3", "oleObject", "SECRET.bin"),
+    ]);
+    let files: &[(&str, &[u8])] = &[
+        ("word/_rels/document.xml.rels", list.as_bytes()),
+        ("word/a.png", PNG),
+        ("word/SECRET.bin", b"SECRET"),
+        ("Pictures/a.png", PNG),
+        ("Object 1/content.xml", b"SECRET"),
+    ];
+    let incomplete = |bytes: Vec<u8>| {
+        Document::new(media::detect(&bytes), bytes)
+            .unwrap()
+            .incomplete
+    };
+    for (body, expected) in [
+        ("<w:hyperlink r:id=\"rId9\"/>", false),
+        (
+            "<w:object><v:imagedata r:id=\"rId1\"/><o:OLEObject r:id=\"rId3\"/></w:object>",
+            false,
+        ),
+        (
+            "<w:object><v:imagedata r:id=\"rId9\"/><o:OLEObject r:id=\"rId3\"/></w:object>",
+            true,
+        ),
+        ("<a:blip r:embed=\"rId1\" r:link=\"rId9\"/>", false),
+        ("<a:blip r:embed=\"rId9\"/>", true),
+        ("<c:chart r:id=\"rId2\"/>", true),
+        ("<p:control r:id=\"rId3\"/>", true),
+        (
+            "<mc:Choice xmlns:cx1=\"http://schemas.microsoft.com/office/drawing/2015/9/8/chartex\" Requires=\"cx1\"/>",
+            true,
+        ),
+        ("<mc:Choice xmlns:n=\"urn:new\" Requires=\"n\"/>", false),
+    ] {
+        assert_eq!(incomplete(word(body, files)), expected, "{body}");
+    }
+    // The comments on slides are never shown.
+    let list = relations(&[("rId1", "comments", "c.xml")]);
+    assert!(!incomplete(word(
+        "",
+        &[
+            ("word/_rels/document.xml.rels", list.as_bytes()),
+            ("word/c.xml", b"<cmLst/>"),
+        ]
+    )));
+    // A part that is there, but damaged.
+    let damaged = [files, &[("word/SECRET.xml", b"SECRET")]].concat();
+    assert!(incomplete(word("<c:chart r:id=\"rId2\"/>", &damaged)));
+    let object = "<draw:object xlink:href=\"Object 1\"/>";
+    let picture = |name: &str| format!("<draw:image xlink:href=\"Pictures/{name}\"/>");
+    let frame = |inside: &str| format!("<draw:frame>{inside}</draw:frame>");
+    for (body, expected) in [
+        (frame("<draw:text-box/>"), false),
+        (frame(&format!("{object}{}", picture("a.png"))), false),
+        (
+            frame(&format!("{}{}", picture("a.svg"), picture("a.png"))),
+            false,
+        ),
+        (
+            frame(&format!("{}{}", picture("a.png"), picture("a.svg"))),
+            false,
+        ),
+        (frame(object), true),
+        (frame(object) + &frame(&picture("a.png")), true),
+        (frame(&picture("a.svg")), true),
+        ("<draw:control/>".to_owned(), true),
+    ] {
+        let bytes = open_document("text", &body, files);
+        assert_eq!(incomplete(bytes), expected, "{body}");
+    }
+}
+
 /// Cut or changed anywhere, it never panics, and nothing gets through.
 #[test]
 fn damaged_documents_do_no_harm() {

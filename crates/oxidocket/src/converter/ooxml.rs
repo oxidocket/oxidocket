@@ -18,8 +18,9 @@ use std::{
 };
 
 use super::{
+    document::Rebuilt,
     image,
-    xml::{self, Attribute, Rules, Scope},
+    xml::{self, Attribute, Namespace, Nowhere, Rules, Scope},
     zip::{Archive, Budget, Refused, Writer},
 };
 
@@ -35,61 +36,46 @@ const R: &str = "r";
 const MC: &str = "mc";
 const CP: &str = "cp";
 const EP: &str = "ep";
-const CUSTOM: &str = "custom";
+const CUSTOM: &str = "cust";
 const VT: &str = "vt";
+const XSI: &str = "xsi";
 const RELS: &str = "rels";
-/// Known, and nothing depends on which one it is.
-const OTHER: &str = "other";
 
+/// The usual prefixes: some programs go by them, not by the namespace.
 #[rustfmt::skip] // one per line
-const NAMESPACES: &[(&str, &str)] = &[
-    ("http://schemas.openxmlformats.org/wordprocessingml/2006/main", W),
-    ("http://purl.oclc.org/ooxml/wordprocessingml/main", W),
-    ("http://schemas.openxmlformats.org/presentationml/2006/main", P),
-    ("http://purl.oclc.org/ooxml/presentationml/main", P),
-    ("http://schemas.openxmlformats.org/drawingml/2006/main", A),
-    ("http://purl.oclc.org/ooxml/drawingml/main", A),
-    ("http://schemas.openxmlformats.org/drawingml/2006/chart", C),
-    ("http://purl.oclc.org/ooxml/drawingml/chart", C),
-    ("http://schemas.openxmlformats.org/drawingml/2006/diagram", DGM),
-    ("http://purl.oclc.org/ooxml/drawingml/diagram", DGM),
-    ("http://schemas.microsoft.com/office/drawing/2008/diagram", DSP),
-    ("urn:schemas-microsoft-com:vml", V),
-    ("urn:schemas-microsoft-com:office:office", O),
-    ("http://schemas.openxmlformats.org/officeDocument/2006/relationships", R),
-    ("http://purl.oclc.org/ooxml/officeDocument/relationships", R),
-    ("http://schemas.openxmlformats.org/markup-compatibility/2006", MC),
-    ("http://schemas.openxmlformats.org/package/2006/metadata/core-properties", CP),
-    ("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties", EP),
-    ("http://purl.oclc.org/ooxml/officeDocument/extendedProperties", EP),
-    ("http://schemas.openxmlformats.org/officeDocument/2006/custom-properties", CUSTOM),
-    ("http://purl.oclc.org/ooxml/officeDocument/customProperties", CUSTOM),
-    ("http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes", VT),
-    ("http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes", VT),
-    ("http://schemas.openxmlformats.org/package/2006/relationships", RELS),
-    ("http://schemas.openxmlformats.org/officeDocument/2006/math", OTHER),
-    ("http://purl.oclc.org/ooxml/officeDocument/math", OTHER),
-    ("http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing", OTHER),
-    ("http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing", OTHER),
-    ("http://schemas.openxmlformats.org/drawingml/2006/picture", OTHER),
-    ("http://purl.oclc.org/ooxml/drawingml/picture", OTHER),
-    ("http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas", OTHER),
-    ("http://purl.oclc.org/ooxml/drawingml/lockedCanvas", OTHER),
-    ("http://schemas.openxmlformats.org/drawingml/2006/chartDrawing", OTHER),
-    ("http://purl.oclc.org/ooxml/drawingml/chartDrawing", OTHER),
-    ("urn:schemas-microsoft-com:office:word", OTHER),
-    ("http://schemas.microsoft.com/office/word/2010/wordml", OTHER),
-    ("http://schemas.microsoft.com/office/word/2012/wordml", OTHER),
-    ("http://schemas.microsoft.com/office/word/2010/wordprocessingShape", OTHER),
-    ("http://schemas.microsoft.com/office/word/2010/wordprocessingGroup", OTHER),
-    ("http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas", OTHER),
-    ("http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing", OTHER),
-    ("http://schemas.microsoft.com/office/drawing/2010/main", OTHER),
-    ("http://schemas.microsoft.com/office/drawing/2007/8/2/chart", OTHER),
-    ("http://schemas.microsoft.com/office/powerpoint/2010/main", OTHER),
-    ("http://purl.org/dc/elements/1.1/", OTHER),
-    ("http://purl.org/dc/terms/", OTHER),
-    ("http://www.w3.org/2001/XMLSchema-instance", OTHER),
+const NAMESPACES: &[Namespace] = &[
+    (W, &["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"]),
+    (P, &["http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main"]),
+    (A, &["http://schemas.openxmlformats.org/drawingml/2006/main", "http://purl.oclc.org/ooxml/drawingml/main"]),
+    (C, &["http://schemas.openxmlformats.org/drawingml/2006/chart", "http://purl.oclc.org/ooxml/drawingml/chart"]),
+    (DGM, &["http://schemas.openxmlformats.org/drawingml/2006/diagram", "http://purl.oclc.org/ooxml/drawingml/diagram"]),
+    (DSP, &["http://schemas.microsoft.com/office/drawing/2008/diagram"]),
+    (V, &["urn:schemas-microsoft-com:vml"]),
+    (O, &["urn:schemas-microsoft-com:office:office"]),
+    (R, &["http://schemas.openxmlformats.org/officeDocument/2006/relationships", "http://purl.oclc.org/ooxml/officeDocument/relationships"]),
+    (MC, &["http://schemas.openxmlformats.org/markup-compatibility/2006"]),
+    (CP, &["http://schemas.openxmlformats.org/package/2006/metadata/core-properties"]),
+    (EP, &["http://schemas.openxmlformats.org/officeDocument/2006/extended-properties", "http://purl.oclc.org/ooxml/officeDocument/extendedProperties"]),
+    (CUSTOM, &["http://schemas.openxmlformats.org/officeDocument/2006/custom-properties", "http://purl.oclc.org/ooxml/officeDocument/customProperties"]),
+    (VT, &["http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes", "http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes"]),
+    (XSI, &["http://www.w3.org/2001/XMLSchema-instance"]),
+    ("dc", &["http://purl.org/dc/elements/1.1/"]),
+    ("dcterms", &["http://purl.org/dc/terms/"]),
+    ("m", &["http://schemas.openxmlformats.org/officeDocument/2006/math", "http://purl.oclc.org/ooxml/officeDocument/math"]),
+    ("wp", &["http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing", "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"]),
+    ("pic", &["http://schemas.openxmlformats.org/drawingml/2006/picture", "http://purl.oclc.org/ooxml/drawingml/picture"]),
+    ("lc", &["http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas", "http://purl.oclc.org/ooxml/drawingml/lockedCanvas"]),
+    ("cdr", &["http://schemas.openxmlformats.org/drawingml/2006/chartDrawing", "http://purl.oclc.org/ooxml/drawingml/chartDrawing"]),
+    ("w10", &["urn:schemas-microsoft-com:office:word"]),
+    ("w14", &["http://schemas.microsoft.com/office/word/2010/wordml"]),
+    ("w15", &["http://schemas.microsoft.com/office/word/2012/wordml"]),
+    ("wps", &["http://schemas.microsoft.com/office/word/2010/wordprocessingShape"]),
+    ("wpg", &["http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"]),
+    ("wpc", &["http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"]),
+    ("wp14", &["http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"]),
+    ("a14", &["http://schemas.microsoft.com/office/drawing/2010/main"]),
+    ("c14", &["http://schemas.microsoft.com/office/drawing/2007/8/2/chart"]),
+    ("p14", &["http://schemas.microsoft.com/office/powerpoint/2010/main"]),
 ];
 
 /// A kind of part.
@@ -265,15 +251,27 @@ type Relations = HashMap<String, (Kind, String)>;
 struct Part<'a> {
     kind: Kind,
     relations: &'a Relations,
+    /// Whether something was left out that readers would see.
+    incomplete: bool,
+}
+
+/// Whether readers miss an element that is left out because of what it names.
+/// Pictures are looked at by themselves: there can be a second one.
+fn is_seen(ns: &str, element: &str) -> bool {
+    matches!(
+        (ns, element),
+        (C, "chart")
+            | (DGM, "relIds")
+            | (P, "control" | "contentPart" | "sldId")
+            | (
+                W,
+                "altChunk" | "subDoc" | "contentPart" | "headerReference" | "footerReference"
+            )
+    )
 }
 
 impl Rules for Part<'_> {
-    fn namespace(uri: &str) -> Option<&'static str> {
-        NAMESPACES
-            .iter()
-            .find(|(known, _)| *known == uri)
-            .map(|(_, name)| *name)
-    }
+    const NAMESPACES: &'static [Namespace] = NAMESPACES;
 
     fn root(&self, ns: &str, name: &str) -> bool {
         find(self.kind).root == (ns, name)
@@ -323,20 +321,35 @@ impl Rules for Part<'_> {
                     .iter()
                     .find(|a| a.name == "Requires")
                     .map_or("", |a| &*a.value);
-                if needs.is_empty() || !needs.split_whitespace().all(|p| scope.knows(p)) {
+                let ours: Option<Vec<_>> =
+                    needs.split_whitespace().map(|p| scope.prefix(p)).collect();
+                let Some(ours) = ours.filter(|ours| !ours.is_empty()) else {
+                    // The other choice for these charts is a text that says so.
+                    self.incomplete |= needs
+                        .split_whitespace()
+                        .filter_map(|p| scope.uri(p))
+                        .any(|uri| uri.contains("/chartex"));
                     return Ok(false);
-                }
+                };
+                let ours = ours.join(" ");
+                attributes.clear();
+                attributes.push(Attribute {
+                    ns: "",
+                    name: "Requires",
+                    value: ours.into(),
+                });
             }
             _ => {}
         }
         let mut lost = false;
+        let mut found = false;
         attributes.retain_mut(|a| match a.ns {
             MC => {
-                // Names prefixes, which must be declared.
+                // Names prefixes: ours, now.
                 let known: Vec<_> = a
                     .value
                     .split_whitespace()
-                    .filter(|p| scope.knows(p))
+                    .filter_map(|p| scope.prefix(p))
                     .collect();
                 a.value = known.join(" ").into();
                 a.name == "Ignorable" && !a.value.is_empty()
@@ -348,28 +361,57 @@ impl Rules for Part<'_> {
                 let there = self.relations.get(&*a.value).map(|(kind, _)| *kind);
                 let keep = kind.is_some() && kind == there;
                 lost |= !keep;
+                found |= keep;
                 keep
             }
             O if a.name == "relid" => {
-                target(ns, name, "relid") == self.relations.get(&*a.value).map(|(kind, _)| *kind)
+                let there = self.relations.get(&*a.value).map(|(kind, _)| *kind);
+                let keep = there.is_some() && there == target(ns, name, "relid");
+                found |= keep;
+                keep
+            }
+            // The type of a value: a name with a prefix.
+            XSI => {
+                let ours = a
+                    .value
+                    .split_once(':')
+                    .and_then(|(prefix, name)| Some(format!("{}:{name}", scope.prefix(prefix)?)));
+                a.name == "type" && ours.map(|ours| a.value = ours.into()).is_some()
             }
             // A drawing as a package of its own; addresses.
             O => !matches!(a.name, "gfxdata" | "href" | "althref"),
             "" if ns == V => !matches!(a.name, "src" | "href"),
             _ => true,
         });
+        // Many themes name pictures that the file does not have.
+        let picture =
+            self.kind != Kind::Theme && matches!((ns, name), (A, "blip") | (V, "imagedata"));
+        self.incomplete |= lost && (is_seen(ns, name) || picture && !found);
         Ok(!lost || keeps_without_target(ns, name))
+    }
+
+    fn address(&self, ns: &str, a: &Attribute) -> bool {
+        match (a.ns, a.name) {
+            (R, _) | (O, "relid") => self.relations.contains_key(&*a.value),
+            (O, "href" | "althref" | "gfxdata") => false,
+            ("", "src" | "href") => ns != V,
+            _ => true,
+        }
     }
 }
 
 /// Collects the relations of a part.
-#[derive(Default)]
-struct Reader(Vec<(String, String, String)>);
+struct Reader<'a> {
+    budget: &'a Budget,
+    /// Of each the id, the type and the target.
+    found: Vec<(String, String, String)>,
+}
 
-impl Rules for Reader {
-    fn namespace(uri: &str) -> Option<&'static str> {
-        Part::namespace(uri).filter(|ns| *ns == RELS)
-    }
+impl Rules for Reader<'_> {
+    const NAMESPACES: &'static [Namespace] = &[(
+        RELS,
+        &["http://schemas.openxmlformats.org/package/2006/relationships"],
+    )];
 
     fn root(&self, ns: &str, name: &str) -> bool {
         (ns, name) == (RELS, "Relationships")
@@ -387,17 +429,23 @@ impl Rules for Reader {
                 attributes
                     .iter()
                     .find(|a| a.ns.is_empty() && a.name == name)
-                    .map(|a| a.value.to_string())
+                    .map(|a| &*a.value)
             };
             if get("TargetMode").is_none_or(|mode| mode == "Internal")
                 && let (Some(id), Some(kind), Some(target)) =
                     (get("Id"), get("Type"), get("Target"))
-                && xml::plain(&id)
+                && xml::plain(id)
             {
-                self.0.push((id, kind, target));
+                self.budget.keep(id.len() + kind.len() + target.len())?;
+                self.found.push((id.into(), kind.into(), target.into()));
             }
         }
         Ok(true)
+    }
+
+    /// Nothing of it is written.
+    fn address(&self, _: &str, _: &Attribute) -> bool {
+        true
     }
 }
 
@@ -432,7 +480,8 @@ fn resolve(dir: &str, target: &str) -> String {
 struct Package<'a> {
     archive: &'a Archive<'a>,
     budget: &'a Budget,
-    out: Writer,
+    out: Writer<'a>,
+    incomplete: bool,
     /// By member: what it is in the new package.
     parts: HashMap<String, (Kind, String)>,
     /// Members that are still to be copied.
@@ -462,9 +511,12 @@ impl Package<'_> {
             .archive
             .open(member, self.budget)
             .ok_or(Refused::Broken)?;
-        let mut found = Reader::default();
-        xml::copy(input, self.budget, &mut found)?;
-        for (id, relation, target) in found.0 {
+        let mut reader = Reader {
+            budget: self.budget,
+            found: Vec::new(),
+        };
+        xml::copy(input, self.budget, &mut reader, &mut Nowhere)?;
+        for (id, relation, target) in reader.found {
             let short = relation
                 .strip_prefix(RELATION)
                 .or_else(|| relation.strip_prefix(STRICT))
@@ -502,32 +554,40 @@ impl Package<'_> {
         let Some(input) = self.archive.open(member, self.budget) else {
             return Ok(None);
         };
-        let image = if known.kind == Kind::Image {
-            let Some(image) = image::read(input)? else {
-                return Ok(None);
-            };
-            Some(image)
-        } else {
-            None
+        let (extension, picture) = match known.kind {
+            Kind::Image => {
+                let start = match input.start(image::BYTES) {
+                    Err(Refused::Broken) => return Ok(None),
+                    start => start?,
+                };
+                let Some((extension, media_type)) = image::kind(&start) else {
+                    return Ok(None);
+                };
+                (extension, Some(media_type))
+            }
+            Kind::Vml => ("vml", None),
+            _ => ("xml", None),
         };
-        let count = self.counts.entry(known.kind).or_default();
-        *count += 1;
-        let number = if *count == 1 {
+        let count = self.counts.get(&known.kind).map_or(1, |count| count + 1);
+        let number = if count == 1 {
             String::new()
         } else {
             count.to_string()
         };
-        let extension = match &image {
-            Some(image) => image.extension,
-            None if known.kind == Kind::Vml => "vml",
-            None => "xml",
-        };
         let name = format!("{}{number}.{extension}", known.name);
-        if let Some(image) = image {
-            self.add(name.clone(), &image.bytes, image.media_type.to_owned())?;
+        if let Some(media_type) = picture {
+            let Some(input) = self.archive.open(member, self.budget) else {
+                return Ok(None);
+            };
+            match self.out.member(&name, |out| input.copy(out)) {
+                Err(Refused::Broken) => return Ok(None),
+                copied => copied?,
+            }
+            self.types.insert(name.clone(), media_type.to_owned());
         } else {
             self.waiting.push(member.to_owned());
         }
+        self.counts.insert(known.kind, count);
         let place = (known.kind, name);
         self.parts.insert(member.to_owned(), place.clone());
         Ok(Some(place))
@@ -548,22 +608,26 @@ impl Package<'_> {
                 let mut rules = Part {
                     kind,
                     relations: &relations,
+                    incomplete: false,
                 };
-                Ok((xml::copy(input, self.budget, &mut rules)?, relations))
+                self.out
+                    .member(&name, |out| xml::copy(input, self.budget, &mut rules, out))?;
+                self.incomplete |= rules.incomplete;
+                Ok(relations)
             });
-        let (content, relations) = match copied {
-            Err(Refused::Broken) => return Ok(false),
+        let relations = match copied {
+            Err(Refused::Broken) => {
+                // A preview shows neither properties nor comments, and those of
+                // PowerPoint are another format.
+                self.incomplete |=
+                    !matches!(kind, Kind::Core | Kind::App | Kind::Custom | Kind::Comments);
+                return Ok(false);
+            }
             other => other?,
         };
-        self.add(name.clone(), &content, find(kind).content_type())?;
+        self.types.insert(name.clone(), find(kind).content_type());
         self.lists.push((name, relations));
         Ok(true)
-    }
-
-    fn add(&mut self, name: String, content: &[u8], content_type: String) -> Result<(), Refused> {
-        self.out.add(&name, content)?;
-        self.types.insert(name, content_type);
-        Ok(())
     }
 }
 
@@ -590,7 +654,7 @@ pub fn rebuild(
     budget: &Budget,
     presentation: bool,
     most: usize,
-) -> Result<Vec<u8>, Refused> {
+) -> Result<Rebuilt, Refused> {
     let main = if presentation {
         Kind::Presentation
     } else {
@@ -599,7 +663,8 @@ pub fn rebuild(
     let mut package = Package {
         archive,
         budget,
-        out: Writer::new(most),
+        out: Writer::new(most, budget),
+        incomplete: false,
         parts: HashMap::new(),
         waiting: Vec::new(),
         counts: HashMap::new(),
@@ -622,9 +687,7 @@ pub fn rebuild(
             let (dir, file) = name.rsplit_once('/').unwrap_or(("", &name));
             let name = format!("{dir}/_rels/{file}.rels");
             let list = relation_list(&relations);
-            package
-                .out
-                .add(name.trim_start_matches('/'), list.as_bytes())?;
+            package.out.add(name.trim_start_matches('/'), &list)?;
         }
     }
     let mut types = String::from(
@@ -637,6 +700,9 @@ pub fn rebuild(
         );
     }
     types.push_str("</Types>");
-    package.out.add("[Content_Types].xml", types.as_bytes())?;
-    package.out.finish()
+    package.out.add("[Content_Types].xml", &types)?;
+    Ok(Rebuilt {
+        bytes: package.out.finish()?,
+        incomplete: package.incomplete,
+    })
 }

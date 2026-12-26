@@ -3,26 +3,13 @@
 //! The pictures in a document, by their first bytes. The preview pictures of
 //! embedded objects are mostly EMF, WMF or the metafiles of `LibreOffice`.
 
-use super::zip::{Refused, Unpacked};
+/// How many bytes [`kind`] needs.
+pub const BYTES: usize = 44;
 
-pub struct Image {
-    pub bytes: Vec<u8>,
-    pub extension: &'static str,
-    pub media_type: &'static str,
-}
-
-/// `None`: not a picture of a type we know. SVG is not one of them: documents
-/// have the same picture as PNG next to it.
-pub fn read(input: Unpacked) -> Result<Option<Image>, Refused> {
-    let bytes = input.bytes(usize::MAX)?;
-    Ok(kind(&bytes).map(|(extension, media_type)| Image {
-        bytes,
-        extension,
-        media_type,
-    }))
-}
-
-fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+/// The extension and media type, by the first [`BYTES`]. `None`: not a picture
+/// of a type we know. SVG is not one of them: documents have the same picture
+/// as PNG next to it.
+pub fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     let begins = |with: &[u8]| bytes.starts_with(with);
     Some(if begins(b"\x89PNG\r\n\x1a\n") {
         ("png", "image/png")

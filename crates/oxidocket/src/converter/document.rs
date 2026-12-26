@@ -50,6 +50,15 @@ pub fn safety(media_type: &str) -> Option<Safety> {
 pub struct Document {
     pub bytes: Vec<u8>,
     pub extension: &'static str,
+    /// Something was left out that readers would see.
+    pub incomplete: bool,
+}
+
+/// A document made again.
+pub struct Rebuilt {
+    pub bytes: Vec<u8>,
+    /// See [`Document::incomplete`].
+    pub incomplete: bool,
 }
 
 impl Document {
@@ -67,11 +76,15 @@ impl Document {
             OLE => ole(&bytes).ok_or(Failure::Unreadable)?,
             _ => return Err(Failure::Unreadable),
         };
-        Ok(Self { bytes, extension })
+        Ok(Self {
+            bytes,
+            extension,
+            incomplete: false,
+        })
     }
 }
 
-type Rebuild = fn(&Archive, &Budget, bool, usize) -> Result<Vec<u8>, Refused>;
+type Rebuild = fn(&Archive, &Budget, bool, usize) -> Result<Rebuilt, Refused>;
 
 fn rebuilt(
     extension: &'static str,
@@ -79,14 +92,18 @@ fn rebuilt(
     presentation: bool,
     bytes: &[u8],
 ) -> Result<Document, Failure> {
-    let bytes = Archive::new(bytes)
+    let made = Archive::new(bytes)
         .and_then(|archive| rebuild(&archive, &Budget::new(), presentation, MAX_REBUILT))
         .map_err(|refused| match refused {
             Refused::Broken => Failure::Unreadable,
             Refused::TooMuch => Failure::OutOfMemory,
             Refused::TooLong => Failure::Timeout,
         })?;
-    Ok(Document { bytes, extension })
+    Ok(Document {
+        bytes: made.bytes,
+        extension,
+        incomplete: made.incomplete,
+    })
 }
 
 /// The extension for a file from before 2007: a small file system, whose

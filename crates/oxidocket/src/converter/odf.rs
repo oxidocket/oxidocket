@@ -10,11 +10,15 @@
 //! programs store next to each. Documents within an element, forms, scripts,
 //! and data that comes from elsewhere are not in the lists below.
 
-use std::{collections::HashMap, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+};
 
 use super::{
+    document::Rebuilt,
     image,
-    xml::{self, Attribute, Rules, Scope},
+    xml::{self, Attribute, Namespace, Rules, Scope},
     zip::{Archive, Budget, Refused, Writer},
 };
 
@@ -26,37 +30,35 @@ const PRESENTATION: &str = "presentation";
 const CONFIG: &str = "config";
 const LOEXT: &str = "loext";
 const XLINK: &str = "xlink";
-/// Elements and attributes: all are kept.
-const PLAIN: &str = "plain";
-/// Only attributes, and the beginnings of formulas.
-const VALUES: &str = "values";
 
+/// The usual prefixes. Formulas begin with one, and keep it.
 #[rustfmt::skip] // one per line
-const NAMESPACES: &[(&str, &str)] = &[
-    ("urn:oasis:names:tc:opendocument:xmlns:office:1.0", OFFICE),
-    ("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", DRAW),
-    ("urn:oasis:names:tc:opendocument:xmlns:style:1.0", STYLE),
-    ("urn:oasis:names:tc:opendocument:xmlns:text:1.0", TEXT),
-    ("urn:oasis:names:tc:opendocument:xmlns:presentation:1.0", PRESENTATION),
-    ("urn:oasis:names:tc:opendocument:xmlns:config:1.0", CONFIG),
-    ("urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0", LOEXT),
-    ("http://www.w3.org/1999/xlink", XLINK),
-    ("urn:oasis:names:tc:opendocument:xmlns:table:1.0", PLAIN),
-    ("urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0", PLAIN),
-    ("urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", PLAIN),
-    ("urn:oasis:names:tc:opendocument:xmlns:dr3d:1.0", PLAIN),
-    ("urn:oasis:names:tc:opendocument:xmlns:meta:1.0", PLAIN),
-    ("http://purl.org/dc/elements/1.1/", PLAIN),
-    ("urn:openoffice:names:experimental:ooo-ms-interop:xmlns:field:1.0", PLAIN),
-    ("urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0", VALUES),
-    ("urn:oasis:names:tc:opendocument:xmlns:of:1.2", VALUES),
-    ("http://openoffice.org/2004/office", VALUES),
-    ("http://openoffice.org/2004/writer", VALUES),
-    ("http://openoffice.org/2004/calc", VALUES),
-    ("http://openoffice.org/2009/office", VALUES),
-    ("http://openoffice.org/2010/draw", VALUES),
-    ("http://openoffice.org/2009/table", VALUES),
-    ("http://www.w3.org/TR/css3-text/", VALUES),
+const NAMESPACES: &[Namespace] = &[
+    (OFFICE, &["urn:oasis:names:tc:opendocument:xmlns:office:1.0"]),
+    (DRAW, &["urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"]),
+    (STYLE, &["urn:oasis:names:tc:opendocument:xmlns:style:1.0"]),
+    (TEXT, &["urn:oasis:names:tc:opendocument:xmlns:text:1.0"]),
+    (PRESENTATION, &["urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"]),
+    (CONFIG, &["urn:oasis:names:tc:opendocument:xmlns:config:1.0"]),
+    (LOEXT, &["urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"]),
+    (XLINK, &["http://www.w3.org/1999/xlink"]),
+    ("table", &["urn:oasis:names:tc:opendocument:xmlns:table:1.0"]),
+    ("number", &["urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"]),
+    ("svg", &["urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"]),
+    ("dr3d", &["urn:oasis:names:tc:opendocument:xmlns:dr3d:1.0"]),
+    ("meta", &["urn:oasis:names:tc:opendocument:xmlns:meta:1.0"]),
+    ("dc", &["http://purl.org/dc/elements/1.1/"]),
+    ("field", &["urn:openoffice:names:experimental:ooo-ms-interop:xmlns:field:1.0"]),
+    // Only attributes, and the beginnings of formulas.
+    ("fo", &["urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"]),
+    ("of", &["urn:oasis:names:tc:opendocument:xmlns:of:1.2"]),
+    ("ooo", &["http://openoffice.org/2004/office"]),
+    ("ooow", &["http://openoffice.org/2004/writer"]),
+    ("oooc", &["http://openoffice.org/2004/calc"]),
+    ("officeooo", &["http://openoffice.org/2009/office"]),
+    ("drawooo", &["http://openoffice.org/2010/draw"]),
+    ("tableooo", &["http://openoffice.org/2009/table"]),
+    ("css3t", &["http://www.w3.org/TR/css3-text/"]),
 ];
 
 /// The members besides the pictures, and their first elements.
@@ -67,22 +69,38 @@ const MEMBERS: [(&str, &str); 4] = [
     ("meta.xml", "document-meta"),
 ];
 
-struct Part<'a, 'b> {
+/// The pictures of the document that go into the new one.
+#[derive(Default)]
+struct Pictures {
+    /// By member: the new name, unless it is not a picture we know.
+    names: HashMap<String, Option<String>>,
+    /// The same for each new name, with its media type.
+    kept: BTreeMap<String, (String, &'static str)>,
+}
+
+/// What a frame has: the picture of an object or another picture, one of which
+/// programs show.
+#[derive(Default)]
+struct Frame {
+    wants: bool,
+    shows: bool,
+}
+
+struct Part<'a> {
     archive: &'a Archive<'a>,
     budget: &'a Budget,
-    out: &'b mut Writer,
-    /// By member: the new name, unless it is not a picture we know.
-    pictures: &'b mut HashMap<String, Option<String>>,
-    /// New names with their media types.
-    types: &'b mut Vec<(String, &'static str)>,
+    pictures: &'a mut Pictures,
     root: &'static str,
     /// Of the format, as the first element says.
     version: Option<String>,
     /// What may be in `office:body`.
     body: &'static str,
+    frame: Frame,
+    /// Whether something was left out that readers would see.
+    incomplete: bool,
 }
 
-impl Part<'_, '_> {
+impl Part<'_> {
     /// Whether an element is one we know.
     fn keeps(&self, ns: &str, name: &str, attributes: &[Attribute]) -> bool {
         match ns {
@@ -170,43 +188,58 @@ impl Part<'_, '_> {
                         "boolean" | "short" | "int" | "long" | "double" | "string" | "datetime"
                     )
                 }),
-            STYLE | PLAIN => true,
+            STYLE | "table" | "number" | "svg" | "dr3d" | "meta" | "dc" | "field" => true,
             _ => false,
         }
     }
 
-    /// The new name of the picture `href`, copied if it is the first time.
+    /// The new name of the picture `href`.
     fn picture(&mut self, href: &str) -> Result<Option<String>, Refused> {
         let member = super::percent_decoded(href);
         let member = member.strip_prefix("./").unwrap_or(&member).to_lowercase();
-        if let Some(name) = self.pictures.get(&member) {
+        if let Some(name) = self.pictures.names.get(&member) {
             return Ok(name.clone());
         }
-        let image = match self.archive.open(&member, self.budget) {
-            Some(input) => image::read(input)?,
-            None => None,
+        let Some(input) = self.archive.open(&member, self.budget) else {
+            return Ok(None);
         };
-        let name = match image {
-            Some(image) => {
-                let name = format!("Pictures/{}.{}", self.pictures.len() + 1, image.extension);
-                self.out.add(&name, &image.bytes)?;
-                self.types.push((name.clone(), image.media_type));
-                Some(name)
-            }
-            None => None,
+        let kind = match input.start(image::BYTES) {
+            Err(Refused::Broken) => None,
+            start => image::kind(&start?),
         };
-        self.pictures.insert(member, name.clone());
+        let name = kind.map(|(extension, media_type)| {
+            let name = format!("Pictures/{}.{extension}", self.pictures.names.len() + 1);
+            self.pictures
+                .kept
+                .insert(name.clone(), (member.clone(), media_type));
+            name
+        });
+        self.pictures.names.insert(member, name.clone());
         Ok(name)
+    }
+
+    /// The end of a frame, or the beginning of the next.
+    fn end_frame(&mut self) {
+        let frame = std::mem::take(&mut self.frame);
+        self.incomplete |= frame.wants && !frame.shows;
+    }
+
+    /// Notice what readers will miss if this element is left out, or what is
+    /// shown instead.
+    fn look(&mut self, ns: &str, name: &str) {
+        match (ns, name) {
+            (DRAW, "frame") => self.end_frame(),
+            (DRAW, "image" | "object" | "object-ole" | "applet" | "plugin" | "floating-frame") => {
+                self.frame.wants = true;
+            }
+            (DRAW, "control") => self.incomplete = true,
+            _ => {}
+        }
     }
 }
 
-impl Rules for Part<'_, '_> {
-    fn namespace(uri: &str) -> Option<&'static str> {
-        NAMESPACES
-            .iter()
-            .find(|(known, _)| *known == uri)
-            .map(|(_, name)| *name)
-    }
+impl Rules for Part<'_> {
+    const NAMESPACES: &'static [Namespace] = NAMESPACES;
 
     fn root(&self, ns: &str, name: &str) -> bool {
         (ns, name) == (OFFICE, self.root)
@@ -219,6 +252,7 @@ impl Rules for Part<'_, '_> {
         attributes: &mut Vec<Attribute>,
         _: &Scope,
     ) -> Result<bool, Refused> {
+        self.look(ns, name);
         if !self.keeps(ns, name, attributes) {
             return Ok(false);
         }
@@ -259,14 +293,22 @@ impl Rules for Part<'_, '_> {
                 | (TEXT, "list-level-style-image")
         );
         if shows {
-            let Some(name) = self.picture(&attributes[at].value)? else {
+            let picture = self.picture(&attributes[at].value)?;
+            self.frame.shows |= name == "image" && picture.is_some();
+            let Some(picture) = picture else {
                 return Ok(false);
             };
-            attributes[at].value = name.into();
+            attributes[at].value = picture.into();
         } else if !attributes[at].value.starts_with('#') {
             attributes.remove(at);
         }
         Ok(true)
+    }
+
+    fn address(&self, _: &str, a: &Attribute) -> bool {
+        (a.ns, a.name) != (XLINK, "href")
+            || a.value.starts_with('#')
+            || self.pictures.kept.contains_key(&*a.value)
     }
 }
 
@@ -277,21 +319,22 @@ pub fn rebuild(
     budget: &Budget,
     presentation: bool,
     most: usize,
-) -> Result<Vec<u8>, Refused> {
+) -> Result<Rebuilt, Refused> {
     let body = if presentation { "presentation" } else { "text" };
     let media_type = format!("application/vnd.oasis.opendocument.{body}");
     let mimetype = archive
         .open("mimetype", budget)
         .ok_or(Refused::Broken)?
-        .bytes(100)?;
+        .start(100)?;
     if mimetype != media_type.as_bytes() {
         return Err(Refused::Broken);
     }
-    let mut out = Writer::new(most);
-    out.add_stored("mimetype", media_type.as_bytes())?;
-    let mut pictures = HashMap::new();
+    let mut out = Writer::new(most, budget);
+    out.add_stored("mimetype", &media_type)?;
+    let mut pictures = Pictures::default();
     let mut types = Vec::new();
     let mut version = None;
+    let mut incomplete = false;
     for (member, root) in MEMBERS {
         let Some(input) = archive.open(member, budget) else {
             if member == "content.xml" {
@@ -302,19 +345,34 @@ pub fn rebuild(
         let mut rules = Part {
             archive,
             budget,
-            out: &mut out,
             pictures: &mut pictures,
-            types: &mut types,
             root,
             version: None,
             body,
+            frame: Frame::default(),
+            incomplete: false,
         };
-        let content = xml::copy(input, budget, &mut rules)?;
+        out.member(member, |out| xml::copy(input, budget, &mut rules, out))?;
+        rules.end_frame();
+        incomplete |= rules.incomplete;
         if member == "content.xml" {
             version = rules.version;
         }
-        out.add(member, &content)?;
         types.push((member.to_owned(), "text/xml"));
+    }
+    for (name, (member, media_type)) in pictures.kept {
+        let copied = archive
+            .open(&member, budget)
+            .ok_or(Refused::Broken)
+            .and_then(|input| out.member(&name, |out| input.copy(out)));
+        match copied {
+            // A damaged picture. What names it names nothing now.
+            Err(Refused::Broken) => incomplete = true,
+            copied => {
+                copied?;
+                types.push((name, media_type));
+            }
+        }
     }
     // LibreOffice takes the file for damaged if this is not the same version.
     let version = version.map_or_else(String::new, |v| format!(" manifest:version=\"{v}\""));
@@ -329,6 +387,9 @@ pub fn rebuild(
         );
     }
     manifest.push_str("</manifest:manifest>");
-    out.add("META-INF/manifest.xml", manifest.as_bytes())?;
-    out.finish()
+    out.add("META-INF/manifest.xml", &manifest)?;
+    Ok(Rebuilt {
+        bytes: out.finish()?,
+        incomplete,
+    })
 }

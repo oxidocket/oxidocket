@@ -4,31 +4,38 @@
 //! anything in it that we did not. Only elements and attributes of known
 //! namespaces are kept, and of these what the [`Rules`] allow.
 //!
-//! Refused: another encoding than UTF-8, a document type, entities, a tag that
-//! is not closed. Comments and processing instructions are left out.
+//! A name is looked up once, by its namespace. From then on it is the pair of
+//! our own prefix and the local name, and so it is written: the prefixes and
+//! declarations of the document are never used again. Two attributes that are
+//! the same in this sense are refused, whatever they are called.
+//!
+//! Refused too: another encoding than UTF-8, a document type, entities, a tag
+//! that is not closed. Comments and processing instructions are left out.
 
 use std::{borrow::Cow, collections::HashSet};
 
 use quick_xml::{
     XmlVersion,
-    events::{BytesStart, Event},
+    events::{BytesDecl, BytesStart, Event},
     name::{QName, ResolveResult},
     reader::NsReader,
 };
 
-use super::zip::{Budget, Refused, Unpacked};
+use super::zip::{Budget, Content, MAX_TOKEN, Refused, Unpacked};
 
 const MAX_DEPTH: usize = 512;
 const MAX_ATTRIBUTES: usize = 512;
 const MAX_NAMESPACES: usize = 256;
-/// The namespace of `xml:space` and `xml:lang`.
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
+/// The prefix and namespace of `xml:space` and `xml:lang`. It is never declared.
+const XML: (&str, &str) = ("xml", "http://www.w3.org/XML/1998/namespace");
+
+/// A namespace that is kept: our prefix, and the URIs that stand for it. The
+/// first is the one we write.
+pub type Namespace = (&'static str, &'static [&'static str]);
 
 /// An attribute with its value as it is meant, without entities.
 pub struct Attribute<'a> {
-    /// As it is written, with the prefix.
-    raw: &'a str,
-    /// `""`: none.
+    /// Our prefix for its namespace. `""`: none.
     pub ns: &'static str,
     pub name: &'a str,
     pub value: Cow<'a, str>,
@@ -37,24 +44,28 @@ pub struct Attribute<'a> {
 /// The namespaces at an element.
 pub struct Scope<'a> {
     reader: &'a NsReader<Unpacked<'a>>,
-    rules: &'a dyn Fn(&str) -> Option<&'static str>,
+    known: &'static [Namespace],
 }
 
 impl Scope<'_> {
-    /// Whether `prefix` stands for a namespace that is kept.
-    pub fn knows(&self, prefix: &str) -> bool {
+    /// What the prefix of the document stands for.
+    pub fn uri(&self, prefix: &str) -> Option<String> {
         let name = format!("{prefix}:x");
         match self.reader.resolver().resolve_attribute(QName(&name)).0 {
-            ResolveResult::Bound(ns) => (self.rules)(ns.into_inner()).is_some(),
-            _ => false,
+            ResolveResult::Bound(ns) => Some(ns.into_inner().to_owned()),
+            _ => None,
         }
+    }
+
+    /// Our prefix for the same namespace, if it is kept.
+    pub fn prefix(&self, prefix: &str) -> Option<&'static str> {
+        known(self.known, &self.uri(prefix)?)
     }
 }
 
 /// What is kept.
 pub trait Rules {
-    /// The name we use for a namespace that is kept.
-    fn namespace(uri: &str) -> Option<&'static str>;
+    const NAMESPACES: &'static [Namespace];
 
     /// Whether the document may begin with this element.
     fn root(&self, ns: &str, name: &str) -> bool;
@@ -68,17 +79,58 @@ pub trait Rules {
         attributes: &mut Vec<Attribute>,
         scope: &Scope,
     ) -> Result<bool, Refused>;
+
+    /// Whether an attribute may be written. Asked last, about each attribute as
+    /// it will stand in the copy: one that names something must name what we
+    /// put into the new file. If not, `element` missed it, and the document is
+    /// refused.
+    fn address(&self, ns: &str, attribute: &Attribute) -> bool;
+}
+
+/// Where the copy goes.
+pub trait Output {
+    fn push(&mut self, text: &str) -> Result<(), Refused>;
+}
+
+impl Output for Content<'_> {
+    fn push(&mut self, text: &str) -> Result<(), Refused> {
+        self.write(text.as_bytes())
+    }
+}
+
+/// For rules that only look.
+pub struct Nowhere;
+
+impl Output for Nowhere {
+    fn push(&mut self, _: &str) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+fn known(namespaces: &'static [Namespace], uri: &str) -> Option<&'static str> {
+    namespaces
+        .iter()
+        .find(|(_, uris)| uris.contains(&uri))
+        .map(|(prefix, _)| *prefix)
 }
 
 /// Copy what `rules` allow.
-pub fn copy<R: Rules>(input: Unpacked, budget: &Budget, rules: &mut R) -> Result<Vec<u8>, Refused> {
+pub fn copy<R: Rules>(
+    input: Unpacked,
+    budget: &Budget,
+    rules: &mut R,
+    out: &mut impl Output,
+) -> Result<(), Refused> {
     let mut reader = NsReader::from_reader(input);
     reader
         .resolver_mut()
         .set_max_namespace_bindings(MAX_NAMESPACES);
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")?;
     let mut buffer = Vec::new();
-    let mut depth = 0;
+    // Of each open element: the length of its tag, and our name for it. The
+    // reader keeps the names and namespaces of all of them.
+    let mut open: Vec<(usize, Option<String>)> = Vec::new();
+    let mut held = 0;
     // The depth of the element that is left out now, with all in it.
     let mut skipped = None;
     let mut begun = false;
@@ -89,49 +141,57 @@ pub fn copy<R: Rules>(input: Unpacked, budget: &Budget, rules: &mut R) -> Result
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|_| budget.or(Refused::Broken))?;
-        let inside = depth > 0;
+        let inside = !open.is_empty();
         let kept = inside && skipped.is_none();
         match event {
             Event::Start(tag) => {
                 if !inside && std::mem::replace(&mut begun, true) {
                     return Err(Refused::Broken);
                 }
-                depth += 1;
-                if depth > MAX_DEPTH {
+                held += tag.len();
+                if open.len() == MAX_DEPTH || held > MAX_TOKEN {
                     return Err(Refused::TooMuch);
                 }
-                if skipped.is_none() && !element(&reader, &tag, depth, rules, &mut out, ">")? {
-                    skipped = Some(depth);
-                }
+                let name = if skipped.is_none() {
+                    let name = element(&reader, &tag, !inside, rules, out, ">")?;
+                    if name.is_none() {
+                        skipped = Some(open.len());
+                    }
+                    name
+                } else {
+                    None
+                };
+                open.push((tag.len(), name));
             }
             Event::Empty(tag) => {
                 if !inside && std::mem::replace(&mut begun, true) {
                     return Err(Refused::Broken);
                 }
                 if skipped.is_none() {
-                    element(&reader, &tag, depth + 1, rules, &mut out, "/>")?;
+                    element(&reader, &tag, !inside, rules, out, "/>")?;
                 }
             }
-            Event::End(tag) => {
-                if skipped.is_none() {
-                    out.push_str("</");
-                    out.push_str(tag.name().into_inner());
-                    out.push('>');
-                } else if skipped == Some(depth) {
+            Event::End(_) => {
+                let (length, name) = open.pop().ok_or(Refused::Broken)?;
+                held -= length;
+                if let Some(name) = name {
+                    for text in ["</", &name, ">"] {
+                        out.push(text)?;
+                    }
+                } else if skipped == Some(open.len()) {
                     skipped = None;
                 }
-                depth = depth.checked_sub(1).ok_or(Refused::Broken)?;
             }
             Event::Text(text) => {
                 if kept {
-                    escape(&text.xml10_content(), false, &mut out)?;
+                    escape(&text.xml10_content(), false, out)?;
                 } else if !inside && !text.trim().is_empty() {
                     return Err(Refused::Broken);
                 }
             }
             Event::CData(text) if inside => {
                 if kept {
-                    escape(&text.xml10_content(), false, &mut out)?;
+                    escape(&text.xml10_content(), false, out)?;
                 }
             }
             Event::GeneralRef(reference) if inside => {
@@ -148,21 +208,12 @@ pub fn copy<R: Rules>(input: Unpacked, budget: &Budget, rules: &mut R) -> Result
                         .ok_or(Refused::Broken)?,
                 };
                 if kept {
-                    escape(c.encode_utf8(&mut [0; 4]), false, &mut out)?;
+                    escape(c.encode_utf8(&mut [0; 4]), false, out)?;
                 }
             }
-            Event::Decl(declaration) if first => {
-                let utf8 = match declaration.encoding() {
-                    None => true,
-                    Some(Ok(name)) => name.eq_ignore_ascii_case("utf-8"),
-                    Some(Err(_)) => false,
-                };
-                if !utf8 || !matches!(declaration.version(), Ok(v) if v == "1.0") {
-                    return Err(Refused::Broken);
-                }
-            }
+            Event::Decl(declaration) if first && ordinary(&declaration) => {}
             Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof if begun && !inside => return Ok(out.into_bytes()),
+            Event::Eof if begun && !inside => return Ok(()),
             Event::DocType(_)
             | Event::Decl(_)
             | Event::CData(_)
@@ -173,121 +224,152 @@ pub fn copy<R: Rules>(input: Unpacked, budget: &Budget, rules: &mut R) -> Result
     }
 }
 
-/// Write a tag, unless it is left out.
+/// Whether it says XML 1.0 and UTF-8.
+fn ordinary(declaration: &BytesDecl) -> bool {
+    let utf8 = match declaration.encoding() {
+        None => true,
+        Some(Ok(name)) => name.eq_ignore_ascii_case("utf-8"),
+        Some(Err(_)) => false,
+    };
+    utf8 && matches!(declaration.version(), Ok(v) if v == "1.0")
+}
+
+/// Write a tag, unless it is left out. The name it has in the copy.
 fn element<R: Rules>(
     reader: &NsReader<Unpacked>,
     tag: &BytesStart,
-    depth: usize,
+    root: bool,
     rules: &mut R,
-    out: &mut String,
+    out: &mut impl Output,
     end: &str,
-) -> Result<bool, Refused> {
-    let known = |found: ResolveResult| match found {
-        ResolveResult::Bound(ns) if ns.into_inner() == XML => Some(XML),
-        ResolveResult::Bound(ns) => R::namespace(ns.into_inner()),
+) -> Result<Option<String>, Refused> {
+    let ours = |uri: &str| {
+        if uri == XML.1 {
+            Some(XML.0)
+        } else {
+            known(R::NAMESPACES, uri)
+        }
+    };
+    let resolver = reader.resolver();
+    let (found, name) = resolver.resolve_element(tag.name());
+    let ns = match found {
+        ResolveResult::Bound(uri) => ours(uri.into_inner()),
         ResolveResult::Unbound => Some(""),
         ResolveResult::Unknown(_) => None,
     };
-    let (ns, name) = reader.resolver().resolve_element(tag.name());
-    let ns = known(ns);
     let name = name.into_inner();
-    if depth == 1 && !ns.is_some_and(|ns| rules.root(ns, name)) {
+    if root && !ns.is_some_and(|ns| rules.root(ns, name)) {
         return Err(Refused::Broken);
     }
 
-    let mut declared = Vec::new();
     let mut attributes = Vec::new();
-    let mut seen = HashSet::new();
+    // As they are written, and by what they mean.
+    let mut written = HashSet::new();
+    let mut meant = HashSet::new();
     for attribute in tag.attributes().with_checks(false) {
         let attribute = attribute.map_err(|_| Refused::Broken)?;
-        let raw = attribute.key.into_inner();
-        if seen.len() == MAX_ATTRIBUTES {
+        if written.len() == MAX_ATTRIBUTES {
             return Err(Refused::TooMuch);
         }
-        if !seen.insert(raw) {
+        if !written.insert(attribute.key.into_inner()) {
+            return Err(Refused::Broken);
+        }
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (found, name) = resolver.resolve_attribute(attribute.key);
+        let name = name.into_inner();
+        let (ns, uri) = match found {
+            ResolveResult::Bound(uri) => (ours(uri.into_inner()), uri.into_inner()),
+            ResolveResult::Unbound => (Some(""), ""),
+            ResolveResult::Unknown(_) => continue,
+        };
+        // Two URIs can stand for one namespace.
+        if !meant.insert((ns.unwrap_or(uri), name)) {
             return Err(Refused::Broken);
         }
         let value = attribute
             .normalized_value(XmlVersion::Explicit1_0)
             .map_err(|_| Refused::Broken)?;
-        if attribute.key.as_namespace_binding().is_some() {
-            if value.is_empty() || R::namespace(&value).is_some() {
-                declared.push((raw, value));
-            }
-            continue;
-        }
-        let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
-        if let Some(ns) = known(ns)
-            && plain(raw)
+        if let Some(ns) = ns
+            && plain(name)
         {
-            attributes.push(Attribute {
-                raw,
-                ns,
-                name: name.into_inner(),
-                value,
-            });
+            attributes.push(Attribute { ns, name, value });
         }
     }
-    let Some(ns) = ns.filter(|_| plain(tag.name().into_inner())) else {
-        return Ok(false);
+    let Some(ns) = ns.filter(|_| plain(name)) else {
+        return Ok(None);
     };
     let scope = Scope {
         reader,
-        rules: &R::namespace,
+        known: R::NAMESPACES,
     };
     if !rules.element(ns, name, &mut attributes, &scope)? {
-        return Ok(false);
+        return Ok(None);
     }
-    out.push('<');
-    out.push_str(tag.name().into_inner());
-    for (raw, value) in declared
-        .iter()
-        .filter(|(raw, _)| plain(raw))
-        .map(|(raw, value)| (*raw, value))
-        .chain(attributes.iter().map(|a| (a.raw, &a.value)))
-    {
-        out.push(' ');
-        out.push_str(raw);
-        out.push_str("=\"");
-        escape(value, true, out)?;
-        out.push('"');
+    if !attributes.iter().all(|a| rules.address(ns, a)) {
+        return Err(Refused::Broken);
     }
-    out.push_str(end);
-    Ok(true)
+    let name = written_name(ns, name);
+    out.push("<")?;
+    out.push(&name)?;
+    if root {
+        for (prefix, uris) in R::NAMESPACES {
+            for text in [" xmlns:", prefix, "=\"", uris[0], "\""] {
+                out.push(text)?;
+            }
+        }
+    }
+    for a in &attributes {
+        for text in [" ", &written_name(a.ns, a.name), "=\""] {
+            out.push(text)?;
+        }
+        escape(&a.value, true, out)?;
+        out.push("\"")?;
+    }
+    out.push(end)?;
+    Ok(Some(name))
 }
 
-/// A name as the formats we know have them, with a prefix or without.
-pub fn plain(name: &str) -> bool {
-    let part = |part: &str| {
-        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    match name.split_once(':') {
-        Some((prefix, name)) => part(prefix) && part(name),
-        None => part(name),
+fn written_name(ns: &str, name: &str) -> String {
+    if ns.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{ns}:{name}")
     }
+}
+
+/// A name as the formats we know have them, without a prefix.
+pub fn plain(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Write `text` so that every reader gets exactly this.
-fn escape(text: &str, attribute: bool, out: &mut String) -> Result<(), Refused> {
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if attribute => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            '\n' if attribute => out.push_str("&#10;"),
-            '\t' if attribute => out.push_str("&#9;"),
-            '\n' | '\t' => out.push(c),
+fn escape(text: &str, attribute: bool, out: &mut impl Output) -> Result<(), Refused> {
+    // Where what is not written yet begins.
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        let instead = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' if attribute => "&quot;",
+            '\r' => "&#13;",
+            '\n' if attribute => "&#10;",
+            '\t' if attribute => "&#9;",
+            '\n' | '\t' => continue,
             // Characters that XML does not have.
             '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => return Err(Refused::Broken),
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push(&text[start..at])?;
+        out.push(instead)?;
+        start = at + c.len_utf8();
     }
-    Ok(())
+    out.push(&text[start..])
 }
 
 #[cfg(test)]
@@ -301,12 +383,15 @@ mod tests {
     struct Known;
 
     impl Rules for Known {
-        fn namespace(uri: &str) -> Option<&'static str> {
-            (uri == "k").then_some("known")
-        }
+        const NAMESPACES: &'static [Namespace] = &[("known", &["k", "old"])];
 
         fn root(&self, ns: &str, name: &str) -> bool {
             (ns, name) == ("known", "root")
+        }
+
+        fn address(&self, ns: &str, attribute: &Attribute) -> bool {
+            assert_eq!(ns, "known");
+            attribute.value != "outside"
         }
 
         fn element(
@@ -321,33 +406,47 @@ mod tests {
         }
     }
 
+    impl Output for String {
+        fn push(&mut self, text: &str) -> Result<(), Refused> {
+            self.push_str(text);
+            Ok(())
+        }
+    }
+
     fn copied(xml: &[u8]) -> Result<String, Refused> {
-        let mut zip = Writer::new(1 << 26);
-        zip.add("a", xml).unwrap();
+        let budget = Budget::new();
+        let mut zip = Writer::new(1 << 26, &budget);
+        zip.member("a", |out| out.write(xml)).unwrap();
         let zip = zip.finish().unwrap();
         let budget = Budget::new();
         let member = Archive::new(&zip).unwrap().open("a", &budget).unwrap();
-        let out = String::from_utf8(copy(member, &budget, &mut Known)?).unwrap();
+        let mut out = String::new();
+        copy(member, &budget, &mut Known, &mut out)?;
         Ok(out.split_once("?>\n").unwrap().1.to_owned())
     }
 
     #[test]
     fn only_what_is_known_is_kept() {
         for (xml, expected) in [
-            ("<root xmlns='k'/>", "<root xmlns=\"k\"/>"),
+            ("<root xmlns='k'/>", "<known:root xmlns:known=\"k\"/>"),
             (
                 "\u{feff}<?xml version='1.0' encoding='utf-8'?>\n<!-- a --><a:root xmlns:a='k' xmlns:b='u'><?p?><b:x>1<a:y/></b:x><a:y b:c='1' c='2' at='3'>4</a:y><a:bad>5<a:bad/></a:bad>6</a:root>\n",
-                "<a:root xmlns:a=\"k\"><a:y c=\"2\">4</a:y>6</a:root>",
+                "<known:root xmlns:known=\"k\"><known:y c=\"2\">4</known:y>6</known:root>",
             ),
             // Not known: no namespace, and one that is taken away again.
             (
                 "<a:root xmlns:a='k'><x/><a:y xmlns:a='u'><a:y/></a:y><a:z/></a:root>",
-                "<a:root xmlns:a=\"k\"><a:z/></a:root>",
+                "<known:root xmlns:known=\"k\"><known:z/></known:root>",
+            ),
+            // Its own prefixes do not matter, nor which URI it has.
+            (
+                "<known:root xmlns:known='old' xmlns:b='k'><b:y b:c='1' c='2' xml:space='preserve' known:d='3'><y xmlns='k'/></b:y></known:root>",
+                "<known:root xmlns:known=\"k\"><known:y known:c=\"1\" c=\"2\" xml:space=\"preserve\" known:d=\"3\"><known:y/></known:y></known:root>",
             ),
             // Everything that could be read in two ways is written in one.
             (
                 "<root xmlns='k' q=\"'&quot;&#60;&#9;\t>\"><![CDATA[<bad>&amp;]]>&lt;&#x26;&gt;\r\n&#13;</root>",
-                "<root xmlns=\"k\" q=\"'&quot;&lt;&#9; &gt;\">&lt;bad&gt;&amp;amp;&lt;&amp;&gt;\n&#13;</root>",
+                "<known:root xmlns:known=\"k\" q=\"'&quot;&lt;&#9; &gt;\">&lt;bad&gt;&amp;amp;&lt;&amp;&gt;\n&#13;</known:root>",
             ),
         ] {
             assert_eq!(copied(xml.as_bytes()).as_deref(), Ok(expected), "{xml}");
@@ -387,6 +486,25 @@ mod tests {
             ("<root xmlns='k'>&x;</root>".into(), Refused::Broken),
             ("<root xmlns='k' a='&x;'/>".into(), Refused::Broken),
             ("<root xmlns='k' a='1' a='2'/>".into(), Refused::Broken),
+            // The same attribute twice: by prefixes for one URI, by URIs for
+            // one namespace, and where we do not know the namespace.
+            (
+                "<root xmlns='k' xmlns:a='k' xmlns:b='k' a:c='1' b:c='2'/>".into(),
+                Refused::Broken,
+            ),
+            (
+                "<root xmlns='k' xmlns:a='k' xmlns:b='old' a:c='1' b:c='2'/>".into(),
+                Refused::Broken,
+            ),
+            (
+                "<root xmlns='k' xmlns:a='u' xmlns:b='u' a:c='1' b:c='2'/>".into(),
+                Refused::Broken,
+            ),
+            // One that the rules should have taken away.
+            (
+                "<root xmlns='k'><a b='outside'/></root>".into(),
+                Refused::Broken,
+            ),
             ("<root xmlns='k'>&#1;</root>".into(), Refused::Broken),
             ("<root xmlns='k'><a></b></root>".into(), Refused::Broken),
             ("<root xmlns='k'><a>".into(), Refused::Broken),
@@ -396,10 +514,20 @@ mod tests {
             ("<root/>".into(), Refused::Broken),
             (String::new(), Refused::Broken),
             (deep(MAX_DEPTH), Refused::TooMuch),
+            (
+                {
+                    let name = "a".repeat(MAX_TOKEN / 4);
+                    format!("<root xmlns='k'>{}", format!("<{name}>").repeat(5))
+                },
+                Refused::TooMuch,
+            ),
             (format!("<root xmlns='k'{many}/>"), Refused::TooMuch),
             (format!("<root xmlns='k'{bindings}/>"), Refused::Broken),
             (
-                format!("<root xmlns='k'>{}</root>", "a".repeat(9 << 20)),
+                format!(
+                    "<root xmlns='k'>{}</root>",
+                    "a".repeat(MAX_TOKEN + (1 << 20))
+                ),
                 Refused::TooMuch,
             ),
         ] {
