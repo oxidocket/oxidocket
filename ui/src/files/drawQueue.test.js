@@ -195,6 +195,20 @@ describe('costly pages', () => {
     expect(await after(TURN)).toEqual([]);
   });
 
+  it('that do not stop at once have worked for all that time', async () => {
+    const { add, ends, after } = pages();
+    add('slow', { slow: true });
+    add('map');
+    await after(0);
+    ends.map.reject(COSTLY);
+    // Nothing can interrupt what it has ordered.
+    expect(await after(10 * TURN)).toEqual(['slow hold']);
+    ends.slow.held();
+    expect(await after(0)).toEqual(['map permit']);
+    expect(await after(9 * TURN)).toEqual([]);
+    ends.map.resolve();
+    expect(await after(0)).toEqual(['slow go']);
+  });
   it('give up their place when they left while others had their turn', async () => {
     const { add, ends, after } = pages();
     const leaving = new AbortController();

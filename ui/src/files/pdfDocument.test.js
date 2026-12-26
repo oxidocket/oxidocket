@@ -404,24 +404,30 @@ describe('a document that takes too long', () => {
     expect((await second.drawing).complete).toBe(false);
   });
 
-  it('does not count the end of the turn of another page, either', async () => {
+  it('gives a page its 30 seconds, whenever the turns of others end', async () => {
     const { first, second } = await rivals();
-    for (let turns = 0; turns < 20; turns++) {
-      await vi.advanceTimersByTimeAsync(500);
-      first.painter.say({ held: 1 });
-      // It stops a little late.
-      await vi.advanceTimersByTimeAsync(750);
-      second.painter.say({ held: 2 });
-      await settle();
+    let works = true;
+    let worked = 0;
+    // They stop a little after they are asked to.
+    for (const { painter } of [first, second]) {
+      const post = painter.postMessage;
+      painter.postMessage = function (data) {
+        post.call(this, data);
+        if (data.go && painter === first.painter) works = true;
+        if (!data.hold) return;
+        setTimeout(() => {
+          if (painter === first.painter) works = false;
+          painter.say({ held: data.hold });
+        }, 200);
+      };
     }
-    pdfjs.renders.at(-1).task.finish();
-    // 10 seconds until now.
-    await vi.advanceTimersByTimeAsync(19_000);
-    expect(first.task.cancel).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(first.task.cancel).toHaveBeenCalled();
+    pdfjs.renders.at(-1).task.cancel = vi.fn();
+    for (; !first.task.cancel.mock.calls.length && worked < 40_000; worked += works ? 50 : 0) await vi.advanceTimersByTimeAsync(50);
+    expect(Math.abs(worked - 30_000)).toBeLessThan(1000);
     await first.drawing.catch(() => {});
+    pdfjs.renders.at(-1).task.finish();
   });
+
   it('shows what there is of a page that others keep waiting for two minutes', async () => {
     const { first, second } = await rivals();
     first.task.frame();

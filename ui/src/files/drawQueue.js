@@ -67,6 +67,13 @@ export function createDrawQueue(atOnce = () => 1) {
   return function enqueue(distance, draw, signal, owner = {}) {
     return new Promise((resolve, reject) => {
       let timer;
+      /** When it began or went on. */
+      let since = 0;
+      const count = () => {
+        const now = performance.now();
+        job.worked += now - since;
+        since = now;
+      };
       const drop = () => {
         waiting.delete(job);
         reject(signal.reason);
@@ -84,13 +91,15 @@ export function createDrawQueue(atOnce = () => 1) {
         job.work = null;
       };
       /** Its turn is over. If someone else is next, it stops as soon as it can. */
-      async function look(limit) {
-        job.worked += limit;
+      async function look() {
+        count();
         const { work } = job;
         if (!ready(job).some((other) => other.worked <= job.worked)) return;
         clearInterval(timer);
         await work.hold();
         if (job.work !== work) return;
+        // It may have taken long to stop.
+        count();
         leave();
         job.costly = true;
         waiting.add(job);
@@ -103,8 +112,8 @@ export function createDrawQueue(atOnce = () => 1) {
         worked: 0,
         work: null,
         begin(permit) {
-          const limit = permit ? TURN : BRIEF;
-          timer = setInterval(look, limit, limit);
+          since = performance.now();
+          timer = setInterval(look, permit ? TURN : BRIEF);
           if (job.work) return job.work.go();
           signal.removeEventListener('abort', drop);
           job.work = draw(permit);
