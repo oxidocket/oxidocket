@@ -102,8 +102,6 @@
   $effect(() => {
     void again;
     const key = issueKey;
-    // The last words belong to the issue before.
-    untrack(() => descEditor?.flush());
     const cached = untrack(() => issueStore.get(key));
     issue = cached ?? null;
     status = cached ? 'ready' : 'loading';
@@ -399,7 +397,6 @@ function stopDesc() {
 
 async function cancelDesc() {
   const at = descFor;
-  descEditor?.flush();
   if (descDraft !== descBaseText && !(await askDiscard())) return descEditor?.focus();
   if (descFor === at) stopDesc();
 }

@@ -127,7 +127,6 @@ $effect(() => {
       // Someone deleted the comment that is being edited.
       if (editing && !list.some((a) => a.id === editing)) {
         if (document.activeElement?.closest('.comment .editor')) takeStrayKeys();
-        commentEditor?.flush();
         editing = null;
       }
       items = list;
@@ -214,7 +213,6 @@ $effect(() => {
 
   async function cancelEdit() {
     const id = editing;
-    commentEditor?.flush();
     if (editText !== editBase && !(await askDiscard())) return commentEditor?.focus();
     if (editing === id) stopEdit();
   }
@@ -227,7 +225,7 @@ $effect(() => {
     sent = { ...sent, [id]: text };
     try {
       await api.patch(`${base}/comments/${id}`, { body: text });
-      if (showing(at)) items = items?.map((x) => (x.id === id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
+      items = items?.map((x) => (x.id === id ? { ...x, body: text, edited_at: new Date().toISOString() } : x));
       if (!open()) {
         // What is kept may be newer.
         if (loadDraft(at, editField(id)) === text) clearDraft(at, editField(id));
@@ -237,7 +235,7 @@ $effect(() => {
       if (editText === text) return stopEdit();
       editBase = text;
       keepEdit(editText);
-      saved('Your edit', { detail: STILL_UNSAVED });
+      saved('Comment', { detail: STILL_UNSAVED });
     } catch (e) {
       // The text stays where it is: in the editor, or as a draft.
       failToast(`Your edit${on(at)} wasn't saved`, e);
@@ -490,6 +488,9 @@ $effect(() => {
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--surface);
+  }
+  .card > :global(.kept) {
+    margin: var(--space-3) 0 0;
   }
   .meta {
     display: flex;

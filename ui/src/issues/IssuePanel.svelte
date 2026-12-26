@@ -15,9 +15,6 @@
   let { issueKey, onclose, available = true, open = $bindable(false) } = $props();
 
   let seen = $state(false);
-  $effect.pre(() => {
-    if (!issueKey) seen = false;
-  });
   const shown = $derived(!!issueKey && (available || seen));
   $effect.pre(() => {
     open = shown;

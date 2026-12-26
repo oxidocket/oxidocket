@@ -14,7 +14,7 @@ vi.mock('./state/live.svelte.js', () => ({ live: { subscribe: () => () => {}, re
 
 const { api, ApiError } = await import('./lib/api.js');
 const { default: App } = await import('./App.svelte');
-const { loadBasedDraft, saveDraft } = await import('./lib/drafts.js');
+const { hasDrafts, loadBasedDraft, saveDraft } = await import('./lib/drafts.js');
 const { answerConfirm, confirmState } = await import('./state/confirm.svelte.js');
 const { openCreateIssue } = await import('./state/issueUi.svelte.js');
 const { nav, navigate } = await import('./state/nav.svelte.js');
@@ -179,6 +179,20 @@ describe('Create issue', () => {
     answer.resolve({ id: 'i9', key: 'ONE-9', summary: 'A new thing', description: sent, updated_at: '2026-01-03T00:00:00Z' });
     await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Created ONE-9. What you wrote since then is not saved yet.'));
     expect(loadBasedDraft('ONE-9', 'description')).toMatchObject({ text: expect.stringMatching(/all about it.* and more/), base: { updatedAt: '2026-01-03T00:00:00Z', text: sent } });
+  });
+  it('given up while it was created leaves nothing unsaved', async () => {
+    await fill();
+    const answer = Promise.withResolvers();
+    api.post.mockReturnValueOnce(answer.promise);
+    document.querySelector('#create-issue').requestSubmit();
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalled());
+    button('Cancel').click();
+    await vi.waitFor(() => expect(confirmState.request).not.toBeNull());
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(summary()).toBeNull()));
+    answer.resolve({ id: 'i9', key: 'ONE-9', summary: 'A new thing', description: 'all about it', updated_at: '2026-01-03T00:00:00Z' });
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toBe('Created ONE-9'));
+    expect(hasDrafts()).toBe(false);
   });
   it('says so when it has to go to another project', async () => {
     await fill();
