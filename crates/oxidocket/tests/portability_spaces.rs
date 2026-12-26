@@ -279,6 +279,14 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
     assert_eq!(count(b.db(), log).await, 3);
     let owned = format!("{log} AND space_owner_id = '{}'", w.ada.id);
     assert_eq!(count(b.db(), &owned).await, 1);
+    let log = get(&b, &importer, "/admin/audit?action=space.import").await;
+    let said: Vec<&str> = (log["items"].as_array().unwrap().iter())
+        .map(|e| e["summary"].as_str().unwrap())
+        .collect();
+    assert!(
+        said.contains(&"importer imported ada's personal space"),
+        "{said:?}"
+    );
     assert_eq!(count(b.db(), "notifications").await, 0);
     let entries: Vec<String> =
         sqlx::query_scalar("SELECT data::text FROM audit_log UNION ALL SELECT result::text FROM portability_archives WHERE result IS NOT NULL UNION ALL SELECT analysis::text FROM portability_archives WHERE analysis IS NOT NULL")

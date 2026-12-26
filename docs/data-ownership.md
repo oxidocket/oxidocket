@@ -426,6 +426,10 @@ Guidance:
    - Your administrator account matches the archive's by email (or by
      username, if both sign on the same way).
    - Everyone else is restored with their original ids.
+   - So your own personal space, if you have one, is left out: your account here has
+     another id. To keep it, create the first administrator of the new instance with a
+     username and email address that are not in the archive. The import then restores your
+     own account too, and you can delete the other one.
    - The plan warns that the instance settings will be replaced, and that
      each SSO provider arrives disabled: review it, enter its secret if it
      needs one (Admin → Authentication), then enable it.

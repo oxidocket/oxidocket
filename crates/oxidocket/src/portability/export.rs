@@ -20,7 +20,7 @@ use sqlx::{PgConnection, postgres::PgRow};
 use uuid::Uuid;
 
 use super::{
-    Heartbeat, blocking,
+    Heartbeat, Limits, blocking,
     codec::{self, MemberStats, Packer},
     export_limit,
     format::{
@@ -300,6 +300,8 @@ struct Out<'a> {
     sink: Option<Sink>,
     /// While a personal space is written into a full-instance archive.
     sealer: Option<Sealer>,
+    /// Records in the spaces written so far (see `Sealer::remembered`).
+    in_spaces: u64,
 }
 
 impl Out<'_> {
@@ -721,8 +723,12 @@ async fn sealed_space(
         }
         Box::pin(entity(read, out, *e, &plan)).await?;
     }
-    let last = out.sealer.take().map(Sealer::finish);
-    out.flush(last.into_iter().collect()).await
+    let Some(sealer) = out.sealer.take() else {
+        unreachable!("set above")
+    };
+    out.in_spaces += sealer.remembered;
+    let last = sealer.finish();
+    out.flush(vec![last]).await
 }
 
 /// Saved filters in scope: all of them, or those shared with the projects.
@@ -760,15 +766,20 @@ pub fn download_url(id: Uuid) -> String {
 
 /// Whether this server would refuse to take the archive back, and what to
 /// change then. (Its size is no reason: see `Limits::max_upload_bytes`.)
-fn import_warnings(files: &BTreeMap<String, FileEntry>, too_compact: bool) -> Vec<Value> {
+fn import_warnings(
+    limits: &Limits,
+    files: &BTreeMap<String, FileEntry>,
+    in_spaces: u64,
+    too_compact: bool,
+) -> Vec<Value> {
     let bytes: u64 = files.values().map(|f| f.bytes).sum();
     let records: u64 = Entity::ALL
         .iter()
         .filter(|e| e.is_remembered())
         .filter_map(|e| files.get(e.file()))
         .map(|f| f.records)
-        .sum();
-    let limits = &*super::LIMITS;
+        .sum::<u64>()
+        + in_spaces;
     // The headers of the members and the manifest take a little, too.
     let mut changes = Vec::new();
     if bytes + (1 << 21) > limits.max_uncompressed_bytes {
@@ -778,6 +789,8 @@ fn import_warnings(files: &BTreeMap<String, FileEntry>, too_compact: bool) -> Ve
         ));
     }
     if records > limits.max_records {
+        // Not the exact number, which would tell how much the spaces hold.
+        let records = records.next_multiple_of(1_000_000);
         changes.push(format!(
             "OXIDOCKET_IMPORT_MAX_RECORDS to at least {records}"
         ));
@@ -897,6 +910,7 @@ pub async fn run(
             archive_id,
             seq: 0,
             sealer: None,
+            in_spaces: 0,
             sink: Some(Sink::Measure(MemberStats::default())),
         };
         entity(&mut read, &mut out, *e, &plan).await?;
@@ -954,6 +968,7 @@ pub async fn run(
     })
     .await?;
     let mut seq = 0;
+    let mut in_spaces = 0;
     for (i, e) in Entity::ALL
         .iter()
         .filter(|e| instance || !e.instance_only_file())
@@ -968,10 +983,12 @@ pub async fn run(
             archive_id,
             seq,
             sealer: None,
+            in_spaces: 0,
             sink: Some(Sink::Pack(packer)),
         };
         entity(&mut read, &mut out, *e, &plan).await?;
         seq = out.seq;
+        in_spaces += out.in_spaces;
         let Some(Sink::Pack(returned)) = out.sink else {
             unreachable!("pass 2 packs")
         };
@@ -989,6 +1006,7 @@ pub async fn run(
         archive_id,
         seq,
         sealer: None,
+        in_spaces: 0,
         sink: None,
     };
     out.store(chunks).await?;
@@ -1004,7 +1022,12 @@ pub async fn run(
             "count": dropped_links,
         }));
     }
-    warnings.extend(import_warnings(&entries, too_compact));
+    warnings.extend(import_warnings(
+        &super::LIMITS,
+        &entries,
+        in_spaces,
+        too_compact,
+    ));
     // Administrators can read the results of jobs.
     let counts = (!own_space).then_some(counts);
     Ok(json!({
@@ -1017,4 +1040,40 @@ pub async fn run(
         "counts": counts,
         "warnings": warnings,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_which_limits_an_import_needs() {
+        let limits = Limits::default();
+        let files = |bytes, records| {
+            let entry = FileEntry {
+                bytes,
+                records,
+                sha256: String::new(),
+            };
+            BTreeMap::from([(Entity::Issues.file().to_owned(), entry)])
+        };
+        let said = |files, in_spaces, compact| {
+            import_warnings(&limits, &files, in_spaces, compact)
+                .first()
+                .map(|w| w["message"].as_str().unwrap_or_default().to_owned())
+        };
+        assert_eq!(said(files(1000, 10), 10, false), None);
+        // What the personal spaces hold counts, but the number does not tell it.
+        let most = limits.max_records;
+        let text = said(files(1000, most - 5), 6, false).unwrap();
+        assert!(
+            text.contains("OXIDOCKET_IMPORT_MAX_RECORDS to at least 21000000"),
+            "{text}"
+        );
+        let text = said(files(64 << 30, 1), 0, true).unwrap();
+        assert!(
+            text.contains("MAX_UNCOMPRESSED_BYTES") && text.contains("MAX_RATIO"),
+            "{text}"
+        );
+    }
 }

@@ -86,6 +86,9 @@ pub struct Sealer {
     seq: i32,
     before: Vec<u8>,
     buf: Vec<u8>,
+    counting: bool,
+    /// Records of which the check of an import keeps something.
+    pub remembered: u64,
 }
 
 impl Sealer {
@@ -102,6 +105,8 @@ impl Sealer {
             seq: 0,
             before: Vec::new(),
             buf: Vec::new(),
+            counting: false,
+            remembered: 0,
         };
         sealer.header(PEOPLE);
         format::line(people, &mut sealer.buf);
@@ -117,10 +122,14 @@ impl Sealer {
     /// The next records are of this kind.
     pub fn file(&mut self, entity: Entity) {
         self.header(entity.file());
+        self.counting = entity.is_remembered();
     }
 
     /// Add encoded records. Returns the blocks that are full.
     pub fn write(&mut self, lines: &[u8]) -> Vec<SealedSpaceRecord> {
+        if self.counting {
+            self.remembered += lines.split_inclusive(|c| *c == b'\n').count() as u64;
+        }
         self.buf.extend_from_slice(lines);
         let mut blocks = Vec::new();
         // One stays behind, as the last block is marked.
@@ -132,6 +141,7 @@ impl Sealer {
         blocks
     }
 
+    /// The last block.
     pub fn finish(mut self) -> SealedSpaceRecord {
         let rest = std::mem::take(&mut self.buf);
         self.block(&rest, true)

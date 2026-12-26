@@ -290,6 +290,7 @@ fn about_project(c: &Context<'_>, user: &str) -> Option<String> {
         "page.move_in" => format!("moved {} into {project}", t("page")),
         "space.create" => "created their personal space".into(),
         "space.update" => space_update(c.data),
+        "space.import" => format!("imported {project}"),
         "space.open" => format!("opened {project} for an hour"),
         "space.reassign" => format!("gave {project} to {user}"),
         "sprint.create" => format!("created {} in {project}", t("sprint")),
