@@ -107,6 +107,10 @@ pub struct ProjectPlan {
     /// The colour it gets here, when `project_details` sets one.
     pub new_color: Option<String>,
     pub issues: u64,
+    /// In the trash or not.
+    pub pages: u64,
+    /// What its attachments take.
+    pub attachment_bytes: i64,
     /// `true` when the archive's ids are kept; `false` when they already
     /// exist here (e.g. re-importing into the source instance) and every id
     /// of the project is regenerated.
@@ -930,6 +934,8 @@ async fn plan_projects(
             new_name: details.name,
             new_color: details.color,
             issues: summary.issues,
+            pages: summary.pages,
+            attachment_bytes: summary.attachment_bytes,
             ids_preserved: !collides,
         });
     }

@@ -23,6 +23,7 @@
 //! blocking threads, never on the async runtime.
 
 pub mod analysis;
+mod analysis_pages;
 pub mod apply;
 pub mod codec;
 pub mod export;
@@ -34,6 +35,7 @@ pub mod staged;
 pub mod store;
 pub mod text;
 pub mod write;
+mod write_pages;
 
 use std::{
     sync::{

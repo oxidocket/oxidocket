@@ -16,6 +16,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
+    analysis_pages::{Files, Pages},
     codec::{At, Visitor},
     format::{
         Entity, FormatError, Manifest, ProjectRecord, ProviderRecord, Record, ScopeKind,
@@ -105,6 +106,12 @@ pub struct UserSummary {
 pub struct ProjectSummary {
     pub record: ProjectRecord,
     pub issues: u64,
+    /// In the trash or not.
+    #[serde(default)]
+    pub pages: u64,
+    /// What its files take.
+    #[serde(default)]
+    pub attachment_bytes: i64,
     pub type_ids: Vec<Uuid>,
     pub status_ids: Vec<Uuid>,
 }
@@ -158,7 +165,7 @@ pub struct Analyzer {
     manifest: Option<Manifest>,
     users: Vec<UserSummary>,
     user_ids: HashSet<Uuid>,
-    projects: Vec<ProjectSummary>,
+    pub(super) projects: Vec<ProjectSummary>,
     project_keys: HashMap<Uuid, String>,
     providers: Vec<ProviderRecord>,
     settings: Option<super::format::SettingsRecord>,
@@ -179,6 +186,8 @@ pub struct Analyzer {
     sprints: HashMap<Uuid, Uuid>,
     filters: HashSet<Uuid>,
     outside_refs: Vec<OutsideRefs>,
+    pub(super) pages: Pages,
+    pub(super) files: Files,
 }
 
 impl Analyzer {
@@ -209,6 +218,8 @@ impl Analyzer {
             sprints: HashMap::new(),
             filters: HashSet::new(),
             outside_refs: Vec::new(),
+            pages: Pages::default(),
+            files: Files::default(),
         }
     }
 
@@ -240,7 +251,7 @@ impl Analyzer {
         self.warnings.push(f);
     }
 
-    fn error(&mut self, f: Finding) {
+    pub(super) fn error(&mut self, f: Finding) {
         if self.errors.len() < MAX_ERRORS {
             self.errors.push(f);
         } else {
@@ -249,7 +260,7 @@ impl Analyzer {
     }
 
     /// Field validation errors from `work::import`, one finding per field.
-    fn invalid(&mut self, at: At, record: &str, result: Result<(), ApiError>) {
+    pub(super) fn invalid(&mut self, at: At, record: &str, result: Result<(), ApiError>) {
         match result {
             Ok(()) => {}
             Err(ApiError::Validation(fields)) => {
@@ -269,7 +280,7 @@ impl Analyzer {
         }
     }
 
-    fn unique_id(&mut self, at: At, record: &str, id: Uuid) {
+    pub(super) fn unique_id(&mut self, at: At, record: &str, id: Uuid) {
         if !self.ids.insert(id) {
             self.error(Finding::at(
                 "duplicate_id",
@@ -281,7 +292,7 @@ impl Analyzer {
         }
     }
 
-    fn user_ref(&mut self, at: At, record: &str, field: &str, id: Option<Uuid>) {
+    pub(super) fn user_ref(&mut self, at: At, record: &str, field: &str, id: Option<Uuid>) {
         if let Some(id) = id
             && !self.user_ids.contains(&id)
         {
@@ -295,7 +306,7 @@ impl Analyzer {
         }
     }
 
-    fn project_ref(&mut self, at: At, record: &str, project: Uuid) -> bool {
+    pub(super) fn project_ref(&mut self, at: At, record: &str, project: Uuid) -> bool {
         if self.project_keys.contains_key(&project) {
             true
         } else {
@@ -440,6 +451,8 @@ impl Analyzer {
                 self.projects.push(ProjectSummary {
                     record: p,
                     issues: 0,
+                    pages: 0,
+                    attachment_bytes: 0,
                     type_ids: Vec::new(),
                     status_ids: Vec::new(),
                 });
@@ -534,7 +547,12 @@ impl Analyzer {
                     ));
                 }
             }
+            Record::Attachments(a) => self.attachment(at, &a),
+            Record::Pages(p) => self.page(at, p),
+            Record::PageVersions(v) => self.page_version(at, &v),
+            Record::AttachmentData(d) => self.attachment_data(at, &d),
             Record::Issues(i) => {
+                self.files.used_by(i.project_id, &i.description);
                 let key = format!(
                     "{}-{}",
                     self.project_keys
@@ -606,6 +624,9 @@ impl Analyzer {
             Record::Comments(c) => {
                 let rec = format!("comment {} on {}", c.id, self.issue_key(c.issue_id));
                 self.unique_id(at, &rec, c.id);
+                if let Some(issue) = self.issues.get(&c.issue_id) {
+                    self.files.used_by(issue.project, &c.body);
+                }
                 self.issue_ref(at, &rec, "issue_id", c.issue_id);
                 self.user_ref(at, &rec, "author_id", c.author_id);
                 self.invalid(
@@ -918,6 +939,8 @@ impl Analyzer {
         if self.expected == ScopeKind::Project && self.projects.is_empty() {
             self.error(Finding::new("no_projects", "the archive holds no project"));
         }
+        self.finish_pages();
+        self.finish_files();
         if self.suppressed > 0 {
             let n = self.suppressed;
             self.errors
@@ -950,6 +973,8 @@ pub fn project_import(p: &ProjectRecord) -> ImportedProject {
         icon: p.icon.clone(),
         is_archived: p.is_archived,
         transitions_restricted: p.transitions_restricted,
+        tickets_enabled: p.tickets_enabled,
+        pages_enabled: p.pages_enabled,
         created_by: p.created_by,
         created_at: p.created_at,
         updated_at: p.updated_at,
@@ -1017,8 +1042,10 @@ impl Visitor for Analyzer {
     }
 
     fn end_file(&mut self, entity: Entity) -> Result<(), FormatError> {
-        if entity == Entity::Issues {
-            self.check_parents();
+        match entity {
+            Entity::Issues => self.check_parents(),
+            Entity::Pages => self.check_tree(),
+            _ => {}
         }
         Ok(())
     }

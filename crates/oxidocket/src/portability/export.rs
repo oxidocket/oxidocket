@@ -24,11 +24,11 @@ use super::{
     codec::{self, MemberStats, Packer},
     export_limit,
     format::{
-        AccountRecord, CommentRecord, Entity, FilterStarRecord, HistoryRecord, Includes,
-        IssueRecord, IssueTypeRecord, LinkRecord, MANIFEST, MemberRecord,
-        NotificationSettingsRecord, ProjectRecord, ProviderRecord, SavedFilterRecord, Scope,
-        ScopeKind, SettingsRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord,
-        Weight,
+        AccountRecord, AttachmentDataRecord, AttachmentRecord, CommentRecord, Entity,
+        FilterStarRecord, HistoryRecord, Includes, IssueRecord, IssueTypeRecord, LinkRecord,
+        MANIFEST, MemberRecord, NotificationSettingsRecord, PageRecord, PageVersionRecord,
+        ProjectRecord, ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord,
+        StatusRecord, TransitionRecord, UserRecord, WatcherRecord, Weight,
     },
     io_err,
     store::{self, NewArchive},
@@ -36,6 +36,7 @@ use super::{
 use crate::{
     admin::settings::Settings,
     agile::import::{self as agile_import, AgileData},
+    attachments,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pi,
@@ -122,6 +123,56 @@ impl UserRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct FileRow {
+    id: Uuid,
+    project_id: Uuid,
+    content_id: Uuid,
+    uploaded_by: Option<Uuid>,
+    name_ct: Vec<u8>,
+    size_bytes: i64,
+    sha256: String,
+    created_at: DateTime<Utc>,
+}
+
+impl FileRow {
+    fn into_record(self, key: &SecretKey) -> ApiResult<AttachmentRecord> {
+        let name = attachments::name::NAME
+            .open(key, self.id, &self.name_ct)
+            .map_err(anyhow::Error::from)?;
+        Ok(AttachmentRecord {
+            id: self.id,
+            project_id: self.project_id,
+            content_id: self.content_id,
+            uploaded_by: self.uploaded_by,
+            name,
+            size_bytes: self.size_bytes,
+            sha256: self.sha256,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ChunkRow {
+    content_id: Uuid,
+    seq: i32,
+    data: Vec<u8>,
+}
+
+impl ChunkRow {
+    fn into_record(self, key: &SecretKey) -> ApiResult<AttachmentDataRecord> {
+        let data = attachments::store::CHUNKS
+            .open(key, self.content_id, self.seq, &self.data)
+            .map_err(anyhow::Error::from)?;
+        Ok(AttachmentDataRecord {
+            content_id: self.content_id,
+            seq: self.seq,
+            data,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
 struct SettingsRow {
     settings: Value,
     local_login_enabled: bool,
@@ -141,6 +192,15 @@ impl From<SettingsRow> for SettingsRecord {
 /// Issues of the exported projects (`$1`).
 const ISSUES_OF: &str = "SELECT id FROM issues WHERE project_id = ANY($1)";
 
+/// Pages of the exported projects (`$1`), in the trash or not.
+const PAGES_OF: &str = "SELECT id FROM pages WHERE project_id = ANY($1)";
+
+/// Files `a` of the exported projects (`$1`): those that a text refers to. Only
+/// the person who uploaded one may know the name and content of any other, and
+/// it is deleted after a while.
+const EXPORTED_FILES: &str = "a.project_id = ANY($1) AND a.state = 'ready'
+    AND EXISTS (SELECT 1 FROM attachment_refs r WHERE r.attachment_id = a.id)";
+
 /// Every user the exported projects refer to (outside history values).
 fn referenced_users_sql() -> String {
     format!(
@@ -155,6 +215,11 @@ fn referenced_users_sql() -> String {
                         WHERE source_id IN ({ISSUES_OF}) AND target_id IN ({ISSUES_OF})
              UNION ALL SELECT user_id FROM issue_watchers WHERE issue_id IN ({ISSUES_OF})
              UNION ALL SELECT actor_id FROM issue_history WHERE issue_id IN ({ISSUES_OF})
+             UNION ALL SELECT uploaded_by FROM attachments a WHERE {EXPORTED_FILES}
+             UNION ALL SELECT created_by FROM pages WHERE project_id = ANY($1)
+             UNION ALL SELECT updated_by FROM pages WHERE project_id = ANY($1)
+             UNION ALL SELECT deleted_by FROM pages WHERE project_id = ANY($1)
+             UNION ALL SELECT author_id FROM page_versions WHERE page_id IN ({PAGES_OF})
              UNION ALL SELECT created_by FROM boards WHERE project_id = ANY($1)
              UNION ALL SELECT created_by FROM sprints WHERE project_id = ANY($1)
              UNION ALL SELECT owner_id FROM saved_filters
@@ -383,7 +448,7 @@ async fn entity(
         Entity::Projects => {
             let sql = format!(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
-                        transitions_restricted, issue_seq, created_by, created_at, updated_at, {}
+                        transitions_restricted, tickets_enabled, pages_enabled, issue_seq, created_by, created_at, updated_at, {}
                    FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"",
                 tokens("projects", "projects.id", &["description"])
             );
@@ -413,6 +478,42 @@ async fn entity(
             let sql = "SELECT project_id, from_status_id, to_status_id FROM workflow_transitions
                         WHERE project_id = ANY($1) ORDER BY project_id, from_status_id, to_status_id";
             rows(read, sql.to_owned(), ids, out, |r: TransitionRecord| r).await
+        }
+        Entity::Attachments => {
+            let sql = format!(
+                "SELECT id, project_id, content_id, uploaded_by, name_ct, size_bytes, sha256, created_at
+                   FROM attachments a WHERE {EXPORTED_FILES} ORDER BY project_id, id"
+            );
+            rows_try(read, sql, ids, out, |r: FileRow| r.into_record(p.key)).await
+        }
+        Entity::Pages => {
+            let sql = "SELECT id, short_id, project_id, parent_id, slug, slug_is_custom, rank, version,
+                              created_by, updated_by, created_at, updated_at, deleted_at, deleted_by,
+                              trash_root_id
+                         FROM pages WHERE project_id = ANY($1) ORDER BY project_id, id";
+            rows(read, sql.to_owned(), ids, out, |r: PageRecord| r).await
+        }
+        Entity::PageVersions => {
+            let sql = format!(
+                "SELECT id, page_id, version, title, body, author_id, created_at, {}
+                   FROM page_versions WHERE page_id IN ({PAGES_OF}) ORDER BY page_id, version",
+                tokens("page_versions", "page_versions.id", &["title", "body"])
+            );
+            rows(read, sql, ids, out, |r: Tokenised<PageVersionRecord>| {
+                r.open(p.key, "page_versions", |rec, batch, owner| {
+                    batch.text(owner("title"), &mut rec.title);
+                    batch.text(owner("body"), &mut rec.body);
+                })
+            })
+            .await
+        }
+        Entity::AttachmentData => {
+            let sql = format!(
+                "SELECT content_id, seq, data FROM attachment_chunks
+                  WHERE content_id IN (SELECT content_id FROM attachments a WHERE {EXPORTED_FILES})
+                  ORDER BY content_id, seq"
+            );
+            rows_try(read, sql, ids, out, |r: ChunkRow| r.into_record(p.key)).await
         }
         Entity::Issues => {
             let sql = format!(

@@ -479,7 +479,8 @@ pub fn read<R: Read>(
                     entity.from_value(value)
                 }
                 .map_err(|e| line_error(&name, line, &e))?;
-                if format::has_nul(bytes) {
+                // Base64 has no escapes to look for.
+                if entity != Entity::AttachmentData && format::has_nul(bytes) {
                     visitor.nul(At { entity, line });
                 }
                 visitor.record(At { entity, line }, record)

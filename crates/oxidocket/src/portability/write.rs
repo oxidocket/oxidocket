@@ -31,6 +31,7 @@ use super::{
     oql::rekey_oql,
     plan::Resolution,
     text::{rekey_references, rewrite_mentions},
+    write_pages::Contents,
 };
 use crate::{
     admin::settings::{self, Lock, Settings},
@@ -40,6 +41,7 @@ use crate::{
     coord::events::Events,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    pages::import::ImportedVersion,
     pi,
     text_links::{self, Source},
     work::{
@@ -72,11 +74,19 @@ impl IdMap {
     pub fn get(&self, id: Uuid) -> Uuid {
         self.map.get(&id).copied().unwrap_or(id)
     }
-    fn remapped(&self, id: Uuid) -> bool {
+    /// The new id, if it got one.
+    pub(super) fn changed(&self, id: Uuid) -> Option<Uuid> {
+        self.map.get(&id).copied()
+    }
+    /// The archive's project is copied with new ids throughout.
+    pub(super) fn is_copy(&self, project: Uuid) -> bool {
+        self.projects.contains(&project)
+    }
+    pub(super) fn remapped(&self, id: Uuid) -> bool {
         self.map.contains_key(&id)
     }
     /// The id of a record whose owner may be remapped: fresh if so.
-    fn own(&mut self, remap: bool, id: Uuid) -> Uuid {
+    pub(super) fn own(&mut self, remap: bool, id: Uuid) -> Uuid {
         if remap {
             *self.map.entry(id).or_insert_with(Uuid::now_v7)
         } else {
@@ -120,7 +130,7 @@ fn user(res: &Resolution, id: Uuid) -> Uuid {
     res.users.get(&id).copied().unwrap_or(id)
 }
 
-fn user_opt(res: &Resolution, id: Option<Uuid>) -> Option<Uuid> {
+pub(super) fn user_opt(res: &Resolution, id: Option<Uuid>) -> Option<Uuid> {
     id.map(|i| user(res, i))
 }
 
@@ -131,7 +141,7 @@ fn issue_key(keys: &HashMap<Uuid, String>, project: Uuid, number: i64) -> String
     )
 }
 
-fn at_error(at: At, record: &str) -> impl Fn(ApiError) -> ApplyError + '_ {
+pub(super) fn at_error(at: At, record: &str) -> impl Fn(ApiError) -> ApplyError + '_ {
     move |error| ApplyError {
         error,
         at: Some((at, record.to_owned())),
@@ -162,6 +172,7 @@ struct Pending {
     links: Vec<(At, String, LinkRow)>,
     watchers: Vec<(At, String, WatcherRow)>,
     history: Vec<(At, String, ImportedChange)>,
+    versions: Vec<(At, String, ImportedVersion)>,
     /// What the queued rows hold ([`Record::weight`]).
     bytes: usize,
 }
@@ -178,20 +189,21 @@ impl Pending {
             + self.links.len()
             + self.watchers.len()
             + self.history.len()
+            + self.versions.len()
     }
 }
 
 /// Inserts records as they arrive, in file order.
 pub struct Writer<'a> {
-    conn: &'a mut PgConnection,
+    pub(super) conn: &'a mut PgConnection,
     events: &'a Events,
     /// Seals imported email addresses for their new rows.
-    key: &'a SecretKey,
-    res: &'a Resolution,
+    pub(super) key: &'a SecretKey,
+    pub(super) res: &'a Resolution,
     scope: ScopeKind,
     actor: Uuid,
     pub ids: IdMap,
-    renamed: Vec<(String, String)>,
+    pub(super) renamed: Vec<(String, String)>,
     issue_seq: HashMap<Uuid, i64>,
     locked: HashSet<Uuid>,
     /// (issue, archive parent) to attach once every issue exists.
@@ -207,6 +219,7 @@ pub struct Writer<'a> {
     /// New ids of the issues of copied projects (for their agile history).
     copied_issues: Vec<Uuid>,
     filters: Vec<(At, SavedFilterRecord)>,
+    pub(super) contents: Contents,
     stars: Vec<FilterStarRecord>,
     /// Records given new ids because theirs already existed here.
     pub regenerated: u64,
@@ -242,12 +255,14 @@ impl<'a> Writer<'a> {
             agile: AgileData::default(),
             copied_issues: Vec::new(),
             filters: Vec::new(),
+            contents: Contents::default(),
             stars: Vec::new(),
             regenerated: 0,
         }
     }
 
     /// Write one record (or queue it for its batch).
+    #[allow(clippy::too_many_lines)] // one arm for each kind of record
     pub async fn record(&mut self, at: At, record: Record) -> Result<(), ApplyError> {
         // Checked again here, whatever the dry run said: a project archive
         // never touches instance-wide data.
@@ -255,6 +270,13 @@ impl<'a> Writer<'a> {
             && let Some(what) = instance_only(&record)
         {
             return Err(ApiError::from(scope_error(at.file(), at.line, what)).into());
+        }
+        // What comes later is written with the ids that these get.
+        if at.entity > Entity::Attachments {
+            self.write_files().await?;
+        }
+        if at.entity > Entity::Pages {
+            self.write_pages().await?;
         }
         if at.entity > Entity::Issues {
             self.finish_issues().await?;
@@ -267,6 +289,7 @@ impl<'a> Writer<'a> {
                 | Record::Links(_)
                 | Record::Watchers(_)
                 | Record::History(_)
+                | Record::PageVersions(_)
         );
         let size = record.weight();
         match record {
@@ -323,6 +346,18 @@ impl<'a> Writer<'a> {
                 change.validate().map_err(at_error(at, &what))?;
                 self.pending.history.push((at, what, change));
             }
+            Record::PageVersions(v) => {
+                let version = self.version(&v).ok_or_else(|| {
+                    at_error(at, &what)(ApiError::invalid("page_id", "refers to no page"))
+                })?;
+                self.pending.versions.push((at, what, version));
+            }
+            Record::Attachments(a) => return self.queue_file(at, a).await,
+            Record::Pages(p) => return self.queue_page(at, p).await,
+            Record::AttachmentData(d) => {
+                self.flush().await?;
+                return self.file_data(d).await;
+            }
             Record::Boards(b) => self.agile.boards.push(b),
             Record::BoardColumns(c) => self.agile.columns.push(c),
             Record::BoardRanks(r) => self.agile.board_ranks.push(r),
@@ -367,10 +402,12 @@ impl<'a> Writer<'a> {
             .push((at, what, self.ids.get(i.project_id), imported));
     }
 
-    /// Imported Markdown with renamed people's mentions and renamed
-    /// projects' issue keys following (code left alone).
-    fn rewrite(&self, text: &str) -> String {
-        rekey_references(&rewrite_mentions(text, &self.mentions), &self.renamed)
+    /// Imported Markdown with renamed people's mentions, renamed projects'
+    /// issue keys, and pages and files with new ids following (code left alone,
+    /// but for the ids of files).
+    pub(super) fn rewrite(&self, text: &str) -> String {
+        let text = rekey_references(&rewrite_mentions(text, &self.mentions), &self.renamed);
+        self.rewrite_ids(&text)
     }
 
     /// Records written one by one (few of them).
@@ -544,11 +581,14 @@ impl<'a> Writer<'a> {
         if !pending.history.is_empty() {
             self.history(pending.history).await?;
         }
+        if !pending.versions.is_empty() {
+            self.versions(pending.versions).await?;
+        }
         Ok(())
     }
 
     /// Ids of `table` that already exist here.
-    async fn existing(&mut self, table: &str, ids: &[Uuid]) -> ApiResult<HashSet<Uuid>> {
+    pub(super) async fn existing(&mut self, table: &str, ids: &[Uuid]) -> ApiResult<HashSet<Uuid>> {
         let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE id = ANY($1)"
         )))
@@ -558,7 +598,7 @@ impl<'a> Writer<'a> {
         Ok(found.into_iter().collect())
     }
 
-    async fn savepoint(&mut self) -> Result<(), ApplyError> {
+    pub(super) async fn savepoint(&mut self) -> Result<(), ApplyError> {
         sqlx::query("SAVEPOINT portability_batch")
             .execute(&mut *self.conn)
             .await?;
@@ -567,9 +607,9 @@ impl<'a> Writer<'a> {
 
     /// End a multi-row insert's savepoint: kept on success, rolled back on
     /// failure (the caller then retries row by row to name the record).
-    async fn settle(
+    pub(super) async fn settle(
         &mut self,
-        result: sqlx::Result<()>,
+        result: Result<(), impl Into<ApiError>>,
         first: Option<(At, String)>,
     ) -> Result<(), ApplyError> {
         match result {
@@ -584,7 +624,7 @@ impl<'a> Writer<'a> {
                     .execute(&mut *self.conn)
                     .await?;
                 Err(ApplyError {
-                    error: ApiError::from(e),
+                    error: e.into(),
                     at: first,
                 })
             }
@@ -620,7 +660,7 @@ impl<'a> Writer<'a> {
         }
         let first = checked.first().map(|r| (r.0, r.1.clone()));
         self.savepoint().await?;
-        let inserted = async {
+        let inserted: sqlx::Result<()> = async {
             IssueColumns::of(&checked)
                 .insert(self.conn, self.key)
                 .await?;
@@ -684,7 +724,7 @@ impl<'a> Writer<'a> {
             Err(e) => Err(e),
             Ok(()) => insert_comments(self.conn, id, issue, author, body, created, updated).await,
         };
-        let inserted = async {
+        let inserted: sqlx::Result<()> = async {
             inserted?;
             for (_, _, c) in &rows {
                 import::comment_refs(self.conn, c.id, c.issue_id, &c.body).await?;
@@ -887,8 +927,11 @@ impl<'a> Writer<'a> {
     /// The end of the stream: remaining batches, then boards, sprints and
     /// saved filters (they refer to everything else).
     pub async fn finish(&mut self) -> Result<(), ApplyError> {
+        self.write_files().await?;
+        self.write_pages().await?;
         self.finish_issues().await?;
         self.flush().await?;
+        self.finish_contents().await?;
         self.write_agile().await?;
         self.write_filters().await
     }
@@ -1308,6 +1351,10 @@ fn reference(record: &Record, keys: &HashMap<Uuid, String>) -> String {
         Record::IssueTypes(t) => t.name.clone(),
         Record::Statuses(s) => s.name.clone(),
         Record::Transitions(_) => "transition".into(),
+        Record::Attachments(a) => format!("file {}", a.id),
+        Record::Pages(p) => format!("page {}", clip(&p.short_id)),
+        Record::PageVersions(v) => format!("version {}", v.id),
+        Record::AttachmentData(d) => format!("content {}", d.content_id),
         Record::Issues(i) => issue_key(keys, i.project_id, i.number),
         Record::Comments(c) => format!("comment {}", c.id),
         Record::Links(l) => format!("link {}", l.id),
