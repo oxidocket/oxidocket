@@ -724,6 +724,14 @@ async fn an_address_in_a_personal_space_is_not_shown_but_erased(pool: PgPool) {
     let owners = found["owners"].as_array().unwrap();
     assert_eq!(owners.len(), 2);
     assert!(owners.iter().all(|o| o["project_key"] == "DOC"), "{found}");
+    // That spaces were left out is in the log, not that nothing was in them.
+    let log = get(&app, &t.person, "/admin/audit?action=pi.find&limit=1")
+        .await
+        .json;
+    let data = &log["items"][0]["data"];
+    assert_eq!(data["found"], outside, "{log}");
+    assert_eq!(data["personal_spaces_included"], false);
+    assert!(data.get("in_personal_spaces").is_none(), "{log}");
     // The same where there is nothing to leave out.
     let found = find(&t.plain, "nobody@example.com").await;
     assert_eq!(found["personal_spaces_included"], false);
