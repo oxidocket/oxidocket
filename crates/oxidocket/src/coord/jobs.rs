@@ -186,10 +186,31 @@ pub async fn enqueue_with_attempts<'e>(
     created_by: Option<Uuid>,
     max_attempts: i32,
 ) -> sqlx::Result<Uuid> {
+    insert(db, kind, payload, created_by, max_attempts, None).await
+}
+
+/// [`enqueue`] for a job that is not due before `run_at`.
+pub async fn enqueue_at<'e>(
+    db: impl PgExecutor<'e>,
+    kind: &str,
+    payload: Value,
+    run_at: DateTime<Utc>,
+) -> sqlx::Result<Uuid> {
+    insert(db, kind, payload, None, DEFAULT_ATTEMPTS, Some(run_at)).await
+}
+
+async fn insert<'e>(
+    db: impl PgExecutor<'e>,
+    kind: &str,
+    payload: Value,
+    created_by: Option<Uuid>,
+    max_attempts: i32,
+    run_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by, max_attempts)
-                    VALUES ($1, $2, $3, $4, $5))
+        "WITH j AS (INSERT INTO jobs (id, kind, payload, created_by, max_attempts, run_at)
+                    VALUES ($1, $2, $3, $4, $5, COALESCE($7, now())))
          SELECT pg_notify($6, '')",
     )
     .bind(id)
@@ -198,6 +219,7 @@ pub async fn enqueue_with_attempts<'e>(
     .bind(created_by)
     .bind(max_attempts)
     .bind(CHANNEL)
+    .bind(run_at)
     .execute(db)
     .await?;
     Ok(id)

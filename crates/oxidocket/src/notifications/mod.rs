@@ -27,13 +27,18 @@
 //! flood people. No mention is dropped for that:
 //! * the same author mentioning the same person in the same page again within
 //!   [`QUIET_HOURS`] is not news: that person has the first one, read or not;
-//! * beyond [`MAX_UNREAD`] unread mentions by one author that a person can
-//!   see, the others show as one entry. Each keeps a row of its own
-//!   (`folded`), so one page that goes away takes only itself along: the
-//!   newest that the reader can see stands for the rest (`listed!`), and
-//!   lists them as [`Notification::more_pages`];
+//! * beyond [`MAX_UNREAD`] unread entries of one author in someone's inbox,
+//!   the author's next mentions share one entry for each project. It counts
+//!   them and names the newest [`MAX_PAGES`] of their pages. So nobody's inbox
+//!   grows with how often one person mentions them, and nothing is lost
+//!   without a trace. It names only pages that the reader can see, and says
+//!   how many mentions there were beyond those that it could name;
 //! * a job tells [`MAX_PEOPLE`] of those who can see the page and leaves the
 //!   others to a next one.
+//!
+//! **Cost.** The deliveries of one person's activity are spread over time
+//! ([`SHARE`]), so those of others need not wait for them. The badge counts the
+//! newest [`MAX_COUNTED`] entries, and what is slow is given up ([`in_time`]).
 //!
 //! Two kinds are about no issue. `space_opened` tells the owner of a personal
 //! space that an administrator opened it, `space_reassigned` a former owner that
@@ -55,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::{Connection, PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -67,6 +72,7 @@ use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     pages::cards::{self, PageCard},
+    search::guard::is_timeout,
     state::AppState,
     users::{UserRef, name},
     work::issues::Issue,
@@ -93,32 +99,28 @@ macro_rules! visible {
                                                AND page_role_of(",
             $n,
             ".user_id, g.project_id) IS NOT NULL)
+                  WHEN ",
+            $n,
+            ".page_ids IS NOT NULL THEN (
+                       ",
+            $n,
+            ".events > cardinality(",
+            $n,
+            ".page_ids) AND page_role_of(",
+            $n,
+            ".user_id, ",
+            $n,
+            ".project_id) IS NOT NULL)
+                       OR EXISTS (
+                       SELECT 1 FROM pages g WHERE g.id = ANY(",
+            $n,
+            ".page_ids) AND g.deleted_at IS NULL
+                                               AND page_role_of(",
+            $n,
+            ".user_id, g.project_id) IS NOT NULL)
                   ELSE ",
             $n,
             ".reasons && ARRAY['space_opened', 'space_reassigned'] END"
-        )
-    };
-}
-
-/// SQL: `m` is folded into the same entry as `n`, by the same author.
-macro_rules! folded_together {
-    () => {
-        "m.folded AND n.folded AND m.user_id = n.user_id AND m.actor_id = n.actor_id
-         AND m.read_at IS NOT DISTINCT FROM n.read_at"
-    };
-}
-
-/// SQL: notification `n` is an entry of its reader's inbox: visible, and no
-/// newer one stands for it.
-macro_rules! listed {
-    () => {
-        concat!(
-            visible!("n"),
-            " AND NOT (n.folded AND EXISTS (SELECT 1 FROM notifications m WHERE ",
-            folded_together!(),
-            " AND (m.updated_at, m.id) > (n.updated_at, n.id) AND ",
-            visible!("m"),
-            "))"
         )
     };
 }
@@ -128,10 +130,16 @@ pub const MAX_PEOPLE: usize = 100;
 /// How long a repeated mention in a page is not news.
 pub const QUIET_HOURS: i32 = 24;
 /// Unread mentions in pages by one author that are entries of their own.
-/// Beyond, they are one.
+/// Beyond, they share one.
 pub const MAX_UNREAD: i64 = 20;
-/// The most pages listed in the entry of the others.
-const MAX_MORE: i64 = 20;
+/// The most pages named in a shared entry.
+pub const MAX_PAGES: i32 = 20;
+/// The most unread entries that the badge counts.
+pub const MAX_COUNTED: i64 = 1000;
+/// The deliveries of one person's activity in each second. The others follow.
+pub const SHARE: i64 = 50;
+/// How long reading an inbox, or counting for its badge, may take.
+const TIMEOUT: &str = "2s";
 
 /// The background job kind that turns activity into notifications.
 pub const JOB: &str = "notifications.fanout";
@@ -227,9 +235,20 @@ pub async fn queue(conn: &mut PgConnection, activity: &Activity) -> ApiResult<()
         return Ok(());
     }
     let payload = serde_json::to_value(activity).map_err(anyhow::Error::from)?;
+    // A second after the one that is `SHARE` jobs back.
+    let due: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT run_at + interval '1 second' FROM jobs
+          WHERE status = 'queued' AND kind = 'notifications.fanout' AND payload ->> 'actor_id' = $1
+          ORDER BY run_at DESC OFFSET $2 LIMIT 1",
+    )
+    .bind(activity.actor_id.to_string())
+    .bind(SHARE - 1)
+    .fetch_optional(&mut *conn)
+    .await?;
     // Nobody's job: administrators read jobs, and who mentions someone, maybe
     // in a page that they cannot open, is not theirs to know.
-    jobs::enqueue(&mut *conn, JOB, payload, None).await?;
+    let now = Utc::now();
+    jobs::enqueue_at(&mut *conn, JOB, payload, due.map_or(now, |d| d.max(now))).await?;
     Ok(())
 }
 
@@ -460,32 +479,33 @@ async fn audience(
 }
 
 /// Of `people`, by id, those for whom a mention in the page is news, and
-/// whether it is folded into the entry of the others (see the module docs).
+/// whether it goes into the entry that they share (see the module docs).
 async fn page_news(
     conn: &mut PgConnection,
     page: Uuid,
     actor: Uuid,
     people: &[Uuid],
-) -> sqlx::Result<BTreeMap<Uuid, bool>> {
-    let news: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
+) -> sqlx::Result<Vec<(Uuid, bool)>> {
+    sqlx::query_as(
         "SELECT u.id, (SELECT count(*) FROM notifications n
                         WHERE n.user_id = u.id AND n.actor_id = $3 AND n.page_id <> $2
-                          AND n.read_at IS NULL AND NOT n.folded AND ",
-        visible!("n"),
-        ") >= $5
+                          AND n.read_at IS NULL) >= $5
            FROM unnest($1::uuid[]) AS u(id)
           WHERE NOT EXISTS (SELECT 1 FROM notifications n
                              WHERE n.page_id = $2 AND n.user_id = u.id AND n.actor_id = $3
-                               AND n.updated_at > now() - make_interval(hours => $4))"
-    ))
+                               AND n.updated_at > now() - make_interval(hours => $4))
+            AND NOT EXISTS (SELECT 1 FROM notifications n
+                             WHERE $2 = ANY(n.page_ids) AND n.user_id = u.id AND n.actor_id = $3
+                               AND n.updated_at > now() - make_interval(hours => $4))
+          ORDER BY u.id",
+    )
     .bind(people)
     .bind(page)
     .bind(actor)
     .bind(QUIET_HOURS)
     .bind(MAX_UNREAD)
     .fetch_all(conn)
-    .await?;
-    Ok(news.into_iter().collect())
+    .await
 }
 
 /// The project of what `a` is about; `None` if it is gone meanwhile.
@@ -549,47 +569,44 @@ async fn fan_out(conn: &mut PgConnection, events: &Events, a: &Activity) -> ApiR
             reasons.push(wanted.join(","));
         }
     }
-    let mut folded = vec![false; users.len()];
+    let mut delivered = Vec::new();
     if let Some(page) = a.page_id {
-        let news = page_news(conn, page, a.actor_id, &users).await?;
-        // The only reason is that they are mentioned.
-        (users, folded) = news.iter().unzip();
-        reasons.truncate(users.len());
-        if users.len() > MAX_PEOPLE {
+        let mut news = page_news(conn, page, a.actor_id, &users).await?;
+        if news.len() > MAX_PEOPLE {
             let rest = Activity {
-                mentioned: users.split_off(MAX_PEOPLE),
+                mentioned: news.split_off(MAX_PEOPLE).iter().map(|n| n.0).collect(),
                 ..a.clone()
             };
             queue(conn, &rest).await?;
-            folded.truncate(MAX_PEOPLE);
-            reasons.truncate(MAX_PEOPLE);
         }
+        let shared: Vec<Uuid> = news.iter().filter(|n| n.1).map(|n| n.0).collect();
+        users = news.iter().filter(|n| !n.1).map(|n| n.0).collect();
+        // The only reason is that they are mentioned.
+        reasons.truncate(users.len());
+        delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
+        delivered.extend(upsert_shared(conn, project_id, page, a, &shared).await?);
+        users.extend(shared);
+    } else if !users.is_empty() {
+        // `users` is in id order (above, and in `page_news`), so concurrent
+        // jobs take the unread rows' locks in the same order and cannot deadlock.
+        delivered = upsert_all(conn, project_id, a, &users, &reasons).await?;
     }
     if users.is_empty() {
         return Ok(0);
     }
-    // `users` is in id order (above), so concurrent jobs take the unread
-    // rows' locks in the same order and cannot deadlock.
-    let delivered = upsert_all(conn, project_id, a, &users, &reasons, &folded).await?;
-    // One grouped count for the badges, then one round trip of events.
-    let unread: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
-        "SELECT n.user_id, count(*) FROM notifications n
-          WHERE n.user_id = ANY($1) AND n.read_at IS NULL
-            AND ",
-        listed!(),
-        " GROUP BY n.user_id"
-    ))
-    .bind(&users)
-    .fetch_all(&mut *conn)
-    .await?;
-    let unread: BTreeMap<Uuid, i64> = unread.into_iter().collect();
+    // One count for the badges, then one round trip of events.
+    let unread = unread_counts(conn, &users).await?;
     let batch: Vec<Event> = delivered
         .iter()
         .map(|(id, user_id)| {
+            // `null`: it took too long, and the reader's badge goes up by one.
+            let unread = unread
+                .as_ref()
+                .map(|u| u.get(user_id).copied().unwrap_or(0));
             Event::new(
                 format!("user:{user_id}"),
                 "notification.created",
-                json!({ "id": id, "issue_id": a.issue_id, "page_id": a.page_id, "unread": unread.get(user_id).copied().unwrap_or(0) }),
+                json!({ "id": id, "issue_id": a.issue_id, "page_id": a.page_id, "unread": unread }),
             )
         })
         .collect();
@@ -602,12 +619,11 @@ macro_rules! upsert {
     ($unread:literal) => {
         concat!(
             "INSERT INTO notifications AS n (id, user_id, issue_id, page_id, project_id, actor_id, reasons,
-                                              fields, comment_id, comments, created_at, updated_at, folded)
+                                              fields, comment_id, comments, created_at, updated_at)
              SELECT x.id, x.user_id, $4, $11, $5, $6,
                     ARRAY(SELECT r FROM unnest(string_to_array(x.reasons, ',')) r ORDER BY r),
-                    $7, $8, $9, $10, $10, x.folded
-               FROM unnest($1::uuid[], $2::uuid[], $3::text[], $12::boolean[])
-                    AS x(id, user_id, reasons, folded)
+                    $7, $8, $9, $10, $10
+               FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS x(id, user_id, reasons)
              ON CONFLICT ",
             $unread,
             " DO UPDATE SET
@@ -632,7 +648,6 @@ async fn upsert_all(
     a: &Activity,
     users: &[Uuid],
     reasons: &[String],
-    folded: &[bool],
 ) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     let new_ids: Vec<Uuid> = users.iter().map(|_| Uuid::now_v7()).collect();
     let mut fields = a.fields.clone();
@@ -654,7 +669,40 @@ async fn upsert_all(
     .bind(i32::from(a.new_comment))
     .bind(a.at)
     .bind(a.page_id)
-    .bind(folded)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Count a mention in `page` in the entry that `users` have for many of them
+/// by this author. The entry gets a new id: marking it read by the one that
+/// its reader saw must not hide what came later.
+async fn upsert_shared(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    page: Uuid,
+    a: &Activity,
+    users: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let new_ids: Vec<Uuid> = users.iter().map(|_| Uuid::now_v7()).collect();
+    sqlx::query_as(
+        "INSERT INTO notifications AS n (id, user_id, page_ids, project_id, actor_id, reasons, created_at, updated_at)
+         SELECT x.id, x.user_id, ARRAY[$3::uuid], $4, $5, ARRAY['mentioned'], $6, $6
+           FROM unnest($1::uuid[], $2::uuid[]) AS x(id, user_id)
+         ON CONFLICT (user_id, actor_id, project_id) WHERE read_at IS NULL AND page_ids IS NOT NULL
+         DO UPDATE SET
+                id = EXCLUDED.id,
+                page_ids = ($3::uuid || array_remove(n.page_ids, $3::uuid))[1:$7],
+                events = n.events + CASE WHEN $3 = ANY(n.page_ids) THEN 0 ELSE 1 END,
+                updated_at = GREATEST(n.updated_at, EXCLUDED.updated_at)
+         RETURNING n.id, n.user_id",
+    )
+    .bind(&new_ids)
+    .bind(users)
+    .bind(page)
+    .bind(project_id)
+    .bind(a.actor_id)
+    .bind(a.at)
+    .bind(MAX_PAGES)
     .fetch_all(&mut *conn)
     .await
 }
@@ -707,7 +755,9 @@ async fn about_space(
     .bind(reason.as_str())
     .execute(&mut *conn)
     .await?;
-    let unread = unread_count(&mut *conn, person).await?;
+    // Told in any case, with or without a number for the badge.
+    let unread = unread_counts(conn, &[person]).await?;
+    let unread = unread.map(|u| u.get(&person).copied().unwrap_or(0));
     let data = json!({ "id": id, "space_id": space, "unread": unread });
     let event = Event::new(format!("user:{person}"), "notification.created", data);
     events.publish(&mut *conn, &event).await?;
@@ -739,14 +789,18 @@ pub struct NotificationSpace {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Notification {
     pub id: Uuid,
-    /// The issue it is about, if any. One of `issue`, `page` and `space` is set.
+    /// The issue it is about, if any. One of `issue`, `page` and `space` is set,
+    /// or `more_pages_count` is not 0.
     pub issue: Option<NotificationIssue>,
     /// The page you are mentioned in.
     pub page: Option<PageCard>,
-    /// When someone mentions you in many pages, the last of these entries
-    /// stands for the others too: their pages, newest first, at most 20.
+    /// When someone mentions you in many pages of a project, one entry stands
+    /// for all of them: `page` is the newest that you can open, and these are
+    /// the next, newest first.
     pub more_pages: Vec<PageCard>,
-    /// How many others there are.
+    /// How many mentions there are besides `page`. More than `more_pages` if
+    /// there were too many to name them all. Then `page` can also be `null`,
+    /// when you can open none of those that are named.
     pub more_pages_count: i64,
     /// For `space_opened` and `space_reassigned`: the space, which may not be
     /// yours any more.
@@ -806,7 +860,8 @@ struct Row {
     id: Uuid,
     project_id: Uuid,
     page_id: Option<Uuid>,
-    folded: bool,
+    /// How many mentions a shared entry has beyond the pages that it names.
+    unnamed: Option<i32>,
     #[sqlx(flatten)]
     issue: IssueRow,
     #[sqlx(flatten)]
@@ -844,7 +899,7 @@ impl Row {
             issue: r.issue.into_issue(r.project_id),
             page: r.page_id.and_then(|id| pages.get(&id).cloned()),
             more_pages: Vec::new(),
-            more_pages_count: 0,
+            more_pages_count: r.unnamed.map_or(0, i64::from),
             space: about_space.then_some(NotificationSpace {
                 id: r.project_id,
                 reason: r.access.reason,
@@ -873,6 +928,30 @@ impl Row {
 /// Keyset cursor: `(updated_at, id)` of the last entry.
 pub type Cursor = (DateTime<Utc>, Uuid);
 
+/// `work`, or `None` if it took too long. It only reads.
+async fn in_time<T>(
+    conn: &mut PgConnection,
+    work: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+) -> ApiResult<Option<T>> {
+    let mut attempt = conn.begin().await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(TIMEOUT)
+        .execute(&mut *attempt)
+        .await?;
+    let done = work(&mut attempt).await;
+    // Rolled back in any case: in a transaction, this is a savepoint, and what
+    // follows has all the time again.
+    attempt.rollback().await?;
+    match done {
+        Ok(done) => Ok(Some(done)),
+        Err(ApiError::Internal(e)) if e.downcast_ref().is_some_and(is_timeout) => {
+            tracing::warn!("reading notifications took too long");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `user_id`'s notifications, newest first, at most `limit + 1` rows.
 pub async fn list(
     conn: &mut PgConnection,
@@ -882,9 +961,24 @@ pub async fn list(
     after: Option<Cursor>,
     limit: u32,
 ) -> ApiResult<Vec<Notification>> {
+    in_time(conn, async |conn| {
+        read_list(conn, key, user_id, unread_only, after, limit).await
+    })
+    .await?
+    .ok_or(ApiError::Overloaded)
+}
+
+async fn read_list(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    user_id: Uuid,
+    unread_only: bool,
+    after: Option<Cursor>,
+    limit: u32,
+) -> ApiResult<Vec<Notification>> {
     let (after_at, after_id) = after.unzip();
     let rows: Vec<Row> = sqlx::query_as(concat!(
-        "SELECT n.id, n.project_id, n.page_id, n.folded, i.id AS issue_id, i.number, i.summary,
+        "SELECT n.id, n.project_id, n.page_id, n.events - cardinality(n.page_ids) AS unnamed, i.id AS issue_id, i.number, i.summary,
                 CASE WHEN i.id IS NOT NULL THEN p.key END AS project_key,
                 sa.id AS access_id, sa.reason AS access_reason, sa.expires_at AS access_expires_at,
                 a.id AS actor_id, a.username_ct AS actor_username_ct,
@@ -898,7 +992,7 @@ pub async fn list(
       LEFT JOIN users a ON a.id = n.actor_id
           WHERE n.user_id = $1
             AND ",
-        listed!(),
+        visible!("n"),
         " AND (NOT $2 OR n.read_at IS NULL)
             AND ($3::timestamptz IS NULL OR (n.updated_at, n.id) < ($3, $4))
           ORDER BY n.updated_at DESC, n.id DESC
@@ -911,19 +1005,29 @@ pub async fn list(
     .bind(i64::from(limit) + 1)
     .fetch_all(&mut *conn)
     .await?;
-    let folded: Vec<Uuid> = rows.iter().filter(|r| r.folded).map(|r| r.id).collect();
-    let more = more_pages(conn, &folded).await?;
+    let shared: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.unnamed.is_some())
+        .map(|r| r.id)
+        .collect();
+    let named = named_pages(conn, &shared).await?;
     let pages = rows.iter().filter_map(|r| r.page_id);
-    let pages: Vec<Uuid> = pages.chain(more.iter().map(|m| m.1)).collect();
+    let pages: Vec<Uuid> = pages.chain(named.iter().map(|m| m.1)).collect();
     let pages = cards::of(conn, key, &pages).await?;
     let mut inbox: Vec<_> = rows
         .into_iter()
         .map(|r| r.into_notification(key, &pages))
         .collect();
-    for (id, page, count) in more {
-        if let Some((_, n)) = inbox.iter_mut().find(|(_, n)| n.id == id) {
-            n.more_pages.extend(pages.get(&page).cloned());
-            n.more_pages_count = count;
+    for (id, page) in named {
+        if let Some((_, n)) = inbox.iter_mut().find(|(_, n)| n.id == id)
+            && let Some(card) = pages.get(&page).cloned()
+        {
+            if n.page.is_none() {
+                n.page = Some(card);
+            } else {
+                n.more_pages.push(card);
+                n.more_pages_count += 1;
+            }
         }
     }
     let mut batch = crate::pi::Batch::new();
@@ -941,48 +1045,57 @@ pub async fn list(
     Ok(inbox.into_iter().map(|(_, n)| n).collect())
 }
 
-/// The pages of the notifications that each of `entries` stands for: `(entry,
-/// page, how many there are)`, newest first.
-async fn more_pages(
-    conn: &mut PgConnection,
-    entries: &[Uuid],
-) -> sqlx::Result<Vec<(Uuid, Uuid, i64)>> {
+/// The pages that shared entries name, as far as their reader can see them:
+/// `(entry, page)`, newest first.
+async fn named_pages(conn: &mut PgConnection, entries: &[Uuid]) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as(concat!(
-        "SELECT n.id, x.page_id, x.total
-           FROM notifications n, LATERAL (
-                SELECT m.page_id, m.updated_at, m.id, count(*) OVER () AS total
-                  FROM notifications m
-                 WHERE ",
-        folded_together!(),
-        " AND (m.updated_at, m.id) < (n.updated_at, n.id) AND ",
-        visible!("m"),
-        "        ORDER BY m.updated_at DESC, m.id DESC LIMIT $2) x
-          WHERE n.id = ANY($1)
-          ORDER BY n.id, x.updated_at DESC, x.id DESC"
-    ))
+    sqlx::query_as(
+        "SELECT n.id, g.id
+           FROM notifications n, unnest(n.page_ids) WITH ORDINALITY AS x(page_id, nr), pages g
+          WHERE n.id = ANY($1) AND g.id = x.page_id AND g.deleted_at IS NULL
+            AND page_role_of(n.user_id, g.project_id) IS NOT NULL
+          ORDER BY n.id, x.nr",
+    )
     .bind(entries)
-    .bind(MAX_MORE)
     .fetch_all(conn)
     .await
 }
 
-/// Unread notifications `user_id` can still see.
-pub async fn unread_count<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar(concat!(
-        "SELECT count(*) FROM notifications n
-          WHERE n.user_id = $1 AND n.read_at IS NULL AND ",
-        listed!()
-    ))
-    .bind(user_id)
-    .fetch_one(db)
+/// How many of the newest [`MAX_COUNTED`] unread notifications of each of
+/// `users` they can still see (nobody: 0). `None` if it took too long.
+async fn unread_counts(
+    conn: &mut PgConnection,
+    users: &[Uuid],
+) -> ApiResult<Option<BTreeMap<Uuid, i64>>> {
+    in_time(conn, async |conn| {
+        let counts: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
+            "SELECT n.user_id, count(*)
+               FROM unnest($1::uuid[]) AS u(id), LATERAL (
+                    SELECT * FROM notifications WHERE user_id = u.id AND read_at IS NULL
+                     ORDER BY updated_at DESC, id DESC LIMIT $2) n
+              WHERE ",
+            visible!("n"),
+            " GROUP BY n.user_id"
+        ))
+        .bind(users)
+        .bind(MAX_COUNTED)
+        .fetch_all(conn)
+        .await?;
+        Ok(counts.into_iter().collect())
+    })
     .await
 }
 
-/// Mark some (`Some(ids)`) or all of `user_id`'s visible notifications read,
-/// with those that they stand for, and tell their other tabs. Returns how many changed.
+/// Unread notifications `user_id` can still see, at most [`MAX_COUNTED`].
+pub async fn unread_count(conn: &mut PgConnection, user_id: Uuid) -> ApiResult<i64> {
+    let counts = unread_counts(conn, &[user_id]).await?;
+    let counts = counts.ok_or(ApiError::Overloaded)?;
+    Ok(counts.get(&user_id).copied().unwrap_or(0))
+}
+
+/// Mark some (`Some(ids)`) or all of `user_id`'s visible notifications read, and tell their other tabs. Returns how many changed.
 pub async fn mark_read(
     conn: &mut PgConnection,
     events: &Events,
@@ -992,11 +1105,7 @@ pub async fn mark_read(
     let marked = sqlx::query(concat!(
         "UPDATE notifications n SET read_at = now()
           WHERE n.user_id = $1 AND n.read_at IS NULL
-            AND ($2::uuid[] IS NULL OR n.id = ANY($2)
-                 OR EXISTS (SELECT 1 FROM notifications m WHERE m.id = ANY($2) AND ",
-        folded_together!(),
-        " AND (m.updated_at, m.id) > (n.updated_at, n.id)))
-            AND ",
+            AND ($2::uuid[] IS NULL OR n.id = ANY($2)) AND ",
         visible!("n")
     ))
     .bind(user_id)
