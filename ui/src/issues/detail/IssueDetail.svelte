@@ -742,6 +742,10 @@ function keepMine() {
     right: 0;
     opacity: 0;
   }
+  /* The bar of a file shown first has buttons there. */
+  .desc-view:has(:global(.markdown > .md-shown:first-child)) {
+    padding-top: var(--control-sm);
+  }
   .desc-view:hover :global(.desc-edit),
   .desc-view :global(.desc-edit:focus-visible) {
     opacity: 1;
