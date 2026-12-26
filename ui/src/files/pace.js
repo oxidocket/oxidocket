@@ -14,6 +14,8 @@
 const ORDERS = ['stroke', 'fill', 'fillRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'clip'];
 /** Milliseconds: a wait is to be shorter than `LONG`, and is worth it from `SHORT` on. */
 const [SHORT, LONG] = [5, 40];
+/** The part of a long wait for which nothing is ordered after it. */
+const REST = 1 / 8;
 /**
  * What an order costs WebKit, in microseconds, by everything that it is given.
  * Measured on a Mac; docs/ARCHITECTURE.md has the table and how to repeat it.
@@ -54,7 +56,7 @@ const CHEAP = 100_000;
 const FINEST = 1;
 /** Longer than any page, and still a number when a browser that keeps 32 bits adds some of them. */
 const LONGEST_DASH = 1e30;
-/** Lengths in the pattern of a line. Drawing programs know patterns of about a dozen. */
+/** Lengths in the pattern of a line. Chosen, not measured: we had no files from drawing programs. */
 const MOST_ENTRIES = 1000;
 /** How many times larger than its font a letter may be drawn: beyond that, WebKit stops for seconds. PDF.js makes fonts 100 pixels high at most. */
 const LARGEST_LETTER = 10_000;
@@ -63,14 +65,18 @@ const AROUND = 5;
 
 let most = 32;
 let orders = 0;
+/** The price of what was ordered since the last wait. */
+let owed = 0;
 
 /** Wait until everything is drawn. */
 function catchUp(context) {
-  orders = 0;
+  orders = owed = 0;
   if (!context?.canvas.width || !context.canvas.height) return;
   const began = performance.now();
   context.getImageData(0, 0, 1, 1);
   const took = performance.now() - began;
+  // To show a frame, the tab needs many short turns in the process that draws, and between orders that follow each other closely it gets one. Here it gets all.
+  if (took > LONG) for (const until = performance.now() + took * REST; performance.now() < until; );
   // Without the permit, a page is cheap. What takes long then is the page of someone else, and each further wait would be another turn behind it.
   if (took > LONG && permit) most = Math.max(1, most >> 1);
   else if (took < SHORT || !permit) most = Math.min(4096, most * 2);
@@ -88,14 +94,16 @@ function lacks() {
   if (!said) self.postMessage({ lacks: drawing });
   said = true;
 }
-/** Take `price` from the budget. False: there is none left, and the page is drawn again later. */
-function pay(price) {
+/** Take `price` from the budget. However quick all before it was, what is owed already is not to grow long. False: there is none left, and the page is drawn again later. */
+function pay(context, price) {
   spent += price;
   if (!permit && spent > CHEAP) {
     over = true;
     self.postMessage({ costly: drawing });
     return false;
   }
+  if (owed && owed + price > 1000 * LONG) catchUp(context);
+  owed += price;
   orders += price / AN_ORDER;
   return true;
 }
@@ -203,7 +211,7 @@ function strokeDashed(context, stroke, args, pattern, period, solid) {
     const price = dashes * PRICE.dash;
     if (!(solid + price <= MOST_AT_ONCE && dashed + price <= MOST_DASHED)) return lacks();
     dashed += price;
-    if (pay(price)) stroke.apply(context, args);
+    if (pay(context, price)) stroke.apply(context, args);
     return;
   }
   const { globalAlpha } = context;
@@ -250,7 +258,7 @@ for (const name of ORDERS) {
       const phase = this.lineDashOffset % period || 0;
       this.lineDashOffset = phase < 0 ? phase + period : phase;
     }
-    if (!pay(price)) return;
+    if (!pay(this, price)) return;
     if (period) strokeDashed(this, order, args, pattern, period, price);
     else order.apply(this, args);
     if (++orders >= most) catchUp(this);
@@ -263,7 +271,7 @@ context.setLineDash = function (pattern) {
 };
 context.createPattern = function (tile, repeat) {
   // PDF.js makes one for each order that it is for.
-  if (repeat === 'repeat') pay(((this.canvas.width * this.canvas.height) / Math.max(1, tile.width * tile.height)) * PRICE.tile);
+  if (repeat === 'repeat') pay(this, ((this.canvas.width * this.canvas.height) / Math.max(1, tile.width * tile.height)) * PRICE.tile);
   return createPattern.call(this, tile, repeat);
 };
 

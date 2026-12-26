@@ -39,7 +39,7 @@ beforeEach(async () => {
   page = Object.assign(new EventTarget(), { createImageBitmap: async () => ({ waiting }), postMessage: vi.fn() });
   vi.stubGlobal('self', page);
   vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} rect() {} addPath() {} });
-  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.stubGlobal('performance', { now: () => (time += 0.01) });
   vi.resetModules();
   await import('./pace.js');
 });
@@ -286,6 +286,36 @@ it('gives up a costly page without the permit, before it draws what is costly', 
   expect(page.postMessage).not.toHaveBeenCalled();
 });
 
+it('never owes more than one costly order, however quick all before it was', () => {
+  const context = large();
+  begin(1);
+  cost = 0;
+  for (let i = 0; i < 20_000; i++) context.fillText('a', 0, 0);
+  const reads = vi.spyOn(context, 'getImageData');
+  context.setLineDash([1, 1]);
+  // 100,000 dashes: 75 ms each.
+  for (let i = 0; i < 5; i++) context.stroke(line(2e5));
+  expect(reads.mock.calls.length).toBeGreaterThanOrEqual(4);
+  // Also when each is small: 1.9 ms.
+  reads.mockClear();
+  for (let i = 0; i < 100; i++) context.stroke(line(5000));
+  expect(reads.mock.calls.length).toBeGreaterThanOrEqual(4);
+});
+
+it('rests after what took long, so that the tab gets its turn', () => {
+  const context = large();
+  /** How long it takes until the next order can come. */
+  const wait = (each) => {
+    cost = each;
+    context.fillText('a', 0, 0);
+    const before = time;
+    new OffscreenCanvas().transferToImageBitmap.call(context.canvas);
+    return time - before;
+  };
+  expect(wait(200)).toBeCloseTo(225, 0);
+  expect(wait(20)).toBeCloseTo(20, 0);
+});
+
 it('does not wait more often because another page is slow', () => {
   const context = large();
   cost = 100;
@@ -459,6 +489,7 @@ it('waits sooner when a page is tiled with small pieces', () => {
   };
   for (let i = 0; i < 20; i++) tiled(100);
   expect(reads).not.toHaveBeenCalled();
+  // Before it, so that it does not add to the rest, and after it.
   tiled(1);
-  expect(reads).toHaveBeenCalledTimes(1);
+  expect(reads).toHaveBeenCalledTimes(2);
 });
