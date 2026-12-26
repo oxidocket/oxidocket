@@ -45,6 +45,9 @@ const ROOM: u32 = 3 * 1024 * 1024;
 /// The same for a tool, which reads the answers of others, and gives each text
 /// twice.
 const TOOL_ROOM: u32 = 6 * 1024 * 1024;
+/// The longest list without a room: [`SMALL`] bytes of texts at the worst escape,
+/// so only one whose first text is long on its own can have more.
+const MAX_WITHOUT: usize = 6 * SMALL;
 /// Bytes that are handed to the connection at once. It keeps a few of these.
 const PART: usize = 64 * 1024;
 
@@ -97,6 +100,8 @@ pub struct Room {
     /// The person's part and that of all, of the same size. `None`: nothing
     /// is counted.
     taken: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    /// The most bytes of an answer.
+    max: usize,
     sending: Duration,
 }
 
@@ -124,6 +129,7 @@ impl Rooms {
     fn none(&self) -> Room {
         Room {
             taken: None,
+            max: usize::MAX,
             sending: self.limits.sending,
         }
     }
@@ -145,15 +151,20 @@ impl Rooms {
     }
 
     /// For a list of long texts, and how many bytes of them it may have: few if
-    /// there is no room now.
+    /// there is no room now. (Then a list that begins with a long text gets 503,
+    /// as that text would alone.)
     pub async fn list(&self, user: &AuthUser) -> (Room, i64) {
         if user.is_tool() {
             return (self.none(), MAX_TEXTS);
         }
-        match self.take(user.id, ROOM, self.limits.patience).await {
-            Ok(room) => (room, MAX_TEXTS),
-            Err(_) => (self.none(), i64::try_from(SMALL).unwrap_or(MAX_TEXTS)),
+        if let Ok(room) = self.take(user.id, ROOM, self.limits.patience).await {
+            return (room, MAX_TEXTS);
         }
+        let room = Room {
+            max: MAX_WITHOUT,
+            ..self.none()
+        };
+        (room, i64::try_from(SMALL).unwrap_or(MAX_TEXTS))
     }
 
     /// For one text of `bytes`. 503 if it is long and there is no room.
@@ -185,6 +196,9 @@ impl Room {
             Ok(bytes) => Bytes::from(bytes),
             Err(e) => return ApiError::Internal(e.into()).into_response(),
         };
+        if bytes.len() > self.max {
+            return ApiError::Overloaded.into_response();
+        }
         let json = [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),

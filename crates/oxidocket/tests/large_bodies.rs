@@ -382,6 +382,11 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
         create("/projects/OXI/issues", new).await;
         create("/issues/OXI-1/comments", json!({ "body": text })).await;
     }
+    let new = json!({ "key": "LNG", "name": "Long" });
+    create("/projects", new).await;
+    let new = json!({ "summary": "Issue", "description": "😀".repeat(100_000) });
+    create("/projects/LNG/issues", new).await;
+    let longest = "/projects/LNG/issues?include=description";
     let get = async |path: &str| app.get(&format!("/api/v1{path}")).token(&ada).send().await;
     let read = async |id: &Value| get(&format!("/pages/{}", id["id"].as_str().unwrap())).await;
     let key = app
@@ -403,7 +408,7 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
     let lists = [
         ("/projects/OXI/issues?include=description", "description", 5),
         (
-            "/search/issues?oql=ORDER%20BY%20key&include=description",
+            "/search/issues?oql=project%20%3D%20OXI%20ORDER%20BY%20key&include=description",
             "description",
             5,
         ),
@@ -441,6 +446,8 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
         assert_eq!(with_text, texts.iter().collect::<Vec<_>>(), "{path}");
         assert_eq!((found.len(), pages), (entries, 5), "{path}");
     }
+    // A list whose first text is very long is like that text.
+    get(longest).await.assert_status(503);
     let id = json!({ "page": long["id"] });
     let busy = tool("get_page", id.clone()).await;
     assert_eq!(busy["isError"], true);
@@ -450,6 +457,7 @@ async fn large_answers_lock_nobody_out(pool: PgPool) {
 
     others.clear();
     read(&long).await.assert_status(200);
+    get(longest).await.assert_status(200);
     for (path, field, entries) in lists {
         let (found, pages) = list(path, field).await;
         assert_eq!((found.len(), pages), (entries, 1), "{path}");

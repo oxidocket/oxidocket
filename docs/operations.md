@@ -331,9 +331,10 @@ it gets `408`. The limits are per pod and cannot be configured.
 
 Long answers are limited as well. A list ends early at 512 KiB of texts, with a `next_cursor` for the
 rest. The long answers that a pod builds or sends at once take at most 48 MiB, and 12 MiB for one
-person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in shorter pages,
-and a single text over 64 KiB gets `503` with `Retry-After`. A slow client
-gets its whole answer, but one that takes nothing of it for a minute is disconnected.
+person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
+shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
+begins with a very long one. A slow client gets its whole answer, but one that takes nothing of
+it for a minute is disconnected.
 
 Someone who is not signed on can send at most 64 KiB (`413` otherwise). The one exception is a
 SAML response from your identity provider, which can have 256 KiB. Ordinary ones are far
