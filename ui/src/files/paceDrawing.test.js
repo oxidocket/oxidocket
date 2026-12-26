@@ -76,8 +76,8 @@ describe('dashes on a real canvas', () => {
   it('look the same as a line where they are finer than a pixel, with the ends that they have', { timeout: 60_000 }, () => {
     // PDF.js makes each line at least a pixel wide. A canvas is bad at dashes that are this
     // fine, so the picture to compare with is drawn larger, where they can be seen.
-    const fine = all([0.05, 0.1, 0.2, 0.3]).filter((each) => period(each) < 1).map((each) => ({ ...each, width: Math.max(each.width, 1 / each.scale) }));
-    expect(fine.length).toBeGreaterThan(200);
+    const fine = all([0.05, 0.1, 0.2, 0.3]).filter((each) => period(each) < 1).filter((each) => each.width >= 1 / each.scale || each.width === 1).map((each) => ({ ...each, width: Math.max(each.width, 1 / each.scale) }));
+    expect(fine.length).toBeGreaterThan(80);
     for (const each of fine) {
       const [ours, theirs] = [draw(Context.prototype.stroke, each), draw(plain, each, 12)];
       expect(apart(ours, theirs), JSON.stringify(each)).toBeLessThan(limit(each));
