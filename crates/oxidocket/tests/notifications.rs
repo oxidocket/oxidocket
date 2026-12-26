@@ -713,7 +713,6 @@ async fn a_page_tells_people_it_newly_mentions(pool: PgPool) {
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_page_cannot_be_used_to_flood_someone(pool: PgPool) {
-    use oxidocket::notifications::{MAX_PEOPLE, MAX_UNREAD};
     let app = TestApp::new(pool);
     let t = team(&app, "MEN").await;
     let p = write_page(&app, &t.member, "MEN", "@men_viewer").await;
@@ -746,36 +745,152 @@ async fn a_page_cannot_be_used_to_flood_someone(pool: PgPool) {
     again().await;
     assert_eq!(unread(&app, &t.viewer).await, 1);
 
-    // Page after page.
-    for _ in 0..MAX_UNREAD + 5 {
-        write_page(&app, &t.member, "MEN", "@men_viewer").await;
-    }
+    // Quiet for one author is not quiet for another.
+    edit_page(&app, &t.admin, &p, "-").await;
+    edit_page(&app, &t.admin, &p, "@men_viewer").await;
     drain(&app).await;
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD);
-    // By this author: another one is heard.
-    write_page(&app, &t.admin, "MEN", "@men_viewer").await;
-    drain(&app).await;
-    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+    assert_eq!(unread(&app, &t.viewer).await, 2);
+}
 
-    // Everybody at once.
+/// `n` pages by `by`, each mentioning the viewer; their ids.
+async fn mention_in_pages(app: &TestApp, by: &TestUser, project: &str, n: i64) -> Vec<Value> {
+    let mut pages = Vec::new();
+    for _ in 0..n {
+        let page = write_page(app, by, project, "@men_viewer").await;
+        pages.push(page["id"].clone());
+        drain(app).await;
+    }
+    pages
+}
+
+fn page_path(id: &Value) -> String {
+    format!("/pages/{}", id.as_str().expect("id"))
+}
+
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn beyond_the_limit_mentions_are_one_entry_and_none_is_lost(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    let pages = mention_in_pages(&app, &t.member, "MEN", MAX_UNREAD + 4).await;
+    let (single, folded) = pages.split_at(usize::try_from(MAX_UNREAD).expect("limit"));
+    let first = async || inbox(&app, &t.viewer).await[0].clone();
+    let ids = |pages: &Value| -> Vec<Value> {
+        let pages = pages.as_array().expect("pages").iter();
+        pages.map(|p| p["id"].clone()).collect()
+    };
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 1);
+    let entry = first().await;
+    assert_eq!(entry["page"]["id"], folded[3]);
+    let others = [&folded[2], &folded[1], &folded[0]].map(Clone::clone);
+    assert_eq!(ids(&entry["more_pages"]), others);
+    assert_eq!(entry["more_pages_count"], 3);
+    assert_eq!(inbox(&app, &t.viewer).await[1]["more_pages_count"], 0);
+
+    // Another author has entries of their own.
+    mention_in_pages(&app, &t.admin, "MEN", 1).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    assert_eq!(first().await["more_pages_count"], 0);
+
+    // The page that stands for the others goes: the next one does.
+    let gone = page_path(&folded[3]);
+    call(&app, &t.admin, Method::DELETE, &gone, Value::Null).await;
+    let entry = inbox(&app, &t.viewer).await[1].clone();
+    assert_eq!(entry["page"]["id"], folded[2]);
+    assert_eq!(ids(&entry["more_pages"]), others[1..]);
+    let forever = format!("{gone}?permanent=true");
+    call(&app, &t.admin, Method::DELETE, &forever, Value::Null).await;
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+
+    // Read together, but not what came after the reader looked.
+    let late = mention_in_pages(&app, &t.member, "MEN", 1).await;
+    let read = json!({ "ids": [entry["id"]] });
+    call(&app, &t.viewer, Method::POST, "/notifications/read", read).await;
+    let entry = first().await;
+    assert_eq!(
+        (&entry["page"]["id"], &entry["more_pages_count"]),
+        (&late[0], &json!(0))
+    );
+    assert_eq!(unread(&app, &t.viewer).await, MAX_UNREAD + 2);
+    let read: Vec<Value> = inbox(&app, &t.viewer)
+        .await
+        .into_iter()
+        .filter(|n| !n["read_at"].is_null())
+        .collect();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["more_pages_count"], 2);
+    let all = json!({ "all": true });
+    call(&app, &t.viewer, Method::POST, "/notifications/read", all).await;
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+    let listed = inbox(&app, &t.viewer).await.len();
+    assert_eq!(listed, single.len() + 3);
+}
+
+/// What someone cannot see does not count against what they can.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn hidden_mentions_do_not_use_up_the_limit(pool: PgPool) {
+    use axum::http::Method;
+    use oxidocket::notifications::MAX_UNREAD;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
+    work_support::create_project(&app, &t.member, "OLD").await;
+    add_member(&app, "OLD", &t.member, &t.viewer, "viewer").await;
+    let trashed = mention_in_pages(&app, &t.member, "MEN", MAX_UNREAD).await;
+    for id in &trashed {
+        call(&app, &t.member, Method::DELETE, &page_path(id), Value::Null).await;
+    }
+    mention_in_pages(&app, &t.member, "OLD", MAX_UNREAD).await;
+    let leave = format!("/projects/OLD/members/{}", t.viewer.id);
+    call(&app, &t.member, Method::DELETE, &leave, Value::Null).await;
+    assert_eq!(unread(&app, &t.viewer).await, 0);
+    let seen = mention_in_pages(&app, &t.member, "MEN", 2).await;
+    let got = inbox(&app, &t.viewer).await;
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0]["page"]["id"], seen[1]);
+    assert_eq!(got[0]["more_pages_count"], 0);
+}
+
+/// People who cannot be told take nobody's place, and everyone else is told,
+/// in as many jobs as it takes.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_page_may_mention_any_number_of_people(pool: PgPool) {
+    use oxidocket::notifications::MAX_PEOPLE;
+    let app = TestApp::new(pool);
+    let t = team(&app, "MEN").await;
     let mut names = String::new();
-    for n in 0..MAX_PEOPLE + 5 {
+    let mut readers = Vec::new();
+    // Older accounts first: strangers, some gone, and then the readers.
+    for n in 0..2 * MAX_PEOPLE + 7 {
         let name = format!("crowd{n}");
         let user = app.user(&name).await;
-        add_member(&app, "MEN", &t.admin, &user, "viewer").await;
+        if n >= MAX_PEOPLE + 2 {
+            readers.push(user.id);
+        }
         names.extend(["@", name.as_str(), " "]);
     }
-    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
-        .fetch_one(app.db())
-        .await
-        .expect("count");
+    sqlx::query(
+        "INSERT INTO project_members (project_id, user_id, role)
+         SELECT $1, unnest($2::uuid[]), 'viewer'",
+    )
+    .bind(t.id().parse::<uuid::Uuid>().expect("id"))
+    .bind(&readers)
+    .execute(app.db())
+    .await
+    .expect("members");
+    assert!(readers.len() > MAX_PEOPLE);
     write_page(&app, &t.member, "MEN", &names).await;
+    let told = async || -> Vec<uuid::Uuid> {
+        sqlx::query_scalar("SELECT user_id FROM notifications ORDER BY user_id")
+            .fetch_all(app.db())
+            .await
+            .expect("told")
+    };
+    assert!(jobs::run_once(&app.state, "test").await.expect("a job"));
+    assert_eq!(told().await.len(), MAX_PEOPLE);
     drain(&app).await;
-    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
-        .fetch_one(app.db())
-        .await
-        .expect("count");
-    assert_eq!(usize::try_from(after - before).expect("more"), MAX_PEOPLE);
+    readers.sort();
+    assert_eq!(told().await, readers);
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -898,9 +1013,9 @@ async fn the_job_waits_for_a_page_before_it_touches_an_entry(pool: PgPool) {
 }
 
 /// Administrators read jobs, also about pages that they cannot open: which one
-/// it is, and who is mentioned in it, is not theirs to know.
+/// it is, that it is one, and who mentions whom is not theirs to know.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
-async fn a_job_does_not_say_which_page_mentions_whom(pool: PgPool) {
+async fn a_job_does_not_say_who_mentions_whom(pool: PgPool) {
     let app = TestApp::new(pool);
     let t = team(&app, "MEN").await;
     let root = app.admin("root1").await;
@@ -912,20 +1027,41 @@ async fn a_job_does_not_say_which_page_mentions_whom(pool: PgPool) {
         .await;
     let space = res.json["id"].as_str().expect("id").to_owned();
     let p = write_page(&app, &t.admin, &space, "@men_viewer").await;
-    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM jobs WHERE payload ? 'page_id'")
-        .fetch_one(app.db())
-        .await
-        .expect("the job");
-    for path in [
-        "/api/v1/admin/jobs".to_owned(),
-        format!("/api/v1/admin/jobs/{id}"),
-        format!("/api/v1/jobs/{id}"),
-    ] {
-        let res = app.get(&path).token(&root).send().await;
-        res.assert_status(200);
-        assert!(res.text().contains(&id.to_string()), "{path}");
-        for secret in [p["id"].as_str().expect("id"), &t.viewer.id.to_string()] {
-            assert!(!res.text().contains(secret), "{path}: {}", res.text());
+    let ticket = json!({ "summary": "t", "description": "@men_viewer" });
+    create_issue(&app, &t.admin, "MEN", ticket).await;
+    let secrets = [
+        p["id"].as_str().expect("id").to_owned(),
+        t.viewer.id.to_string(),
+        t.admin.id.to_string(),
+        "men_admin".to_owned(),
+    ];
+    for state in ["queued", "succeeded"] {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM jobs ORDER BY created_at")
+            .fetch_all(app.db())
+            .await
+            .expect("the jobs");
+        assert_eq!(ids.len(), 2);
+        let mut shown = Vec::new();
+        for id in ids {
+            for path in ["admin/jobs", "jobs"] {
+                let path = format!("/api/v1/{path}/{id}");
+                let mut res = app.get(&path).token(&root).send().await;
+                res.assert_status(200);
+                for secret in &secrets {
+                    assert!(!res.text().contains(secret), "{path}: {}", res.text());
+                }
+                assert_eq!(res.json["status"], state);
+                let job = res.json.as_object_mut().expect("a job");
+                job.retain(|k, _| !k.ends_with("_at") && k != "id" && k != "hint");
+                shown.push((path.contains("admin"), res.json));
+            }
         }
+        // A page and a ticket look the same.
+        assert_eq!(shown[..2], shown[2..]);
+        let list = app.get("/api/v1/admin/jobs").token(&root).send().await;
+        for secret in &secrets {
+            assert!(!list.text().contains(secret), "{}", list.text());
+        }
+        drain(&app).await;
     }
 }

@@ -59,13 +59,12 @@ pub struct Job {
 impl Job {
     /// Make the job ready for whoever may read it: open the personal values
     /// sealed inside its result (an import names the accounts it created), and
-    /// leave out which page a notification is about and whom it mentions, as
+    /// leave out what a notification was about and how many got it, as
     /// administrators read jobs about pages that they cannot open.
     pub fn reveal(&mut self, key: &crate::crypto::SecretKey) {
-        if self.kind == crate::notifications::JOB
-            && self.payload.get("page_id").is_some_and(|id| !id.is_null())
-        {
+        if self.kind == crate::notifications::JOB {
             self.payload = serde_json::json!({});
+            self.result = None;
         }
         if self.kind == crate::portability::IMPORT_JOB
             && let Some(result) = self.result.as_mut()
