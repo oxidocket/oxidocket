@@ -501,7 +501,8 @@ place. On read, each reference is replaced by its address.
   and its draft stay until the server has answered, an answer that comes late
   touches only its own text, and Cancel asks (`askDiscard`). Test it for a slow
   and a refused save, leaving, another item in the same editor, lost access, a
-  deleted item and signing out (`issues/detail/leaving.svelte.test.js`).
+  deleted item and signing out (`issues/detail/leaving.svelte.test.js`), with
+  `focusoutOnRemoval`: a browser takes the focus from an editor while it closes.
 - State shared between screens is made with `makeShared` (`lib/shared.svelte.js`):
   a `$derived` never wakes for state that was made inside it.
 - Boards live in `ui/src/boards/` (screens) and `ui/src/lib/board/`
