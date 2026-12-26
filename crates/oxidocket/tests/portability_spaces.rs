@@ -463,8 +463,32 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
             r["email"] = json!("mallory2@example.com");
         }
     });
-    let p = plan(&b, &mallory, RESTORE, bob_changed).await;
+    let p = plan(&b, &mallory, RESTORE, bob_changed.clone()).await;
     assert_eq!(codes(&p["errors"]), ["space_damaged"]);
+    // A token without spaces is told that something is wrong, and not that it is about one.
+    let failed = "UPDATE portability_archives SET failure = $1";
+    let failure = json!({ "at": "2026-01-02T03:04:05Z", "job_id": null, "permanent": true,
+        "message": "history.ndjson: zqx", "file": "zqx", "line": 7, "record": "zqx" });
+    sqlx::query(failed)
+        .bind(failure)
+        .execute(b.db())
+        .await
+        .unwrap();
+    let plain = b.key_with(&mallory, &["read", "admin"], &[]).await;
+    let seen = plan(&b, &plain, RESTORE, bob_changed).await;
+    assert_eq!(codes(&seen["errors"]), ["not_shown"]);
+    assert_eq!(seen["ready"], false);
+    let told = seen["errors"].to_string();
+    assert!(!told.contains("space"), "{told}");
+    let path = format!("/imports/{}", p["id"].as_str().unwrap());
+    let seen = done(&b, &plain, Method::GET, &path, Value::Null).await.json;
+    let failure = &seen["last_failure"];
+    assert!(failure["message"].is_string(), "{seen}");
+    assert!(!seen.to_string().contains("zqx"), "{seen}");
+    let seen = done(&b, &mallory, Method::GET, &path, Value::Null)
+        .await
+        .json;
+    assert_eq!(seen["last_failure"]["record"], "zqx");
     // Blocks moved, repeated or left out.
     let edits: [fn(&mut Vec<Value>); 4] = [
         |rows| rows.swap(0, 1),

@@ -206,7 +206,7 @@ async fn counts(db: &PgPool) -> ApiResult<Counts> {
 )]
 async fn overview(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
 ) -> ApiResult<Json<SystemOverview>> {
     let db = &state.db;
     let (server_version, size_bytes): (String, i64) = sqlx::query_as(
@@ -238,7 +238,7 @@ async fn overview(
         },
         migrations: migrations(db).await?,
         counts: counts(db).await?,
-        jobs: stats(&state).await?,
+        jobs: stats(&state, &admin).await?,
         subsystems: Subsystems {
             redis_configured: config.redis_url.is_some(),
             metrics_enabled: config.metrics_listen.is_some(),
@@ -309,7 +309,7 @@ pub struct HealthReport {
 )]
 async fn health_checks(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     headers: HeaderMap,
 ) -> ApiResult<Json<HealthReport>> {
     let db = &state.db;
@@ -317,7 +317,7 @@ async fn health_checks(
         sqlx::query_scalar("SELECT count(*) FROM users WHERE is_admin AND is_active")
             .fetch_one(db)
             .await?;
-    let job_stats = stats(&state).await?;
+    let job_stats = stats(&state, &admin).await?;
     let unhandled_kinds = job_stats
         .by_kind
         .iter()

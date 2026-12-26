@@ -233,6 +233,110 @@ async fn the_export_of_a_space_needs_the_grant(pool: PgPool) {
     assert_eq!((log(&admin.plain).await, log(&admin.full).await), (0, 5));
 }
 
+/// Jobs about a space leave no trace in what a token without them reads of others: not in
+/// the numbers, not in what a job waits for, and not in what went wrong.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn jobs_about_spaces_leave_no_trace(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let root = app.admin("root").await;
+    let admin = ways(&app, &root).await;
+    let numbers = async |by: &TestUser| {
+        let mut all = json_of(&app, by, "/admin/jobs/stats").await;
+        let system = json_of(&app, by, "/admin/system").await;
+        assert_eq!(system["jobs"]["total"], all["total"]);
+        assert_eq!(system["jobs"]["by_kind"], all["by_kind"]);
+        let mut checks = json_of(&app, by, "/admin/system/health-checks").await;
+        checks["checked_at"] = Value::Null;
+        let waited = all["oldest_queued_age_seconds"].as_f64().unwrap();
+        all["oldest_queued_age_seconds"] = (waited > 60.0).into();
+        json!([all, checks])
+    };
+    let job = async |kind: &str, status: &str, payload: Value, error: Option<&str>| {
+        let id = uuid::Uuid::now_v7();
+        let sql = "INSERT INTO jobs (id, kind, status, payload, last_error, created_by, attempts,
+                                     run_at, locked_until, finished_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, 5, now() - interval '1 hour',
+                           CASE $3 WHEN 'running' THEN now() - interval '1 minute' END,
+                           CASE $3 WHEN 'failed' THEN now() END)";
+        let insert = sqlx::query(sql).bind(id).bind(kind).bind(status);
+        let insert = insert.bind(payload).bind(error).bind(root.id);
+        insert.execute(app.db()).await.unwrap();
+        id
+    };
+    let (export, import) = ("portability.export", "portability.import");
+    let before = (numbers(&admin.plain).await, numbers(&admin.full).await);
+    let of_space = json!({ "scope": "space", "space_id": uuid::Uuid::now_v7() });
+    job(export, "queued", of_space.clone(), None).await;
+    let running = job(export, "running", of_space.clone(), None).await;
+    let failed = job(export, "failed", of_space, Some("zqx")).await;
+    assert_eq!(numbers(&admin.plain).await, before.0);
+    for by in [&admin.full, &admin.person] {
+        let seen = numbers(by).await;
+        assert_ne!(seen, before.1);
+        let numbers = [&seen[0]["total"], &seen[0]["failed_last_24h"]];
+        assert_eq!(numbers, [3, 1]);
+        assert_eq!(seen[0]["expired_leases"], 1);
+        assert_eq!(seen[0]["oldest_queued_age_seconds"], true);
+    }
+
+    // It waits for the export of a space, and then for one of the instance too.
+    let whole = json!({ "scope": "instance" });
+    let waits = job(export, "queued", whole.clone(), None).await;
+    let path = format!("/jobs/{waits}");
+    let waiting = async |by: &TestUser| json_of(&app, by, &path).await["waiting_for"].clone();
+    assert_eq!(waiting(&admin.plain).await, Value::Null);
+    let all = waiting(&admin.full).await;
+    assert!(all.as_str().unwrap().contains(&running.to_string()));
+    let other = job(export, "running", whole.clone(), None).await;
+    let named = format!("{export} {other} (0% done)");
+    assert_eq!(waiting(&admin.plain).await, named);
+
+    // Why a job failed is not shown if it could be about a space, whatever it was.
+    let shown = async |by: &TestUser, id: uuid::Uuid| {
+        let one = json_of(&app, by, &format!("/jobs/{id}")).await;
+        let console = json_of(&app, by, &format!("/admin/jobs/{id}")).await;
+        assert_eq!(one["last_error"], console["last_error"]);
+        let list = json_of(&app, by, "/admin/jobs?status=failed").await;
+        let items = list["items"].as_array().unwrap();
+        let listed = items.iter().find(|j| j["id"] == id.to_string()).unwrap();
+        assert_eq!(listed, &console);
+        console.to_string()
+    };
+    let project = json!({ "scope": "project", "project_ids": [] });
+    for (kind, payload, hidden) in [
+        (export, &whole, true),
+        (import, &json!({ "import_id": uuid::Uuid::now_v7() }), true),
+        (export, &project, false),
+        ("test.other", &json!({}), false),
+    ] {
+        let mut told = Vec::new();
+        for error in ["zqx: disk full", "zqx: the personal space of ada"] {
+            let id = job(kind, "failed", payload.clone(), Some(error)).await;
+            assert!(shown(&admin.full, id).await.contains(error));
+            assert!(shown(&admin.person, id).await.contains(error));
+            let seen = shown(&admin.plain, id).await;
+            assert_eq!(!seen.contains("zqx"), hidden, "{kind}: {seen}");
+            told.push(seen.replace(&id.to_string(), "").len());
+            if hidden {
+                let retry = format!("/admin/jobs/{id}/retry");
+                done(&app, &admin.person, Method::POST, &retry, Value::Null).await;
+            }
+        }
+        assert!(!hidden || told[0] == told[1], "{kind}: {told:?}");
+    }
+
+    // Nor does the log tell more. (Of the export of a space there is no entry for them.)
+    for (id, action) in [(failed, "retry"), (failed, "cancel")] {
+        let path = format!("/admin/jobs/{id}/{action}");
+        done(&app, &admin.person, Method::POST, &path, Value::Null).await;
+    }
+    for (by, entries) in [(&admin.plain, 4), (&admin.full, 6)] {
+        let log = json_of(&app, by, "/admin/audit?action=job.").await;
+        assert_eq!(log["items"].as_array().unwrap().len(), entries, "{log}");
+        assert_eq!(log.to_string().contains("zqx"), entries == 6, "{log}");
+    }
+}
+
 /// A backup is imported with its spaces, whoever does it, but only those who may
 /// know of them read whose they are.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

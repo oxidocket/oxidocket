@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     auth::Viewer,
     crypto::SecretKey,
-    portability::{EXPORT_JOB, IMPORT_JOB, format::ScopeKind},
+    portability::{EXPORT_JOB, IMPORT_JOB, format::ScopeKind, plan::ERROR_NOT_SHOWN},
     spaces::admin::knows_spaces,
     state::AppState,
 };
@@ -75,12 +75,25 @@ pub struct Job {
     pub waiting_for: Option<String>,
 }
 
-impl Job {
-    /// Whether it exports one personal space, which not everyone may know of.
-    fn of_a_space(&self) -> bool {
-        self.payload.get("scope").and_then(Value::as_str) == Some(ScopeKind::Space.as_str())
-    }
+/// Whether a job with this payload exports one personal space, which not everyone may
+/// know of. [`NO_SPACE`] is the same in SQL.
+pub fn of_a_space(payload: &Value) -> bool {
+    payload.get("scope").and_then(Value::as_str) == Some(ScopeKind::Space.as_str())
+}
 
+/// SQL for the jobs that everyone may know of. Whatever lists or counts jobs for an
+/// administrator leaves out the others, unless [`knows_spaces`].
+pub const NO_SPACE: &str = "payload ->> 'scope' IS DISTINCT FROM 'space'";
+
+/// Whether an error of such a job could tell that there is a personal space: those of an
+/// instance have them in the archive.
+pub fn error_tells_of_spaces(kind: &str, payload: &Value) -> bool {
+    kind == IMPORT_JOB
+        || kind == EXPORT_JOB
+            && payload.get("scope").and_then(Value::as_str) != Some(ScopeKind::Project.as_str())
+}
+
+impl Job {
     /// The job as `viewer` (`None`: the master key) may read it, if they may know of
     /// it at all: a token that does not include personal spaces is not told of an
     /// export of one. Which space it is, only the person who asked for it is told:
@@ -91,7 +104,7 @@ impl Job {
     /// got it, as administrators read jobs about pages that they cannot open.
     pub fn for_viewer(mut self, key: &SecretKey, viewer: Option<Viewer>) -> Option<Self> {
         let spaces = knows_spaces(viewer);
-        if self.of_a_space() {
+        if of_a_space(&self.payload) {
             if !spaces {
                 return None;
             }
@@ -119,6 +132,10 @@ impl Job {
             && let Some(result) = self.result.as_mut()
         {
             crate::portability::plan::without_spaces(result);
+        }
+        // (Whatever it was, or this would tell.)
+        if !spaces && error_tells_of_spaces(&self.kind, &self.payload) {
+            self.last_error = self.last_error.map(|_| ERROR_NOT_SHOWN.to_owned());
         }
         Some(self)
     }
@@ -374,12 +391,14 @@ pub async fn get<'e>(db: impl PgExecutor<'e>, id: Uuid) -> sqlx::Result<Option<J
 
 /// For a queued job of a limited lane, say what it waits for. With `detail`
 /// (administrators) the running jobs are named with their progress; others
-/// only learn how many there are, e.g. `2 other export/import jobs`.
+/// only learn how many there are, e.g. `2 other export/import jobs`. Those that `viewer`
+/// may not know of are left out: then it waits for a free worker, like any other.
 pub async fn explain_wait(
     db: &PgPool,
     registry: &JobRegistry,
     job: &mut Job,
     detail: bool,
+    viewer: Viewer,
 ) -> sqlx::Result<()> {
     if job.status != "queued" {
         return Ok(());
@@ -387,11 +406,13 @@ pub async fn explain_wait(
     let Some(kinds) = registry.lane_of(&job.kind) else {
         return Ok(());
     };
-    let running: Vec<(Uuid, String, f32)> = sqlx::query_as(
-        "SELECT id, kind, progress FROM jobs WHERE status = 'running' AND kind = ANY($1)
-          ORDER BY created_at",
-    )
+    let running: Vec<(Uuid, String, f32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, kind, progress FROM jobs
+          WHERE status = 'running' AND kind = ANY($1) AND ($2 OR {NO_SPACE})
+          ORDER BY created_at"
+    )))
     .bind(kinds)
+    .bind(knows_spaces(Some(viewer)))
     .fetch_all(db)
     .await?;
     if running.is_empty() {

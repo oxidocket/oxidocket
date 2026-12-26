@@ -257,9 +257,12 @@ pub struct Plan {
     pub fingerprint: String,
 }
 
-/// Said instead of what is about a personal space.
-pub const NOT_TOLD: &str =
-    "about a personal space, which this token does not include: sign on to see it";
+/// Said to a token that does not include personal spaces, whatever went wrong: the reason
+/// could tell that there is one.
+pub const ERROR_NOT_SHOWN: &str =
+    "it failed, and this token is not shown why: sign on, or use one that includes personal spaces";
+/// The same, of what keeps an archive from being imported.
+const NOT_SHOWN: &str = "there is an error that this token is not shown: sign on to see it";
 
 /// Whether a finding with this code is about a personal space.
 fn is_about_spaces(code: &str) -> bool {
@@ -301,13 +304,12 @@ impl Plan {
         let all = self.errors.len();
         self.errors.retain(|e| !is_about_spaces(&e.code));
         if self.errors.len() < all {
-            let said = format!("an error {NOT_TOLD}");
-            self.errors.push(Finding::new("personal_spaces", said));
+            self.errors
+                .push(Finding::new("not_shown", NOT_SHOWN.to_owned()));
         }
-        if let Some(failure) = &mut self.last_failure
-            && failure.message.contains("personal space")
-        {
-            failure.message = format!("it was {NOT_TOLD}");
+        if let Some(failure) = &mut self.last_failure {
+            failure.message = ERROR_NOT_SHOWN.to_owned();
+            (failure.file, failure.line, failure.record) = (None, None, None);
         }
         self
     }

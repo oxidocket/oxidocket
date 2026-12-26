@@ -189,7 +189,18 @@ says it in the file: as the first line of NDJSON, or as a column in CSV. Someone
 token with `spaces.include` and the master admin API key get everything, and `true`. What they
 exported is not shown to other tokens, because a filter can name a space.
 
-The list of jobs leaves out exports of a space for such a token. It can still export and
+Exports of a space are left out of the list of jobs for such a token, and of every number about jobs
+(`/admin/jobs/stats`, `/admin/system` and its health checks): how many there are, how long the oldest
+waits, how many failed. A job of its own that waits only for such an export says nothing about what it
+waits for, like one that waits for a free worker. So if a queue does not move and the numbers do not
+say why, sign on, or look at the metrics, which count all jobs and have no names.
+
+Why an import, or an export of the whole instance, failed is not shown to such a token at all, whatever
+the reason was, because it could be about a space. If an archive cannot be imported because of a
+space in it, the plan says only that there is an error that the token is not shown. Whoever has
+the archive can guess what that means.
+
+It can still export and
 import an instance, with the spaces in the archive, but the plan and the result do not say
 whether there are any: they have `"personal_spaces_included": false` instead. It cannot
 import the archive of one space (403). In the job of someone else's export, nobody is told

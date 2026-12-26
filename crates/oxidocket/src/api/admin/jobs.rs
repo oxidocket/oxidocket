@@ -20,7 +20,7 @@ use crate::{
     api::pagination::{Page, PageParams},
     audit,
     auth::{AdminUser, AuthUser},
-    coord::jobs::{self, JOB_COLUMNS, Job},
+    coord::jobs::{self, JOB_COLUMNS, Job, NO_SPACE},
     error::{ApiError, ApiResult, Problem},
     state::AppState,
     users::{self, UserRef},
@@ -28,10 +28,8 @@ use crate::{
 
 pub const STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 const MAX_KIND: usize = 100;
-/// Filter shared by the job list and its count. `$3`: whether personal spaces are
-/// included, as in [`Job::for_viewer`].
-const FILTER: &str = "($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR kind = $2)
-           AND ($3 OR payload ->> 'scope' IS DISTINCT FROM 'space')";
+/// Filter shared by the job list and its count.
+const FILTER: &str = "($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR kind = $2)";
 
 #[derive(Debug, sqlx::FromRow)]
 struct Row {
@@ -316,7 +314,7 @@ async fn list_jobs(
     let (status, kind) = filter.validated()?;
     let after: Option<(DateTime<Utc>, Uuid)> = page.after()?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(row_sql(&format!(
-        "WHERE {FILTER}
+        "WHERE {FILTER} AND ($3 OR {NO_SPACE})
            AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
          ORDER BY created_at DESC, id DESC LIMIT $6"
     ))))
@@ -329,7 +327,7 @@ async fn list_jobs(
     .fetch_all(&state.db)
     .await?;
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM jobs WHERE {FILTER}"
+        "SELECT count(*) FROM jobs WHERE {FILTER} AND ($3 OR {NO_SPACE})"
     )))
     .bind(&status)
     .bind(&kind)
@@ -373,6 +371,23 @@ async fn status_of(state: &AppState, id: Uuid) -> ApiResult<String> {
         .ok_or_else(|| ApiError::not_found("job"))
 }
 
+/// An entry about a job in the audit log. That it is of a personal space is said there,
+/// so who may not know of the job is not shown the entry either.
+fn entry(
+    admin: &AdminUser,
+    action: &'static str,
+    id: Uuid,
+    kind: &str,
+    payload: &Value,
+    mut data: Value,
+) -> audit::Entry<'static> {
+    data["kind"] = kind.into();
+    if jobs::of_a_space(payload) {
+        data["scope"] = payload["scope"].clone();
+    }
+    admin.actor().entry(action, "job", &id, data)
+}
+
 /// Re-queue a failed or cancelled job with a fresh set of attempts.
 #[utoipa::path(
     post, path = "/admin/jobs/{id}/retry", tag = "admin", operation_id = "retryJob",
@@ -395,19 +410,19 @@ async fn retry_job(
     // Attempts restart at 0 (`finish` retries only while attempts < max), also
     // those that an email provider did not answer.
     // The old error is cleared from the job and kept in the audit log.
-    let previous: Option<(String, String, Option<String>, i32)> = sqlx::query_as(
+    let previous: Option<(String, String, Value, Option<String>, i32)> = sqlx::query_as(
         "UPDATE jobs j SET status = 'queued', attempts = 0, progress = 0, run_at = now(),
                 payload = CASE jsonb_typeof(j.payload) WHEN 'object' THEN j.payload - $2 ELSE j.payload END,
                 finished_at = NULL, locked_by = NULL, locked_until = NULL, last_error = NULL
-           FROM (SELECT id, status, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
+           FROM (SELECT id, status, payload, last_error, attempts FROM jobs WHERE id = $1 FOR UPDATE) old
           WHERE j.id = old.id AND old.status IN ('failed', 'cancelled')
-      RETURNING old.status, j.kind, old.last_error, old.attempts",
+      RETURNING old.status, j.kind, old.payload, old.last_error, old.attempts",
     )
     .bind(id)
     .bind(crate::email::UNANSWERED)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((previous, kind, last_error, attempts)) = previous else {
+    let Some((previous, kind, payload, last_error, attempts)) = previous else {
         let status = status_of(&state, id).await?;
         return Err(ApiError::conflict(format!(
             "job is {status}; only failed or cancelled jobs can be retried"
@@ -417,21 +432,18 @@ async fn retry_job(
         .bind(jobs::CHANNEL)
         .execute(&mut *tx)
         .await?;
-    audit::record(
-        &mut *tx,
-        admin.actor().entry(
-            "job.retry",
-            "job",
-            &id,
-            json!({
-                "kind": kind,
-                "previous_status": previous,
-                "previous_attempts": attempts,
-                "previous_error": last_error,
-            }),
-        ),
-    )
-    .await?;
+    let error = json!({ "previous_error": last_error });
+    let mut data = json!({
+        "previous_status": previous,
+        "previous_attempts": attempts,
+    });
+    if jobs::error_tells_of_spaces(&kind, &payload) {
+        data[audit::IN_SPACES] = error;
+    } else {
+        data["previous_error"] = error["previous_error"].clone();
+    }
+    let entry = entry(&admin, "job.retry", id, &kind, &payload, data);
+    audit::record(&mut *tx, entry).await?;
     tx.commit().await?;
     Ok(Json(load(&state, &admin, id).await?))
 }
@@ -473,17 +485,13 @@ async fn cancel_job(
         };
         return Err(ApiError::conflict(why));
     }
-    let kind: String = sqlx::query_scalar("SELECT kind FROM jobs WHERE id = $1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    audit::record(
-        &mut *tx,
-        admin
-            .actor()
-            .entry("job.cancel", "job", &id, json!({ "kind": kind })),
-    )
-    .await?;
+    let (kind, payload): (String, Value) =
+        sqlx::query_as("SELECT kind, payload FROM jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let entry = entry(&admin, "job.cancel", id, &kind, &payload, json!({}));
+    audit::record(&mut *tx, entry).await?;
     tx.commit().await?;
     Ok(Json(load(&state, &admin, id).await?))
 }
@@ -518,10 +526,14 @@ fn zeroed() -> BTreeMap<String, i64> {
     STATUSES.iter().map(|s| ((*s).to_owned(), 0)).collect()
 }
 
-pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT kind, status, count(*) FROM jobs GROUP BY kind, status ORDER BY kind",
-    )
+/// The numbers for `admin`: without jobs that they may not know of.
+pub async fn stats(state: &AppState, admin: &AdminUser) -> ApiResult<JobStats> {
+    let spaces = admin.knows_spaces();
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT kind, status, count(*) FROM jobs WHERE $1 OR {NO_SPACE}
+          GROUP BY kind, status ORDER BY kind"
+    )))
+    .bind(spaces)
     .fetch_all(&state.db)
     .await?;
     let mut by_status = zeroed();
@@ -538,12 +550,13 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
         *k.by_status.entry(status).or_default() += n;
         k.total += n;
     }
-    let (_, _, oldest) = crate::metrics::queue_depth(&state.db).await?;
-    let (expired_leases, failed_last_24h): (i64, i64) = sqlx::query_as(
+    let (_, _, oldest) = crate::metrics::queue_depth(&state.db, spaces).await?;
+    let (expired_leases, failed_last_24h): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FILTER (WHERE status = 'running' AND locked_until < now()),
                 count(*) FILTER (WHERE status = 'failed' AND finished_at > now() - interval '24 hours')
-           FROM jobs WHERE status IN ('running', 'failed')",
-    )
+           FROM jobs WHERE status IN ('running', 'failed') AND ($1 OR {NO_SPACE})"
+    )))
+    .bind(spaces)
     .fetch_one(&state.db)
     .await?;
     Ok(JobStats {
@@ -565,8 +578,8 @@ pub async fn stats(state: &AppState) -> ApiResult<JobStats> {
     ),
     extensions(("x-oxidocket-admin" = json!(true))),
 )]
-async fn job_stats(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Json<JobStats>> {
-    Ok(Json(stats(&state).await?))
+async fn job_stats(State(state): State<AppState>, admin: AdminUser) -> ApiResult<Json<JobStats>> {
+    Ok(Json(stats(&state, &admin).await?))
 }
 
 pub fn router() -> OpenApiRouter<AppState> {

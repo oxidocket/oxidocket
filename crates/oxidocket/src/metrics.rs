@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 
+use crate::coord::jobs::NO_SPACE;
 use crate::state::AppState;
 
 const CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
@@ -232,7 +233,7 @@ impl Metrics {
             .set((size - idle).max(0));
         self.pool_max.set(i64::from(max_connections));
 
-        match tokio::time::timeout(crate::db::PROBE_TIMEOUT, queue_depth(db)).await {
+        match tokio::time::timeout(crate::db::PROBE_TIMEOUT, queue_depth(db, true)).await {
             Ok(Ok((queued, running, oldest))) => {
                 self.db_up.set(1);
                 self.jobs
@@ -261,14 +262,17 @@ impl Metrics {
     }
 }
 
-pub(crate) async fn queue_depth(db: &PgPool) -> sqlx::Result<(i64, i64, f64)> {
-    sqlx::query_as(
+/// Jobs that are queued and that run, and for how many seconds the oldest waits.
+/// `spaces`: with exports of personal spaces.
+pub(crate) async fn queue_depth(db: &PgPool, spaces: bool) -> sqlx::Result<(i64, i64, f64)> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FILTER (WHERE status = 'queued'),
                 count(*) FILTER (WHERE status = 'running'),
                 COALESCE(EXTRACT(EPOCH FROM now() - min(run_at)
                          FILTER (WHERE status = 'queued' AND run_at <= now())), 0)::float8
-         FROM jobs WHERE status IN ('queued', 'running')",
-    )
+         FROM jobs WHERE status IN ('queued', 'running') AND ($1 OR {NO_SPACE})"
+    )))
+    .bind(spaces)
     .fetch_one(db)
     .await
 }
