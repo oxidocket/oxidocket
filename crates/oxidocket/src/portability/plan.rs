@@ -1144,7 +1144,7 @@ async fn plan_settings(
     {
         note("signup_open", "the archived settings open sign-up: anyone who can reach this instance can create an account".into());
     }
-    if restored.unsafe_previews_enabled && !current.settings.unsafe_previews_enabled {
+    if restored.unsafe_previews() && !current.settings.unsafe_previews() {
         note("unsafe_previews_on", "the archived settings allow previews of spreadsheets and old Office files: a crafted file can run code in the converter, if there is one".into());
     }
     if let Some(h) = restored.session_ttl_hours

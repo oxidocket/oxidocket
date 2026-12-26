@@ -101,6 +101,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     max_token_lifetime_days: { before: null, after: 90 },
     default_project_visibility: { before: 'private', after: 'internal' },
     future_thing: { before: null, after: { a_b: 1 } },
+    office_previews_enabled: { before: false, after: true },
     unsafe_previews_enabled: { before: false, after: true },
   });
   expect(rows).toEqual([
@@ -110,6 +111,7 @@ it('shows the settings diff in words, nested settings one field at a time', () =
     { key: 'future_thing.a_b', label: 'Future thing › a b', before: 'none', after: '1', risky: false },
     { key: 'instance_name', label: 'Instance name', before: 'OxiDocket', after: 'Acme Tracker', risky: false },
     { key: 'max_token_lifetime_days', label: 'Maximum API token lifetime', before: 'No maximum', after: '90 days', risky: true },
+    { key: 'office_previews_enabled', label: 'Office previews', before: 'Off', after: 'On', risky: true },
     { key: 'session_ttl_hours', label: 'Session length', before: '24 hours', after: '2000 hours', risky: true },
     { key: 'signup.mode', label: 'Who can sign up', before: 'Open to anyone', after: 'Off', risky: true },
     { key: 'unsafe_previews_enabled', label: 'Previews of spreadsheets and old Office files', before: 'Off', after: 'On', risky: true },
