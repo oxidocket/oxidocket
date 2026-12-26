@@ -48,7 +48,7 @@ describe('with the real PDF.js', () => {
   const LINE = (n) => Array.from({ length: n }, (_, i) => `${i} 0 m 9 9 l S`).join('\n');
 
   it('counts the orders of each page for itself, also of two at a time', async () => {
-    const { doc, lacks, sent } = await open([LINE(1500), LINE(1500), LINE(2500)], { orders: 2000 });
+    const { doc, lacks, sent } = await open([LINE(1500), LINE(1500), LINE(9000)], { orders: 2000 });
     const [first, second] = await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getOperatorList()));
     expect([first, second].map((list) => list.fnArray.length > 1400)).toEqual([true, true]);
     expect(lacks()).toEqual([]);
@@ -85,6 +85,13 @@ describe('with the real PDF.js', () => {
     expect(shared.every((m) => m.data[2]?.width === 20)).toBe(true);
     // The first page of each two still has it for itself, and that one is too much here.
     expect(lacks()).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18]);
+  });
+
+  it('lets the page that brings a shared image pay for it', async () => {
+    const own = `BI /W 110 /H 100 /CS /RGB /BPC 8 ID ${'x'.repeat(33_000)} EI`;
+    const { doc, lacks } = await open(['/I Do', `/I Do ${own}`], { pixels: 11_200 }, [20, 20]);
+    for (const n of [1, 2]) await (await doc.getPage(n)).getOperatorList();
+    await expect.poll(lacks).toEqual([1]);
   });
 
   it('lets each image wait for its turn', async () => {
