@@ -68,7 +68,8 @@
   let editingDesc = $state(false);
   /** @type {HTMLElement} */ let root = $state();
   let descDraft = $state('');
-  let savingDesc = $state(false);
+  /** The issue whose description is on its way. */
+  let savingDesc = $state('');
   /** The issue `descDraft` is written for: its last words may come when another is shown. */
   let descFor = '';
   /** The version the description edit started from (for the stale-edit check). */
@@ -142,7 +143,9 @@
   // Edits made anywhere (list, other tabs via SSE) show here.
   $effect(() =>
     issueStore.subscribe((id, view) => {
-      if (id === untrack(() => issueId) && view) issue = view;
+      if (id !== untrack(() => issueId) || !view) return;
+      issue = view;
+      if (!issueStore.isPending(id)) untrack(arrivedDesc);
     }),
   );
 
@@ -399,8 +402,18 @@ function stopDesc() {
 
 async function cancelDesc() {
   const at = descFor;
-  if (descDraft !== descBaseText && !(await askDiscard())) return descEditor?.focus();
+  if (descDraft !== descBaseText && !(await askDiscard({ sent: savingDesc === at }))) return descEditor?.focus();
   if (descFor === at) stopDesc();
+}
+
+/** What is written here was saved, from an earlier visit: it is nothing unsaved any more. */
+function arrivedDesc() {
+  if (!editingDesc || savingDesc === descFor || descDraft === descBaseText || descDraft.trimEnd() !== (issue.description ?? '').trimEnd()) return;
+  descBase = issue.updated_at;
+  descBaseText = descDraft;
+  descRestored = false;
+  conflict = null;
+  keepDesc(descDraft);
 }
 
 /** Send a description. Changes to other fields meanwhile are nothing to resolve. */
@@ -410,6 +423,8 @@ async function sendDesc(at, text, base) {
     return await send(base.updatedAt);
   } catch (e) {
     const current = e?.status === 409 ? e.problem?.current : null;
+    // Saved already, from an earlier visit.
+    if (current && (current.description ?? '').trimEnd() === text.trimEnd()) return issueStore.put(current);
     if (!current || (current.description ?? '') !== base.text) throw e;
     return send(current.updated_at);
   }
@@ -418,7 +433,7 @@ async function sendDesc(at, text, base) {
 async function saveDesc(text) {
   const at = descFor;
   const here = () => !left && descFor === at && editingDesc;
-  savingDesc = true;
+  savingDesc = at;
   try {
     const now = await sendDesc(at, text, { updatedAt: descBase, text: descBaseText });
     if (!here()) {
@@ -450,7 +465,7 @@ async function saveDesc(text) {
       failToast(`${at} wasn't updated`, e, () => here() && saveDesc(text));
     }
   } finally {
-    savingDesc = false;
+    if (savingDesc === at) savingDesc = '';
   }
 }
 
@@ -532,7 +547,7 @@ function keepMine() {
         {gone.body}
         {#snippet actions()}
           {#if mode === 'panel'}<Button variant="primary" onclick={() => onclose?.()}>Close</Button>{/if}
-          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}{#if mode === 'page'}<Button icon="refresh" onclick={() => meta.recheck()}>Check again</Button>{/if}<Button href="/projects">See your projects</Button>{/if}
+          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<span class="again"><Button icon="refresh" onclick={() => meta.recheck()}>Check again</Button></span><Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
       {#if status !== 'error'}<KeptTexts {issueKey} why="It can’t be saved here any more." />{/if}
@@ -596,7 +611,7 @@ function keepMine() {
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={cancelDesc} />
+            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc === issue.key} onsave={saveDesc} oncancel={cancelDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
@@ -647,6 +662,12 @@ function keepMine() {
 </Dialog>
 
 <style>
+  /* Beside a screen that offers the same, it is there only where it covers that. */
+  @media (min-width: 901px) {
+    .is-panel .again {
+      display: none;
+    }
+  }
   .detail {
     container-type: inline-size;
     min-width: 0;

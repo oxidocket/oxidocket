@@ -10,6 +10,7 @@
   import PickButton from '../PickButton.svelte';
   import { tick } from 'svelte';
   import { api } from '../../lib/api.js';
+  import { withNew } from '../../lib/lists.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
   import { stripBidi } from '../../lib/text.js';
   import { issuePaths } from '../../lib/prefetch.js';
@@ -75,12 +76,12 @@
   }
 
   async function remove(link) {
-    const before = links;
+    const at = path;
     links = links.filter((l) => l.id !== link.id);
     try {
-      await api.delete(`${path}/${link.id}`);
+      await api.delete(`${at}/${link.id}`);
     } catch (e) {
-      links = before;
+      if (at === path) links = withNew(links, link);
       failToast(`Couldn't remove the link`, e);
     }
   }

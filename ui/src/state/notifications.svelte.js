@@ -6,6 +6,7 @@
 // watch) and hides notifications about projects you can no longer see.
 import { api } from '../lib/api.js';
 import { onForget, samePerson } from '../lib/forget.js';
+import { withMore } from '../lib/lists.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { failToast } from './issues.svelte.js';
@@ -72,7 +73,7 @@ export async function loadInbox({ more = false, unreadOnly = false } = {}) {
     if (more && notifications.next) q.set('cursor', notifications.next);
     const page = await api.get(`/notifications?${q}`);
     if (mine !== seq) return;
-    notifications.items = more ? [...notifications.items, ...page.items] : page.items;
+    notifications.items = more ? withMore(notifications.items, page.items) : page.items;
     notifications.next = page.next_cursor ?? null;
     notifications.loaded = true;
   } catch (e) {

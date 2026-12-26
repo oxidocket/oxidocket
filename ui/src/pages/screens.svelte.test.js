@@ -247,3 +247,19 @@ it('a change above what you read does not move it', async () => {
     vi.unstubAllGlobals();
   }
 });
+it('the history never shows the versions of the page before', async () => {
+  const [late, other] = [Promise.withResolvers(), page({ id: 'y', short_id: 'y2345678', version: 1, title: 'Other' })];
+  const version = (v, title) => ({ version: v, title, author: grace, created_at: '2026-01-01T00:00:00Z', body: '' });
+  answers['/pages/x/versions?'] = () => late.promise;
+  answers['/pages/x/versions/'] = () => version(3, 'Install');
+  answers['/pages/y/versions?'] = { items: [version(1, 'Other')], next_cursor: null };
+  answers['/pages/y/versions/'] = version(1, 'Other');
+  const open = opened();
+  start(PageHistory, { open, query: {} });
+  open.adopt(other);
+  await vi.waitFor(() => (flushSync(), expect(document.querySelectorAll('nav li')).toHaveLength(1)));
+  late.resolve({ items: [version(3, 'Install'), version(2, 'Install'), version(1, 'Install')], next_cursor: null });
+  await new Promise((r) => setTimeout(r, 10));
+  flushSync();
+  expect(document.querySelectorAll('nav li')).toHaveLength(1);
+});

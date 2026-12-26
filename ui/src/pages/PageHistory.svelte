@@ -11,6 +11,7 @@
   import Select from '../components/Select.svelte';
   import Skeleton from '../components/Skeleton.svelte';
   import { api } from '../lib/api.js';
+  import { withMore } from '../lib/lists.js';
   import { formatDateTime, relativeTime } from '../lib/format.js';
   import { stripBidi } from '../lib/text.js';
   import { failToast } from '../state/issues.svelte.js';
@@ -45,20 +46,25 @@
   const full = $derived(query.show === 'text' || compare < 1);
 
   async function load(cursor = null) {
+    const from = url;
     try {
-      const got = await api.get(`${url}?limit=${MANY}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      const got = await api.get(`${from}?limit=${MANY}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      // Another page is open by now.
+      if (from !== url) return;
       const items = got.items.map((v) => ({ ...v, title: stripBidi(v.title) }));
       const newest = of === url ? list[0]?.version : undefined;
       // New ones go on top of the older ones that are already here.
       const joins = !cursor && newest && items.some((v) => v.version === newest);
       of = url;
-      if (joins) list = [...items.filter((v) => v.version > newest), ...list];
+      const number = (v) => v.version;
+      if (joins) list = withMore(items.filter((v) => v.version > newest), list, number);
       else {
-        list = [...(cursor ? list : []), ...items];
+        list = withMore(cursor ? list : [], items, number);
         next = got.next_cursor;
       }
       status = 'ready';
     } catch (e) {
+      if (from !== url) return;
       if (cursor) failToast("Older versions didn't load", e);
       else [status, error] = ['error', e?.message ?? ''];
     }

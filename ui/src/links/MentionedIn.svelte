@@ -10,6 +10,7 @@
   import Lozenge from '../components/Lozenge.svelte';
   import { openIssue } from '../issues/jump.js';
   import { api } from '../lib/api.js';
+  import { withMore } from '../lib/lists.js';
   import { shouldIntercept } from '../lib/router.js';
   import { stripBidi } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
@@ -62,9 +63,8 @@
     busy = false;
     failed = !res;
     if (!res) return;
-    const had = new Set(rows.map((r) => r.id));
     const from = rows.length;
-    rows = [...rows, ...read(res).filter((r) => !had.has(r.id))];
+    rows = withMore(rows, read(res));
     next = res.next_cursor;
     await tick();
     list?.querySelectorAll('a')[from]?.focus();

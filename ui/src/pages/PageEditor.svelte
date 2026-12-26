@@ -23,6 +23,7 @@
   import { askDiscard, guardUnsaved } from '../state/leaveGuard.js';
   import { liveState } from '../state/live.svelte.js';
   import { navigate } from '../state/nav.svelte.js';
+  import { onItsWay, sendNew, takeAnswers } from '../state/outbox.svelte.js';
   import { registerCommands } from '../state/registry.svelte.js';
   import { saved, toast } from '../state/toasts.svelte.js';
   import { pageUi } from './actions.svelte.js';
@@ -45,7 +46,10 @@
   let title = $state(untrack(() => kept?.title ?? base.title));
   let body = $state(untrack(() => kept?.body ?? base.body));
   let restored = $state(!!kept);
-  let saving = $state(false);
+  let updating = $state(false);
+  /** A new page on its way: from here, or from an earlier visit. */
+  const outgoing = `page ${key}`;
+  const saving = $derived(updating || onItsWay(outgoing) !== null);
   let titleError = $state('');
   let showTheirs = $state(false);
   let atTop = $state(untrack(() => !parent && !after));
@@ -61,6 +65,10 @@
   const theirs = $derived(page && page.version > base.version ? page : null);
   const both = $derived(theirs && !discarded ? clashes(base, draft, theirs) : []);
   const by = $derived(theirs?.updated_by ? theirs.updated_by.display_name || theirs.updated_by.username : null);
+  // Saved from an earlier visit: nothing here is unsaved any more.
+  $effect(() => {
+    if (theirs && !updating && !changed(baseFrom(theirs), draft)) base = baseFrom(theirs);
+  });
   const place = $derived(atTop ? null : (parent ?? (after?.parent_id ? home.store.tree.byId.get(after.parent_id) : null)));
 
   const changed = (from, to) => Object.keys(changedFields(from, to)).length > 0;
@@ -181,7 +189,7 @@
       titleError = 'Give the page a title.';
       return void titleField?.focus();
     }
-    saving = true;
+    updating = true;
     const name = page?.title;
     try {
       await (page ? update(now) : create(now));
@@ -189,7 +197,7 @@
       if (e?.fieldErrors?.title) titleError = errorText({ fieldErrors: { title: e.fieldErrors.title } });
       else failToast(name ? `${name} wasn't saved` : "The page wasn't created", e, gone ? undefined : save);
     } finally {
-      saving = false;
+      updating = false;
     }
   }
 
@@ -218,29 +226,45 @@
   }
 
   async function create(now) {
-    const next = await api.post(`/projects/${encodeURIComponent(home.ref)}/pages`, {
-      title: now.title.trim(),
-      body: now.body,
-      parent_id: place?.id ?? null,
-      ...(after && !atTop ? { after_id: after.id } : {}),
-    });
-    if (place) home.store.toggle(place.id, true);
-    if (liveState.status !== 'live') home.store.load({ force: true });
-    const { store } = home;
+    const { ref, store } = home;
+    const under = place?.id ?? null;
+    const request = () =>
+      api.post(`/projects/${encodeURIComponent(ref)}/pages`, {
+        title: now.title.trim(),
+        body: now.body,
+        parent_id: under,
+        ...(after && !atTop ? { after_id: after.id } : {}),
+      });
+    // It belongs in the tree, whoever is looking.
+    const made = async () => {
+      const next = await request();
+      if (under) store.toggle(under, true);
+      if (liveState.status !== 'live') store.load({ force: true });
+      return next;
+    };
+    await sendNew(outgoing, now, made, (next) => done(next, now, createdToast(next, store)));
+  }
+  function createdToast(next, store) {
     const undo = async () => {
       await api.delete(`/pages/${next.id}`);
       if (liveState.status !== 'live') store.load({ force: true });
     };
-    if (!gone) {
+    return { verb: 'created', undo };
+  }
+  // The editor that shows the draft now takes the answer, whichever sent it.
+  $effect(() => {
+    if (untrack(() => page)) return;
+    return takeAnswers(outgoing, (next, sent) => {
+      settle();
       clearPageDraft(key);
       key = next.short_id;
       created = next;
-    }
-    done(next, now, { verb: 'created', undo });
-  }
+      done(next, sent, createdToast(next, home.store));
+    });
+  });
 
   async function cancel() {
-    if (changed(base, settle()) && !(await askDiscard(page ? undefined : 'Discard this page?'))) return void editor?.focus();
+    if (changed(base, settle()) && !(await askDiscard({ title: page ? undefined : 'Discard this page?', sent: saving }))) return void editor?.focus();
     discarded = true;
     clearPageDraft(key);
     leave(page ? page.path : place ? backTo(place) : pagesHref(home.base));
