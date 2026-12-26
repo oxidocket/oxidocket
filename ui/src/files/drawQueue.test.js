@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { expect, it } from 'vitest';
+import { createDrawQueue } from './drawQueue.js';
+
+/** Jobs that end when told to, and the order in which they began. */
+function setup() {
+  const enqueue = createDrawQueue();
+  const began = [];
+  const ends = {};
+  const add = (name, distance, signal = new AbortController().signal) =>
+    enqueue(distance, () => (began.push(name), new Promise((resolve, reject) => (ends[name] = { resolve, reject }))), signal);
+  return { began, ends, add };
+}
+const settle = () => new Promise((done) => setTimeout(done));
+
+it('draws one at a time, the nearest first, as it is when the turn comes', async () => {
+  const { began, ends, add } = setup();
+  let reader = 1;
+  const pages = [1, 5, 2].map((n) => add(n, () => Math.abs(n - reader)));
+  await settle();
+  expect(began).toEqual([1]);
+  reader = 5;
+  ends[1].resolve('one');
+  expect(await pages[0]).toBe('one');
+  await settle();
+  expect(began).toEqual([1, 5]);
+  ends[5].resolve();
+  await settle();
+  expect(began).toEqual([1, 5, 2]);
+});
+
+it('goes on after a page that failed', async () => {
+  const { began, ends, add } = setup();
+  const first = add('bad', () => 0);
+  add('good', () => 1);
+  await settle();
+  ends.bad.reject(new Error('damaged'));
+  await expect(first).rejects.toThrow('damaged');
+  await settle();
+  expect(began).toEqual(['bad', 'good']);
+});
+
+it('drops a page that left before its turn', async () => {
+  const { began, ends, add } = setup();
+  const leaving = new AbortController();
+  add('here', () => 0);
+  const gone = add('gone', () => 1, leaving.signal);
+  await settle();
+  leaving.abort();
+  await expect(gone).rejects.toMatchObject({ name: 'AbortError' });
+  await expect(add('late', () => 0, leaving.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  ends.here.resolve();
+  await settle();
+  expect(began).toEqual(['here']);
+});
