@@ -17,10 +17,25 @@ import { mapDenseDelimiters } from './denseText.js';
 import { parseAroundBlocks } from './layoutBlocks.js';
 import { extensionOf } from './fileNames.js';
 import { sortOrder } from './tableSort.js';
-import { linkMentions, protectEscapes } from './mentions.js';
+import { ESCAPED_AT, linkMentions } from './mentions.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escape = (s = '') => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
+
+/**
+ * The characters that character references (`&amp;`, `&#9;`) stand for, once
+ * and only once: `&amp;#9;` is the text `&#9;`. marked leaves them in
+ * addresses, titles and image names, where they must be read before anything
+ * is checked.
+ */
+function decode(s) {
+  const field = s.includes('&') && globalThis.document.createElement('textarea');
+  return s.replace(/&(?:#\d{1,7}|#[xX][\da-fA-F]{1,6}|[a-zA-Z][a-zA-Z\d]{1,40});/g, (ref) => {
+    field.innerHTML = ref;
+    // `&notit;` is no reference, though a browser reads the `&not` in it.
+    return field.value.endsWith(';') && ref !== '&semi;' && !ref.startsWith('&#') ? ref : field.value;
+  });
+}
 
 // Outside a page (tests of plain functions) no address is ours but a path.
 const here = () => globalThis.location ?? { href: 'https://localhost/', origin: 'https://localhost' };
@@ -80,18 +95,21 @@ const marked = new Marked({
     html: ({ text }) => escape(text),
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
-      const to = safeHref(href);
+      const to = safeHref(decode(href));
       if (to === null) return text;
-      const t = title ? ` title="${escape(title)}"` : '';
+      const t = title ? ` title="${escape(decode(title))}"` : '';
       return `<a href="${escape(to)}"${t}>${text}</a>`;
     },
-    image({ href, title, text }) {
-      const show = imagePolicy(href, text, allowRemoteImages);
-      if (!show) return escape(text);
+    image({ href, title, tokens }) {
+      const alt = decode(plain(tokens));
+      const show = imagePolicy(decode(href), alt, allowRemoteImages);
+      if (!show) return escape(alt);
       if (show.href) return `<a href="${escape(show.href)}">${escape(show.label)}</a>`;
-      const t = title ? ` title="${escape(title)}"` : '';
-      return `<img src="${escape(show.src)}" alt="${escape(text)}"${t}>`;
+      const t = title ? ` title="${escape(decode(title))}"` : '';
+      return `<img src="${escape(show.src)}" alt="${escape(alt)}"${t}>`;
     },
+    // `false`: as marked does it.
+    text: ({ type, text }) => markEscapes && type === 'escape' && text === '@' && ESCAPED_AT,
   },
   extensions: [{ name: 'layout', renderer: ({ block, links }) => renderBlock(block, links) }],
 });
@@ -237,6 +255,7 @@ export function renderSafely(source, render) {
 
 // Set for the duration of one (synchronous) render.
 let allowRemoteImages = false;
+let markEscapes = false;
 
 /**
  * Markdown to sanitised HTML. Never throws.
@@ -249,11 +268,12 @@ let allowRemoteImages = false;
 export function renderMarkdown(source, { remoteImages = false, mentions } = {}) {
   if (!source) return '';
   allowRemoteImages = remoteImages;
+  markEscapes = !!mentions;
   try {
-    const render = mentions ? (src) => withMentions(sanitizeMarkdown(protectEscapes(src)), mentions) : sanitizeMarkdown;
+    const render = mentions ? (src) => withMentions(sanitizeMarkdown(src), mentions) : sanitizeMarkdown;
     return renderSafely(defuseEmphasis(stripBidi(capNesting(String(source)))), render);
   } finally {
-    allowRemoteImages = false;
+    allowRemoteImages = markEscapes = false;
   }
 }
 

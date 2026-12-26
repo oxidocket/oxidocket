@@ -154,7 +154,9 @@ export function edit(rich, pick, clipboard, done, ready = () => {}) {
   const what = run[kind]();
   const { from, to } = view.state.selection;
   done.push(`${kind} ${JSON.stringify(what)} @${from}-${to}${view.state.selection.$anchorCell ? ' cells' : view.state.selection.node ? ' node' : ''}`);
-  const start = (size) => ready({ kind, what, size, state: view.state });
+  const boxes = kind === 'task' ? view.dom.querySelectorAll('input[type=checkbox]') : [];
+  const box = boxes.length ? boxes[pick(boxes.length)] : null;
+  const start = (size) => ready({ kind, what, size, state: view.state, box: box && view.posAtDOM(box, 0) });
   if (kind === 'copy') {
     if (view.state.selection.empty) select(view, pick);
     start();
@@ -173,9 +175,6 @@ export function edit(rich, pick, clipboard, done, ready = () => {}) {
   else if (kind === 'insert') rich.insertText(what);
   else if (kind === 'own') {
     if (clipboard.data) paste(view, clipboard.data);
-  } else {
-    const box = view.dom.querySelectorAll('input[type=checkbox]');
-    if (box.length) box[pick(box.length)].click();
-  }
+  } else box?.click();
 }
 export { random };

@@ -6,6 +6,10 @@ import { accepted } from './accepted.js';
 
 const MARKS = { STRONG: 'strong', EM: 'emphasis', DEL: 'strike_through', CODE: 'inlineCode' };
 const BLOCKS = { P: 'paragraph', UL: 'bullet_list', OL: 'ordered_list', LI: 'list_item', BLOCKQUOTE: 'blockquote', HR: 'hr', PRE: 'code_block', TABLE: 'table', FIGURE: 'layout_figure' };
+/** `left` of the class `md-align-left`. */
+const said = (dom, name) => [...dom.classList].find((c) => c.startsWith(`md-${name}-`))?.slice(name.length + 4);
+const placed = (dom) => ({ align: said(dom, 'align'), width: Number(said(dom, 'w')) });
+
 const HOLDERS = { 'md-columns': 'layout_columns', 'md-column': 'layout_column', 'md-table': 'layout_table', 'md-file': 'layout_file' };
 
 /** An address as the browser would open it. */
@@ -33,8 +37,8 @@ function blockOf(dom) {
   if (type === 'paragraph') return { type, content: inline(dom) };
   if (type === 'heading') return { type, attrs: { level: Number(dom.tagName[1]) }, content: inline(dom) };
   if (type === 'code_block') return { type, content: [{ type: 'text', text: dom.textContent.replace(/\n$/, '') }] };
-  if (type === 'layout_file') return { type, attrs: { ref: dom.querySelector('a').getAttribute('href').split('/').at(-2) } };
-  if (type === 'layout_figure') return { type, attrs: { src: dom.querySelector('img').getAttribute('src'), alt: dom.querySelector('img').alt }, content: inline(dom.querySelector('figcaption') ?? document.createElement('p')) };
+  if (type === 'layout_file') return { type, attrs: { ref: dom.querySelector('a').getAttribute('href').split('/').at(-2), label: dom.querySelector('.md-file-name').textContent, view: said(dom, 'view'), ...placed(dom) } };
+  if (type === 'layout_figure') return { type, attrs: { src: dom.querySelector('img').getAttribute('src'), alt: dom.querySelector('img').alt, ...placed(dom) }, content: inline(dom.querySelector('figcaption') ?? document.createElement('p')) };
   if (type === 'table') {
     const cell = (c) => ({ type: c.tagName === 'TH' ? 'table_header' : 'table_cell', attrs: { alignment: c.getAttribute('align') }, content: [{ type: 'paragraph', content: inline(c) }] });
     return { type, content: [...dom.rows].map((row, y) => ({ type: y ? 'table_row' : 'table_header_row', content: [...row.cells].map(cell) })) };
@@ -60,8 +64,9 @@ function blocksIn(dom) {
   return blocks;
 }
 
-// What a reader can see of each node.
-const SEEN = { heading: ['level'], ordered_list: ['order'], list_item: ['checked'], table_header: ['alignment'], table_cell: ['alignment'], layout_file: ['ref'], layout_figure: ['src', 'alt'], image: ['src', 'alt', 'title'], link: ['href', 'title'] };
+// What a reader can see of each node. Not the language of a code block: the
+// reading view does not say it, and what is saved of it is compared elsewhere.
+const SEEN = { heading: ['level'], ordered_list: ['order'], list_item: ['checked'], table_header: ['alignment'], table_cell: ['alignment'], layout_file: ['ref', 'label', 'view', 'align', 'width'], layout_figure: ['src', 'alt', 'align', 'width'], image: ['src', 'alt', 'title'], link: ['href', 'title'] };
 const ADDRESSES = new Set(['src', 'href']);
 function seen({ type, attrs, content, marks, ...rest }) {
   if (type === 'heading' && content?.length) content = trimmed(content);

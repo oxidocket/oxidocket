@@ -158,6 +158,7 @@ describe('hostile structure', () => {
     ['backticks', '`a'.repeat(50000)],
     ['angle brackets', '<a'.repeat(50000)],
     ['link openers', '[a]('.repeat(25000)],
+    ['character references in an address', `https://x.io/?${'&amp;a'.repeat(15000)}`],
   ])('renders %s within the frame budget', (_, md) => {
     renderMarkdown('warm up *the* parser');
     const started = performance.now();
@@ -247,6 +248,38 @@ describe('addresses that say one thing and go elsewhere', () => {
       if (to.origin !== location.origin) expect(a.getAttribute('href')).toMatch(/^https:\/\/[^/@\\\s]/);
       expect(to.username).toBe('');
     }
+  });
+
+  // Each character of a trick, spelled as a character reference: read once, before the check.
+  const REFS = { '\t': ['&Tab;', '&#9;', '&#x9;'], '\n': ['&NewLine;', '&#10;'], '\r': ['&#13;'], '/': ['&sol;', '&#47;', '&#x2F;'], '\\': ['&bsol;', '&#92;'], ':': ['&colon;', '&#58;'], '@': ['&commat;', '&#64;'], '\u0001': ['&#1;'], j: ['&#106;'] };
+  const coded = TRICKS.flatMap((url) => [0, 1, 2].map((n) => [...url].map((c) => REFS[c]?.[n % REFS[c].length] ?? c).join('')));
+  it.each([...new Set(coded)])('is not fooled by character references: %s', (url) => {
+    const spellings = [`![a](<${url}>) [b](<${url}>)`, `![a](${url}) [b](${url})`, `![a][r] [b][r]\n\n[r]: <${url}>`, `:::figure\n![a](${url})\n:::`];
+    for (const md of spellings) {
+      for (const render of [dom, remote]) {
+        const out = render(md);
+        expect([...out.querySelectorAll('img[src], a[href]')].map((el) => el.outerHTML)).toEqual([]);
+      }
+    }
+  });
+
+  it.each(['/&amp;#9;/evil.example', '/&amp;Tab;/evil.example', '&amp;#47;/evil.example', '&#38;#106;avascript:alert(1)'])('reads a character reference once: %s', (url) => {
+    for (const a of dom(`[a](${url})`).querySelectorAll('a[href]')) expect(place(a.getAttribute('href')).origin).toBe(location.origin);
+  });
+
+  it('goes where the text says', () => {
+    const to = 'https://x.io/?a=1&b=2';
+    for (const md of ['https://x.io/?a=1&amp;b=2', '<https://x.io/?a=1&amp;b=2>', '[t](https://x.io/?a=1&#38;b=2)', '[t][r]\n\n[r]: https://x.io/?a=1&amp;b=2', '![i](https://x.io/?a=1&amp;b=2)', 'https://x.io/?a=1&b=2']) {
+      const a = dom(md).querySelector('a');
+      expect(a.getAttribute('href')).toBe(to);
+      if (a.textContent.startsWith('http')) expect(a.textContent).toBe(to);
+    }
+    expect(remote('![q &amp; *r*](https://x.io/?a=1&amp;b=2 "s &quot;t&quot;")').querySelector('img').outerHTML).toContain('src="https://x.io/?a=1&amp;b=2" alt="q &amp; r" title="s &quot;t&quot;"');
+    expect(dom('[t](/a "x &lt;b&gt;")').querySelector('a').title).toBe('x <b>');
+  });
+
+  it.each(['https://x.io/?a=1&copy=2&lang=3', 'https://x.io/?a&notit;', 'https://x.io/?a&foo;b', 'https://x.io/?a&;b'])('leaves what is no character reference: %s', (url) => {
+    expect(dom(`[t](${url})`).querySelector('a').getAttribute('href')).toBe(url);
   });
 
   it('writes the address the browser will use', () => {
