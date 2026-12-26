@@ -14,7 +14,12 @@
 
   const missing = $derived(uploads.filter((u) => u.state !== 'done'));
   const busy = $derived(missing.filter((u) => u.isUnderWay));
-  const rows = $derived(uploads.filter((u) => u.state !== 'done' || u.about));
+  // What is below must not move under someone's pointer: a file that has
+  // arrived leaves the list with the last one, and not in the middle of a click.
+  let pressed = $state(false);
+  const release = () => setTimeout(() => (pressed = false));
+  /** @type {typeof uploads} */ let listed = [];
+  const rows = $derived.by(() => (listed = uploads.filter((u) => u.state !== 'done' || u.about || ((busy.length || pressed) && listed.includes(u)))));
   const isNew = $derived(uploads.some((u) => u.state === 'done'));
   const files = (n) => (n === 1 ? '1 file' : `${n} files`);
   const spoken = $derived(busy.length ? `Uploading ${files(busy.length)}` : missing.length ? `${files(missing.length)} not uploaded` : isNew ? 'All files are uploaded' : '');
@@ -22,7 +27,9 @@
   /** Trying the same file again would not help. */
   const HOPELESS = ['empty', 'payload_too_large', 'not_an_image'];
 
-  function aboutText({ file, about: { place, large } }) {
+  function aboutText({ file, about }) {
+    if (!about) return 'Uploaded.';
+    const { place, large } = about;
     const parts = [];
     if (large) parts.push(`${sizeText(file.size)}, kept as it is.`);
     if (place) parts.push('This photo says where it was taken, and everyone who can open it can read that.');
@@ -34,8 +41,10 @@
   {#if onshow}<button type="button" class="name" title="Show in the text" onclick={() => onshow(id)}>{name}</button>{:else}<span class="name">{name}</span>{/if}
 {/snippet}
 
+<svelte:window onpointerdown={() => (pressed = true)} onpointerup={release} onpointercancel={release} />
+
 <div class="visually-hidden" role="status">{spoken}</div>
-{#if rows.length || strangers.length || hold || isNew}
+{#if uploads.length || strangers.length || hold}
   <div class="uploads" role="group" aria-label="Files in this text">
     {#if rows.length || strangers.length}
       <ul role="list">
@@ -58,10 +67,10 @@
               {#if u.isUnderWay}
                 <span class="percent">{u.state === 'running' ? `${Math.floor(u.progress * 100)}%` : 'Waiting'}</span>
                 <Button size="sm" variant="ghost" aria-label="Cancel the upload of {u.name}" onclick={() => u.stop()}>Cancel</Button>
-              {:else if u.state === 'done'}
+              {:else if u.state === 'done' && u.about}
                 <Button size="sm" aria-label="{u.about.large ? 'Use a smaller copy' : 'Remove the place'} of {u.name}" onclick={() => u.useSmaller()}>{u.about.large ? 'Use a smaller copy' : 'Remove the place'}</Button>
                 <Button size="sm" variant="ghost" aria-label="Keep {u.name} as it is" onclick={() => u.keepAsIs()}>Keep</Button>
-              {:else}
+              {:else if u.state !== 'done'}
                 {#if u.kind === 'jpeg' && u.problem?.code === 'payload_too_large'}
                   <Button size="sm" onclick={() => u.useSmaller()}>Use a smaller copy</Button>
                 {:else if !HOPELESS.includes(u.problem?.code)}
@@ -99,7 +108,7 @@
           <Button size="sm" variant="ghost" onclick={onstay}>Keep editing</Button>
         </div>
       </div>
-    {:else if isNew}
+    {:else if uploads.length}
       <p class="note"><Icon name="lock" size={14} /> Only you can open new files until the text is saved.</p>
     {/if}
   </div>
