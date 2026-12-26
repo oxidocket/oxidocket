@@ -16,8 +16,10 @@ export const without = (list, ...gone) => {
   return list.filter((x) => !drop.has(x));
 };
 
-// Up to a `>`. What may hold blank lines also takes the rest of its last line.
-const RAW_HTML = /^(?:<[a-z/!?][^]*>\s*|<!--[^]*?-->.*|<\?[^]*?\?>.*|<(script|pre|style|textarea)\b[^]*?<\/\1>.*)$/i;
+// A whole tag, or HTML from one up to a `>`. What may hold blank lines also takes the rest of its last line.
+const ATTRIBUTE = `\\s+[a-z_:][\\w.:-]*(?:\\s*=\\s*(?:[^\\s"'=<>\`]+|'[^']*'|"[^"]*"))?`;
+const TAG = `<(?:[a-z][a-z0-9-]*(?:${ATTRIBUTE})*\\s*/?|/[a-z][a-z0-9-]*\\s*|![a-z][^>]*)>`;
+const RAW_HTML = new RegExp(`^(?:${TAG}(?:[^]*>)?\\s*|<!--[^]*?-->.*|<\\?[^]*?\\?>.*|<(script|pre|style|textarea)\\b[^]*?</\\1>.*)$`, 'i');
 
 /** Raw HTML: shown as the text it is, written back as it is. */
 export const rawHtml = $markSchema('raw_html', () => ({
@@ -133,9 +135,18 @@ const image = imageSchema.extendSchema((prev) => (ctx) => ({
 // (`isInline`) shows as one here too, and is what Shift+Enter writes.
 const hardbreak = hardbreakSchema.extendSchema((prev) => (ctx) => ({
   ...prev(ctx),
-  attrs: { isInline: { default: true, validate: 'boolean' } },
-  parseDOM: [{ tag: 'br', getAttrs: (dom) => ({ isInline: dom.dataset.hard === undefined }) }],
-  toDOM: (node) => ['br', node.attrs.isInline ? {} : { 'data-hard': '' }],
+  // `backslash`: how the author wrote a hard break, rather than with spaces.
+  attrs: { isInline: { default: true, validate: 'boolean' }, backslash: { default: false, validate: 'boolean' } },
+  parseDOM: [{ tag: 'br', getAttrs: ({ dataset: { hard } }) => ({ isInline: hard === undefined, backslash: hard === '\\' }) }],
+  toDOM: ({ attrs: { isInline, backslash } }) => ['br', isInline ? {} : { 'data-hard': backslash ? '\\' : '' }],
+  parseMarkdown: {
+    match: ({ type }) => type === 'break',
+    runner: (state, node, type) => void state.addNode(type, { isInline: !!node.data?.isInline, backslash: !!node.backslash }),
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'hardbreak',
+    runner: (state, { attrs: { isInline, backslash } }) => void (isInline ? state.addNode('text', undefined, '\n') : state.addNode('break', undefined, undefined, { backslash })),
+  },
 }));
 
 // ---- layout blocks -----------------------------------------------------

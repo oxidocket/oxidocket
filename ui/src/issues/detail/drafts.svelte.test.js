@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
 import { fakeLayout } from '../../editor/testing.js';
+import { answerConfirm } from '../../state/confirm.svelte.js';
 import { clearAllDrafts, loadBasedDraft, loadDraft, setDraftOwner } from '../../lib/drafts.js';
 import { session } from '../../state/session.svelte.js';
 import IssueDetail from './IssueDetail.svelte';
@@ -14,6 +15,7 @@ import IssueDetail from './IssueDetail.svelte';
 const keys = ['OXI-1', 'OXI-2'];
 const ada = { id: 'u1', username: 'ada', display_name: 'Ada', avatar_url: null };
 const comment = { kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' };
+const other = { ...comment, id: 'c2', body: 'Another' };
 const type = { id: 't1', name: 'Task', icon: 'check', color: '#888888', level: 0 };
 const status = { id: 's1', name: 'Open', category: 'todo', position: 0 };
 const issue = (key) => ({
@@ -23,7 +25,7 @@ const issue = (key) => ({
 /** The server, as far as an issue needs it. */
 function answer(path) {
   const key = /^\/issues\/([A-Z]+-\d+)/.exec(path)?.[1];
-  if (/\/activity/.test(path)) return { items: key === keys[0] ? [comment] : [], next_cursor: null };
+  if (/\/activity/.test(path)) return { items: key === keys[0] ? [comment, other] : [], next_cursor: null };
   if (/\/(links|watchers|members|issue-types)$/.test(path)) return [];
   if (/\/workflow$/.test(path)) return { statuses: [status], transitions: [], restricted: false, version: 1 };
   if (/\/issues\?/.test(path)) return { items: [], next_cursor: null };
@@ -31,9 +33,10 @@ function answer(path) {
   if (path === '/projects/OXI') return { id: 'p1', key: 'OXI', name: 'Oxi', my_role: 'member', is_archived: false };
   return [];
 }
+let refusal;
 vi.mock(import('../../lib/api.js'), async (original) => {
   const actual = await original();
-  return { ...actual, api: { ...actual.api, get: vi.fn(async (path) => structuredClone(answer(path))) } };
+  return { ...actual, api: { ...actual.api, get: vi.fn(async (path) => structuredClone(answer(path))), patch: vi.fn(() => refusal.promise) } };
 });
 
 beforeAll(() => {
@@ -131,8 +134,63 @@ it('keeps an edited comment, and forgets it when cancelled', async () => {
   app = mount(IssueDetail, { target: document.body, props });
   (await edit())(' more');
   button('Cancel').click();
-  flushSync();
+  answerConfirm(true);
   await new Promise((done) => setTimeout(done, 250));
   expect(document.querySelector('.editor[aria-label="Edit comment"]')).toBeNull();
   expect(loadDraft(keys[0], field)).toBeNull();
+});
+
+it.each([['ready', 'paste'], ['with a letter only the browser has yet', 'dom'], ['still loading', 'load']])('keeps the edit of one comment out of the next (editor %s)', async (_, how) => {
+  const edit = (id) => [...document.getElementById(`comment-${id}`).querySelectorAll('button')].find((b) => /^Edit/.test(b.getAttribute('aria-label') ?? '')).click();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${other.id}`)).not.toBeNull(), { timeout: 4000 });
+  edit(comment.id);
+  if (how === 'paste') (await writer('Edit comment'))(' LAST');
+  else if (how === 'dom') {
+    await writer('Edit comment');
+    // A browser changes the page first; the editor hears of it a moment later.
+    const text = editor('Edit comment').querySelector('.ProseMirror p').firstChild;
+    text.data += ' LAST';
+    getSelection().collapse(text, text.data.length);
+  } else {
+    flushSync();
+    editor('Edit comment').querySelector('[aria-busy]').dispatchEvent(new KeyboardEvent('keydown', { key: 'L', bubbles: true, cancelable: true }));
+  }
+  edit(other.id);
+  await writer('Edit comment');
+  expect(editor('Edit comment').querySelector('.ProseMirror').textContent).toBe('Another');
+  expect(loadDraft(keys[0], `comment-${comment.id}`)).toMatch(how === 'load' ? /L$/ : /LAST$/);
+  expect(loadDraft(keys[0], `comment-${other.id}`) ?? 'Another').toBe('Another');
+});
+
+const press = (id, name) => [...document.getElementById(`comment-${id}`).querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim().startsWith(name)).click();
+
+it('keeps both edits when a comment cannot be saved while the next one is edited', async () => {
+  refusal = Promise.withResolvers();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${other.id}`)).not.toBeNull(), { timeout: 4000 });
+  press(comment.id, 'Edit');
+  (await writer('Edit comment'))(' FIRST');
+  press(comment.id, 'Save');
+  flushSync();
+  press(other.id, 'Edit');
+  (await writer('Edit comment'))(' SECOND');
+  refusal.reject(new Error('offline'));
+  // It waits at its comment; nothing moves under the one who is writing.
+  await vi.waitFor(() => expect(document.getElementById(`comment-${comment.id}`).textContent).toContain('You have unsaved changes to this comment.'));
+  expect(document.querySelector(`#comment-${other.id} .ProseMirror`).textContent).toBe('Another SECOND');
+  await new Promise((done) => setTimeout(done, 250));
+  expect(loadDraft(keys[0], `comment-${comment.id}`)).toBe('Mine FIRST');
+  expect(loadDraft(keys[0], `comment-${other.id}`)).toBe('Another SECOND');
+});
+
+it('keeps an edit that could not be saved with its own issue', async () => {
+  refusal = Promise.withResolvers();
+  await vi.waitFor(() => expect(document.getElementById(`comment-${comment.id}`)).not.toBeNull(), { timeout: 4000 });
+  press(comment.id, 'Edit');
+  (await writer('Edit comment'))(' FIRST');
+  press(comment.id, 'Save');
+  props.issueKey = keys[1];
+  await vi.waitFor(() => expect(document.body.textContent).toContain(`Summary of ${keys[1]}`));
+  refusal.reject(new Error('offline'));
+  await vi.waitFor(() => expect(loadDraft(keys[0], `comment-${comment.id}`)).toBe('Mine FIRST'));
+  expect(document.getElementById(`comment-${comment.id}`)).toBeNull();
 });

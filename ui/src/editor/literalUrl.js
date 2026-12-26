@@ -10,8 +10,8 @@ const TRAIL = new Set([...'!"\'),.:;?_~*'].map((c) => c.charCodeAt(0)));
 const RIGHT_BRACKET = 93;
 
 const isWord = (code) => code !== null && code > 0 && /[\p{L}\p{N}]/u.test(String.fromCodePoint(code));
-/** Line ends and tabs are negative codes; `]` may end the text of a link. */
-const isEnd = (code) => code === null || code <= 32 || code === 60 /* < */ || code === RIGHT_BRACKET;
+/** Line ends and tabs are negative codes, some spaces are beyond ASCII; `]` may end the text of a link. */
+const isEnd = (code) => code === null || code <= 32 || code === 60 /* < */ || code === RIGHT_BRACKET || (code > 127 && /\s/.test(String.fromCodePoint(code)));
 
 /** Punctuation up to the end of the URL: not part of it. */
 const trail = {
@@ -68,7 +68,9 @@ export const literalUrl = { text: Object.fromEntries([...'hHwW'].map((c) => [c.c
 export const literalUrlFromMarkdown = {
   enter: {
     literalUrl(token) {
-      this.enter({ type: 'text', value: this.sliceSerialize(token) }, token);
+      const value = this.sliceSerialize(token);
+      // In a table cell, `\|` is how to write a `|`.
+      this.enter({ type: 'text', value: this.data.inTable ? value.replaceAll('\\|', '|') : value }, token);
     },
   },
   exit: {

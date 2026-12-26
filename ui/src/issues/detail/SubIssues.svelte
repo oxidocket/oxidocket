@@ -13,8 +13,8 @@
   import { openCreateIssue } from '../../state/issueUi.svelte.js';
   import { openIssue } from '../jump.js';
 
-  /** @type {{ issue: any, meta: any, rev?: number }} */
-  let { issue, meta, rev = 0 } = $props();
+  /** @type {{ issue: any, meta: any, level?: number, rev?: number }} `level`: of the heading */
+  let { issue, meta, level: heading = 3, rev = 0 } = $props();
 
   let children = $state.raw(null);
   const level = $derived(meta.types.find((t) => t.id === issue.type.id)?.level ?? 0);
@@ -51,7 +51,7 @@
 {:else if children.length || (childType && meta.canEdit)}
   <section class="subs" aria-labelledby="subs-h">
     <header>
-      <h3 id="subs-h">Sub-issues</h3>
+      <svelte:element this={`h${heading}`} id="subs-h" class="heading">Sub-issues</svelte:element>
       {#if children.length}
         <span class="count">{done} of {children.length} done</span>
         <span class="bar" role="progressbar" aria-label="Sub-issues done" aria-valuemin="0" aria-valuemax={children.length} aria-valuenow={done}>
@@ -91,7 +91,7 @@
     gap: var(--space-3);
     margin-bottom: var(--space-2);
   }
-  h3 {
+  .heading {
     font-size: var(--text-md);
   }
   .count {

@@ -74,7 +74,8 @@
 
   // An empty editor nobody has turned to yet stays a plain field.
   let startsPlain = $state(untrack(() => !value));
-  const unavailable = $derived({ failed: 'The rich editor could not be loaded. This is the Markdown text.', heavy: 'This text is too large for the rich editor. This is the Markdown text.' }[phase]);
+  let tried = $state(false);
+  const unavailable = $derived({ failed: 'The rich editor could not be loaded. This is the Markdown text.', heavy: `This text is ${tried ? 'still ' : ''}too large for the rich editor. This is the Markdown text.` }[phase]);
   const plain = $derived(mode === 'source' || !!unavailable || (phase !== 'ready' && startsPlain));
 
   const suggest = new MentionSuggest({
@@ -110,6 +111,13 @@
   }
   /** Bring `value` up to date with the rich surface. */
   export function flush() {
+    // Typed while the rich surface is still loading.
+    if (typedAhead && !rich) {
+      const typed = typedAhead;
+      typedAhead = '';
+      write(value.replace(/\n+$/, '') + typed);
+    }
+    rich?.settle();
     if (timer === null || !rich) return;
     clearTimeout(timer);
     timer = null;
@@ -143,7 +151,11 @@
   async function load() {
     const root = untrack(() => holder);
     if (!root || untrack(() => phase === 'loading' || phase === 'ready')) return;
-    if (isHeavy(value)) return standBack('heavy');
+    if (isHeavy(value)) {
+      tried = phase === 'heavy';
+      return standBack('heavy');
+    }
+    tried = false;
     phase = 'loading';
     try {
       const { mountRich } = await import('./rich.js');
@@ -201,8 +213,6 @@
 
   function unload() {
     flush();
-    // Typed while the rich surface was still loading.
-    if (typedAhead) write(value.trimEnd() + typedAhead);
     typedAhead = pendingAction = '';
     clearTimeout(timer);
     timer = null;
@@ -350,7 +360,7 @@
     {#if mode === RICH && !unavailable}
       <Toolbar bind:this={toolbar} {format} narrow={width < 520} controls="{uid}-text" onaction={act} onleave={() => rich?.focus('here')} />
     {:else}
-      <span class="hint">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''}`}</span>
+      <span class="hint" role="status">{unavailable ?? `Markdown${project ? ' · @ to mention' : ''}`}</span>
     {/if}
     <span class="mode">
       <IconButton

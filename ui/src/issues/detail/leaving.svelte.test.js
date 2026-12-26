@@ -6,6 +6,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelModals } from '../../components/__fixtures__/modal.js';
+import { paste } from '../../components/__fixtures__/paste.js';
 import { fakeLayout } from '../../editor/testing.js';
 
 const listeners = new Set();
@@ -16,10 +17,14 @@ const { api, ApiError } = await import('../../lib/api.js');
 const { loadBasedDraft, loadDraft, setDraftOwner } = await import('../../lib/drafts.js');
 const { answerConfirm, confirmState } = await import('../../state/confirm.svelte.js');
 const { instance } = await import('../../state/instance.svelte.js');
-const { navigate } = await import('../../state/nav.svelte.js');
 const { session } = await import('../../state/session.svelte.js');
 const { toasts } = await import('../../state/toasts.svelte.js');
 const { default: IssueDetail } = await import('./IssueDetail.svelte');
+const { default: Board } = await import('../../routes/Board.svelte');
+const { default: Project } = await import('../../routes/Project.svelte');
+const { nav, navigate } = await import('../../state/nav.svelte.js');
+const { projectMeta } = await import('../../state/projectMeta.svelte.js');
+const { projects } = await import('../../state/projects.svelte.js');
 
 const ada = { id: 'u1', username: 'ada', display_name: 'Ada', avatar_url: null };
 const status = { id: 's1', name: 'Open', category: 'todo', position: 0 };
@@ -28,6 +33,7 @@ let n = 0;
 let project;
 let issue;
 let gone;
+let comments;
 let app;
 const props = $state({ issueKey: '', mode: 'page', onclose: undefined });
 const notFound = () => new ApiError(404, { type: 'not_found', status: 404, detail: 'not found' });
@@ -50,10 +56,14 @@ beforeEach(() => {
   const make = (i) => ({ id: `${key}-${i}`, key: `${key}-${i}`, project_key: key, summary: `Summary ${i}`, description: 'Text', type, status, priority: 'medium', labels: [], assignee: null, reporter: ada, parent: null, due_date: null, estimate: null, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z' });
   const issues = [make(1), make(2)];
   issue = issues[0];
+  comments = [{ kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' }, { kind: 'comment', id: 'c2', at: '2026-01-01T00:01:00Z', actor: ada, body: 'Another' }];
   api.get.mockImplementation(async (path) => {
     const of = /^\/issues\/([A-Z0-9]+-\d+)/.exec(path)?.[1];
     if (of && gone) throw notFound();
-    if (/\/activity/.test(path)) return { items: of === issue.key ? [{ kind: 'comment', id: 'c1', at: '2026-01-01T00:00:00Z', actor: ada, body: 'Mine' }] : [], next_cursor: null };
+    if (of && project.tickets_enabled === false) throw new ApiError(404, { type: 'tickets_disabled', status: 404 });
+    if (path.startsWith('/boards/')) throw new Error('not needed here');
+    if (path === `/projects/${key}/boards`) return [{ id: 'b1', name: 'Team', kind: 'kanban', sprint_manager_role: 'member' }];
+    if (/\/activity/.test(path)) return { items: of === issue.key ? comments : [], next_cursor: null };
     if (/\/(links|watchers|members|issue-types|boards)$/.test(path)) return [];
     if (/\/workflow$/.test(path)) return { statuses: [status], transitions: [], restricted: false, version: 1 };
     if (/\/issues\?/.test(path)) return { items: [], next_cursor: null };
@@ -90,10 +100,7 @@ async function write(label, words) {
   await vi.waitFor(() => (flushSync(), expect(editor(label)).not.toBeNull()), { timeout: 4000 });
   if (!editor(label).querySelector('.ProseMirror')) editor(label).querySelector('textarea, [tabindex]')?.focus();
   const surface = await vi.waitFor(() => editor(label).querySelector('.rich:not([hidden]) .ProseMirror') ?? Promise.reject(new Error('not ready')), { timeout: 4000 });
-  surface.focus();
-  const data = new Event('paste', { bubbles: true, cancelable: true });
-  data.clipboardData = { getData: (t) => (t === 'text/plain' ? words : ''), files: [], types: ['text/plain'] };
-  surface.dispatchEvent(data);
+  paste(surface, words);
   return surface;
 }
 async function writeAll() {
@@ -110,6 +117,15 @@ async function bothSeen() {
   await shows('Summary 1');
 }
 const press = (label, name) => button(name, editor(label)).click();
+/** Open a comment for editing and add to it. */
+async function edit(words, id = 'c1') {
+  const pencil = () => button('Edit comment', document.getElementById(`comment-${id}`) ?? document.createElement('i'));
+  await vi.waitFor(() => (flushSync(), expect(pencil()).toBeTruthy()), { timeout: 4000 });
+  pencil().click();
+  flushSync();
+  return write('Edit comment', words);
+}
+const second = () => issue.key.replace(/1$/, '2');
 /** A server that answers when told to. */
 function slow(call) {
   const answer = Promise.withResolvers();
@@ -324,4 +340,294 @@ it('deleting it yourself takes along what you wrote, and says so', async () => {
   await leave();
   expect(loadDraft(issue.key, 'comment')).toBeNull();
   expect(loadBasedDraft(issue.key, 'description')).toBeNull();
+});
+
+describe('an edited comment', () => {
+  const field = 'comment-c1';
+  it('stays open, with its draft, until the server has it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    flushSync();
+    expect(api.patch.mock.lastCall).toEqual([`/issues/${issue.key}/comments/c1`, { body: 'Mine my correction' }]);
+    expect(editor('Edit comment')).not.toBeNull();
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+    // Once is enough.
+    press('Edit comment', 'Save');
+    expect(api.patch).toHaveBeenCalledTimes(1);
+    navigate('/projects');
+    expect(confirmState.request?.title).toBe('Leave without saving?');
+    answerConfirm(false);
+    answer.resolve({ id: 'c1' });
+    await vi.waitFor(() => (flushSync(), expect(editor('Edit comment')).toBeNull()));
+    expect(document.getElementById(field).textContent).toContain('Mine my correction');
+    expect(document.getElementById(field).textContent).toContain('edited');
+    expect(loadDraft(issue.key, field)).toBeNull();
+  });
+  it('that is refused stays as it is', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    answer.reject(new Error('offline'));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain("Your edit wasn't saved"));
+    flushSync();
+    expect(editor('Edit comment').textContent).toContain('my correction and more');
+    await leave();
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+  });
+  it('keeps what is written while it is saved', async () => {
+    const surface = await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    answer.resolve({ id: 'c1' });
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain('What you wrote since then is not saved yet.'));
+    flushSync();
+    // The same editor, and the caret in it: no letter is a shortcut.
+    expect(document.activeElement).toBe(surface);
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+    navigate('/projects');
+    expect(confirmState.request?.title).toBe('Leave without saving?');
+  });
+  it.each([['saved', true], ['refused', false]])('that is %s after you went to another issue changes nothing there', async (_, ok) => {
+    await bothSeen();
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    props.issueKey = second();
+    await shows('Summary 2');
+    await vi.waitFor(() => expect(text()).toContain('Nothing here yet.'));
+    if (ok) answer.resolve({ id: 'c1' });
+    else answer.reject(new Error('offline'));
+    await (ok ? vi.waitFor(() => expect(loadDraft(issue.key, field)).toBeNull()) : vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your edit on ${issue.key} wasn't saved`)));
+    expect(text()).not.toContain('Mine');
+    expect(editor('Edit comment')).toBeNull();
+    if (!ok) expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+  });
+  it('that is refused after you left is kept, and you hear of it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await leave();
+    answer.reject(new Error('offline'));
+    await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`Your edit on ${issue.key} wasn't saved`));
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+  });
+  it('that is saved after you left does not take newer words with it', async () => {
+    await edit(' my correction');
+    const answer = slow(api.patch);
+    press('Edit comment', 'Save');
+    await write('Edit comment', ' and more');
+    await leave();
+    answer.resolve({ id: 'c1' });
+    await new Promise((done) => setTimeout(done, 20));
+    expect(loadDraft(issue.key, field)).toBe('Mine my correction and more');
+  });
+  it('is offered again when you are back', async () => {
+    await edit(' my correction');
+    await leave();
+    app = mount(IssueDetail, { target: document.body, props });
+    await shows('You have unsaved changes to this comment.');
+    button('Continue editing').click();
+    await vi.waitFor(() => (flushSync(), expect(editor('Edit comment')?.textContent).toContain('my correction')));
+    expect(text()).not.toContain('You have unsaved changes');
+  });
+  it('that was only opened is nothing unsaved', async () => {
+    await edit('');
+    await leave();
+    expect(loadDraft(issue.key, field)).toBeNull();
+  });
+  it.each([['someone deletes it', () => emit('comment.deleted')], ['saving finds it deleted', () => (api.patch.mockRejectedValueOnce(notFound()), press('Edit comment', 'Save'))]])('is shown to its writer when %s', async (_, happens) => {
+    await edit(' my correction');
+    comments = comments.slice(1);
+    happens();
+    await shows('The comment was deleted. Your change to a comment is kept in this tab');
+    expect(text()).toContain('Mine my correction');
+    expect(editor('Edit comment')).toBeNull();
+    // The rest of the issue goes on.
+    expect(editor('Add a comment')).not.toBeNull();
+    navigate('/projects');
+    expect(confirmState.request).toBeNull();
+  });
+  it('is not taken for deleted when the comments do not load', async () => {
+    await edit(' my correction');
+    api.get.mockRejectedValue(new Error('offline'));
+    emit('comment.created');
+    await new Promise((done) => setTimeout(done, 20));
+    flushSync();
+    expect(editor('Edit comment').textContent).toContain('my correction');
+  });
+});
+
+describe('Cancel', () => {
+  const open = { Description: async () => (await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()), { timeout: 4000 }), button('Edit description').click(), write('Description', '')), 'Edit comment': () => edit('') };
+  it.each(['Description', 'Edit comment'])('asks before it throws changes away (%s)', async (label) => {
+    await open[label]();
+    press(label, 'Cancel');
+    flushSync();
+    expect(confirmState.request).toBeNull();
+    expect(editor(label)).toBeNull();
+
+    const surface = await open[label]();
+    // Down to the last word, which the editor still has to itself.
+    await write(label, ' my last words');
+    press(label, 'Cancel');
+    expect(confirmState.request).toMatchObject({ title: 'Discard your changes?', danger: true });
+    answerConfirm(false);
+    await vi.waitFor(() => expect(document.activeElement).toBe(surface));
+    expect(editor(label).textContent).toContain('my last words');
+    press(label, 'Cancel');
+    answerConfirm(true);
+    await vi.waitFor(() => (flushSync(), expect(editor(label)).toBeNull()));
+    await leave();
+    expect(loadDraft(issue.key, label === 'Description' ? 'description' : 'comment-c1')).toBeNull();
+  });
+});
+
+const ENDS = [
+  ['your access ends', () => ((gone = 'project'), emit('revoked')), 'You no longer have access to this project', 'It can’t be saved here any more.'],
+  ['tickets are switched off', () => ((project.tickets_enabled = false), emit('project.updated')), `Tickets are off in Oxi`, 'It can’t be saved while tickets are off.'],
+];
+const RETURNS = [
+  () => ((gone = false), dispatchEvent(new Event('focus'))),
+  () => ((project.tickets_enabled = true), emit('project.updated')),
+];
+describe.each(ENDS)('when %s', (_, happens, says, why) => {
+  const back = RETURNS[ENDS.findIndex((e) => e[1] === happens)];
+  it('the page of the issue shows what you wrote, and the issue again when that is over', async () => {
+    await writeAll();
+    happens();
+    await shows(`${why} Your description is kept in this tab`);
+    await shows('Your comment is kept in this tab');
+    expect(text()).toContain(says);
+    expect(document.querySelector('.editor')).toBeNull();
+    back();
+    await shows('You have unsaved changes to the description.');
+    expect(text()).toContain('Summary 1');
+    expect(text()).not.toContain(says);
+    await vi.waitFor(() => (flushSync(), expect(editor('Add a comment').textContent).toContain('my comment')));
+  });
+  it.each([['list', Project, ''], ['board', Board, '/boards/b1']])('the side panel of the %s stays, and shows what you wrote', async (_, Screen, path) => {
+    await leave();
+    const at = `/projects/${project.key}${path}`;
+    navigate(`${at}?issue=${issue.key}`, { force: true });
+    app = mount(Screen, { target: document.body, props: { params: { key: project.key, board: 'b1' } } });
+    const panel = () => document.querySelector('.side-panel');
+    await writeAll();
+    await edit(' my correction');
+    happens();
+    for (const what of ['Your description', 'Your comment', 'Your change to a comment']) await vi.waitFor(() => (flushSync(), expect(panel().textContent).toContain(`${what} is kept in this tab`)));
+    expect(panel().textContent).toContain(says);
+    expect(panel().textContent).toContain('my last words');
+    expect(panel().textContent).toContain('my comment');
+    expect(panel().textContent).toContain('Mine my correction');
+    // The screen beside it says the same, and stays until you close the issue.
+    expect(document.querySelector('h1').textContent).toBeTruthy();
+    expect(nav.path).toBe(at);
+    button('Close', panel()).click();
+    await vi.waitFor(() => (flushSync(), expect(panel()).toBeNull()));
+    expect(confirmState.request).toBeNull();
+    if (says.startsWith('Tickets') && !path) await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
+  });
+});
+it.each([['a project that is not there', () => (gone = 'project'), 'No project called'], ['a project without tickets', () => (project.tickets_enabled = false), '']])('opens no side panel for a link into %s', async (_, happens, says) => {
+  await leave();
+  issue.key = `N${issue.key}`;
+  project.key = `N${project.key}`;
+  happens();
+  api.get.mockImplementation(async (path) => {
+    if (gone) throw notFound();
+    if (path.startsWith('/issues/')) throw new ApiError(404, { type: 'tickets_disabled', status: 404 });
+    return path === `/projects/${project.key}` ? { ...project } : [];
+  });
+  navigate(`/projects/${project.key}?issue=${issue.key}`, { force: true });
+  app = mount(Project, { target: document.body, props: { params: { key: project.key } } });
+  if (says) await shows(says);
+  else await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
+  expect(document.querySelector('.side-panel')).toBeNull();
+});
+it('finds out by itself, or when asked, that your access is back', async () => {
+  await shows('Summary 1');
+  gone = 'project';
+  emit('revoked');
+  await shows('You no longer have access');
+  expect(projectMeta(project.key)).toMatchObject({ status: 'missing', project: null });
+  // Not yet: nothing flickers.
+  dispatchEvent(new Event('focus'));
+  expect(projectMeta(project.key).status).toBe('missing');
+  await new Promise((done) => setTimeout(done, 10));
+  api.list.mockResolvedValue([{ id: project.id, key: project.key, name: 'Oxi' }]);
+  gone = false;
+  button('Check again').click();
+  await shows('Summary 1');
+  await vi.waitFor(() => expect(projects.items.map((p) => p.key)).toContain(project.key));
+  api.list.mockResolvedValue([]);
+});
+it.each([['page', 'H1', 'H2'], ['panel', 'H2', 'H3']])('the headings go down one level at a time (%s)', async (mode, first, next) => {
+  props.mode = mode;
+  await shows('Activity');
+  expect(document.getElementById('issue-title').tagName).toBe(first);
+  expect(['tl-h', 'links-h'].map((id) => document.getElementById(id).tagName)).toEqual([next, next]);
+});
+it.each(['someone else changed it', 'the server is away'])('you hear of a description that was refused after you left (%s)', async (why) => {
+  await writeAll();
+  const answer = slow(api.patch);
+  press('Description', 'Save');
+  await leave();
+  answer.reject(why.startsWith('some') ? new ApiError(409, { type: 'stale', status: 409, current: { ...issue, description: 'Theirs', updated_at: '2026-01-05T00:00:00Z' } }) : new Error('offline'));
+  await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(why.startsWith('some') ? `${issue.key} wasn't saved: someone else changed it too. What you wrote is kept in this tab.` : `${issue.key} wasn't updated`));
+  expect(loadBasedDraft(issue.key, 'description').text).toContain('my last words');
+});
+describe('a description that others changed the issue of', () => {
+  const refuse = (current) => api.patch.mockRejectedValueOnce(new ApiError(409, { type: 'stale', status: 409, current: { ...issue, ...current, updated_at: '2026-01-05T00:00:00Z' } }));
+  it('is sent again when they changed something else', async () => {
+    await writeAll();
+    refuse({ summary: 'Theirs' });
+    api.patch.mockImplementationOnce(async (_, body) => ({ ...issue, ...body, updated_at: '2026-01-06T00:00:00Z' }));
+    press('Description', 'Save');
+    await vi.waitFor(() => (flushSync(), expect(editor('Description')).toBeNull()));
+    expect(api.patch.mock.calls.map((c) => c[1].expected_updated_at)).toEqual([issue.updated_at, '2026-01-05T00:00:00Z']);
+  });
+  it('is not when they changed the description', async () => {
+    await writeAll();
+    refuse({ description: 'Theirs' });
+    press('Description', 'Save');
+    await shows('Theirs');
+    expect(api.patch).toHaveBeenCalledTimes(1);
+    expect(editor('Description').textContent).toContain('my last words');
+  });
+});
+it('a description saved after you left does not take newer words with it', async () => {
+  await writeAll();
+  const answer = slow(api.patch);
+  press('Description', 'Save');
+  const sent = api.patch.mock.lastCall[1].description;
+  await write('Description', ' and more');
+  await leave();
+  answer.resolve({ ...issue, description: sent, updated_at: '2026-01-03T00:00:00Z' });
+  await new Promise((done) => setTimeout(done, 20));
+  expect(loadBasedDraft(issue.key, 'description').text).toContain('and more');
+});
+it('a summary given up with Escape is not saved', async () => {
+  await vi.waitFor(() => (flushSync(), expect(button('Edit summary: Summary 1')).toBeTruthy()), { timeout: 4000 });
+  button('Edit summary: Summary 1').click();
+  flushSync();
+  const field = document.querySelector('.summary-input');
+  field.value = 'Oops';
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  field.dispatchEvent(new FocusEvent('blur'));
+  flushSync();
+  expect(api.patch).not.toHaveBeenCalled();
+});
+it('a new viewer who was writing a comment does not press shortcuts', async () => {
+  await new Promise((done) => setTimeout(done, 1100));
+  await write('Add a comment', 'my comment');
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await shows('Your comment is kept in this tab');
+  const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
+  document.body.dispatchEvent(e);
+  expect(e.defaultPrevented).toBe(true);
 });
