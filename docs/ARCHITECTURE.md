@@ -393,7 +393,7 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
   space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
 - `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
-  about pages in a space: that is not for administrators.
+  about pages in a space, and nobody about its files: that is not for administrators.
 - What ends access to a space without an event on its topic must end open
   streams too (`api::events`: an administrator's hour, the instance setting).
 
@@ -638,6 +638,21 @@ place. On read, each reference is replaced by its address.
   length: test new code of this kind with `expectLinear` (`lib/testing.js`).
   A screen that keeps drafts takes them from `ondraft`, which has the last
   key also when the screen is left.
+- **Files in the editor** (`ui/src/uploads/`). A file gets an id of its own in
+  this tab at once, and the text inside the editor names it by that, in an
+  ordinary image or `::file` line. So moving, undo and typing need nothing
+  special. That text never leaves the editor: `RichEditor.publish` is the only
+  way out. It puts in the ids of the server and takes out files that are not
+  there yet, so `value`, `ondraft` and the clipboard never hold an id that only
+  this tab knows. A screen with its own save button calls `await editor.ready()`
+  first. It waits for the files, says so, and is false if the person goes on
+  writing. After a page moved to another project, `moveFiles` takes the new ids;
+  undo cannot bring the old ones back. Uploads belong to the person who is
+  signed on (`onForget`). Controls for a block are in `editor/BlockBar.svelte`,
+  their commands in `editor/blockCommands.js`.
+- **Photos** are uploaded as they are. If one says where it was taken, or is
+  large, the editor says so and offers a smaller copy without that data, made in
+  the browser. Nothing is changed unless the person asks.
 - **Addresses in Markdown** are judged by `lib/markdown.js` by where the
   browser would go, after its own cleanup of the address. Use that one check
   for links and images; do not match addresses with patterns.
@@ -661,7 +676,7 @@ place. On read, each reference is replaced by its address.
   must be the same for everyone. Where a point can mean two things (`1.234`),
   it divides thousands in amounts of money and is a decimal mark in all else.
   One value that can only be read one way (`1.234,0`, or `1.234.567`) settles
-  it for the whole column. Authors can correct in the table menu whether a
+  it for the whole column, and the table menu says when nothing does. Authors can correct in the table menu whether a
   column holds text, numbers or dates.
 - **Rendering cleans first and checks last.** Characters that turn text around
   (bidi controls) are removed before Markdown is read, and again from the words

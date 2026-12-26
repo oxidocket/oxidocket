@@ -36,7 +36,7 @@ use crate::{
     chunks::Chunker,
     error::{ApiError, ApiResult, Problem},
     state::AppState,
-    work::access,
+    work::access::{self, ProjectKind},
 };
 
 const TAG: &str = "attachments";
@@ -221,7 +221,7 @@ async fn attachment_usage(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<Json<AttachmentUsage>> {
-    let project = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let project = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let (files, bytes) = store::usage(&state.db, project.id).await?;
     let limits = settings::current(&state).await?;
     Ok(Json(AttachmentUsage {
@@ -249,7 +249,7 @@ async fn unused_attachments(
     Path(key): Path<String>,
     QueryParams(page): QueryParams<PageParams>,
 ) -> ApiResult<Json<Page<UnusedAttachment>>> {
-    let project = access::project(&state.db, &user, &key, ProjectRole::Viewer).await?;
+    let project = access::project_or_space(&state.db, &user, &key, ProjectRole::Viewer).await?;
     let everyone = project.role >= ProjectRole::Admin;
     let limit = page.limit();
     let rows = store::unused(
@@ -424,24 +424,27 @@ async fn delete_attachment(
             "a text refers to this file; remove it there first".into(),
         ));
     }
-    audit::record(
-        &mut *tx,
-        audit::Entry {
-            actor_id: Some(user.id),
-            action: "attachment.delete",
-            target_type: "attachment",
-            target_id: id.to_string(),
-            project_id: Some(project.id),
-            // Never the name: it can be personal, and the log is permanent.
-            data: json!({
-                "uploaded_by": file.uploaded_by,
-                "media_type": file.media_type,
-                "size_bytes": file.size_bytes,
-                "in_use": in_use,
-            }),
-        },
-    )
-    .await?;
+    // Not for administrators to read about, like the pages of a space.
+    if project.kind == ProjectKind::Team {
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor_id: Some(user.id),
+                action: "attachment.delete",
+                target_type: "attachment",
+                target_id: id.to_string(),
+                project_id: Some(project.id),
+                // Never the name: it can be personal, and the log is permanent.
+                data: json!({
+                    "uploaded_by": file.uploaded_by,
+                    "media_type": file.media_type,
+                    "size_bytes": file.size_bytes,
+                    "in_use": in_use,
+                }),
+            },
+        )
+        .await?;
+    }
     // Last, because it locks the project's space counter.
     store::remove(&mut tx, id).await?;
     tx.commit().await?;

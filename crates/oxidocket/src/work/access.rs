@@ -199,15 +199,15 @@ async fn find(
     Ok(p)
 }
 
-/// Same as [`project`] for writes that belong to neither area, such as file
-/// uploads: also rejects archived projects.
+/// Same as [`project_or_space`] for writes that belong to neither area, such as
+/// file uploads: also rejects archived projects.
 pub async fn active_project(
     db: &PgPool,
     user: &AuthUser,
     ident: &str,
     min: ProjectRole,
 ) -> ApiResult<ProjectAccess> {
-    let p = project(db, user, ident, min).await?;
+    let p = project_or_space(db, user, ident, min).await?;
     p.ensure_active()?;
     Ok(p)
 }

@@ -470,6 +470,66 @@ async fn a_space_is_shared_with_people(pool: PgPool) {
     assert_eq!(status(&w.vic, Method::GET, &one, Value::Null).await, 404);
 }
 
+/// The pages of a space have files like all others, for the people in it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_space_has_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let files = format!("/projects/{}/attachments", id(&w.space));
+    let up = async |who: &TestUser| {
+        app.post(&format!("/api/v1{files}?name=a"))
+            .token(who)
+            .body("", b"a file".to_vec())
+            .send()
+            .await
+    };
+    up(&w.out).await.assert_status(404);
+    up(&w.root).await.assert_status(404);
+    up(&w.vic).await.assert_status(403);
+    let file = up(&w.mem).await;
+    file.assert_status(201);
+    let content = file.json["content_url"].as_str().unwrap();
+    let reads = async |who: &TestUser| app.get(content).token(who).send().await.status.as_u16();
+    assert_eq!((reads(&w.mem).await, reads(&w.ada).await), (200, 404));
+    for (who, status) in [(&w.ada, 200), (&w.vic, 200), (&w.out, 404), (&w.root, 404)] {
+        for list in ["usage", "unused"] {
+            get(&app, who, &format!("{files}/{list}"))
+                .await
+                .assert_status(status);
+        }
+    }
+
+    let body = json!({ "title": "Files", "body": format!("![x]({content})") });
+    post(
+        &app,
+        &w.mem,
+        &format!("/projects/{}/pages", id(&w.space)),
+        body,
+    )
+    .await
+    .assert_status(201);
+    assert_eq!((reads(&w.ada).await, reads(&w.vic).await), (200, 200));
+    assert_eq!((reads(&w.out).await, reads(&w.root).await), (404, 404));
+
+    // Deleted by the owner. That is nothing for administrators to read about.
+    let file = format!("/attachments/{}", id(&file.json));
+    let res = send(&app, &w.ada, Method::DELETE, &file, Value::Null).await;
+    res.assert_status(204);
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'attachment%'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(logged, 0);
+
+    // While spaces are off, the owner can only read.
+    switch(&app, &w.root, false).await;
+    let res = up(&w.ada).await;
+    res.assert_status(409);
+    assert_eq!(res.json["type"], "personal_spaces_off");
+    up(&w.mem).await.assert_status(404);
+}
+
 /// A space is no project, not even for its owner.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_space_is_not_a_project(pool: PgPool) {
@@ -791,7 +851,8 @@ async fn the_log_of_a_project_does_not_name_the_space(pool: PgPool) {
     .await
     .unwrap();
     let doc = Some(id(&project.json).to_owned());
-    let pages = json!({ "pages": 1, "other_side": "a personal space" });
+    let pages =
+        json!({ "pages": 1, "files": 0, "files_copied": 0, "other_side": "a personal space" });
     let moved = |way: &str| (format!("page.{way}"), doc.clone(), pages.clone());
     assert_eq!(logged, [moved("move_out"), moved("move_in")]);
     let read = get(&app, &w.root, "/admin/audit").await.text();
