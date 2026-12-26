@@ -848,8 +848,10 @@ deletes nothing.
 - **Places in photos.** The editor takes the place where a photo was taken out of
   the file before it uploads it, unless the person keeps it. If the photo has
   Content Credentials (a signed record of its origin), they are removed with the
-  place. It does not check videos. The server changes nothing: a photo that a program sends to the API is
-  stored with all that is in it.
+  place. It finds the usual fields for a place and those of some camera makers,
+  not every note that a camera may keep. It does not check videos. The server
+  changes nothing: a photo that a program sends to the API is stored with all
+  that is in it.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.

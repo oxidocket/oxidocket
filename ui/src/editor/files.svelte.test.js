@@ -424,8 +424,8 @@ it('says that the place was removed, and can keep it', async () => {
   await vi.waitFor(() => expect(sent).toHaveLength(1));
   sent[0].done();
   await settled();
-  expect(list()).toContain('garden.jpg The place where it was taken was removed. Keep the place');
-  expect(document.querySelector('[role=status].visually-hidden').textContent).toContain('The place was removed from garden.jpg.');
+  expect(list()).toContain('garden.jpg The place details found in it were removed. Keep the place');
+  expect(document.querySelector('[role=status].visually-hidden').textContent).toContain('The place details found in garden.jpg were removed.');
   button('Keep the place in garden.jpg').click();
   await settled();
   expect(at.value).not.toContain('attachments');

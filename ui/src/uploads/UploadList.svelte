@@ -28,7 +28,7 @@
   const spoken = $derived(
     [
       busy.length ? `Uploading ${files(busy.length)}.` : asking.length ? `${files(asking.length)} not uploaded yet: there is a question about where ${asking.length === 1 ? 'it was' : 'they were'} taken.` : missing.length ? `${files(missing.length)} not uploaded.` : isNew ? 'All files are uploaded.' : '',
-      !busy.length && removed.length ? `The place was removed from ${inWords(removed.map((u) => u.name))}.` : '',
+      !busy.length && removed.length ? `The place details found in ${inWords(removed.map((u) => u.name))} were removed.` : '',
       !busy.length && unsigned.length ? `The Content Credentials of ${inWords(unsigned.map((u) => u.name))} were removed, too.` : '',
     ].join(' ').trim(),
   );
@@ -38,12 +38,13 @@
 
   /** What to say about the place where a photo or video was taken. */
   const PLACES = {
-    removed: 'The place where it was taken was removed.',
+    // Not more than that: cameras also write what nobody else can read.
+    removed: 'The place details found in it were removed.',
     kept: 'It may say where it was taken, and everyone who can open it can read that.',
     unchecked: 'Videos are not checked: it may say where it was taken.',
   };
   /** They are signed for the photo as it was. */
-  const UNSIGNED = 'The place where it was taken was removed, and its Content Credentials with it: they can name the place, and cannot be changed.';
+  const UNSIGNED = 'The place details found in it were removed, and its Content Credentials with them: they can name the place, and cannot be changed.';
   const saysPlace = (u) => u.place in PLACES;
   const said = (u) => [u.isLarge ? `${sizeText(u.file.size)}, kept as it is.` : '', u.place === 'removed' && u.unsigned ? UNSIGNED : (PLACES[u.place] ?? '')].filter(Boolean).join(' ') || 'Uploaded.';
 
@@ -80,7 +81,7 @@
               {@render title(u.id, u.name)}
               {#if u.isUnderWay}
                 <progress value={u.progress} max="1" aria-label="Upload of {u.name}"></progress>
-                {#if u.place === 'unchecked'}<p>{PLACES.unchecked}</p>{/if}
+                {#if u.isChecking}<p>Checking for a place…</p>{:else if u.place === 'unchecked'}<p>{PLACES.unchecked}</p>{/if}
               {:else if u.state === 'failed'}
                 <p>{u.problem.text}{#if u.problem.code === 'unused_quota_exceeded'}{' '}<a href="/settings/files" target="_blank">See your unused files</a>{/if}</p>
               {:else if u.state === 'canceled'}
@@ -138,6 +139,16 @@
         {/each}
       </ul>
     {/if}
+    {#if rows.some((u) => u.place === 'removed' || u.state === 'asking')}
+      <details>
+        <summary>What is checked in photos</summary>
+        <p>
+          GPS data, fields for a city, an address or a country, Content Credentials, and the place in notes of camera makers that are known to write one, such as
+          Panasonic, FLIR and GoPro.
+        </p>
+        <p>Not checked: other notes that cameras keep for themselves, a place that someone typed into a title or description, and what the picture shows.</p>
+      </details>
+    {/if}
     {#if uploads.length}
       <p class="note"><Icon name="lock" size={14} /> Only you can open new files until the text is saved.</p>
     {/if}
@@ -166,7 +177,9 @@
     outline-offset: -2px;
   }
   li + li,
-  ul + .note {
+  ul + .note,
+  details,
+  details + .note {
     border-top: 1px solid var(--border);
   }
   .icon {
@@ -233,6 +246,18 @@
   .percent {
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
+  }
+  details {
+    padding: var(--space-1-5) var(--space-3);
+    color: var(--text-muted);
+  }
+  summary {
+    width: fit-content;
+    cursor: pointer;
+  }
+  details p {
+    max-width: 70ch;
+    margin-top: var(--space-1);
   }
   .note {
     display: flex;

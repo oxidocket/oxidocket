@@ -44,6 +44,8 @@ export class Upload {
   attachment = $state.raw(null);
   /** The place where a photo was taken (photos.js); 'kept': the person wants it to stay. Null until someone looked. @type {import('./photos.js').Place | 'kept' | null} */
   place = $state(null);
+  /** Someone looks for the place in it, or for that in photos before it. */
+  isChecking = $state(false);
   /** Its Content Credentials went with the place. */
   unsigned = $state(false);
   /** A copy for the screen is worth offering. */
@@ -120,7 +122,12 @@ export class Upload {
 
   /** A photo loses the place where it was taken before anything is sent. */
   async #look(signal) {
-    const { file, place, unsigned = false } = await withoutItsPlace(this.file, signal);
+    signal.throwIfAborted();
+    this.#set('waiting', { isChecking: true });
+    const { file, place, unsigned = false } = await withoutItsPlace(this.file, signal).finally(() => {
+      // Canceled and started again: then the next check says it.
+      if (!signal.aborted) this.#set('waiting', { isChecking: false });
+    });
     const shrinks = await canShrink(file, this.kind);
     signal.throwIfAborted();
     if (place === 'removed') this.#clean = file;
@@ -147,7 +154,7 @@ export class Upload {
   stop() {
     this.#abort?.abort();
     this.#abort = null;
-    if (this.isUnderWay) this.#set('canceled', { progress: 0 });
+    if (this.isUnderWay) this.#set('canceled', { progress: 0, isChecking: false });
   }
 
   /** From now on the file as it was must not be saved: another is on its way. */

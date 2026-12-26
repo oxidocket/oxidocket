@@ -73,13 +73,33 @@ describe('the list of files', () => {
     flushSync();
     expect(document.activeElement).toBe(document.body);
   });
+  it('claims only what was looked for, and says what that is', () => {
+    const upload = show();
+    expect(row().textContent).toContain('The place details found in it were removed.');
+    const more = document.querySelector('.uploads details');
+    expect(more.querySelector('summary').textContent).toBe('What is checked in photos');
+    expect(more.textContent).toMatch(/GPS.*Not checked: other notes that cameras keep for themselves/s);
+    upload.place = 'kept';
+    flushSync();
+    expect(document.querySelector('.uploads details')).toBeNull();
+    Object.assign(upload, { state: 'asking', place: 'unsure' });
+    flushSync();
+    expect(document.querySelector('.uploads details')).not.toBeNull();
+  });
+  it('says what a photo waits for', () => {
+    const upload = show({ state: 'waiting', place: null, isChecking: true });
+    expect(row().textContent).toContain('Checking for a place…');
+    upload.isChecking = false;
+    flushSync();
+    expect(row().textContent).not.toContain('Checking');
+  });
   it('says that the Content Credentials went with the place', () => {
     const upload = show({ unsigned: true });
-    expect(row().textContent).toContain('and its Content Credentials with it');
+    expect(row().textContent).toContain('and its Content Credentials with them');
     expect(document.querySelector('[role=status]').textContent).toContain('The Content Credentials of garden.jpg were removed, too.');
     upload.unsigned = false;
     flushSync();
-    expect(document.body.textContent).not.toContain('Credentials');
+    expect(row().textContent + document.querySelector('[role=status]').textContent).not.toContain('Credentials');
     Object.assign(upload, { place: 'kept', unsigned: true });
     flushSync();
     expect(document.body.textContent).not.toContain('Credentials');

@@ -70,7 +70,7 @@ describe('when the person signs out', () => {
 describe('an upload', () => {
   it('goes from start to end, and tells of each step', async () => {
     const seen = [];
-    const stop = watchUploads((u) => seen.push([u.state, u.progress]));
+    const stop = watchUploads((u) => seen.push([u.state, u.progress, u.isChecking]));
     const [upload] = await take([picture('Größe.png')], 'OXI');
     await settled();
     expect([sent[0].path, sent[0].headers['Content-Disposition']]).toEqual(['/projects/OXI/attachments', "attachment; filename*=UTF-8''Gr%C3%B6%C3%9Fe.png"]);
@@ -78,7 +78,7 @@ describe('an upload', () => {
     sent[0].done(id(1));
     await settled();
     stop();
-    expect(seen).toEqual([['waiting', 0], ['running', 0], ['running', 0.5], ['done', 1]]);
+    expect(seen).toEqual([['waiting', 0, false], ['waiting', 0, true], ['waiting', 0, false], ['running', 0, false], ['running', 0.5, false], ['done', 1, false]]);
     expect([upload.isImage, upload.attachment.id]).toEqual([true, id(1)]);
   });
 
@@ -252,6 +252,20 @@ describe('the place in a photo', () => {
     u.stop();
     await settled();
     expect([u.state, sent.length]).toEqual(['canceled', 0]);
+  });
+  it('says that it is looked at, also behind others, and stops saying so when it is canceled', async () => {
+    const checked = new Set();
+    const stop = watchUploads((u) => {
+      if (!u.isChecking) return;
+      checked.add(u);
+      // The second one, whose turn has not come.
+      if (checked.size === 2) u.stop();
+    });
+    const [a, b] = await take([photo(), photo()], 'OXI');
+    await settled();
+    stop();
+    expect(checked).toEqual(new Set([a, b]));
+    expect([a.state, a.isChecking, b.state, b.isChecking]).toEqual(['running', false, 'canceled', false]);
   });
 });
 

@@ -655,10 +655,14 @@ place. On read, each reference is replaced by its address.
   their commands in `editor/blockCommands.js`.
 - **Photos** lose the place where they were taken before their upload starts
   (`uploads/place.js`): GPS data in Exif, and coordinates, streets, cities and
-  countries in XMP and IPTC. It is overwritten where it stands in the file, by the
+  countries in XMP and IPTC, and the tags and records of camera makers that
+  ExifTool lists as places (`uploads/placeNotes.js`: Panasonic, Leica, Nikon,
+  Samsung, Kodak, FLIR, GoPro). It is overwritten where it stands in the file, by the
   structure of JPEG, PNG, WebP, GIF, HEIC, AVIF, JPEG XL and TIFF. The picture is
   not drawn anew, so pixels, transparency, orientation, colors and author stay.
-  The editor says so and offers to keep the place. If a photo cannot be read, or
+  The editor says so and offers to keep the place. It says only that the place
+  details it *found* were removed, with a list of what is checked behind it
+  (`uploads/UploadList.svelte`): change that list with the code. If a photo cannot be read, or
   still seems to hold a place, nothing is sent before the person decides. A smaller
   copy of a large photo is an offer of its own. All of this happens in the browser:
   the server stores what it gets.
@@ -670,11 +674,12 @@ place. On read, each reference is replaced by its address.
     one photo at a time and for 20 seconds at most; after that the editor asks.
     Its code reads each part of a file once: write no pattern there that can start
     anywhere and run on without a limit.
-  - Not checked, and not mentioned to the person: notes in a camera's own format
-    (maker notes, and the blocks of GoPro, DJI and FLIR cameras); a place that
-    someone wrote in a title, keyword or comment; credentials that are kept on a
-    server, to which the photo only has a link; IPTC data where no program puts it;
-    and what the picture itself shows. Videos are not checked, and the editor says
+  - Not checked, and the list says so: other notes in a camera's own format, a
+    place that someone wrote in a title, keyword or comment, and what the picture
+    itself shows. Most phone photos have such notes, and a question for each of
+    them would teach people to click it away. Not checked and only noted here: the
+    home city and time zone that a camera is set to, and credentials that are kept
+    on a server, to which the photo only has a link. Videos are not checked, and the editor says
     that. The film behind a motion photo is searched for the usual forms of a place,
     but none is removed there: the editor asks.
 - **Addresses in Markdown** are judged by `lib/markdown.js` by where the

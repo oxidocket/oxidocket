@@ -47,7 +47,7 @@ const placed = ({ align, width }) => `md-align-${align} md-w-${width}`;
 const sameMarkup = (a, b) => a.type === b.type && JSON.stringify(a.attrs) === JSON.stringify(b.attrs);
 
 /** What is said over a block while its file is not there. */
-const STATES = { waiting: () => 'Waiting', running: ({ progress }) => `${Math.floor(progress * 100)}%`, asking: () => 'Not uploaded yet', failed: () => 'Not uploaded', canceled: () => 'Not uploaded' };
+const STATES = { waiting: ({ isChecking }) => (isChecking ? 'Checking for a place…' : 'Waiting'), running: ({ progress }) => `${Math.floor(progress * 100)}%`, asking: () => 'Not uploaded yet', failed: () => 'Not uploaded', canceled: () => 'Not uploaded' };
 
 /** The state of an upload, with the one thing to do about it. The list below the text (UploadList.svelte) has the same for the keyboard. */
 function uploadState(upload) {
