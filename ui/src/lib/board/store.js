@@ -12,6 +12,7 @@
 //   settle, so the card doesn't jump back and forth (our own move comes
 //   back over SSE too).
 
+import { onForget, samePerson } from '../forget.js';
 import {
   applyEvent,
   applyMoved,
@@ -38,6 +39,7 @@ const CACHED_VIEWS = 6;
  * @type {Map<string, { etag: string|null, data: any }>}
  */
 export const viewCache = new Map();
+onForget(() => viewCache.clear());
 
 function remember(cache, key, entry) {
   cache.delete(key);
@@ -120,13 +122,14 @@ export function createBoardStore({ api, boardId, sprintId = null, limit = 200, m
       reloadAgain = true;
       return loading;
     }
+    const still = samePerson();
     loading = track(
       (async () => {
         try {
           const res = await api.get(viewPath(), { full: true, headers: etag ? { 'If-None-Match': etag } : {} });
           if (res.notModified) return;
           etag = res.etag ?? null;
-          if (cache) remember(cache, viewPath(), { etag, data: res.data });
+          if (cache && still()) remember(cache, viewPath(), { etag, data: res.data });
           emit({ status: 'ready', model: fromView(res.data), error: null });
         } catch (e) {
           if (e?.status === 404) emit({ status: 'missing', error: e });

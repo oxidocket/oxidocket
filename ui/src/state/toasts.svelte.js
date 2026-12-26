@@ -9,12 +9,18 @@
 // global notice (maintenance) and a screen's own error for the same request
 // show once.
 
+import { onForget } from '../lib/forget.js';
+
 const DURATION = 4500;
 /** Toasts with a button (Undo...) stay long enough to reach it by keyboard. */
 const ACTION_DURATION = 10000;
 let seq = 0;
 
 export const toasts = $state({ items: /** @type {any[]} */ ([]) });
+
+onForget(() => {
+  toasts.items = [];
+});
 
 function push(tone, message, { action, duration = action ? ACTION_DURATION : tone === 'error' ? 8000 : DURATION, claim = false } = {}) {
   if (!action) {

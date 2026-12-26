@@ -5,6 +5,7 @@
 // what (mentions, assignments, comments, changes and resolution on issues you
 // watch) and hides notifications about projects you can no longer see.
 import { api } from '../lib/api.js';
+import { onForget, samePerson } from '../lib/forget.js';
 import { live } from './live.svelte.js';
 import { session } from './session.svelte.js';
 import { failToast } from './issues.svelte.js';
@@ -23,8 +24,10 @@ export const notifications = $state({
 
 /** Fetch the unread count (bell badge). */
 export async function refreshUnread() {
+  const still = samePerson();
   try {
-    notifications.unread = (await api.get('/notifications/unread-count')).unread ?? 0;
+    const { unread } = await api.get('/notifications/unread-count');
+    if (still()) notifications.unread = unread ?? 0;
   } catch {
     /* the badge keeps its last value */
   }
@@ -55,6 +58,10 @@ export function followNotifications(userId) {
 
 /** Load the first page (or `more` for the next one). */
 let seq = 0;
+onForget(() => {
+  seq++;
+  Object.assign(notifications, { unread: 0, items: [], next: null, loading: false, loaded: false });
+});
 export async function loadInbox({ more = false, unreadOnly = false } = {}) {
   if (more && notifications.loading) return;
   const mine = ++seq; // the latest request wins (tab switches, live refreshes)
@@ -77,6 +84,7 @@ export async function loadInbox({ more = false, unreadOnly = false } = {}) {
 
 /** Mark these notifications read (optimistically), or all of them with `null`. */
 export async function markRead(ids) {
+  const still = samePerson();
   const now = new Date().toISOString();
   const before = notifications.items;
   const hit = (n) => !n.read_at && (ids === null || ids.includes(n.id));
@@ -87,8 +95,9 @@ export async function markRead(ids) {
   notifications.unread = ids === null ? 0 : Math.max(0, unreadBefore - changed);
   try {
     const res = await api.post('/notifications/read', ids === null ? { all: true } : { ids });
-    notifications.unread = res.unread;
+    if (still()) notifications.unread = res.unread;
   } catch (e) {
+    if (!still()) return;
     notifications.items = before;
     notifications.unread = unreadBefore;
     failToast(`Couldn't mark notifications read`, e);
