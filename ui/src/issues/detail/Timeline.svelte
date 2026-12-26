@@ -207,7 +207,6 @@ $effect(() => {
     draft = restAfter(text, draft);
     // Another text takes the caret away.
     if (draft && writing) tick().then(() => composer?.focus());
-    saveDraft(key, 'comment', draft);
     // The live update may have brought it already.
     change((list) => withNew(list, { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }));
   }

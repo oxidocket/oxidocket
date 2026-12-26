@@ -355,6 +355,7 @@ describe('an edited comment', () => {
     expect(api.patch.mock.lastCall).toEqual([`/issues/${issue.key}/comments/c1`, { body: 'Mine my correction' }]);
     expect(editor('Edit comment')).not.toBeNull();
     expect(loadDraft(issue.key, field)).toBe('Mine my correction');
+    expect(button('Save', editor('Edit comment')).disabled).toBe(true);
     // Once is enough.
     editor('Edit comment').querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, metaKey: true, bubbles: true, cancelable: true }));
     expect(api.patch).toHaveBeenCalledTimes(1);
