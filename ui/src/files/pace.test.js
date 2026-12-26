@@ -91,6 +91,13 @@ it('draws dashes that nobody can see as the line they look like', () => {
   context.stroke(line(100));
   expect(strokes).toEqual([[[], 0.2, 0]]);
   expect([context.dash, context.globalAlpha]).toEqual([[0.1, 0.3], 0.8]);
+  // The ends of the dashes fill the gaps, and no more than that.
+  Object.assign(context, { lineWidth: 10, lineCap: 'square' });
+  context.stroke(line(100));
+  context.lineCap = 'round';
+  context.stroke(line(100));
+  for (const [, alpha] of strokes.splice(1)) expect(alpha).toBeCloseTo(0.8, 1);
+  Object.assign(context, { lineWidth: 0, lineCap: 'butt' });
   // Others stay as they are, however many.
   context.setLineDash([0.25, 0.25]);
   context.stroke(line(2e5));
@@ -154,6 +161,7 @@ it('leaves out a line with more dashes than can be drawn in one go: fewer on cur
   // Also when it is a part of another, made larger.
   expect([drawn(joined(line(9.5e5))), drawn(joined(line(1.05e6)))]).toEqual([true, false]);
   expect(drawn(joined(line(5.5e5), { a: 0, b: 2, c: -2, d: 0 }))).toBe(false);
+  expect(drawn(joined(line(5.5e5), { a: 1, b: 0, c: 0, d: 2 }))).toBe(false);
   expect(drawn(joined(curve('quadraticCurveTo', 6e4, 0, 1.35e5, 0)))).toBe(false);
   // And the wider, the fewer. Two pixels for one: this one is 300 wide, and a dash costs as much as four.
   context.lineWidth = 150;
@@ -261,6 +269,15 @@ it('counts the line that closes a path, and goes on from where the path began', 
   box.lineTo(5e4, 0);
   context.stroke(box);
   expect(strokes).toHaveLength(2);
+  // Also when it began far away.
+  for (const begin of [(path) => path.moveTo(1e7, 0), (path) => path.rect(1e7, 0, 1, 1)]) {
+    const far = new Path2D();
+    begin(far);
+    far.lineTo(1e7, 9);
+    far.closePath();
+    context.stroke(far);
+  }
+  expect(strokes).toHaveLength(4);
 });
 
 it('does not let numbers through that cannot be compared', () => {
@@ -272,7 +289,11 @@ it('does not let numbers through that cannot be compared', () => {
   path.rect(0, 0, -Infinity, 1);
   path.addPath(line(1e9, 9000), { a: NaN });
   context.fill(path);
-  expect(strokes).toHaveLength(1);
+  context.setLineDash([1, 1]);
+  context.stroke(path);
+  context.setLineDash([]);
+  expect(strokes).toHaveLength(2);
+  strokes.pop();
   expect(page.postMessage).not.toHaveBeenCalled();
   // A page made larger again and again.
   context.getTransform = () => ({ a: 1e200, b: 0, c: 0, d: 1e200 });
