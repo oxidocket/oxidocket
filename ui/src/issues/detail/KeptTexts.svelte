@@ -4,7 +4,7 @@
   // What someone wrote on an issue and can't save there any more, or not now.
   import { tick } from 'svelte';
   import KeptDraft from '../../components/KeptDraft.svelte';
-  import { clearBasedDraft, draftFields, loadDraft } from '../../lib/drafts.js';
+  import { clearBasedDraft, draftFields, keptText } from '../../lib/drafts.js';
 
   /** `only`: which fields; all of them without it.
    * @type {{ issueKey: string, why: string, only?: (field: string) => boolean }} */
@@ -22,5 +22,5 @@
 </script>
 
 {#each fields as field (issueKey + field)}
-  <KeptDraft draft={issueKey} load={(key) => ({ title: '', body: loadDraft(key, field) ?? '' })} clear={(key) => clearBasedDraft(key, field)} what={what(field)} {why} />
+  <KeptDraft draft={issueKey} load={(key) => keptText(key, field)} clear={(key) => clearBasedDraft(key, field)} what={what(field)} {why} />
 {/each}

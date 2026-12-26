@@ -155,7 +155,10 @@ $effect(() => {
       const c = await api.post(`${base}/comments`, { body: text });
       if (key !== at) return saveDraft(at, 'comment', restAfter(text, loadDraft(at, 'comment') ?? ''));
       composer?.flush();
+      const writing = !!document.activeElement?.closest('.composer');
       draft = restAfter(text, draft);
+      // Another text takes the caret away.
+      if (draft && writing) tick().then(() => composer?.focus());
       saveDraft(at, 'comment', draft);
       items = [...(items ?? []), { kind: 'comment', id: c.id, at: c.created_at, actor: c.author, body: c.body }];
     } catch (e) {

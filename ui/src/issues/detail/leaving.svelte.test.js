@@ -196,6 +196,9 @@ describe('writing on while it is being saved', () => {
     await vi.waitFor(() => (flushSync(), expect(document.getElementById('comment-c9')).not.toBeNull()));
     await vi.waitFor(() => expect(surface.textContent.trim()).toBe('and the next'));
     expect(loadDraft(issue.key, 'comment').trim()).toBe('and the next');
+    // The caret is behind it: the next letter goes there.
+    expect(document.activeElement).toBe(surface);
+    expect(getSelection().anchorOffset).toBe('and the next'.length);
   });
   it('a posted comment takes nothing from the next issue', async () => {
     await write('Add a comment', 'my comment');
@@ -258,6 +261,16 @@ describe('leaving', () => {
     await vi.waitFor(() => (flushSync(), expect(editor('Description')?.textContent).toContain('my last words')));
     expect(text()).not.toContain('You have unsaved changes to the description.');
   });
+});
+it('says nothing about unsaved text where there is none', async () => {
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()), { timeout: 4000 });
+  await new Promise((done) => setTimeout(done, 20));
+  expect(text()).not.toContain('unsaved');
+  project.my_role = 'viewer';
+  emit('member.updated');
+  await vi.waitFor(() => (flushSync(), expect(editor('Add a comment')).toBeNull()));
+  await new Promise((done) => setTimeout(done, 20));
+  expect(text()).not.toContain('kept in this tab');
 });
 it('keeps the editor open while writes are paused', async () => {
   await writeAll();

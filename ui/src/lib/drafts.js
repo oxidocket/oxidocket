@@ -50,6 +50,12 @@ export function draftFields(issueKey) {
   }
 }
 
+/** The text of a field, as `KeptDraft` shows it. @returns {{ title: string, body: string } | null} */
+export function keptText(issueKey, field) {
+  const body = loadDraft(issueKey, field);
+  return body === null ? null : { title: '', body };
+}
+
 /** Remove every draft in this tab (sign-out, account switch). */
 export function clearAllDrafts() {
   try {

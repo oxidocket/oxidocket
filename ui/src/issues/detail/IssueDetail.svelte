@@ -29,7 +29,7 @@
   import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
-  import { STILL_UNSAVED, clearBasedDraft, draftFields, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearBasedDraft, draftFields, keptText, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
   import { ISSUE_KEYS, showsIssue } from '../../lib/issueKeys.js';
@@ -581,7 +581,7 @@ function keepMine() {
                 {/if}
               {/if}
             </div>
-            <KeptDraft draft={issue.key} load={(key) => ({ title: '', body: loadBasedDraft(key, 'description')?.text ?? '' })} clear={(key) => clearBasedDraft(key, 'description')} what="Your description" of="the description" {why} oncontinue={canEdit ? startDesc : undefined} />
+            <KeptDraft draft={issue.key} load={(key) => keptText(key, 'description')} clear={(key) => clearBasedDraft(key, 'description')} what="Your description" of="the description" {why} oncontinue={canEdit ? startDesc : undefined} />
           {/if}
         </section>
 
