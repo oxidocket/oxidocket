@@ -170,17 +170,27 @@ const ACCESS_EVENTS: [&str; 7] = [
     "session.revoked",
 ];
 
+/// Whether `ev` names this field among those that changed.
+fn changed(ev: &Event, field: &str) -> bool {
+    ev.data["fields"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|f| f == field))
+}
+
 /// A text may no longer refer to a file, which ends the access of those who
 /// read the file through it. (Old versions of a page still refer to it.)
-const FILE_ACCESS_EVENTS: [&str; 3] = ["comment.deleted", "comment.updated", "issue.updated"];
+fn may_drop_files(ev: &Event) -> bool {
+    match ev.kind.as_str() {
+        "comment.deleted" | "comment.updated" => true,
+        "issue.updated" => changed(ev, "description"),
+        _ => false,
+    }
+}
 
 /// A page moved to another project, with other members. (Moves in a project
 /// are frequent and change nobody's access.)
 fn left_project(ev: &Event) -> bool {
-    ev.kind == "page.moved"
-        && ev.data["fields"]
-            .as_array()
-            .is_some_and(|fields| fields.iter().any(|f| f == "project"))
+    ev.kind == "page.moved" && changed(ev, "project")
 }
 
 async fn authorize_all(
@@ -303,9 +313,7 @@ impl Subscription {
             return true;
         }
         let follows_files = || self.parsed.iter().any(|(kind, _)| kind == "attachment");
-        (ACCESS_EVENTS.contains(&kind)
-            || left_project(ev)
-            || FILE_ACCESS_EVENTS.contains(&kind) && follows_files())
+        (ACCESS_EVENTS.contains(&kind) || left_project(ev) || may_drop_files(ev) && follows_files())
             && (self.watched_projects.contains(&ev.topic)
                 || self.topics.contains(&ev.topic)
                 || ev.topic == format!("user:{}", self.user.id)
@@ -464,7 +472,20 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_topics;
+    use serde_json::json;
+
+    use super::{Event, may_drop_files, parse_topics};
+
+    #[test]
+    fn only_a_change_of_a_text_can_drop_files() {
+        let event = |kind: &str, fields: &[&str]| {
+            may_drop_files(&Event::new("issue:1", kind, json!({ "fields": fields })))
+        };
+        assert!(event("comment.updated", &[]));
+        assert!(event("issue.updated", &["rank", "description"]));
+        assert!(!event("issue.updated", &["rank", "status"]));
+        assert!(!event("page.updated", &["body"]));
+    }
 
     #[test]
     fn parses_and_validates_topics() {

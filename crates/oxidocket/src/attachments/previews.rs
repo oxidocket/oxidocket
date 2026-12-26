@@ -264,7 +264,8 @@ pub async fn request(state: &AppState, user: Uuid, file: &Attachment) -> ApiResu
     .await?
     .rows_affected();
     if added > 0 {
-        jobs::enqueue(&mut *tx, JOB, json!({}), Some(user)).await?;
+        // Who looks at which file is not for the administrators' list of jobs.
+        jobs::enqueue_unnamed(&mut *tx, JOB, json!({}), user).await?;
         announce(&mut tx, file.content_id, PreviewState::Waiting, None).await?;
     }
     tx.commit().await?;

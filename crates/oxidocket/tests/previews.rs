@@ -145,6 +145,19 @@ async fn a_document_is_converted_once_when_somebody_asks(pool: PgPool) {
         assert_eq!(ask(&app, by, file).await["state"], "waiting");
     }
     assert_eq!(count(app.db(), "jobs WHERE status = 'queued'").await, 1);
+    // Administrators read the jobs: who looks at files is not for them.
+    assert_eq!(
+        count(app.db(), "jobs WHERE created_by IS NOT NULL").await,
+        0
+    );
+    assert_eq!(
+        count(
+            app.db(),
+            "jobs WHERE created_by IS NULL AND caused_by <> '00000000-0000-0000-0000-000000000000'"
+        )
+        .await,
+        1
+    );
     run_jobs(&app).await;
     assert_eq!(fake.received().len(), 1);
     for state in ["waiting", "converting", "ready"] {
