@@ -18,6 +18,7 @@ export function pdfjsFiles() {
     name: 'pdfjs-files',
     config: (_, { command }) => ({ define: { __PDFJS_FILES__: JSON.stringify(command === 'build' ? `/${base}` : '/node_modules/pdfjs-dist/') } }),
     generateBundle() {
+      this.emitFile({ type: 'asset', fileName: `${base}LICENSE`, source: readFileSync(`${root}LICENSE`) });
       for (const [folder, wanted] of Object.entries(WANTED)) {
         for (const name of readdirSync(root + folder).filter((n) => wanted.test(n))) {
           this.emitFile({ type: 'asset', fileName: `${base}${folder}/${name}`, source: readFileSync(`${root}${folder}/${name}`) });
