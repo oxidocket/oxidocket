@@ -176,7 +176,8 @@ itself. Argument names, types and maximum lengths are in each tool's `inputSchem
   lists its top level, `parent` what is directly below a page.
 * **`get_page`** `{page, offset?, max_chars?}`. `page` is an id, a short id or an address on
   this server. A long text comes in parts of 20,000 characters (at most 50,000): pass
-  `next_offset` as `offset` until it is `null`.
+  `next_offset` as `offset` until it is `null`. `attachments` lists the files that the text
+  refers to, and whether they are there (`available`); a tool cannot read what is in them.
 * **`create_page`** `{project, title, body?, parent?, after?}`. A text can have 200,000
   characters at most, here and in `update_page`.
 * **`update_page`** `{page, version, title?, body?}`. `version` is the one that was read. If

@@ -69,7 +69,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            total: 64 * 1024 * 1024,
+            total: 48 * 1024 * 1024,
             each: 16 * 1024 * 1024,
             arrival: Duration::from_secs(20),
         }
@@ -329,8 +329,8 @@ pub async fn arrive(request: &Extensions) -> ApiResult<()> {
         return Ok(());
     };
     let mut arrival = arrival.lock().await;
-    // (As much as it says, so that nothing is copied to a larger place.)
-    let length = arrival.length.unwrap_or(0).min(SMALL);
+    // (As much as it says, as a vector that grows takes up to twice that.)
+    let length = arrival.length.unwrap_or(0).min(LARGEST);
     arrival.here.reserve_exact(length);
     while arrival.here.len() <= LARGEST {
         match arrival.rest.next().await {

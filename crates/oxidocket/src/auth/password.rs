@@ -55,9 +55,10 @@ impl By<'_> {
 /// How many hashes of one address stand in the queue or are made. (Everyone in an office
 /// can have the same one.)
 const OF_ADDRESS: usize = 2;
-/// How many hashes are made at a time for [`By::Anyone`], and for people who are
-/// signed on.
-static ANYONE: LazyLock<Turns> = LazyLock::new(|| Turns::new(3));
+/// How many hashes are made at a time for [`By::Anyone`]. For people who are signed on
+/// it is one.
+const AT_A_TIME: usize = 2;
+static ANYONE: LazyLock<Turns> = LazyLock::new(|| Turns::new(AT_A_TIME));
 static SIGNED_ON: LazyLock<Turns> = LazyLock::new(|| Turns::new(1));
 
 struct Turns {
@@ -225,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn people_who_are_signed_on_have_turns_of_their_own() {
-        let _all = ANYONE.all.acquire_many(3).await.unwrap();
+        let _all = ANYONE.all.acquire_many(2).await.unwrap();
         assert_eq!(person(1).in_turn(|| 7).await.unwrap(), 7);
     }
 

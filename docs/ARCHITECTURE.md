@@ -621,20 +621,20 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 
 | What is kept | Limit per person | Limit per pod | Where |
 |---|---|---|---|
-| Request with a caller, when all of it is here, until its answer is sent | 64 | 1,024, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
-| Request that is still arriving: up to 64 KiB of its body, about 180 KiB with what reads it (from someone unknown 105 KiB) | 64 | by the number of people, and of connections of those who are unknown | `Limits::arriving`, `bodies::arrive` |
-| Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 64 MiB | `bodies::limit` |
+| Request with a caller, when all of it is here, until its answer is sent | 64 | 256, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
+| Request that is still arriving: up to 64 KiB of its body, about 250 KiB with what reads it | 64 | 64, and 8 of each person that do not count; from those who are unknown by the number of connections | `Limits::arriving`, `bodies::arrive` |
+| Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 48 MiB | `bodies::limit` |
 | Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB of their own. Others: only by the number of connections | `bodies` |
-| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
+| Password that is hashed (19 MiB each) | 1 in the queue. For someone unknown: 2 of an address, and 1 of them for the same account | 2 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds, without a slot for changes | `auth::password::By`, `connections::Slot` |
 | Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
-| Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 48 MiB | `answers::Rooms` |
+| Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 36 MiB | `answers::Rooms` |
 | List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
-| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 128 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
+| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 24 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
 | Long answer to someone unknown (UI files, the API description, which all share) | one part of 64 KiB for each connection | by the number of connections | `connections::in_parts` |
-| Compressing such an answer (gzip, about 300 KiB) | | 128; the others are sent uncompressed | `Limits::encoders` |
+| Compressing such an answer (gzip, about 300 KiB) | | 16; the others are sent uncompressed | `Limits::encoders` |
 | Short answer (up to 64 KiB) that is not read | as unfinished requests | as unfinished requests | `connections` |
-| Compressing an answer (gzip, about 300 KiB) | in the room; as unfinished requests for short ones | the same | `answers::ENCODER` |
+| Compressing an answer (gzip, about 300 KiB) | in the room; a short answer is compressed before it is sent, and keeps nothing of that | the same | `answers::ENCODER`, `connections::Keep` |
 | Answer in the connection | one part of 64 KiB, counted above | the same | `connections::in_parts` |
 | Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
 | Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
@@ -643,19 +643,24 @@ Over a limit the answer is `503`, or `429` where it says so, and nothing was cha
 | Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
 | Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
 | Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
-| Archive that is sent to the server, with a database connection | 2 | a fifth of the database connections, at most 4 | `Limits::uploads` |
+| Archive that is sent to the server: one chunk of 1 MiB, with a database connection | 1 | a fifth of the database connections, at most 2 | `Limits::uploads` |
+| File that is sent to the server: one chunk of 1 MiB, twice while it is stored | 4, then `429` | 20, then `429` | `Limits::files` |
+| File, or the PDF of a preview, that is sent to a client: one chunk of 1 MiB, twice while it is read | 7 MiB; the next chunk waits for its turn | 20 MiB | `Rooms::chunk` |
+| Request for the content of a file, also while it waits for that | 128 | 1,024 | `Limits::downloads` |
 | Jira file, converted in memory | | 1 (`OXIDOCKET_JIRA_MAX_BYTES`) | `JIRA_CONVERSIONS` |
 | Job that a request started | none: jobs wait in the database | `OXIDOCKET_WORKERS`; exports and imports `OXIDOCKET_PORTABILITY_JOBS` | `coord::jobs` |
+| Office document that is converted: the file (25 MiB), its new copy and the PDF (32 MiB) | | 2 jobs, and `OXIDOCKET_CONVERTER_PARALLEL` (1) for all pods | `attachments::previews::run_job` |
 
 Who could use up a limit that all share, and what the others can still do then:
 
 | Limit | Who | The others |
 |---|---|---|
-| Unfinished requests | 19 people with 56 each that they do not read | have 8 at a time each |
-| Bodies over 64 KiB | 4 people, for up to 20 seconds each time | save everything up to 64 KiB |
+| Unfinished requests | 5 people with 56 each that they do not read | have 8 at a time each |
+| Requests that arrive | 2 people with 56 each that they never finish | send 8 at a time each |
+| Bodies over 64 KiB | 3 people, for up to 20 seconds each time | save everything up to 64 KiB |
 | Slots for changes | 4 people whose changes really run | wait for up to 5 seconds, and read as always |
-| Answers to changes that nobody reads | 13 people | have their changes made, and get long answers to them if they read these within 2 seconds |
-| Rooms for long answers | 4 people who do not read, until they are cut off after 60 seconds | get shorter lists, and texts up to 64 KiB; save as always |
+| Answers to changes that nobody reads | 3 people | have their changes made, and get long answers to them if they read these within 2 seconds |
+| Rooms for long answers | 3 people who do not read, until they are cut off after 60 seconds | get shorter lists, and texts up to 64 KiB; save as always |
 | Lists without a room | 8 people | get lists up to 64 KiB |
 | Hashes for people who are not signed on | very many addresses at once: each has 2 in the queue, right or wrong | wait to sign on, for up to 10 seconds, then `503`; whoever is signed on notices nothing |
 | Hashes for people who are signed on | very many people who change passwords at once: each has 1 in the queue | wait to change a password, for up to 10 seconds, then `503`; everything else goes on, and people sign on as always |
@@ -664,6 +669,9 @@ Who could use up a limit that all share, and what the others can still do then:
 | Searches | 5 people whose searches really run | wait for up to 1.5 seconds, then `429` |
 | Streams of events | 128 people with 32 each | have no live updates, and everything else |
 | Uploads of archives | 2 administrators | cannot import an archive until one is done |
+| Uploads of files | 5 people with 4 slow ones each | get `429`, and the UI tries again; everything else goes on |
+| Files that are read | 3 people who do not read what they asked for | wait for a file until these are cut off, after 60 seconds if someone waits; everything else goes on |
+| Requests for files | 8 people with 128 each | get `503` for files, and everything else |
 | Conversion of a Jira file | 1 administrator, also while the file arrives, as it is held in memory | cannot import another Jira file meanwhile |
 
 The server does not limit the number of connections, nor that of requests of people who are not

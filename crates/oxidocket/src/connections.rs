@@ -77,6 +77,9 @@ use crate::{
 const PART: usize = 64 * 1024;
 /// Bytes that the system keeps for a client. (Linux doubles it.)
 const SEND_BUFFER: u32 = 64 * 1024;
+/// Bytes that are read from a connection at once. The buffer for a connection grows with
+/// what a read gives, up to 512 KiB, and stays as long as the connection.
+const READ: usize = 16 * 1024;
 /// How long a client may take nothing of what is there for it.
 const STALLED: Duration = Duration::from_secs(60);
 /// How long a change waits for its slot. It holds no connection of the database.
@@ -136,15 +139,15 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             always: 8,
-            unfinished: (512, 56),
-            arriving: (256, 56),
+            unfinished: (256, 56),
+            arriving: (64, 56),
             changes: (15, 4),
-            changed: (32 << 20, 10 << 20),
+            changed: (24 << 20, 10 << 20),
             uploads: (2, 1),
-            files: (32, MAX_PARALLEL),
+            files: (20, MAX_PARALLEL),
             downloads: (1024, 128),
             events: (4096, 32),
-            encoders: 32,
+            encoders: 16,
             stalled: STALLED,
         }
     }
@@ -715,7 +718,12 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_read(cx, buf)
+        let most = buf.remaining().min(READ);
+        let mut part = ReadBuf::new(buf.initialize_unfilled_to(most));
+        ready!(Pin::new(&mut self.tcp).poll_read(cx, &mut part))?;
+        let read = part.filled().len();
+        buf.advance(read);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -819,6 +827,33 @@ mod tests {
             read += part.unwrap().len();
         }
         assert_eq!(read, FILE.len());
+    }
+
+    /// The buffer for a connection grows with what one read gives.
+    #[tokio::test]
+    async fn a_read_gives_little_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut connection = Connection {
+            tcp: listener.accept().await.unwrap().0,
+            stalled: STALLED,
+            until: None,
+        };
+        let sending = tokio::spawn(async move { client.write_all(&[b'x'; 300_000]).await });
+        let (mut all, mut buffer) = (0, vec![0; 500_000]);
+        loop {
+            let read = connection.read(&mut buffer).await.unwrap();
+            assert!(read <= READ, "{read}");
+            assert!(buffer[..read].iter().all(|b| *b == b'x'));
+            if read == 0 {
+                break;
+            }
+            all += read;
+        }
+        assert_eq!(all, 300_000);
+        sending.await.unwrap().unwrap();
     }
 
     /// An answer of `size` that keeps a place of `share`.

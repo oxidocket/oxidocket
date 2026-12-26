@@ -330,26 +330,28 @@ JSON at most 20,000 values (400 otherwise). Archives are not held in memory and 
 their own](#configuration-reference). An answer about wrong values has at most 20 messages for
 one field.
 
-So that large requests cannot use up the memory of a pod, each pod holds at most 64 MiB of
+So that large requests cannot use up the memory of a pod, each pod holds at most 48 MiB of
 them at once, and 16 MiB for one person. The first 64 KiB of each request do not count, so
 ordinary requests, signing on and health checks always pass. Whoever is over the limit
 gets `503` with `Retry-After` at once. A request that counts must arrive within 20 seconds, or
 it gets `408`. The limits are per pod and cannot be configured.
 
 Long answers are limited as well. A list ends early at 512 KiB of texts, with a `next_cursor` for the
-rest. The long answers that a pod builds or sends at once take at most 48 MiB, and 12 MiB for one
-person; answers to changes that the client has not read yet take at most 128 MiB more, and 10 MiB for one
+rest. The long answers that a pod builds or sends at once take at most 36 MiB, and 12 MiB for one
+person; answers to changes that the client has not read yet take at most 24 MiB more, and 10 MiB for one
 person. Whoever is over the limit waits for up to 2 seconds (agents: 10). Then a list comes in
 shorter pages, and a single text over 64 KiB gets `503` with `Retry-After`, as does a list that
 begins with a very long one. A slow client gets its whole answer, but one that takes nothing of
 it for a minute is disconnected. So is one that reads for longer than a minute while there is no
 room for the answers of others.
 
-Each pod also limits what is not finished: 1,024 requests at once (64 for one person, of which 8 always
-pass), changes on three quarters of its database connections (a quarter of those for one
-person), 4 archives that are uploaded (2 for one person), and 4,096 live-update streams (32 for one
-person). A request counts from when all of it has arrived until the client has read its answer.
-Over a limit it gets `503` with `Retry-After`, and nothing was changed. Health checks, signing on
+Each pod also limits what is not finished: 256 requests at once (64 for one person, of which 8 always
+pass and do not count), changes on three quarters of its database connections (a quarter of those for
+one person), 2 archives that are uploaded (1 for one person), 20 files that are uploaded (4 for one
+person), and 4,096 live-update streams (32 for one person). A request counts from when all of it has
+arrived until the client has read its answer; 64 more can be on their way, on the same terms.
+Over a limit it gets `503` with `Retry-After` (a file that is uploaded `429`, and the UI tries again), and
+nothing was changed. Files that are opened wait for their turn. Health checks, signing on
 and the files of the UI do not count. Limit the number of connections and the size of request
 headers in your Ingress.
 
@@ -1425,7 +1427,7 @@ anonymous failures. If the only administrator is locked out and has no open
 session, wait for the window to pass, or as a last resort clear the lockout
 in the database: `DELETE FROM login_attempts WHERE key = 'user:<user id>';`.
 
-Checking a password takes about 19 MiB of memory, so each pod checks at most 3 at a time for
+Checking a password takes about 19 MiB of memory, so each pod checks at most 2 at a time for
 people who sign on, sign up or accept an invitation, and 1 for those who are signed on. The
 others wait. Whoever waits for 10 seconds gets `503` with `Retry-After`, and that does not count
 as a failed attempt. The turns are fair: at most 2 passwords from a client IP address (IPv6: /64),
