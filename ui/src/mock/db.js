@@ -99,7 +99,7 @@ function seed(scenario) {
       max_attachment_mib: 25,
       max_project_attachments_mib: 5120,
       office_previews_enabled: true,
-      spreadsheet_previews_enabled: false,
+      unsafe_previews_enabled: false,
       maintenance: { enabled: false, message: null, expected_end_at: null },
       version: 1,
       updated_at: ago(3),

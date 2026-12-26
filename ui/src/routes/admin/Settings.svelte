@@ -660,17 +660,17 @@
           <span class="track" aria-hidden="true"></span>
           Show documents and presentations as PDF
         </label>
-        <p class="legend-hint">Works only with a converter, which whoever runs the server sets up.</p>
+        <p class="legend-hint">Word, PowerPoint and OpenDocument files (.docx, .pptx, .odt, .odp). Works only with a converter, which whoever runs the server sets up. OxiDocket first removes embedded files, macros and links from the copy that it converts. LibreOffice still reads these files, in a container of its own.</p>
         {@render fieldError('office_previews_enabled')}
       </div>
       <div class="previews">
         <label class="switch">
-          <input type="checkbox" role="switch" bind:checked={form.spreadsheet_previews_enabled} disabled={!form.office_previews_enabled} aria-describedby="spreadsheets-note" />
+          <input type="checkbox" role="switch" bind:checked={form.unsafe_previews_enabled} disabled={!form.office_previews_enabled} aria-describedby="unsafe-note" />
           <span class="track" aria-hidden="true"></span>
-          Show spreadsheets too
+          Also show spreadsheets and old Office files
         </label>
-        <p class="legend-hint" id="spreadsheets-note">The program that reads them has a known security hole without a fix. Turn this on only if you trust everyone who can attach files.</p>
-        {@render fieldError('spreadsheet_previews_enabled')}
+        <p class="legend-hint" id="unsafe-note">Excel and OpenDocument spreadsheets, and .doc, .ppt, .xls and .rtf. Off because OxiDocket cannot make these files safe first, and LibreOffice has a known security hole without a fix: a crafted spreadsheet can take over the converter. Turn this on only if you trust everyone who can attach files.</p>
+        {@render fieldError('unsafe_previews_enabled')}
       </div>
     </section>
 

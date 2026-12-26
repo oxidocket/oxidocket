@@ -46,7 +46,7 @@ describe('the mock API', () => {
     const upload = async (text) => (await window.fetch('/api/v1/projects/OXI/attachments?name=a', { method: 'POST', headers: { 'X-Requested-With': 'oxidocket' }, body: new TextEncoder().encode(text) })).json();
     const state = async (method, file) => (await call(method, `/attachments/${file.id}/preview`)).body;
     const [doc, sheet, text, pdf] = [await upload('PK\x03\x04 word/a.xml'), await upload('PK\x03\x04 xl/a.xml'), await upload('text'), await upload('%PDF-1.7')];
-    expect((await state('GET', sheet)).state).toBe('no_converter');
+    for (const file of [sheet, await upload('{\\rtf1 a}')]) expect((await state('GET', file)).state).toBe('no_converter');
     expect((await state('POST', text)).state).toBe('none');
     expect(await state('GET', pdf)).toMatchObject({ state: 'ready', content_url: pdf.content_url });
 
@@ -63,6 +63,8 @@ describe('the mock API', () => {
     const bytes = await content.arrayBuffer();
     expect([content.headers.get('content-type'), bytes.byteLength]).toEqual(['application/pdf', ready.size_bytes]);
     expect(new TextDecoder().decode(bytes)).toMatch(/^%PDF-1\.7[^]*%%EOF\n$/);
+    window.oxidocketMock.saveSettings({ unsafe_previews_enabled: true });
+    expect((await state('GET', sheet)).state).toBe('available');
     window.oxidocketMock.saveSettings({ office_previews_enabled: false });
     expect((await state('GET', doc)).state).toBe('no_converter');
   });

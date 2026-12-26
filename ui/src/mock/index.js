@@ -355,7 +355,7 @@ const routes = [
       for (const [key, most] of [['max_attachment_mib', 1024], ['max_project_attachments_mib', 1024 * 1024]]) {
         if (key in patch && !(Number.isInteger(patch[key]) && patch[key] >= 1 && patch[key] <= most)) throw invalid({ [key]: [`must be between 1 and ${most}`] });
       }
-      for (const key of ['office_previews_enabled', 'spreadsheet_previews_enabled']) {
+      for (const key of ['office_previews_enabled', 'unsafe_previews_enabled']) {
         if (key in patch && typeof patch[key] !== 'boolean') throw invalid({ [key]: ['must be true or false'] });
       }
       const { max_attachment_mib: file, max_project_attachments_mib: space } = { ...settings, ...patch };
@@ -505,9 +505,10 @@ function convert(file, [state, ...later]) {
 function preview(db, file) {
   const plain = (state) => ({ state, reason: null, content_url: null, size_bytes: null, truncated: false, retry_at: null });
   if (file.media_type === PDF) return { ...plain('ready'), content_url: file.content_url, size_bytes: file.size_bytes };
-  if (!file.media_type.includes('openxmlformats')) return plain('none');
-  const { office_previews_enabled: on, spreadsheet_previews_enabled: sheets } = db.settings;
-  if (!on || (!sheets && file.media_type.includes('spreadsheet'))) return plain('no_converter');
+  const unsafe = /spreadsheet|ole-storage|rtf/.test(file.media_type);
+  if (!unsafe && !file.media_type.includes('openxmlformats')) return plain('none');
+  const { office_previews_enabled: on, unsafe_previews_enabled: all } = db.settings;
+  if (!on || (unsafe && !all)) return plain('no_converter');
   const state = conversions.get(file.id) ?? 'available';
   return state === 'ready' ? { ...plain(state), content_url: `${BASE}/attachments/${file.id}/preview/content`, size_bytes: PREVIEW.length } : plain(state);
 }
@@ -523,6 +524,8 @@ function mediaType(bytes) {
   if (head.startsWith('GIF8')) return 'image/gif';
   if (/^RIFF.{4}WEBP/s.test(head)) return 'image/webp';
   if (head.startsWith('%PDF-')) return PDF;
+  if (head.startsWith('{\\rtf')) return 'application/rtf';
+  if (head.startsWith('\xd0\xcf\x11\xe0')) return 'application/x-ole-storage';
   if (head.startsWith('PK\x03\x04')) {
     const text = new TextDecoder('latin1').decode(bytes.slice(0, 2 ** 20));
     const dir = Object.keys(OFFICE).find((d) => text.includes(d));
