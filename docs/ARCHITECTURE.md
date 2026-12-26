@@ -485,6 +485,10 @@ place. On read, each reference is replaced by its address.
   the pages belong to. Trash, history and editing are `?view=` in the address,
   so no title can collide with them. `state/pageTrees.svelte.js` holds the
   shared tree of each project, `state/openPage.svelte.js` the page on screen.
+- Personal spaces use the same page screens. `ui/src/spaces/` has only what is theirs
+  (creating, settings, the notice of an administrator's hour), `state/spaces.svelte.js`
+  the list and each space. Never say that something is shared with nobody, or why a
+  name is not available, unless the server said so.
 - The router returns to the reading position on Back, on every screen
   (`lib/scrollMemory.js`). A screen that loads its text calls `contentReady()`
   once it is there, and does not scroll while `returningToPlace()`.

@@ -3,6 +3,10 @@
 Everyone can have one personal space for pages, at `/u/<name>`. This page is for
 the people who keep one, and for administrators.
 
+You find yours in the sidebar as **My space** (or press `g` then `m`), and those shared with
+you below it. **Spaces** (`/u`) also has those that everyone can read. The gear in your space
+leads to its name, who can read it and whom you share it with.
+
 ## Who can read your space
 
 It is private until you share it: with single people, who can read or also write,
@@ -45,6 +49,11 @@ done with the master admin API key, or that administrator's account is deleted),
 all earlier ones. You cannot read the space any more unless its new owner shares it with
 you, but you can create a new one.
 
+## In the API
+
+`GET /spaces` lists the spaces of others that you can read. `shared_with=me` leaves out
+those that you can read only because everyone can, and `own=true` adds your own.
+
 ## Names
 
 Usernames and names of spaces share one namespace, ignoring case. A name that is given
@@ -60,6 +69,9 @@ after the same number of database queries. A tiny difference in time remains (ab
 when we measured it), which someone who is signed on can notice with some dozens of requests.
 
 ## For administrators
+
+**Administration > Spaces** is the screen for all of this; the switch is in
+**Administration > Settings**. In the API:
 
 - `GET /admin/spaces` lists the spaces with their names and owners, not how they are
   shared.
