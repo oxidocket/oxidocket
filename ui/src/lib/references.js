@@ -4,6 +4,7 @@
 // issue keys. The same rules as on the server (src/work/markdown_refs.rs),
 // which keeps what mentions what; tests/fixtures/markdown_blocks.json holds
 // the vectors for both.
+import { fileIdIn } from './attachments.js';
 import { parsePath } from './pages/paths.js';
 
 /** A key as a whole word, in capitals: `oxi-4` is a word like any other. */
@@ -17,8 +18,8 @@ export function* findIssueKeys(text) {
   }
 }
 
-/** The page an address of ours leads to, by the permanent link. @param {string|null|undefined} href @returns {string|null} its short id */
-export function pageInHref(href) {
+/** The path of an address of ours, or null for any other. @param {string|null|undefined} href */
+function ownPath(href) {
   if (!href) return null;
   let to;
   try {
@@ -28,8 +29,17 @@ export function pageInHref(href) {
     return null;
   }
   if (to.origin !== location.origin || to.username || to.password) return null;
-  return parsePath(to.pathname)?.permanent ?? null;
+  return to.pathname;
 }
+
+/** The page an address of ours leads to, by the permanent link. @param {string|null|undefined} href @returns {string|null} its short id */
+export function pageInHref(href) {
+  const path = ownPath(href);
+  return path === null ? null : (parsePath(path)?.permanent ?? null);
+}
+
+/** The file an address of ours leads to. @param {string|null|undefined} href @returns {string|null} its id */
+export const fileInHref = (href) => fileIdIn(ownPath(href));
 
 /** Whether the text of a link to page `id` is only its address: then its author chose no words for it. */
 export const isAddressOf = (text, id) => !!id && /^\s*(?:https?:\/\/|\/)[^\s#]+\s*$/i.test(text) && pageInHref(text.trim()) === id;

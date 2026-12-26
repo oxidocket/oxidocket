@@ -139,3 +139,11 @@ describe('pasted HTML', () => {
     expect(cleanPasted(`<p>${html}</p>`)).toBe(`<p>${clean ?? html}</p>`);
   });
 });
+
+it('copies what was written about a file that is not there', async () => {
+  const url = '/api/v1/attachments/0197f0a2-2222-4abc-8def-0123456789ab/content';
+  api.get.mockResolvedValue({ issues: [], pages: [], files: [] });
+  await show(`See ![sketch](${url}) and [the report](${url}).`);
+  expect(box().textContent).toContain('(not available)');
+  expect(copy()['text/plain']).toBe('See sketch and the report.');
+});

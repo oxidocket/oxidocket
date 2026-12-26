@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeLayout } from '../editor/testing.js';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn() } }));
 
-const { api } = await import('../lib/api.js');
+const { api, ApiError } = await import('../lib/api.js');
+const { toasts } = await import('../state/toasts.svelte.js');
 const { forgetPerson } = await import('../lib/forget.js');
 const { refsHeard } = await import('../state/references.svelte.js');
 const { nav, navigate } = await import('../state/nav.svelte.js');
@@ -15,16 +16,18 @@ const { default: PageText } = await import('../pages/PageText.svelte');
 
 let issues;
 let pages;
+let files;
 let app;
 const card = (title) => ({ id: 'p1', short_id: 'k7m2qx9a', title, path: '/projects/OPS/pages/install-k7m2qx9a', project: { id: 'x', key: 'OPS', name: 'Operations' }, space: null, ancestors: [{ id: 'r', short_id: 'r2345678', title: 'Runbooks', slug: 'runbooks' }] });
 beforeEach(() => {
   fakeLayout();
   issues = { 'OXI-4': { id: 'i4', key: 'OXI-4', summary: 'Rotate the keys', status: { name: 'In progress', category: 'in_progress' } } };
   pages = { k7m2qx9a: card('Install guide') };
+  files = [];
   api.get.mockImplementation(async (path) => {
     const q = new URL(path, 'http://x').searchParams;
     const pick = (from, name) => (q.get(name)?.split(',') ?? []).map((id) => from[id]).filter(Boolean);
-    return { issues: pick(issues, 'issues'), pages: pick(pages, 'pages') };
+    return { issues: pick(issues, 'issues'), pages: pick(pages, 'pages'), files: (q.get('files')?.split(',') ?? []).filter((id) => files.includes(id)) };
   });
 });
 afterEach(async () => {
@@ -216,4 +219,117 @@ it('opens an issue beside the page you read, and leaves other clicks to the brow
   expect(click()).toBe(true);
   expect(location.pathname + location.search).toBe('/p/r2345678?issue=OXI-4');
   navigate('/', { force: true });
+});
+
+describe('a file that is not there for the reader', () => {
+  const [HERE, GONE] = ['0197f0a2-1111-4abc-8def-0123456789ab', '0197f0a2-2222-4abc-8def-0123456789ab'];
+  const url = (id) => `/api/v1/attachments/${id}/content`;
+  const words = () => box().textContent.replace(/\s+/g, ' ').trim();
+  beforeEach(() => (files = [HERE]));
+
+  it('is a card of the same shape, with nothing to press', async () => {
+    await show(`::file[plan.pdf]{ref=${HERE}}\n\n::file[salary.pdf]{ref=${GONE} align=right width=50}`);
+    const [here, gone] = box().querySelectorAll('.md-file');
+    expect(here.querySelector('a').getAttribute('href')).toBe(url(HERE));
+    expect(gone.className).toBe('md-file md-view-card md-align-right md-w-50');
+    expect([...gone.firstChild.children].map((c) => c.textContent)).toEqual(['PDF', 'salary.pdf', 'Not available']);
+    expect(gone.querySelector('a, button, [tabindex], [href], [title]')).toBeNull();
+  });
+  it('is the name of an image, in a line and in a figure, whose caption stays', async () => {
+    await show(`See ![sketch](${url(GONE)}) here.\n\n:::figure{align=center width=50}\n![](${url(GONE)})\nThe caption\n:::\n\n![okay](${url(HERE)})`);
+    expect(words()).toBe('See Image: sketch (not available) here. Image: untitled (not available)The caption');
+    expect([...box().querySelectorAll('img')].map((i) => i.alt)).toEqual(['okay']);
+  });
+  it('is the words of a link, bold ones too', async () => {
+    await show(`Read [the **report**](${url(GONE)}) or [this](${location.origin}${url(GONE)}).`);
+    expect(words()).toBe('Read the report (not available) or this (not available).');
+    expect(box().querySelector('strong').textContent).toBe('report');
+    expect(box().querySelector('a')).toBeNull();
+  });
+  it('is found out before the text shows, with one question', async () => {
+    app = mount(Markdown, { target: document.body, props: { source: `OXI-4 ![a](${url(GONE)}) ![b](${url(HERE)})` } });
+    expect(box().className).toContain('waits');
+    await settle();
+    expect(box().className).not.toContain('waits');
+    expect(api.get).toHaveBeenCalledOnce();
+  });
+  it('is said of an image that does not load, too', async () => {
+    api.get.mockRejectedValue(new Error('offline'));
+    await show(`![okay](${url(HERE)}) and ![far](https://example.com/a.png)`);
+    box().querySelector('img').dispatchEvent(new Event('error'));
+    expect(words()).toContain('Image: okay (not available)');
+  });
+  it('comes back when it is there again', async () => {
+    await show(`::file[salary.pdf]{ref=${GONE}} \n\n![s](${url(GONE)}) [x](${url(GONE)})`);
+    const before = box().innerHTML;
+    files = [GONE];
+    refsHeard({ kind: 'member.updated', data: {} });
+    await settle(500);
+    expect(box().querySelectorAll('a')).toHaveLength(2);
+    expect(box().querySelector('img').getAttribute('src')).toBe(url(GONE));
+    expect(box().innerHTML).not.toBe(before);
+    expect(box().querySelector('.gone')).toBeNull();
+  });
+
+  describe('pressed', () => {
+    let opened;
+    let saved;
+    beforeEach(() => {
+      opened = vi.spyOn(window, 'open').mockReturnValue(/** @type {any} */ ({}));
+      saved = [];
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
+        saved.push([this.getAttribute('href'), this.download]);
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+    const press = async (type = 'click', more = {}) => {
+      const e = new MouseEvent(type, { bubbles: true, cancelable: true, ...more });
+      const a = box().querySelector('a');
+      a.dispatchEvent(e);
+      await settle();
+      return e.defaultPrevented;
+    };
+    const answers = (value) => api.get.mockImplementation(async (path) => {
+      if (path.startsWith('/references')) return { issues: [], pages: [], files };
+      expect(path).toBe(`/attachments/${HERE}`);
+      if (value instanceof Error) throw value;
+      return value;
+    });
+    it.each([['click', {}], ['click', { metaKey: true }], ['auxclick', { button: 1 }]])('after access ended: says so instead of opening anything (%s %o)', async (type, more) => {
+      answers(Object.assign(new ApiError(404, { type: 'not_found', status: 404 })));
+      await show(`::file[plan.pdf]{ref=${HERE}}`);
+      expect(await press(type, more)).toBe(true);
+      expect(opened).not.toHaveBeenCalled();
+      expect(saved).toEqual([]);
+      expect(box().querySelector('a')).toBeNull();
+      expect(words()).toContain('Not available');
+      // Whoever cannot see it change hears it.
+      expect(document.activeElement).toBe(box().querySelector('.gone'));
+    });
+    it('is saved without leaving the page, and a picture opens beside it', async () => {
+      answers({ inline: false });
+      await show(`::file[plan.pdf]{ref=${HERE}}`);
+      await press();
+      expect(saved).toEqual([[url(HERE), '']]);
+      expect(opened).not.toHaveBeenCalled();
+      answers({ inline: true });
+      await press();
+      expect(opened).toHaveBeenCalledWith(url(HERE), '_blank');
+      // Where the browser allows no new tab, it is saved.
+      opened.mockReturnValue(null);
+      await press();
+      expect(saved).toHaveLength(2);
+    });
+    it('without a connection: it stays, and says why', async () => {
+      answers(new ApiError(0, { detail: 'Could not reach the server.' }));
+      await show(`::file[plan.pdf]{ref=${HERE}}`);
+      await press();
+      expect(box().querySelector('a')).not.toBeNull();
+      expect(toasts.items.at(-1).message).toContain("plan.pdf wasn't opened");
+    });
+    it('leaves the menu of the browser and other links alone', async () => {
+      await show(`::file[plan.pdf]{ref=${HERE}}`);
+      expect(await press('auxclick', { button: 2 })).toBe(false);
+    });
+  });
 });

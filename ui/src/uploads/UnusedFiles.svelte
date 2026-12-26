@@ -8,6 +8,7 @@
   import Icon from '../components/Icon.svelte';
   import { api } from '../lib/api.js';
   import { contentUrl, sizeText } from '../lib/attachments.js';
+  import { openFile } from '../links/openFile.js';
   import { relativeTime } from '../lib/format.js';
   import { confirmAction } from '../state/confirm.svelte.js';
   import { writesPaused } from '../state/instance.svelte.js';
@@ -92,7 +93,7 @@
         <li>
           {#if known?.inline}<img src={contentUrl(file.id)} alt="" loading="lazy" />{:else}<span class="icon"><Icon name="paperclip" size={18} /></span>{/if}
           <div class="what">
-            {#if known}<a href={contentUrl(file.id)} target="_blank" rel="noopener">{known.name}</a>{:else}<span class="name">{nameOf(file)}</span>{/if}
+            {#if known}<a href={contentUrl(file.id)} onclick={(e) => (e.preventDefault(), openFile(file.id, known.name, { says: true }))}>{known.name}</a>{:else}<span class="name">{nameOf(file)}</span>{/if}
             <p>
               {sizeText(file.size_bytes)}, added {relativeTime(file.created_at)}
             </p>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { get: vi.fn(), patch: vi.fn() } }));
 
 const { api } = await import('../lib/api.js');
@@ -10,7 +10,7 @@ const { flushSync } = await import('svelte');
 const { projects } = await import('./projects.svelte.js');
 const { session } = await import('./session.svelte.js');
 const { issueStore } = await import('./issues.svelte.js');
-const { issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
+const { fileLost, isGone, issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
 
 const status = (name, category = 'todo') => ({ name, category });
 let issues;
@@ -179,4 +179,49 @@ it('keeps nothing for the next person, and asks for what the last one still wait
   show(refs(['A-9']));
   await pass();
   expect(asked()).toEqual(['/references?issues=A-1', '/references?issues=A-9', '/references?issues=A-9']);
+});
+
+const FILE = '0197f0a2-1111-4abc-8def-0123456789ab';
+const OTHER = '0197f0a2-2222-4abc-8def-0123456789ab';
+const files = (...ids) => ({ ...refs(), files: new Set(ids) });
+describe('files', () => {
+  it('are asked about with the rest, and gone if the answer leaves them out', async () => {
+    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
+    show({ ...refs(['A-1']), files: new Set([FILE, OTHER]) });
+    expect(isGone(OTHER)).toBe(false);
+    await pass();
+    expect(asked()).toEqual([`/references?issues=A-1&files=${FILE},${OTHER}`]);
+    expect([isGone(FILE), isGone(OTHER)]).toEqual([false, true]);
+  });
+  it.each([
+    ['no answer', () => api.get.mockRejectedValue(new Error('offline'))],
+    ['an answer that says nothing about files', () => api.get.mockResolvedValue({ issues: [], pages: [] })],
+  ])('are not gone for %s', async (_, answers) => {
+    answers();
+    show(files(FILE));
+    await pass();
+    expect(refsKnown(files(FILE))).toBe(true);
+    expect(isGone(FILE)).toBe(false);
+  });
+  it('are looked for again by the next text, as they may be there now', async () => {
+    api.get.mockResolvedValue({ issues: [], pages: [], files: [] });
+    show(files(FILE));
+    await pass();
+    expect(isGone(FILE)).toBe(true);
+    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
+    show(files(FILE));
+    await pass();
+    expect(isGone(FILE)).toBe(false);
+  });
+  it('can go while the text is on the screen', async () => {
+    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
+    show(files(FILE));
+    await pass();
+    fileLost(FILE);
+    expect(isGone(FILE)).toBe(true);
+    api.get.mockResolvedValue({ issues: [], pages: [], files: [FILE] });
+    refsHeard({ kind: 'member.updated', data: {} });
+    await pass();
+    expect(isGone(FILE)).toBe(false);
+  });
 });
