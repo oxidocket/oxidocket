@@ -116,6 +116,11 @@ const marked = new Marked({
     table(token) {
       return `<div class="md-grid">${Renderer.prototype.table.call(this, token)}</div>`;
     },
+    // `2026-01-31` and `OXI-12` are one word, also in a narrow column.
+    tablecell(token) {
+      const html = Renderer.prototype.tablecell.call(this, token);
+      return /^(?=.{3,20}$)[\p{L}\d./:]+(?:-[\p{L}\d./:]+)+$/u.test(token.text) ? html.replace(/^<t[hd]/, '$& class="md-word"') : html;
+    },
     // `false`: as marked does it.
     text: ({ type, text }) => markEscapes && type === 'escape' && text === '@' && ESCAPED_AT,
   },
@@ -182,7 +187,8 @@ function sortedTable({ table, attrs }, links) {
   token.rows = sortOrder(token.rows.map((row) => plain(row[column].tokens)), attrs).map((i) => token.rows[i]);
   const html = marked.parser(tokens);
   let n = -1;
-  return html.replace(/<th(?=[ >])/g, (th) => (++n === column ? `${th} aria-sort="${attrs.dir === 'asc' ? 'ascending' : 'descending'}" class="md-by-${attrs.type}"` : th));
+  const by = `aria-sort="${attrs.dir === 'asc' ? 'ascending' : 'descending'}" class="md-by-${attrs.type}"`;
+  return html.replace(/<th(?: class="md-word")?(?=[ >])/g, (th) => (++n === column ? `<th ${by}` : th));
 }
 
 const plain = (tokens) => decode(tokens.map((t) => (t.tokens ? plain(t.tokens) : (t.text ?? ''))).join(''));
@@ -193,7 +199,7 @@ const ALLOWED_TAGS = [
 ];
 const ALLOWED_ATTR = ['href', 'title', 'src', 'alt', 'start', 'type', 'checked', 'disabled', 'align', 'class', 'aria-sort'];
 // The only classes that survive: those of our own layout blocks. Users cannot write any.
-const LAYOUT_CLASS = /^md-(?:figure|table|grid|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
+const LAYOUT_CLASS = /^md-(?:figure|table|grid|word|by-(?:text|number|date)|columns?|cols-[234]|file(?:-type|-name)?|view-(?:card|preview)|align-(?:left|center|right|full)|w-(?:25|33|50|66|75|100))$/;
 
 let purify = null;
 function purifier() {

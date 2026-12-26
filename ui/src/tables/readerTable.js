@@ -68,6 +68,13 @@ export class ReaderTable {
     const grid = this.table.parentElement;
     this.pane = el('div', 'md-pane');
     this.pane.append(this.table);
+    // WebKit scrolls a focused box with the arrow keys only now and then.
+    this.pane.onkeydown = (e) => {
+      const step = { ArrowLeft: -80, ArrowRight: 80 }[e.key];
+      if (!step || e.target !== this.pane || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      e.preventDefault();
+      this.pane.scrollLeft += step;
+    };
     this.bar = el('div', 'md-rows');
     this.bar.hidden = true;
     const all = el('button', 'md-all', { type: 'button' });
@@ -93,7 +100,9 @@ export class ReaderTable {
       filter.onclick = () => on.onfilter(column, filter);
       head.append(filter);
     });
-    this.observer = new ResizeObserver(() => this.#fit());
+    this.#fit();
+    // In the next frame: fitting changes the size of what is observed.
+    this.observer = new ResizeObserver(() => requestAnimationFrame(() => this.#fit()));
     this.observer.observe(this.pane);
     this.observer.observe(this.table);
   }

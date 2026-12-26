@@ -93,6 +93,9 @@
 .markdown :is(th, td) :is(a, code) {
   overflow-wrap: anywhere;
 }
+.markdown .md-word {
+  white-space: nowrap;
+}
 .markdown :is(th, td):has(a, code) {
   min-width: 14ch;
 }

@@ -478,6 +478,15 @@ place. On read, each reference is replaced by its address.
   refers to with `work::markdown_refs`. Both share the test vectors in
   `crates/oxidocket/tests/fixtures/markdown_blocks.json`, and
   `markdown_generated.json` compares them over generated documents.
+- **Tables in the reading view** can be sorted and filtered by every reader
+  (`ui/src/tables/`). The controls are built after sanitizing, by our code
+  only, and loaded for texts that have a table. Rows that are filtered out
+  leave the document, so copying and printing give what is shown. A reader's
+  choice is never written to the text: it stays through live changes and is
+  kept in the browser's history entry, so Back and a reload keep it and a new
+  visit starts in the author's order. `lib/cellValues.js` reads numbers and
+  dates, a whole column at a time and without the reader's language, because
+  the author's saved order must be the same for everyone.
 - Import and export screens live in `ui/src/portability/` (logic in
   `ui/src/lib/portability/`, tested): `ExportPanel` follows an export job to
   its download (project settings, admin console); the admin console's

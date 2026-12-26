@@ -41,6 +41,12 @@ describe('renderMarkdown', () => {
     expect(boxes[0].disabled).toBe(true);
   });
 
+  it('keeps dates and issue keys in a table on one line', () => {
+    const f = dom(':::table{sort=1}\n| a-b | c |\n|---|---|\n| 2026-01-31 | x y |\n| OXI-12 | a-b c |\n:::');
+    expect([...f.querySelectorAll('.md-word')].map((el) => el.textContent)).toEqual(['2026-01-31', 'OXI-12']);
+    expect(f.querySelector('th').outerHTML).toBe('<th aria-sort="ascending" class="md-by-text">a-b</th>');
+  });
+
   it('returns an empty string for empty input', () => {
     expect(html('')).toBe('');
     expect(html(null)).toBe('');
