@@ -247,7 +247,7 @@ describe('costly pages', () => {
     expect(await after(0)).toEqual(['slow go']);
   });
 
-  it('that are new start one turn before what the others have worked until now', async () => {
+  it('that are new start level with what the others have worked until now', async () => {
     const { add, ends, after } = pages();
     add('hog');
     add('slow', { distance: 1 });
@@ -258,7 +258,6 @@ describe('costly pages', () => {
     await after(0);
     ends.new.reject(COSTLY);
     expect(await after(100)).toEqual(['hog hold', 'new permit']);
-    expect(await after(TURN)).toEqual([]);
     expect(await after(TURN)).toEqual(['new hold', 'hog go']);
   });
   it('that are new start with the least, when the others have not worked the same', async () => {
@@ -398,7 +397,7 @@ describe('documents', () => {
     expect(done.map1).toBeLessThan(10_000);
   });
 
-  it('get no more than a turn ahead when their pages come one by one', async () => {
+  it('get no advantage when their pages come one by one', async () => {
     const { add, done, spent, after } = documents();
     add('map', 1, 10_000);
     let coming = true;

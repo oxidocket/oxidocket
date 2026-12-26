@@ -931,7 +931,7 @@ place. On read, each reference is replaced by its address.
   - Costly pages take turns of half a second, and the document that has worked
     least is next, with the page nearest to the reader. So a page waits for each
     other document about as long as it works itself, however many pages that
-    has. A document that comes later starts one turn before the least of the others.
+    has. A document that comes later starts level with the least of the others.
     One whose turn is over keeps what it has drawn: `pace.js` holds the message
     that PDF.js sends itself between two portions. PDF.js ends a portion only
     after eleven orders, so `ui/vite-pdfjs.js` has it look at the clock after

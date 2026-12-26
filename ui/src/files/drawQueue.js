@@ -26,9 +26,8 @@ export const [TURN, BRIEF] = [500, 3000];
  * The permit goes round: the owner that has worked least gets it. So a page waits
  * for each other owner about as long as it works itself, however many pages they
  * have and however long those need. An owner is known while it has pages here. A
- * new one starts one turn before the least that the others have worked: it does
- * not push ahead of them for long, nor wait until they have done as much as it
- * did before.
+ * new one starts level with the least that the others have worked: it does not
+ * push ahead of them, nor wait until they have done as much as it did before.
  * @param {() => number} [atOnce]
  */
 export function createDrawQueue(atOnce = () => 1) {
@@ -51,8 +50,8 @@ export function createDrawQueue(atOnce = () => 1) {
     let owner = owners.get(key);
     if (!owner) {
       for (const job of busy) job.count();
-      const least = owners.size ? Math.min(...[...owners.values()].map((other) => other.worked)) : 0;
-      owners.set(key, (owner = { jobs: 0, worked: Math.max(0, least - TURN), begun: null }));
+      const worked = owners.size ? Math.min(...[...owners.values()].map((other) => other.worked)) : 0;
+      owners.set(key, (owner = { jobs: 0, worked, begun: null }));
     }
     owner.jobs++;
     return owner;
