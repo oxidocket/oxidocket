@@ -369,10 +369,10 @@ mod tests {
         for n in 0..3 {
             format::line(&member(1, n), &mut lines);
         }
-        assert!(sealer.write(&lines).is_empty());
+        assert_eq!(sealer.write(&lines), []);
         sealer.file(Entity::AttachmentData);
         let data = json!({ "content_id": id, "seq": 0, "data": "" });
-        assert!(sealer.write(format!("{data}\n").as_bytes()).is_empty());
+        assert_eq!(sealer.write(format!("{data}\n").as_bytes()), []);
         let written = sealer.remembered;
         let block = sealer.finish();
         let mut opener = Opener::new(&k, &block);
