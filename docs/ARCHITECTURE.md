@@ -416,8 +416,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - A hidden space, or a page in one, must cost the same number of queries as one that
   does not exist. Find and check it in one query (`work::access::find_space`,
   `pages::access::page`). `tests/spaces.rs` counts the statements.
-- The notices `space_opened` and `space_reassigned` belong to the person who owned the
-  space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
+- The notices `space_opened`, `space_reassigned` and `space_imported` belong to the
+  person who owned the space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
 - `audit::record` stores the owner at the time. In a space, an entry about a page does
   not say which one, as `pi/find` gives the ids of pages that hold an address.

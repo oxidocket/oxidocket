@@ -13,6 +13,7 @@ use crate::{
     audit::Actor,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
+    notifications,
     users::name::username_index,
     work::projects::Visibility,
 };
@@ -70,6 +71,9 @@ pub async fn insert(
     w.audit(Actor::User(by), "space.import", s.id, data).await?;
     if let Some(owner) = s.owner {
         w.tell(owner, s.id).await?;
+        if owner != by {
+            notifications::space_imported(w.conn, w.events, owner, by, s.id).await?;
+        }
     }
     Ok(())
 }

@@ -52,6 +52,7 @@ use crate::{
         },
         issues::Priority,
         lock_project,
+        projects::Visibility,
         statuses::Transition,
     },
 };
@@ -417,14 +418,15 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether the archive's member of a personal space becomes one here: its
-    /// owner is none, and a full-instance archive does not share a space with
-    /// another account than its owner chose.
+    /// owner is none, and a backup does not share a space with another account
+    /// than its owner chose. The archive of one space is not sealed, so nothing
+    /// proves that its owner chose anyone.
     fn may_share(&self, m: &MemberRecord) -> bool {
         let Some((_, owner)) = self.space_owner.filter(|(id, _)| *id == m.project_id) else {
             return true;
         };
         let local = user(self.res, m.user_id);
-        owner != Some(local) && (self.import.scope != ScopeKind::Instance || local == m.user_id)
+        self.import.scope == ScopeKind::Instance && owner != Some(local) && local == m.user_id
     }
 
     /// Records written one by one (few of them).
@@ -523,7 +525,11 @@ impl<'a> Writer<'a> {
                     id: self.ids.own(copy, s.id),
                     owner: user_opt(self.res, s.owner_id),
                     name: s.name,
-                    visibility: s.visibility,
+                    visibility: if self.import.scope == ScopeKind::Instance {
+                        s.visibility
+                    } else {
+                        Visibility::Private
+                    },
                     created_at: s.created_at,
                     updated_at: s.updated_at,
                 };

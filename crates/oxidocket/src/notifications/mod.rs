@@ -40,9 +40,10 @@
 //! ([`SHARE`]), so those of others need not wait for them. The badge counts the
 //! newest [`MAX_COUNTED`] entries, and what is slow is given up ([`in_time`]).
 //!
-//! Two kinds are about no issue. `space_opened` tells the owner of a personal
+//! Three kinds are about no issue. `space_opened` tells the owner of a personal
 //! space that an administrator opened it, `space_reassigned` a former owner that
-//! one gave it to someone else. They are what an owner can rely on, so nothing
+//! one gave it to someone else, `space_imported` an owner that one imported their
+//! space. They are what an owner can rely on, so nothing
 //! an administrator does may remove or hide them: they are written at once,
 //! also for a deactivated account, nobody can switch them off, they do not
 //! depend on who owns the space now or on the setting for spaces, and no job
@@ -120,7 +121,7 @@ macro_rules! visible {
             ".user_id, g.project_id) IS NOT NULL)
                   ELSE ",
             $n,
-            ".reasons && ARRAY['space_opened', 'space_reassigned'] END"
+            ".reasons && ARRAY['space_opened', 'space_reassigned', 'space_imported'] END"
         )
     };
 }
@@ -158,10 +159,12 @@ pub enum Reason {
     SpaceOpened,
     /// An administrator gave your personal space to someone else.
     SpaceReassigned,
+    /// An administrator imported your personal space from an archive.
+    SpaceImported,
 }
 
 impl Reason {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Mentioned,
         Self::Assigned,
         Self::Commented,
@@ -169,6 +172,7 @@ impl Reason {
         Self::Resolved,
         Self::SpaceOpened,
         Self::SpaceReassigned,
+        Self::SpaceImported,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -180,6 +184,7 @@ impl Reason {
             Self::Resolved => "resolved",
             Self::SpaceOpened => "space_opened",
             Self::SpaceReassigned => "space_reassigned",
+            Self::SpaceImported => "space_imported",
         }
     }
 
@@ -733,6 +738,18 @@ pub async fn space_reassigned(
     about_space(conn, events, former_owner, admin, space, reason, None).await
 }
 
+/// Tell the owner of a personal space that an administrator imported it.
+pub async fn space_imported(
+    conn: &mut PgConnection,
+    events: &Events,
+    owner: Uuid,
+    admin: Uuid,
+    space: Uuid,
+) -> ApiResult<()> {
+    let reason = Reason::SpaceImported;
+    about_space(conn, events, owner, Some(admin), space, reason, None).await
+}
+
 async fn about_space(
     conn: &mut PgConnection,
     events: &Events,
@@ -775,8 +792,8 @@ pub struct NotificationIssue {
     pub project_key: String,
 }
 
-/// Your personal space, which `actor` opened as an administrator, or gave to
-/// someone else.
+/// Your personal space, which `actor` opened as an administrator, gave to
+/// someone else, or imported from an archive.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct NotificationSpace {
     pub id: Uuid,
@@ -802,7 +819,7 @@ pub struct Notification {
     /// there were too many to name them all. Then `page` can also be `null`,
     /// when you can open none of those that are named.
     pub more_pages_count: i64,
-    /// For `space_opened` and `space_reassigned`: the space, which may not be
+    /// For `space_opened`, `space_reassigned` and `space_imported`: the space, which may not be
     /// yours any more.
     pub space: Option<NotificationSpace>,
     /// Who did it (`null` if their account was deleted, or for the master
@@ -891,9 +908,12 @@ impl Row {
         let r = self;
         let mut reasons: Vec<Reason> = r.reasons.iter().filter_map(|s| Reason::parse(s)).collect();
         reasons.sort();
-        let about_space = reasons
-            .iter()
-            .any(|r| matches!(r, Reason::SpaceOpened | Reason::SpaceReassigned));
+        let about_space = reasons.iter().any(|r| {
+            matches!(
+                r,
+                Reason::SpaceOpened | Reason::SpaceReassigned | Reason::SpaceImported
+            )
+        });
         let notification = Notification {
             id: r.id,
             issue: r.issue.into_issue(r.project_id),
@@ -1165,7 +1185,7 @@ impl Settings {
             Reason::Commented => self.commented,
             Reason::Updated => self.updated,
             Reason::Resolved => self.resolved,
-            Reason::SpaceOpened | Reason::SpaceReassigned => true,
+            Reason::SpaceOpened | Reason::SpaceReassigned | Reason::SpaceImported => true,
         }
     }
 }

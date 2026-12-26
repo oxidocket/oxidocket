@@ -361,6 +361,27 @@ mod tests {
     }
 
     #[test]
+    fn both_sides_count_the_same_records() {
+        let (k, id) = (key(1), Uuid::from_u128(1));
+        let mut sealer = Sealer::new(&k, id, Some(id), &people());
+        sealer.file(Entity::Members);
+        let mut lines = Vec::new();
+        for n in 0..3 {
+            format::line(&member(1, n), &mut lines);
+        }
+        assert!(sealer.write(&lines).is_empty());
+        sealer.file(Entity::AttachmentData);
+        let data = json!({ "content_id": id, "seq": 0, "data": "" });
+        assert!(sealer.write(format!("{data}\n").as_bytes()).is_empty());
+        let written = sealer.remembered;
+        let block = sealer.finish();
+        let mut opener = Opener::new(&k, &block);
+        let people = people().into_iter().collect();
+        opener.open(&block, &people, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((written, opener.remembered), (3, 3), "not the bytes");
+    }
+
+    #[test]
     fn equal_content_looks_different_elsewhere() {
         let blocks = seal(&key(1), 1, Some(1), 0);
         for other in [

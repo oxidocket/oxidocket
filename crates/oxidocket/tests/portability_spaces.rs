@@ -287,7 +287,17 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
         said.contains(&"importer imported ada's personal space"),
         "{said:?}"
     );
-    assert_eq!(count(b.db(), "notifications").await, 0);
+    // Those whose space came back are told who did it, and nobody else.
+    assert_eq!(count(b.db(), "notifications").await, 2);
+    for who in [&ada, &carol] {
+        let inbox = get(&b, who, "/notifications").await;
+        assert_eq!(
+            inbox["items"][0]["reasons"],
+            json!(["space_imported"]),
+            "{inbox}"
+        );
+        assert_eq!(inbox["items"][0]["actor"]["username"], "importer");
+    }
     let entries: Vec<String> =
         sqlx::query_scalar("SELECT data::text FROM audit_log UNION ALL SELECT result::text FROM portability_archives WHERE result IS NOT NULL UNION ALL SELECT analysis::text FROM portability_archives WHERE analysis IS NOT NULL")
             .fetch_all(b.db())
@@ -357,10 +367,11 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
         });
         let p = plan(&b, &mallory, RESTORE, archive).await;
         assert!(
-            codes(&p["warnings"]).contains(&"space_damaged"),
+            codes(&p["errors"]).contains(&"space_damaged"),
             "{file} {field}: {}",
-            p["warnings"]
+            p["errors"]
         );
+        assert_eq!(p["ready"], false);
         assert!(!spaces_of(&p).contains(&(Some("ada"), true)));
         assert_silent(&p.to_string());
     }
@@ -371,7 +382,7 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
         }
     });
     let p = plan(&b, &mallory, RESTORE, bob_changed).await;
-    assert_eq!(codes(&p["warnings"]), ["space_damaged"]);
+    assert_eq!(codes(&p["errors"]), ["space_damaged"]);
     // Blocks moved, repeated or left out.
     let edits: [fn(&mut Vec<Value>); 4] = [
         |rows| rows.swap(0, 1),
@@ -381,7 +392,7 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
     ];
     for change in edits {
         let p = plan(&b, &mallory, RESTORE, altered(&archive, SEALED, change)).await;
-        assert!(codes(&p["warnings"]).contains(&"space_damaged"), "{p}");
+        assert!(codes(&p["errors"]).contains(&"space_damaged"), "{p}");
     }
 
     // The owner is mapped to someone else, or merged with them.
@@ -436,6 +447,81 @@ async fn an_import_is_no_way_into_a_space(pool: PgPool) {
     }
 }
 
+/// The visibility and members of all spaces.
+async fn access_of(app: &TestApp) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' ', p.id, p.owner_id, p.visibility, m.user_id, m.role)
+           FROM projects p LEFT JOIN project_members m ON m.project_id = p.id
+          WHERE p.kind = 'personal' ORDER BY 1",
+    )
+    .fetch_all(app.db())
+    .await
+    .unwrap()
+}
+
+/// The archive of a project cannot name members of a project or a space that is
+/// here already.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_project_archive_adds_nobody_to_what_is_here(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let w = world(&app).await;
+    let other = team(&app, "SEC").await;
+    let sec: Uuid = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'SEC'")
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+    let archive = export(&app, &w.root, "/api/v1/projects/OPS/export").await;
+    let all = "SELECT concat_ws(' ', project_id, user_id, role) FROM project_members ORDER BY 1";
+    let members_now =
+        async || -> Vec<String> { sqlx::query_scalar(all).fetch_all(app.db()).await.unwrap() };
+    let before = members_now().await;
+    for there in [sec, w.space] {
+        // One more member, for a project that the archive does not have.
+        let named = altered(&archive, "members.ndjson", |rows| {
+            let mut more = rows[0].clone();
+            more["project_id"] = json!(there);
+            rows.push(more);
+        });
+        let res = upload(&app, &w.root, IMPORT, named).await;
+        assert!(
+            res.status == 422 || res.json["errors"] != json!([]),
+            "{}",
+            res.text()
+        );
+        // The project itself claims to be the one that is here.
+        let mut posing = archive.clone();
+        for (name, _) in unpack(&archive) {
+            let field = if name == "projects.ndjson" {
+                "id"
+            } else {
+                "project_id"
+            };
+            if name.ends_with(".ndjson") {
+                posing = altered(&posing, &name, |rows| {
+                    for r in rows.iter_mut().filter(|r| r.get(field).is_some()) {
+                        r[field] = json!(there);
+                    }
+                });
+            }
+        }
+        let p = plan(&app, &w.root, IMPORT, posing).await;
+        let key = if there == sec { "COPYA" } else { "COPYB" };
+        let options = json!({ "project_key": key });
+        apply_import(&app, &w.root, p["id"].as_str().unwrap(), options).await;
+    }
+    let after = members_now().await;
+    let here = |all: &[String]| -> Vec<String> {
+        let ids = [sec.to_string(), w.space.to_string()];
+        (all.iter()
+            .filter(|m| ids.iter().any(|id| m.starts_with(id))))
+        .cloned()
+        .collect()
+    };
+    assert_eq!(here(&before), here(&after));
+    assert!(after.len() > before.len(), "the copies have members");
+    let _ = other;
+}
+
 /// An account that is here is never given a second space, or that of another.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn spaces_that_are_here_stay_as_they_are(pool: PgPool) {
@@ -450,7 +536,15 @@ async fn spaces_that_are_here_stay_as_they_are(pool: PgPool) {
         .await
         .unwrap();
     let new = space(&app, &w.ada, json!({ "name": "fresh" })).await;
+    let before = access_of(&app).await;
     let p = plan(&app, &w.root, RESTORE, archive.clone()).await;
+    let options = json!({ "project_key": "FIRST" });
+    apply_import(&app, &w.root, p["id"].as_str().unwrap(), options).await;
+    assert_eq!(
+        access_of(&app).await,
+        before,
+        "nobody gained or lost access"
+    );
     let mut found = codes(&p["warnings"]);
     found.sort_unstable();
     assert_eq!(
@@ -555,6 +649,8 @@ async fn owners_export_their_own_space(pool: PgPool) {
         let mut all = comparable(archive);
         all.remove("manifest.json");
         all.remove("users.ndjson");
+        // Whom to share it with is for its owner to say again.
+        all.remove("members.ndjson");
         all.into_iter()
             .map(|(name, data)| (name, ids(String::from_utf8(data).unwrap()).into_bytes()))
             .collect()
@@ -567,6 +663,49 @@ async fn owners_export_their_own_space(pool: PgPool) {
     done(&b, &importer, Method::PATCH, "/admin/settings", off).await;
     let p = plan(&b, &importer, IMPORT, first).await;
     assert_eq!(codes(&p["errors"]), ["personal_spaces_off"]);
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// Such an archive can be written by hand, for someone who knows nothing of it.
+/// So nobody but the owner can read what they will write there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_owners_archive_shares_nothing(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let w = world(&a).await;
+    let own = export(&a, &w.ada, OWN).await;
+    let (b, db_b) = other_instance(&pool, 79).await;
+    let importer = b.admin("importer").await;
+    let (vic, eve) = (b.user("vic").await, b.user("eve").await);
+    let open = altered(&own, "spaces.ndjson", |r| {
+        r[0]["visibility"] = json!("internal");
+    });
+    let p = plan(&b, &importer, IMPORT, open).await;
+    let who = json!({ "user_mapping": {
+        w.ada.id.to_string(): vic.id,
+        w.bob.id.to_string(): importer.id,
+    } });
+    let path = format!("/imports/{}/plan", p["id"].as_str().unwrap());
+    let p = done(&b, &importer, Method::POST, &path, who.clone())
+        .await
+        .json;
+    assert_eq!(p["errors"], json!([]));
+    assert!(codes(&p["warnings"]).contains(&"space_unshared"), "{p}");
+    let result = apply_import(&b, &importer, p["id"].as_str().unwrap(), who).await;
+    let said = result["warnings"].to_string();
+    assert!(
+        said.contains("private and shared with nobody") && said.contains("share it again"),
+        "{said}"
+    );
+    let inbox = get(&b, &vic, "/notifications").await;
+    assert_eq!(inbox["items"][0]["reasons"], json!(["space_imported"]));
+    assert_eq!(inbox["items"][0]["actor"]["username"], "importer");
+    assert!(inbox["items"][0]["space"]["id"].is_string());
+    assert!(sees(&b, &vic, &w.page).await);
+    assert!(!sees(&b, &importer, &w.page).await && !sees(&b, &eve, &w.page).await);
+    assert_eq!(get(&b, &vic, "/me/space").await["visibility"], "private");
+    let space = get(&b, &vic, "/me/space").await;
+    let path = format!("/projects/{}/members", space["id"].as_str().unwrap());
+    assert_eq!(get(&b, &vic, &path).await, json!([]));
     drop_instance(&pool, b, &db_b).await;
 }
 

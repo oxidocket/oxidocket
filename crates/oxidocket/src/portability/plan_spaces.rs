@@ -10,7 +10,8 @@
 //!
 //! The archive that an owner made of their own space is not sealed, so whoever
 //! has it can read it anyway. It goes to the account that its owner is matched
-//! with, unless the owner's own account is here.
+//! with, unless the owner's own account is here, and is shared with nobody:
+//! anyone can write such an archive, and share a space in it with themselves.
 
 use std::collections::{HashMap, HashSet};
 
@@ -105,7 +106,9 @@ pub(super) async fn plan_spaces(
         let imported = refused.is_none();
         if let Some((code, why)) = refused {
             let finding = Finding::new(code, format!("{whose} {why}"));
-            if instance {
+            // An archive that claims our key, but was not sealed with it or was
+            // changed, is not to be trusted with the rest either.
+            if instance && s.problem != Some(SpaceProblem::Damaged) {
                 &mut *warnings
             } else {
                 &mut *errors
@@ -132,6 +135,12 @@ pub(super) async fn plan_spaces(
                 warnings.push(Finding::new(
                     "space_renamed",
                     format!("{whose} gets another name, because its own is not free here"),
+                ));
+            }
+            if !instance {
+                warnings.push(Finding::new(
+                    "space_unshared",
+                    format!("{whose} arrives private and shared with nobody, whatever it was before. Its owner can share it again under \"Sharing and settings\" in the space"),
                 ));
             }
             if !instance && owner.is_some_and(UserPlan::is_new_and_inactive) {
@@ -171,7 +180,7 @@ fn refuse_restore(
         Some(SpaceProblem::Damaged) => {
             return Some((
                 "space_damaged",
-                "is left out: it, or the account of someone who can read it, was changed since the export",
+                "does not open with the key that the archive names: it, or the account of someone who can read it, was changed since the export. Such an archive is not imported at all",
             ));
         }
         None => {}

@@ -253,11 +253,12 @@ ciphertext with its tag.
   pages in two spaces look different.
 
 **To import them**, an instance needs the same secret key. It compares
-`manifest.spaces_key` with its own, and leaves the spaces out if they differ. It also
-leaves out a space that does not open, or whose owner or member has an account in
-`users.ndjson` that does not match its digest: otherwise someone could change a password
-in the archive and read the space after the import. The plan has a warning for each
-space that is left out. The rest of the archive is imported.
+`manifest.spaces_key` with its own. If they differ, it leaves the spaces out, with a
+warning in the plan for each, and imports the rest. If they are the same, every space
+must open, and the account of its owner and of each member in `users.ndjson` must match
+its digest: otherwise someone could change a password in the archive and read the space
+after the import. If not, the **whole archive is refused**, because it was changed or was
+not sealed with the key it names.
 
 ## Import rules
 
@@ -343,7 +344,8 @@ before any upgrade.
 Export a project, a set of projects or the whole instance, import it into an
 empty instance, then export again. The entity files come out byte-identical.
 This includes the bytes of files and, if the secret key is the same, the sealed
-personal spaces. The manifest differs only in `created_at`. Accounts that were **matched** to
+personal spaces. The archive of a single personal space comes back without the people it was
+shared with, and private. The manifest differs only in `created_at`. Accounts that were **matched** to
 existing local accounts (for example the importing administrator) differ too:
 they take the local account's id and profile, and references to them are updated to match. An
 import never switches local sign-on off (`local_login_enabled`), because SSO

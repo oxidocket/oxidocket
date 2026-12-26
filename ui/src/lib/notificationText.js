@@ -2,7 +2,7 @@
 
 // Words for notifications: what happened, from the reader's point of view.
 
-const ORDER = ['mentioned', 'assigned', 'resolved', 'commented', 'updated'];
+const ORDER = ['space_imported', 'mentioned', 'assigned', 'resolved', 'commented', 'updated'];
 
 const FIELD_NAMES = {
   due_date: 'due date',
@@ -29,6 +29,8 @@ function phrase(reason, n) {
       return 'commented';
     case 'updated':
       return n.fields?.length ? `changed ${fieldList(n.fields)}` : 'changed it';
+    case 'space_imported':
+      return 'imported your personal space from an archive';
     default:
       return reason;
   }

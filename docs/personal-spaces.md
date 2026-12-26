@@ -52,8 +52,9 @@ the files that they use, and whom the space is shared with. Only you can start t
 export and download the file.
 
 The file is not encrypted. Only administrators can import, so **whoever imports it for
-you can read it**. Nobody is notified about that, because it happens outside your
-space. See [Export, import and backup](data-ownership.md#your-personal-space).
+you can read it**. The imported space is private: share it again with the people you
+choose, under **Sharing and settings** in the space. You get a notification that says who
+imported it. See [Export, import and backup](data-ownership.md#your-personal-space).
 
 ## What a backup shows
 
@@ -64,7 +65,7 @@ encrypted with the secret key of the server.
 |---|---|
 | that a space exists, and whose it is | its name |
 | how much it holds in total | how many pages or files it has, or how large each is |
-| by comparing two backups, whether it changed | what changed |
+| by comparing two backups, whether it changed, by how much it grew, and roughly where in the data the first change is | what changed |
 | the accounts of everyone on the instance | whom the space is shared with, or whether everyone can read it |
 
 Someone who also has the secret key can decrypt it, just as they could read the database.
@@ -75,7 +76,8 @@ If you have another account there, your space is left out. If your account was d
 the 7 days start again. If it was deleted before the backup was made, the space has no
 owner there, and an administrator can give it away as described above. An administrator
 cannot give your space to someone else through an import, or by changing an account in the
-file. A backup with your password or email address changed does not bring your space back.
+file. A backup in which someone changed your password or email address is refused as a whole.
+You get a notification that says who restored your space. It cannot be switched off.
 
 A backup does not contain the notifications about who opened your space, nor names on
 hold. On a new instance these start empty. The audit log is not in it either.

@@ -295,7 +295,8 @@ instance under a new key. Ids and issue keys inside its history are updated
 too, so reports on the copy stay correct.
 
 Pages keep their versions with their numbers, authors and dates. Nobody is notified of
-mentions in imported texts.
+mentions in imported texts. A project archive always makes new projects. It adds nobody to
+a project or space that is here already.
 
 Text is updated too. If pages or files get new ids, links to them are rewritten, in
 every version of a page. In issue descriptions, comments and pages, `@name` mentions of a
@@ -322,17 +323,24 @@ From an **instance archive**, a personal space goes back to its owner or to nobo
 | Its owner was matched to an account with another id | It is left out (`space_owner_differs`). Choose `"create"` for them in `user_mapping`, or let them export the space themselves. |
 | Its owner's account was already deleted when the archive was made | It is imported without an owner. Nobody but the people it is shared with can read it. |
 | The secret key is another one | It is left out (`space_other_key`). |
-| The space, or the account of its owner or of someone it is shared with, was changed in the archive | It is left out (`space_damaged`). |
+| The archive names this instance's key, but a space does not open with it, or the account of its owner or of someone it is shared with was changed | Nothing is imported: the whole archive is refused (`space_damaged`). |
 | The space is here already, or its owner has another one | It is left out (`space_exists`, `space_owner_has_one`). What is here does not change. |
 
-An import never gives a space to someone else. For that, the rules for [giving a space
+The owner of each imported space gets a notification that says who imported it, unless
+they did it themselves.
+
+An import never gives a space to someone else, and never changes who can read one that is
+here already. For that, the rules for [giving a space
 away](personal-spaces.md#for-administrators) apply: the owner's account must be
 deleted, or deactivated for 7 days (the 7 days start again with the import), and the
 owner is notified. A space stays shared only with people who have the same account here.
 
 From **the archive that an owner made**, the space goes to the account that the owner is
-matched to. If the owner's own account is here, it can go only to that one. Upload it like
-a project archive, to `POST /projects/import`.
+matched to. If the owner's own account is here, it can go only to that one. It arrives
+private and shared with nobody, whatever the archive says, because nothing proves who
+wrote such a file. The owner can share it again under **Sharing and settings** in the
+space. The result of the import says so, too. Upload it like a project archive, to
+`POST /projects/import`.
 
 ## Sizing and limits
 
@@ -418,7 +426,7 @@ Guidance:
     of the archive while it was kept.
 - **Ingress.** Reverse proxies have their own limits, and ingress-nginx
   allows only 1 MB bodies by default. For uploads, set for example
-  `nginx.ingress.kubernetes.io/proxy-body-size: "256m"`,
+  `nginx.ingress.kubernetes.io/proxy-body-size: "16g"`,
   `nginx.ingress.kubernetes.io/proxy-request-buffering: "off"` and
   `nginx.ingress.kubernetes.io/proxy-read-timeout: "900"`.
 
