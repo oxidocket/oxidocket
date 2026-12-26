@@ -27,8 +27,13 @@ const FAILED = {
   unavailable: 'The preview is not available at the moment. We will try again.',
 };
 
+/** Up to this long, a reader may still be there when it is tried again. */
+const SOON = 10 * 60_000;
+/** Milliseconds until the server may be asked again. */
+const untilThen = (retryAt) => Date.parse(retryAt ?? '') - Date.now() || 0;
+
 /** @returns {Shown} */
-export function shownFor({ state, reason, content_url: url, truncated, incomplete }) {
+export function shownFor({ state, reason, content_url: url, truncated, incomplete, retry_at: retryAt }) {
   switch (state) {
     case 'ready':
       // A server that does not say it yet: only a PDF is surely complete.
@@ -41,6 +46,8 @@ export function shownFor({ state, reason, content_url: url, truncated, incomplet
     case 'too_large':
       return { kind: 'failed', note: 'This file is too large for a preview.' };
     case 'failed':
+      // It can be a day. Nobody waits for that in front of the screen.
+      if (reason === 'unavailable' && untilThen(retryAt) > SOON) return { kind: 'failed', note: 'There is no preview at the moment. Download the file to see it.' };
       return { kind: 'failed', note: Object.hasOwn(FAILED, reason) ? FAILED[reason] : FAILED.unreadable };
     default:
       return { kind: 'none' };
@@ -68,6 +75,8 @@ export function followPreview(id, onchange) {
   let timer = null;
   let unfollow = null;
   let failures = 0;
+  /** After it was asked and still says no. Longer each time: our clock may be wrong. */
+  let pause = POLL_LIVE;
   // Answers can overtake each other: only the last question counts.
   let asked = 0;
 
@@ -111,8 +120,8 @@ export function followPreview(id, onchange) {
     // Once: if the server still says so after we asked, there is no use in asking on.
     else if (state === 'available') method === 'get' ? ask('post') : later(POLL, look);
     else if (state === 'failed' && reason === 'unavailable') {
-      const wait = Date.parse(retryAt ?? '') - Date.now();
-      later(Math.max(wait || 0, method === 'post' ? POLL_LIVE : 1000), () => ask('post'));
+      later(Math.max(untilThen(retryAt), method === 'post' ? pause : 1000), () => ask('post'));
+      if (method === 'post') pause *= 2;
     }
   }
 

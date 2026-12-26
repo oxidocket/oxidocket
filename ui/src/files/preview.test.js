@@ -137,6 +137,26 @@ describe('followPreview', () => {
     expect(shown.at(-1).kind).toBe('busy');
   });
 
+  it('waits a whole day in silence, and promises nothing, when the server says so', async () => {
+    says = answer('failed', { reason: 'unavailable', retry_at: '2026-01-02T00:00:00Z' });
+    await follow();
+    expect(shown).toEqual([{ kind: 'failed', note: 'There is no preview at the moment. Download the file to see it.' }]);
+    expect(topics.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(86_399_000);
+    expect(asked()).toEqual(['GET']);
+    says = ready;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(asked()).toEqual(['GET', 'POST']);
+    expect(shown.at(-1).kind).toBe('ready');
+  });
+
+  it('asks less and less when its clock is ahead of the server', async () => {
+    says = answer('failed', { reason: 'unavailable', retry_at: '2025-12-31T00:00:00Z' });
+    await follow();
+    await vi.advanceTimersByTimeAsync(86_400_000);
+    expect(api.post.mock.calls.length).toBeLessThan(15);
+  });
+
   it('does not press a server that is of two minds', async () => {
     says = answer('available');
     await follow();
