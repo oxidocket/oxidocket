@@ -1037,6 +1037,9 @@ it('a description refused while you were back at it is still unsaved', async () 
   await leave();
   await goOn();
   await write('Description', '');
+  // Asked again meanwhile: the store shows what is on its way as if it were there.
+  Object.assign(issue, { priority: 'high', updated_at: '2026-01-03T00:00:00Z' });
+  emit('issue.updated', { fields: ['priority'] });
   await settle();
   sent.reject(new Error('offline'));
   await vi.waitFor(() => expect(toasts.items.at(-1)?.message).toContain(`${issue.key} wasn't updated`));
