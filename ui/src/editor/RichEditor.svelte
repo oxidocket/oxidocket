@@ -381,7 +381,7 @@
   {:else if phase !== 'ready'}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (it takes the typing until the editor is there) -->
     <div class="text pad" tabindex="0" role="textbox" aria-multiline="true" aria-busy="true" {...field} onkeydown={keepTyping} {@attach standIn}>
-      <Markdown {project} source={value} />
+      <Markdown {project} source={value} still />
     </div>
   {/if}
   {#if mode === RICH}

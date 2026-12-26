@@ -1,0 +1,236 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+<script>
+  // A file in a text: its card with the size, and its preview if the author
+  // wants one and there is one. The card is not ours: it is a link in the text
+  // that also works alone, and whatever goes wrong here, it is what is left.
+  import { mount, unmount, untrack } from 'svelte';
+  import Button from '../components/Button.svelte';
+  import Icon from '../components/Icon.svelte';
+  import Spinner from '../components/Spinner.svelte';
+  import { api, BASE } from '../lib/api.js';
+  import { extensionOf } from '../lib/fileNames.js';
+  import { formatBytes } from '../routes/admin/lib/text.js';
+  import { followPreview } from './preview.js';
+  import ViewerFrame from './ViewerFrame.svelte';
+
+  /** `host`: the block in the text; it holds the `card` and us. They are others when the text was drawn again.
+   * @type {{ host: HTMLElement, card: HTMLElement, id: string, label: string, preview: boolean }} */
+  let { host, card, id, label, preview } = $props();
+
+  const href = $derived(`${BASE}/attachments/${id}/content`);
+  /** How long a document stays open after it left the view. */
+  const LINGER = 10_000;
+
+  // ---- in view ----------------------------------------------------------
+  let near = $state(false);
+  $effect(() => {
+    if (!globalThis.IntersectionObserver) return void (near = true);
+    let timer;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        clearTimeout(timer);
+        if (entry.isIntersecting) near = true;
+        else timer = setTimeout(() => (near = false), LINGER);
+      },
+      { rootMargin: '400px' },
+    );
+    observer.observe(host);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+    };
+  });
+
+  // ---- the card ---------------------------------------------------------
+  let size = $state(null);
+  let gone = $state(false);
+  $effect(() => {
+    if (!near || size !== null || gone) return;
+    api.get(`/attachments/${id}`).then(
+      (file) => (size = file.size_bytes),
+      (e) => e.status === 404 && (gone = true),
+    );
+  });
+  $effect(() => {
+    if (size === null && !gone) return;
+    const detail = document.createElement('span');
+    detail.className = 'md-file-size';
+    detail.textContent = gone ? 'Not available' : formatBytes(size);
+    card.querySelector('.md-file-name')?.append(detail);
+    // The link would only lead to an error.
+    if (gone) card.removeAttribute('href');
+    return () => detail.remove();
+  });
+
+  // ---- the preview ------------------------------------------------------
+  /** Goes up when someone asks to try again. */
+  let attempt = $state(0);
+  /** @type {import('./preview.js').Shown|null} */ let shown = $state.raw(null);
+  const url = $derived(shown?.kind === 'ready' ? shown.url : null);
+  $effect(() => {
+    void attempt;
+    if (preview && near && !gone) return followPreview(id, (next) => (shown = next));
+  });
+  $effect(() => {
+    if (shown?.kind === 'gone') gone = true;
+  });
+
+  const PROBLEMS = {
+    password: 'No preview: this PDF is protected by a password. Download it to open it.',
+    damaged: 'No preview: this PDF is damaged, or of a kind that cannot be shown here.',
+    slow: 'No preview: this PDF takes too long to draw.',
+    offline: 'The document could not be loaded. Check your connection.',
+    changed: 'The document has changed.',
+    code: 'The viewer could not be loaded. Check your connection, or reload the page.',
+  };
+  let problem = $state('');
+  let doc = $state.raw(null);
+  let PdfView = $state.raw(null);
+  const again = () => {
+    problem = '';
+    attempt++;
+  };
+
+  $effect(() => {
+    void attempt;
+    if (!url || !near || untrack(() => problem)) return;
+    const leaving = new AbortController();
+    open(url, leaving.signal);
+    return () => {
+      leaving.abort();
+      doc = null;
+    };
+  });
+  async function open(from, signal) {
+    let viewer;
+    try {
+      viewer = await Promise.all([import('./pdfDocument.js'), import('./PdfView.svelte')]);
+    } catch (e) {
+      console.warn('The PDF viewer could not be loaded', e);
+      if (!signal.aborted) problem = 'code';
+      return;
+    }
+    if (signal.aborted) return;
+    const failed = ({ reason }) => {
+      if (signal.aborted) return;
+      doc = null;
+      if (reason === 'gone') gone = true;
+      else problem = reason;
+    };
+    try {
+      const opened = await viewer[0].openPdf(from, { signal, onproblem: failed });
+      if (signal.aborted) return;
+      PdfView = viewer[1].default;
+      tall = opened.size.height / opened.size.width;
+      doc = opened;
+    } catch (e) {
+      failed(e);
+    }
+  }
+
+  // A PDF has a preview, so its room is there from the start. The others get it when theirs is ready.
+  const framed = $derived(preview && !gone && !problem && (shown ? shown.kind === 'ready' : extensionOf(label) === 'PDF'));
+  const note = $derived.by(() => {
+    if (!preview || framed) return '';
+    return gone ? 'This file was deleted, or you can no longer read it.' : problem ? PROBLEMS[problem] : (shown?.note ?? '');
+  });
+  const retry = $derived(!gone && (['offline', 'changed', 'code'].includes(problem) || !!shown?.again));
+  $effect(() => {
+    const block = host;
+    block.classList.toggle('md-shown', framed);
+    return () => block.classList.remove('md-shown');
+  });
+
+  // ---- place, and full screen --------------------------------------------
+  let tall = $state(Math.SQRT2);
+  let at = $state(0);
+  /** @type {{ show: (index: number) => void, settle: () => void }} */ let viewer = $state();
+  let full = $state(false);
+  /** @type {HTMLElement} */ let frame = $state();
+
+  // Another block took us in: what scrolls has lost its place.
+  $effect(() => {
+    void host;
+    untrack(() => viewer)?.settle();
+  });
+
+  // Outside of the text, which may be drawn again or belong to an editor.
+  $effect(() => {
+    if (!full || !doc) return;
+    let app = null;
+    let left = false;
+    const opener = document.activeElement;
+    import('./FullView.svelte').then(({ default: FullView }) => {
+      if (left) return;
+      app = mount(FullView, {
+        target: document.body,
+        props: {
+          label,
+          view: { doc, href, cut: !!untrack(() => shown)?.cut, start: untrack(() => at), onpage: (index) => (at = index) },
+          opener: () => opener,
+          onclose() {
+            viewer?.show(at);
+            full = false;
+          },
+        },
+      });
+    }, () => (full = false));
+    return () => {
+      left = true;
+      if (app) unmount(app);
+      full = false;
+    };
+  });
+</script>
+
+{#if framed}
+  <div class="frame" bind:this={frame}>
+    {#if doc && PdfView}
+      <PdfView bind:this={viewer} {doc} {label} {href} cut={shown?.cut} start={at} paused={full} onpage={(index) => (at = index)} ontoggle={() => (full = true)} />
+    {:else}
+      <ViewerFrame {label} {href} {tall}>
+        <div class="paper" style:aspect-ratio="1 / {tall}">{#if near}<Spinner size={22} label="Loading {label}" />{/if}</div>
+      </ViewerFrame>
+    {/if}
+  </div>
+{/if}
+<div class="note" class:said={note}>
+  {#if note}{#if shown?.kind === 'busy'}<Spinner size={14} />{:else}<Icon name="info" size={15} />{/if}{/if}
+  <span role="status">{note}</span>
+  {#if note && retry}<Button size="sm" variant="ghost" onclick={again}>Try again</Button>{/if}
+</div>
+
+<style>
+  .paper {
+    display: grid;
+    place-items: center;
+    place-content: start center;
+    width: calc(100% - 20px);
+    max-height: calc(100% - 12px);
+    margin: 0 10px;
+    padding-top: min(22%, 160px);
+    background: #fff;
+    color: #0f7d55;
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08);
+    translate: 0 12px;
+  }
+  .note.said {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1-5) var(--space-1) 0;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+  }
+  .note > :global(svg) {
+    flex: none;
+  }
+  @media print {
+    .frame,
+    .note {
+      display: none !important;
+    }
+  }
+</style>

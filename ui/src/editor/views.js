@@ -9,6 +9,7 @@ import '../styles/editor.css';
 import { $view } from '@milkdown/utils';
 import { extensionOf } from '../lib/fileNames.js';
 import { imagePolicy } from '../lib/markdown.js';
+import { showFile } from '../files/fileViews.svelte.js';
 
 const el = (tag, className = '', text = '') => {
   const node = document.createElement(tag);
@@ -39,13 +40,14 @@ const sameMarkup = (a, b) => a.type === b.type && JSON.stringify(a.attrs) === JS
 
 /** A node view that is drawn again when its attributes change and otherwise left alone. */
 const block = (draw) => (node) => {
-  const { dom, contentDOM } = draw(node);
+  const { dom, contentDOM, ...own } = draw(node);
   dom.dataset.block = node.type.name;
   return {
     dom,
     contentDOM,
     update: (next) => sameMarkup(node, next) && ((node = next), true),
     ignoreMutation: (m) => m.type !== 'selection' && !contentDOM?.contains(m.target),
+    ...own,
   };
 };
 
@@ -74,7 +76,10 @@ export function nodeViews({ remoteImages, node }) {
       const card = el('div', 'md-file-card');
       card.append(el('span', 'md-file-type', extensionOf(attrs.label)), el('span', 'md-file-name', attrs.label));
       dom.append(card);
-      return { dom };
+      const file = showFile(dom, { card, id: attrs.ref, label: attrs.label, preview: attrs.view === 'preview' });
+      // What happens in the viewer, selecting its text too, is not editing.
+      const inViewer = (target) => dom !== target && !card.contains(target);
+      return { dom, destroy: file.destroy, stopEvent: (e) => inViewer(e.target) && !/^drag|^drop/.test(e.type), ignoreMutation: (m) => m.type !== 'selection' || inViewer(m.target) };
     }),
     layout_table: block(({ attrs }) => {
       const dom = el('div', 'md-table');

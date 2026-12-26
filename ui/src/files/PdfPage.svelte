@@ -1,0 +1,208 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+<script>
+  // One page of a document: its picture, the text over it, and its links. It
+  // exists only while it is in view or next to it.
+  import { onDestroy, untrack } from 'svelte';
+  import { paintHits } from './highlights.js';
+  import { canvasSize } from './pageLayout.js';
+  import { empty, maxPixels } from './pdfDocument.js';
+
+  /**
+   * @type {{ doc: any, index: number, count: number, size: { width: number, height: number }, density: number,
+   *          distance: () => number, hits?: import('./findText.js').Hit[], found?: import('./findText.js').Hit|null,
+   *          onsize: (index: number, size: { width: number, height: number }) => void,
+   *          ongoto: (target: any) => void, onfound: (place: DOMRect) => void }}
+   * `size`: on the screen. `distance` from the reader, in pages. `hits`: what was searched for, `found` the one to show.
+   */
+  let { doc, index, count, size, density, distance, hits, found, onsize, ongoto, onfound } = $props();
+
+  /** @type {HTMLElement} */ let paper;
+  /** @type {HTMLElement} */ let layer;
+  /** @type {HTMLCanvasElement|null} */ let canvas = null;
+  let page = $state.raw(null);
+  let drawn = $state(false);
+  let failed = $state(false);
+  let text = $state.raw(null);
+  let links = $state.raw([]);
+  let gone = false;
+
+  const fail = (e) => {
+    if (gone || e?.name === 'AbortError') return;
+    console.warn(`Page ${index + 1} cannot be shown`, e);
+    failed = true;
+  };
+
+  untrack(() => doc.page(index)).then((loaded) => {
+    if (gone) return;
+    page = loaded;
+    onsize(index, loaded.size);
+  }, fail);
+
+  const wanted = $derived(canvasSize(size, density, maxPixels()));
+  $effect(() => {
+    const { width, height } = wanted;
+    if (!page || (canvas?.width === width && canvas.height === height)) return;
+    const leaving = new AbortController();
+    // While someone zooms, the old picture is stretched.
+    const wait = setTimeout(async () => {
+      try {
+        const next = await page.draw({ width, height }, distance, leaving.signal);
+        if (leaving.signal.aborted) return empty(next);
+        next.setAttribute('role', 'presentation');
+        canvas ? canvas.replaceWith(next) : paper.prepend(next);
+        empty(canvas);
+        canvas = next;
+        drawn = true;
+      } catch (e) {
+        fail(e);
+      }
+    }, canvas ? 150 : 0);
+    return () => {
+      clearTimeout(wait);
+      leaving.abort();
+    };
+  });
+
+  // What can be seen comes first.
+  $effect(() => {
+    if (!drawn) return;
+    page.text(layer).then((laid) => !gone && (text = laid), fail);
+    page.links().then((all) => !gone && (links = all), () => {});
+  });
+
+  $effect(() => {
+    if (text && hits?.length) return paintHits(text, hits, found, untrack(() => onfound));
+  });
+
+  onDestroy(() => {
+    gone = true;
+    empty(canvas);
+    page?.release();
+  });
+
+  // Dragging over a place without text would select half of the page. A block
+  // after the text catches the end of the selection, as in PDF.js's viewer.
+  let selecting = $state(false);
+</script>
+
+<svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} />
+
+<div class="leaf" role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
+  {#if failed}<p class="failed">This page cannot be shown.</p>{/if}
+  <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
+  <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
+    <div bind:this={layer}></div>
+    <div class="end"></div>
+  </div>
+  {#each links as { href, target, style }, i (i)}
+    {#if href}
+      <a class="link" {href} {style} title={href} aria-label={href} target="_blank" rel="noopener noreferrer nofollow"></a>
+    {:else}
+      <button type="button" class="link" {style} aria-label="Go to the linked place" onclick={() => ongoto(target)}></button>
+    {/if}
+  {/each}
+</div>
+
+<style>
+  /* Paper is white in both themes. */
+  .leaf {
+    position: absolute;
+    background: #fff;
+    color-scheme: only light;
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08), 0 1px 4px rgb(0 0 0 / 0.18);
+  }
+  .leaf > :global(canvas) {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .failed {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    color: #4b5d58;
+  }
+  /* The text layer, after PDF.js's own style sheet. */
+  .text,
+  .text > :global(div) {
+    position: absolute;
+    inset: 0;
+    transform-origin: 0 0;
+  }
+  .text {
+    overflow: clip;
+    line-height: 1;
+    letter-spacing: normal;
+    word-spacing: normal;
+    text-align: initial;
+    -webkit-text-size-adjust: none;
+    text-size-adjust: none;
+    forced-color-adjust: none;
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
+  }
+  .text > :global([data-main-rotation='90']) {
+    transform: rotate(90deg) translateY(-100%);
+  }
+  .text > :global([data-main-rotation='180']) {
+    transform: rotate(180deg) translate(-100%, -100%);
+  }
+  .text > :global([data-main-rotation='270']) {
+    transform: rotate(270deg) translateX(-100%);
+  }
+  .text :global(:is(span, br)) {
+    --font-height: 0;
+    --scale-x: 1;
+    --rotate: 0deg;
+    position: absolute;
+    z-index: 1;
+    color: transparent;
+    font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height));
+    white-space: pre;
+    cursor: text;
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(calc(1 / var(--min-font-size)));
+    transform-origin: 0 0;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .text :global(::selection) {
+    background: rgb(15 125 85 / 0.32);
+    color: transparent;
+  }
+  .text :global(br::selection) {
+    background: transparent;
+  }
+  :global(::highlight(pdf-hits)) {
+    background-color: rgb(242 166 0 / 0.35);
+  }
+  :global(::highlight(pdf-found)) {
+    background-color: rgb(231 102 36 / 0.6);
+  }
+  .text > .end {
+    top: 100%;
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .selecting > .end {
+    top: 0;
+  }
+  .link {
+    position: absolute;
+    z-index: 2;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .link:hover {
+    background: rgb(15 125 85 / 0.14);
+  }
+  .link:focus-visible {
+    outline: 2px solid #0c7650;
+  }
+</style>

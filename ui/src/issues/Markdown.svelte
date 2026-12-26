@@ -3,6 +3,7 @@
 <script>
   // The only place untrusted Markdown becomes HTML: renderMarkdown sanitises
   // it (lib/markdown.js). Never render issue text with {@html} anywhere else.
+  import { onDestroy } from 'svelte';
   import '../styles/markdown.css';
   import { renderMarkdown } from '../lib/markdown.js';
   import { session } from '../state/session.svelte.js';
@@ -10,8 +11,9 @@
   import { mentionResolver, requestMentions } from '../state/mentions.svelte.js';
 
   /** `project` (key): resolve @mentions of people who can see it into chips.
-   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string }} */
-  let { source, empty = '', compact = false, project = '' } = $props();
+   * `still`: its files are only shown as cards, without their sizes and previews.
+   * @type {{ source: string|null|undefined, empty?: string, compact?: boolean, project?: string, still?: boolean }} */
+  let { source, empty = '', compact = false, project = '', still = false } = $props();
   const names = $derived(project ? mentionNames(source) : []);
   $effect(() => requestMentions(project, names));
   // Remote images only if you opted in (Settings, Appearance): they reveal your IP.
@@ -21,12 +23,23 @@
       mentions: names.length ? mentionResolver(project) : undefined,
     }),
   );
+
+  // What shows files is loaded for a text that has one. Without it they are links.
+  /** @type {HTMLElement} */ let box = $state();
+  /** @type {Promise<{ update: (box: HTMLElement|null) => void, destroy: () => void }>|null} */ let files = null;
+  $effect(() => {
+    const here = box ?? null;
+    if (still || !(html.includes('class="md-file ') || files)) return;
+    files ??= import('../files/fileViews.svelte.js').then((m) => m.fileViews());
+    files.then((views) => views.update(here), (e) => console.warn('Files are shown as links only', e));
+  });
+  onDestroy(() => files?.then((views) => views.destroy(), () => {}));
 </script>
 
 <!-- A boundary, so one unrenderable comment never takes down the feed around it. -->
 <svelte:boundary onerror={(e) => console.warn('Markdown failed to render', e)}>
   {#if html}
-    <div class="markdown" class:compact>{@html html}</div>
+    <div class="markdown" class:compact bind:this={box}>{@html html}</div>
   {:else if empty}
     <p class="markdown-empty">{empty}</p>
   {/if}
