@@ -23,7 +23,8 @@
   import { navigate } from '../../state/nav.svelte.js';
   import { session } from '../../state/session.svelte.js';
   import { saved, toast } from '../../state/toasts.svelte.js';
-  import { createToken, loadTokens, revokeToken, serverNow, setTokenExpiry, tokens } from '../../state/tokens.svelte.js';
+  import { serverNow } from '../../lib/clock.js';
+  import { createToken, loadTokens, revokeToken, setTokenExpiry, tokens } from '../../state/tokens.svelte.js';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused, WRITES_PAUSED } from '../../state/instance.svelte.js';
 

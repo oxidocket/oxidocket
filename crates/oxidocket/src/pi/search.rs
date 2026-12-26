@@ -39,6 +39,8 @@ const TEXT_COLUMNS: &[(&str, &str, &str, &str)] = &[
     ("i.summary", "issues", "i.id", "summary"),
     ("i.description", "issues", "i.id", "description"),
     ("c.body", "comments", "c.id", "body"),
+    ("g.title", "pages", "g.id", "title"),
+    ("g.body", "pages", "g.id", "body"),
 ];
 
 /// Whether a column searched as text has an owner here: a test requires this

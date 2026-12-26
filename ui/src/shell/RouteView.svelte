@@ -20,8 +20,9 @@
   let announcement = $state('');
   let lastPath = null;
   async function arrive(path, isPublic) {
-    if (path === lastPath) return;
+    const same = path === lastPath || nav.corrected;
     lastPath = path;
+    if (same) return;
     await tick();
     if (!isPublic && !document.querySelector('dialog[open]')) focusPageHeading(document.getElementById('main'));
     // Let App update document.title first, then announce it.

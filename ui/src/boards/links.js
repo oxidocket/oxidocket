@@ -4,8 +4,18 @@
 // board" and the project's Boards button open it), and palette commands
 // for a project's boards.
 
+import { onForget } from '../lib/forget.js';
+
 const KEY = 'oxidocket.lastBoard';
 const LAST = '*';
+
+onForget(() => {
+  try {
+    globalThis.localStorage?.removeItem(KEY);
+  } catch {
+    /* nothing kept */
+  }
+});
 
 /** `/projects/OXI/boards[/<id>[/tab]]` */
 export const boardHref = (projectKey, boardId, tab) => `/projects/${encodeURIComponent(projectKey)}/boards${boardId ? `/${boardId}` : ''}${tab ? `/${tab}` : ''}`;

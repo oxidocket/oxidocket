@@ -73,7 +73,8 @@
       const sel = results.findIndex((i) => selected.has(i.id));
       active = Math.max(0, sel);
       reposition();
-      // Hidden elements can't take focus: wait until it is placed and visible.
+      // Placed first, or focus would scroll. (Until then it is transparent and not
+      // hidden: with reduced motion, what was hidden can't take focus yet.)
       await tick();
       input?.focus();
     });
@@ -155,7 +156,7 @@
     style:top="{pos.top}px"
     style:left="{pos.left}px"
     style:width="{width}px"
-    style:visibility={placed ? null : 'hidden'}
+    style:opacity={placed ? null : 0}
     data-placement={pos.placement}
   >
     <div class="search">

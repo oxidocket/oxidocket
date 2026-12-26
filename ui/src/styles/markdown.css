@@ -1,0 +1,349 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+
+/* Rendered Markdown: the reading view (issues/Markdown.svelte) and the text
+   inside the rich editor, so both look the same. */
+.markdown {
+  font-size: var(--text-md);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  max-width: 75ch;
+}
+.markdown > :first-child,
+.markdown .md-column > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child,
+.markdown .md-column > :last-child {
+  margin-bottom: 0;
+}
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown .md-grid {
+  margin: 0 0 var(--space-3);
+}
+.markdown.compact p {
+  margin-bottom: var(--space-2);
+}
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  margin: var(--space-5) 0 var(--space-2);
+  font-size: var(--text-lg);
+}
+.markdown h1 {
+  font-size: var(--text-xl);
+}
+.markdown ul,
+.markdown ol {
+  padding-left: var(--space-6);
+}
+.markdown li + li {
+  margin-top: var(--space-1);
+}
+/* A task: the checkbox stands before the text, and lists in it start at the text. */
+.markdown li:has(> input[type='checkbox'], > p:first-child > input[type='checkbox']) {
+  list-style: none;
+  margin-left: calc(-1 * var(--space-5));
+  padding-left: 22px;
+}
+.markdown input[type='checkbox'] {
+  width: 13px;
+  margin: 0 5px 0 -22px;
+  accent-color: var(--accent-solid);
+  vertical-align: -1px;
+}
+.markdown blockquote {
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-muted);
+}
+.markdown code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-3);
+}
+.markdown pre {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+}
+.markdown pre code {
+  padding: 0;
+  background: none;
+}
+/* The grid scrolls, not the table: a table that is no `display: table` is none for a screen reader. */
+.markdown .md-grid {
+  overflow-x: auto;
+}
+.markdown table {
+  border-collapse: collapse;
+}
+/* A column is as wide as its longest word, but an address or code does not make it wide. */
+.markdown :is(th, td) {
+  overflow-wrap: break-word;
+}
+.markdown :is(th, td) :is(a, code, .bare-link) {
+  overflow-wrap: anywhere;
+}
+.markdown .md-word {
+  white-space: nowrap;
+}
+.markdown :is(th, td):has(a, code, .bare-link) {
+  min-width: 14ch;
+}
+.markdown th,
+.markdown td {
+  padding: var(--space-1-5) var(--space-3);
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.markdown th {
+  background: var(--surface-2);
+}
+/* Room for the controls (styles/tables.css): nothing moves when they come. */
+.markdown .md-grid th {
+  padding-right: 28px;
+}
+.markdown .md-grid:where(.md-filterable) th {
+  padding-right: 48px;
+}
+.markdown :is(th, td)[align='center'] {
+  text-align: center;
+}
+.markdown :is(th, td)[align='right'] {
+  text-align: right;
+}
+.markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: var(--space-4) 0;
+}
+.markdown img {
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+}
+.markdown .markdown-fallback,
+.markdown-fallback {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-sans);
+  max-height: 24em;
+  overflow: auto;
+}
+.markdown .mention {
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+/* What a text refers to (lib/referenceChips.js; editor/references.svelte.js shows the same). */
+.markdown.waits {
+  opacity: 0;
+}
+.markdown .ref {
+  color: var(--text);
+  text-decoration: none;
+}
+.markdown .ref-title {
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+.markdown .ref:hover .ref-title {
+  text-decoration-color: var(--accent);
+}
+.markdown .ref-icon {
+  display: inline-block;
+  width: 1.05em;
+  height: 1.05em;
+  margin-right: 0.25em;
+  vertical-align: -0.17em;
+  color: var(--text-muted);
+}
+.markdown .ref-key {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+.markdown .ref-status {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--neutral-soft);
+  color: var(--neutral-soft-text);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.markdown .is-doing .ref-status {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.markdown .is-done .ref-status {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+}
+.markdown .ref-bare {
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+.markdown .ref-bare.is-done {
+  color: var(--text-muted);
+}
+/* In the editor, what is not in the text itself. It begins with a space, which goes away where a line breaks. */
+.markdown .ref-now {
+  white-space: normal;
+  user-select: none;
+}
+.markdown .ref-now .ref-title {
+  text-decoration: none;
+}
+.markdown .ref-leads {
+  color: var(--text-muted);
+}
+.markdown .ref-leads::before {
+  content: ' → ' / '';
+}
+.markdown-empty {
+  color: var(--text-faint);
+  font-style: italic;
+}
+/* Phones: long code lines wrap rather than scroll sideways. */
+@media (max-width: 560px) {
+  .markdown pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* ---- Layout blocks (lib/layoutBlocks.js) ---- */
+.markdown .md-figure,
+.markdown .md-file,
+.markdown .md-table,
+.markdown .md-columns {
+  margin: 0 0 var(--space-3);
+}
+.markdown .md-w-25 {
+  width: 25%;
+}
+.markdown .md-w-33 {
+  width: 33.333%;
+}
+.markdown .md-w-50 {
+  width: 50%;
+}
+.markdown .md-w-66 {
+  width: 66.667%;
+}
+.markdown .md-w-75 {
+  width: 75%;
+}
+.markdown :is(.md-figure, .md-file) {
+  min-width: min(100%, 180px);
+  clear: both;
+}
+.markdown .md-align-center {
+  margin-inline: auto;
+}
+/* Text flows around what stands left or right. */
+.markdown .md-align-left:not(.md-w-100) {
+  float: left;
+  margin: var(--space-1) var(--space-5) var(--space-3) 0;
+}
+.markdown .md-align-right:not(.md-w-100) {
+  float: right;
+  margin: var(--space-1) 0 var(--space-3) var(--space-5);
+}
+.markdown .md-align-full {
+  width: 100%;
+}
+.markdown:has(.md-align-left, .md-align-right) {
+  display: flow-root;
+}
+.markdown :is(h1, h2, h3, hr, .md-table, .md-columns) {
+  clear: both;
+}
+.markdown .md-figure img {
+  display: block;
+  width: 100%;
+  border-radius: var(--radius-md);
+}
+.markdown figcaption {
+  padding-top: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  text-align: center;
+}
+.markdown .md-file a {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2-5) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color var(--dur-1) var(--ease-out);
+}
+.markdown .md-file a:hover {
+  border-color: var(--border-strong);
+}
+.markdown .md-file-type {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-width: 38px;
+  height: 30px;
+  padding: 0 var(--space-1-5);
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: var(--weight-bold);
+}
+.markdown .md-file-name {
+  min-width: 0;
+  font-weight: var(--weight-medium);
+}
+/* Side by side while each has room, else one under the other. */
+.markdown .md-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: var(--space-4) var(--space-6);
+}
+.markdown .md-column {
+  min-width: 0;
+}
+.markdown .md-table .md-grid {
+  margin: 0;
+}
+.markdown th[aria-sort]::after {
+  content: ' ↑' / '';
+  color: var(--accent);
+}
+.markdown th[aria-sort='descending']::after {
+  content: ' ↓' / '';
+}
+@media (max-width: 560px) {
+  .markdown :is(.md-figure, .md-file) {
+    float: none;
+    width: 100%;
+    margin-inline: 0;
+  }
+}

@@ -152,12 +152,14 @@ async fn everything_but_administration_refuses_it(pool: PgPool) {
 }
 
 /// Administrator operations that belong to a user account (uploads and
-/// exports are private to whoever made them), so the key gets a 403.
-const NEED_AN_ACCOUNT: [&str; 8] = [
+/// exports are private to whoever made them, and the owner of a space learns who
+/// opened it), so the key gets a 403.
+const NEED_AN_ACCOUNT: [&str; 9] = [
     "applyImport",
     "deleteImport",
     "exportInstance",
     "getImport",
+    "openSpaceAsAdmin",
     "planImport",
     "uploadInstanceImport",
     "uploadJiraImport",

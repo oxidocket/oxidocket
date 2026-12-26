@@ -108,7 +108,8 @@ impl Row {
     }
 }
 
-/// Projects with the role of user `$1` in each (`my_role`, null if hidden).
+/// Projects with the role of user `$1` in each (`my_role`, null if hidden),
+/// without personal spaces.
 macro_rules! select {
     ($rest:literal) => {
         concat!(
@@ -122,6 +123,7 @@ macro_rules! select {
                         project_role_of($1, p.id) AS my_role
                    FROM projects p
               LEFT JOIN users l ON l.id = p.lead_id
+                  WHERE p.kind = 'team'
              ) p ",
             $rest
         )
@@ -438,11 +440,7 @@ pub async fn update(
     errors.finish()?;
 
     // The project row first (see `comments::update`): then its values.
-    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| ApiError::not_found("project"))?;
+    super::lock_project(conn, id).await?;
     let before = get(&mut *conn, secret, actor, id).await?;
     // Under the lock: another request may just have switched the other one off.
     let mut errors = FieldErrors::default();

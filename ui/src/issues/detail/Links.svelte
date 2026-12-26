@@ -10,6 +10,7 @@
   import PickButton from '../PickButton.svelte';
   import { tick } from 'svelte';
   import { api } from '../../lib/api.js';
+  import { withNew } from '../../lib/lists.js';
   import { parseIssueKey } from '../../lib/issueFilters.js';
   import { stripBidi } from '../../lib/text.js';
   import { issuePaths } from '../../lib/prefetch.js';
@@ -18,7 +19,7 @@
   import { openIssue } from '../jump.js';
 
   /** @type {{ issue: any, meta: any, rev?: number }} */
-  let { issue, meta, rev = 0 } = $props();
+  let { issue, meta, level = 3, rev = 0 } = $props();
 
   let links = $state.raw([]);
   let adding = $state(false);
@@ -75,12 +76,12 @@
   }
 
   async function remove(link) {
-    const before = links;
+    const at = path;
     links = links.filter((l) => l.id !== link.id);
     try {
-      await api.delete(`${path}/${link.id}`);
+      await api.delete(`${at}/${link.id}`);
     } catch (e) {
-      links = before;
+      if (at === path) links = withNew(links, link);
       failToast(`Couldn't remove the link`, e);
     }
   }
@@ -95,7 +96,7 @@
 {#if links.length || meta.canEdit}
   <section class="links" aria-labelledby="links-h" bind:this={section}>
     <header>
-      <h3 id="links-h">Linked issues</h3>
+      <svelte:element this={`h${level}`} id="links-h" class="heading">Linked issues</svelte:element>
       {#if meta.canEdit && !adding}
         <button type="button" class="add" onclick={startAdding}><Icon name="link" size={15} />Link</button>
       {/if}
@@ -123,7 +124,7 @@
     {/if}
 
     {#each groups as g (g.id)}
-      <h4>{g.label}</h4>
+      <svelte:element this={`h${level + 1}`} class="kind">{g.label}</svelte:element>
       <ul>
         {#each g.links as l (l.id)}
           <li>
@@ -148,17 +149,17 @@
     align-items: center;
     margin-bottom: var(--space-2);
   }
-  h3 {
+  .heading {
     font-size: var(--text-md);
   }
-  h4 {
+  .kind {
     margin: var(--space-3) 0 var(--space-1);
     font-family: var(--font-sans);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
     color: var(--text-muted);
   }
-  h4:first-letter {
+  .kind:first-letter {
     text-transform: uppercase;
   }
   .add {

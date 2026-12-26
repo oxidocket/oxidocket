@@ -99,6 +99,7 @@ manifests: [Kubernetes without Helm](docs/deploy.md#4-kubernetes-without-helm).
 |-------|---------------|
 | [Deploy](docs/deploy.md) | Compose, the container image, the Helm chart, plain manifests and production checklist |
 | [Operate](docs/operations.md) | Every `OXIDOCKET_*` setting, metrics and alerts, scaling, backup and restore, upgrades, troubleshooting |
+| [Personal spaces](docs/personal-spaces.md) | Who can read a private space, names, what administrators can do |
 | [Architecture](docs/ARCHITECTURE.md) | Design principles, layout, conventions and how to contribute code |
 | [Export and import](docs/data-ownership.md) | Export projects or the whole instance, backups, moving to another instance, importing from Jira, sizing |
 | [Archive format](docs/export-format.md) | The `.tar.zst` export archive, file by file, and the import rules |

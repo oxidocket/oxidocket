@@ -34,40 +34,45 @@ const PERSONAL: [&str; 5] = [
     "external_id",
 ];
 
+/// The name of a personal space, too: often that of its owner.
+const NAMED: [(&str, &[&str]); 2] = [("users", &PERSONAL), ("spaces", &["name"])];
+
 /// Table, column, field and archive: the same sealed value does not open in
 /// another upload, for another archive user or as another field.
 fn aad(archive_id: Uuid, field: &str, user_id: &str) -> Vec<u8> {
     format!("portability_archives.analysis.{field}:{archive_id}:{user_id}").into_bytes()
 }
 
-/// Apply `change(field, user id, text)` to every personal member of every user
-/// record in a stored analysis (`{"users": [{"record": {"id": .., "email": ..}}]}`).
+/// Apply `change(field, record id, text)` to every personal member of every user
+/// and space record in a stored analysis (`{"users": [{"record": {"id": .., "email": ..}}]}`).
 fn each_personal(analysis: &mut Value, mut change: impl FnMut(&str, &str, &str) -> Option<String>) {
-    let Some(users) = analysis.get_mut("users").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for user in users {
-        let Some(record) = user.get_mut("record") else {
+    for (list, fields) in NAMED {
+        let Some(items) = analysis.get_mut(list).and_then(Value::as_array_mut) else {
             continue;
         };
-        let id = record
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        for field in PERSONAL {
-            if let Some(member) = record.get_mut(field)
-                && let Some(text) = member.as_str()
-                && let Some(replaced) = change(field, &id, text)
-            {
-                *member = Value::String(replaced);
+        for item in items {
+            let Some(record) = item.get_mut("record") else {
+                continue;
+            };
+            let id = record
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            for field in fields {
+                if let Some(member) = record.get_mut(field)
+                    && let Some(text) = member.as_str()
+                    && let Some(replaced) = change(field, &id, text)
+                {
+                    *member = Value::String(replaced);
+                }
             }
         }
     }
 }
 
 /// Seal the personal members (names, address, avatar, sign-in identity) of
-/// the users of an analysis about to be stored.
+/// the users, and the names of the spaces, of an analysis about to be stored.
 pub fn seal_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) {
     each_personal(analysis, |field, user_id, text| {
         let sealed = key.seal(&aad(archive_id, field, user_id), text.as_bytes());
@@ -94,7 +99,7 @@ pub fn open_personal(analysis: &mut Value, key: &SecretKey, archive_id: Uuid) ->
     match failed {
         None => Ok(()),
         Some(user) => Err(ApiError::Internal(anyhow::anyhow!(
-            "import {archive_id}: a staged value of archive user {user} does not open"
+            "import {archive_id}: a staged value of archive user or space {user} does not open"
         ))),
     }
 }

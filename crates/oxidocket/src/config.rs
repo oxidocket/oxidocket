@@ -11,6 +11,9 @@ use crate::{auth::master_key::MasterKeyHash, converter::Converter};
 
 /// [`Config::settings_wait`]: a change of the settings takes milliseconds.
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
+/// [`Config::notify_wait`]: most changes that hold a page or a ticket take
+/// milliseconds, and a job that gives up costs little.
+const NOTIFY_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct Config {
@@ -58,6 +61,10 @@ pub struct Config {
     /// How long a request waits for the instance settings while they change
     /// ([`SETTINGS_WAIT`]; only tests have another value).
     pub settings_wait: Duration,
+    /// How long a job that notifies people waits for each lock before it goes
+    /// back to the queue ([`NOTIFY_WAIT`]; tests wait longer, so that a slow
+    /// machine changes nothing).
+    pub notify_wait: Duration,
     /// Brute-force limits for login and signup.
     pub login_limits: LoginLimits,
     /// `OXIDOCKET_METRICS_LISTEN` (e.g. `0.0.0.0:9090`; unset or `off` disables):
@@ -299,6 +306,7 @@ impl Config {
             allow_signup: flag("OXIDOCKET_ALLOW_SIGNUP", false)?,
             trusted_proxy_hops: parse("OXIDOCKET_TRUSTED_PROXY_HOPS", 0)?,
             settings_wait: SETTINGS_WAIT,
+            notify_wait: NOTIFY_WAIT,
             login_limits: LoginLimits {
                 per_user: parse("OXIDOCKET_LOGIN_MAX_PER_USER", 10)?,
                 per_ip: parse("OXIDOCKET_LOGIN_MAX_PER_IP", 50)?,
@@ -334,6 +342,7 @@ impl Config {
             allow_signup: false,
             trusted_proxy_hops: 0,
             settings_wait: SETTINGS_WAIT,
+            notify_wait: Duration::from_secs(60),
             login_limits: LoginLimits::default(),
             metrics_listen: None,
             metrics_token: None,

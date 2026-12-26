@@ -2,6 +2,7 @@
 
 // The single gateway from the UI to the server. The UI talks ONLY to the
 // documented /api/v1 endpoints: anything the UI can do, an API client can do.
+import { noteServerTime } from './clock.js';
 
 export const BASE = '/api/v1';
 const MAX_PAGES = 50;
@@ -88,11 +89,47 @@ export function onUnauthorized(handler) {
 // The user this page shows. Sent on writes so the server refuses them (409
 // `identity_changed`) if this browser's session now belongs to someone
 // else (another tab or an SSO login switched accounts).
-let displayedUser = null;
+/** @type {{ id: string, left: AbortController } | null} a new object each time someone signs on */
+let person = null;
 let identityChanged = null;
 /** @param {string|null} id the signed-in user this page shows */
 export function setDisplayedUser(id) {
-  displayedUser = id;
+  if (id === (person?.id ?? null)) return;
+  person?.left.abort();
+  person = id ? { id, left: new AbortController() } : null;
+}
+
+/**
+ * A request belongs to the person who sent it. Once they have signed out,
+ * nobody waits for it any more: its promise never settles, so no code after
+ * the `await` runs, not even a `finally`, for whoever signs on next. Reads are
+ * canceled; a write on its way is left to arrive. State that outlives the
+ * screens and remembers that something is on its way must forget that with
+ * `onForget` (lib/forget.js).
+ *
+ * What was asked before anyone signed on, or is the same for everyone
+ * (`anyone: true`), belongs to nobody and is always answered.
+ */
+function sender({ anyone = false } = {}) {
+  const me = anyone ? null : person;
+  const here = () => !me || me === person;
+  return {
+    id: me?.id,
+    here,
+    /**
+     * The signal for a request: a read ends when the person leaves. Safari before 17.4
+     * cannot join signals; there the read goes on, and `keep` drops its answer.
+     */
+    signal: (method, own) => (method !== 'GET' || !me ? own : own ? (AbortSignal.any?.([own, me.left.signal]) ?? own) : me.left.signal),
+    /** The outcome of a step, as long as the person is here. @template T @param {Promise<T>} step @returns {Promise<T>} */
+    keep: (step) =>
+      new Promise((resolve, reject) => {
+        step.then(
+          (value) => here() && resolve(value),
+          (error) => here() && reject(error),
+        );
+      }),
+  };
 }
 /** Register a handler for writes refused because the account changed (409 `identity_changed`). */
 export function onIdentityChanged(handler) {
@@ -138,8 +175,10 @@ export function onReachability(handler) {
 }
 
 async function doFetch(path, init) {
+  const asked = Date.now();
   try {
     const res = await fetch(BASE + path, init);
+    noteServerTime(res.headers?.get('date'), asked);
     reachability?.(true);
     return res;
   } catch (e) {
@@ -153,8 +192,10 @@ async function doFetch(path, init) {
  * @param {string} method
  * @param {string} path  path under /api/v1, with query string
  * @param {any} [body]
- * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean }} [opts]
+ * @param {{ signal?: AbortSignal, headers?: Record<string,string>, auth?: boolean, full?: boolean, blob?: boolean, anyone?: boolean }} [opts]
  *   `auth: false` marks calls where a 401 is an expected answer (login).
+ *   `anyone: true` marks what is the same for everyone (see `sender`).
+ *   `blob: true` resolves to the content of a file, as a Blob.
  *   `full: true` resolves to `{ data, etag, headers }` instead of the body
  *   (`{ data: null, notModified: true, etag }` for a 304).
  */
@@ -162,11 +203,11 @@ async function doFetch(path, init) {
  * Before any write: the write guard, then the headers that name the user
  * this page shows. Returns the request's headers.
  */
-async function prepare(method, opts) {
+async function prepare(method, opts, from) {
   const write = method !== 'GET' && opts.auth !== false;
   const refusal = write ? await beforeWrite?.() : null;
   if (refusal) throw Object.assign(new ApiError(0, { title: 'Not sent', detail: refusal }), { blocked: true });
-  return write && displayedUser ? { ...opts.headers, 'X-Oxidocket-User': displayedUser } : opts.headers;
+  return write && from.id ? { ...opts.headers, 'X-Oxidocket-User': from.id } : opts.headers;
 }
 
 /** The error for a failed response, after telling the app-wide handlers (session, maintenance, account switch). */
@@ -182,30 +223,34 @@ function failure(status, data, headers, opts) {
 }
 
 async function request(method, path, body, opts = {}) {
-  const headers = await prepare(method, opts);
-  const res = await doFetch(path, buildInit(method, body, undefined, { ...opts, headers }));
+  const from = sender(opts);
+  const headers = await from.keep(prepare(method, opts, from));
+  const res = await from.keep(doFetch(path, buildInit(method, body, undefined, { signal: from.signal(method, opts.signal), headers })));
   // A conditional read (`If-None-Match`) whose answer hasn't changed.
   if (res.status === 304 && opts.full) return { data: null, notModified: true, etag: res.headers.get('etag'), headers: res.headers };
-  const data = await readBody(res);
+  const data = await from.keep(opts.blob && res.ok ? res.blob() : readBody(res));
   if (!res.ok) throw failure(res.status, data, res.headers, opts);
   return opts.full ? { data, etag: res.headers.get('etag'), headers: res.headers } : data;
 }
 
 /**
- * POST a form with upload progress (fetch cannot report it, so this uses
+ * POST a form or a file with upload progress (fetch cannot report it, so this uses
  * XMLHttpRequest), with the same guard, headers and errors as `request`.
  * @param {string} path
- * @param {FormData} form
- * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal }} [opts]
+ * @param {FormData | Blob} form
+ * @param {{ onProgress?: (fraction: number) => void, signal?: AbortSignal, headers?: Record<string, string> }} [opts]
  */
-async function upload(path, form, { onProgress, signal } = {}) {
-  const headers = await prepare('POST', {});
+async function upload(path, form, { onProgress, signal, headers: more } = {}) {
+  const from = sender();
+  const headers = await from.keep(prepare('POST', { headers: more }, from));
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException('The upload was canceled', 'AbortError'));
     const xhr = new XMLHttpRequest();
     xhr.open('POST', BASE + path);
     for (const [k, v] of Object.entries({ 'X-Requested-With': 'oxidocket', Accept: 'application/json', ...headers })) xhr.setRequestHeader(k, v);
-    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
+    xhr.upload.onprogress = (e) => e.lengthComputable && from.here() && onProgress?.(e.loaded / e.total);
     xhr.onload = () => {
+      if (!from.here()) return;
       const type = xhr.getResponseHeader('content-type') ?? '';
       let data = xhr.responseText;
       try {
@@ -216,8 +261,8 @@ async function upload(path, form, { onProgress, signal } = {}) {
       if (xhr.status >= 200 && xhr.status < 300) resolve(data || null);
       else reject(failure(xhr.status, data, { get: (k) => xhr.getResponseHeader(k) }, {}));
     };
-    xhr.onerror = () => reject(new ApiError(0, { title: 'Network error', detail: 'The upload did not reach the server. Check your connection and try again.' }));
-    xhr.onabort = () => reject(new DOMException('The upload was canceled', 'AbortError'));
+    xhr.onerror = () => from.here() && reject(new ApiError(0, { title: 'Network error', detail: 'The upload did not reach the server. Check your connection and try again.' }));
+    xhr.onabort = () => from.here() && reject(new DOMException('The upload was canceled', 'AbortError'));
     signal?.addEventListener('abort', () => xhr.abort(), { once: true });
     xhr.send(form);
   });
@@ -246,9 +291,10 @@ async function list(path, opts) {
  * @param {{ raw?: string, headers?: Record<string,string>, signal?: AbortSignal }} [opts]
  */
 async function send(method, path, { raw, headers, signal } = {}) {
+  const from = sender();
   const started = performance.now();
-  const res = await doFetch(path, buildInit(method, undefined, raw || undefined, { headers, signal }));
-  const text = res.status === 204 ? '' : await res.text();
+  const res = await from.keep(doFetch(path, buildInit(method, undefined, raw || undefined, { headers, signal: from.signal(method, signal) })));
+  const text = res.status === 204 ? '' : await from.keep(res.text());
   let data = text;
   try {
     data = text ? JSON.parse(text) : null;

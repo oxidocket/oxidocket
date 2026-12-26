@@ -216,12 +216,14 @@ async fn to_admin(state: &AppState, rows: Vec<Row>) -> ApiResult<Vec<AdminJob>> 
     let keys: HashMap<Uuid, String> = if project_ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, key FROM projects WHERE id = ANY($1)")
-            .bind(&project_ids)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .collect()
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, key FROM projects WHERE id = ANY($1) AND kind = 'team'",
+        )
+        .bind(&project_ids)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .collect()
     };
     let now = Utc::now();
     Ok(rows

@@ -155,10 +155,11 @@ async fn counts(db: &PgPool) -> ApiResult<Counts> {
     )
     .fetch_one(db)
     .await?;
-    let (projects, archived_projects): (i64, i64) =
-        sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE is_archived) FROM projects")
-            .fetch_one(db)
-            .await?;
+    let (projects, archived_projects): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE is_archived) FROM projects WHERE kind = 'team'",
+    )
+    .fetch_one(db)
+    .await?;
     let issues = if table_exists(db, "issues").await? {
         Some(
             sqlx::query_scalar("SELECT count(*) FROM issues")

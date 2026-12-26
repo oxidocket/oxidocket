@@ -1,0 +1,218 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+
+/* The controls of tables in the reading view (tables/readerTable.js). A table
+   looks as it did without them until someone points at its header. */
+.markdown .md-grid.md-live {
+  position: relative;
+  overflow: visible;
+}
+.markdown .md-live .md-pane {
+  width: fit-content;
+  max-width: 100%;
+}
+.markdown .md-wide .md-pane {
+  overflow-x: auto;
+}
+/* Once it scrolls, there is no use in columns of one word a line. */
+.markdown .md-wide table {
+  width: max-content;
+}
+.markdown .md-wide :is(th, td) {
+  max-width: 34ch;
+}
+/* The header of a long table stays in sight. In a table that scrolls sideways it cannot. */
+.markdown .md-live:not(.md-wide) th {
+  position: sticky;
+  top: var(--md-top, var(--topbar-height));
+  z-index: 2;
+  box-shadow: inset 0 -1px var(--border);
+}
+.markdown .md-pane:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.markdown .md-live th {
+  position: relative;
+}
+.markdown .md-live th:has(> .md-sort:hover) {
+  background: var(--surface-3);
+}
+.markdown .md-live th::after {
+  content: none;
+}
+/* The whole header sorts; what is in it (a link) stays in front. */
+.markdown .md-live th :is(a, img, code, span) {
+  position: relative;
+  z-index: 1;
+}
+.markdown .md-live th :is(img, code, span):not(a *) {
+  pointer-events: none;
+}
+.markdown .md-sort,
+.markdown .md-filter {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.markdown .md-sort {
+  inset: 0;
+  width: 100%;
+}
+.markdown .md-sort:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.markdown .md-live :is(.md-sort, .md-filter) svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.markdown .md-sort svg {
+  position: absolute;
+  right: 8px;
+  top: calc(50% - 7px);
+  opacity: 0;
+  transition:
+    opacity var(--dur-1) var(--ease-out),
+    rotate var(--dur-2) var(--ease-out);
+}
+.markdown th[aria-sort] .md-sort {
+  color: var(--accent);
+}
+.markdown th[aria-sort='descending'] .md-sort svg {
+  rotate: 180deg;
+}
+/* The arrow says that the header sorts. */
+.markdown .md-live th:not([aria-sort]):is(:hover, :focus-within) .md-sort svg {
+  opacity: 0.75;
+}
+.markdown th[aria-sort] .md-sort svg {
+  opacity: 1;
+}
+/* Beside the arrow. The header has room for both at all times (styles/markdown.css), so no name is covered. */
+.markdown .md-filter {
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  right: 23px;
+  top: calc(50% - 12px);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  opacity: 0;
+}
+.markdown th:hover > .md-filter,
+.markdown th:focus-within > .md-filter,
+.markdown .md-filter[aria-expanded='true'],
+.markdown .md-filtered > .md-filter {
+  opacity: 1;
+}
+.markdown .md-filter:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.markdown .md-filter:is(:hover, [aria-expanded='true']) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+.markdown .md-filtered > .md-filter {
+  background: var(--accent-soft);
+  color: var(--accent-soft-text);
+}
+/* No pointer to point with: say that there is something. */
+@media (hover: none) {
+  .markdown .md-live .md-sort svg,
+  .markdown .md-live .md-filter {
+    opacity: 0.75;
+  }
+  .markdown .md-live th[aria-sort] .md-sort svg,
+  .markdown .md-live .md-filtered > .md-filter {
+    opacity: 1;
+  }
+}
+
+/* How many rows are hidden, in sight as long as any of the table is. */
+.markdown .md-rows {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-3);
+  width: fit-content;
+  max-width: 100%;
+  margin-top: var(--space-2);
+  padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.markdown .md-rows[hidden] {
+  display: none;
+}
+.markdown .md-all {
+  min-height: 26px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--accent);
+  font-size: inherit;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.markdown .md-all:hover {
+  background: var(--surface-3);
+}
+
+@media print {
+  .markdown .md-live :is(.md-filter, .md-all),
+  .markdown th:not([aria-sort]) .md-sort {
+    display: none;
+  }
+  .markdown .md-live .md-pane {
+    overflow: visible;
+  }
+  .markdown .md-rows {
+    position: static;
+  }
+  .markdown .md-live:not(.md-wide) th {
+    position: relative;
+    top: auto;
+  }
+  /* Paper does not scroll: break words rather than lose columns. */
+  .markdown .md-live table {
+    width: auto;
+  }
+  .markdown:has(.md-live) {
+    max-width: none;
+  }
+  .markdown .md-live :is(th, td) {
+    min-width: 7ch;
+    max-width: none;
+    padding: var(--space-1);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .markdown .md-live.md-live th {
+    padding-right: var(--space-1);
+  }
+  .markdown .md-live.md-live th[aria-sort] {
+    padding-right: 28px;
+  }
+}

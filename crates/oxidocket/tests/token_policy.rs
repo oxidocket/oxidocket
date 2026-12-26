@@ -851,9 +851,13 @@ async fn tokens_do_not_wait_long_for_the_settings(pool: PgPool) {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    settings::hold(&mut tx, std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
+    settings::hold(
+        &mut tx,
+        settings::Lock::Share,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
     let after: String = sqlx::query_scalar(timeout)
         .fetch_one(&mut *tx)
         .await

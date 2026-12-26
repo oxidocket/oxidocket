@@ -31,6 +31,15 @@ describe('compile', () => {
     expect(regex.test('/settings/tokens')).toBe(true);
   });
 
+  it('takes a path of any depth, or none, as the last param', () => {
+    const deep = [{ path: '/projects/:key/pages/*path', name: 'page' }];
+    const path = (p) => matchRoute(deep, p)?.params.path;
+    expect(path('/projects/OXI/pages/guides/admin/install-k7m2qx9a')).toBe('guides/admin/install-k7m2qx9a');
+    expect(path('/projects/OXI/pages/caf%C3%A9/')).toBe('café');
+    expect(matchRoute(deep, '/projects/OXI/pages')).toMatchObject({ params: { key: 'OXI', path: undefined } });
+    expect(matchRoute(deep, '/projects/OXI/pagesx')).toBeNull();
+  });
+
   it('escapes regex metacharacters in static segments', () => {
     expect(compile('/a.b').regex.test('/axb')).toBe(false);
   });
@@ -114,6 +123,26 @@ describe('shouldIntercept', () => {
   });
 });
 
+describe('a link in a text that is being written', () => {
+  const inside = (selector) => Object.assign(anchor('/p/x'), { closest: (s) => (s === 'a[href]' ? inside(selector) : s.includes(selector) ? {} : null) });
+  it.each(['[contenteditable="true"]', '[role="textbox"]'])('takes nobody away (%s)', (selector) => {
+    const a = inside(selector);
+    expect(shouldIntercept(clickEvent(), a, 'http://app.test')).toBe(false);
+    const win = fakeWindow('/');
+    createRouter(routes, { win, onChange: vi.fn() }).start();
+    const click = (more) => {
+      const e = clickEvent({ target: a, preventDefault: vi.fn(), ...more });
+      win.fire('click', e);
+      return e.preventDefault.mock.calls.length > 0;
+    };
+    // Nor does the browser.
+    expect(click()).toBe(true);
+    expect(click({ metaKey: true })).toBe(false);
+    expect(click({ ctrlKey: true })).toBe(false);
+    expect(win.history.pushState).not.toHaveBeenCalled();
+  });
+});
+
 function fakeWindow(path = '/') {
   const listeners = {};
   const url = new URL(path, 'http://app.test');
@@ -148,7 +177,7 @@ describe('createRouter', () => {
     const r = createRouter(routes, { win, onChange });
     r.start();
     r.navigate('/projects');
-    expect(win.history.pushState).toHaveBeenCalledWith(null, '', '/projects');
+    expect(win.history.pushState).toHaveBeenCalledWith(expect.objectContaining({ from: '/' }), '', '/projects');
     expect(onChange.mock.lastCall[0].route.name).toBe('projects');
   });
 
@@ -197,5 +226,151 @@ describe('createRouter', () => {
     win.fire('click', ev);
     expect(ev.preventDefault).toHaveBeenCalled();
     expect(onChange.mock.lastCall[0].route.name).toBe('projects');
+  });
+});
+
+describe('correcting an address', () => {
+  const start = (path, guard) => {
+    const dom = { location: null, scrollTo: vi.fn(), addEventListener() {}, removeEventListener() {} };
+    const at = (href) => (dom.location = new URL(href, 'https://x.test'));
+    at(path);
+    dom.history = { pushState: vi.fn((_, __, href) => at(href)), replaceState: vi.fn((_, __, href) => at(href)) };
+    const seen = [];
+    const router = createRouter([{ path: '/p/:id', name: 'page' }, { path: '/projects/:key/pages/*path', name: 'page' }], { win: dom, onChange: (loc) => seen.push(loc), guard });
+    router.start();
+    return { dom, router, seen };
+  };
+
+  it('replaces the path alone: no history, no scrolling, and the query and fragment stay', () => {
+    const { dom, router, seen } = start('/p/k7m2qx9a?view=history#install');
+    router.correct('/projects/OXI/pages/guide-k7m2qx9a');
+    expect(dom.location.href).toBe('https://x.test/projects/OXI/pages/guide-k7m2qx9a?view=history#install');
+    expect(dom.history.pushState).not.toHaveBeenCalled();
+    expect(dom.scrollTo).not.toHaveBeenCalled();
+    expect(seen.map((l) => l.corrected)).toEqual([false, true]);
+  });
+
+  it('does not ask the leave guard: nobody leaves', () => {
+    const guard = vi.fn(() => false);
+    const { dom, router } = start('/p/k7m2qx9a?view=edit', guard);
+    router.correct('/projects/OXI/pages/guide-k7m2qx9a');
+    expect(guard).not.toHaveBeenCalled();
+    expect(dom.location.pathname).toBe('/projects/OXI/pages/guide-k7m2qx9a');
+  });
+
+  it('does nothing when the address is right', () => {
+    const { dom, router, seen } = start('/projects/OXI/pages/guide-k7m2qx9a');
+    dom.history.replaceState.mockClear();
+    router.correct('/projects/OXI/pages/guide-k7m2qx9a');
+    expect(dom.history.replaceState).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe('history and places', () => {
+  /** A window with a history that remembers states, as browsers do. */
+  function browser(path) {
+    const on = {};
+    const entries = [{ state: null, url: new URL(path, 'https://x.test') }];
+    let at = 0;
+    const win = {
+      scrollY: 0,
+      innerHeight: 500,
+      document: { documentElement: { scrollHeight: 9000 } },
+      get location() { return entries[at].url; },
+      history: {
+        get state() { return entries[at].state; },
+        pushState: (state, _, href) => (entries.splice(++at, Infinity, { state, url: new URL(href, 'https://x.test') })),
+        replaceState: (state, _, href) => (entries[at] = { state, url: new URL(href, 'https://x.test') }),
+        back: () => go(-1),
+      },
+      addEventListener: (t, f) => (on[t] ??= new Set()).add(f),
+      removeEventListener: (t, f) => on[t]?.delete(f),
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame() {},
+      scrollTo: (a, b) => ((win.scrollY = b ?? a.top), [...(on.scroll ?? [])].forEach((f) => f())),
+    };
+    const go = (by) => ((at += by), [...on.popstate].forEach((f) => f({})));
+    return { win, go, entries };
+  }
+  function start(path, guard) {
+    const b = browser(path);
+    const router = createRouter([{ path: '*', name: 'any' }], { win: b.win, onChange: () => {}, guard });
+    router.start();
+    return { ...b, router };
+  }
+  it('returns to where you were on each entry, also with the same address', () => {
+    const { win, go, router } = start('/a');
+    win.scrollTo(0, 700);
+    router.navigate('/a#x');
+    win.scrollTo(0, 1500);
+    router.navigate('/b');
+    expect(win.scrollY).toBe(0);
+    go(-1);
+    expect(win.scrollY).toBe(1500);
+    go(-1);
+    expect(win.scrollY).toBe(700);
+    go(1);
+    expect(win.scrollY).toBe(1500);
+  });
+  it('knows the place even when the browser has not said yet that it scrolled', () => {
+    const { win, go, router } = start('/a');
+    win.scrollY = 700; // the event comes with the next frame
+    router.navigate('/b');
+    go(-1);
+    expect(win.scrollY).toBe(700);
+  });
+  it('a replaced address is the same entry: it knows where one came from', () => {
+    const { win, router } = start('/list');
+    router.navigate('/page');
+    router.navigate('/page?tab=2', { replace: true });
+    router.navigate('/other', { replace: true, backIf: (from) => from === '/list' });
+    expect(win.location.pathname).toBe('/list');
+  });
+  it('corrects the view along with the path, without a new entry', () => {
+    const { win, router } = start('/list');
+    router.navigate('/new?view=new');
+    const before = win.history.state;
+    router.correct('/page?view=edit');
+    expect(win.location.pathname + win.location.search).toBe('/page?view=edit');
+    expect(win.history.state).toBe(before);
+    router.correct('/better');
+    expect(win.location.search).toBe('?view=edit');
+  });
+  it('keeps the place when the address is corrected', () => {
+    const { win, go, router } = start('/a');
+    router.correct('/better');
+    win.scrollTo(0, 700);
+    router.navigate('/b');
+    go(-1);
+    expect([win.location.pathname, win.scrollY]).toEqual(['/better', 700]);
+  });
+  it('goes back instead of showing the same address twice, if that is where one came from', () => {
+    const { win, router, entries } = start('/list');
+    const done = () => router.navigate('/page', { replace: true, force: true, backIf: (from) => from === '/page' });
+    router.navigate('/page');
+    win.scrollTo(0, 700);
+    router.navigate('/page?edit');
+    done();
+    expect([win.location.pathname + win.location.search, win.scrollY]).toEqual(['/page', 700]);
+    win.history.back();
+    router.navigate('/page?edit');
+    done();
+    expect(entries.map((e) => e.url.pathname + e.url.search)).toEqual(['/list', '/page']);
+  });
+  it('remembers the entry before it when a step back was refused', () => {
+    const { win, go, router } = start('/page', (href) => href.startsWith('/page'));
+    router.navigate('/page?edit', { force: true });
+    go(-1);
+    let leaving = false;
+    const guarded = start('/list', () => leaving);
+    guarded.router.navigate('/page?edit', { force: true });
+    guarded.go(-1);
+    expect(guarded.win.location.search).toBe('?edit');
+    leaving = true;
+    guarded.router.navigate('/list', { replace: true, backIf: (from) => from === '/list' });
+    expect(guarded.win.location.pathname).toBe('/list');
+    expect(guarded.entries).toHaveLength(2);
+    expect(win.location.pathname).toBe('/page');
   });
 });

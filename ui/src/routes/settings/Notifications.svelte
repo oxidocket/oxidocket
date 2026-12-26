@@ -11,7 +11,7 @@
   import { session } from '../../state/session.svelte.js';
 
   const OPTIONS = [
-    { id: 'mentioned', label: 'Mentions', desc: 'Someone writes @your-username in a description or comment.' },
+    { id: 'mentioned', label: 'Mentions', desc: 'Someone writes @your-username in an issue, a comment or a page.' },
     { id: 'assigned', label: 'Assignments', desc: 'Someone assigns an issue to you.' },
     { id: 'commented', label: 'Comments', desc: 'Someone comments on an issue you watch.' },
     { id: 'updated', label: 'Changes', desc: 'Someone changes an issue you watch: its status, priority, assignee, fields.' },
@@ -75,10 +75,22 @@
         </li>
       {/each}
     </ul>
+    <p class="always" id="notif-always">
+      <strong>These always arrive.</strong> You cannot switch off the notifications that an administrator opened your personal space, or gave it to someone else while your account was not active.
+    </p>
   {/if}
 </section>
 
 <style>
+  .always {
+    margin: var(--space-4) 0 0;
+    max-width: 62ch;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .always strong {
+    color: var(--text);
+  }
   .lede {
     color: var(--text-muted);
     margin: var(--space-1) 0 var(--space-4);

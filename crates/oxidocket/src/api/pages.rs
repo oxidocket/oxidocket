@@ -27,7 +27,7 @@ use crate::{
     pages::{
         Writer, access,
         moves::{self, MovePage},
-        store::{self, Edited, NewPage, Page, PageNode, PagePatch},
+        store::{self, Edited, NewPage, Page, PageNode, PagePatch, TextFrom},
         trash::{self, TrashedPage},
         versions::{self, PageVersion, PageVersionInfo},
     },
@@ -127,7 +127,7 @@ async fn resolve_page(
     QueryParams(params): QueryParams<ResolveParams>,
 ) -> ApiResult<Json<Page>> {
     let mut conn = state.db.acquire().await?;
-    let p = access::resolve(&mut conn, user.id, &params.path).await?;
+    let p = access::resolve(&mut conn, &state.config.secret_key, user.id, &params.path).await?;
     let page = store::get(&mut conn, &state.config.secret_key, user.id, p.id).await?;
     Ok(Json(page))
 }
@@ -163,7 +163,7 @@ async fn update_page(
         user.id,
         p.id,
         body,
-        false,
+        TextFrom::Author,
     )
     .await?;
     Ok(match edited {

@@ -57,18 +57,21 @@ macro_rules! of_pages {
     };
 }
 
-/// Note which of the files that a text names it does not refer to.
+/// Note which of the files that a text names it does not refer to. `all`: also
+/// those that are not there. See [`super::import::forget_missing`].
 pub(super) async fn note_mentions(
     conn: &mut PgConnection,
     owner: Owner,
     named: &[Uuid],
+    all: bool,
 ) -> sqlx::Result<()> {
     let (table, id) = owner.parts();
     sqlx::query(
         "WITH named AS (
-             SELECT a.id FROM attachments a WHERE a.id = ANY($3) AND NOT EXISTS (
+             SELECT n.id FROM unnest($3::uuid[]) AS n(id)
+              WHERE ($4 OR EXISTS (SELECT 1 FROM attachments a WHERE a.id = n.id)) AND NOT EXISTS (
                  SELECT 1 FROM attachment_refs r
-                  WHERE r.attachment_id = a.id AND r.owner_table = $1 AND r.owner_id = $2)),
+                  WHERE r.attachment_id = n.id AND r.owner_table = $1 AND r.owner_id = $2)),
          gone AS (
              DELETE FROM attachment_mentions WHERE owner_table = $1 AND owner_id = $2
                 AND attachment_id NOT IN (SELECT id FROM named))
@@ -78,6 +81,7 @@ pub(super) async fn note_mentions(
     .bind(table)
     .bind(id)
     .bind(named)
+    .bind(all)
     .execute(conn)
     .await?;
     Ok(())

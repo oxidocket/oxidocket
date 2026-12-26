@@ -8,6 +8,7 @@ export const ADMIN_SECTIONS = [
   { id: 'overview', label: 'Overview', icon: 'pulse', keywords: 'doctor health system version uptime' },
   { id: 'settings', label: 'Settings', icon: 'settings', keywords: 'instance name logo banner signup maintenance theme' },
   { id: 'users', label: 'Users', icon: 'people', keywords: 'accounts people members admins' },
+  { id: 'spaces', label: 'Spaces', icon: 'lock', keywords: 'personal spaces pages private open access give away owner' },
   { id: 'audit', label: 'Audit log', icon: 'history', keywords: 'events history compliance export' },
   { id: 'jobs', label: 'Jobs', icon: 'queue', keywords: 'background queue workers retry' },
   { id: 'sessions', label: 'Sessions', icon: 'laptop', keywords: 'signed on signed in devices revoke' },

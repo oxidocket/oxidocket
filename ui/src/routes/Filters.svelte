@@ -16,6 +16,7 @@
   import { relativeTime } from '../lib/format.js';
   import { tooltip } from '../lib/tooltip.js';
   import { nav, navigate, page } from '../state/nav.svelte.js';
+  import { withMore } from '../lib/lists.js';
   import { searchHref } from '../lib/oql/url.js';
 
   /** @type {{ params: { tab?: string } }} */
@@ -44,7 +45,7 @@
     if (more && next) params.set('cursor', next);
     try {
       const res = await api.get(`/filters?${params}`);
-      items = more ? [...items, ...res.items] : res.items;
+      items = more ? withMore(items, res.items) : res.items;
       next = res.next_cursor ?? null;
       status = 'ready';
     } catch (e) {

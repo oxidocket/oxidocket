@@ -27,6 +27,18 @@ describe('crumbsFor / documentTitle', () => {
     const c = crumbsFor({ route: { name: 'projectSettings' }, params: { key: 'OXI' } }, { title: 'OxiDocket' });
     expect(c.map((x) => x.label)).toEqual(['Projects', 'OxiDocket', 'Settings']);
   });
+  it('places pages under their project', () => {
+    const at = (params, page = {}, view) => crumbsFor({ route: { name: 'page' }, path: '/here', params, query: { view } }, page);
+    const named = { title: 'Install', project: 'OxiDocket', projectKey: 'OXI' };
+    expect(at({ key: 'OXI' }).map((c) => c.label)).toEqual(['Projects', 'OXI', 'Pages']);
+    expect(at({ key: 'OXI' }, {}, 'trash').map((c) => c.label)).toEqual(['Projects', 'OXI', 'Pages', 'Trash']);
+    expect(at({ key: 'OXI', path: 'install-abcdefg2' }, named).map((c) => c.label)).toEqual(['Projects', 'OxiDocket', 'Install']);
+    expect(at({ key: 'OXI', path: 'install-abcdefg2' }, named, 'history').slice(2)).toEqual([{ label: 'Install', href: '/here' }, { label: 'History' }]);
+    // A permanent link names no project until the page is there.
+    expect(at({ id: 'abcdefg2' }).map((c) => c.label)).toEqual(['Page']);
+    expect(at({ id: 'abcdefg2' }, named)[1]).toMatchObject({ label: 'OxiDocket', href: '/projects/OXI' });
+    expect(titleSettled({ route: { name: 'page' }, params: { id: 'abcdefg2' } }, {})).toBe(false);
+  });
   it('names boards and their tabs', () => {
     const at = (params, page) => crumbsFor({ route: { name: 'board' }, params: { key: 'OXI', ...params } }, page);
     expect(at({ board: 'b1' }, { title: 'Team board', project: 'OxiDocket' })).toEqual([

@@ -9,11 +9,11 @@ use sqlx::{PgConnection, PgExecutor};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{lock_project, publish_project};
+use super::{lock_project, project_topic, publish_project};
 use crate::{
     audit,
     auth::authz::ProjectRole,
-    coord::events::Events,
+    coord::events::{Event, Events},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
     users::{self, UserRef, name::SealedNames},
@@ -105,17 +105,26 @@ async fn record(
         },
     )
     .await?;
-    publish_project(
-        conn,
-        events,
-        project_id,
-        &format!("member.{action}"),
-        match role {
-            Some(role) => json!({ "user_id": user_id, "role": role }),
-            None => json!({ "user_id": user_id }),
-        },
-    )
-    .await
+    // Who a personal space is shared with is for its owner only; the others who
+    // follow it learn that something changed, and streams check their access.
+    let personal: bool = sqlx::query_scalar("SELECT kind = 'personal' FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if personal {
+        let data = json!({ "id": project_id, "fields": ["members"] });
+        return publish_project(conn, events, project_id, "project.updated", data).await;
+    }
+    let mut data = json!({ "project_id": project_id, "user_id": user_id });
+    if let Some(role) = role {
+        data["role"] = json!(role);
+    }
+    // One change with one `id`. Who is added follows nothing of the project yet,
+    // so it is also on their own topic.
+    let event = Event::new(project_topic(project_id), format!("member.{action}"), data);
+    let own = event.on_topic(format!("user:{user_id}"));
+    events.publish_many(&mut *conn, &[event, own]).await?;
+    Ok(())
 }
 
 pub async fn add(
@@ -127,6 +136,9 @@ pub async fn add(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
+    // The project first, here and below: what a member can see follows by a
+    // trigger, which locks more (docs/ARCHITECTURE.md, Database).
+    lock_project(conn, project_id).await?;
     if !super::is_active_user(&mut *conn, user_id).await? {
         return Err(ApiError::invalid("user_id", "no such active user"));
     }
@@ -156,13 +168,13 @@ pub async fn add(
     get(&mut *conn, key, project_id, user_id).await
 }
 
-/// Fails if removing `user_id`'s admin role would leave no admin member.
+/// Fails if removing `user_id`'s admin role would leave no admin member. The
+/// caller holds the project's lock.
 async fn ensure_other_admin(
     conn: &mut PgConnection,
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    lock_project(conn, project_id).await?;
     let others: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM project_members m JOIN users u ON u.id = m.user_id
           WHERE m.project_id = $1 AND m.role = 'admin' AND m.user_id <> $2 AND u.is_active",
@@ -186,6 +198,7 @@ pub async fn change_role(
     user_id: Uuid,
     role: ProjectRole,
 ) -> ApiResult<Member> {
+    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == role {
         return Ok(current);
@@ -220,6 +233,7 @@ pub async fn remove(
     project_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
+    lock_project(conn, project_id).await?;
     let current = get(&mut *conn, key, project_id, user_id).await?;
     if current.role == ProjectRole::Admin {
         ensure_other_admin(conn, project_id, user_id).await?;

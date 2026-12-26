@@ -108,7 +108,9 @@ async fn project_archives_cannot_carry_instance_wide_data(pool: PgPool) {
     for (file, line, what) in cases {
         let mut files = good.clone();
         if !files.iter().any(|(n, _)| n == file) {
-            files.push((file.to_owned(), Vec::new())); // last in archive order
+            // In archive order.
+            let at = files.iter().position(|(n, _)| n == "page_versions.ndjson");
+            files.insert(at.unwrap(), (file.to_owned(), Vec::new()));
         }
         let target = member(&mut files, file);
         if file == "users.ndjson" {

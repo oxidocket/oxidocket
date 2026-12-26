@@ -6,6 +6,7 @@
   // (boards can embed it too). Stays live over SSE: changes by others flash
   // the fields they touched and are announced to screen readers.
   import Button from '../../components/Button.svelte';
+  import ConflictNote from '../../components/ConflictNote.svelte';
   import Dialog from '../../components/Dialog.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
   import TicketsOff from '../../routes/projects/TicketsOff.svelte';
@@ -16,7 +17,9 @@
   import ProjectSwatch from '../../components/ProjectSwatch.svelte';
   import TypeIcon from '../TypeIcon.svelte';
   import Markdown from '../Markdown.svelte';
-  import MarkdownEditor from '../MarkdownEditor.svelte';
+  import KeptDraft from '../../components/KeptDraft.svelte';
+  import KeptTexts from './KeptTexts.svelte';
+  import RichEditor from '../../editor/RichEditor.svelte';
   import Fields from './Fields.svelte';
   import PausedNote from '../../components/PausedNote.svelte';
   import { writesPaused } from '../../state/instance.svelte.js';
@@ -26,20 +29,24 @@
   import { flushSync, tick, untrack } from 'svelte';
   import { api } from '../../lib/api.js';
   import { createAnnouncer } from '../../lib/announce.js';
-  import { clearBasedDraft, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
+  import { STILL_UNSAVED, clearBasedDraft, draftFields, keptText, loadBasedDraft, saveBasedDraft } from '../../lib/drafts.js';
   import { copyText } from '../../lib/clipboard.js';
   import { fieldsPhrase } from '../../lib/activityText.js';
-  import { ISSUE_KEYS } from '../../lib/issueKeys.js';
+  import { ISSUE_KEYS, showsIssue } from '../../lib/issueKeys.js';
   import { editIssue, errorText, failToast, issueStore, prefetchSections } from '../../state/issues.svelte.js';
   import { projectMeta } from '../../state/projectMeta.svelte.js';
   import { issueUi } from '../../state/issueUi.svelte.js';
   import { live } from '../../state/live.svelte.js';
-  import { navigate, page } from '../../state/nav.svelte.js';
+  import { nav, navigate, page } from '../../state/nav.svelte.js';
+  import { refsHeard } from '../../state/references.svelte.js';
   import { registerCommands } from '../../state/registry.svelte.js';
   import { session } from '../../state/session.svelte.js';
-  import { toast } from '../../state/toasts.svelte.js';
+  import { saved, toast } from '../../state/toasts.svelte.js';
   import { recordView } from '../../search/recent.js';
+  import MentionedIn from '../../links/MentionedIn.svelte';
+  import { takeStrayKeys } from '../../lib/strayKeys.js';
   import { typedText } from '../../lib/typeahead.js';
+  import { askDiscard, guardUnsaved } from '../../state/leaveGuard.js';
 
   /** @type {{ issueKey: string, mode?: 'page'|'panel', onclose?: () => void, onready?: () => void, headingId?: string }} */
   let { issueKey, mode = 'page', onclose, onready, headingId = 'issue-title' } = $props();
@@ -62,7 +69,10 @@
   let editingDesc = $state(false);
   /** @type {HTMLElement} */ let root = $state();
   let descDraft = $state('');
-  let savingDesc = $state(false);
+  /** The issue whose description is on its way. */
+  let savingDesc = $state('');
+  /** The issue `descDraft` is written for: its last words may come when another is shown. */
+  let descFor = '';
   /** The version the description edit started from (for the stale-edit check). */
   let descBase = $state('');
   /** The description text the edit started from. */
@@ -75,6 +85,11 @@
   let deleting = $state(false);
   /** @type {any} */ let fields = $state();
   /** @type {any} */ let timeline = $state();
+  /** Answers may come when nobody looks at this any more. */
+  let left = false;
+  $effect(() => () => (left = true));
+  /** Counts what makes us ask for the issue once more. */
+  let again = $state(0);
 
   const projectKey = $derived(issueKey.split('-')[0].toUpperCase());
   const meta = $derived(projectMeta(projectKey));
@@ -88,6 +103,7 @@
 
   // Load (and reload when the key changes, e.g. j/k in the panel).
   $effect(() => {
+    void again;
     const key = issueKey;
     const cached = untrack(() => issueStore.get(key));
     issue = cached ?? null;
@@ -104,7 +120,7 @@
         issue = i;
         status = 'ready';
         onready?.();
-        recordView(i.key);
+        recordView({ issue: i.key });
       })
       .catch((e) => {
         if (key !== issueKey) return;
@@ -114,17 +130,29 @@
   });
 
   $effect(() => meta.follow());
+  // Tickets were switched off, or on again; or your access came back.
+  $effect(() => {
+    if (meta.status !== 'ready') return;
+    const off = !meta.ticketsOn;
+    untrack(() => {
+      if (off && status !== 'off') gone('off');
+      else if (!off && ['off', 'noaccess'].includes(status)) again++;
+    });
+  });
   $effect(() => () => announcer.dispose());
 
   // Edits made anywhere (list, other tabs via SSE) show here.
   $effect(() =>
     issueStore.subscribe((id, view) => {
-      if (id === untrack(() => issueId) && view) issue = view;
+      if (id !== untrack(() => issueId) || !view) return;
+      issue = view;
+      if (!issueStore.isPending(id)) untrack(arrivedDesc);
     }),
   );
 
   $effect(() => {
-    issueUi.contextProject = projectKey;
+    // Beside a page, the project (or space) of the page stays the one in view.
+    if (nav.route?.name !== 'page') issueUi.contextProject = projectKey;
   });
   $effect(() => {
     if (mode === 'page' && liveKey) page.title = `${liveKey} ${issue?.summary ?? ''}`;
@@ -151,11 +179,15 @@
 
   /** The issue is gone: show that, and stop following it. */
   function gone(why, actorId = null) {
+    if (typing()) takeStrayKeys();
     status = why;
     deletedBy = actorId && actorId !== session.user?.id ? who(actorId) : actorId ? 'You' : '';
     if (issue) issueStore.remove(issue.id);
     issue = null;
+    editingDesc = false;
   }
+  /** Whether the caret is in one of the editors. */
+  const typing = () => !!root?.contains(document.activeElement) && !!document.activeElement.closest('.editor');
 
   /** Does a project event concern this issue? */
   function about(ev, id) {
@@ -173,6 +205,7 @@
     const pid = projectId;
     if (!id || !pid) return;
     return live.subscribe([`project:${pid}`], (ev) => {
+      refsHeard(ev);
       if (ev.kind === 'resync') {
         issueStore.refresh(key).catch(() => {});
         return bump('activity', 'links', 'watchers', 'subs');
@@ -249,6 +282,8 @@
   });
 
   async function saveSummary() {
+    // Closing the field takes the focus from it, too.
+    if (!editingSummary) return;
     const s = summaryDraft.trim();
     editingSummary = false;
     if (!s || s === issue.summary) return;
@@ -274,7 +309,8 @@
 
 function startDesc() {
   if (!canEdit) return;
-  const draft = loadBasedDraft(issue.key, 'description');
+  descFor = issue.key;
+  const draft = loadBasedDraft(descFor, 'description');
   descRestored = !!draft;
   descBase = draft?.base.updatedAt ?? issue.updated_at;
   descBaseText = draft?.base.text ?? issue.description ?? '';
@@ -291,6 +327,7 @@ function startDesc() {
  * checked then: a double or triple click (selecting a word or a line) cancels
  * it, and so does a drag that selected text.
  */
+/** @type {RichEditor} */ let descEditor = $state();
 let descClickTimer = 0;
 const DESC_CLICK_MS = 250;
 // Text typed during the delay, replayed into the editor once it opens.
@@ -315,13 +352,7 @@ function onDescClick(e) {
     stopKeeping();
     if (window.getSelection()?.toString() || editingDesc) return;
     startDesc();
-    const area = root?.querySelector('.desc textarea');
-    if (typedAhead && area) {
-      area.focus();
-      area.setSelectionRange(area.value.length, area.value.length);
-      // As if typed: one undoable insertion.
-      if (!document.execCommand('insertText', false, typedAhead)) descDraft += typedAhead;
-    }
+    if (typedAhead) descEditor?.insertText(typedAhead);
     typedAhead = '';
   }, DESC_CLICK_MS);
 }
@@ -329,49 +360,115 @@ $effect(() => () => stopKeeping());
 
 // Keep the draft safe while typing (reloads, lost sessions, lost access),
 // with its base version. Unchanged text is not a draft.
-$effect(() => {
-  if (!editingDesc || !liveKey) return;
-  if (descDraft === descBaseText) {
-    clearBasedDraft(liveKey, 'description');
+function keepDesc(text) {
+  if (!descFor) return;
+  if (text === descBaseText) {
+    clearBasedDraft(descFor, 'description');
   } else {
-    saveBasedDraft(liveKey, 'description', descDraft, { updatedAt: descBase, text: descBaseText });
+    saveBasedDraft(descFor, 'description', text, { updatedAt: descBase, text: descBaseText });
   }
-});
+}
+$effect(() => keepDesc(descDraft));
 
-// During maintenance nothing can be edited, but a kept draft stays visible
-// (read-only) so nobody thinks their work was lost.
-const pausedDraft = $derived(
-  writesPaused() && !editingDesc && issue?.key ? loadBasedDraft(issue.key, 'description') : null,
+// Who may not write here any more finds their text below what they can read.
+// Before the screen changes: then it is still known who was typing.
+let could = false;
+$effect.pre(() => {
+  const can = meta.canContribute;
+  const lost = could && !can;
+  could = can;
+  if (!lost) return;
+  untrack(() => {
+    if (typing()) takeStrayKeys();
+    descEditor?.flush();
+    editingDesc = false;
+  });
+});
+/** Why nothing can be saved here. */
+const why = $derived(meta.project?.is_archived ? 'The project is archived.' : !meta.canContribute ? 'You can only view this issue now.' : 'Changes are paused for maintenance.');
+
+$effect(() =>
+  guardUnsaved('Your description is not saved yet.', (href) => {
+    if (href && showsIssue(href, issueKey)) return false;
+    descEditor?.flush();
+    return editingDesc && (descDraft !== descBaseText || descEditor?.isWaiting());
+  }),
 );
 
 function stopDesc() {
-  clearBasedDraft(issue.key, 'description');
+  clearBasedDraft(descFor, 'description');
+  descFor = '';
   editingDesc = false;
   conflict = null;
 }
 
-async function saveDesc(text, retried = false) {
-  savingDesc = true;
+async function cancelDesc() {
+  const at = descFor;
+  const files = descEditor?.missing() ?? [];
+  if ((descDraft !== descBaseText || files.length) && !(await askDiscard({ sent: savingDesc === at, files }))) return descEditor?.focus();
+  if (descFor === at) stopDesc();
+}
+
+/** What is written here was saved, from an earlier visit: it is nothing unsaved any more. */
+function arrivedDesc() {
+  if (!editingDesc || savingDesc === descFor || descDraft === descBaseText || descDraft.trimEnd() !== (issue.description ?? '').trimEnd()) return;
+  descBase = issue.updated_at;
+  descBaseText = descDraft;
+  descRestored = false;
+  conflict = null;
+  keepDesc(descDraft);
+}
+
+/** Send a description. Changes to other fields meanwhile are nothing to resolve. */
+async function sendDesc(at, text, base) {
+  const send = (updatedAt) => issueStore.update(at, { description: text, expected_updated_at: updatedAt }, { description: text });
   try {
-    await issueStore.update(issue.key, { description: text, expected_updated_at: descBase }, { description: text });
-    stopDesc();
+    return await send(base.updatedAt);
+  } catch (e) {
+    const current = e?.status === 409 ? e.problem?.current : null;
+    // Saved already, from an earlier visit.
+    if (current && (current.description ?? '').trimEnd() === text.trimEnd()) return issueStore.put(current);
+    if (!current || (current.description ?? '') !== base.text) throw e;
+    return send(current.updated_at);
+  }
+}
+
+async function saveDesc(text) {
+  const at = descFor;
+  const here = () => !left && descFor === at && editingDesc;
+  savingDesc = at;
+  try {
+    const now = await sendDesc(at, text, { updatedAt: descBase, text: descBaseText });
+    if (!here()) {
+      // Another issue is shown by now. What is kept may be newer.
+      if (loadBasedDraft(at, 'description')?.text === text) clearBasedDraft(at, 'description');
+      return;
+    }
+    descEditor?.flush();
+    if (descDraft === text && !descEditor?.isWaiting()) return stopDesc();
+    // What was written since is not saved: go on from what is.
+    if ((now.description ?? '').trimEnd() === text.trimEnd()) {
+      descBase = now.updated_at;
+      descBaseText = now.description ?? '';
+      conflict = null;
+    }
+    descRestored = false;
+    keepDesc(descDraft);
+    saved(at, { detail: STILL_UNSAVED });
   } catch (e) {
     const current = e?.status === 409 ? e.problem?.current : null;
     if (current) issueStore.put(current);
-    if (current && !retried && (current.description ?? '') === descBaseText) {
-      // Someone changed other fields, not the description: nothing to resolve.
-      descBase = current.updated_at;
-      savingDesc = false;
-      return saveDesc(text, true);
-    }
-    if (current) {
+    if (!here()) {
+      if (current) toast.error(`${at} wasn't saved: someone else changed it too. What you wrote is kept in this tab.`);
+      else failToast(`${at} wasn't updated`, e);
+    } else if (current) {
       conflict = { by: conflict?.by ?? null };
       showTheirs = true;
     } else {
-      failToast(`${issue.key} wasn't updated`, e, () => saveDesc(text));
+      failToast(`${at} wasn't updated`, e, () => here() && saveDesc(text));
     }
   } finally {
-    savingDesc = false;
+    if (savingDesc === at) savingDesc = '';
   }
 }
 
@@ -382,7 +479,7 @@ function keepMine() {
   conflict = null;
   showTheirs = false;
   // Back to the text (the banner and its buttons are gone), ready for ⌘↵.
-  tick().then(() => root?.querySelector('.desc textarea')?.focus());
+  tick().then(() => descEditor?.focus());
 }
 
   function takeTheirs() {
@@ -390,24 +487,30 @@ function keepMine() {
   }
 
   // Is there a location to show above the title (side panel, or a parent)?
+  /** The headings of its parts follow that of the issue. */
+  const level = $derived(mode === 'page' ? 2 : 3);
   const hasTrail = $derived(mode === 'panel' || !!issue?.parent);
 
   function copyLink() {
     copyText(`${location.origin}/issues/${issue.key}`, `Copied a link to ${issue.key}`);
   }
 
+  const unsent = $derived(confirmDelete && draftFields(issueKey).length > 0);
   async function doDelete() {
     deleting = true;
     try {
       await api.delete(`/issues/${encodeURIComponent(issue.key)}`);
-      const key = issue.key;
-      issueStore.remove(issue.id);
+      const { key } = issue;
       confirmDelete = false;
+      // The editors go first, with their last words; then all that was kept.
+      flushSync(() => gone('deleted', session.user?.id));
+      draftFields(key).forEach((field) => clearBasedDraft(key, field));
+      descFor = '';
       toast.success(`Deleted ${key}`);
       if (mode === 'panel') onclose?.();
       else navigate(`/projects/${encodeURIComponent(projectKey)}`);
     } catch (e) {
-      failToast(`${issue.key} wasn't deleted`, e);
+      failToast(`${issueKey} wasn't deleted`, e);
     } finally {
       deleting = false;
     }
@@ -431,10 +534,13 @@ function keepMine() {
       <Skeleton lines={5} />
     </div>
   {:else if status === 'off'}
-    <div class="pad"><TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} /></div>
+    <div class="pad">
+      <TicketsOff {projectKey} name={meta.project?.name} isAdmin={meta.isAdmin} level={mode === 'page' ? 1 : 2} onclose={mode === 'panel' ? onclose : undefined} />
+      <KeptTexts {issueKey} why="It can’t be saved while tickets are off." />
+    </div>
   {:else if ['deleted', 'noaccess', 'missing', 'error'].includes(status)}
     {@const gone = {
-      deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it. Any unsaved text is kept in this tab until you close it.' },
+      deleted: { icon: 'trash', title: deletedBy ? `${deletedBy} deleted ${issueKey}` : `${issueKey} was deleted`, body: 'It was deleted while you were looking at it.' },
       noaccess: { icon: 'lock', title: 'You no longer have access to this project', body: `You were removed from ${projectKey}, or it became private. Ask a project admin if you still need it.` },
       missing: { icon: 'search', title: `No issue ${issueKey}`, body: 'It may have been deleted or moved, or you might not have access.' },
       error: { icon: 'alert', title: `${issueKey} didn't load`, body: error },
@@ -444,9 +550,10 @@ function keepMine() {
         {gone.body}
         {#snippet actions()}
           {#if mode === 'panel'}<Button variant="primary" onclick={() => onclose?.()}>Close</Button>{/if}
-          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<Button href="/projects">See your projects</Button>{/if}
+          {#if status !== 'noaccess'}<Button href="/projects/{encodeURIComponent(projectKey)}">Go to {projectKey}</Button>{:else}<span class="again"><Button icon="refresh" onclick={() => meta.recheck()}>Check again</Button></span><Button href="/projects">See your projects</Button>{/if}
         {/snippet}
       </EmptyState>
+      {#if status !== 'error'}<KeptTexts {issueKey} why="It can’t be saved here any more." />{/if}
     </div>
   {:else if issue}
     {#snippet tools()}
@@ -501,22 +608,13 @@ function keepMine() {
         <section class="desc" class:flash={flashed.has('description')} aria-label="Description">
           {#if editingDesc}
             {#if conflict}
-              <div class="conflict" role="alert">
-                <Icon name="alert" size={16} />
-                <span>{#if conflict.by}<strong>{conflict.by}</strong> changed this while you were editing.{:else}This changed elsewhere while you were editing.{/if}</span>
-                <Button size="sm" variant="ghost" onclick={() => (showTheirs = !showTheirs)}>{showTheirs ? 'Hide theirs' : 'View theirs'}</Button>
-                <Button size="sm" onclick={keepMine}>Keep mine</Button>
-              </div>
-              {#if showTheirs}
-                <div class="theirs">
-                  <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
-                  <Button size="sm" variant="ghost" onclick={takeTheirs}>Use theirs and discard mine</Button>
-                </div>
-              {/if}
+              <ConflictNote by={conflict.by} bind:open={showTheirs} onkeep={keepMine} ontake={takeTheirs}>
+                <Markdown project={issue.project_key} source={issue.description} empty="They cleared the description." />
+              </ConflictNote>
             {:else if descRestored}
               <p class="restored"><Icon name="refresh" size={14} />Restored your unsaved draft.</p>
             {/if}
-            <MarkdownEditor project={issue.project_key} bind:value={descDraft} label="Description" autofocus saving={savingDesc} onsave={saveDesc} oncancel={stopDesc} />
+            <RichEditor bind:this={descEditor} project={issue.project_key} bind:value={descDraft} ondraft={keepDesc} label="Description" autofocus saving={savingDesc === issue.key} onsave={saveDesc} oncancel={cancelDesc} />
           {:else if issue.description === undefined}
             <Skeleton lines={3} />
           {:else}
@@ -531,18 +629,14 @@ function keepMine() {
                 {/if}
               {/if}
             </div>
-            {#if pausedDraft}
-              <div class="kept-draft" aria-label="Your unsaved draft">
-                <p class="restored"><Icon name="lock" size={14} />Your unsaved draft is kept. You can finish it when maintenance ends.</p>
-                <Markdown project={issue.project_key} source={pausedDraft.text} />
-              </div>
-            {/if}
+            <KeptDraft draft={issue.key} load={(key) => keptText(key, 'description')} clear={(key) => clearBasedDraft(key, 'description')} what="Your description" of="the description" {why} oncontinue={canEdit ? startDesc : undefined} />
           {/if}
         </section>
 
-        <SubIssues {issue} {meta} rev={subsRev} />
-        <Links {issue} {meta} rev={linksRev} />
-        <Timeline bind:this={timeline} {issue} {meta} rev={activityRev} />
+        <SubIssues {issue} {meta} {level} rev={subsRev} />
+        <Links {issue} {meta} {level} rev={linksRev} />
+        <MentionedIn path="/issues/{encodeURIComponent(issue.key)}/pages" project={projectId} {level} />
+        <Timeline bind:this={timeline} {issue} {meta} {level} {why} rev={activityRev} />
       </div>
 
       <aside class="side" aria-label="Fields">
@@ -563,7 +657,7 @@ function keepMine() {
   {/if}
 </article>
 
-<Dialog bind:open={confirmDelete} title="Delete {issue?.key}?" size="sm" description="The issue, its comments and its history are removed for everyone. Sub-issues are detached. This can't be undone.">
+<Dialog bind:open={confirmDelete} title="Delete {issue?.key}?" size="sm" description="The issue, its comments and its history are removed for everyone. Sub-issues are detached. This can't be undone.{unsent ? ' What you wrote here and did not save goes too.' : ''}">
   {#snippet footer()}
     <Button variant="ghost" onclick={() => (confirmDelete = false)}>Keep it</Button>
     <Button variant="danger" loading={deleting} onclick={doDelete}>Delete issue</Button>
@@ -571,6 +665,12 @@ function keepMine() {
 </Dialog>
 
 <style>
+  /* Beside a screen that offers the same, it is there only where it covers that. */
+  @media (min-width: 901px) {
+    .is-panel .again {
+      display: none;
+    }
+  }
   .detail {
     container-type: inline-size;
     min-width: 0;
@@ -766,39 +866,6 @@ function keepMine() {
   .add-desc:hover {
     border-color: var(--control-border);
     color: var(--text);
-  }
-  .conflict {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    margin-bottom: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--warn-soft);
-    color: var(--text);
-  }
-  .conflict :global(.icon) {
-    color: var(--warn);
-  }
-  .conflict span {
-    flex: 1;
-    min-width: 200px;
-  }
-  .theirs {
-    display: grid;
-    gap: var(--space-2);
-    justify-items: start;
-    margin-bottom: var(--space-3);
-    padding: var(--space-3);
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-md);
-  }
-  .kept-draft {
-    margin-top: var(--space-3);
-    padding: var(--space-3);
-    border: 1px dashed var(--border);
-    border-radius: var(--radius-md);
   }
   .restored {
     display: flex;

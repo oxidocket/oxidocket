@@ -127,7 +127,7 @@
           <span class="m m-{selected.method.toLowerCase()} big">{selected.method}</span>
           <h1 class="mono">{selected.apiPath}</h1>
         </div>
-        <div class="summary"><Markdown source={selected.summary} empty="No description." compact /></div>
+        <div class="summary"><Markdown source={selected.summary} empty="No description." compact references={false} /></div>
         <div class="chips">
           <Lozenge tone={selected.isPublic ? 'info' : 'neutral'} dot={false}>
             <Icon name={selected.isPublic ? 'globe' : 'lock'} size={12} />{selected.isPublic ? 'Public' : 'Requires sign-on or token'}
@@ -139,7 +139,7 @@
 
       {#snippet reference()}
         <div class="ref">
-          {#if selected.description}<Markdown source={selected.description} />{/if}
+          {#if selected.description}<Markdown source={selected.description} references={false} />{/if}
           {#if selected.parameters.length}
             <section>
               <h2>Parameters</h2>
@@ -150,7 +150,7 @@
                     <span class="pin">{p.in}</span>
                     <span class="ptype mono">{typeLabel(doc, p.schema)}</span>
                     {#if p.required}<span class="req">required</span>{/if}
-                    {#if p.description}<div class="muted pdesc"><Markdown source={p.description} compact /></div>{/if}
+                    {#if p.description}<div class="muted pdesc"><Markdown source={p.description} compact references={false} /></div>{/if}
                   </li>
                 {/each}
               </ul>

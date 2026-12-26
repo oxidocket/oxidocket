@@ -22,7 +22,7 @@ use crate::{
     users::{self, UserRef},
 };
 
-pub(super) const CHUNKS: ChunkTable = ChunkTable {
+pub(crate) const CHUNKS: ChunkTable = ChunkTable {
     table: "attachment_chunks",
     owner: "content_id",
 };
@@ -119,7 +119,7 @@ pub async fn readable(
             .open(key, row.id, &row.name_ct)
             .map_err(anyhow::Error::from)?,
         inline: media::is_inline(&row.media_type),
-        content_url: format!("{}{}/content", super::PATH, row.id),
+        content_url: super::content_url(row.id),
         uploaded_by: users::user_ref(
             key,
             row.uploader_id,

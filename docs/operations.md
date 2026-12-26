@@ -28,7 +28,7 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_UI_DIR` | unset (the API only) | Directory of the built web UI. The image sets it to `/usr/share/oxidocket/ui`. |
 | `OXIDOCKET_DB_MAX_CONNECTIONS` | `20` (chart: `10`) | Maximum database connections per pod. See [Scaling](#scaling). |
 | `OXIDOCKET_SESSION_TTL_HOURS` | `336` (14 days) | Lifetime of a browser session. |
-| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. |
+| `OXIDOCKET_WORKERS` | `4` | Concurrent background jobs per pod. The jobs of one kind that one person caused take at most half of them. |
 | `OXIDOCKET_LOG_FORMAT` | `json` | `json` (structured logs, one object per line) or `pretty`. |
 | `OXIDOCKET_BOOTSTRAP_ADMIN_PASSWORD` | unset | If set and the database has **no users**, creates an `admin` account with this password at startup. Remove it once you have signed on. Alternatively use `oxidocket create-admin`; see [The first administrator](#the-first-administrator). **Secret.** |
 | `OXIDOCKET_ADMIN_API_KEY_HASH` | unset | Turns on the master admin API key: the SHA-256 of the key, as 64 lowercase hexadecimal characters. Never set it to the key itself. See [The master admin API key](#the-master-admin-api-key). Chart: `secrets.adminApiKeyHash`. |
@@ -51,14 +51,15 @@ value stops the server at startup with a message that names the variable.
 | `OXIDOCKET_SEARCH_CONCURRENCY` | `2` | Full searches one user may run at once per pod, from 1 to 64. Interactive lookups (quick search, autocomplete) get the same number again. |
 | `OXIDOCKET_SEARCH_GLOBAL_CONCURRENCY` | half of the pod's connection pool, at least 2 | Searches all users together may run at once per pod, from 1 to 1,024. Board queries get a separate share of half this number. |
 | `OXIDOCKET_PORTABILITY_JOBS` | `1` | Exports and imports that may run at once per pod. Each adds its own memory and up to 3 connections of the jobs' own pool, outside `OXIDOCKET_DB_MAX_CONNECTIONS`. See [Scaling](#scaling). |
-| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. |
-| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 1 GiB | The most an archive may expand to, in bytes. |
-| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. |
+| `OXIDOCKET_IMPORT_MAX_BYTES` | 100 MiB | Largest archive upload, in bytes. Larger uploads get 413. If `OXIDOCKET_EXPORT_MAX_BYTES` is more, that is the limit, so an instance can always take back what it exported. |
+| `OXIDOCKET_IMPORT_MAX_UNCOMPRESSED_BYTES` | 64 GiB | The most an archive may expand to, in bytes. Files count with 4/3 of their size, and those in personal spaces with 16/9. |
+| `OXIDOCKET_IMPORT_MAX_RECORDS` | 20,000,000 | The most records in an archive, without history and the bytes of files. The check remembers a little of each, about 100 to 200 bytes. |
+| `OXIDOCKET_IMPORT_MAX_RATIO` | `200` | The most an archive over 16 MiB may expand, relative to its compressed size. Versions of pages, files and personal spaces do not count. |
 | `OXIDOCKET_JIRA_MAX_BYTES` | 32 MiB | Largest Jira export, in bytes. It is converted in memory, which takes several times its size. |
 | `OXIDOCKET_JIRA_CONVERSIONS` | `1` | Jira files converted at once per pod. Further uploads wait. |
-| `OXIDOCKET_EXPORT_MAX_BYTES` | 2 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
+| `OXIDOCKET_EXPORT_MAX_BYTES` | 16 GiB | Largest export archive (compressed), in bytes. A larger export fails with a clear message. |
 | `OXIDOCKET_EXPORT_RETENTION_HOURS` | `24` | How long finished exports and pending uploads are kept. |
-| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. Other requests keep 60 seconds. |
+| `OXIDOCKET_UPLOAD_TIMEOUT_SECS` | `900` | Time allowed for an upload request. An archive gets another second for every 2 MiB. Other requests keep 60 seconds. |
 | `RUST_LOG` | `info,oxidocket=debug,sqlx=warn,tower_http=info` | Log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)). In the chart this is `config.logLevel`. |
 
 The startup log line prints the effective configuration with secrets redacted.
@@ -326,7 +327,8 @@ Guidance:
 
 Your data lives entirely in PostgreSQL. Back up the database together with
 `OXIDOCKET_SECRET_KEY`: without the key, the encrypted data cannot be read
-(see [The secret key](#the-secret-key)). Use two complementary kinds of
+(see [The secret key](#the-secret-key)). This is also true for the personal spaces
+in an [application export](#2-application-export-portability). Use two complementary kinds of
 backup.
 
 ### 1. Database backups (disaster recovery)
@@ -381,6 +383,17 @@ documented **export archive**, through the API. See
 [data-ownership.md](data-ownership.md). Use it to move data between instances or versions, to give a
 project to another team, or to keep a readable copy outside PostgreSQL. It does
 not replace `pg_dump`, because it leaves out sessions, jobs and the audit log.
+
+**Keep `OXIDOCKET_SECRET_KEY` with an instance export, too.** Personal spaces are in it,
+but sealed with this key, because administrators may not read them. An instance with
+another key imports everything else and leaves the spaces out. If the server and its key
+are lost, nobody can open them any more. The dry run of an import says how many spaces are
+left out and why, before anything is written.
+
+**Before you move to an instance with another key,** ask everyone who has a personal
+space (`GET /admin/spaces` lists them) to export it while the old instance still runs.
+OxiDocket does not tell the owners whose spaces are left out. See
+[What a backup shows](personal-spaces.md#what-a-backup-shows).
 
 ## Personal data at rest
 
@@ -665,7 +678,7 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   after two full 60-second rescans. A rename updates one entry, so the
   directory is not rebuilt; the full rescan is the only time two copies exist.
 - **Logs** never contain names, addresses or user agents at info level or above
-  (request logs show `/users/:username` instead of the name).
+  (request logs show `/users/:username`, `/spaces/:name` and `/u/:path` instead).
 
 ## Upgrading
 
@@ -726,7 +739,8 @@ and take effect on every pod within seconds, without a redeploy: instance
 name and logo, the default theme, an announcement banner (Markdown,
 severity, optional expiry), the signup policy (`off`, `open`, or
 `domains` with an allow-list), the default project visibility, a session
-lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), the
+lifetime, a [maximum API token lifetime](#maximum-api-token-lifetime), whether
+people can have a [personal space](#personal-spaces), the
 [attachment limits](#attachments), [office previews](#office-previews) and
 maintenance mode. `GET /instance` is public and gives the sign-on
 page the name, logo, banner, signup availability and maintenance state. Every
@@ -754,6 +768,10 @@ accounts as an administrator or [invite people](#inviting-people). `domains` mod
 here: addresses are not verified, so anyone can type an allowed address and
 probe usernames the same way.
 
+Usernames and the names of [personal spaces](#personal-spaces) share one
+namespace, so the same answer can mean that a space has the name, or had it in
+the last 90 days. It does not say which.
+
 **Maintenance mode** makes API writes by anyone but an administrator fail
 with `503` and a `Retry-After` header (from `expected_end_at`, else 5
 minutes); the problem `detail` is your message followed by "Try again in
@@ -771,6 +789,8 @@ an issue by its key, and a board, sprint, status, issue type or saved filter by
 its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
+Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
+and nothing about its pages is recorded.
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`
@@ -784,6 +804,13 @@ mode, signup policy, email, office previews)
 and returns `ok`, `warn` or `fail` with a hint for each. `GET /admin/system`
 shows the version, uptime, database, migrations, counts and job queue.
 
+### Personal spaces
+
+The setting `personal_spaces_enabled` (on by default) lets everyone keep a private space
+for pages. [Personal spaces](personal-spaces.md) says what administrators can and cannot
+see, how to give the space of someone who left to another person, and what the audit log
+and the search for email addresses show about them.
+
 ### Attachments
 
 People can attach files to issues, comments and pages. Two instance settings
@@ -792,7 +819,7 @@ limit them:
 | Setting | Default | Range | Limits |
 |---------|---------|-------|--------|
 | `max_attachment_mib` | `25` | 1 to 1024 | One file, in MiB |
-| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project, in MiB |
+| `max_project_attachments_mib` | `5120` (5 GiB) | 1 to 1048576 (1 TiB) | All files of one project or personal space, in MiB |
 
 A lower limit deletes nothing: it only refuses new files. The first limit cannot
 be more than the second. Each person can send 4 files at a time. An
@@ -804,8 +831,8 @@ deletes nothing.
 - **Storage.** The files are encrypted with
   [the secret key](#the-secret-key) and stored in PostgreSQL. So the database
   and its backups grow with them, and encrypted content does not compress. An
-  [application export](#2-application-export-portability) does not contain them
-  yet.
+  [application export](#2-application-export-portability) contains the files that
+  a text uses.
 - **Cleanup.** A file that no text has referred to for 30 days is deleted. A
   job (`attachments.cleanup`) looks for them every hour. Every version of a page
   counts as a text, also while the page is in the trash or the pages of the
@@ -814,7 +841,9 @@ deletes nothing.
   removed from a description is gone from its history after 30 days. Uploads that never
   finished are removed within minutes after `OXIDOCKET_UPLOAD_TIMEOUT_SECS`.
 - **Unused files**, which no text refers to now, can be read only by the person
-  who uploaded them. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
+  who uploaded them. People find and delete their own in their settings, under
+  Files; project administrators see everyone's, and the space in use, in the
+  project settings. `GET /api/v1/projects/<KEY>/attachments/unused` lists the
   size, uploader and date of your own, and for project administrators of
   everyone's. Delete one with
   `DELETE /api/v1/attachments/<id>?unused_only=true`: if a text uses the file by
@@ -845,6 +874,13 @@ deletes nothing.
   should pass them on without buffering. The ingress-nginx annotations are in
   [data-ownership.md](data-ownership.md); `proxy-body-size` has to be at least
   `max_attachment_mib`.
+- **Places in photos.** The editor takes the place where a photo was taken out of
+  the file before it uploads it, unless the person keeps it. If the photo has
+  Content Credentials (a signed record of its origin), they are removed with the
+  place. It finds the usual fields for a place and those of some camera makers,
+  not every note that a camera may keep. It does not check videos. The server
+  changes nothing: a photo that a program sends to the API is stored with all
+  that is in it.
 - **Scanning.** OxiDocket does not scan files for malware. It finds the type of
   a file from its content and lets browsers show only images; anything else is
   a download.
@@ -1022,10 +1058,11 @@ log. If you chose `keep`, you can decide again later: send
 maximum shows how many tokens are still over it.
 
 **Restoring an instance archive** also restores its maximum, and keeps the tokens
-that exist here. The import plan warns how many are over it. From the moment the
-import restores the settings until it ends, creating a token or changing its
-expiry answers `503` (`overloaded`, with `Retry-After`) after about a second: try
-again when the import is done. Everything else about tokens keeps working.
+that exist here. The import plan warns how many are over it. From the start of the
+import until it ends, creating a token, changing its expiry and changing the
+instance settings answer `503` (`overloaded`, with `Retry-After`) after about a
+second: try again when the import is done. Everything else about tokens keeps
+working.
 
 **Emails before tokens expire.** With or without a maximum, people get an email about their
 tokens that expire within 7 days: one message for all of them, once for

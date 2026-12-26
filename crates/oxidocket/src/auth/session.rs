@@ -187,11 +187,15 @@ pub async fn destroy_all_for_user<'e>(
     db: impl sqlx::PgExecutor<'e>,
     user_id: Uuid,
 ) -> sqlx::Result<u64> {
-    Ok(sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(user_id)
-        .execute(db)
-        .await?
-        .rows_affected())
+    // By id, like everyone who locks several (docs/ARCHITECTURE.md).
+    Ok(sqlx::query(
+        "DELETE FROM sessions WHERE id IN
+            (SELECT id FROM sessions WHERE user_id = $1 ORDER BY id FOR UPDATE)",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Build the session cookie; `ttl = None` produces a removal cookie.

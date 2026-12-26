@@ -132,7 +132,10 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
             tick.tick().await;
             match lock::try_singleton(&state.db, "housekeeping").await {
                 Ok(Some(mut tx)) => {
-                    let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
+                    let res = sqlx::query(
+                        "DELETE FROM sessions WHERE id IN
+                            (SELECT id FROM sessions WHERE expires_at < now() ORDER BY id FOR UPDATE)",
+                    )
                         .execute(&mut *tx)
                         .await;
                     if let Err(e) = res {
@@ -144,6 +147,7 @@ pub fn spawn_housekeeping_every(state: AppState, period: Duration) -> tokio::tas
                         crate::invitations::prune(&mut *savepoint).await?;
                         crate::token_warnings::prune(&mut *savepoint).await?;
                         crate::pages::trash::prune(&mut *savepoint).await?;
+                        crate::spaces::prune(&mut *savepoint).await?;
                         savepoint.commit().await
                     };
                     if let Err(e) = pruned.await {
