@@ -62,6 +62,15 @@ spec:
       ports:
         - {port: 6379, protocol: TCP}
     {{- end }}
+    {{- if .Values.converter.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "oxidocket.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: converter
+      ports:
+        - {port: 3000, protocol: TCP}
+    {{- end }}
     {{- with $np.egress.allowedPorts }}
     - ports:
         {{- range . }}
@@ -72,10 +81,13 @@ spec:
     {{- toYaml . | nindent 4 }}
     {{- end }}
   {{- end }}
-{{- range $component, $port := dict "postgresql" 5432 "redis" 6379 }}
+{{- range $component, $port := dict "postgresql" 5432 "redis" 6379 "converter" 3000 }}
 {{- if (index $.Values $component).enabled }}
 ---
 # Bundled {{ $component }}: reachable only from OxiDocket pods.
+{{- if eq $component "converter" }}
+# It reaches nothing at all, not even DNS: `Egress` without a rule.
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -87,7 +99,7 @@ spec:
     matchLabels:
       {{- include "oxidocket.selectorLabels" $ | nindent 6 }}
       app.kubernetes.io/component: {{ $component }}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress{{ if eq $component "converter" }}, Egress{{ end }}]
   ingress:
     - from:
         - podSelector:
@@ -96,7 +108,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: [server, migrate]
+                values: [server{{ if ne $component "converter" }}, migrate{{ end }}]
       ports:
         - {port: {{ $port }}, protocol: TCP}
 {{- end }}
