@@ -78,13 +78,15 @@ Nothing is deleted, also not from the trash. Switch it on again, and everything 
 - that a space was created, renamed (not from what to what), or made readable for
   everyone or private again;
 - whom it is shared with, and as what;
-- who opened it and why (with email addresses removed), and who gave it to whom;
-- that someone moved a page to the trash, restored it, deleted it, or moved it into or
-  out of the space. It does not say which page.
+- who opened it and why (with email addresses removed), and who gave it to whom.
+
+What happens to the pages in a space is not in it: not when one is written, moved within
+the space, put in the trash or deleted. A page that moves between a space and a project
+leaves an entry in the log of the project, which does not say where it came from or went.
 
 **Finding an email address** (`POST /admin/pi/find`, see
 [Personal data at rest](operations.md#personal-data-at-rest)) also searches the pages in
 personal spaces, because an address must be erased everywhere. It gives the short id of
-such a page, but not its title, or whose space it is in. The audit log does not name the
-page either, so the two cannot be matched. The exception is a page that was ever in a
-project: the entries of that project have its id.
+such a page, but not its title, or whose space it is in. The audit log does not
+name the page either. The exception is a page that was ever in a project: the entries of
+that project have its id.

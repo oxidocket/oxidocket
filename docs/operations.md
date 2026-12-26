@@ -753,7 +753,7 @@ its name. Entries about deleted issues keep the summary (with email addresses
 removed). Turning tickets off hides them in the project, but not here. A page is
 only named by its short id: its title, address and text are never in the log.
 Entries about a [personal space](personal-spaces.md#for-administrators) say whose it was
-and do not name its pages.
+and nothing about its pages is recorded.
 
 **Consoles**: `/admin/audit` (filters, keyset pages) and
 `/admin/audit/export?format=ndjson|csv` for compliance exports; `/admin/jobs`

@@ -299,8 +299,8 @@ the test vectors in `crates/oxidocket/tests/fixtures/mentions.json`.
 - The notices `space_opened` and `space_reassigned` belong to the person who owned the
   space at the time. Nothing may delete, hide or filter them, also not a cleanup job.
   Deleting a space would (`notifications.project_id`): whoever adds that must keep them.
-- `audit::record` stores the owner at the time. In a space, an entry about a page does
-  not say which one, as `pi/find` gives the ids of pages that hold an address.
+- `audit::record` stores the owner at the time. `pages::Writer::audit` records nothing
+  about pages in a space: that is not for administrators.
 - What ends access to a space without an event on its topic must end open
   streams too (`api::events`: an administrator's hour, the instance setting).
 

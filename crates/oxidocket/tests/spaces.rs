@@ -1573,8 +1573,14 @@ async fn the_internal_key_shows_nowhere(pool: PgPool) {
     let audit = get(&app, &w.root, "/admin/audit").await;
     let audit = audit.text();
     assert!(audit.contains("ada renamed their personal space and let everyone read it"));
-    assert!(audit.contains("ada moved a page in their personal space to the trash"));
-    // Nothing in the log leads to the page, whose id `pi/find` gives.
+    // What happens to the pages of a space is not for administrators, and
+    // nothing in the log leads to one, whose id `pi/find` gives.
+    let of_pages: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'page.%'")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(of_pages, 0);
     for page in [id(&p.json), text(&p.json, "short_id")] {
         assert!(!audit.contains(page), "{audit}");
     }
