@@ -19,7 +19,7 @@ use super::{
 use crate::{
     attachments::{
         self,
-        import::{ImportedFile, drop_unused, insert_files, put_chunk, share_kind},
+        import::{ImportedFile, drop_unused, forget_missing, insert_files, put_chunk, share_kind},
     },
     chunks::Chunker,
     pages::{
@@ -39,6 +39,8 @@ pub(super) struct Contents {
     pages: Vec<(At, PageRecord)>,
     /// Old short id -> new one.
     pub short_ids: HashMap<String, String>,
+    /// The projects and spaces here that got pages.
+    with_pages: Vec<Uuid>,
     /// Page id here -> its project here and its current version.
     current: HashMap<Uuid, (Uuid, i32)>,
     /// The files and contents that were written, by their ids here.
@@ -168,6 +170,7 @@ impl Writer<'_> {
             }
         }
         let project = self.ids.get(project);
+        self.contents.with_pages.push(project);
         let rows: Vec<ImportedPage> = pages
             .into_iter()
             .map(|(_, p)| ImportedPage {
@@ -298,6 +301,11 @@ impl Writer<'_> {
             self.finish_texts().await?;
         }
         self.end_file_data().await
+    }
+
+    /// Every project and space is written, with its files.
+    pub(super) async fn finish_mentions(&mut self) -> Result<(), ApplyError> {
+        Ok(forget_missing(self.conn, &self.contents.with_pages).await?)
     }
 
     /// Everything before is written, and a personal space begins. Its files and

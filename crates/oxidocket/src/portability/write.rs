@@ -979,6 +979,7 @@ impl<'a> Writer<'a> {
         self.finish_issues().await?;
         self.flush().await?;
         self.finish_contents().await?;
+        self.finish_mentions().await?;
         self.write_agile().await?;
         self.write_filters().await?;
         self.write_settings().await

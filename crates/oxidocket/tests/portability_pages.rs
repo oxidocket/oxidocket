@@ -15,8 +15,8 @@ use attachment_support::{comment, count, done, edit, id, link, page, upload_byte
 use axum::http::Method;
 use common::{TestApp, TestUser};
 use portability_support::{
-    apply_import, assert_same, comparable, drop_instance, export, fresh_instance, rehash, repack,
-    unpack, upload,
+    apply_import, assert_same, comparable, drop_instance, export, files_of_texts, fresh_instance,
+    rehash, repack, unpack, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -194,6 +194,7 @@ async fn pages_and_files_come_back_the_same(pool: PgPool) {
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
     import(&b, &importer, first.clone(), json!({})).await;
+    assert_eq!(files_of_texts(&b).await, files_of_texts(&a).await);
     let res = b
         .post(path)
         .token(&importer)

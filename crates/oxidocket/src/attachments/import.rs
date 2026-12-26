@@ -88,6 +88,24 @@ pub async fn drop_unused(
     Ok(left.into_iter().collect())
 }
 
+/// Everything is written: forget which files the pages of the imported
+/// `projects` name that are not there.
+pub async fn forget_missing(conn: &mut PgConnection, projects: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM attachment_mentions m USING (
+             SELECT 'pages' AS owner_table, id FROM pages WHERE project_id = ANY($1)
+             UNION ALL
+             SELECT 'page_versions', v.id FROM page_versions v JOIN pages g ON g.id = v.page_id
+              WHERE g.project_id = ANY($1)) o
+          WHERE m.owner_table = o.owner_table AND m.owner_id = o.id
+            AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id = m.attachment_id)",
+    )
+    .bind(projects)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Imported `files` whose bytes are here already, for other files of the same
 /// import: they are of the same kind.
 pub async fn share_kind(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<()> {

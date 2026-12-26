@@ -290,7 +290,9 @@ pub async fn sync_refs(
     // Only pages move to other projects.
     let moves = matches!(owner, Owner::Page(_) | Owner::PageVersion(_));
     if moves && !(wanted.is_empty() && seen.is_empty()) {
-        moves::note_mentions(conn, owner, &wanted).await?;
+        // The files of an archive can come after its texts.
+        let all = by == By::Import;
+        moves::note_mentions(conn, owner, &wanted, all).await?;
     }
     Ok(())
 }

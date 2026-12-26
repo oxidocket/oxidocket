@@ -11,18 +11,18 @@ mod work_support;
 
 use std::{collections::BTreeMap, time::Duration};
 
-use attachment_support::{count, done, edit, id, link, page, send, upload_bytes};
+use attachment_support::{comment, count, done, edit, id, link, page, send, upload_bytes};
 use axum::http::Method;
 use common::{TestApp, TestUser};
 use oxidocket::{config::Config, crypto::SecretKey};
 use portability_support::{
-    apply_import, assert_same, comparable, drop_instance, export, fresh_instance, rehash, repack,
-    run_jobs, unpack, upload,
+    apply_import, assert_same, comparable, drop_instance, export, files_of_texts, fresh_instance,
+    rehash, repack, run_jobs, unpack, upload,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use work_support::{add_member, team};
+use work_support::{add_member, create_issue, team};
 
 const INSTANCE: &str = "/api/v1/admin/export";
 /// With what people sign on with.
@@ -255,6 +255,8 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
         assert_eq!(members(&second)[file], members(&first)[file], "{file}");
     }
 
+    assert_eq!(files_of_texts(&b).await, files_of_texts(&a).await);
+
     // Everything is as before, for everyone.
     let as_b = async |u: &TestUser| b.key_with(u, &[], &[]).await;
     let (ada, bob, carol) = (as_b(&w.ada).await, as_b(&w.bob).await, as_b(&w.carol).await);
@@ -308,6 +310,59 @@ async fn a_backup_brings_spaces_back_and_shows_nothing_of_them(pool: PgPool) {
             .await
             .unwrap();
     assert_silent(&entries.join("\n"));
+    drop_instance(&pool, b, &db_b).await;
+}
+
+/// A page can name a file of another project or space, which comes earlier or
+/// later in the archive. If the page moves there one day, it uses that file.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_remembers_which_pages_name_files_elsewhere(pool: PgPool) {
+    let a = TestApp::new(pool.clone());
+    let root = a.admin("root").await;
+    let (ada, carol) = (a.user("ada").await, a.user("carol").await);
+    let ops = team(&a, "OPS").await;
+    let mut homes = vec![("OPS".to_owned(), &ops.admin)];
+    for who in [&ada, &carol] {
+        add_member(&a, "OPS", &ops.admin, who, "admin").await;
+        homes.push((space(&a, who, json!({})).await.to_string(), who));
+    }
+    let mut text = String::new();
+    for (home, who) in &homes {
+        let file = upload_bytes(&a, who, home, home.clone().into_bytes()).await;
+        page(&a, who, home, &Value::Null, &link(file)).await;
+        text = format!("{text} {}", link(file));
+    }
+    let mut pages = Vec::new();
+    for (home, who) in &homes {
+        let first = page(&a, who, home, &Value::Null, &text).await;
+        pages.push(edit(&a, who, &first, &format!("{text}.")).await);
+    }
+    let what = json!({ "summary": "s", "description": text });
+    let issue = create_issue(&a, &ops.admin, "OPS", what).await;
+    comment(&a, &ops.admin, &issue, &text).await;
+    let before = files_of_texts(&a).await;
+    // Each of the pages and its two versions names two files elsewhere.
+    let names = |rows: &[String]| rows.iter().filter(|r| r.starts_with("names")).count();
+    assert_eq!(names(&before), 3 * 3 * 2);
+
+    let archive = export(&a, &root, WHOLE).await;
+    let (b, db_b) = fresh_instance(&pool).await;
+    let importer = b.admin("importer").await;
+    let p = plan(&b, &importer, RESTORE, archive).await;
+    apply_import(&b, &importer, p["id"].as_str().unwrap(), json!({})).await;
+    assert_eq!(files_of_texts(&b).await, before);
+
+    let member = b.key_with(&ada, &[], &[]).await;
+    let path = format!("/pages/{}/move", id(&pages[0]));
+    let to = json!({ "project": homes[1].0, "parent_id": null });
+    done(&b, &member, Method::POST, &path, to).await;
+    let uses = format!("uses pages {}", id(&pages[0]));
+    let rows = files_of_texts(&b).await;
+    let used = rows.iter().filter(|r| r.starts_with(&uses)).count();
+    assert_eq!(
+        used, 2,
+        "a copy of the file of OPS, and the one that is there"
+    );
     drop_instance(&pool, b, &db_b).await;
 }
 
