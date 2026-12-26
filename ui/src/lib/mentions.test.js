@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { insertMention, mentionAtCaret, mentionNames } from './mentions.js';
+import { mentionAtCaret, mentionNames } from './mentions.js';
 import { renderMarkdown } from './markdown.js';
 // The vectors the server parser tests too (src/notifications/mentions.rs).
 import shared from '../../../crates/oxidocket/tests/fixtures/mentions.json';
@@ -76,18 +76,5 @@ describe('typing a mention', () => {
     expect(mentionAtCaret('@', 1)).toEqual({ start: 0, query: '' });
     expect(mentionAtCaret('mail a@b', 8)).toBeNull();
     expect(mentionAtCaret('hello @ad and more', 18)).toBeNull();
-  });
-
-  it('inserts the username with a following space', () => {
-    expect(insertMention('hi @ad', { start: 3, query: 'ad' }, 'ada')).toEqual({ value: 'hi @ada ', caret: 8 });
-    expect(insertMention('hi @ad there', { start: 3, query: 'ad' }, 'ada')).toEqual({ value: 'hi @ada there', caret: 8 });
-  });
-});
-
-describe('inserting a mention before punctuation', () => {
-  it('adds no space before punctuation, one before words or the end', () => {
-    expect(insertMention('Thanks @gr?', { start: 7, query: 'gr' }, 'grace')).toEqual({ value: 'Thanks @grace?', caret: 13 });
-    expect(insertMention('Ping @gr, please', { start: 5, query: 'gr' }, 'grace').value).toBe('Ping @grace, please');
-    expect(insertMention('Ping @gr', { start: 5, query: 'gr' }, 'grace')).toEqual({ value: 'Ping @grace ', caret: 12 });
   });
 });

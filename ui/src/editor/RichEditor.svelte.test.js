@@ -7,6 +7,7 @@ import vectors from '../../../crates/oxidocket/tests/fixtures/markdown_blocks.js
 import RichEditor from './RichEditor.svelte';
 import { rememberMode } from './mode.js';
 import { fakeLayout } from './testing.js';
+import { api } from '../lib/api.js';
 
 vi.mock(import('../lib/api.js'), async (original) => {
   const actual = await original();
@@ -159,6 +160,59 @@ describe('RichEditor', () => {
     press(text, 'Enter');
     at.app.flush();
     expect(at.value).toMatch(/^hi @grace/);
+  });
+
+  describe('links to pages', () => {
+    const found = { pages: [{ id: 'p', short_id: 'k7m2qx9a', title: 'Install guide', project: { name: 'Ops' }, space: null, ancestors: [] }], issues: [], items: [], order: ['p'] };
+    const option = () => vi.waitFor(() => (flushSync(), document.querySelector('[role=option]') ?? Promise.reject(new Error('no list'))));
+    beforeEach(() => api.get.mockImplementation(async (path) => (path.startsWith('/references') ? { issues: [], pages: [] } : path.startsWith('/search') ? found : [])));
+    afterEach(() => api.get.mockImplementation(async () => [{ id: '1', username: 'grace', display_name: 'Grace' }]));
+
+    const fromMenu = () => {
+      [...document.querySelectorAll('.toolbar button')].at(-1).click();
+      flushSync();
+      [...document.querySelectorAll('[role=menuitem]')].find((b) => b.textContent.includes('Link to a page')).click();
+    };
+
+    it('are found after [[, in the editor', async () => {
+      const at = show('', { autofocus: true });
+      const text = await ready();
+      at.app.insertText('See [[inst');
+      expect((await option()).textContent).toContain('Ops');
+      press(text, 'Enter');
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe('See [Install guide](/p/k7m2qx9a)');
+    });
+    it('and in the source, but not in code', async () => {
+      rememberMode('source');
+      const at = show('');
+      const area = document.querySelector('textarea');
+      const type = (text) => ((area.value = text), area.setSelectionRange(text.length, text.length), area.dispatchEvent(new Event('input', { bubbles: true })));
+      type('```sh\nif [[a');
+      await pause(200);
+      expect(document.querySelector('[role=option]')).toBeNull();
+      type('```sh\nx\n```\nSee [[inst');
+      await option();
+      press(area, 'Tab');
+      expect(at.value).toBe('```sh\nx\n```\nSee [Install guide](/p/k7m2qx9a) ');
+    });
+    it('begin in the Insert menu', async () => {
+      const at = show('', { autofocus: true });
+      await ready();
+      fromMenu();
+      (await option()).click();
+      at.app.flush();
+      expect(at.value.trimEnd()).toBe('[Install guide](/p/k7m2qx9a)');
+    });
+    it('begun in the menu and closed again, leave nothing behind', async () => {
+      const at = show('', { autofocus: true });
+      const text = await ready();
+      fromMenu();
+      await option();
+      press(text, 'Escape');
+      at.app.flush();
+      expect(at.value.trim()).toBe('');
+    });
   });
 
   it('saves nothing while writes are paused, and keeps the text', async () => {

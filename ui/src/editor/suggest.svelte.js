@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Suggestions while writing (suggestions.js), whichever kind of field it is:
+// the rich surface and the Markdown source tell this what stands before the
+// caret and put in what was picked. SuggestList.svelte shows the result.
+import { Lookup } from '../search/lookup.svelte.js';
+import { sourcesFor } from './suggestions.js';
+
+/** After the last key (ms). */
+const PAUSE = 120;
+
+export class Suggest {
+  /** What is being written, and which of the items is marked. @type {(import('./suggestions.js').At & { source: import('./suggestions.js').Source, active: number }) | null} */
+  current = $state.raw(null);
+  /** The last answer for it, perhaps from before the last letters. @type {{ query: string, items: import('./suggestions.js').Item[] }} */
+  #found = $state.raw({ query: '', items: [] });
+  items = $derived(this.current ? this.#found.items : []);
+  open = $derived(this.items.length > 0);
+  /** What to say if nothing fits. */
+  none = $derived(this.current?.query && this.#isFresh() && !this.items.length ? this.current.source.none : '');
+
+  #sources;
+  #lookups;
+  #onpick;
+  #onclose;
+  #timer = null;
+  /** Enter came before the answer. */
+  #eager = false;
+  /** Closed with Escape: it stays so for this one. */
+  #dismissed = '';
+
+  /**
+   * @param {{ id: string, project: () => string, onpick: (picked: import('./suggestions.js').Picked, at: { start: number, length: number }) => void,
+   *   onclose?: (at: { query: string, length: number }) => void }} options
+   *   `id`: of the listbox. No project: no people. `length`: of what is replaced, up to the caret. `onclose`: with Escape.
+   */
+  constructor({ id, project, onpick, onclose }) {
+    this.id = id;
+    this.#sources = sourcesFor(project);
+    this.#onpick = onpick;
+    this.#onclose = onclose;
+    this.#lookups = new Map(this.#sources.map((s) => [s, new Lookup(s.look)]));
+  }
+
+  #isFresh() {
+    return this.current?.query === this.#found.query;
+  }
+
+  /** What the field says about the list, for assistive technology. */
+  get aria() {
+    return {
+      'aria-haspopup': 'listbox',
+      'aria-autocomplete': 'list',
+      ...(this.open ? { 'aria-controls': this.id, 'aria-activedescendant': `${this.id}-${this.current.active}` } : {}),
+    };
+  }
+
+  close = () => {
+    clearTimeout(this.#timer);
+    this.#eager = false;
+    this.current = null;
+    this.#found = { query: '', items: [] };
+  };
+
+  /** Look at the text before the caret (null: nothing can be picked here). */
+  check(before) {
+    let at = null;
+    const source = before === null ? null : this.#sources.find((s) => (at = s.at(before)));
+    const place = source ? `${source.id} ${at.start}` : '';
+    if (place !== this.#dismissed) this.#dismissed = '';
+    if (!source || this.#dismissed) return this.current && this.close();
+    const was = this.current;
+    const same = was?.source === source && was.start === at.start;
+    if (same && was.query === at.query) return;
+    if (!same) this.close();
+    this.#eager = false;
+    this.current = { ...at, source, active: 0, length: before.length - at.start };
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#look(source, at), PAUSE);
+  }
+
+  // One at a time, and the newest waits: see Lookup.
+  async #look(source, at) {
+    const items = await this.#lookups.get(source).get(at.query);
+    if (!items || this.current?.source !== source || this.current.start !== at.start || this.current.query !== at.query) return;
+    this.current = { ...this.current, active: 0 };
+    this.#found = { query: at.query, items };
+    if (this.#eager && items.length) this.pick(items[0]);
+    this.#eager = false;
+  }
+
+  pick(item) {
+    const at = this.current;
+    if (!at) return;
+    this.close();
+    this.#onpick(at.source.write(item), { start: at.start, length: at.length });
+  }
+
+  /** Whether the list used the key. */
+  key(e) {
+    if (!this.open || e.isComposing) return false;
+    const { active, source } = this.current;
+    const { items } = this;
+    const step = { ArrowDown: 1, ArrowUp: items.length - 1 }[e.key];
+    if (step) this.current = { ...this.current, active: (active + step) % items.length };
+    else if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+      if (this.#isFresh()) this.pick(items[active]);
+      else if (source.sure) return this.close(), false;
+      // What is listed is for fewer letters: the best of the right ones, in a moment.
+      else this.#eager = true;
+    } else if (e.key === 'Escape') {
+      e.stopPropagation();
+      this.#dismissed = `${source.id} ${this.current.start}`;
+      const at = this.current;
+      this.close();
+      this.#onclose?.(at);
+    } else return false;
+    e.preventDefault();
+    return true;
+  }
+}

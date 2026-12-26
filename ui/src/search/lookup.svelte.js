@@ -11,6 +11,8 @@ export class Lookup {
   #last = $state.raw(null);
   /** @type {string | null} */ #next = null;
   #busy = false;
+  /** Until nothing more waits. */
+  #working = Promise.resolve();
   #run;
   /** Counts resets: an answer from before is dropped, and not waited for. */
   #turn = 0;
@@ -23,7 +25,7 @@ export class Lookup {
   /** @param {string | null} query null for nothing more */
   ask(query) {
     this.#next = query;
-    if (!this.#busy) this.#work();
+    if (!this.#busy) this.#working = this.#work();
   }
   async #work() {
     const turn = this.#turn;
@@ -36,6 +38,13 @@ export class Lookup {
       this.#last = { query, res };
     }
     this.#busy = false;
+  }
+
+  /** The answer for this query; null if it failed, or a newer one was asked for first. */
+  async get(query) {
+    this.ask(query);
+    await this.#working;
+    return this.for(query)?.res ?? null;
   }
 
   /** The answer for this query, once it is there. */

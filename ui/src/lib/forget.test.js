@@ -12,6 +12,7 @@ import { forgetPerson, onForget, samePerson } from './forget.js';
 const NOT_PERSONAL = {
   'boards/density.svelte.js': 'how this device shows boards',
   'components/DocsLink.svelte': 'the same links for everyone',
+  'editor/references.svelte.js': 'goes with the text it was read from',
   'editor/rich.js': 'goes with the text it was made from',
   'lib/api.js': 'handlers, and the signed-on user, whom state/session sets',
   'lib/board/columns.js': 'a counter',

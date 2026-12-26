@@ -343,7 +343,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       engine.run(href ? setLinkCommand : removeLinkCommand, { href, text: href.replace(/^mailto:/, '') });
       view.focus();
     },
-    /** The text before the caret in its paragraph, or null where nobody can be mentioned. */
+    /** The text before the caret in its paragraph, or null where nothing can be picked. */
     textBeforeCaret() {
       const { empty, $from } = view.state.selection;
       if (!empty || $from.parent.type.spec.code || $from.marks().some((m) => ['inlineCode', 'raw_html'].includes(m.type.name))) return null;
@@ -355,11 +355,19 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
       });
       return text;
     },
-    /** Replace the `length` characters before the caret, and leave the caret after `text`. */
-    replaceBeforeCaret(length, text) {
-      const { from } = view.state.selection;
-      const spaced = /^\s/.test(view.state.selection.$from.nodeAfter?.text ?? '');
-      const tr = view.state.tr.insertText(spaced ? text.trimEnd() : text, from - length, from);
+    /** Replace the `length` characters before the caret, and leave the caret after `text`, a link with `href`, and a space. */
+    replaceBeforeCaret(length, { text, href } = { text: '' }) {
+      const { from, $from } = view.state.selection;
+      const { schema, tr } = view.state;
+      const next = $from.nodeAfter?.text ?? '';
+      // Bold or italic as the words around it.
+      const marks = $from.marks().filter((m) => m.type.name !== 'link');
+      const linked = href ? schema.marks.link.create({ href }).addToSet(marks) : marks;
+      // A title mentions nobody.
+      const put = (href ? text.split(/(@)/) : [text]).filter(Boolean).map((t) => schema.text(t, href && t === '@' ? schema.marks.escaped_at.create().addToSet(linked) : linked));
+      if (!/^[\s.,;:!?)\]}'"]/.test(next)) put.push(schema.text(' ', marks));
+      if (text) tr.replaceWith(from - length, from, put);
+      else tr.delete(from - length, from);
       view.dispatch(tr.scrollIntoView());
       view.focus();
     },
