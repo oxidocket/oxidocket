@@ -88,11 +88,22 @@ describe('issues while a key is typed', () => {
     expect(numbers).toHaveLength(100);
     expect(numbers).toEqual(expect.arrayContaining(['OXI-1', 'OXI-10', 'OXI-19', 'OXI-100', 'OXI-188']));
   });
-  it('are out of the way once it is written', async () => {
+  it('leave Enter alone while a number may be all of it, until one is marked', async () => {
     await type('fix OXI-12');
-    expect(suggest.open).toBe(false);
-    expect(suggest.none).toBe('');
+    expect(listed()).toEqual(['OXI-120']);
+    expect(suggest.aria['aria-activedescendant']).toBeUndefined();
     expect(press('Enter')).toEqual([false, false]);
+    expect(suggest.open).toBe(false);
+    await type('fix OXI-1');
+    press('ArrowDown');
+    press('ArrowDown');
+    press('Tab');
+    expect(picked[0][0]).toEqual({ text: 'OXI-120' });
+  });
+  it('take it after the dash, like people and pages', async () => {
+    await type('fix OXI-');
+    press('Enter');
+    expect(picked[0][0]).toEqual({ text: 'OXI-7' });
   });
   it('do not take an Enter that came before the answer', async () => {
     await type('fix OXI-1');

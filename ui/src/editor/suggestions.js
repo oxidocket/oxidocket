@@ -21,9 +21,9 @@ import { projects } from '../state/projects.svelte.js';
  *   at: (before: string) => At | null,
  *   look: (query: string) => Promise<Item[]>,
  *   write: (item: Item) => Picked,
- *   sure?: boolean,
+ *   isWhole?: (query: string) => boolean,
  * }} Source
- *   `none`: said when nothing fits, if anything. `sure`: Enter takes only what was looked up for just this text.
+ *   `none`: said when nothing fits, if anything. `isWhole`: this may be all there is to write, so nothing is marked until someone chooses.
  */
 
 const MOST = 8;
@@ -74,8 +74,7 @@ const issues = (viewed) => ({
   one: 'issue',
   many: 'issues',
   none: '',
-  // `OXI-12` and Enter may well be all you wanted to write.
-  sure: true,
+  isWhole: (query) => !query.endsWith('-'),
   at(before) {
     const m = TYPING_KEY.exec(before);
     // `UTF-8` is no key of yours.
@@ -91,8 +90,7 @@ const issues = (viewed) => ({
     const numbers = digits ? [n, ...Array.from({ length: 10 }, (_, i) => 10 * n + i), ...Array.from({ length: 89 }, (_, i) => 100 * n + i)] : [];
     const found = numbers.length ? (await api.get(`/references?issues=${numbers.map((i) => `${key}-${i}`).join(',')}`)).issues : [];
     const byKey = new Map([...seen, ...found].map((issue) => [issue.key, issue]));
-    // It is written out: nothing left to suggest.
-    if (byKey.has(query)) return [];
+    byKey.delete(query);
     return [...byKey.values()].slice(0, MOST).map((issue) => ({ id: issue.key, issue }));
   },
   write: ({ issue }) => ({ text: issue.key }),

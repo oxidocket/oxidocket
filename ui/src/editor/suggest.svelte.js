@@ -10,7 +10,7 @@ import { sourcesFor } from './suggestions.js';
 const PAUSE = 120;
 
 export class Suggest {
-  /** What is being written, and which of the items is marked. @type {(import('./suggestions.js').At & { source: import('./suggestions.js').Source, active: number }) | null} */
+  /** What is being written, and which of the items is marked (-1: none). @type {(import('./suggestions.js').At & { source: import('./suggestions.js').Source, active: number }) | null} */
   current = $state.raw(null);
   /** The last answer for it, perhaps from before the last letters. @type {{ query: string, items: import('./suggestions.js').Item[] }} */
   #found = $state.raw({ query: '', items: [] });
@@ -51,7 +51,7 @@ export class Suggest {
     return {
       'aria-haspopup': 'listbox',
       'aria-autocomplete': 'list',
-      ...(this.open ? { 'aria-controls': this.id, 'aria-activedescendant': `${this.id}-${this.current.active}` } : {}),
+      ...(this.open ? { 'aria-controls': this.id, 'aria-activedescendant': this.current.active < 0 ? undefined : `${this.id}-${this.current.active}` } : {}),
     };
   }
 
@@ -74,7 +74,7 @@ export class Suggest {
     if (same && was.query === at.query) return;
     if (!same) this.close();
     this.#eager = false;
-    this.current = { ...at, source, active: 0, length: before.length - at.start };
+    this.current = { ...at, source, active: source.isWhole?.(at.query) ? -1 : 0, length: before.length - at.start };
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => this.#look(source, at), PAUSE);
   }
@@ -83,7 +83,6 @@ export class Suggest {
   async #look(source, at) {
     const items = await this.#lookups.get(source).get(at.query);
     if (!items || this.current?.source !== source || this.current.start !== at.start || this.current.query !== at.query) return;
-    this.current = { ...this.current, active: 0 };
     this.#found = { query: at.query, items };
     if (this.#eager && items.length) this.pick(items[0]);
     this.#eager = false;
@@ -101,11 +100,11 @@ export class Suggest {
     if (!this.open || e.isComposing) return false;
     const { active, source } = this.current;
     const { items } = this;
-    const step = { ArrowDown: 1, ArrowUp: items.length - 1 }[e.key];
-    if (step) this.current = { ...this.current, active: (active + step) % items.length };
+    const to = { ArrowDown: active + 1, ArrowUp: active < 1 ? items.length - 1 : active - 1 }[e.key];
+    if (to !== undefined) this.current = { ...this.current, active: to % items.length };
     else if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+      if (active < 0) return this.close(), false;
       if (this.#isFresh()) this.pick(items[active]);
-      else if (source.sure) return this.close(), false;
       // What is listed is for fewer letters: the best of the right ones, in a moment.
       else this.#eager = true;
     } else if (e.key === 'Escape') {
