@@ -3,8 +3,9 @@
 // Places in the data that photos carry: Exif, IPTC and the blocks of
 // Photoshop. Each function overwrites the places in one block and returns
 // whether there were any.
-import { latin, need, viewOf } from './bytes.js';
+import { isTiff, latin, need, valueOf, viewOf } from './bytes.js';
 import { credentialsTell } from './credentials.js';
+import { kodakGps, makerNote } from './placeNotes.js';
 import { placesInText } from './placeText.js';
 
 /** What was read of each block so far, by its buffer. Entries can point to the same data again and again. */
@@ -17,14 +18,14 @@ function spend(bytes, amount) {
 
 const GPS = 0x8825;
 const EXIF_PART = 0x8769;
+const KODAK_PART = 0x8290;
+const CAMERA = 0x927c;
 const PARTS = 0x014a;
 const CREDENTIALS = 0xcd41;
 /** GeoTIFF: the picture is a map. */
 const MAP = new Set([33550, 33920, 33922, 34264, 34735]);
 /** Of the GPS data: the version, times, the map and the way of measuring. They name no place. */
 const NO_PLACE = new Set([0, 7, 8, 9, 10, 11, 18, 29, 30, 31]);
-const SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4];
-export const isTiff = (bytes) => /^(II\*\0|MM\0\*)/.test(latin(bytes.subarray(0, 4)));
 
 /** Exif is a TIFF file of its own. @param {Uint8Array} bytes */
 export function tiff(bytes) {
@@ -35,6 +36,7 @@ export function tiff(bytes) {
   spend(bytes, 1024);
   let found = false;
   let signed = false;
+  const valueAt = (entry) => valueOf(bytes, entry, little);
   const seen = new Set();
   const waiting = [view.getUint32(4, little)];
   for (let first = true; waiting.length; first = false) {
@@ -59,8 +61,12 @@ export function tiff(bytes) {
         const list = valueAt(entry);
         need(list.length <= 256);
         for (let at = 0; at + 4 <= list.length; at += 4) waiting.push(viewOf(list).getUint32(at, little));
-      } else if (tag === EXIF_PART) waiting.push(view.getUint32(entry + 8, little));
-      else if (tag === CREDENTIALS) {
+      } else if (tag === EXIF_PART || tag === KODAK_PART) waiting.push(view.getUint32(entry + 8, little));
+      else if (tag === CAMERA) {
+        const note = valueAt(entry);
+        spend(bytes, note.length);
+        found = makerNote(bytes, note, little) || found;
+      } else if (tag === CREDENTIALS) {
         const value = valueAt(entry);
         spend(bytes, value.length);
         signed = true;
@@ -84,11 +90,6 @@ export function tiff(bytes) {
   need(!(signed && found));
   return found;
 
-  function valueAt(entry) {
-    const size = (SIZES[view.getUint16(entry + 2, little)] ?? 1) * view.getUint32(entry + 4, little);
-    const at = size > 4 ? view.getUint32(entry + 8, little) : entry + 8;
-    return bytes.subarray(Math.min(at, bytes.length), Math.min(at + size, bytes.length));
-  }
   /** Clear the GPS directory at `at`, which one from `start` to `end` names. */
   function wipeGps(at, start, end) {
     if (at < 8 || at + 2 > bytes.length) return false;
@@ -112,7 +113,10 @@ export function tiff(bytes) {
   }
 }
 
+/** What stands before XMP in a JPEG, and at times where it has no use. */
+export const XMP = 'http://ns.adobe.com/xap/1.0/\0';
 export function xmp(bytes) {
+  if (latin(bytes.subarray(0, XMP.length)) === XMP) bytes = bytes.subarray(XMP.length);
   // Not in UTF-8.
   need(!bytes.subarray(0, 64).includes(0));
   return placesInText(bytes);
@@ -149,6 +153,16 @@ export function iptc(bytes) {
   return found;
 }
 
+/** Whether IPTC anywhere names a place: programs also put it behind a photo, or in notes of their own. */
+export function iptcTells(bytes, text) {
+  for (const { index } of text.matchAll(/\x1c\x02[\x1a\x1b\x5a\x5c\x5f\x64\x65]\0[^][^\0-\x20]{2}/g)) {
+    const end = index + 5 + bytes[index + 4];
+    // Then comes another entry, or nothing.
+    if (end <= bytes.length && !(bytes[end] && bytes[end] !== 0x1c) && !/[\0-\x1f]/.test(text.slice(index + 5, end))) return true;
+  }
+  return false;
+}
+
 /** The blocks of Photoshop: IPTC, and at times Exif and XMP. */
 export function photoshop(bytes) {
   const view = viewOf(bytes);
@@ -173,7 +187,7 @@ export function photoshop(bytes) {
   }
   return found;
 }
-const NESTED = { 0x02bc: xmp, 0x83bb: iptc, 0x8649: photoshop };
+const NESTED = { 0x02bc: xmp, 0x0402: kodakGps, 0x83bb: iptc, 0x8649: photoshop };
 
 /** Exif in HEIC, AVIF and JPEG XL: first how far it is to the TIFF header. */
 export function exifItem(bytes) {

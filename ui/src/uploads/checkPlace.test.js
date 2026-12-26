@@ -42,6 +42,8 @@ describe('the check in a worker', () => {
     expect(worker.ended).toBe(1);
   });
   it('asks when it takes too long or breaks, and never tries it in the page', async () => {
+    // Someone waits for it.
+    expect(LIMIT).toBe(20_000);
     const slow = checkedPlace(photo(), 'png');
     await vi.advanceTimersByTimeAsync(LIMIT - 1);
     expect(workers[0].ended).toBe(0);

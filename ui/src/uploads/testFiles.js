@@ -20,6 +20,44 @@ export const directory = (entries, next = 0) => `${be(entries.length, 2)}${entri
 export const gpsAt = (at) => `${be(1, 2)}${be(2, 2)}${be(5, 2)}${be(1)}${be(at + 18)}${be(0)}${be(12)}${be(1)}`;
 export const withGps = (next) => exif([[0x0112, 3, 1, '\0\x06'], [0x8825, 4, 1, 38]], gpsAt(38), next);
 
+// ---- what cameras write in their own ways, as ExifTool describes it (its files Panasonic.pm, Nikon.pm, FLIR.pm and so on) ----
+const le = (n, size = 4) => [...be(n, size)].reverse().join('');
+/** Exif with the notes of a camera. `write(at)` gives them, for where they stand. */
+export const withNote = (write) => exif([[0x8769, 4, 1, 26]], directory([[0x927c, 7, write(44).length, 44]]) + write(44));
+/** Fields of text, each with 32 bytes: `{ tag: text }`. `at`: where the directory stands. */
+const fields = (tags, at) => {
+  const all = Object.entries(tags);
+  const behind = at + 2 + 12 * all.length + 4;
+  return directory(all.map(([tag, text], i) => [Number(tag), 2, text.length > 4 ? 32 : 4, text.length > 4 ? behind + 32 * i : text])) + all.map(([, text]) => text.padEnd(32, '\0')).join('');
+};
+/** `gap`: the values are counted from another point than the header says. */
+export const panasonic = (tags, head = 'Panasonic\0\0\0', gap = 0) => withNote((at) => head + fields(tags, at + head.length + gap));
+export const nikon = (country, name) => withNote(() => `Nikon\0\x02\x10\0\0MM\0*${be(8)}${directory([[0x39, 7, 72, 26]])}0100\0${country}\0${name.padEnd(63, '\0')}`);
+/** `from`: the point from which it counts, the start of the notes or that of Exif. */
+export const samsung = (name, from = 0) => withNote(() => directory([[0x01, 7, 4, '0100'], [0x30, 2, 32, 30 + from]]) + name.padEnd(32, '\0'));
+export const kodak = (gps) => exif([[0x8290, 4, 1, 26]], directory([[0x0402, 2, 32, 44]]) + gps.padEnd(32, '\0'));
+/** Of a FLIR camera: a serial number, and where it was. `number`: writes a number in its order of bytes. */
+export const flirData = (gps, number = be) =>
+  `FFF\0${'test'.padEnd(16, '\0')}${number(100)}${number(64)}${number(2)}`.padEnd(64, '\0') +
+  [[0x20, 128, 16], [0x2b, 144, 96]].map(([type, at, size]) => (number(type, 2) + '\0'.repeat(10) + number(at) + number(size)).padEnd(32, '\0')).join('') +
+  'serial number 77' +
+  gps.padEnd(96, '\0');
+export const flirPlace = `${le(1)}\x02\x02\0\0N\0E\0${'\0'.repeat(4)}\x9a\x99\x99\x99\x99\x11\x48\x40\x9a\x99\x99\x99\x99\x19\x27\x40`;
+export const flirOrders = { big: be, little: le };
+/** In segments with `size` bytes each, as they come: by their numbers, not by where they stand. */
+export const flirSegments = (data, size = 1e4) => {
+  const parts = Array.from({ length: Math.ceil(data.length / size) }, (_, i) => data.slice(i * size, (i + 1) * size));
+  return parts.map((part, i) => segment('\xe1', `FLIR\0\x01${be(i, 1)}${be(parts.length - 1, 1)}${part}`));
+};
+/** A record of GoPro: a name, a type, and rows of `size` bytes. */
+export const gpmf = (name, type, size, data) => name + type + be(size, 1) + be(data.length / size, 2) + data.padEnd(Math.ceil(data.length / 4) * 4, '\0');
+export const goPro = (...records) => segment('\xe6', `GoPro\0${gpmf('DEVC', '\0', 1, gpmf('DVNM', 'c', 1, 'Camera') + gpmf('STRM', '\0', 1, records.join('')))}`);
+/** Behind the photo of a Samsung phone: the country of its network. */
+export const samsungEnd = (code) => {
+  const block = `\0\0\xa1\x0a${le(8)}MCC_Data${code}`;
+  return `${block}SEFH${le(103)}${le(1)}\0\0\xa1\x0a${le(block.length)}${le(block.length)}${le(24)}SEFT`;
+};
+
 export const box = (type, data) => be(data.length + 8) + type + data;
 /** Its length needs 64 bits, or is written as if. */
 export const wideBox = (type, data) => be(1) + type + be(data.length + 16, 8) + data;

@@ -8,9 +8,11 @@
 // of its length.
 import { latin, need } from './bytes.js';
 
-const NAMES = '(?:G[Pp][Ss](?!VersionID|TimeStamp|DateStamp|MapDatum|Differential)\\w{0,40}|[Ll]at|[Ll]ong?|[Ll]atitude|[Ll]ongitude|City|State|ProvinceState|Country|CountryCode|CountryName|Sub-?[Ll]ocation|WorldRegion|Location(?:Created|Shown|Name|Id)?)';
+const NAMES = '(?:G[Pp][Ss](?!VersionID|TimeStamp|DateStamp|MapDatum|Differential)\\w{0,40}|[Ll]at|[Ll]ong?|(?:[Dd]ecimal|[Vv]erbatim)?(?:[Ll]atitude|[Ll]ongitude)|cellid|cgi|lac|mcc|mnc|City|State|ProvinceState|Country|CountryCode|CountryName|Sub-?[Ll]ocation|WorldRegion|shotLocation|dctermsLocation|[Ll]ocation(?:Created|Shown|Name|Id)?)';
 const NAMED = new RegExp(`:${NAMES}(?![\\w.-])`, 'g');
-export const isPlaceName = (name) => new RegExp(`^(?:[\\w.-]{1,40}:${NAMES}|gps\\w{0,40}|(?:geo)?location|latitude|longitude|city|country)$`, /:/.test(name) ? '' : 'i').test(name);
+const STARTED = new RegExp(`:${NAMES}`, 'g');
+const PREFIXED = new RegExp(`^[\\w.-]{1,40}:${NAMES}$`);
+export const isPlaceName = (name) => (name.includes(':') ? PREFIXED : /^(?:gps\w{0,40}|(?:geo)?location|latitude|longitude|city|country)$/i).test(name);
 
 const isWord = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 46 || code === 95;
 const isSpace = (text, at) => {
@@ -98,9 +100,24 @@ export function tellsPlace(text) {
       at = afterSpace(text, at + 1);
       if (text[at] === ':' && !/^\s{0,9}(?:""|''|\\"\\"|null|\{\}|\[\])/.test(text.slice(at + 1, at + 16))) return true;
     }
-    // In CBOR the length comes first. For short names it reads as a letter.
-    const size = end - from;
-    if (before !== undefined && !/[\s</"']/.test(before) && (text.charCodeAt(from) === 0x60 + size - 1 || (text[from - 2] === 'x' && text.charCodeAt(from - 1) === size))) return true;
+  }
+  return namesInCbor(text);
+}
+
+/** Whether CBOR has the name of a place: its length comes first, with no sign of where it ends. A short length, or that of the next text, reads as a letter. */
+function namesInCbor(text) {
+  for (const { index: colon } of text.matchAll(STARTED)) {
+    const least = Math.max(0, colon - 40);
+    let from = colon;
+    while (from > least && isWord(text.charCodeAt(from - 1))) from--;
+    const isName = (at, size) => at < colon && at + size > colon && isPlaceName(text.slice(at, at + size));
+    if (text[from - 2] === 'x' && isName(from, text.charCodeAt(from - 1))) return true;
+    // A name in XMP, or in quotes.
+    if (from > least && /[\s</"']/.test(text[from - 1])) continue;
+    for (let at = from; at < colon; at++) {
+      const size = text.charCodeAt(at) - 0x60;
+      if (size > 0 && size < 24 && isName(at + 1, size)) return true;
+    }
   }
   return false;
 }

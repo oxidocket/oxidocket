@@ -8,9 +8,10 @@
 // colors, orientation, author, and every offset from one part of the file to
 // another. Then the result is searched again, more loosely than by structure.
 // What cannot be read or is still found is never passed over in silence.
-import { joined, latin, need, Unreadable, viewOf } from './bytes.js';
+import { isTiff, joined, latin, need, Unreadable, viewOf } from './bytes.js';
 import { areCredentials, CREDENTIALS_ID, credentialsTell } from './credentials.js';
-import { exifChunk, exifItem, iptc, isTiff, photoshop, tiff, xmp } from './placeData.js';
+import { exifChunk, exifItem, iptc, iptcTells, photoshop, tiff, XMP, xmp } from './placeData.js';
+import { countryBlocks, flir, goPro, notesTell } from './placeNotes.js';
 import { isPlaceName, placesInText, tellsPlace } from './placeText.js';
 import { chunkOf, crc32, deflated, inflated, MOST } from './pngChunks.js';
 
@@ -22,7 +23,6 @@ import { chunkOf, crc32, deflated, inflated, MOST } from './pngChunks.js';
 // must go, and a `name` [at, text] to write, so that nobody looks for them there.
 
 const EXIF = 'Exif\0\0';
-const XMP = 'http://ns.adobe.com/xap/1.0/\0';
 const MORE_XMP = 'http://ns.adobe.com/xmp/extension/\0';
 const PHOTOSHOP = 'Photoshop 3.0\0';
 
@@ -48,7 +48,7 @@ function jpegBlocks(bytes) {
       at += 3;
     }
   }
-  return blocks;
+  return [...blocks, ...countryBlocks(bytes)];
 
   /** Read the picture at `start`. @returns {number} where it ends */
   function pictureAt(start) {
@@ -56,6 +56,7 @@ function jpegBlocks(bytes) {
     const more = new Map();
     const boxes = new Map();
     const shop = [];
+    const heat = [];
     const add = (map, key, part) => (map.has(key) ? map.get(key).push(part) : map.set(key, [part]));
     const inOrder = (list) => list.sort((a, b) => a.order - b.order);
     let at = start + 2;
@@ -77,6 +78,8 @@ function jpegBlocks(bytes) {
         need(text <= end);
         add(more, latin(bytes.subarray(text - 40, text - 8)), { order: view.getUint32(text - 4), part: [text, end] });
       } else if (marker === 0xed && head.startsWith(PHOTOSHOP)) shop.push([from + PHOTOSHOP.length, end]);
+      else if (marker === 0xe1 && head.startsWith('FLIR\0') && end - from > 8) heat.push({ order: bytes[from + 6], part: [from + 8, end] });
+      else if (marker === 0xe6 && head.startsWith('GoPro\0')) blocks.push({ scrub: goPro, parts: [[from + 6, end]] });
       else if (marker === 0xeb && head.startsWith('JP') && head.slice(12, 16) === 'jumb') add(boxes, head.slice(2, 4), { order: view.getUint32(from + 4), from, end });
       at = end;
       // The picture itself, up to the next marker.
@@ -85,6 +88,7 @@ function jpegBlocks(bytes) {
     }
     for (const list of more.values()) blocks.push({ scrub: placesInText, parts: inOrder(list).map((p) => p.part) });
     if (shop.length) blocks.push({ scrub: photoshop, parts: shop });
+    if (heat.length) blocks.push({ scrub: flir, parts: inOrder(heat).map((p) => p.part) });
     for (const list of boxes.values()) {
       // Each segment says again how long the box is, and what it is.
       const parts = inOrder(list).map(({ from, end }, i) => [i ? Math.min(from + 16, end) : from + 8, end]);
@@ -232,7 +236,7 @@ function boxesIn(bytes, from, to) {
 
 const XMP_BOX = '\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac';
 function boxBlocks(bytes) {
-  const blocks = [];
+  const blocks = countryBlocks(bytes);
   for (const { type, at, from, end } of boxesIn(bytes, 0, bytes.length)) {
     const id = type === 'uuid' ? latinId(bytes.subarray(from, from + 16)) : '';
     const free = { wipe: [[from, end]], name: [at + 4, 'free'] };
@@ -389,7 +393,7 @@ async function scrubbed(bytes, kind) {
 /** Whether a place is anywhere in the file, as far as one can tell without its structure: also in a film behind the photo. */
 function looksPlaced(bytes) {
   const text = latin(bytes);
-  if (tellsPlace(text)) return true;
+  if (tellsPlace(text) || iptcTells(bytes, text) || notesTell(bytes, text)) return true;
   const copy = bytes.slice();
   if (placesInText(copy)) return true;
   for (let at = -1; (at = text.indexOf(EXIF, at + 1)) >= 0; ) {
