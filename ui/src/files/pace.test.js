@@ -87,24 +87,86 @@ it('draws dashes that nobody can see as the line they look like', () => {
   context.stroke(line(100));
   expect(strokes).toEqual([[[], 0.2]]);
   expect([context.dash, context.globalAlpha]).toEqual([[0.1, 0.3], 0.8]);
-  // The same for more dashes than there is room for. Others stay as they are.
-  context.setLineDash([1, 1]);
-  context.stroke(line(1e6));
-  context.stroke(line(100));
-  expect(strokes.slice(1)).toEqual([[[], 0.4], [[1, 1], 0.8]]);
+  // Others stay as they are, however many.
+  context.setLineDash([0.25, 0.25]);
+  context.stroke(line(4e5));
+  expect(strokes.slice(1)).toEqual([[[0.25, 0.25], 0.8]]);
 });
 
-it('stops a page with too many dashes, and begins anew with the next', () => {
-  const { context } = new OffscreenCanvas();
+/** A canvas on which the lines of these tests cross the page a few times only. */
+const large = () => {
+  const canvas = new OffscreenCanvas();
+  canvas.width = canvas.height = 1000;
+  return canvas.context;
+};
+
+it('leaves out dashed lines when the page has too many, and begins anew with the next', () => {
+  const context = large();
   begin(7);
   context.setLineDash([1, 1]);
-  const path = line(80_000);
-  for (let i = 0; i < 100; i++) context.stroke(path);
+  const path = line(1.6e6);
+  for (let i = 0; i < 12; i++) context.stroke(path);
+  expect(page.postMessage).not.toHaveBeenCalled();
+  for (let i = 0; i < 5; i++) context.stroke(path);
   expect(page.postMessage.mock.calls).toEqual([[{ lacks: 7 }]]);
-  expect(strokes).toHaveLength(51);
-  begin(8);
+  expect(strokes).toHaveLength(12);
+  // What is not dashed is there.
+  context.setLineDash([]);
   context.stroke(path);
-  expect(strokes).toHaveLength(52);
+  context.setLineDash([1, 1]);
+  begin(8);
+  for (let i = 0; i < 12; i++) context.stroke(path);
+  expect(strokes).toHaveLength(25);
+  expect(page.postMessage).toHaveBeenCalledTimes(1);
+});
+
+it('leaves out a line with more dashes than can be drawn in one go: fewer on curves', () => {
+  const context = large();
+  context.setLineDash([1, 1]);
+  const curve = (name, ...points) => {
+    const path = new Path2D();
+    path.moveTo(0, 0);
+    path[name](...points);
+    return path;
+  };
+  const joined = (path, matrix) => {
+    const outer = new Path2D();
+    outer.addPath(path, matrix);
+    return outer;
+  };
+  const drawn = (path) => {
+    const before = strokes.length;
+    context.stroke(path);
+    return strokes.length > before;
+  };
+  expect([drawn(line(1.9e6)), drawn(line(2.1e6))]).toEqual([true, false]);
+  // All parts of a curve count, and eight times.
+  expect(drawn(curve('bezierCurveTo', 7e4, 0, 1.4e5, 0, 2.1e5, 0))).toBe(true);
+  expect(drawn(curve('bezierCurveTo', 9e4, 0, 1.8e5, 0, 2.7e5, 0))).toBe(false);
+  expect(drawn(curve('quadraticCurveTo', 1.3e5, 0, 2.7e5, 0))).toBe(false);
+  // Also when it is a part of another, made larger.
+  expect([drawn(joined(line(1.9e6))), drawn(joined(line(2.1e6)))]).toEqual([true, false]);
+  expect(drawn(joined(line(1.1e6), { a: 0, b: 2, c: -2, d: 0 }))).toBe(false);
+  expect(drawn(joined(curve('quadraticCurveTo', 1.3e5, 0, 2.7e5, 0)))).toBe(false);
+  // Without a path of its own, it is the last one of the canvas. It has no size, so it is about a page.
+  context.canvas.width = 2.1e6;
+  expect(drawn()).toBe(false);
+});
+
+it('waits after a line with many dashes, and one that crosses the page often', () => {
+  const context = large();
+  const reads = vi.spyOn(context, 'getImageData');
+  context.setLineDash([1, 1]);
+  context.stroke(line(2 * 256 * 20));
+  expect(reads).not.toHaveBeenCalled();
+  context.stroke(line(2 * 256 * 20));
+  expect(reads).toHaveBeenCalledTimes(1);
+  context.setLineDash([]);
+  // It was quick, so the next wait is after twice as much: 64, for which it crosses 2,048 times.
+  context.stroke(line(1.3e6));
+  expect(reads).toHaveBeenCalledTimes(1);
+  context.stroke(line(1.3e6));
+  expect(reads).toHaveBeenCalledTimes(2);
 });
 
 it('leaves out what crosses the page too often, and all that such a frame should hold', () => {

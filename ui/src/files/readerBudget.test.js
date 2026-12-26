@@ -1,37 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
-import { getDocument, PDFWorker, VerbosityLevel } from 'pdfjs-dist/legacy/build/pdf.min.mjs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connection, openReal, pdf } from './pdfForTests.js';
 import { createTurns, limitPages, LIMITS, roomFor, shrink } from './readerBudget.js';
-
-/** Two ends of a connection, as between a page and its worker. */
-function connection() {
-  const ends = [new EventTarget(), new EventTarget()];
-  ends.forEach((end, i) => {
-    end.sent = [];
-    end.postMessage = (message) => {
-      const data = structuredClone(message);
-      end.sent.push(data);
-      setTimeout(() => ends[1 - i].dispatchEvent(Object.assign(new Event('message'), { data })));
-    };
-    end.terminate = () => {};
-  });
-  return ends;
-}
-/** A PDF of pages with these contents, and an image `/I`: one for all pages, or one for every `each` pages. */
-function pdf(contents, [width, height, each = contents.length] = [2, 2]) {
-  const images = Math.ceil(contents.length / each);
-  const first = 3 + images;
-  const stream = (dict, data) => `<<${dict}/Length ${data.length}>>stream\n${data}\nendstream`;
-  const objects = [
-    '<</Type/Catalog/Pages 2 0 R>>',
-    `<</Type/Pages/Count ${contents.length}/Kids[${contents.map((_, i) => `${first + 2 * i} 0 R`).join(' ')}]>>`,
-    ...Array.from({ length: images }, () => stream(`/Type/XObject/Subtype/Image/Width ${width}/Height ${height}/ColorSpace/DeviceRGB/BitsPerComponent 8`, 'x'.repeat(width * height * 3))),
-    ...contents.flatMap((c, i) => [`<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents ${first + 1 + 2 * i} 0 R/Resources<</XObject<</I ${3 + Math.floor(i / each)} 0 R>>>>>>`, stream('', c)]),
-  ];
-  return new TextEncoder().encode(`%PDF-1.7\n${objects.map((o, i) => `${i + 1} 0 obj\n${o}\nendobj\n`).join('')}trailer<</Root 1 0 R/Size ${objects.length + 1}>>\n%%EOF`);
-}
 
 describe('with the real PDF.js', () => {
   let task;
@@ -39,8 +10,7 @@ describe('with the real PDF.js', () => {
   async function open(contents, limits, image, options) {
     const [page, reader] = connection();
     limitPages(reader, { ...LIMITS, ...limits });
-    WorkerMessageHandler.initializeFromPort(reader);
-    task = getDocument({ data: pdf(contents, image), worker: PDFWorker.create({ port: page, verbosity: VerbosityLevel.ERRORS }), verbosity: VerbosityLevel.ERRORS, useWasm: false, ...options });
+    task = openReal(pdf(contents, image), [page, reader], options);
     const doc = await task.promise;
     const signs = (sign) => () => reader.sent.filter((m) => sign in m).map((m) => m[sign]);
     return { doc, lacks: signs('lacks'), sent: () => reader.sent };
@@ -123,6 +93,28 @@ describe('with the real PDF.js', () => {
     await expect.poll(lacks).toEqual([0, 1, 2, 3]);
   });
 
+  it('tells each page of a shared image that is damaged, also when PDF.js asks no more for it', async () => {
+    const { doc, lacks } = await open(Array(6).fill('/I Do'), {}, [20, 20, 6, true]);
+    for (let n = 1; n <= 6; n++) {
+      await (await doc.getPage(n)).getOperatorList();
+      await expect.poll(lacks).toHaveLength(n);
+    }
+    expect(lacks()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it('charges a page for its own images, also when another was asked for since', async () => {
+    const { doc, lacks } = await open(['/I Do', '0 0 m 9 9 l S'], { pixels: 100 }, [20, 20]);
+    await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getOperatorList()));
+    await expect.poll(lacks).toEqual([0]);
+  });
+
+  it('leaves out the images of a font when there are too many, of which PDF.js has no limit', async () => {
+    const { doc, lacks, sent } = await open(['BT /T 9 Tf (a) Tj ET'], { pixels: 100 }, [20, 20]);
+    await (await doc.getPage(1)).getOperatorList();
+    await expect.poll(lacks).toEqual([0]);
+    expect(sent().filter((m) => m.action === 'commonobj' && m.data[1] === 'Image').map((m) => m.data[2])).toEqual([null]);
+  });
+
   it('gives the turn to the next when an image is on its way', async () => {
     const { doc, sent } = await open(Array(3).fill('10 0 0 10 0 0 cm /I Do'), { together: 1 }, [20, 20, 1], { maxImageSize: 500 });
     await Promise.all([1, 2, 3].map(async (n) => (await doc.getPage(n)).getOperatorList()));
@@ -192,6 +184,12 @@ describe('images', () => {
     turns.done('c');
     await new Promise((resolve) => setTimeout(resolve));
     expect(took.at(-1)).toEqual(['alone', true]);
+    turns.done('alone');
+    // All is given back.
+    take('x', 7, 7);
+    take('y', 7, 7);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(took.slice(-2)).toEqual([['x', true], ['y', true]]);
   });
 
   it('are made smaller by averages', () => {
@@ -205,5 +203,11 @@ describe('images', () => {
     expect(shrink(scan, 2)).toMatchObject({ width: 2, height: 1, kind: 2, data: Uint8ClampedArray.from([255, 255, 255, 0, 0, 0]) });
     const unknown = { width: 9, height: 9, data: new Uint8Array(9) };
     expect(shrink(unknown, 1)).toBe(unknown);
+    // The large one is given back at once.
+    vi.stubGlobal('OffscreenCanvas', class { getContext() { return { drawImage() {} }; } transferToImageBitmap() { return 'small'; } });
+    const bitmap = { close: vi.fn() };
+    expect(shrink({ width: 4, height: 4, bitmap }, 4)).toMatchObject({ width: 2, height: 2, bitmap: 'small', dataLen: 16 });
+    expect(bitmap.close).toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });
