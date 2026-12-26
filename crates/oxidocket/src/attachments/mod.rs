@@ -205,7 +205,7 @@ pub fn addresses(text: &str) -> Vec<Range<usize>> {
 }
 
 /// `text` with other ids for the files it names, wherever they are and in any
-/// case, as `attachment_ids_replace` (migration 1004) does it. `new` says which.
+/// case, as `attachment_ids_replace` (migration 1008) does it. `new` says which.
 pub fn replace_ids(text: &str, new: impl Fn(Uuid) -> Option<Uuid>) -> String {
     if !mentioned(text) {
         return text.to_owned();
@@ -255,8 +255,7 @@ async fn lock_named(
     // On its own, so that a text without files never looks at `attachments`,
     // and a text with some finds each by its id.
     let used: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT r.attachment_id FROM unnest($1::text[], $2::uuid[]) AS o(owner_table, owner_id)
-           JOIN attachment_refs r USING (owner_table, owner_id)",
+        "SELECT attachment_id FROM attachment_refs WHERE owner_table = ANY($1) AND owner_id = ANY($2)",
     )
     .bind(&tables)
     .bind(&ids)

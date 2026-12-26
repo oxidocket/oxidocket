@@ -12,6 +12,8 @@
 //! The moved texts then name the copies. That work is what takes long, so it
 //! has a limit ([`MAX_REWRITE`]).
 
+use std::collections::HashMap;
+
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -37,23 +39,11 @@ pub struct Moved {
     pub rewritten: Vec<Uuid>,
 }
 
-/// SQL: what the pages `$1` and their versions have in a table with an owner
-/// (the references, or the mentions), and the length of the text each is in.
-macro_rules! of_pages {
-    ($table:literal) => {
-        concat!(
-            "SELECT r.*, octet_length(g.body) AS bytes
-               FROM pages g JOIN ",
-            $table,
-            " r ON r.owner_table = 'pages' AND r.owner_id = g.id
-              WHERE g.id = ANY($1)
-             UNION ALL
-             SELECT r.*, octet_length(v.body)
-               FROM page_versions v JOIN ",
-            $table,
-            " r ON r.owner_table = 'page_versions' AND r.owner_id = v.id
-              WHERE v.page_id = ANY($1)"
-        )
+/// SQL: the rows in a table with an owner (the references, or the mentions) of
+/// the pages and versions with the ids `$1`.
+macro_rules! of_texts {
+    () => {
+        " owner_table IN ('pages', 'page_versions') AND owner_id = ANY($1) "
     };
 }
 
@@ -95,7 +85,8 @@ pub(super) async fn note_mentions(
 /// before the pages here, as everything that waits for a page has to wait for
 /// its project first.
 ///
-/// Nothing here is one query per file or page.
+/// Nothing here is one query per file or page, and nothing joins what can be
+/// many: see docs/ARCHITECTURE.md, Database.
 pub async fn with_pages(
     conn: &mut PgConnection,
     key: &SecretKey,
@@ -104,45 +95,59 @@ pub async fn with_pages(
     pages: &[Uuid],
     quota: u64,
 ) -> ApiResult<Moved> {
-    #[derive(sqlx::FromRow)]
-    struct File {
-        id: Uuid,
-        name_ct: Vec<u8>,
-        is_shared: bool,
-        text_bytes: i64,
-    }
+    // The pages and their versions.
+    let mut texts: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM page_versions WHERE page_id = ANY($1)")
+            .bind(pages)
+            .fetch_all(&mut *conn)
+            .await?;
+    texts.extend(pages);
+    // Nobody adds one to these texts meanwhile: that needs the project's lock.
+    let used: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
+        "SELECT attachment_id, count(*) FROM attachment_refs WHERE",
+        of_texts!(),
+        "GROUP BY 1"
+    ))
+    .bind(&texts)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mentioned: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT attachment_id FROM attachment_mentions WHERE",
+        of_texts!()
+    ))
+    .bind(&texts)
+    .fetch_all(&mut *conn)
+    .await?;
+    let files: Vec<Uuid> = used.iter().map(|(id, _)| *id).collect();
     // By id, and so that nobody can add or remove a reference: what is looked
     // at next stays true.
-    sqlx::query(concat!(
-        "SELECT 1 FROM attachments WHERE id IN (
-             SELECT attachment_id FROM (",
-        of_pages!("attachment_refs"),
-        ") r UNION ALL
-             SELECT a.id FROM (",
-        of_pages!("attachment_mentions"),
-        ") m JOIN attachments a ON a.id = m.attachment_id AND a.project_id = $2)
-          ORDER BY id FOR UPDATE"
-    ))
-    .bind(pages)
+    sqlx::query(
+        "SELECT 1 FROM attachments WHERE id = ANY($1 || $2) AND (project_id = $3 OR id = ANY($1))
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(&files)
+    .bind(&mentioned)
     .bind(target)
     .execute(&mut *conn)
     .await?;
-    let files: Vec<File> = sqlx::query_as(concat!(
-        "SELECT a.id, a.name_ct, m.text_bytes,
-                (SELECT count(*) FROM attachment_refs r WHERE r.attachment_id = a.id) > m.refs AS is_shared
-           FROM (SELECT attachment_id, count(*) AS refs, sum(bytes)::bigint AS text_bytes FROM (",
-        of_pages!("attachment_refs"),
-        ") r GROUP BY attachment_id) m JOIN attachments a ON a.id = m.attachment_id"
-    ))
-    .bind(pages)
+    let all: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT attachment_id, count(*) FROM attachment_refs WHERE attachment_id = ANY($1) GROUP BY 1",
+    )
+    .bind(&files)
     .fetch_all(&mut *conn)
-    .await?;
-    refer_to_mentioned(conn, mover, target, pages).await?;
+    .await?
+    .into_iter()
+    .collect();
+    refer_to_mentioned(conn, mover, target, &texts, &mentioned).await?;
     if files.is_empty() {
         return Ok(Moved::default());
     }
-    let (shared, own): (Vec<File>, Vec<File>) = files.into_iter().partition(|f| f.is_shared);
-    if shared.iter().map(|f| f.text_bytes).sum::<i64>() > MAX_REWRITE {
+    let (shared, own): (Vec<_>, Vec<_>) = used
+        .into_iter()
+        .partition(|(id, refs)| all.get(id).is_some_and(|all| all > refs));
+    let ids = |files: Vec<(Uuid, i64)>| files.into_iter().map(|(id, _)| id).collect();
+    let (old, own): (Vec<Uuid>, Vec<Uuid>) = (ids(shared), ids(own));
+    if text_to_search(conn, &texts, &old).await? > MAX_REWRITE {
         return Err(ApiError::ConflictOf(
             "move_too_large",
             "too much text refers to files that something else in the project uses too; \
@@ -153,33 +158,10 @@ pub async fn with_pages(
     }
 
     // The copies first: they lock contents, which come before the counters.
-    let old: Vec<Uuid> = shared.iter().map(|f| f.id).collect();
-    let copies: Vec<Uuid> = old.iter().map(|_| Uuid::now_v7()).collect();
-    let names = shared
-        .iter()
-        .zip(&copies)
-        .map(|(f, copy)| Ok(NAME.seal(key, *copy, &NAME.open(key, f.id, &f.name_ct)?)))
-        .collect::<Result<Vec<_>, crate::crypto::SecretError>>()
-        .map_err(anyhow::Error::from)?;
-    if !old.is_empty() {
-        sqlx::query(
-            "INSERT INTO attachments (id, content_id, project_id, uploaded_by, name_ct, media_type,
-                                      size_bytes, sha256, created_at, was_used, unused_since, state)
-             SELECT c.id, a.content_id, $4, a.uploaded_by, c.name_ct, a.media_type,
-                    a.size_bytes, a.sha256, a.created_at, true, NULL, a.state
-               FROM unnest($1::uuid[], $2::uuid[], $3::bytea[]) AS c(old, id, name_ct)
-               JOIN attachments a ON a.id = c.old ORDER BY a.content_id",
-        )
-        .bind(&old)
-        .bind(&copies)
-        .bind(&names)
-        .bind(target)
-        .execute(&mut *conn)
-        .await?;
-    }
+    let copies = copy_files(conn, key, target, &old).await?;
     if !own.is_empty() {
         sqlx::query("UPDATE attachments SET project_id = $2 WHERE id = ANY($1)")
-            .bind(own.iter().map(|f| f.id).collect::<Vec<_>>())
+            .bind(&own)
             .bind(target)
             .execute(&mut *conn)
             .await?;
@@ -188,7 +170,7 @@ pub async fn with_pages(
     let rewritten = if old.is_empty() {
         Vec::new()
     } else {
-        use_copies(conn, pages, &old, &copies).await?
+        use_copies(conn, &texts, &old, &copies).await?
     };
     Ok(Moved {
         files: own.len(),
@@ -197,22 +179,100 @@ pub async fn with_pages(
     })
 }
 
-/// Let `pages` and their versions refer to the files of `target` that they
-/// name, if `mover` can read them.
+/// Copies of the files `old` for the project `target`. Returns their ids, in the
+/// same order.
+async fn copy_files(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    target: Uuid,
+    old: &[Uuid],
+) -> ApiResult<Vec<Uuid>> {
+    let copies: Vec<Uuid> = old.iter().map(|_| Uuid::now_v7()).collect();
+    if old.is_empty() {
+        return Ok(copies);
+    }
+    let mut names: HashMap<Uuid, Vec<u8>> =
+        sqlx::query_as("SELECT id, name_ct FROM attachments WHERE id = ANY($1)")
+            .bind(old)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let names = old
+        .iter()
+        .zip(&copies)
+        .map(|(old, copy)| {
+            let name = names.remove(old).unwrap_or_default();
+            Ok(NAME.seal(key, *copy, &NAME.open(key, *old, &name)?))
+        })
+        .collect::<Result<Vec<_>, crate::crypto::SecretError>>()
+        .map_err(anyhow::Error::from)?;
+    sqlx::query(
+        "INSERT INTO attachments (id, content_id, project_id, uploaded_by, name_ct, media_type,
+                                  size_bytes, sha256, created_at, was_used, unused_since, state)
+         SELECT ($2::uuid[])[n], content_id, $4, uploaded_by, ($3::bytea[])[n], media_type,
+                size_bytes, sha256, created_at, true, NULL, state
+           FROM (SELECT *, array_position($1, id) AS n FROM attachments WHERE id = ANY($1)) a
+          ORDER BY content_id",
+    )
+    .bind(old)
+    .bind(&copies)
+    .bind(&names)
+    .bind(target)
+    .execute(&mut *conn)
+    .await?;
+    Ok(copies)
+}
+
+/// How many bytes `texts` have that refer to `files`: a text counts for each.
+async fn text_to_search(
+    conn: &mut PgConnection,
+    texts: &[Uuid],
+    files: &[Uuid],
+) -> sqlx::Result<i64> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let refs: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
+        "SELECT owner_id, count(*) FROM attachment_refs WHERE",
+        of_texts!(),
+        "AND attachment_id = ANY($2) GROUP BY 1"
+    ))
+    .bind(texts)
+    .bind(files)
+    .fetch_all(&mut *conn)
+    .await?;
+    let lengths: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT id, octet_length(body)::bigint FROM pages WHERE id = ANY($1)
+          UNION ALL
+         SELECT id, octet_length(body)::bigint FROM page_versions WHERE id = ANY($1)",
+    )
+    .bind(refs.iter().map(|(text, _)| *text).collect::<Vec<_>>())
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(refs
+        .iter()
+        .map(|(text, n)| n * lengths.get(text).copied().unwrap_or(0))
+        .sum())
+}
+
+/// Let `texts` refer to the files of `target` among those that they `name`, if
+/// `mover` can read them.
 async fn refer_to_mentioned(
     conn: &mut PgConnection,
     mover: Uuid,
     target: Uuid,
-    pages: &[Uuid],
+    texts: &[Uuid],
+    named: &[Uuid],
 ) -> ApiResult<()> {
     let readable: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
-          WHERE a.project_id = $2 AND a.state = 'ready' AND a.id IN (SELECT attachment_id FROM (",
-        of_pages!("attachment_mentions"),
-        ") m) AND ",
+          WHERE a.project_id = $2 AND a.state = 'ready' AND a.id = ANY($1) AND ",
         live_ref!("$3", "'in_person'")
     ))
-    .bind(pages)
+    .bind(named)
     .bind(target)
     .bind(mover)
     .fetch_all(&mut *conn)
@@ -221,24 +281,20 @@ async fn refer_to_mentioned(
         return Ok(());
     }
     sqlx::query(concat!(
-        "WITH found AS (SELECT owner_table, owner_id, attachment_id FROM (",
-        of_pages!("attachment_mentions"),
-        ") m WHERE attachment_id = ANY($2)),
-         noted AS (
-             DELETE FROM attachment_mentions m USING found f
-              WHERE (m.owner_table, m.owner_id, m.attachment_id)
-                    = (f.owner_table, f.owner_id, f.attachment_id))
+        "WITH noted AS (DELETE FROM attachment_mentions WHERE",
+        of_texts!(),
+        "AND attachment_id = ANY($2) RETURNING *)
          INSERT INTO attachment_refs (attachment_id, owner_table, owner_id)
-         SELECT attachment_id, owner_table, owner_id FROM found ON CONFLICT DO NOTHING"
+         SELECT attachment_id, owner_table, owner_id FROM noted ON CONFLICT DO NOTHING"
     ))
-    .bind(pages)
+    .bind(texts)
     .bind(&readable)
     .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-/// Let `pages` and their versions refer to `copies` instead of the files `old`
+/// Let `texts` (pages and versions) refer to `copies` instead of the files `old`
 /// at the same places. Returns the pages whose current text changed.
 ///
 /// Every occurrence of an id outside sealed addresses counts, so this cannot
@@ -251,18 +307,17 @@ async fn refer_to_mentioned(
 /// history has a gap there.
 async fn use_copies(
     conn: &mut PgConnection,
-    pages: &[Uuid],
+    texts: &[Uuid],
     old: &[Uuid],
     copies: &[Uuid],
 ) -> ApiResult<Vec<Uuid>> {
-    sqlx::query(
-        "UPDATE attachment_refs r SET attachment_id = c.new
-           FROM unnest($2::uuid[], $3::uuid[]) AS c(old, new)
-          WHERE r.attachment_id = c.old AND (r.owner_table, r.owner_id) IN (
-                SELECT 'pages', unnest($1) UNION ALL
-                SELECT 'page_versions', id FROM page_versions WHERE page_id = ANY($1))",
-    )
-    .bind(pages)
+    sqlx::query(concat!(
+        "UPDATE attachment_refs
+            SET attachment_id = ($3::uuid[])[array_position($2, attachment_id)] WHERE",
+        of_texts!(),
+        "AND attachment_id = ANY($2)"
+    ))
+    .bind(texts)
     .bind(old)
     .bind(copies)
     .execute(&mut *conn)
@@ -271,36 +326,35 @@ async fn use_copies(
     macro_rules! changed {
         ($table:literal) => {
             concat!(
-                "(SELECT r.owner_id AS id, array_agg(c.old) AS old, array_agg(c.new) AS new
-                    FROM unnest($1::uuid[], $2::uuid[]) AS c(old, new)
-                    JOIN attachment_refs r ON r.attachment_id = c.new AND r.owner_table = '",
+                " WHERE id = ANY(ARRAY(SELECT owner_id FROM attachment_refs
+                                        WHERE owner_table = '",
                 $table,
-                "' GROUP BY r.owner_id) c"
+                "' AND attachment_id = ANY($2)))"
             )
         };
     }
     let rewritten: Vec<Uuid> = sqlx::query_scalar(concat!(
-        "UPDATE pages g SET body = attachment_ids_replace(g.body, c.old, c.new), version = g.version + 1
-           FROM ",
+        "UPDATE pages SET body = attachment_ids_replace(body, $1, $2), version = version + 1",
         changed!("pages"),
-        " WHERE g.id = c.id RETURNING g.id"
+        " RETURNING id"
     ))
     .bind(old)
     .bind(copies)
     .fetch_all(&mut *conn)
     .await?;
     sqlx::query(concat!(
-        "UPDATE page_versions v SET body = attachment_ids_replace(v.body, c.old, c.new) FROM ",
-        changed!("page_versions"),
-        " WHERE v.id = c.id"
+        "UPDATE page_versions SET body = attachment_ids_replace(body, $1, $2)",
+        changed!("page_versions")
     ))
     .bind(old)
     .bind(copies)
     .execute(&mut *conn)
     .await?;
+    // The current version is the newest one.
     sqlx::query(
-        "UPDATE page_versions v SET version = g.version
-           FROM pages g WHERE g.id = ANY($1) AND v.page_id = g.id AND v.version = g.version - 1",
+        "UPDATE page_versions SET version = version + 1 WHERE id = ANY(ARRAY(
+             SELECT DISTINCT ON (page_id) id FROM page_versions
+              WHERE page_id = ANY($1) ORDER BY page_id, version DESC))",
     )
     .bind(&rewritten)
     .execute(&mut *conn)

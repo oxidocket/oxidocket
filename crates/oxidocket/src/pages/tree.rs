@@ -189,19 +189,30 @@ pub(super) async fn subtree(
     page: Uuid,
     below: Below,
 ) -> ApiResult<Vec<(Uuid, i32)>> {
-    Ok(sqlx::query_as(
-        "WITH RECURSIVE down AS (
-             SELECT id, trash_root_id, 1 AS n FROM pages WHERE id = $1
-             UNION ALL
-             SELECT p.id, p.trash_root_id, down.n + 1 FROM down
-               JOIN pages p ON p.parent_id = down.id
-                           AND ($2 OR p.trash_root_id IS NOT DISTINCT FROM down.trash_root_id))
-         SELECT id, n FROM down",
-    )
-    .bind(page)
-    .bind(below == Below::All)
-    .fetch_all(conn)
-    .await?)
+    let root: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT trash_root_id FROM pages WHERE id = $1")
+            .bind(page)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(root) = root else {
+        return Ok(Vec::new());
+    };
+    // Level by level: one recursive statement would join the pages.
+    let (mut found, mut level, mut n) = (Vec::new(), vec![page], 1);
+    while !level.is_empty() {
+        found.extend(level.iter().map(|id| (*id, n)));
+        level = sqlx::query_scalar(
+            "SELECT id FROM pages
+              WHERE parent_id = ANY($1) AND ($2 OR trash_root_id IS NOT DISTINCT FROM $3)",
+        )
+        .bind(&level)
+        .bind(below == Below::All)
+        .bind(root)
+        .fetch_all(&mut *conn)
+        .await?;
+        n += 1;
+    }
+    Ok(found)
 }
 
 /// The page and the pages below it in the same state.
@@ -224,9 +235,7 @@ pub(super) async fn leave_behind(
     parent: Option<Uuid>,
 ) -> ApiResult<()> {
     let left: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT c.id FROM pages p JOIN pages c ON c.parent_id = p.id
-          WHERE p.id = ANY($1) AND c.trash_root_id IS DISTINCT FROM p.trash_root_id
-          ORDER BY c.rank, c.id",
+        "SELECT id FROM pages WHERE parent_id = ANY($1) AND id <> ALL($1) ORDER BY rank, id",
     )
     .bind(batch)
     .fetch_all(&mut *w.conn)
