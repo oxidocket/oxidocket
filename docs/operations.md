@@ -814,10 +814,11 @@ log. If you chose `keep`, you can decide again later: send
 maximum shows how many tokens are still over it.
 
 **Restoring an instance archive** also restores its maximum, and keeps the tokens
-that exist here. The import plan warns how many are over it. From the moment the
-import restores the settings until it ends, creating a token or changing its
-expiry answers `503` (`overloaded`, with `Retry-After`) after about a second: try
-again when the import is done. Everything else about tokens keeps working.
+that exist here. The import plan warns how many are over it. From the start of the
+import until it ends, creating a token, changing its expiry and changing the
+instance settings answer `503` (`overloaded`, with `Retry-After`) after about a
+second: try again when the import is done. Everything else about tokens keeps
+working.
 
 **Emails before tokens expire.** With or without a maximum, people get an email about their
 tokens that expire within 7 days: one message for all of them, once for
