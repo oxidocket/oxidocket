@@ -341,16 +341,6 @@
         <legend>Personal spaces</legend>
         {@render grant(SPACES_GRANT, !allowsSpaces(scopes, grants), 'Choose REST API access or something for pages first.')}
       </fieldset>
-      <section class="summary" aria-labelledby="token-summary">
-        <h3 id="token-summary">What this token can do</h3>
-        <div role="status">
-          {#if summary.length}
-            <ul>{#each summary as line}<li>{line}</li>{/each}</ul>
-          {:else}
-            <p class="muted">Nothing yet.</p>
-          {/if}
-        </div>
-      </section>
       <div>
         <Select label="Expires after" bind:value={expiry} options={expiries} error={errors.expires_at} hint={tokens.max ? `Tokens can last ${lifetimeText(tokens.max)} at most on this instance.` : expiry === 'never' ? 'Tokens without an expiry are riskier. Prefer rotating them.' : undefined} onchange={() => (expiryNote = '')} />
         <p class="muted help" role="status">{expiryNote}</p>
@@ -362,9 +352,24 @@
     {#if secret}
       <Button variant="primary" onclick={() => (createOpen = false)}>{copied ? 'Done' : "I've saved it"}</Button>
     {:else}
-      <PausedNote />
-      <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
-      <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
+      <!-- Here, and not below the choices, so that nobody has to scroll to see it. -->
+      <div class="foot">
+        <section class="summary" aria-labelledby="token-summary">
+          <h3 id="token-summary">What this token can do</h3>
+          <div role="status">
+            {#if summary.length}
+              <ul>{#each summary as line}<li>{line}</li>{/each}</ul>
+            {:else}
+              <p class="muted">Nothing yet.</p>
+            {/if}
+          </div>
+        </section>
+        <div class="buttons">
+          <PausedNote />
+          <Button variant="ghost" onclick={() => (createOpen = false)}>Cancel</Button>
+          <Button variant="primary" type="submit" form="create-token" loading={busy} disabled={writesPaused()}>Create token</Button>
+        </div>
+      </div>
     {/if}
   {/snippet}
 </Dialog>
@@ -533,11 +538,18 @@
     font-weight: var(--weight-medium);
     color: var(--text-muted);
   }
+  .foot {
+    flex: 1;
+    min-width: 0;
+  }
+  .buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+  }
   .summary {
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--neutral-soft);
+    font-size: var(--text-sm);
   }
   .summary h3 {
     font-size: var(--text-sm);
@@ -546,6 +558,18 @@
   .summary ul {
     margin: 0;
     padding-left: var(--space-5);
+  }
+  /* On a low screen the choices need the room. */
+  @media (max-height: 560px) {
+    .summary ul {
+      padding-left: 0;
+    }
+    .summary li {
+      display: inline;
+    }
+    .summary li::after {
+      content: ' ';
+    }
   }
   .scope > span {
     display: grid;
