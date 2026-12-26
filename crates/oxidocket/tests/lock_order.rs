@@ -689,9 +689,15 @@ async fn sessions_are_deleted_in_the_order_of_ids(pool: PgPool) {
             let ids = sqlx::query_scalar(THEIRS).bind(mia.id);
             ids.fetch_all(app.db()).await.unwrap()
         };
+        let password = if what == "password" {
+            // From a session of its own, the last one, which it uses first.
+            Some(Act::ChangePassword.request(&app, &mia, &by).await)
+        } else {
+            None
+        };
         let ids = theirs().await;
-        // The one with the lower id is stored last, so any other order starts
-        // with the other one.
+        // The one with the lowest id is stored last, so any other order starts
+        // with another one.
         let low = Uuid::from_u128(ids[0].as_u128() >> 64);
         sqlx::query("UPDATE sessions SET id = $2 WHERE id = $1")
             .bind(ids[0])
@@ -699,18 +705,13 @@ async fn sessions_are_deleted_in_the_order_of_ids(pool: PgPool) {
             .execute(app.db())
             .await
             .unwrap();
-        let password = if what == "password" {
-            Some(Act::ChangePassword.request(&app, &mia, &by).await)
-        } else {
-            None
-        };
         if what == "expired" {
             sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour'")
                 .execute(app.db())
                 .await
                 .unwrap();
         }
-        assert_in_order(&app, SESSION, (low, ids[1]), async || {
+        assert_in_order(&app, SESSION, (low, ids[ids.len() - 1]), async || {
             if let Some(password) = password {
                 password.send().await.assert_status(204);
             } else if what == "all" {
