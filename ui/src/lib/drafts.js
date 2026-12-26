@@ -9,6 +9,8 @@
 // unsent text (session.svelte.js calls setDraftOwner / clearAllDrafts).
 
 const PREFIX = 'oxidocket.draft.';
+/** Other things that are kept for the person, not a text that waits to be saved. */
+const KEPT = 'oxidocket.kept.';
 const OWNER = 'oxidocket.draftOwner';
 let owner = null;
 
@@ -22,7 +24,7 @@ function storage() {
   }
 }
 
-/** Remove every draft in this tab (sign-out, account switch). */
+/** Remove every draft in this tab and what else is kept for the person (sign-out, account switch). */
 export function clearAllDrafts() {
   try {
     const s = storage();
@@ -30,7 +32,7 @@ export function clearAllDrafts() {
     const doomed = [];
     for (let i = 0; i < s.length; i++) {
       const k = s.key(i);
-      if (k?.startsWith(PREFIX)) doomed.push(k);
+      if (k?.startsWith(PREFIX) || k?.startsWith(KEPT)) doomed.push(k);
     }
     doomed.forEach((k) => s.removeItem(k));
   } catch {
@@ -81,6 +83,29 @@ export function clearDraft(issueKey, field) {
     storage()?.removeItem(key(issueKey, field));
   } catch {
     /* nothing to clear */
+  }
+}
+
+/**
+ * Keep something for the person in this tab, also over a reload, and no longer
+ * than drafts: the next person never sees it. Null removes it.
+ */
+export function keepForPerson(name, text) {
+  if (!owner) return;
+  try {
+    if (text === null) storage()?.removeItem(KEPT + name);
+    else storage()?.setItem(KEPT + name, text);
+  } catch {
+    /* storage unavailable: it just won't survive */
+  }
+}
+
+/** @returns {string|null} */
+export function keptForPerson(name) {
+  try {
+    return owner ? (storage()?.getItem(KEPT + name) ?? null) : null;
+  } catch {
+    return null;
   }
 }
 
