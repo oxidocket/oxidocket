@@ -151,7 +151,14 @@ impl Part<'_, '_> {
                     | "complex-color"
                     | "transformation"
                     | "table"
+                    | "table-column"
+                    | "table-row"
+                    | "table-cell"
+                    | "covered-table-cell"
+                    | "page-name"
             ),
+            // The source of a program, which would be shown as text.
+            TEXT => name != "script",
             PRESENTATION => !matches!(name, "sound" | "event-listener"),
             // Settings of a printer are bytes for its driver.
             CONFIG => attributes
@@ -163,7 +170,7 @@ impl Part<'_, '_> {
                         "boolean" | "short" | "int" | "long" | "double" | "string" | "datetime"
                     )
                 }),
-            STYLE | TEXT | PLAIN => true,
+            STYLE | PLAIN => true,
             _ => false,
         }
     }

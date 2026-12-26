@@ -256,6 +256,46 @@ fn a_presentation_is_made_of_its_slides() {
     assert_eq!(rebuilt(wrong), Err(Failure::Unreadable));
 }
 
+/// What names nothing, or something that we leave out, does not take what
+/// readers see with it.
+#[test]
+fn drawings_and_controls_keep_what_readers_see() {
+    let slide = format!(
+        "<p:sld {OFFICE}><a:hlinkClick r:id=\"\"/><p:control r:id=\"rId1\"><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:control><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:lo=\"rId3\"/><lc:lockedCanvas xmlns:lc=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\"><a:sp/></lc:lockedCanvas></p:sld>"
+    );
+    let layout = "<dgm:layoutDef xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dgm:shape type=\"rect\" r:blip=\"\"><dgm:adjLst/></dgm:shape><dgm:shape r:blip=\"SECRET\"/></dgm:layoutDef>";
+    let main = format!("<p:presentation {OFFICE}><p:sldId r:id=\"a\"/></p:presentation>");
+    let list = relations(&[("a", "slide", "slide.xml")]);
+    let parts = relations(&[
+        ("rId1", "control", "SECRET.xml"),
+        ("rId2", "image", "a.png"),
+        ("rId3", "diagramLayout", "layout.xml"),
+    ]);
+    let members = rebuilt(package(
+        "ppt/presentation.xml",
+        &main,
+        &[
+            ("ppt/_rels/presentation.xml.rels", list.as_bytes()),
+            ("ppt/slide.xml", slide.as_bytes()),
+            ("ppt/_rels/slide.xml.rels", parts.as_bytes()),
+            ("ppt/a.png", PNG),
+            ("ppt/layout.xml", layout.as_bytes()),
+            ("ppt/SECRET.xml", b"SECRET"),
+        ],
+    ))
+    .unwrap();
+    let slide = inside(&members["ppt/slides/slide.xml"]);
+    assert!(
+        slide.starts_with("<a:hlinkClick/><p:control><p:pic><a:blip r:embed=\"rId2\"/></p:pic></p:control><dgm:relIds"),
+        "{slide}"
+    );
+    assert!(slide.contains("<a:sp/></lc:lockedCanvas>"), "{slide}");
+    assert_eq!(
+        inside(&members["diagrams/layout.xml"]),
+        "<dgm:shape type=\"rect\"><dgm:adjLst/></dgm:shape>"
+    );
+}
+
 /// Programs take the first alternative whose namespaces they know. We must not
 /// leave out what makes it work and keep the rest.
 #[test]
@@ -283,6 +323,8 @@ fn an_open_document_keeps_only_its_text_and_pictures() {
         "<table:table><table:table-source xlink:href=\"SECRET.ods\"/></table:table>",
         "<office:forms><form:form xlink:href=\"SECRET\"/></office:forms><office:spreadsheet>SECRET</office:spreadsheet>",
         "<office:event-listeners>SECRET</office:event-listeners>",
+        "<text:p><text:script>SECRET</text:script><loext:page-name>1</loext:page-name></text:p>",
+        "<loext:table><loext:table-column/><loext:table-row><loext:table-cell>a cell</loext:table-cell><loext:covered-table-cell/></loext:table-row></loext:table>",
     );
     let settings = format!(
         "<office:document-settings {OPEN}><office:settings><config:config-item config:name=\"a\" config:type=\"int\">1</config:config-item><config:config-item config:type=\"base64Binary\">SECRET</config:config-item></office:settings></office:document-settings>"
@@ -317,6 +359,8 @@ fn an_open_document_keeps_only_its_text_and_pictures() {
             "<draw:frame><draw:image xlink:href=\"Pictures/1.png\"/></draw:frame><draw:frame></draw:frame><draw:frame></draw:frame>",
             "<draw:frame><draw:image></draw:image></draw:frame>",
             "<text:section><text:section-source/></text:section><table:table><table:table-source/></table:table>",
+            "<text:p><loext:page-name>1</loext:page-name></text:p>",
+            "<loext:table><loext:table-column/><loext:table-row><loext:table-cell>a cell</loext:table-cell><loext:covered-table-cell/></loext:table-row></loext:table>",
             "</office:text></office:body>",
         )
     );

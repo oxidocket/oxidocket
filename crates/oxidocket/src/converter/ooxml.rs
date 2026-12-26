@@ -73,6 +73,8 @@ const NAMESPACES: &[(&str, &str)] = &[
     ("http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing", OTHER),
     ("http://schemas.openxmlformats.org/drawingml/2006/picture", OTHER),
     ("http://purl.oclc.org/ooxml/drawingml/picture", OTHER),
+    ("http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas", OTHER),
+    ("http://purl.oclc.org/ooxml/drawingml/lockedCanvas", OTHER),
     ("http://schemas.openxmlformats.org/drawingml/2006/chartDrawing", OTHER),
     ("http://purl.oclc.org/ooxml/drawingml/chartDrawing", OTHER),
     ("urn:schemas-microsoft-com:office:word", OTHER),
@@ -252,7 +254,7 @@ fn keeps_without_target(ns: &str, element: &str) -> bool {
         (ns, element),
         (W, "hyperlink")
             | (A, "hlinkClick" | "blip")
-            | (P, "oleObj")
+            | (P, "oleObj" | "control")
             | (V, "imagedata" | "fill" | "stroke")
     )
 }
@@ -339,6 +341,8 @@ impl Rules for Part<'_> {
                 a.value = known.join(" ").into();
                 a.name == "Ignorable" && !a.value.is_empty()
             }
+            // It names nothing: so do many shapes in the layout of a diagram.
+            R if a.value.is_empty() => false,
             R => {
                 let kind = target(ns, name, a.name);
                 let there = self.relations.get(&*a.value).map(|(kind, _)| *kind);
