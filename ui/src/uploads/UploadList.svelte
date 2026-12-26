@@ -161,6 +161,10 @@
     gap: var(--space-1) var(--space-2);
     padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--space-3);
   }
+  li:focus-visible,
+  .uploads:focus-visible {
+    outline-offset: -2px;
+  }
   li + li,
   ul + .note {
     border-top: 1px solid var(--border);
