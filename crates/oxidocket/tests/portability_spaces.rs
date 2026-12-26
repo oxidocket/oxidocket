@@ -326,7 +326,8 @@ async fn an_import_remembers_which_pages_name_files_elsewhere(pool: PgPool) {
         add_member(&a, "OPS", &ops.admin, who, "admin").await;
         homes.push((space(&a, who, json!({})).await.to_string(), who));
     }
-    let mut text = String::new();
+    // A file that is not there is none of them, neither before nor after.
+    let mut text = link(Uuid::now_v7());
     for (home, who) in &homes {
         let file = upload_bytes(&a, who, home, home.clone().into_bytes()).await;
         page(&a, who, home, &Value::Null, &link(file)).await;
@@ -966,20 +967,28 @@ async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     let archive = export(&a, &w.root, INSTANCE).await;
     let (b, db_b) = fresh_instance(&pool).await;
     let importer = b.admin("importer").await;
-    let (taken, _) = (b.user("privatename").await, b.user("leftover").await);
+    let taken = [b.user("privatename").await, b.user("space-2").await];
+    b.user("leftover").await;
     let p = plan(&b, &importer, RESTORE, archive).await;
     assert_eq!(codes(&p["warnings"]), ["space_renamed"; 2]);
     assert_silent(&p.to_string());
-    let mut other = b.db().begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM space_names WHERE user_id = $1 FOR UPDATE")
-        .bind(taken.id)
-        .execute(&mut *other)
-        .await
-        .unwrap();
+    // Others are busy with both names: the one in the archive, and the next one.
+    let mut others = Vec::new();
+    for user in &taken {
+        let mut tx = b.db().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM space_names WHERE user_id = $1 FOR UPDATE")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        others.push(tx);
+    }
     let release = async {
-        b.someone_waits_for_a_lock().await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        other.rollback().await.unwrap();
+        for other in others {
+            b.someone_waits_for_a_lock().await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            other.rollback().await.unwrap();
+        }
     };
     let import = p["id"].as_str().unwrap();
     tokio::join!(apply_import(&b, &importer, import, json!({})), release);
@@ -989,6 +998,6 @@ async fn a_space_with_a_taken_name_is_named_after_its_owner(pool: PgPool) {
     let names: Vec<&str> = (all["items"].as_array().unwrap().iter())
         .map(|s| s["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"space-2"), "{names:?}");
+    assert!(names.contains(&"space-3"), "{names:?}");
     drop_instance(&pool, b, &db_b).await;
 }

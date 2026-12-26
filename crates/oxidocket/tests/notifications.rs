@@ -1184,6 +1184,36 @@ async fn a_move_takes_its_locks_in_order(pool: PgPool) {
     app.db().close().await;
 }
 
+/// Entries are marked read in the order of their ids, as a move takes them.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn entries_are_marked_read_by_id(pool: PgPool) {
+    let app = TestApp::new(common::own_pool(pool).await);
+    let t = team(&app, "MEN").await;
+    for _ in 0..2 {
+        write_page(&app, &t.admin, "MEN", "@men_viewer").await;
+    }
+    drain(&app).await;
+    let mut holder = app.db().begin().await.expect("tx");
+    let mut ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM notifications ORDER BY id")
+        .fetch_all(&mut *holder)
+        .await
+        .expect("ids");
+    let one = "SELECT id FROM notifications WHERE id = $1 FOR UPDATE NOWAIT";
+    let first = sqlx::query(one).bind(ids[0]).execute(&mut *holder).await;
+    first.expect("free");
+    let last = ids[1];
+    ids.reverse();
+    let read = app.post("/api/v1/notifications/read").token(&t.viewer);
+    let (read, ()) = tokio::join!(read.json(json!({ "ids": ids })).send(), async {
+        app.someone_waits_for_a_lock().await;
+        let next = sqlx::query(one).bind(last).execute(&mut *holder).await;
+        next.expect("the later one is free");
+        holder.commit().await.expect("commit");
+    });
+    assert_eq!(read.json["marked"], 2);
+    app.db().close().await;
+}
+
 /// Whoever changes who can see something locks the project before anything
 /// else of it: while they wait for it, whoever holds it can lock every area
 /// and refer to the project. So also for what a trigger does on its own.
@@ -1787,31 +1817,36 @@ async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
         let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()));
         done.execute(conn).await.expect(&sql).rows_affected()
     };
-    for what in ["page", "purge", "issue", "comment", "job"] {
+    for what in ["page", "purge", "issue", "comment", "job", "page job"] {
         let mut conn = app.db().acquire().await.expect("conn");
-        let page = write_page(&app, &t.admin, "MEN", "x").await["id"].clone();
-        let page = page.as_str().expect("id");
+        let both = "@men_member @men_viewer";
         let ticket = create_issue(&app, &t.admin, "MEN", json!({ "summary": "t" })).await;
         let key = ticket["key"].as_str().expect("key");
-        let said = comment(&app, &t.admin, key, "@men_member @men_viewer").await;
+        let said = comment(&app, &t.admin, key, both).await;
         let said = said["id"].as_str().expect("id");
         if what != "job" {
             drain(&app).await;
         }
+        let text = if what == "page job" { both } else { "x" };
+        let page = write_page(&app, &t.admin, "MEN", text).await["id"].clone();
+        let page = page.as_str().expect("id");
+        if !what.ends_with("job") {
+            drain(&app).await;
+        }
         let issue = ticket["id"].as_str().expect("id");
         let (about, table, subject) = match what {
-            "page" | "purge" => (format!("'{page}', NULL, NULL"), "pages", page),
+            "page" | "purge" | "page job" => (format!("'{page}', NULL, NULL"), "pages", page),
             "comment" => (format!("NULL, '{issue}', '{said}'"), "comments", said),
             _ => (format!("NULL, '{issue}', '{said}'"), "issues", issue),
         };
         // The ids are in the opposite order of the persons, in which an index
-        // and a job have them.
+        // and a job have them. Two days old: another mention is news again.
         run(
             &mut conn,
             format!(
                 "DELETE FROM notifications;
-                 INSERT INTO notifications (id, user_id, page_id, issue_id, comment_id, project_id, actor_id, reasons)
-                 SELECT lpad((100 - row_number() OVER (ORDER BY id))::text, 32, '0')::uuid, id, {about}, '{}', '{}', ARRAY['mentioned']
+                 INSERT INTO notifications (id, user_id, page_id, issue_id, comment_id, project_id, actor_id, reasons, updated_at)
+                 SELECT lpad((100 - row_number() OVER (ORDER BY id))::text, 32, '0')::uuid, id, {about}, '{}', '{}', ARRAY['mentioned'], now() - interval '2 days'
                    FROM users WHERE id IN ('{}', '{}') ORDER BY id",
                 t.id(),
                 t.admin.id,
@@ -1849,9 +1884,13 @@ async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
             app.someone_waits_for_a_lock().await;
             let rest = "SELECT id FROM notifications ORDER BY id OFFSET 1 FOR UPDATE NOWAIT";
             assert_eq!(run(&mut holder, rest.into()).await, 1, "{what}");
-            let held = format!("SELECT 1 FROM {table} WHERE id = '{subject}' FOR UPDATE NOWAIT");
-            let held = sqlx::raw_sql(sqlx::AssertSqlSafe(held));
-            assert!(held.execute(&mut *conn).await.is_err(), "{what}");
+            // The comments of a ticket go with it, and a job tells of one.
+            let too = (table == "issues").then_some(("comments", said));
+            for (table, id) in [(table, subject)].into_iter().chain(too) {
+                let held = format!("SELECT 1 FROM {table} WHERE id = '{id}' FOR UPDATE NOWAIT");
+                let held = sqlx::raw_sql(sqlx::AssertSqlSafe(held));
+                assert!(held.execute(&mut *conn).await.is_err(), "{what}: {table}");
+            }
             holder.commit().await.expect("commit");
         });
         let left: i64 =
@@ -1859,7 +1898,8 @@ async fn entries_are_locked_by_id_after_what_they_are_about(pool: PgPool) {
                 .fetch_one(app.db())
                 .await
                 .expect("count");
-        assert_eq!(left, if what == "comment" { 2 } else { 0 }, "{what}");
+        let kept = matches!(what, "comment" | "page job");
+        assert_eq!(left, if kept { 2 } else { 0 }, "{what}");
     }
     app.db().close().await;
 }
@@ -1907,6 +1947,20 @@ async fn opening_a_space_locks_areas_by_person(pool: PgPool) {
         holder.commit().await.expect("commit");
     });
     assert_eq!(unread(&app, &owner).await, 1);
+    // Only locked: whoever may open the space changes nothing for its owner.
+    for sql in [
+        "UPDATE notification_areas SET shown = false, unread = false",
+        "UPDATE space_access SET expires_at = expires_at",
+    ] {
+        let done = sqlx::query(sql).execute(app.db()).await.expect(sql);
+        assert!(done.rows_affected() > 0, "{sql}");
+    }
+    let marked: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM notification_areas WHERE shown OR unread")
+            .fetch_all(app.db())
+            .await
+            .expect("marked");
+    assert!(!marked.contains(&owner.id));
     app.db().close().await;
 }
 
