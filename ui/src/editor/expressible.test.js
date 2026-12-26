@@ -170,6 +170,20 @@ it.each([['a', 'a', '- a\n\n  ---'], ['', null, '- ***']])('puts a rule in an it
   expect(rich.getMarkdown().replace(/\n+ *b$/, '')).toBe(expected);
 });
 
+it('adds a table while every cell of one is selected', () => {
+  rich.setMarkdown('| a |\n|---|\n| 1 |');
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(CellSelection.create(view.state.doc, 2, 9)));
+  rich.run('table');
+  expect(rich.getMarkdown()).toMatch(/^\| a \|\n\|---\|\n\| 1 \|\n\n(\|.*\n?){4}$/);
+});
+
+it('adds a table after the one the caret is in', () => {
+  caretAfter('| one |\n|---|\n| 1 |', 'on');
+  rich.run('table');
+  expect(rich.getMarkdown()).toMatch(/^\| one \|\n\|---\|\n\| 1 \|\n\n(\|.*\n?){4}$/);
+});
+
 it('puts a rule in place of what is selected', () => {
   rich.setMarkdown('- one two');
   const { view } = rich;

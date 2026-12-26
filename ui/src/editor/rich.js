@@ -28,7 +28,7 @@ import { gapCursor } from '@milkdown/prose/gapcursor';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, Slice } from '@milkdown/prose/model';
 import { Plugin, PluginKey, Selection } from '@milkdown/prose/state';
-import { isInTable } from '@milkdown/prose/tables';
+import { isInTable, selectedRect } from '@milkdown/prose/tables';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import { commandsCtx, parserCtx, serializerCtx } from '@milkdown/core';
 import { $inputRule, $prose } from '@milkdown/utils';
@@ -297,6 +297,11 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     run(action, payload) {
       const command = COMMANDS[action];
       view.focus();
+      if (action === 'table' && isInTable(view.state)) {
+        // The new table goes after this one, not into it or in its place.
+        const { tableStart, table } = selectedRect(view.state);
+        view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(tableStart + table.content.size), -1)));
+      }
       if (typeof command === 'function') command(view.state, view.dispatch);
       else engine.run(command[0], payload ?? command[1]);
     },
