@@ -247,7 +247,7 @@ describe('costly pages', () => {
     expect(await after(0)).toEqual(['slow go']);
   });
 
-  it('that are new start level with what the others have worked until now', async () => {
+  it('that are new start one turn before what the others have worked until now', async () => {
     const { add, ends, after } = pages();
     add('hog');
     add('slow', { distance: 1 });
@@ -258,6 +258,7 @@ describe('costly pages', () => {
     await after(0);
     ends.new.reject(COSTLY);
     expect(await after(100)).toEqual(['hog hold', 'new permit']);
+    expect(await after(TURN)).toEqual([]);
     expect(await after(TURN)).toEqual(['new hold', 'hog go']);
   });
   it('that are new start with the least, when the others have not worked the same', async () => {
@@ -357,7 +358,7 @@ describe('documents', () => {
     }
   });
 
-  it('start level when they come later, and share from then on', async () => {
+  it('share when one comes later', async () => {
     const { many, add, done, spent, after } = documents();
     many('old', 40, 1800);
     await after(20_000);
@@ -370,7 +371,7 @@ describe('documents', () => {
     expect(done.new1).toBeUndefined();
   });
 
-  it('that come back start level, too: neither ahead of the others nor behind them', async () => {
+  it('that come back share, too: neither far ahead of the others nor behind them', async () => {
     const { add, many, done, spent, after } = documents();
     many('reader', 10, 1800);
     await after(30_000);
@@ -397,6 +398,23 @@ describe('documents', () => {
     expect(done.map1).toBeLessThan(10_000);
   });
 
+  it('get no more than a turn ahead when their pages come one by one', async () => {
+    const { add, done, spent, after } = documents();
+    add('map', 1, 10_000);
+    let coming = true;
+    (async () => {
+      for (let page = 1; coming; page++) {
+        await add('x', page, 900, { distance: -1 });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    })();
+    await after(25_000);
+    expect(spent('map')).toBeGreaterThan(7000);
+    await after(15_000);
+    expect(done.map1).toBeDefined();
+    coming = false;
+    await after(5000);
+  });
   it('are charged for what they do without the permit', async () => {
     const { add, many, done, after } = documents();
     add('hog', 1, 100_000);

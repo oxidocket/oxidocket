@@ -931,7 +931,7 @@ place. On read, each reference is replaced by its address.
   - Costly pages take turns of half a second, and the document that has worked
     least is next, with the page nearest to the reader. So a page waits for each
     other document about as long as it works itself, however many pages that
-    has. A document that comes later starts level with the least of the others.
+    has. A document that comes later starts one turn before the least of the others.
     One whose turn is over keeps what it has drawn: `pace.js` holds the message
     that PDF.js sends itself between two portions. PDF.js ends a portion only
     after eleven orders, so `ui/vite-pdfjs.js` has it look at the clock after
@@ -1014,7 +1014,12 @@ place. On read, each reference is replaced by its address.
     megapixels, 500 KB in all) 4 GB. After 30 seconds it is 0.1 and 1.4 GB. We
     did not try that on a computer with 8 GB. WebKit does not say how much
     memory there is. Chromium does, but a smaller limit would leave out large
-    scans that work today, so there is none.
+    scans that work today, so there is none. Four costly pages at the largest
+    zoom, three of them held, take 2.1 GB in WebKit and 1.5 GB in Chromium for
+    the whole browser, and one takes 1.2 GB in WebKit. That does not grow while
+    they wait. Groups inside each other have no limit: each one with
+    transparency takes another canvas as large as the page, held or not. One
+    page with 20 of them took 1.7 GB in Chromium.
   - The budgets read messages of PDF.js that are no public interface.
     `readerBudget.test.js` runs the real PDF.js and fails when they change.
     Each limit has a test that fails without it.
