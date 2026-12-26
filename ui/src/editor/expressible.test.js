@@ -3,7 +3,7 @@
 
 // What Markdown cannot say never gets into the document. randomEdits.test.js
 // looks for more of the kind; these are the ones people met.
-import { TextSelection } from '@milkdown/prose/state';
+import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import { CellSelection } from '@milkdown/prose/tables';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { accepted } from './accepted.js';
@@ -183,6 +183,81 @@ it('adds a table after the one the caret is in', () => {
   caretAfter('| one |\n|---|\n| 1 |', 'on');
   rich.run('table');
   expect(rich.getMarkdown()).toMatch(/^\| one \|\n\|---\|\n\| 1 \|\n\n(\|.*\n?){4}$/);
+});
+
+it.each([
+  ['a link put into a tag', 'a <b>x</b>', 4, () => rich.setLink('https://x.io/a(b')],
+  ['an address put into a tag', 'a <b>x</b>', 4, () => rich.setLink('mailto:ada@example.com')],
+  ['Markdown typed into a tag', 'a <b>x</b>', 5, (view) => type(view, '[a](/b)')],
+  ['a character code typed into a tag', 'a <b>x</b>', 5, (view) => type(view, '&amp;')],
+])('saves %s as the text it is', (_, markdown, at, change) => {
+  rich.setMarkdown(markdown);
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at)));
+  change(view);
+  const shown = accepted(view.state.doc);
+  rich.setMarkdown(rich.getMarkdown());
+  expect(accepted(view.state.doc)).toEqual(shown);
+});
+
+it.each([
+  ['<b class="x">', 'x', '<b class="xz">'],
+  ['<b x=1 y>', 'x', '<b xz=1 y>'],
+  ['</b >', 'b', '</bz >'],
+  ['<br/>', 'br', '<brz/>'],
+  ['<!-- a -->', 'a', '<!-- az -->'],
+  ['<td>x</td>', 'x', '<td>xz</td>'],
+  ['<div class="a">\n*x* & [y\n</div>', 'y', '<div class="a">\n*x* & [yz\n</div>'],
+])('leaves %j HTML when it is edited', (html, at, expected) => {
+  caretAfter(html, at);
+  type(rich.view, 'z');
+  expect(rich.getMarkdown()).toBe(expected);
+});
+
+it('deletes a selection of whole blocks on Enter', () => {
+  rich.setMarkdown('::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}\n\n- 1. x');
+  const { view } = rich;
+  let from = null;
+  view.state.doc.descendants((n, pos) => void (from === null && n.type.name === 'list_item' && (from = pos + 1)));
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from + 1, view.state.doc.content.size - 5)));
+  press(view, 'Enter');
+  type(view, 'y');
+  expect(rich.getMarkdown()).toBe('::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}\n\ny');
+});
+
+it.each([
+  ['after a table, from a cell', '| one |\n|---|\n| 1 |', 'on', '| one |\n|---|\n| 1 |\n\n---\n\nb'],
+  ['after a figure, from its caption', ':::figure\n![i](/a.png)\ncap\n:::', 'ca', ':::figure\n![i](/a.png)\ncap\n:::\n\n---\n\nb'],
+  ['between the halves of a paragraph', 'one two', 'one', 'one\n\n---\n\nb\n\ntwo'],
+])('puts a rule %s', (_, markdown, at, expected) => {
+  caretAfter(markdown, at);
+  rich.run('rule');
+  type(rich.view, 'b');
+  expect(rich.getMarkdown()).toBe(expected);
+});
+
+it('keeps a selected file card on Enter', () => {
+  const card = '::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}';
+  rich.setMarkdown(`${card}\n\n${card}`);
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, 0)));
+  press(view, 'Enter');
+  expect(rich.getMarkdown()).toBe(`${card}\n\n${card}`);
+});
+
+it('adds one line after a rule at the end', () => {
+  caretAfter('one', 'one');
+  rich.run('rule');
+  expect(rich.view.state.doc.childCount).toBe(3);
+});
+
+it('puts a rule in place of a selected file card', () => {
+  rich.setMarkdown('::file[a]{ref=0197f0a2-1111-7abc-8def-0123456789ab}');
+  const { view } = rich;
+  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, 0)));
+  rich.run('rule');
+  type(view, 'b');
+  expect(rich.getMarkdown()).toBe('---\n\nb');
 });
 
 it('puts a rule in place of what is selected', () => {

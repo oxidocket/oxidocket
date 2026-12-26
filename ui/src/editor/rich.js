@@ -54,7 +54,7 @@ function insertRule({ tr, schema }, dispatch) {
   let depth = $from.depth;
   while (depth > 1 && !$from.node(depth - 1).canReplaceWith($from.indexAfter(depth - 1), $from.indexAfter(depth - 1), hr)) depth--;
   const { parent, parentOffset } = $from;
-  if (parent.isTextblock && depth === $from.depth && !parent.type.spec.code && parentOffset < parent.content.size) {
+  if (['paragraph', 'heading'].includes(parent.type.name) && depth === $from.depth && parentOffset < parent.content.size) {
     tr.split($from.pos);
     $from = tr.doc.resolve($from.pos);
   }
@@ -153,6 +153,15 @@ const looksPlugin = (lookup) =>
       }),
   );
 
+/** Enter over text whose deletion leaves no line to split (ProseMirror's own command throws): a new line in its place. */
+function deleteBlocks(view) {
+  const { tr } = view.state;
+  if (tr.selection.empty || tr.selection.node || tr.deleteSelection().selection.$from.depth) return false;
+  const { $to } = tr.selection;
+  view.dispatch(tr.insert($to.pos, view.state.schema.nodes.paragraph.create()).setSelection(Selection.near(tr.doc.resolve($to.pos))).scrollIntoView());
+  return true;
+}
+
 /** Enter in a done task: the task that is new is still to do. */
 function splitDoneTask(ctx, { state, dispatch }) {
   const { $from, empty } = state.selection;
@@ -216,7 +225,7 @@ export async function mountRich({ root, value, attributes, remoteImages, lookup,
     extend: [expressible, watch, looksPlugin(lookup), taskCheckboxPlugin, escapedAtRule, taskRule, $prose(() => gapCursor()), ...nodeViews({ remoteImages, node: viewedNode })].flat(),
     view: {
       attributes,
-      handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && splitDoneTask(engine.ctx, view)),
+      handleKeyDown: (view, e) => onkey(e) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (deleteBlocks(view) || splitDoneTask(engine.ctx, view))),
       clipboardTextParser: (text, $context, plain) => (plain ? undefined : markdownSlice(text)),
       clipboardTextSerializer: (slice) => {
         const { schema } = engine.view.state;
