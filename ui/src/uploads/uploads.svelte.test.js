@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../lib/api.js';
+import { smallerCopy } from './photos.js';
 import { contentUrl } from '../lib/attachments.js';
 import { cleanText, follow, forgetUploads, take, uploadOf, uploadsIn, watchUploads } from './uploads.svelte.js';
+
+vi.mock('./photos.js', async (original) => ({ ...(await original()), smallerCopy: vi.fn() }));
 
 const PNG = '\x89PNG\r\n\x1a\n';
 const bytes = (text) => Uint8Array.from(text, (c) => c.charCodeAt(0));
@@ -180,5 +183,46 @@ describe('the text to save', () => {
     expect(cleanText(text, 'OXI')).toBe(`![](${contentUrl(id(1))}) ![](${contentUrl(id(1))})`);
     follow([id(11)], 'WEB');
     expect(uploadOf(id(11), 'WEB')).toBeNull();
+  });
+});
+
+describe('a copy without the place', () => {
+  const start = async () => {
+    const [u] = await take([png()], 'OXI');
+    await settled();
+    sent[0].done(id(1));
+    await settled();
+    const copy = Promise.withResolvers();
+    smallerCopy.mockReturnValueOnce(copy.promise);
+    return { u, copy, text: `![](${contentUrl(u.id)})` };
+  };
+  it('never lets the photo as it was be saved, from the moment it is asked for', async () => {
+    const { u, copy, text } = await start();
+    expect(cleanText(text, 'OXI')).toContain(id(1));
+    u.useSmaller();
+    expect(u.isUnderWay).toBe(true);
+    expect(cleanText(text, 'OXI')).not.toContain(id(1));
+    expect(api.delete).toHaveBeenCalledWith(`/attachments/${id(1)}?unused_only=true`);
+    copy.resolve(png('small.png'));
+    await settled();
+    sent[1].done(id(2));
+    await settled();
+    expect(sent[1].file.name).toBe('small.png');
+    expect(cleanText(text, 'OXI')).toContain(id(2));
+  });
+  it('uploads nothing when the copy fails or is canceled', async () => {
+    const { u, copy, text } = await start();
+    u.useSmaller();
+    copy.reject(new Error('No memory.'));
+    await settled();
+    expect(u.state).toBe('failed');
+    expect(cleanText(text, 'OXI')).not.toContain('attachments');
+    const again = Promise.withResolvers();
+    smallerCopy.mockReturnValueOnce(again.promise);
+    u.useSmaller();
+    u.stop();
+    again.resolve(png());
+    await settled();
+    expect([u.state, sent.length]).toEqual(['canceled', 1]);
   });
 });

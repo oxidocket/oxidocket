@@ -119,22 +119,30 @@ export class Upload {
     if (this.isUnderWay) this.#set('canceled', { progress: 0 });
   }
 
-  /** Go on with a copy for the screen, without the place it was taken. */
+  /**
+   * Go on with a copy for the screen, without the place it was taken. From now
+   * on the file as it was must not be saved: it is on its way again.
+   */
   async useSmaller() {
     const before = this.attachment;
-    const mine = turns;
+    this.#abort?.abort();
+    const { signal } = (this.#abort = new AbortController());
+    this.#set('waiting', { progress: 0, problem: null, attachment: null });
+    if (before) discard(before);
+    let copy;
     try {
-      this.file = await smallerCopy(this.file);
+      copy = await smallerCopy(this.file);
     } catch (e) {
-      this.#set(this.state, { about: { ...this.about, failed: errorText(e) } });
+      if (!signal.aborted) this.#set('failed', { about: null, problem: { code: 'no_copy', text: `The copy could not be made, so nothing was uploaded. “Try again” uploads the photo as it is. (${errorText(e)})` } });
       return;
     }
-    if (mine !== turns) return;
+    // Canceled meanwhile, or the person has signed out.
+    if (signal.aborted) return;
+    this.file = copy;
     URL.revokeObjectURL(this.#preview);
     this.#preview = '';
     this.about = null;
     await this.start();
-    if (before && this.state === 'done') discard(before);
   }
   keepAsIs() {
     this.#set(this.state, { about: null });

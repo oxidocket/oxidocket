@@ -22,11 +22,10 @@
   /** Trying the same file again would not help. */
   const HOPELESS = ['empty', 'payload_too_large', 'not_an_image'];
 
-  function aboutText({ file, about: { place, large, failed } }) {
+  function aboutText({ file, about: { place, large } }) {
     const parts = [];
     if (large) parts.push(`${sizeText(file.size)}, kept as it is.`);
     if (place) parts.push('This photo says where it was taken, and everyone who can open it can read that.');
-    if (failed) parts.push(failed);
     return parts.join(' ');
   }
 </script>
