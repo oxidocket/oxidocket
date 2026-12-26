@@ -2,13 +2,10 @@
 
 // Where the words of a search are in what the server found for them.
 import { highlight } from './fuzzy.js';
-import { plainText } from './markdownText.js';
 import { stripBidi } from './text.js';
 
 /** Characters of a snippet to keep before its match. */
 const BEFORE = 24;
-/** What starts a block of Markdown: a heading, a list item, a quote. */
-const BLOCK_MARK = /^[\t ]*(?:#{1,6}|[-*+]|\d{1,9}[.)]|>)[\t ]+/gm;
 
 /**
  * Every character that belongs to a match, for `highlight`.
@@ -24,12 +21,13 @@ export function matchIndices(text, query, { starts = false } = {}) {
 }
 
 /**
- * A piece of a page's Markdown as plain words, beginning shortly before its match.
- * @param {string|null|undefined} markdown @param {string} query
+ * What the server found in a page, beginning shortly before its match. It is
+ * plain text already: a `*` in it is one that a reader sees.
+ * @param {string|null|undefined} found @param {string} query
  * @returns {{ text: string, match: boolean }[]}
  */
-export function snippetParts(markdown, query) {
-  let text = stripBidi(plainText((markdown ?? '').replace(BLOCK_MARK, '')));
+export function snippetParts(found, query) {
+  let text = stripBidi(found ?? '');
   const first = matchIndices(text, query, { starts: true })[0] ?? 0;
   if (first > BEFORE) {
     const space = text.indexOf(' ', first - BEFORE);
