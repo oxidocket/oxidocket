@@ -154,6 +154,17 @@ it('says nothing in the next one about what was wrong with the first', async () 
   expect(toasts.items.at(-1).message).toContain("wasn't created");
 });
 
+it('asks before it loses what you changed in what it was given', async () => {
+  openCreateIssue({ projectKey: 'OXI', summary: 'From a page', description: '> Words\n' });
+  await settle();
+  summary('From a page, and mine');
+  button('Cancel').click();
+  await settle();
+  expect(confirmState.request).not.toBeNull();
+  answerConfirm(false);
+  await settle();
+  expect(field().value).toBe('From a page, and mine');
+});
 it('starts with what it was given, which nobody has to confirm to lose, and tells who asked', async () => {
   const oncreated = vi.fn();
   const given = { projectKey: 'OXI', summary: 'From a page', description: '> Words\n\nFrom [Install](/p/k7m2qx9a)\n', oncreated };

@@ -75,6 +75,19 @@ describe('a text shows what it refers to', () => {
     refsHeard({ kind: 'resync' });
     await vi.waitFor(() => expect(names()).toEqual(['Beta', 'Install guide', 'Zulu']));
   });
+  it('a table sorts titles as words, though the links were written as numbers', async () => {
+    pages.a2345678 = { ...card('Alpha 3'), id: 'p2', short_id: 'a2345678' };
+    const answer = Promise.withResolvers();
+    api.get.mockReturnValueOnce(answer.promise);
+    await show('| Page | x |\n|---|---|\n| [1](/p/k7m2qx9a) | 1 |\n| [2](/p/a2345678) | 2 |\n| [3](/p/b2345678) | 3 |');
+    await vi.waitFor(() => expect(document.querySelector('.md-sort')).not.toBeNull());
+    const status = () => (flushSync(), document.querySelector('[role=status]').textContent);
+    document.querySelector('.md-sort').click();
+    expect(status()).toContain('smallest first');
+    answer.resolve({ issues: [], pages: [pages.k7m2qx9a, pages.a2345678, { ...card('Beta'), id: 'p3', short_id: 'b2345678' }] });
+    await settle();
+    expect([...box().querySelectorAll('tbody tr')].map((r) => r.cells[0].textContent.trim())).toEqual(['Alpha 3', 'Beta', 'Install guide']);
+  });
   it('leaves everything else as it was written', async () => {
     const before = await show(['`OXI-4` OXI-5 [gone](/p/zzzzzzz2) [OXI-4](https://x.example) https://x.example/OXI-4', '', '```', 'OXI-4', '```'].join('\n'));
     expect(box().innerHTML).toBe(before);

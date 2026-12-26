@@ -141,7 +141,11 @@ export class ReaderTable {
 
   /** Its cells say something else now, such as the title a page has. */
   reread() {
-    for (const column of this.#columns) column.texts = undefined;
+    this.#columns.forEach((column, i) => {
+      column.texts = undefined;
+      // What the author sorted by keeps its kind.
+      if (i !== this.saved?.column) column.kind = undefined;
+    });
     if (this.isChosen) this.#show();
   }
 
