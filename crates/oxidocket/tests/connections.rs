@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+mod work_support;
 
 use std::{fmt::Write, net::SocketAddr, time::Duration};
 
@@ -12,6 +13,7 @@ use common::{TestApp, TestUser};
 use oxidocket::{
     answers::{self, Rooms},
     connections::{self, Limits},
+    search::guard,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -19,6 +21,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream},
 };
+use work_support::{issue, team};
 
 /// Bytes of [`Server::page`].
 const LONG: usize = 780_000;
@@ -51,6 +54,12 @@ impl Server {
 
     /// Ask, with little room for the answer on this side.
     async fn ask(&self, by: Option<&TestUser>, what: &str, body: Option<&Value>) -> Asked {
+        let body = body.map(Value::to_string).unwrap_or_default();
+        self.begin(by, what, &body, body.len()).await
+    }
+
+    /// The same, but send only `sent` bytes of the body.
+    async fn begin(&self, by: Option<&TestUser>, what: &str, body: &str, sent: usize) -> Asked {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         let mut stream = socket.connect(self.addr).await.unwrap();
@@ -61,11 +70,11 @@ impl Server {
             let (name, value) = by.credential();
             write!(head, "{name}: {value}\r\n").unwrap();
         }
-        let body = body.map(Value::to_string).unwrap_or_default();
         if !body.is_empty() {
             head += "content-type: application/json\r\n";
         }
-        write!(head, "content-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let now = &body[..sent];
+        write!(head, "content-length: {}\r\n\r\n{now}", body.len()).unwrap();
         stream.write_all(head.as_bytes()).await.unwrap();
         Asked(stream)
     }
@@ -150,6 +159,9 @@ async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
         unread.push(asked);
     }
     assert_eq!(rename(&ada, 3, "three").await.status().await, 503);
+    // A search changes nothing, although it is sent like a change.
+    let (search, all) = ("POST /api/v1/search/issues", json!({ "oql": "" }));
+    assert_eq!(server.status(Some(&ada), search, Some(&all)).await, 200);
     let pages = server.app.get("/api/v1/projects/OXI/pages").token(&ada);
     let pages = pages.send().await.text();
     assert!(pages.contains("\"two\""), "{pages}");
@@ -168,6 +180,177 @@ async fn a_change_without_a_place_changes_nothing(pool: PgPool) {
         rename(&ada, 3, "four").await.status().await == 200
     })
     .await;
+}
+
+/// Whoever is still sending takes no place from others, and nothing is changed
+/// before all of it is here, not even by a request that needs no body.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_request_that_is_not_here_yet_takes_no_place(pool: PgPool) {
+    let limits = Limits {
+        always: 0,
+        unfinished: (2, 2),
+        changes: (1, 1),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let bob = server.app.admin("bob").await;
+    let project = json!({ "key": "OXI", "name": "Oxi" });
+    let created = server.app.post("/api/v1/projects").token(&ada);
+    created.json(project).send().await.assert_status(201);
+    let rename = json!({ "name": "Renamed" }).to_string();
+    let mut sending = Vec::new();
+    for (what, body) in [
+        ("PATCH", rename.as_str()),
+        ("PATCH", rename.as_str()),
+        ("PATCH", rename.as_str()),
+        ("DELETE", "{}"),
+    ] {
+        let what = format!("{what} /api/v1/projects/OXI");
+        sending.push(server.begin(Some(&ada), &what, body, 1).await);
+    }
+    // (Long enough for all of them to be known.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mine = json!({ "name": "Mine" });
+    let change = "PATCH /api/v1/projects/OXI";
+    let own = server.status(Some(&ada), change, Some(&mine)).await;
+    assert_eq!(own, 200);
+    let create = "POST /api/v1/projects";
+    let other = json!({ "key": "BOB", "name": "Bob" });
+    assert_eq!(server.status(Some(&bob), create, Some(&other)).await, 201);
+    let there = server.app.get("/api/v1/projects/OXI").token(&ada);
+    let there = there.send().await;
+    there.assert_status(200);
+    assert_eq!(there.json["name"], "Mine");
+    // And then it is done like any other.
+    let mut first = sending.swap_remove(0);
+    first.0.write_all(&rename.as_bytes()[1..]).await.unwrap();
+    assert_eq!(first.status().await, 200);
+}
+
+/// Changes that wait for their turn in a project do not keep others from
+/// changing something elsewhere.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn changes_that_wait_for_a_project_have_no_slot(pool: PgPool) {
+    let limits = Limits {
+        changes: (1, 1),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let busy = team(&server.app, "BSY").await;
+    for summary in ["One", "Two"] {
+        issue(&server.app, &busy.member, "BSY", summary).await;
+    }
+    let bob = server.app.admin("bob").await;
+    let board = server.app.post("/api/v1/projects/BSY/boards");
+    let board = board.token(&busy.admin);
+    let board = board.json(json!({ "name": "Flow", "kind": "kanban" }));
+    let board = board.send().await.json;
+    let path = format!("POST /api/v1/boards/{}", board["id"].as_str().unwrap());
+    let project = busy.id().parse().unwrap();
+    let turn = guard::acquire_project(server.app.db(), busy.outsider.id, project);
+    let turn = turn.await.unwrap();
+    let mut waiting = Vec::new();
+    for (by, what, body) in [
+        (
+            &busy.member,
+            "POST /api/v1/issues/BSY-1/rank".to_owned(),
+            json!({ "after": "BSY-2" }),
+        ),
+        (
+            &busy.member,
+            "POST /api/v1/projects/BSY/issues/bulk-update".to_owned(),
+            json!({ "issues": ["BSY-1"], "changes": { "priority": "high" } }),
+        ),
+        (
+            &busy.admin,
+            format!("{path}/move"),
+            json!({ "issue": "BSY-1", "to_column": board["columns"][1]["id"] }),
+        ),
+        (
+            &busy.admin,
+            format!("{path}/rank"),
+            json!({ "issues": ["BSY-2"], "before": "BSY-1" }),
+        ),
+    ] {
+        let asked = server.ask(Some(by), &what, Some(&body)).await;
+        waiting.push((what, asked));
+        // (Long enough to be waiting.)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let own = json!({ "key": "BOB", "name": "Bob" });
+    let create = "POST /api/v1/projects";
+    assert_eq!(server.status(Some(&bob), create, Some(&own)).await, 201);
+    drop(turn);
+    for (what, mut asked) in waiting {
+        assert_eq!(asked.status().await, 200, "{what}");
+    }
+}
+
+/// If there is no room left for the unread answers of changes, they do not keep others
+/// from changing something for longer than those wait.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_unread_change_without_room_gives_way(pool: PgPool) {
+    let limits = Limits {
+        changes: (1, 1),
+        changed: (0, 0),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let bob = server.app.admin("bob").await;
+    let rename = json!({ "title": "one", "version": 1 });
+    let change = format!("PATCH {}", server.page(&ada).await);
+    let mut unread = server.ask(Some(&ada), &change, Some(&rename)).await;
+    assert_eq!(unread.status().await, 200);
+    let own = json!({ "key": "BOB", "name": "Bob" });
+    let create = "POST /api/v1/projects";
+    assert_eq!(server.status(Some(&bob), create, Some(&own)).await, 201);
+    let (all, _) = unread.rest().await;
+    assert!(all.len() < LONG, "{}", all.len());
+}
+
+/// However many requests others have, a few of each person pass.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_few_requests_of_each_person_always_pass(pool: PgPool) {
+    let limits = Limits {
+        always: 1,
+        unfinished: (1, 1),
+        ..Limits::default()
+    };
+    let server = Server::new(pool, limits, rooms());
+    let ada = server.app.user("ada").await;
+    let bob = server.app.user("bob").await;
+    let page = format!("GET {}", server.page(&ada).await);
+    let mut unread = Vec::new();
+    for _ in 0..2 {
+        let mut asked = server.ask(Some(&ada), &page, None).await;
+        assert_eq!(asked.status().await, 200);
+        unread.push(asked);
+    }
+    let me = "GET /api/v1/me";
+    assert_eq!(server.status(Some(&ada), me, None).await, 503);
+    assert_eq!(server.status(Some(&bob), me, None).await, 200);
+}
+
+/// Nobody can take the long answers that need no sign-on, such as the files of
+/// the UI, from others: too many at a time are only not compressed.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn long_answers_to_strangers_always_come(pool: PgPool) {
+    let api = "GET /api/v1/openapi.json HTTP/1.1\r\naccept-encoding: gzip\r\nx-rest:";
+    for (encoders, encoding) in [(0, "identity"), (1, "gzip")] {
+        let limits = Limits {
+            encoders,
+            ..Limits::default()
+        };
+        let server = Server::new(pool.clone(), limits, rooms());
+        let (answer, ended) = server.ask(None, api, None).await.rest().await;
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&answer[..end]).unwrap().to_lowercase();
+        assert!(ended && head.starts_with("http/1.1 200"), "{head}");
+        let expected = format!("content-encoding: {encoding}");
+        assert!(head.contains(&expected), "{head}");
+    }
 }
 
 /// A long answer keeps its room until it is sent, not until the server has
@@ -208,8 +391,8 @@ async fn an_answer_keeps_its_room_until_it_is_read(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
     let limits = Limits {
+        always: 0,
         unfinished: (6, 3),
-        strangers: 0,
         ..Limits::default()
     };
     let server = Server::new(pool, limits, rooms());
@@ -226,10 +409,7 @@ async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
     let me = "GET /api/v1/me";
     assert_eq!(server.status(Some(&ada), me, None).await, 503);
     assert_eq!(server.status(Some(&bob), me, None).await, 200);
-    // Long answers to nobody in particular have places of their own.
-    let api = "GET /api/v1/openapi.json";
-    assert_eq!(server.status(None, api, None).await, 503);
-    for path in ["GET /healthz", "GET /readyz", "GET /api/v1/instance"] {
+    for path in ["GET /healthz", "GET /readyz", "GET /api/v1/openapi.json"] {
         assert_eq!(server.status(None, path, None).await, 200, "{path}");
     }
     let wrong = json!({ "username": "ada", "password": "wrong" });
@@ -246,6 +426,7 @@ async fn a_person_has_only_so_many_unfinished_requests(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_client_that_takes_nothing_is_disconnected(pool: PgPool) {
     let limits = Limits {
+        always: 0,
         unfinished: (6, 1),
         stalled: Duration::from_millis(500),
         ..Limits::default()
@@ -307,6 +488,7 @@ async fn a_person_sends_only_so_many_archives_at_a_time(pool: PgPool) {
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn streams_of_events_do_not_use_up_requests(pool: PgPool) {
     let limits = Limits {
+        always: 0,
         unfinished: (6, 1),
         events: (6, 2),
         ..Limits::default()

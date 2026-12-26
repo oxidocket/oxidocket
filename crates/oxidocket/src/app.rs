@@ -121,7 +121,7 @@ fn assemble(state: &AppState, mcp: Option<crate::mcp::Dispatch>) -> Router {
             .layer(security_headers)
             .layer(axum::middleware::from_fn(api_cache_control))
             .layer(CompressionLayer::new())
-            .layer(axum::middleware::map_response(crate::connections::measure))
+            .layer(axum::middleware::from_fn(crate::connections::measure))
             // Inside compression, so it reads (and replaces) uncompressed bodies.
             .layer(axum::middleware::from_fn(crate::error::problem_json_errors))
             .layer(axum::middleware::from_fn(request_timeout))

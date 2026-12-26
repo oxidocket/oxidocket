@@ -180,7 +180,8 @@ pub async fn acquire(db: &PgPool, user: Uuid, class: Class) -> ApiResult<Permit>
 
 /// Before a change of many issues of a project, or of their order: these wait for
 /// each other, and this lets them do so without a connection. Take it before
-/// the transaction.
+/// the transaction, through [`Slot::after`](crate::connections::Slot::after): those who
+/// wait do not keep others from changing something either.
 pub async fn acquire_project(db: &PgPool, user: Uuid, project: Uuid) -> ApiResult<Permit> {
     let s = settings();
     let cap = global_cap(db.options().get_max_connections(), s.global);

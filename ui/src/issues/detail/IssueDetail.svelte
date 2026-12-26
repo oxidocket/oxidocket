@@ -328,6 +328,7 @@ async function openDesc() {
   const kept = typedAhead ? ' What you typed is kept for when you edit it.' : '';
   typedAhead = '';
   if (failure && !left) failToast(`The description of ${key} didn't load.${kept}`, failure);
+  else if (kept) toast.info(`You left the description of ${key}.${kept}`);
 }
 
 function startDesc() {

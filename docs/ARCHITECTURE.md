@@ -118,7 +118,8 @@ docs/                    this file, API and admin guides
 - `connections` counts every request with a caller, and sends every answer: a handler has nothing
   to do for that. A change has its slot before the handler runs, so `503` means that nothing
   was changed. A change that waits for the lock of a project for long, or that takes long (many issues,
-  their order), takes `search::guard::acquire_project` before its transaction.
+  their order), takes `search::guard::acquire_project` before its transaction, through
+  `connections::Slot::after`, so that it has no slot while it waits.
   See [What a request can keep in memory](#what-a-request-can-keep-in-memory).
 - Partial updates use `PATCH` with every field optional. Use
   `Option<Option<T>>` (with `#[serde(default, deserialize_with = "crate::api::serde_util::double_option")]`)
@@ -407,35 +408,61 @@ dependency age gate. It must pass before every commit.
 
 ## What a request can keep in memory
 
-A pod has 512 MiB. These are all the ways in which one request makes the server keep memory while
-it waits or after its handler is done. Whoever adds another one adds a row, and a limit.
-Limits per person do not add up to more than those per pod. Over a limit the answer is `503`, or
-`429` where it says so, and nothing was changed.
+A pod has 512 MiB. These are the ways in which a request makes the server keep memory while
+it runs or waits, or after its handler is done. Whoever adds another one adds a row, and a limit.
+Over a limit the answer is `503`, or `429` where it says so, and nothing was changed.
+
+1. A place is taken only while the server really holds memory or a database connection for it,
+   never while it waits for the client or for someone else.
+2. What people who are not signed on can take is never shared with those who are.
+3. Each limit names who could use it up, and what the others can still do.
+4. A limit that protects less than about 20 MiB is left out: fewer rules are better.
 
 | What is kept | Limit per person | Limit per pod | Where |
 |---|---|---|---|
-| Request with a caller, from its sign-on check until its answer is sent | 64 | 1,024 | `connections::Limits::unfinished` |
-| Request body, and what is parsed from it | 16 MiB, and 64 KiB for each request | 64 MiB, and the same | `bodies::limit` |
-| Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB. Others: only by the number of connections | `bodies` |
-| Change that waits or runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
+| Request with a caller, when all of it is here, until its answer is sent | 64 | 1,024, and 8 of each person that do not count | `connections::Limits::unfinished`, `always` |
+| Request that is still arriving | up to 64 KiB each, then the next row | by the number of connections | `bodies::arrive` |
+| Request body beyond 64 KiB, and what is parsed from it | 16 MiB | 64 MiB | `bodies::limit` |
+| Request body of someone unknown | 64 KiB for each request; SAML 256 KiB | SAML: 16 MiB of their own. Others: only by the number of connections | `bodies` |
+| Password that is hashed (19 MiB each) | | 3 for people who are not signed on, and 1 for those who are. The others wait for up to 10 seconds | `auth::password::By` |
+| Change that is here and runs, with its database connection and the answer it builds | a quarter of those per pod (4) | three quarters of the database connections (15) | `Limits::changes` |
 | Read that waits for a database connection | as unfinished requests | as unfinished requests | |
 | Long answer while it is built (texts, JSON) and until its last byte is sent | 12 MiB | 48 MiB | `answers::Rooms` |
 | List that got no room | 4 of at most 384 KiB | 32 | `Rooms::list` |
-| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 128 MiB; over that it also keeps its slot of all changes | `Limits::changed` |
-| Long answer to someone unknown (UI files, the API description, which all share) | | 128, each with one part of 64 KiB | `Limits::strangers` |
+| Long answer of a change until its last byte is sent | 10 MiB, and it counts as one of their changes | 128 MiB; over that it also keeps its slot of all changes, and is cut off after 2 seconds if others need that | `Limits::changed`, `connections::HURRY` |
+| Long answer to someone unknown (UI files, the API description, which all share) | one part of 64 KiB for each connection | by the number of connections | `connections::in_parts` |
+| Compressing such an answer (gzip, about 300 KiB) | | 128; the others are sent uncompressed | `Limits::encoders` |
 | Short answer (up to 64 KiB) that is not read | as unfinished requests | as unfinished requests | `connections` |
 | Compressing an answer (gzip, about 300 KiB) | in the room; as unfinished requests for short ones | the same | `answers::ENCODER` |
 | Answer in the connection | one part of 64 KiB, counted above | the same | `connections::in_parts` |
 | Answer in the system | 64 KiB (Linux: 128 KiB) for each connection | by the number of connections | `connections::listen` |
 | Client that takes nothing | disconnected after 60 seconds | the same | `Limits::stalled` |
 | Client that reads slowly | disconnected after 60 seconds if others need its place | the same | `connections` |
-| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project` |
+| Wait for the lock of a project (many issues, their order, moved cards) | 2, without a database connection or a slot for changes, then `429` | one for each project, and a quarter of the database connections | `search::guard::acquire_project`, `connections::Slot` |
 | Search | 2, then `429` | half of the database connections | `search::guard::acquire` |
 | Stream of events: up to 256 events that wait | 32 | 4,096 | `Limits::events`, `coord::events` |
 | Audit export, download of an archive: one batch or part at a time | in a room (3 MiB each) | the same | `Rooms::stream` |
 | Archive that is sent to the server, with a database connection | 2 | a fifth of the database connections, at most 4 | `Limits::uploads` |
 | Jira file, converted in memory | | 1 (`OXIDOCKET_JIRA_MAX_BYTES`) | `JIRA_CONVERSIONS` |
 | Job that a request started | none: jobs wait in the database | `OXIDOCKET_WORKERS`; exports and imports `OXIDOCKET_PORTABILITY_JOBS` | `coord::jobs` |
+
+Who could use up a limit that all share, and what the others can still do then:
+
+| Limit | Who | The others |
+|---|---|---|
+| Unfinished requests | 19 people with 56 each that they do not read | have 8 at a time each |
+| Bodies over 64 KiB | 4 people, for up to 20 seconds each time | save everything up to 64 KiB |
+| Slots for changes | 4 people whose changes really run | wait for up to 5 seconds, and read as always |
+| Answers to changes that nobody reads | 13 people | have their changes made, and get long answers to them if they read these within 2 seconds |
+| Rooms for long answers | 4 people who do not read, until they are cut off after 60 seconds | get shorter lists, and texts up to 64 KiB; save as always |
+| Lists without a room | 8 people | get lists up to 64 KiB |
+| Hashes for people who are not signed on | many addresses at once: each has only 50 wrong passwords in 15 minutes | wait to sign on, for up to 10 seconds; whoever is signed on notices nothing |
+| SAML responses over 64 KiB | anyone | sign on with a smaller response, or in another way |
+| Compressed answers without sign-on | anyone | get the same files uncompressed |
+| Searches | 5 people whose searches really run | wait for up to 1.5 seconds, then `429` |
+| Streams of events | 128 people with 32 each | have no live updates, and everything else |
+| Uploads of archives | 2 administrators | cannot import an archive until one is done |
+| Conversion of a Jira file | 1 administrator, also while the file arrives, as it is held in memory | cannot import another Jira file meanwhile |
 
 The server does not limit the number of connections, nor that of requests of people who are not
 signed on: anyone could use such a limit to lock out the others. A connection without a request

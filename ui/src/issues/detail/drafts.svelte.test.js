@@ -12,6 +12,7 @@ import { clearAllDrafts, draftFields, loadBasedDraft, loadDraft, setDraftOwner }
 import { issueStore } from '../../state/issues.svelte.js';
 import { contextCommands } from '../../state/registry.svelte.js';
 import { session } from '../../state/session.svelte.js';
+import { toasts } from '../../state/toasts.svelte.js';
 import { api } from '../../lib/api.js';
 import IssueDetail from './IssueDetail.svelte';
 
@@ -158,7 +159,8 @@ describe('a copy from a list, without the description', () => {
     await settled();
     expect(editor('Description')).toBeNull();
     expect(document.activeElement).toBe(other);
-    // What was meant for the description is there when it is opened.
+    // They are told that what was meant for the description is kept, and find it there.
+    expect(toasts.items.at(-1)?.message).toBe(`You left the description of ${keys[0]}. What you typed is kept for when you edit it.`);
     editKey();
     await writer('Description');
     await vi.waitFor(() => expect(editor('Description').textContent).toContain('X'));

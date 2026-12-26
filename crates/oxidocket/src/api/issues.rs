@@ -23,6 +23,7 @@ use crate::{
         pagination::{Page, PageParams},
     },
     auth::{AuthUser, authz::ProjectRole},
+    connections::Slot,
     error::{ApiError, ApiResult, Problem, problem_response},
     search::guard,
     state::AppState,
@@ -278,6 +279,7 @@ const MAX_BULK: usize = 500;
 async fn bulk_update_issues(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(key): Path<String>,
     JsonBody(body): JsonBody<BulkUpdate>,
 ) -> ApiResult<Json<Vec<Issue>>> {
@@ -309,7 +311,8 @@ async fn bulk_update_issues(
         }
     }
     // Before the transaction, so that waiting takes no connection from others.
-    let _slot = guard::acquire_project(&state.db, user.id, p.id).await?;
+    let turn = guard::acquire_project(&state.db, user.id, p.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let updated = issues::bulk_update(
         &mut tx,
@@ -462,6 +465,7 @@ struct RankRequest {
 async fn rank_issue(
     State(state): State<AppState>,
     user: AuthUser,
+    slot: Slot,
     Path(issue_key): Path<String>,
     JsonBody(body): JsonBody<RankRequest>,
 ) -> ApiResult<Json<Issue>> {
@@ -480,7 +484,8 @@ async fn rank_issue(
     let anchor = access::find_issue_id(&state.db, &ident)
         .await?
         .ok_or_else(|| ApiError::invalid(field, "no such issue in this project"))?;
-    let _slot = guard::acquire_project(&state.db, user.id, i.project.id).await?;
+    let turn = guard::acquire_project(&state.db, user.id, i.project.id);
+    let _turn = slot.after(turn).await?;
     let mut tx = state.db.begin().await?;
     let issue = issues::rank(
         &mut tx,

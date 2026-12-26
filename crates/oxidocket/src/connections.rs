@@ -3,20 +3,27 @@
 //! One rule for the answers on all connections, so that clients that do not
 //! read cannot fill the memory of a pod, whatever they asked for.
 //!
+//! A place is taken only while the server holds memory or a connection to the
+//! database for it, never while it waits for the client or for someone else. What
+//! people who are not signed on can take is never shared with those who are.
+//!
 //! * **Requests that are not finished** ([`Limits::unfinished`]): a request
-//!   counts from when its sender is known until its answer is *sent*, that is
-//!   handed to the system for the last byte. Over the limit it gets 503 before
-//!   anything is done.
+//!   counts from when its sender is known and all of it is here until its answer is
+//!   *sent*, that is handed to the system for the last byte. Over the limit it gets
+//!   503 before anything is done. A few of each person always pass
+//!   ([`Limits::always`]), however many others have.
 //! * **Changes** ([`Limits::changes`]) take a slot before they begin, so that 503
-//!   means that nothing was changed. While a long answer is not sent, it
+//!   means that nothing was changed. One that waits for others first gives it back
+//!   meanwhile ([`Slot`]). While a long answer is not sent, it
 //!   counts as one of the person's changes, but not as one of all, unless there is
-//!   too much of these ([`Limits::changed`]).
+//!   too much of these ([`Limits::changed`]). Then it has to [`HURRY`].
 //! * **Long answers** keep their [`Room`] until they are sent. One that comes
 //!   without a room gets one here, or 503.
 //! * **Streams of events** ([`Limits::events`]) and **archives** that are sent to
 //!   the server ([`Limits::uploads`]) have limits of their own.
-//! * **People who are not signed on** share few long answers
-//!   ([`Limits::strangers`]).
+//! * **People who are not signed on**, and whoever loads the files of the UI, get
+//!   any number of long answers, as each is only one part. Compressing one
+//!   takes more, so only some are compressed at a time ([`Limits::encoders`]).
 //! * The server holds one [`PART`] of an answer for a connection at most
 //!   ([`in_parts`]), and the system [`SEND_BUFFER`].
 //! * A client that takes nothing for [`STALLED`] is disconnected
@@ -26,6 +33,7 @@
 //! What a tool calls has no connection and does not count: its request does.
 
 use std::{
+    convert::Infallible,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -40,8 +48,8 @@ use std::{
 use axum::{
     Router,
     body::{Body, BodyDataStream, Bytes, HttpBody},
-    extract::{ConnectInfo, Request, State, connect_info::Connected},
-    http::{Extensions, HeaderValue, Method, header},
+    extract::{ConnectInfo, FromRequestParts, Request, State, connect_info::Connected},
+    http::{Extensions, HeaderValue, Method, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
     serve::{IncomingStream, Listener},
@@ -60,6 +68,7 @@ use crate::{
     api::portability,
     bodies::{self, SMALL},
     error::{ApiError, ApiResult},
+    search::READ_ONLY_POSTS,
 };
 
 /// Bytes of an answer that are handed to a connection at once.
@@ -70,15 +79,18 @@ const SEND_BUFFER: u32 = 64 * 1024;
 const STALLED: Duration = Duration::from_secs(60);
 /// How long a change waits for its slot. It holds no connection of the database.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// The longest answer that people who are not signed on get without a place.
-const SHORT: u64 = 16 * 1024;
+/// How long the answer to a change may keep others from changing something. (Less
+/// than they wait: [`PATIENCE`].)
+const HURRY: Duration = Duration::from_secs(2);
 
 /// Why an archive is refused.
 const UPLOADS: &str = "The server is receiving as many files as it can now. Wait until your other uploads are done, or a minute, then upload the file again.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Requests of all people and of one that are not finished.
+    /// Requests of one person that are not finished and always have a place.
+    pub always: u32,
+    /// Those beyond [`always`](Self::always), of all people and of one.
     pub unfinished: (u32, u32),
     /// Changes of all people and of one at a time.
     pub changes: (u32, u32),
@@ -89,8 +101,9 @@ pub struct Limits {
     pub uploads: (u32, u32),
     /// Streams of events of all people and of one.
     pub events: (u32, u32),
-    /// Long answers to people who are not signed on.
-    pub strangers: u32,
+    /// Long answers to people who are not signed on that are compressed at a
+    /// time. The others are sent as they are.
+    pub encoders: u32,
     pub stalled: Duration,
 }
 
@@ -110,24 +123,26 @@ impl Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            unfinished: (1024, 64),
+            always: 8,
+            unfinished: (1024, 56),
             changes: (15, 4),
             changed: (128 << 20, 10 << 20),
             uploads: (4, 2),
             events: (4096, 32),
-            strangers: 128,
+            encoders: 128,
             stalled: STALLED,
         }
     }
 }
 
 struct Gates {
+    always: Share,
     unfinished: Share,
     changes: Share,
     changed: Rooms,
     uploads: Share,
     events: Share,
-    strangers: Share,
+    encoders: Share,
     rooms: Rooms,
     stalled: Duration,
 }
@@ -149,6 +164,7 @@ struct Held {
     person: Option<Uuid>,
     unfinished: Option<Taken>,
     change: Option<Taken>,
+    encoder: Option<Taken>,
 }
 
 impl Ticket {
@@ -164,10 +180,60 @@ impl Ticket {
         self.held().change = Some(slot.ok_or(ApiError::Overloaded)?);
         Ok(())
     }
+
+    /// Let a long answer be compressed, if there is a place for that. (Those of
+    /// people who are signed on have it in their room.)
+    async fn compress(&self, res: &mut Response) {
+        if self.held().person.is_some() {
+            return;
+        }
+        let encoders = &self.0.gates.encoders;
+        let place = encoders.take(Uuid::nil(), 1, Duration::ZERO).await;
+        if place.is_none() {
+            // The compression leaves alone what has this.
+            res.headers_mut()
+                .entry(header::CONTENT_ENCODING)
+                .or_insert(HeaderValue::from_static("identity"));
+        }
+        self.held().encoder = place;
+    }
 }
 
-/// Count this request as this person's. Call it when the caller is known, before
-/// the body is read. (The master key is nobody: the nil id.)
+/// The slot of a change, for a handler that has to wait for others before it
+/// begins.
+pub struct Slot(Option<Ticket>);
+
+impl<S: Sync> FromRequestParts<S> for Slot {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Infallible>> {
+        std::future::ready(Ok(Self(parts.extensions.get().cloned())))
+    }
+}
+
+impl Slot {
+    /// Wait for `turn` without the slot, and take it again. Call it before
+    /// anything is changed.
+    pub async fn after<T>(self, turn: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+        let Some(ticket) = self.0 else {
+            return turn.await;
+        };
+        ticket.held().change = None;
+        let turn = turn.await?;
+        let person = ticket.held().person;
+        if let Some(person) = person {
+            ticket.change(person).await?;
+        }
+        Ok(turn)
+    }
+}
+
+/// Count this request as this person's, when all of it is here. Call it when the
+/// caller is known, before the handler reads the body. (The master key is nobody: the
+/// nil id.)
 pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
     bodies::belongs_to(request, person);
     let Some(ticket) = request.get::<Ticket>() else {
@@ -177,17 +243,15 @@ pub async fn admit(request: &Extensions, person: Uuid) -> ApiResult<()> {
         return Ok(());
     }
     let Inner { gates, upload, .. } = &*ticket.0;
-    let share = if *upload {
-        &gates.uploads
+    let place = if *upload {
+        // It has a connection to the database while it arrives.
+        let place = gates.uploads.take(person, 1, Duration::ZERO).await;
+        place.ok_or(ApiError::OverloadedWith(UPLOADS))?
     } else {
-        &gates.unfinished
+        bodies::arrive(request).await?;
+        let place = gates.request(person).await;
+        place.ok_or(ApiError::Overloaded)?
     };
-    let place = share.take(person, 1, Duration::ZERO).await;
-    let place = place.ok_or(if *upload {
-        ApiError::OverloadedWith(UPLOADS)
-    } else {
-        ApiError::Overloaded
-    })?;
     {
         let mut held = ticket.held();
         held.person = Some(person);
@@ -208,9 +272,14 @@ pub async fn admit_change(request: &Extensions, person: Uuid) -> ApiResult<()> {
 }
 
 /// What to give back when the last part of an answer is sent.
+#[derive(Default)]
 struct Keep {
     places: Vec<Taken>,
     room: Option<Room>,
+    /// (Nobody waits for this.)
+    _encoder: Option<Taken>,
+    /// It keeps others from changing something.
+    hurry: bool,
 }
 
 impl Keep {
@@ -225,9 +294,21 @@ impl Keep {
 struct Built(Option<u64>);
 
 /// Layer inside compression: [`answer`] cannot see this any more.
-pub async fn measure(mut res: Response) -> Response {
-    let built = Built(res.body().size_hint().exact());
-    res.extensions_mut().insert(built);
+pub async fn measure(req: Request, next: Next) -> Response {
+    let ticket = req.extensions().get::<Ticket>().cloned();
+    let mut res = next.run(req).await;
+    let built = res.body().size_hint().exact();
+    res.extensions_mut().insert(Built(built));
+    // (A file tells its length only here.)
+    let length = built.or_else(|| {
+        let length = res.headers().get(header::CONTENT_LENGTH)?;
+        length.to_str().ok()?.parse().ok()
+    });
+    if let Some(ticket) = ticket
+        && length.is_none_or(|n| n > SMALL as u64)
+    {
+        ticket.compress(&mut res).await;
+    }
     res
 }
 
@@ -236,8 +317,9 @@ async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -
     if let Some(ConnectInfo(Peer(addr))) = req.extensions().get().copied() {
         req.extensions_mut().insert(ConnectInfo(addr));
     }
-    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let path = req.uri().path();
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || (req.method() == Method::POST && READ_ONLY_POSTS.contains(&path));
     let upload = portability::is_upload(req.method(), path);
     let ticket = Ticket(Arc::new(Inner {
         gates: gates.clone(),
@@ -266,11 +348,43 @@ async fn answer(State(gates): State<Arc<Gates>>, mut req: Request, next: Next) -
             .entry(header::CONTENT_LENGTH)
             .or_insert(HeaderValue::from(sent));
     }
-    let body = in_parts(body.into_data_stream(), keep, gates.stalled);
+    let every = if keep.hurry {
+        gates.stalled.min(HURRY)
+    } else {
+        gates.stalled
+    };
+    let body = in_parts(body.into_data_stream(), keep, every);
     Response::from_parts(parts, body)
 }
 
 impl Gates {
+    fn new(rooms: Rooms, limits: Limits) -> Self {
+        let share = |(all, each)| Share::new(all, each);
+        Self {
+            always: share((u32::MAX, limits.always)),
+            unfinished: share(limits.unfinished),
+            changes: share(limits.changes),
+            changed: Rooms::new(answers::Limits {
+                total: limits.changed.0,
+                each: limits.changed.1,
+                patience: Duration::ZERO,
+            }),
+            uploads: share(limits.uploads),
+            events: share(limits.events),
+            encoders: share((limits.encoders, limits.encoders)),
+            rooms,
+            stalled: limits.stalled,
+        }
+    }
+
+    /// A place for one more request of `person`.
+    async fn request(&self, person: Uuid) -> Option<Taken> {
+        match self.always.take(person, 1, Duration::ZERO).await {
+            None => self.unfinished.take(person, 1, Duration::ZERO).await,
+            place => place,
+        }
+    }
+
     /// What `res` keeps until it is sent. 503 if it is long, and there is no
     /// place for it.
     async fn keep(
@@ -282,9 +396,8 @@ impl Gates {
     ) -> ApiResult<Keep> {
         let built = res.extensions_mut().remove::<Built>();
         let built = built.map_or_else(|| res.body().size_hint().exact(), |b| b.0);
-        let longer_than = |limit: u64| built.is_none_or(|n| n > limit);
-        let long = longer_than(SMALL as u64);
-        let mut places = Vec::new();
+        let long = built.is_none_or(|n| n > SMALL as u64);
+        let (mut places, mut hurry) = (Vec::new(), false);
         if let Some(person) = held.person {
             if is_events(res) {
                 // These stay for hours, and have little in memory.
@@ -304,18 +417,21 @@ impl Gates {
             if let Some(mut change) = held.change.filter(|_| long) {
                 if room.is_some() {
                     change.only_own();
+                } else {
+                    hurry = true;
                 }
                 places.push(change);
             }
-        } else if longer_than(SHORT) {
-            let wait = Duration::from_secs(2);
-            let place = self.strangers.take(Uuid::nil(), 1, wait).await;
-            places.push(place.ok_or(ApiError::Overloaded)?);
         }
         if let (Some(room), Some(built)) = (&mut room, built) {
             room.shrink(built);
         }
-        Ok(Keep { places, room })
+        Ok(Keep {
+            places,
+            room,
+            _encoder: held.encoder,
+            hurry,
+        })
     }
 }
 
@@ -555,21 +671,7 @@ pub async fn serve(
     limits: Limits,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    let share = |(all, each)| Share::new(all, each);
-    let gates = Arc::new(Gates {
-        unfinished: share(limits.unfinished),
-        changes: share(limits.changes),
-        changed: Rooms::new(answers::Limits {
-            total: limits.changed.0,
-            each: limits.changed.1,
-            patience: Duration::ZERO,
-        }),
-        uploads: share(limits.uploads),
-        events: share(limits.events),
-        strangers: Share::new(limits.strangers, limits.strangers),
-        rooms,
-        stalled: limits.stalled,
-    });
+    let gates = Arc::new(Gates::new(rooms, limits));
     let app = app.layer(axum::middleware::from_fn_with_state(gates, answer));
     let listening = Listening {
         listener,
@@ -578,4 +680,89 @@ pub async fn serve(
     axum::serve(listening, app.into_make_service_with_connect_info::<Peer>())
         .with_graceful_shutdown(shutdown)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{middleware, routing::get};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// However many long answers people who are not signed on leave unread, the
+    /// next one comes too. Only the compression has a limit.
+    #[tokio::test]
+    async fn unread_answers_to_strangers_keep_nobody_out() {
+        const FILE: &[u8] = &[b'x'; 100_000];
+        let gates = Arc::new(Gates::new(Rooms::default(), Limits::default()));
+        let app = Router::new()
+            .route("/", get(async || FILE))
+            .layer(middleware::from_fn(measure))
+            .layer(middleware::from_fn_with_state(gates, answer));
+        let mut unread = Vec::new();
+        for n in 0..1_500 {
+            let res = app
+                .clone()
+                .oneshot(Request::new(Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "{n}");
+            let plain = res.headers().contains_key(header::CONTENT_ENCODING);
+            assert_eq!(plain, n >= Limits::default().encoders, "{n}");
+            unread.push(res);
+        }
+        // (Each part goes before the next comes, as in a connection.)
+        let (mut last, mut read) = (unread.pop().unwrap().into_body().into_data_stream(), 0);
+        while let Some(part) = last.next().await {
+            read += part.unwrap().len();
+        }
+        assert_eq!(read, FILE.len());
+    }
+
+    /// An answer of `size` that keeps a place of `share`.
+    async fn sending(share: &Share, size: usize, every: Duration) -> BodyDataStream {
+        let place = share.take(Uuid::nil(), 1, Duration::ZERO).await.unwrap();
+        let keep = Keep {
+            places: vec![place],
+            ..Keep::default()
+        };
+        let body = Body::from(vec![b'x'; size]).into_data_stream();
+        in_parts(body, keep, every).into_data_stream()
+    }
+
+    #[tokio::test]
+    async fn one_part_at_a_time_and_the_place_until_the_last_is_sent() {
+        let share = Share::new(1, 1);
+        let free = async || {
+            let place = share.take(Uuid::nil(), 1, Duration::ZERO).await;
+            place.is_some()
+        };
+        let mut parts = sending(&share, 2 * PART + 10, STALLED).await;
+        let first = parts.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), PART);
+        let early = tokio::time::timeout(Duration::from_millis(50), parts.next()).await;
+        assert!(early.is_err(), "the first is not sent yet");
+        drop(first);
+        assert_eq!(parts.next().await.unwrap().unwrap().len(), PART);
+        let last = parts.next().await.unwrap().unwrap();
+        assert_eq!(last.len(), 10);
+        assert!(parts.next().await.is_none());
+        drop(parts);
+        assert!(!free().await);
+        drop(last);
+        assert!(free().await);
+    }
+
+    /// Who takes too long is cut off if others need the place, and only then.
+    #[tokio::test]
+    async fn a_slow_reader_gives_way_to_others() {
+        let soon = Duration::from_millis(20);
+        for (places, cut) in [(1, true), (2, false)] {
+            let share = Share::new(places, 1);
+            let mut parts = sending(&share, 2 * PART, soon).await;
+            let _first = parts.next().await.unwrap().unwrap();
+            let next = tokio::time::timeout(soon * 10, parts.next()).await;
+            assert_eq!(matches!(next, Ok(Some(Err(_)))), cut, "{places}");
+        }
+    }
 }

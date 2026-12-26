@@ -12,6 +12,8 @@
 //!   nearly all, take no place, so nobody can stop those (and with them signing
 //!   on) by holding all places.
 //!   Only who is signed on gets a place, and routes with [`from_anyone`].
+//! * [`arrive`]: reads a body before its handler asks for it, so that a request takes
+//!   no place from others while its client is still sending.
 //! * [`streamed`]: a layer for routes that pass a body on as it arrives, and so
 //!   do not hold it. Put it where `DefaultBodyLimit::disable()` is.
 //! * [`work`]: runs the reading of a large body outside the async threads.
@@ -23,7 +25,7 @@ use std::{
 };
 
 use axum::{
-    body::{Body, Bytes, HttpBody},
+    body::{Body, BodyDataStream, Bytes, HttpBody},
     extract::{Request, State},
     http::{Extensions, StatusCode},
     middleware::Next,
@@ -34,7 +36,10 @@ use serde::de::IgnoredAny;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{auth::grants::McpGrant, error::ApiError};
+use crate::{
+    auth::grants::McpGrant,
+    error::{ApiError, ApiResult},
+};
 
 /// The most values (members of objects and items of lists) of a JSON body.
 const MAX_VALUES: usize = 20_000;
@@ -43,16 +48,19 @@ const MAX_LEVELS: usize = 127;
 
 /// Bytes of every body that take no place.
 pub const SMALL: usize = 64 * 1024;
+/// The longest body that a route takes, but for those that are [`streamed`].
+const LARGEST: usize = crate::pages::MAX_REQUEST;
 /// How long the rest of a refused file is read.
 const REFUSED: Duration = Duration::from_secs(20);
 
 /// How much of large bodies a server holds.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Bytes beyond [`SMALL`], of all bodies together. A pod has 512 MiB, and a
-    /// request takes a few times the size of its body.
+    /// Bytes beyond [`SMALL`], of all bodies of people who are signed on. A pod has
+    /// 512 MiB, and a request takes a few times the size of its body.
     pub total: usize,
-    /// The same, of one person. All who are not signed on count as one.
+    /// The same, of one person. All who are not signed on count as one, and
+    /// their part is not in `total`: they take nothing from the others.
     pub each: usize,
     /// How long a body may take to arrive once it holds a place.
     pub arrival: Duration,
@@ -129,6 +137,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Default)]
 struct Held {
+    /// Of people who are signed on.
     total: usize,
     each: HashMap<Option<Uuid>, usize>,
 }
@@ -208,6 +217,11 @@ impl Place {
         }))
     }
 
+    /// What `bytes` of this request take of what the signed-on people share.
+    fn shared(owner: Option<Uuid>, bytes: usize) -> usize {
+        if owner.is_some() { bytes } else { 0 }
+    }
+
     /// Count `more` bytes that arrived. Never waits: requests that each hold a
     /// part and wait for the rest would block one another.
     fn take(&self, more: usize) -> Result<(), Failure> {
@@ -227,13 +241,15 @@ impl Place {
         let limits = self.0.places.limits;
         let mut held = lock(&self.0.places.held);
         let own = held.each.get(&state.owner).copied().unwrap_or_default();
-        if held.total.saturating_add(cost) > limits.total || own.saturating_add(cost) > limits.each
+        let shared = Self::shared(state.owner, cost);
+        if held.total.saturating_add(shared) > limits.total
+            || own.saturating_add(cost) > limits.each
         {
             drop(held);
             state.failed = Some(Failure::NoPlace);
             return Err(Failure::NoPlace);
         }
-        held.total += cost;
+        held.total += shared;
         held.each.insert(state.owner, own + cost);
         drop(held);
         state.held += cost;
@@ -244,10 +260,7 @@ impl Place {
     }
 
     /// The next part of a body, counted.
-    async fn next(
-        &self,
-        body: &mut axum::body::BodyDataStream,
-    ) -> Option<Result<Bytes, axum::Error>> {
+    async fn next(&self, body: &mut BodyDataStream) -> Option<Result<Bytes, axum::Error>> {
         let deadline = lock(&self.0.state).deadline;
         let chunk = match deadline {
             None => body.next().await,
@@ -277,7 +290,7 @@ impl Drop for Taken {
             return;
         }
         let mut held = lock(&self.places.held);
-        held.total -= state.held;
+        held.total -= Place::shared(state.owner, state.held);
         if let Some(own) = held.each.get_mut(&state.owner) {
             *own -= state.held;
             if *own == 0 {
@@ -285,6 +298,43 @@ impl Drop for Taken {
             }
         }
     }
+}
+
+/// The body of a request on its way to the handler, in its extensions.
+#[derive(Clone)]
+struct Arriving(Arc<tokio::sync::Mutex<Arrival>>);
+
+struct Arrival {
+    /// What was read already.
+    here: Vec<u8>,
+    rest: stream::Fuse<BodyDataStream>,
+}
+
+impl Arrival {
+    async fn next(&mut self) -> Option<Result<Bytes, axum::Error>> {
+        if self.here.is_empty() {
+            return self.rest.next().await;
+        }
+        Some(Ok(std::mem::take(&mut self.here).into()))
+    }
+}
+
+/// Wait until the body of this request is here, or more of it than any route
+/// takes. (The handler refuses that.) It is counted as always, so call
+/// [`belongs_to`] first. After an error, do nothing: [`limit`] says why.
+pub async fn arrive(request: &Extensions) -> ApiResult<()> {
+    let Some(Arriving(arrival)) = request.get() else {
+        return Ok(());
+    };
+    let mut arrival = arrival.lock().await;
+    while arrival.here.len() <= LARGEST {
+        match arrival.rest.next().await {
+            Some(Ok(part)) => arrival.here.extend_from_slice(&part),
+            Some(Err(_)) => return Err(ApiError::bad_request("the request did not arrive")),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 /// Count the body of this request as this person's. Call it when the caller is
@@ -341,13 +391,9 @@ pub async fn from_anyone(req: Request, next: Next) -> Response {
 /// is answered. 503 if there is no place left, 408 if it arrives too slowly, 413 if
 /// it is large and nobody is signed on.
 pub async fn limit(State(places): State<Places>, req: Request, next: Next) -> Response {
-    let small = req
-        .body()
-        .size_hint()
-        .upper()
-        .is_some_and(|most| most <= SMALL as u64);
+    let empty = req.body().size_hint().exact() == Some(0);
     // What a tool calls belongs to a request that has its place.
-    if small || req.extensions().get::<McpGrant>().is_some() {
+    if empty || req.extensions().get::<McpGrant>().is_some() {
         return next.run(req).await;
     }
     let place = Place::new(places);
@@ -359,10 +405,18 @@ pub async fn limit(State(places): State<Places>, req: Request, next: Next) -> Re
             let chunk = place.next(&mut body).await?;
             Some((chunk, (body, place)))
         },
-    )
-    .fuse();
+    );
+    let arriving = Arriving(Arc::new(tokio::sync::Mutex::new(Arrival {
+        here: Vec::new(),
+        rest: Body::from_stream(counted.fuse()).into_data_stream().fuse(),
+    })));
+    parts.extensions.insert(arriving.clone());
+    let passed = stream::unfold(arriving, |arriving| async move {
+        let chunk = arriving.0.lock().await.next().await?;
+        Some((chunk, arriving))
+    });
     let res = next
-        .run(Request::from_parts(parts, Body::from_stream(counted)))
+        .run(Request::from_parts(parts, Body::from_stream(passed.fuse())))
         .await;
     let failed = lock(&place.0.state).failed;
     match failed {
@@ -431,6 +485,69 @@ mod tests {
         assert_eq!(stranger.take(SMALL), Ok(()));
         assert_eq!(stranger.take(1), Err(Failure::Stranger));
         assert_eq!(lock(&places.held).total, 0);
+        // Where strangers may send more, they share one part, and it is theirs.
+        let from_anyone = || {
+            let place = Place::new(places.clone());
+            lock(&place.0.state).from_anyone = true;
+            place
+        };
+        let stranger = from_anyone();
+        assert_eq!(stranger.take(SMALL + 600), Ok(()));
+        assert_eq!(from_anyone().take(SMALL + 1), Err(Failure::NoPlace));
+        let (ada, bob) = (place(&places, 1), place(&places, 2));
+        assert_eq!(ada.take(SMALL + 600), Ok(()));
+        assert_eq!(bob.take(SMALL + 400), Ok(()));
+        drop((stranger, ada, bob));
+        let held = lock(&places.held);
+        assert_eq!((held.total, held.each.len()), (0, 0));
+    }
+
+    /// Nothing is begun before all of a body is here, and the handler gets it whole.
+    #[tokio::test]
+    async fn a_body_arrives_before_the_work_begins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let begun = Arc::new(AtomicUsize::new(0));
+        let count = begun.clone();
+        let work = move |req: Request| async move {
+            belongs_to(req.extensions(), Uuid::from_u128(1));
+            if let Err(e) = arrive(req.extensions()).await {
+                return e.into_response();
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            let body = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+            body.unwrap().len().to_string().into_response()
+        };
+        let limits = Limits {
+            total: 2 * LARGEST,
+            each: 2 * LARGEST,
+            arrival: Duration::from_millis(500),
+        };
+        let layer = axum::middleware::from_fn_with_state(Places::new(limits), limit);
+        let app = axum::Router::new().fallback(work).layer(layer);
+        let send = |body: Body| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(Request::new(body)).await.unwrap();
+                let status = res.status().as_u16();
+                let body = axum::body::to_bytes(res.into_body(), SMALL).await.unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        // (The last is longer than any route takes: the rest comes as it is read.)
+        for size in [0, 1, SMALL, 3 * SMALL, LARGEST + 2 * SMALL] {
+            let bytes = vec![b' '; size];
+            let parts: Vec<_> = bytes.chunks(SMALL / 2).map(<[u8]>::to_vec).collect();
+            let parts = stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>));
+            let answer = send(Body::from_stream(parts)).await;
+            assert_eq!(answer, (200, size.to_string()));
+        }
+        assert_eq!(begun.swap(0, Ordering::Relaxed), 5);
+        assert_eq!(send(stalled(SMALL + 1)).await.0, 408);
+        let small = tokio::time::timeout(Duration::from_millis(200), send(stalled(1)));
+        assert!(small.await.is_err());
+        assert_eq!(begun.load(Ordering::Relaxed), 0);
     }
 
     /// A body that sends these bytes and then nothing more, without an end.
