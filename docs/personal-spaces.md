@@ -40,8 +40,9 @@ as before.
 
 After 7 days without a break, or at once if the account is deleted, an administrator
 can give the space to someone else, who then owns it and everything in it. If you come
-back, you find a notification that says who gave it away and when, together with all
-earlier ones. You cannot read the space any more unless its new owner shares it with
+back, you find a notification that says who gave it away and when (without a name if it was
+done with the master admin API key, or that administrator's account is deleted), together with
+all earlier ones. You cannot read the space any more unless its new owner shares it with
 you, but you can create a new one.
 
 ## Names
@@ -56,7 +57,7 @@ allowed for spaces. Accounts can use them, but then need another name for their 
 **What others can find out.** Someone who tries a name learns whether it is taken, but
 not by what. For a private space the answers are the same as for one that does not exist,
 after the same number of database queries. A tiny difference in time remains (about 0.2 ms
-when we measured it), which someone with very many requests could still notice.
+when we measured it), which someone who is signed on can notice with some dozens of requests.
 
 ## For administrators
 
