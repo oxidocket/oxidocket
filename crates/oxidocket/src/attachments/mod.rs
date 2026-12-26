@@ -167,18 +167,27 @@ async fn lock_named(
     owners: &[Owner],
 ) -> sqlx::Result<Vec<Uuid>> {
     let (tables, ids): (Vec<&str>, Vec<Uuid>) = owners.iter().map(|o| o.parts()).unzip();
+    // On its own, so that a text without files never looks at `attachments`,
+    // and a text with some finds each by its id.
+    let used: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT r.attachment_id FROM unnest($1::text[], $2::uuid[]) AS o(owner_table, owner_id)
+           JOIN attachment_refs r USING (owner_table, owner_id)",
+    )
+    .bind(&tables)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    if wanted.is_empty() && used.is_empty() {
+        return Ok(Vec::new());
+    }
     sqlx::query_scalar(
         "SELECT id FROM attachments
-          WHERE (id = ANY($1) AND project_id = $2)
-             OR id IN (SELECT r.attachment_id
-                         FROM unnest($3::text[], $4::uuid[]) AS o(owner_table, owner_id)
-                         JOIN attachment_refs r USING (owner_table, owner_id))
+          WHERE id = ANY($1 || $2) AND (project_id = $3 OR id = ANY($2))
           ORDER BY id FOR KEY SHARE",
     )
     .bind(wanted)
+    .bind(&used)
     .bind(project_id)
-    .bind(&tables)
-    .bind(&ids)
     .fetch_all(conn)
     .await
 }
@@ -191,9 +200,14 @@ async fn lock_named(
 /// something the writer can read already refers to, or that the writer
 /// uploaded and names with this very change. `before` is what the owner said
 /// until now, and for a restored version that version as well: an id in there
-/// may have been written by someone else, who wants the file. So writing down
-/// the id of someone's unused upload neither gives access to it nor keeps it,
-/// whoever saves the text next.
+/// may have been written by someone else, who wants the file. The same goes for
+/// an id that an earlier version of the page only mentions: the writer may save
+/// a text from before it was removed. So writing down the id of someone's unused
+/// upload neither gives access to it nor keeps it, whoever saves the text next.
+///
+/// A file that was in use before (`was_used`) is no secret any more: it counts
+/// whenever its uploader saves a text with it. So a picture comes back after
+/// someone else cleared the text and put it back.
 pub async fn sync_refs(
     conn: &mut PgConnection,
     project_id: Uuid,
@@ -241,7 +255,11 @@ async fn replace_refs(
     let new: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
           WHERE a.id = ANY($1) AND a.id = ANY($7) AND a.project_id = $2 AND a.state = 'ready'
-            AND ($3 OR (a.uploaded_by = $4 AND a.id <> ALL($8)) OR ",
+            AND ($3 OR (a.uploaded_by = $4 AND (a.was_used OR (a.id <> ALL($8) AND NOT EXISTS (
+                     SELECT 1 FROM attachment_mentions m JOIN page_versions v ON v.id = m.owner_id
+                      WHERE m.owner_table = 'page_versions' AND m.attachment_id = a.id
+                        AND v.page_id IN (SELECT id FROM pages WHERE id = $6 UNION ALL
+                                          SELECT page_id FROM page_versions WHERE id = $6))))) OR ",
         live_ref!("$4"),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
                               AND own.owner_table = $5 AND own.owner_id = $6)"

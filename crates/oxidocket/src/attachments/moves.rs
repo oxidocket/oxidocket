@@ -57,20 +57,6 @@ macro_rules! of_pages {
     };
 }
 
-/// Lock the files of pages that are about to be deleted with their versions,
-/// all at once and by id: see the lock order.
-pub async fn lock_files_of(conn: &mut PgConnection, pages: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(concat!(
-        "SELECT 1 FROM attachments WHERE id IN (SELECT attachment_id FROM (",
-        of_pages!("attachment_refs"),
-        ") r) ORDER BY id FOR KEY SHARE"
-    ))
-    .bind(pages)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 /// Note which of the files that a text names it does not refer to.
 pub(super) async fn note_mentions(
     conn: &mut PgConnection,
@@ -100,9 +86,10 @@ pub(super) async fn note_mentions(
 /// Bring the files of `pages` to the project `target`, whose files may take
 /// `quota` bytes. A file that is there already, and that a page only names,
 /// becomes a reference if `mover` can read it: through another reference, not as
-/// its uploader, because someone else may have written the id. The caller holds the locks of both projects and has not
-/// changed the pages yet: files are locked before the pages here, as
-/// everything that waits for a page has to wait for its project first.
+/// its uploader, because someone else may have written the id. The caller holds
+/// the locks of both projects and has not changed the pages yet: files are locked
+/// before the pages here, as everything that waits for a page has to wait for
+/// its project first.
 ///
 /// Nothing here is one query per file or page.
 pub async fn with_pages(
@@ -123,11 +110,14 @@ pub async fn with_pages(
     // By id, and so that nobody can add or remove a reference: what is looked
     // at next stays true.
     sqlx::query(concat!(
-        "SELECT 1 FROM attachments WHERE id IN (SELECT attachment_id FROM (",
+        "SELECT 1 FROM attachments WHERE id IN (
+             SELECT attachment_id FROM (",
         of_pages!("attachment_refs"),
-        ") r) OR (project_id = $2 AND id IN (SELECT attachment_id FROM (",
+        ") r UNION ALL
+             SELECT a.id FROM (",
         of_pages!("attachment_mentions"),
-        ") m)) ORDER BY id FOR UPDATE"
+        ") m JOIN attachments a ON a.id = m.attachment_id AND a.project_id = $2)
+          ORDER BY id FOR UPDATE"
     ))
     .bind(pages)
     .bind(target)
@@ -151,8 +141,9 @@ pub async fn with_pages(
     if shared.iter().map(|f| f.text_bytes).sum::<i64>() > MAX_REWRITE {
         return Err(ApiError::ConflictOf(
             "move_too_large",
-            "too much text refers to files that are also used by what stays in the project; \
-             move fewer pages at once, or remove the files from what stays first"
+            "too much text refers to files that something else in the project uses too; \
+             put the pages that share files under one page and move that one, and remove \
+             the files from issues and comments that use them"
                 .into(),
         ));
     }
@@ -246,9 +237,9 @@ async fn refer_to_mentioned(
 /// Let `pages` and their versions refer to `copies` instead of the files `old`
 /// at the same places. Returns the pages whose current text changed.
 ///
-/// Every occurrence of an id outside sealed addresses counts, so this
-/// cannot miss one that `sync_refs` found. All ids are equally long: the texts take the space they
-/// took.
+/// Every occurrence of an id outside sealed addresses counts, so this cannot
+/// miss one that `sync_refs` found. All ids are equally long: the texts take the
+/// space they took.
 ///
 /// The version of a changed page goes up, so an edit that someone started
 /// before the move is told that the text changed, and cannot bring the old ids
@@ -263,10 +254,9 @@ async fn use_copies(
     sqlx::query(
         "UPDATE attachment_refs r SET attachment_id = c.new
            FROM unnest($2::uuid[], $3::uuid[]) AS c(old, new)
-          WHERE r.attachment_id = c.old
-            AND ((r.owner_table = 'pages' AND r.owner_id = ANY($1))
-              OR (r.owner_table = 'page_versions' AND EXISTS (
-                     SELECT 1 FROM page_versions v WHERE v.id = r.owner_id AND v.page_id = ANY($1))))",
+          WHERE r.attachment_id = c.old AND (r.owner_table, r.owner_id) IN (
+                SELECT 'pages', unnest($1) UNION ALL
+                SELECT 'page_versions', id FROM page_versions WHERE page_id = ANY($1))",
     )
     .bind(pages)
     .bind(old)

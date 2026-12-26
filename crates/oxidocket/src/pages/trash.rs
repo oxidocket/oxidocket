@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use super::{Writer, access::PageAccess, store, tree};
 use crate::{
-    attachments::moves::lock_files_of,
     coord::jobs::{self, Job},
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -219,9 +218,9 @@ async fn remove(
             .fetch_one(&mut *w.conn)
             .await?;
     tree::leave_behind(w, project_id, page_id, &ids, parent).await?;
-    lock_files_of(w.conn, &ids).await?;
     // Before the pages: their deletion would take the versions one page at a
-    // time.
+    // time. The current text is a version too, so this one statement also locks
+    // all files of the pages at once, by id (`attachment_refs_owned_delete`).
     sqlx::query("DELETE FROM page_versions WHERE page_id = ANY($1)")
         .bind(&ids)
         .execute(&mut *w.conn)

@@ -403,6 +403,169 @@ async fn an_issue_is_deleted_while_a_page_with_its_files_moves(pool: PgPool) {
     own.close().await;
 }
 
+/// A comment that is being edited may get another file. The deletion of its
+/// issue waits for it before it has any file: later, it would lock in two rounds.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_issue_waits_for_its_comments_before_it_has_files(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let t = team(&app, "WTC").await;
+    let file = upload(&app, &t.member, "WTC").await;
+    let issue = json!({ "summary": "s", "description": link(file) });
+    let issue = work_support::create_issue(&app, &t.member, "WTC", issue).await;
+    let edited = comment(&app, &t.member, &issue, "x").await;
+    let mut tx = app.db().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM comments WHERE id = $1 FOR UPDATE")
+        .bind(edited)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/issues/{}", issue["key"].as_str().unwrap());
+    let rest = async {
+        app.someone_waits_for_a_lock().await;
+        let free = sqlx::query("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE SKIP LOCKED")
+            .bind(file)
+            .fetch_optional(app.db())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        free.is_some()
+    };
+    let (deleted, free) = tokio::join!(app.delete(&path).token(&t.admin).send(), rest);
+    deleted.assert_status(204);
+    assert!(
+        free,
+        "the deletion had a file while it waited for a comment"
+    );
+    drop(app);
+    own.close().await;
+}
+
+/// A moved page names a file of the other project that is just being deleted.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_file_goes_while_a_page_that_names_it_arrives(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    let there = upload(&app, &m.t.admin, "NEW").await;
+    page(&app, &m.t.admin, "NEW", &Value::Null, &link(there)).await;
+    let arrives = page(&app, &m.t.member, "OLD", &Value::Null, &link(there)).await;
+    let mut tx = app.db().begin().await.unwrap();
+    attachments::store::remove(&mut tx, there).await.unwrap();
+    let rest = async {
+        app.someone_waits_for_a_lock().await;
+        tx.commit().await.unwrap();
+    };
+    let (res, ()) = tokio::join!(m.send(&app, &arrives, "NEW"), rest);
+    res.assert_status(200);
+    assert_eq!(
+        count(app.db(), "attachment_refs").await,
+        2,
+        "of the page that did not move"
+    );
+    drop(app);
+    own.close().await;
+}
+
+/// Rows of the files, references and mentions that this session read so far. The
+/// counts can include earlier transactions: compare two of them.
+async fn rows_read(conn: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint FROM pg_stat_xact_user_tables
+          WHERE relname IN ('attachments', 'attachment_refs', 'attachment_mentions')",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+/// What a text costs does not grow with the files and references that others
+/// have: each query finds its rows by an index.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn nothing_reads_the_files_of_other_texts(pool: PgPool) {
+    const OTHERS: i32 = 20_000;
+    let app = TestApp::new(pool);
+    let m = moving(&app).await;
+    let (member, project) = (&m.t.member, m.t.id().parse::<Uuid>().unwrap());
+    let shared = upload(&app, member, "OLD").await;
+    let both = format!("{} {}", link(m.file), link(shared));
+    let issue = json!({ "summary": "s", "description": both });
+    let issue = work_support::create_issue(&app, member, "OLD", issue).await;
+    let on_issue = comment(&app, member, &issue, &link(shared)).await;
+    let empty = work_support::issue(&app, member, "OLD", "x").await;
+    sqlx::query(
+        "WITH ids AS MATERIALIZED (SELECT gen_random_uuid() AS id FROM generate_series(1, $2)),
+              contents AS (INSERT INTO attachment_contents SELECT id FROM ids),
+              files AS (INSERT INTO attachments (id, content_id, project_id, name_ct, media_type, size_bytes, state)
+                        SELECT id, id, $1, '', '', 1, 'ready' FROM ids RETURNING id),
+              noted AS (INSERT INTO attachment_mentions SELECT 'page_versions', gen_random_uuid(), id FROM ids)
+         INSERT INTO attachment_refs
+         SELECT id, unnest('{issues,comments,pages,page_versions}'::text[]), gen_random_uuid() FROM files",
+    )
+    .bind(project)
+    .bind(OTHERS)
+    .execute(app.db())
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE").execute(app.db()).await.unwrap();
+
+    let by = By::User(member.id);
+    let on_issue = Owner::Comment(on_issue);
+    let new = Owner::Comment(Uuid::now_v7());
+    for (what, owner, text) in [
+        ("a text without files", new, ""),
+        ("a text with a file", new, both.as_str()),
+        ("an edit that removes one", on_issue, ""),
+    ] {
+        let mut tx = app.db().begin().await.unwrap();
+        let start = rows_read(&mut tx).await;
+        attachments::sync_refs(&mut tx, project, owner, by, &[], text)
+            .await
+            .unwrap();
+        let read = rows_read(&mut tx).await - start;
+        assert!(read < 100, "{what}: {read}");
+        if text.is_empty() && owner == new {
+            assert_eq!(read, 0, "{what}");
+        }
+    }
+    for (what, sql, row) in [
+        (
+            "an issue with files",
+            "DELETE FROM issues WHERE id = $1",
+            id(&issue),
+        ),
+        (
+            "an empty issue",
+            "DELETE FROM issues WHERE id = $1",
+            id(&empty),
+        ),
+        (
+            "versions",
+            "DELETE FROM page_versions WHERE page_id = $1",
+            id(&m.page),
+        ),
+        ("a page", "DELETE FROM pages WHERE id = $1", id(&m.page)),
+    ] {
+        let mut tx = app.db().begin().await.unwrap();
+        let start = rows_read(&mut tx).await;
+        sqlx::query(sql).bind(row).execute(&mut *tx).await.unwrap();
+        let read = rows_read(&mut tx).await - start;
+        assert!(read < 100, "{what}: {read}");
+    }
+    // One file is shared with the issue, and is copied.
+    let mut tx = app.db().begin().await.unwrap();
+    let start = rows_read(&mut tx).await;
+    let key = &app.state.config.secret_key;
+    let pages = [id(&m.page)];
+    let admin = m.t.admin.id;
+    let moved = attachments::moves::with_pages(&mut tx, key, admin, m.target, &pages, 1 << 30)
+        .await
+        .unwrap();
+    assert_eq!(moved.copied, 1);
+    let read = rows_read(&mut tx).await - start;
+    assert!(read < 200, "a move: {read}");
+}
+
 /// A text or a deletion that waited for a file which left the project does not
 /// have it any more.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]

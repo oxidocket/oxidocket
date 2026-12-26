@@ -261,12 +261,62 @@ async fn an_id_that_someone_else_wrote_is_not_its_uploaders(pool: PgPool) {
     .await;
     still_private("bulk").await;
 
-    // Written by the uploader, it counts, and then for others who save it.
-    p = edit(&app, &t.member, &p, "").await;
+    // The admin removes it, but the uploader still has the text from before.
+    p = edit(&app, &t.admin, &p, "").await;
     p = edit(&app, &t.member, &p, &fixed).await;
+    still_private("stale tab").await;
+
+    // Where nobody else wrote it, the uploader's link counts, and then for
+    // everyone who saves it.
+    let other = page(&app, &t.member, "PLT", &Value::Null, "").await;
+    edit(&app, &t.member, &other, &fixed).await;
     assert!(reads(&app, &t.viewer, private).await);
     edit(&app, &t.admin, &p, &planted).await;
-    assert_eq!(count(app.db(), "attachment_refs").await, 3);
+    assert_eq!(count(app.db(), "attachment_refs").await, 4);
+}
+
+/// Someone clears a text and puts it back. They cannot read the picture any
+/// more, so it is gone for everyone but its uploader, whose next save brings it
+/// back, in every kind of text.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_picture_that_was_shown_comes_back_with_its_uploader(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "BCK").await;
+    let p = page(&app, &t.member, "BCK", &Value::Null, "").await;
+    let task = issue(&app, &t.member, "BCK", "x").await;
+    let task_path = format!("/issues/{}", task["key"].as_str().unwrap());
+    let on_task = comment(&app, &t.member, &task, "mine").await;
+    let comment_path = format!("{task_path}/comments/{on_task}");
+    let page_path = format!("/pages/{}", id(&p));
+    for (path, field) in [
+        (&task_path, "description"),
+        (&comment_path, "body"),
+        (&page_path, "body"),
+    ] {
+        let file = upload(&app, &t.member, "BCK").await;
+        let save = async |user: &TestUser, text: String| {
+            let mut change = json!({ field: text });
+            if path == &page_path {
+                let now = done(&app, user, Method::GET, path, Value::Null).await;
+                change["version"] = now.json["version"].clone();
+            }
+            done(&app, user, Method::PATCH, path, change).await;
+        };
+        save(&t.member, link(file)).await;
+        assert!(reads(&app, &t.viewer, file).await, "{path}");
+        save(&t.admin, "-".to_owned()).await;
+        if path == &page_path {
+            // Its versions keep a file in use. Without them, as after pruning:
+            sqlx::query("DELETE FROM page_versions")
+                .execute(app.db())
+                .await
+                .unwrap();
+        }
+        save(&t.admin, link(file)).await;
+        assert!(!reads(&app, &t.viewer, file).await, "{path}");
+        save(&t.member, format!("{}.", link(file))).await;
+        assert!(reads(&app, &t.viewer, file).await, "{path}");
+    }
 }
 
 /// What an old version shows is there when it is restored, by anyone.
@@ -648,6 +698,8 @@ async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
     let private = upload(&app, &t.admin, "NEW").await;
     let text = format!("{} {}", link(shown), link(private));
     let there = page(&app, &t.admin, "NEW", &Value::Null, &link(shown)).await;
+    let notes = "attachment_mentions";
+    assert_eq!(count(app.db(), notes).await, 0, "references are not noted");
     let p = page(&app, &t.member, "OLD", &Value::Null, &text).await;
     let p = edit(&app, &t.member, &p, &format!("{text}.")).await;
     let refs = "attachment_refs";
@@ -666,7 +718,6 @@ async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
     assert_eq!(count(app.db(), "attachments").await, 1);
     assert!(reads(&app, &t.admin, shown).await);
     // The notes go with the page, and with the names in it.
-    let notes = "attachment_mentions";
     assert_eq!(count(app.db(), notes).await, 3);
     let last = edit(&app, &t.admin, &moved.json, "").await;
     assert_eq!(count(app.db(), notes).await, 2);
@@ -834,6 +885,9 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
     let res = move_to(&app, &t.admin, &over, "NEW").await;
     res.assert_status(409);
     assert_eq!(res.json["type"], "move_too_large");
+    // As the answer says: without anything that stays, nothing is copied.
+    let said = res.json["detail"].as_str().unwrap();
+    assert!(said.contains("under one page"), "{said}");
     let start = Instant::now();
     move_to(&app, &t.admin, &top, "NEW")
         .await

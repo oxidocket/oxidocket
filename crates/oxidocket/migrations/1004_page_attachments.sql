@@ -19,9 +19,10 @@ CREATE TABLE attachment_mentions (
 );
 CREATE FUNCTION attachment_mentions_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
+    owner text := TG_TABLE_NAME;
     ids uuid[] := ARRAY(SELECT id FROM deleted);
 BEGIN
-    DELETE FROM attachment_mentions WHERE owner_table = TG_TABLE_NAME::text AND owner_id = ANY(ids);
+    DELETE FROM attachment_mentions WHERE owner_table = owner AND owner_id = ANY(ids);
     RETURN NULL;
 END
 $$;

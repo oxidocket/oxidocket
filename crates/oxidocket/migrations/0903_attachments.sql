@@ -69,18 +69,21 @@ CREATE INDEX attachment_refs_owner_idx ON attachment_refs (owner_table, owner_id
 
 -- Whoever removes or adds references locks the files first. So once a deletion
 -- has a file, nobody else holds a reference to it, and it never waits for one.
+-- The name of the table is in a variable: `TG_TABLE_NAME` itself has another
+-- collation than the index, which PostgreSQL then cannot use.
 -- The ids are in an array, not joined to `deleted`: PostgreSQL knows nothing
 -- about the size of a transition table, and compares each of thousands of
 -- references with each of thousands of rows.
 CREATE FUNCTION attachment_refs_delete_owned() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
+    owner text := TG_TABLE_NAME;
     ids uuid[] := ARRAY(SELECT id FROM deleted);
 BEGIN
     PERFORM 1 FROM attachments
       WHERE id IN (SELECT attachment_id FROM attachment_refs
-                    WHERE owner_table = TG_TABLE_NAME::text AND owner_id = ANY(ids))
+                    WHERE owner_table = owner AND owner_id = ANY(ids))
       ORDER BY id FOR KEY SHARE;
-    DELETE FROM attachment_refs WHERE owner_table = TG_TABLE_NAME::text AND owner_id = ANY(ids);
+    DELETE FROM attachment_refs WHERE owner_table = owner AND owner_id = ANY(ids);
     RETURN NULL;
 END
 $$;
@@ -93,15 +96,20 @@ CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON comments
 -- files of all of them are locked before, at once and by id: someone who locks
 -- several files (a page that moves) must never meet the deletion halfway. The
 -- comments are locked first, so that none gets another reference meanwhile.
+-- Each lookup has its own index: with an OR over both, PostgreSQL reads the
+-- references of all texts there are.
 CREATE FUNCTION attachments_lock_of_issue() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    of_comments uuid[];
+    files uuid[];
 BEGIN
     PERFORM 1 FROM comments WHERE issue_id = OLD.id ORDER BY id FOR UPDATE;
-    PERFORM 1 FROM attachments
-      WHERE id IN (SELECT attachment_id FROM attachment_refs
-                    WHERE (owner_table = 'issues' AND owner_id = OLD.id)
-                       OR (owner_table = 'comments' AND owner_id IN (
-                              SELECT id FROM comments WHERE issue_id = OLD.id)))
-      ORDER BY id FOR KEY SHARE;
+    of_comments := ARRAY(SELECT id FROM comments WHERE issue_id = OLD.id);
+    files := ARRAY(
+        SELECT attachment_id FROM attachment_refs WHERE owner_table = 'issues' AND owner_id = OLD.id
+        UNION SELECT attachment_id FROM attachment_refs
+               WHERE owner_table = 'comments' AND owner_id = ANY(of_comments));
+    PERFORM 1 FROM attachments WHERE id = ANY(files) ORDER BY id FOR KEY SHARE;
     RETURN OLD;
 END
 $$;
