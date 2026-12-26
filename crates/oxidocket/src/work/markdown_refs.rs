@@ -45,10 +45,10 @@ impl Refs {
     /// Add the references in another text.
     pub fn add(&mut self, markdown: &str) {
         blocks(markdown, |block| match block {
-            Block::Code(_) => {}
+            Block::Code(_) | Block::Marks(_) => {}
             Block::Prose(prose) => self.add_prose(prose),
             Block::Fence(line) => match file_block(line.text) {
-                Some(id) => drop(self.attachments.insert(id)),
+                Some((id, _)) => drop(self.attachments.insert(id)),
                 None => self.add_prose(line),
             },
         });
@@ -110,9 +110,10 @@ fn uuid(text: &str) -> Option<Uuid> {
         .flatten()
 }
 
-/// The attachment of a valid `::file[label]{ref=<uuid> …}` line. Any mistake
-/// in it makes the line ordinary text.
-fn file_block(line: &str) -> Option<Uuid> {
+/// The attachment and the label (as written) of a valid
+/// `::file[label]{ref=<uuid> …}` line. Any mistake in it makes the line
+/// ordinary text.
+pub(crate) fn file_block(line: &str) -> Option<(Uuid, &str)> {
     let line = line.trim_end_matches(['\n', '\r', ' ', '\t']);
     let body = line.trim_start_matches(' ');
     if line.len() - body.len() > 3 {
@@ -152,7 +153,7 @@ fn file_block(line: &str) -> Option<Uuid> {
             return None;
         }
     }
-    id
+    Some((id?, &rest[..label]))
 }
 
 #[cfg(test)]

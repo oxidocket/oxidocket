@@ -314,7 +314,7 @@ fn fence_open(body: &str) -> Option<(char, usize)> {
 fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
     let mut out = String::with_capacity(text.len());
     blocks(text, |block| match block {
-        Block::Code(raw) => out.push_str(raw),
+        Block::Code(raw) | Block::Marks(raw) => out.push_str(raw),
         Block::Prose(prose) | Block::Fence(prose) => inline(prose, |piece| match piece {
             Piece::Prose(text) | Piece::Label(text) => f(text, &mut out),
             Piece::Code(text) | Piece::Link(text) | Piece::Target(text) => out.push_str(text),
@@ -326,9 +326,11 @@ fn outside_code(text: &str, f: impl Fn(&str, &mut String)) -> String {
 /// A stretch of Markdown that inline syntax does not reach out of.
 #[derive(Clone, Copy)]
 pub(crate) enum Block<'a> {
-    /// A line of a code block (its fences included), or the marks around
-    /// prose: `> `, `- `, the `|` between table cells.
+    /// A line of a code block, without the marks before it.
     Code(&'a str),
+    /// What is no text: the marks around it (`> `, `- `, the `|` between table
+    /// cells), the fences of a code block, blank lines.
+    Marks(&'a str),
     /// A paragraph, a heading or a table cell.
     Prose(Prose<'a>),
     /// A line outside any container that starts with `::`, as our layout
@@ -341,7 +343,7 @@ pub(crate) enum Block<'a> {
 pub(crate) struct Prose<'a> {
     pub text: &'a str,
     /// It has so many delimiters that the UI shows them as they are.
-    dense: bool,
+    pub dense: bool,
 }
 
 /// A line of a paragraph: where it starts, where its text starts after the
@@ -413,17 +415,19 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
                 && body.trim_matches(fc.mark).trim().is_empty()
             {
                 fence = None;
+                each(Block::Marks(line));
+            } else {
+                code_line(line, &c, &mut each);
             }
-            each(Block::Code(line));
         } else if c.blank() {
             finish(&mut paragraph);
-            each(Block::Code(line));
+            each(Block::Marks(line));
         } else if rel >= 4 && paragraph.is_empty() && !lazy {
-            each(if unsure {
-                Block::Prose(here())
+            if unsure {
+                each(Block::Prose(here()));
             } else {
-                Block::Code(line)
-            });
+                code_line(line, &c, &mut each);
+            }
         } else if let Some((mark, len)) = fence_open(body).filter(|_| rel <= 3) {
             finish(&mut paragraph);
             fence = Some(Fence {
@@ -432,7 +436,7 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
                 depth: stack.len(),
             });
             unsure = false;
-            each(Block::Code(line));
+            each(Block::Marks(line));
         } else if rel <= 3 && stack.is_empty() && body.starts_with("::") {
             finish(&mut paragraph);
             unsure = true;
@@ -458,6 +462,13 @@ pub(crate) fn blocks<'a>(text: &'a str, mut each: impl FnMut(Block<'a>)) {
     }
     let dense = dense.last().copied().unwrap_or_default();
     paragraph_blocks(text, &paragraph, dense, &mut each);
+}
+
+/// A line of code, read up to `c`: the marks before it, and the code.
+fn code_line<'a>(line: &'a str, c: &Cursor<'a>, each: &mut impl FnMut(Block<'a>)) {
+    let (marks, code) = line.split_at(line.trim_end_matches(['\n', '\r']).len() - c.rest.len());
+    each(Block::Marks(marks));
+    each(Block::Code(code));
 }
 
 /// Whether a line without the marks of a paragraph's containers starts
@@ -509,21 +520,21 @@ fn paragraph_blocks<'a>(
     let table = (1..lines.len()).find(|k| starts_table(row(&lines[k - 1]), row(&lines[*k])));
     let above = table.map_or(lines.len(), |k| k - 1);
     if above > 0 {
-        each(Block::Code(&text[first.start..first.body]));
+        each(Block::Marks(&text[first.start..first.body]));
         let text = &text[first.body..lines[above - 1].end];
         each(Block::Prose(Prose { text, dense }));
     }
     for line in &lines[above..] {
-        each(Block::Code(&text[line.start..line.body]));
+        each(Block::Marks(&text[line.start..line.body]));
         let row = row(line);
         let lead = usize::from(row.starts_with('|'));
-        each(Block::Code(&row[..lead]));
+        each(Block::Marks(&row[..lead]));
         let mut at = lead;
         for text in cells(row) {
             each(Block::Prose(Prose { text, dense }));
             at += text.len();
             let bar = usize::from(row[at..].starts_with('|'));
-            each(Block::Code(&row[at..at + bar]));
+            each(Block::Marks(&row[at..at + bar]));
             at += bar;
         }
     }
@@ -556,7 +567,7 @@ fn starts_table(head: &str, rule: &str) -> bool {
 }
 
 /// `|---|:-:|`
-fn is_delimiter_row(row: &str) -> bool {
+pub(crate) fn is_delimiter_row(row: &str) -> bool {
     cells(row).all(|cell| {
         let cell = cell.trim();
         let cell = cell.strip_prefix(':').unwrap_or(cell);

@@ -32,6 +32,7 @@ use super::{
     oql::compile::{Param, Sql, text_match},
     prefix_pattern,
     quick::MIN_TEXT_LEN,
+    seen::seen,
     words,
 };
 use crate::{
@@ -303,14 +304,15 @@ async fn hits(
         .collect())
 }
 
-/// Keep the words of a page whose title and body (as stored) were just saved.
+/// Keep the words of a page whose title and body (as stored) were just saved:
+/// of the body, those that a reader sees ([`seen`]).
 pub async fn keep_words(
     conn: &mut PgConnection,
     page: Uuid,
     title: &str,
     body: &str,
 ) -> sqlx::Result<()> {
-    let mut parts = words::of(&[title, body]).into_iter();
+    let mut parts = words::of(&[title, &seen(body)]).into_iter();
     sqlx::query(
         "INSERT INTO page_words (page_id, words) VALUES ($1, array_to_tsvector($2))
          ON CONFLICT (page_id) DO UPDATE SET words = EXCLUDED.words, more = '{}'",
@@ -365,10 +367,11 @@ async fn snippets(
     Ok(cut.into_iter().collect())
 }
 
-/// Part of a stored `body` around the first of the `words` that is in it, on
-/// one line. Never part of a reference to a personal value: it would not be
+/// Part of what a reader sees of a stored `body`, around the first of the
+/// `words` that is in it, on one line. Never part of a reference to a personal value: it would not be
 /// recognized as one.
 fn excerpt(body: &str, words: &words::Query) -> Option<String> {
+    let body = &seen(body);
     let at = words.find(body)?;
     let start = body[..at]
         .char_indices()
@@ -412,7 +415,7 @@ mod tests {
     fn an_excerpt_is_around_the_match_on_one_line() {
         assert_eq!(
             cut("# One\n\ntwo  Three", "three").as_deref(),
-            Some("# One two Three")
+            Some("One two Three")
         );
         assert_eq!(cut("nothing", "three"), None);
         assert_eq!(cut("ÄÖÜ straße", "aö").as_deref(), Some("ÄÖÜ straße"));
@@ -420,6 +423,24 @@ mod tests {
         let text = cut(&long, "needle").unwrap();
         assert!(text.starts_with('…') && text.ends_with('…') && text.contains("needle"));
         assert!(text.chars().count() <= SNIPPET_LEN + 2, "{text}");
+    }
+
+    /// The excerpt is cut from the very text whose words are kept.
+    #[test]
+    fn an_excerpt_shows_what_a_reader_sees() {
+        let id = Uuid::now_v7();
+        let body = format!(
+            "Intro **needle**\n\n::file[salary-review.pdf]{{ref={id}}}\n\n\
+             :::figure{{align=right width=50}}\n![sketch](/api/v1/attachments/{id}/content)\n\
+             The caption\n:::\n\nSee [the report](https://example.com/turbine)."
+        );
+        let all = "Intro needle salary-review.pdf sketch The caption See the report.";
+        for word in ["needle", "salary", "sketch", "caption", "report"] {
+            assert_eq!(cut(&body, word).as_deref(), Some(all), "{word}");
+        }
+        for word in ["figure", "align", "file", "turbine", "attachments"] {
+            assert_eq!(cut(&body, word), None, "{word}");
+        }
     }
 
     #[test]
