@@ -18,7 +18,7 @@ use oxidocket::pages::{MAX_DEPTH, MAX_PAGES, MAX_TEXT, MAX_VERSIONS, trash};
 use portability_support::run_jobs;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use work_support::{add_member, assert_invalid, create_project, listen, open, team};
+use work_support::{add_member, assert_invalid, caught_up, create_project, listen, open, team};
 
 /// Written in the title, slug and body of pages that must stay hidden.
 const SENTINEL: &str = "zqxsentinel";
@@ -894,8 +894,11 @@ async fn only_old_versions_beyond_the_newest_go(pool: PgPool) {
 
     // However old, the newest 1,000 stay.
     age(last + 2, 400).await;
+    // A save looks at the 100 oldest only, so the next one does the rest.
     assert_eq!(save(last + 2).await, few);
-    let newest = (last + 4 - MAX_VERSIONS, last + 3, i64::from(MAX_VERSIONS));
+    assert_eq!(kept().await.0, 201);
+    save(last + 3).await;
+    let newest = (last + 5 - MAX_VERSIONS, last + 4, i64::from(MAX_VERSIONS));
     assert_eq!(kept().await, newest);
 }
 
@@ -1446,6 +1449,7 @@ async fn events_say_what_changed_but_no_titles(pool: PgPool) {
     assert_eq!(project.next().await.0, "ready");
     let p = page(&app, &t.member, "SEC", SENTINEL, None).await;
     let topic = format!("page:{}", id(&p));
+    caught_up(&app).await;
     let (_, mut own, _) = open(&app, Some(&t.member), &topic).await;
     assert_eq!(own.next().await.0, "ready");
     patch(
@@ -1502,6 +1506,7 @@ async fn following_a_page_ends_with_access_to_it(pool: PgPool) {
     create_project(&app, &t.admin, "OWN").await;
     listen(&app).await;
     let follow = async |by: &TestUser, p: &Value| {
+        caught_up(&app).await;
         let (status, mut stream, _) = open(&app, Some(by), &format!("page:{}", id(p))).await;
         if status == 200 {
             assert_eq!(stream.next().await.0, "ready");
@@ -1762,9 +1767,9 @@ async fn respacing_a_long_list_takes_few_statements(pool: PgPool) {
 /// The list that trashed pages move up to is full at its end.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn pages_left_behind_find_room_in_a_full_list(pool: PgPool) {
-    let app = TestApp::new(pool.clone());
+    let app = TestApp::new(own_pool(pool.clone()).await);
     let t = team(&app, "SEC").await;
-    let first = page(&app, &t.member, "SEC", "first", None).await;
+    page(&app, &t.member, "SEC", "first", None).await;
     let top = page(&app, &t.member, "SEC", "top", None).await;
     for n in 0..3 {
         let child = page(&app, &t.member, "SEC", &format!("c{n}"), Some(&top)).await;
@@ -1777,10 +1782,25 @@ async fn pages_left_behind_find_room_in_a_full_list(pool: PgPool) {
         .await
         .unwrap();
     delete(&app, &t.member, &top).await.assert_status(204);
+    listen(&app).await;
+    let (_, mut stream, _) = open(&app, Some(&t.viewer), &format!("project:{}", t.id())).await;
+    assert_eq!(stream.next().await.0, "ready");
     delete_forever(&app, &t.admin, &top)
         .await
         .assert_status(204);
     assert_sound(&pool).await;
+    // Open trees hear of the new ranks of the live pages.
+    let (kind, event) = stream.next().await;
+    assert_eq!(kind, "page.reranked");
+    let ranks: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(jsonb_build_object('id', id, 'rank', rank) ORDER BY rank)
+           FROM pages WHERE deleted_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ranks.as_array().unwrap().len(), 2);
+    assert_eq!(event["data"]["ranks"], ranks);
     for title in ["c0", "c1", "c2"] {
         let found: Value = sqlx::query_scalar("SELECT to_jsonb(p) FROM pages p WHERE slug = $1")
             .bind(title)
@@ -1791,7 +1811,34 @@ async fn pages_left_behind_find_room_in_a_full_list(pool: PgPool) {
     }
     let order = titles(&app, &t.member, "SEC").await;
     assert_eq!(order, ["first", "last", "c0", "c1", "c2"]);
-    drop(first);
+}
+
+/// They stay in their part of the tree: below the old parent of the page that
+/// went away.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn pages_left_behind_go_below_the_old_parent(pool: PgPool) {
+    let app = TestApp::new(pool.clone());
+    let t = team(&app, "SEC").await;
+    create_project(&app, &t.admin, "OWN").await;
+    let a = page(&app, &t.member, "SEC", "a", None).await;
+    for (title, moves) in [("purged", false), ("moved", true)] {
+        let top = page(&app, &t.member, "SEC", "top", Some(&a)).await;
+        let child = page(&app, &t.member, "SEC", title, Some(&top)).await;
+        delete(&app, &t.member, &child).await.assert_status(204);
+        if moves {
+            let to = json!({ "project": "OWN", "parent_id": null });
+            move_to(&app, &t.admin, &top, to).await.assert_status(200);
+        } else {
+            delete(&app, &t.member, &top).await.assert_status(204);
+            delete_forever(&app, &t.admin, &top)
+                .await
+                .assert_status(204);
+        }
+        restore(&app, &t.member, &child).await.assert_status(200);
+    }
+    let order = titles(&app, &t.member, "SEC").await;
+    assert_eq!(order, ["a", "a/purged", "a/moved"]);
+    assert_sound(&pool).await;
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -1830,6 +1877,8 @@ async fn the_texts_of_a_project_have_a_limit(pool: PgPool) {
     for res in [new().await, edit, moved] {
         res.assert_status(409);
         assert_eq!(res.json["type"], "page_text_quota_exceeded");
+        // How to recover without losing anything.
+        assert!(res.text().contains("move pages to another project"));
     }
     assert_eq!(
         titles(&app, &t.viewer, "SEC").await,
@@ -1982,6 +2031,7 @@ async fn a_stream_follows_a_page_to_its_new_project(pool: PgPool) {
         let top = page(&app, &t.member, "SEC", "top", None).await;
         let below = page(&app, &t.member, "SEC", "below", Some(&top)).await;
         let topic = format!("page:{}", id(&below));
+        caught_up(&app).await;
         let (_, mut stream, _) = open(&app, Some(&t.viewer), &topic).await;
         assert_eq!(stream.next().await.0, "ready");
         let to = |key: &str| {

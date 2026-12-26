@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    MAX_BODY, MAX_TITLE, MAX_VERSIONS, VERSION_DAYS, Writer,
+    MAX_BODY, MAX_TITLE, MAX_VERSIONS, PRUNE_LIMIT, VERSION_DAYS, Writer,
     paths::{self, Base},
     tree,
 };
@@ -304,12 +304,14 @@ pub(super) async fn save_text(
     .execute(&mut *w.conn)
     .await?;
     sqlx::query(
-        "DELETE FROM page_versions WHERE page_id = $1 AND version <= $2
-            AND created_at < now() - make_interval(days => $3)",
+        "DELETE FROM page_versions WHERE created_at < now() - make_interval(days => $3) AND id IN (
+             SELECT id FROM page_versions WHERE page_id = $1 AND version <= $2
+              ORDER BY version LIMIT $4)",
     )
     .bind(page_id)
     .bind(version - MAX_VERSIONS)
     .bind(VERSION_DAYS)
+    .bind(PRUNE_LIMIT)
     .execute(&mut *w.conn)
     .await?;
     let author = w.actor.context("a person saves a page")?;

@@ -51,6 +51,9 @@ pub const MAX_PAGES: i64 = 10_000;
 pub const MAX_VERSIONS: i32 = 1_000;
 /// Days every version is kept.
 pub const VERSION_DAYS: i32 = 30;
+/// The most versions a save looks at to delete them, oldest first: others wait
+/// for its lock. Each save adds one, so what is due is soon gone.
+const PRUNE_LIMIT: i64 = 100;
 
 /// Bytes that the page texts of a project may take, versions and trash
 /// included.

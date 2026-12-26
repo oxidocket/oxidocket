@@ -306,7 +306,8 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
     let refs = "attachment_refs";
     let mut counts = Vec::new();
     for n in [2, 3000] {
-        // A save prunes what is beyond the newest 1,000 versions.
+        // A save looks at the oldest 100 beyond the newest 1,000 versions: the
+        // first one, which is too young to go, and 99 of these.
         let mut p = page(&app, &t.member, "BLK", &Value::Null, "").await;
         old_versions(&app, id(&p), n, &files).await;
         old_versions(&app, id(&p), 999, &[]).await;
@@ -314,6 +315,15 @@ async fn thousands_of_references_go_in_a_few_statements(pool: PgPool) {
         p["version"] = json!(p["version"].as_i64().unwrap() + i64::from(n) + 999);
         let start = Instant::now();
         let (prune, _) = statements(&pool, edit(&app, &t.member, &p, "x")).await;
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
+        assert_eq!(count(app.db(), refs).await, i64::from(n - n.min(99)) * 5);
+        // The same trigger, for all the others at once.
+        let start = Instant::now();
+        sqlx::query("DELETE FROM page_versions WHERE page_id = $1")
+            .bind(id(&p))
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
         assert_eq!(count(app.db(), refs).await, 0);
 

@@ -373,7 +373,7 @@ pub(super) async fn check_text(conn: &mut PgConnection, project_id: Uuid) -> Api
         return Err(ApiError::ConflictOf(
             "page_text_quota_exceeded",
             format!(
-                "the pages of a project and their versions can take at most {} GiB; permanently delete some first",
+                "the pages of a project and their versions can take at most {} GiB; to make room, a project admin can move pages to another project, or delete some permanently",
                 super::MAX_TEXT >> 30
             ),
         ));
