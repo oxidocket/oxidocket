@@ -528,6 +528,13 @@ describe.each(ENDS)('when %s', (_, happens, says, why) => {
     button('Close', panel()).click();
     await vi.waitFor(() => (flushSync(), expect(panel()).toBeNull()));
     expect(confirmState.request).toBeNull();
+    // Closed is closed: a later link finds what any link finds here.
+    if (path) {
+      navigate(`${at}?issue=${issue.key}`);
+      await new Promise((done) => setTimeout(done, 20));
+      flushSync();
+      expect(panel()).toBeNull();
+    }
     if (says.startsWith('Tickets') && !path) await vi.waitFor(() => (flushSync(), expect(nav.path).toBe(`/projects/${project.key}/pages`)));
   });
 });
@@ -715,4 +722,16 @@ it('letters typed into a comment that is deleted are not shortcuts', async () =>
   const e = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
   document.body.dispatchEvent(e);
   expect(e.defaultPrevented).toBe(true);
+});
+it('the last words of a description stay with its issue when another one is shown', async () => {
+  await bothSeen();
+  await vi.waitFor(() => (flushSync(), expect(button('Edit description')).toBeTruthy()));
+  button('Edit description').click();
+  await write('Description', ' my last words');
+  props.issueKey = second();
+  flushSync();
+  expect(loadBasedDraft(issue.key, 'description')).toMatchObject({ text: expect.stringContaining('my last words'), base: { text: 'Text' } });
+  await new Promise((done) => setTimeout(done, 250));
+  expect(loadBasedDraft(second(), 'description')).toBeNull();
+  expect(editor('Description')).toBeNull();
 });
