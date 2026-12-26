@@ -171,8 +171,7 @@ pub const MAX_PAGES: usize = 20;
 pub const MAX_COUNTED: i64 = 1000;
 /// How many entries "mark all read" changes at once,
 const PORTION: usize = 1000;
-/// and how long it may take. What is left then is what the reader cannot see,
-/// unless there is an enormous lot.
+/// and how long it may take. What is left then stays unread.
 const CLEARING: Duration = Duration::from_secs(3);
 /// How long reading an inbox, or counting for its badge, may take.
 const TIMEOUT: &str = "2s";
@@ -1214,22 +1213,21 @@ fn were_read(user_id: Uuid, ids: Option<&[Uuid]>) -> Event {
     )
 }
 
-/// Mark all of `user_id`'s notifications read, first those that they can see
-/// and then the others, a portion at a time. Those that arrive meanwhile stay
-/// unread. Returns how many changed of those that they can see.
+/// Mark all of `user_id`'s visible notifications read, a portion at a time.
+/// Those that arrive meanwhile stay unread, and so do hidden ones: nobody saw
+/// them, and they may come back. Returns how many changed.
 pub async fn mark_all_read(db: &PgPool, events: &Events, user_id: Uuid) -> ApiResult<u64> {
     let started = Instant::now();
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(db).await?;
-    let areas: Vec<(String, Uuid, bool)> = sqlx::query_as(concat!(
+    let areas: Vec<(String, Uuid)> = sqlx::query_as(concat!(
         seen!("AND read_at IS NULL"),
-        "SELECT a.area, a.project_id, s.area IS NOT NULL
-           FROM areas a LEFT JOIN seen s USING (area, project_id) ORDER BY 3 DESC"
+        "SELECT area, project_id FROM seen"
     ))
     .bind(user_id)
     .fetch_all(db)
     .await?;
     let mut marked = 0;
-    'all: for (area, project_id, open) in areas {
+    'all: for (area, project_id) in areas {
         let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
         loop {
             if started.elapsed() > CLEARING {
@@ -1237,15 +1235,15 @@ pub async fn mark_all_read(db: &PgPool, events: &Events, user_id: Uuid) -> ApiRe
                 break 'all;
             }
             // Not those that something is just being added to: that is news.
-            let portion: Vec<(DateTime<Utc>, Uuid, bool)> = sqlx::query_as(concat!(
+            let portion: Vec<(DateTime<Utc>, Uuid)> = sqlx::query_as(concat!(
                 "WITH portion AS (
-                     SELECT id FROM notifications
+                     SELECT id FROM notifications n
                       WHERE user_id = $1 AND read_at IS NULL AND area = $2 AND project_id = $3
-                        AND (updated_at, id) > ($4, $5) AND arrived_at <= $6
-                      ORDER BY updated_at, id LIMIT $7 FOR UPDATE SKIP LOCKED)
+                        AND (updated_at, id) > ($4, $5) AND arrived_at <= $6 AND ",
+                there!(),
+                "     ORDER BY updated_at, id LIMIT $7 FOR UPDATE SKIP LOCKED)
                  UPDATE notifications n SET read_at = now() FROM portion WHERE n.id = portion.id
-                 RETURNING n.updated_at, n.id, ",
-                there!()
+                 RETURNING n.updated_at, n.id"
             ))
             .bind(user_id)
             .bind(&area)
@@ -1256,8 +1254,8 @@ pub async fn mark_all_read(db: &PgPool, events: &Events, user_id: Uuid) -> ApiRe
             .bind(i64::try_from(PORTION).unwrap_or(i64::MAX))
             .fetch_all(db)
             .await?;
-            marked += portion.iter().filter(|p| open && p.2).count() as u64;
-            after = match portion.iter().map(|p| (p.0, p.1)).max() {
+            marked += portion.len() as u64;
+            after = match portion.iter().max().copied() {
                 Some(last) if portion.len() == PORTION => last,
                 _ => break,
             };
