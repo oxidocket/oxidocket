@@ -4,12 +4,13 @@
 //!
 //! **What is found.** A word of a query finds words that *begin* with it, not
 //! ones that hold it: `turb` finds "turbine", `bine` does not. Case does not
-//! matter, nor do the accents of Latin letters (`cafe` and "Café"). A word is a
+//! matter, nor do accents (`cafe` and "Café"), nor whether a letter is written
+//! with separate ones: every character is taken apart first. A word is a
 //! run of letters and digits, so `OXI-42`, `src/search/pages.rs`, `10.0.0.1`
 //! and `page_text_usage` are several, which must follow one another in the
 //! text as they do in the query (each two of them: `a.b.c` also finds a page
-//! with `a.b` and `b.c`); the last one may go on. In `pageScope` the
-//! second part is a word too. Only the first [`MAX_WORD`] characters of a word
+//! with `a.b` and `b.c`); the last one may go on. In `pageScopeSql`,
+//! words also begin at `Scope` and at `Sql`. Only the first [`MAX_WORD`] characters of a word
 //! count.
 //!
 //! **Text without spaces** (Chinese, Japanese, Thai, Lao, Khmer, Burmese,
@@ -27,6 +28,8 @@
 //! vectors as they need.
 
 use std::collections::HashSet;
+
+use unicode_normalization::char::decompose_canonical;
 
 /// Characters of a word that count.
 const MAX_WORD: usize = 64;
@@ -70,47 +73,53 @@ fn is_accent(c: char) -> bool {
     matches!(c, '\u{0300}'..='\u{036F}')
 }
 
-/// Lower-case Latin letters with an accent, by what they are without it.
-const ACCENTED: &[(char, &str)] = &[
-    ('a', "àáâãäåāăą"),
-    ('c', "çćĉċč"),
-    ('d', "ďđ"),
-    ('e', "èéêëēĕėęě"),
-    ('g', "ĝğġģ"),
-    ('h', "ĥħ"),
-    ('i', "ìíîïĩīĭįı"),
-    ('j', "ĵ"),
-    ('k', "ķ"),
-    ('l', "ĺļľŀł"),
-    ('n', "ñńņňŉ"),
-    ('o', "òóôõöøōŏő"),
-    ('r', "ŕŗř"),
-    ('s', "śŝşšș"),
-    ('t', "ţťŧț"),
-    ('u', "ùúûüũūŭůűų"),
-    ('w', "ŵ"),
-    ('y', "ýÿŷ"),
-    ('z', "źżž"),
-];
-
-fn fold(c: char, out: &mut String) {
-    for c in c.to_lowercase().filter(|c| !is_accent(*c)) {
-        let plain = if c.is_ascii() {
-            None
-        } else {
-            ACCENTED.iter().find(|(_, with)| with.contains(c))
-        };
-        out.push(plain.map_or(c, |(plain, _)| *plain));
+/// The plain letter of one with a stroke or the like, which is not an accent
+/// that can be taken off.
+fn plain(c: char) -> char {
+    match c {
+        'đ' => 'd',
+        'ħ' => 'h',
+        'ı' => 'i',
+        'ŀ' | 'ł' => 'l',
+        'ŉ' => 'n',
+        'ø' => 'o',
+        'ŧ' => 't',
+        c => c,
     }
+}
+
+/// Add `c` as compared. Returns how many characters that is.
+fn fold(c: char, out: &mut String) -> usize {
+    let lower = c.to_lowercase().filter(|c| !is_accent(*c)).map(plain);
+    lower.inspect(|c| out.push(*c)).count()
+}
+
+/// The characters of `text`, taken apart (한 is ᄒ, ᅡ and ᆫ), with where each was.
+fn apart(text: &str) -> impl Iterator<Item = (usize, char)> {
+    text.char_indices().flat_map(|(at, c)| {
+        let mut parts = [None; 4]; // no character has more
+        let mut n = 0;
+        if c.is_ascii() {
+            parts[0] = Some((at, c));
+        } else {
+            decompose_canonical(c, |part| {
+                if let Some(slot) = parts.get_mut(n) {
+                    *slot = Some((at, part));
+                }
+                n += 1;
+            });
+        }
+        parts.into_iter().flatten()
+    })
 }
 
 fn runs(text: &str) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     // Separators since the last run; `None` if a space was among them.
     let mut gap = None;
-    // Characters in the current word, and the last of them.
+    // Characters in the current word, and the last letter of them.
     let (mut length, mut last) = (0, None::<char>);
-    for (at, c) in text.char_indices() {
+    for (at, c) in apart(text) {
         let dense = is_dense(c);
         let letter = c.is_alphanumeric() || (is_accent(c) && last.is_some());
         if !dense && !letter {
@@ -130,8 +139,7 @@ fn runs(text: &str) -> Vec<Run> {
                     if last.is_some_and(char::is_lowercase) && c.is_uppercase() {
                         parts.push(folded.len());
                     }
-                    fold(c, folded);
-                    length += 1;
+                    length += fold(c, folded);
                 }
             }
             _ => {
@@ -139,7 +147,7 @@ fn runs(text: &str) -> Vec<Run> {
                     Kind::Dense(vec![(at, c)])
                 } else {
                     let mut folded = String::new();
-                    fold(c, &mut folded);
+                    length = fold(c, &mut folded);
                     Kind::Word {
                         folded,
                         parts: Vec::new(),
@@ -147,11 +155,14 @@ fn runs(text: &str) -> Vec<Run> {
                 };
                 let joined = gap.is_some();
                 runs.push(Run { at, joined, kind });
-                length = 1;
             }
         }
         gap = Some(0);
-        last = (!dense).then_some(c);
+        last = if dense {
+            None
+        } else {
+            Some(last.filter(|_| is_accent(c)).unwrap_or(c))
+        };
     }
     runs
 }
@@ -182,9 +193,8 @@ fn each_word(text: &str, mut found: impl FnMut(usize, &str) -> bool) {
                 if !found(run.at, &folded) {
                     return;
                 }
-                for (n, from) in parts.iter().enumerate() {
-                    let to = parts.get(n + 1).copied().unwrap_or(folded.len());
-                    if !found(run.at, &folded[*from..to]) {
+                for from in parts {
+                    if !found(run.at, &folded[from..]) {
                         return;
                     }
                 }
@@ -315,9 +325,12 @@ impl Term {
     }
 }
 
-/// Whether `q` has a character that is worth searching for alone.
-pub fn has_dense(q: &str) -> bool {
-    q.chars().any(is_dense)
+/// Whether `q` is worth searching for though it is short: it has a character of
+/// a script without spaces, or two syllables of Korean, where many words have
+/// no more.
+pub fn short_word(q: &str) -> bool {
+    let syllables = q.chars().filter(|c| matches!(c, '가'..='힣')).count();
+    syllables > 1 || q.chars().any(is_dense)
 }
 
 #[cfg(test)]
@@ -352,6 +365,45 @@ mod tests {
         assert!(Query::new("*** --").is_empty());
     }
 
+    /// Text from a Mac often has its accents apart.
+    #[test]
+    fn letters_with_separate_marks_are_the_same() {
+        for (text, apart) in [
+            ("Việt", "Vie\u{323}\u{302}t"),
+            ("йод", "и\u{306}од"),
+            (
+                "한국어",
+                "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}\u{110b}\u{1165}",
+            ),
+            ("ガス", "カ\u{3099}ス"),
+            ("क़लम", "क\u{93c}लम"),
+            ("ÅngströmÉcole", "A\u{30a}ngstro\u{308}mE\u{301}cole"),
+        ] {
+            let words = |text: &str| of(&[text]).concat().into_iter().collect::<HashSet<_>>();
+            assert_eq!(words(text), words(apart));
+            assert!(found(text, apart) && found(apart, text), "{text}");
+        }
+        assert!(found("viet", "Việt") && found("ecole", "ÅngströmÉcole"));
+        assert!(found("lodz", "Łódź") && !found("한국", "한글"));
+        // The longest that a character can be.
+        let longest = (0..=0x10_FFFF).filter_map(char::from_u32).map(|c| {
+            let mut n = 0;
+            decompose_canonical(c, |_| n += 1);
+            n
+        });
+        assert_eq!(longest.max(), Some(4));
+    }
+
+    #[test]
+    fn short_words_worth_a_search() {
+        for q in ["한국", "国", "ไท"] {
+            assert!(short_word(q), "{q}");
+        }
+        for q in ["ab", "한", "йо", ""] {
+            assert!(!short_word(q), "{q}");
+        }
+    }
+
     #[test]
     fn names_keys_paths_and_addresses_with_dots() {
         let text = "See OXI-42 (src/search/pages.rs:17, std::fmt) at 10.0.0.12 or \
@@ -369,6 +421,7 @@ mod tests {
             "example.com/a_b",
             "text_usage",
             "pagescope",
+            "ScopeSql",
             "scope",
             "sql",
             "don't",
