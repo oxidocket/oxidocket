@@ -132,6 +132,7 @@ it.each([
   ['an empty item in a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p()), item(p('b')))))]],
   ['a list in an item that starts at 2', () => [node('bullet_list', item(p('a'), rich.view.state.schema.nodes.ordered_list.create({ order: 2 }, item(p('b')))))]],
   ['a table after a list in an item', () => [node('bullet_list', item(p('a'), node('bullet_list', item(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
+  ['a table after a list in a tight item', () => [node('bullet_list', tight(p('a'), node('bullet_list', tight(p('b'))), node('table', node('table_header_row', node('table_header', p('1'))), node('table_row', node('table_cell', p('2'))))))]],
   ['a heading after HTML in an item', () => [node('bullet_list', item(p(['<b>', 'raw_html']), node('heading', 'h')))]],
   ['nested bullets with nothing in them', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p())))))), p('x')]],
   ['nested bullets with nothing in the first', () => [node('bullet_list', item(p(), node('bullet_list', item(p(), node('bullet_list', item(p()))), item(p('b')))))]],
@@ -190,6 +191,18 @@ it('puts a rule in place of what is selected', () => {
   view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 3, 10)));
   rich.run('rule');
   expect(rich.getMarkdown()).toBe('- ***');
+});
+
+it.each([
+  ['a rule', '* a\n\n  ---'],
+  ['bullets of two kinds', '- - * a\n    * b'],
+  ['a second paragraph in a task', '- [ ] a\n\n  b'],
+])('keeps the list when the text before it is deleted: %s', (_, markdown) => {
+  caretAfter(markdown, 'a');
+  press(rich.view, 'Backspace');
+  const shown = accepted(rich.view.state.doc);
+  rich.setMarkdown(rich.getMarkdown());
+  expect(accepted(rich.view.state.doc)).toEqual(shown);
 });
 
 it('makes a task without a text an item', () => {
