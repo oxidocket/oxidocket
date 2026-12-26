@@ -14,6 +14,7 @@
   import { shouldIntercept } from '../lib/router.js';
   import { stripBidi } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
+  import { onAccessLost } from '../state/access.svelte.js';
   import { live } from '../state/live.svelte.js';
 
   /** `path`: of the list in the API; `project`: the id of the project whose changes to follow; `level`: of the heading.
@@ -25,6 +26,8 @@
   const MOST = 200;
   /** Texts are saved in bursts. */
   const LOOK_AGAIN_MS = 1500;
+  /** A list this old (ms) is asked for again when someone comes back to the tab. */
+  const FRESH = 30_000;
   /** What can add or remove a mention, or change how one is listed. */
   const TEXTS = ['description', 'summary', 'status'];
 
@@ -34,11 +37,13 @@
   let failed = $state(false);
   /** @type {HTMLElement} */ let list = $state();
   let ctrl = new AbortController();
+  let askedAt = 0;
 
   /** An issue's list has nothing but the cards of pages. */
   const read = (res) => (res.items ?? []).map((i) => (i.kind ? { ...i, id: (i.page ?? i.ticket).id } : { page: i, id: i.id }));
   async function load(limit) {
     ctrl.abort();
+    askedAt = Date.now();
     const mine = (ctrl = new AbortController());
     busy = false;
     const res = await api.get(`${path}?limit=${limit}`, { signal: mine.signal }).catch(() => null);
@@ -70,17 +75,22 @@
     list?.querySelectorAll('a')[from]?.focus();
   }
 
+  let timer;
+  function lookAgain() {
+    clearTimeout(timer);
+    timer = setTimeout(() => load(Math.min(MOST, Math.max(PAGE, rows.length))), LOOK_AGAIN_MS);
+  }
+  $effect(() => () => clearTimeout(timer));
+  // What was in a project you lost goes; the others are looked at again when you are back.
+  onAccessLost(lookAgain);
+  const onBack = () => document.visibilityState === 'visible' && Date.now() - askedAt > FRESH && lookAgain();
   // Mentions from the same project, which are most, show up by themselves.
   $effect(() => {
     if (!project) return;
-    let timer;
-    const stop = live.subscribe([`project:${project}`], ({ kind, data }) => {
-      const matters = kind === 'resync' || /^(page|comment)\./.test(kind) || kind === 'issue.created' || kind === 'issue.deleted' || (kind === 'issue.updated' && data?.fields?.some((f) => TEXTS.includes(f)));
-      if (!matters) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => load(Math.min(MOST, Math.max(PAGE, rows.length))), LOOK_AGAIN_MS);
+    return live.subscribe([`project:${project}`], ({ kind, data }) => {
+      const matters = kind === 'resync' || kind === 'revoked' || /^(page|comment)\./.test(kind) || kind === 'issue.created' || kind === 'issue.deleted' || (kind === 'issue.updated' && data?.fields?.some((f) => TEXTS.includes(f)));
+      if (matters) lookAgain();
     });
-    return () => (clearTimeout(timer), stop());
   });
 
   function openTicket(e, key) {
@@ -89,6 +99,8 @@
     openIssue(key);
   }
 </script>
+
+<svelte:document onvisibilitychange={onBack} />
 
 {#if rows.length}
   <section class:big aria-labelledby="mentioned-in">

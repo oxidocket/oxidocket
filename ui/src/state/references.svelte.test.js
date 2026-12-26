@@ -6,6 +6,9 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 
 const { api } = await import('../lib/api.js');
 const { forgetPerson } = await import('../lib/forget.js');
+const { flushSync } = await import('svelte');
+const { projects } = await import('./projects.svelte.js');
+const { session } = await import('./session.svelte.js');
 const { issueStore } = await import('./issues.svelte.js');
 const { issueRef, pageRef, refsHeard, refsKnown, showRefs } = await import('./references.svelte.js');
 
@@ -98,6 +101,41 @@ it('looks again after a while, and shows what it knew meanwhile', async () => {
   await pass();
   expect(issueRef('A-1').summary).toBe('Renamed');
 });
+it('looks again when you come back to the tab, at what is no longer fresh', async () => {
+  show(refs(['A-1']));
+  await pass();
+  document.dispatchEvent(new Event('visibilitychange'));
+  await pass();
+  expect(asked()).toHaveLength(1);
+  delete issues['A-1'];
+  await pass(31_000);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await pass();
+  expect(asked()).toHaveLength(2);
+  expect(issueRef('A-1')).toBeNull();
+});
+it('looks again when you lost a project, and not when you signed out', async () => {
+  session.user = { id: 'u' };
+  projects.items = [{ id: 'a' }, { id: 'b' }];
+  flushSync();
+  show(refs(['A-1']));
+  await pass();
+  projects.items = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  flushSync();
+  await pass();
+  expect(asked()).toHaveLength(1);
+  delete issues['A-1'];
+  projects.items = [{ id: 'b' }, { id: 'c' }];
+  flushSync();
+  await pass();
+  expect(asked()).toHaveLength(2);
+  expect(issueRef('A-1')).toBeNull();
+  session.user = null;
+  projects.items = [];
+  flushSync();
+  await pass();
+  expect(asked()).toHaveLength(2);
+});
 it('looks again at what an event is about, if a text on the screen refers to it', async () => {
   show(refs(['A-1', 'A-2'], ['k7m2qx9a']));
   const gone = showRefs(refs(['A-3']));
@@ -140,5 +178,5 @@ it('keeps nothing for the next person, and asks for what the last one still wait
   expect(issueRef('A-1')).toBeNull();
   show(refs(['A-9']));
   await pass();
-  expect(asked().at(-1)).toBe('/references?issues=A-9');
+  expect(asked()).toEqual(['/references?issues=A-1', '/references?issues=A-9', '/references?issues=A-9']);
 });

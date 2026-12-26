@@ -10,6 +10,8 @@ vi.mock('../lib/api.js', async (original) => ({ ...(await original()), api: { ge
 vi.mock('../state/live.svelte.js', () => ({ live: { subscribe: (_, fn) => ((handler = fn), () => (handler = null)) }, liveState: { status: 'live' } }));
 
 const { api } = await import('../lib/api.js');
+const { projects } = await import('../state/projects.svelte.js');
+const { session } = await import('../state/session.svelte.js');
 const { default: MentionedIn } = await import('./MentionedIn.svelte');
 
 const page = (id, title = `Page ${id}`) => ({ id, short_id: `${id}`, title, path: `/projects/OPS/pages/${id}`, project: { id: 'p', key: 'OPS', name: 'Operations' }, space: null, ancestors: [] });
@@ -55,6 +57,63 @@ it('is not there when nothing mentions it, or nobody can say', async () => {
   expect(document.body.textContent.trim()).toBe('');
 });
 
+it('drops what you cannot see any more', async () => {
+  session.user = { id: 'u' };
+  projects.items = [{ id: 'p' }, { id: 'q' }];
+  await start({ items: [page('g1', 'Layoffs')], next_cursor: null });
+  api.get.mockResolvedValue({ items: [], next_cursor: null });
+  projects.items = [{ id: 'p' }];
+  await settle(1600);
+  expect(document.body.textContent).not.toContain('Layoffs');
+  session.user = null;
+  projects.items = [];
+});
+it('looks again when you come back to the tab after a while', async () => {
+  await start({ items: [page('g1')], next_cursor: null });
+  const back = () => document.dispatchEvent(new Event('visibilitychange'));
+  back();
+  await settle(1600);
+  expect(api.get).toHaveBeenCalledTimes(1);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000);
+  back();
+  await settle(1600);
+  expect(api.get).toHaveBeenCalledTimes(2);
+  vi.mocked(Date.now).mockRestore();
+});
+it('an answer about another page never shows', async () => {
+  const slow = Promise.withResolvers();
+  api.get.mockReturnValueOnce(slow.promise);
+  const props = $state({ path: '/pages/x/backlinks', project: 'p' });
+  component = mount(MentionedIn, { target: document.body, props });
+  await settle();
+  api.get.mockResolvedValue({ items: [page('g2')], next_cursor: null });
+  props.path = '/pages/y/backlinks';
+  await settle();
+  slow.resolve({ items: [page('g1')], next_cursor: null });
+  await settle();
+  expect(rows().map(([, text]) => text)).toEqual(['Page g2 Operations']);
+});
+it('nor do more of the one before', async () => {
+  const props = $state({ path: '/pages/x/backlinks', project: 'p' });
+  api.get.mockResolvedValueOnce({ items: [page('g1')], next_cursor: 'c1' });
+  component = mount(MentionedIn, { target: document.body, props });
+  await settle();
+  const slow = Promise.withResolvers();
+  api.get.mockReturnValueOnce(slow.promise);
+  document.querySelector('button').click();
+  api.get.mockResolvedValue({ items: [page('g3')], next_cursor: null });
+  props.path = '/pages/y/backlinks';
+  await settle();
+  slow.resolve({ items: [page('g2')], next_cursor: null });
+  await settle();
+  expect(rows().map(([, text]) => text)).toEqual(['Page g3 Operations']);
+});
+it.each(['issue.created', 'issue.deleted', 'page.trashed', 'comment.created', 'resync', 'revoked'])('looks again after %s', async (kind) => {
+  await start({ items: [], next_cursor: null });
+  handler({ kind, data: {} });
+  await settle(1600);
+  expect(api.get).toHaveBeenCalledTimes(2);
+});
 it('shows more on request and moves the focus to the first of them', async () => {
   await start({ items: [page('g1')], next_cursor: 'c1' });
   api.get.mockResolvedValue({ items: [page('g1'), page('g2')], next_cursor: null });

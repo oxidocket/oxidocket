@@ -7,6 +7,7 @@
 import { untrack } from 'svelte';
 import { api } from '../lib/api.js';
 import { onForget } from '../lib/forget.js';
+import { onAccessLost } from './access.svelte.js';
 import { issueStore } from './issues.svelte.js';
 
 /** @typedef {{ issues: Set<string>, pages: Set<string> }} Refs issue keys and short ids of pages */
@@ -126,6 +127,8 @@ issueStore.subscribe((_, issue) => {
   known.set(name, { value: { ...was, summary: issue.summary, status: issue.status }, at: Date.now() });
   moveOn();
 });
+
+$effect.root(() => onAccessLost(() => again()));
 
 // What happened in other projects while nobody looked at this tab.
 globalThis.document?.addEventListener('visibilitychange', () => {
