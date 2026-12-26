@@ -14,7 +14,7 @@ mod work_support;
 
 use std::time::Duration;
 
-use attachment_support::{count, done, id, link, page, send, upload_bytes};
+use attachment_support::{comment, count, done, edit, id, link, page, send, upload_bytes};
 use axum::http::Method;
 use common::{TestApp, TestResponse, TestUser, own_pool};
 use converter_support::{Answer, Fake, docx, ole, open_document, pdf, word, xlsx, zip};
@@ -25,11 +25,13 @@ use oxidocket::{
     converter,
     coord::jobs,
 };
-use portability_support::run_jobs;
+use portability_support::{
+    apply_import, drop_instance, export, fresh_instance, run_jobs, unpack, upload,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use work_support::{Team, add_member, listen, open, team};
+use work_support::{Team, add_member, issue, listen, open, team};
 
 fn path(file: Uuid) -> String {
     format!("/attachments/{file}/preview")
@@ -277,6 +279,106 @@ async fn whoever_can_read_the_file_can_read_the_preview(pool: PgPool) {
     let reader = app.user_with_scopes("acc_reader", &["read"]).await;
     add_member(&app, "ACC", &t.admin, &reader, "member").await;
     assert_eq!(everything(&reader).await, [200, 403, 200, 200]);
+}
+
+/// What `by` gets for the state, the request, the PDF and the events.
+async fn seen(app: &TestApp, by: &TestUser, file: Uuid) -> [u16; 4] {
+    let looked = send(app, by, Method::GET, &path(file), Value::Null).await;
+    let asked = send(app, by, Method::POST, &path(file), Value::Null).await;
+    let read = content(app, by, file).await;
+    let (follows, _, _) = open(app, Some(by), &format!("attachment:{file}")).await;
+    let [looked, asked, read] = [looked, asked, read].map(|res| res.status.as_u16());
+    [looked, asked, read, follows]
+}
+
+/// The same rule as for the file in personal spaces, old versions and areas.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn previews_in_spaces_and_old_versions_are_read_like_their_files(pool: PgPool) {
+    let fake = Fake::start().await;
+    let app = fake.app(own_pool(pool).await);
+    let mut people = Vec::new();
+    for name in ["ada", "vic", "out"] {
+        people.push(app.user(name).await);
+    }
+    let [ada, vic, out] = people.try_into().ok().unwrap();
+    let root = app.admin("boss").await;
+    listen(&app).await;
+    let space = done(&app, &ada, Method::POST, "/me/space", json!({}))
+        .await
+        .json;
+    let space = id(&space).to_string();
+    add_member(&app, &space, &ada, &vic, "viewer").await;
+    let file = upload_bytes(&app, &ada, &space, docx("")).await;
+    let p = page(&app, &ada, &space, &Value::Null, &link(file)).await;
+    assert_eq!(converted(&app, &ada, file).await["state"], "ready");
+    // Only an old version refers to it now.
+    edit(&app, &ada, &p, "nothing").await;
+    for by in [&ada, &vic] {
+        assert_eq!(seen(&app, by, file).await, [200; 4]);
+    }
+    for by in [&out, &root] {
+        assert_eq!(seen(&app, by, file).await, [404; 4]);
+    }
+
+    // An administrator's hour, and its end, about which nothing is said.
+    let access = format!("/admin/spaces/{space}/access");
+    let why = json!({ "reason": "ticket 7" });
+    done(&app, &root, Method::POST, &access, why).await;
+    assert_eq!(seen(&app, &root, file).await, [200; 4]);
+    sql(
+        &app,
+        "UPDATE space_access SET expires_at = now() + interval '2 seconds'",
+    )
+    .await;
+    let topic = format!("attachment:{file}");
+    let (_, mut stream, _) = open(&app, Some(&root), &topic).await;
+    assert_eq!(stream.next().await.0, "ready");
+    assert_eq!(stream.next().await.0, "revoked");
+    assert_eq!(seen(&app, &root, file).await, [404; 4]);
+
+    // Switched off: the owner still reads.
+    let (_, mut stream, _) = open(&app, Some(&vic), &topic).await;
+    assert_eq!(stream.next().await.0, "ready");
+    set(&app, json!({ "personal_spaces_enabled": false })).await;
+    assert_eq!(stream.next().await.0, "revoked");
+    assert_eq!(seen(&app, &vic, file).await, [404; 4]);
+    assert_eq!(seen(&app, &ada, file).await, [200; 4]);
+}
+
+/// A stream about a file ends when the last text that somebody could read it
+/// through no longer refers to it, not a minute later.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn events_about_a_preview_end_with_the_last_reference(pool: PgPool) {
+    let app = TestApp::new(own_pool(pool).await);
+    let t = team(&app, "END").await;
+    listen(&app).await;
+    let about = issue(&app, &t.member, "END", "x").await;
+    let on_issue = format!("/issues/{}", about["key"].as_str().unwrap());
+    for what in ["comment deleted", "comment edited", "description edited"] {
+        let file = upload_bytes(&app, &t.member, "END", docx(what)).await;
+        let (method, path, body) = if what == "description edited" {
+            let text = json!({ "description": link(file) });
+            done(&app, &t.member, Method::PATCH, &on_issue, text).await;
+            (
+                Method::PATCH,
+                on_issue.clone(),
+                json!({ "description": "" }),
+            )
+        } else {
+            let said = comment(&app, &t.member, &about, &link(file)).await;
+            let path = format!("{on_issue}/comments/{said}");
+            if what == "comment edited" {
+                (Method::PATCH, path, json!({ "body": "x" }))
+            } else {
+                (Method::DELETE, path, Value::Null)
+            }
+        };
+        work_support::caught_up(&app).await;
+        let (_, mut stream, _) = open(&app, Some(&t.viewer), &format!("attachment:{file}")).await;
+        assert_eq!(stream.next().await.0, "ready", "{what}");
+        done(&app, &t.member, method, &path, body).await;
+        assert_eq!(stream.next().await.0, "revoked", "{what}");
+    }
 }
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
@@ -854,7 +956,87 @@ async fn a_pod_that_stops_gives_its_document_back(pool: PgPool) {
     assert_eq!(count(app.db(), sql).await, 1);
 }
 
+// ----------------------------------------------------------------- archives
+
+/// Previews stay out of archives. An import starts no conversion, however many
+/// files it brings: those that somebody looks at get theirs again.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_import_brings_files_without_previews_and_asks_for_none(pool: PgPool) {
+    let fake = Fake::start().await;
+    let app = fake.app(pool.clone());
+    let root = app.admin("root").await;
+    let t = team(&app, "ARC").await;
+    let mut links = String::new();
+    let mut files = Vec::new();
+    for n in 0..30 {
+        let file = upload_bytes(&app, &t.member, "ARC", docx(&n.to_string())).await;
+        links = format!("{links}{}\n", link(file));
+        files.push(file);
+    }
+    page(&app, &t.member, "ARC", &Value::Null, &links).await;
+    let without = export(&app, &root, "/api/v1/admin/export").await;
+    assert_eq!(converted(&app, &t.member, files[0]).await["state"], "ready");
+    let with = export(&app, &root, "/api/v1/admin/export").await;
+    let sizes = |archive: &[u8]| -> Vec<(String, usize)> {
+        let members = unpack(archive).into_iter().skip(1);
+        members.map(|(name, data)| (name, data.len())).collect()
+    };
+    assert_eq!(sizes(&with), sizes(&without));
+
+    let (b, name) = fresh_instance(&pool).await;
+    let there = fake.app(b.db().clone());
+    let root = there.admin("root").await;
+    let plan = upload(&there, &root, "/api/v1/admin/import", with).await;
+    plan.assert_status(201);
+    apply_import(&there, &root, plan.json["id"].as_str().unwrap(), json!({})).await;
+    previews::housekeeping(&there.state).await.unwrap();
+    run_jobs(&there).await;
+    assert_eq!(count(there.db(), "attachments").await, 30);
+    assert_eq!(count(there.db(), "attachment_previews").await, 0);
+    let asked = "jobs WHERE kind = 'attachments.convert'";
+    assert_eq!(count(there.db(), asked).await, 0);
+    assert_eq!(fake.received().len(), 1);
+    // The administrator of the instance reads every project.
+    assert_eq!(get(&there, &root, files[0]).await["state"], "available");
+    assert_eq!(converted(&there, &root, files[0]).await["state"], "ready");
+    assert_eq!(content(&there, &root, files[0]).await.bytes, pdf(1));
+    assert_eq!(fake.received().len(), 2);
+    drop(there);
+    drop_instance(&pool, b, &name).await;
+}
+
 // ------------------------------------------------------------------ cleanup
+
+/// Whoever has a preview waits for nothing that comes before it: not for the
+/// file, its content or the space counter. So a deletion can wait for it.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_conversion_waits_for_no_file(pool: PgPool) {
+    let fake = Fake::start().await;
+    let app = fake.app(own_pool(pool).await);
+    let t = team(&app, "LCK").await;
+    let file = upload_bytes(&app, &t.member, "LCK", docx("")).await;
+    ask(&app, &t.member, file).await;
+    let mut tx = app.db().begin().await.unwrap();
+    for table in [
+        "projects",
+        "attachments",
+        "attachment_contents",
+        "attachment_usage",
+    ] {
+        let lock = format!("SELECT 1 FROM {table} FOR UPDATE");
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), run_jobs(&app))
+        .await
+        .expect("it waits for a file");
+    previews::housekeeping(&app.state).await.unwrap();
+    previews::remove_unused(app.db()).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(get(&app, &t.member, file).await["state"], "ready");
+}
 
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn previews_that_nobody_opens_are_deleted(pool: PgPool) {

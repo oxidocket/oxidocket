@@ -170,6 +170,10 @@ const ACCESS_EVENTS: [&str; 7] = [
     "session.revoked",
 ];
 
+/// A text may no longer refer to a file, which ends the access of those who
+/// read the file through it. (Old versions of a page still refer to it.)
+const FILE_ACCESS_EVENTS: [&str; 3] = ["comment.deleted", "comment.updated", "issue.updated"];
+
 /// A page moved to another project, with other members. (Moves in a project
 /// are frequent and change nobody's access.)
 fn left_project(ev: &Event) -> bool {
@@ -272,8 +276,8 @@ impl Spaces {
 struct Subscription {
     events: Events,
     from: Subscriber,
-    /// `project:<id>` of every followed project and of every followed issue's
-    /// and page's project: their access changes (e.g. going private) re-check at once.
+    /// `project:<id>` of every followed project and of every followed issue's,
+    /// page's and attachment's project: their access changes (e.g. going private) re-check at once.
     /// Followed pages can move to another one: see [`Self::watch`].
     watched_projects: HashSet<String>,
     spaces: Spaces,
@@ -294,17 +298,21 @@ impl Subscription {
     /// Could `ev` change what this subscriber may see? (A membership change
     /// of this user anywhere, or an access-relevant change on a followed topic.)
     fn affects_access(&self, ev: &Event) -> bool {
-        if self.spaces.any && ev.kind == crate::admin::settings::UPDATED {
+        let kind = ev.kind.as_str();
+        if self.spaces.any && kind == crate::admin::settings::UPDATED {
             return true;
         }
-        (ACCESS_EVENTS.contains(&ev.kind.as_str()) || left_project(ev))
+        let follows_files = || self.parsed.iter().any(|(kind, _)| kind == "attachment");
+        (ACCESS_EVENTS.contains(&kind)
+            || left_project(ev)
+            || FILE_ACCESS_EVENTS.contains(&kind) && follows_files())
             && (self.watched_projects.contains(&ev.topic)
                 || self.topics.contains(&ev.topic)
                 || ev.topic == format!("user:{}", self.user.id)
                 || ev.data["user_id"].as_str() == Some(self.user.id.to_string().as_str()))
     }
 
-    /// Watch the projects that the followed issues and pages are in now. Look
+    /// Watch the projects that the followed issues, pages and files are in now. Look
     /// again after subscribing: a page may have moved on before.
     async fn watch(&mut self) -> ApiResult<()> {
         loop {

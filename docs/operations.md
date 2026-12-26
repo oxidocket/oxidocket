@@ -546,9 +546,9 @@ known gaps are in [ARCHITECTURE.md](ARCHITECTURE.md#personal-data-in-free-text-d
   `attachments_not_searched` says how many there are. To remove an address from
   them, ask the person which files it is in, or look through the issues that
   `find` lists, and delete those files: `DELETE /api/v1/attachments/<id>`, with
-  the id from the link in the text. That deletes the name and the content. A
-  page that was moved to another project may have a copy there, with a name of
-  its own, which keeps the content: delete it too. The audit entry
+  the id from the link in the text. That deletes the name, the content and its
+  [preview](#office-previews). A page that was moved to another project may have
+  a copy there, with a name of its own, which keeps the content: delete it too. The audit entry
   `page.move_in` in that project says in `files_copied` how many there were.
   Files that no text refers to go by themselves after 30 days; a project
   administrator can delete them sooner (see [Attachments](#attachments)). As
