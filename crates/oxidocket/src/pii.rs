@@ -54,6 +54,7 @@ pub const COLUMNS: &[(&str, &str, Class)] = &[
     ("attachments", "state", Class::NotPii),
     ("attachment_chunks", "data", Class::Sealed),
     ("attachment_refs", "owner_table", Class::NotPii),
+    ("attachment_mentions", "owner_table", Class::NotPii),
     ("audit_log", "action", Class::NotPii),
     ("audit_log", "target_type", Class::NotPii),
     ("audit_log", "target_id", Class::NotPii),

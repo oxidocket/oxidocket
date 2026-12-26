@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     coord::jobs::{self, Job},
+    pi,
     state::AppState,
 };
 
@@ -120,7 +121,9 @@ pub fn mentioned(text: &str) -> bool {
 /// The attachments `texts` refer to: every id after the path, and after
 /// `ref=` in a line with a file block. The raw text decides, not what Markdown
 /// makes of it: a reference that is missed loses the file, one too many (in
-/// code, or in a block that is not valid) only keeps it.
+/// code, or in a block that is not valid) only keeps it. The one exception is an
+/// id inside an email address (`<id>@example.com`): that is stored sealed, where
+/// a move could not replace it, and no link leads to a file that way.
 fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
     fn after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = Uuid> {
         text.split(marker).skip(1).filter_map(|rest| {
@@ -129,7 +132,9 @@ fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
         })
     }
     let mut ids = BTreeSet::new();
-    for text in texts {
+    for text in texts.iter().filter(|text| mentioned(text)) {
+        let text = pi::redact(text);
+        let text = text.as_str();
         ids.extend(after(text, PATH));
         for line in text.split(['\n', '\r']) {
             if let Some((_, block)) = line.split_once(FILE_BLOCK) {
@@ -140,40 +145,87 @@ fn referenced(texts: &[&str]) -> BTreeSet<Uuid> {
     ids
 }
 
-/// Record which attachments the `texts` of `owner` refer to now, replacing
-/// what was recorded. Call it in the transaction that writes the texts, after
-/// the owner's row is written or locked, with the texts as people wrote them.
+/// Lock the files of the project that `text` refers to, and all that `owners`
+/// refer to, by id. A transaction that writes or deletes the texts of several
+/// owners calls this for all of them before the first: see the lock order in
+/// docs/ARCHITECTURE.md.
+pub async fn lock_files(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    text: &str,
+    owners: &[Owner],
+) -> sqlx::Result<()> {
+    let wanted: Vec<Uuid> = referenced(&[text]).into_iter().collect();
+    lock_named(conn, project_id, &wanted, owners).await?;
+    Ok(())
+}
+
+async fn lock_named(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    wanted: &[Uuid],
+    owners: &[Owner],
+) -> sqlx::Result<Vec<Uuid>> {
+    let (tables, ids): (Vec<&str>, Vec<Uuid>) = owners.iter().map(|o| o.parts()).unzip();
+    sqlx::query_scalar(
+        "SELECT id FROM attachments
+          WHERE (id = ANY($1) AND project_id = $2)
+             OR id IN (SELECT r.attachment_id
+                         FROM unnest($3::text[], $4::uuid[]) AS o(owner_table, owner_id)
+                         JOIN attachment_refs r USING (owner_table, owner_id))
+          ORDER BY id FOR KEY SHARE",
+    )
+    .bind(wanted)
+    .bind(project_id)
+    .bind(&tables)
+    .bind(&ids)
+    .fetch_all(conn)
+    .await
+}
+
+/// Record which attachments the `text` of `owner` refers to now, replacing
+/// what was recorded. Call it in the transaction that writes the text, after
+/// the owner's row is written or locked, with the text as people wrote it.
 ///
-/// A new reference counts only for an attachment of the same project that the
-/// writer uploaded or that something they can read already refers to. So writing down
-/// the id of someone's unused upload neither gives access to it nor keeps it.
+/// A new reference counts only for an attachment of the same project that
+/// something the writer can read already refers to, or that the writer
+/// uploaded and names with this very change. `before` is what the owner said
+/// until now, and for a restored version that version as well: an id in there
+/// may have been written by someone else, who wants the file. So writing down
+/// the id of someone's unused upload neither gives access to it nor keeps it,
+/// whoever saves the text next.
 pub async fn sync_refs(
     conn: &mut PgConnection,
     project_id: Uuid,
     owner: Owner,
     by: By,
-    texts: &[&str],
+    before: &[&str],
+    text: &str,
 ) -> sqlx::Result<()> {
-    let wanted: Vec<Uuid> = referenced(texts).into_iter().collect();
+    let wanted: Vec<Uuid> = referenced(&[text]).into_iter().collect();
     if wanted.is_empty() && by == By::Import {
         return Ok(());
     }
+    let seen: Vec<Uuid> = referenced(before).into_iter().collect();
+    replace_refs(conn, project_id, owner, by, &wanted, &seen).await?;
+    // Only pages move to other projects.
+    let moves = matches!(owner, Owner::Page(_) | Owner::PageVersion(_));
+    if moves && !(wanted.is_empty() && seen.is_empty()) {
+        moves::note_mentions(conn, owner, &wanted).await?;
+    }
+    Ok(())
+}
+
+async fn replace_refs(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+    owner: Owner,
+    by: By,
+    wanted: &[Uuid],
+    seen: &[Uuid],
+) -> sqlx::Result<()> {
     let (table, id) = owner.parts();
-    // Before any reference is touched, the files of the old and the new ones,
-    // by id: see the lock order in docs/ARCHITECTURE.md.
-    let locked: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM attachments
-          WHERE (id = ANY($1) AND project_id = $2)
-             OR id IN (SELECT attachment_id FROM attachment_refs
-                        WHERE owner_table = $3 AND owner_id = $4)
-          ORDER BY id FOR KEY SHARE",
-    )
-    .bind(&wanted)
-    .bind(project_id)
-    .bind(table)
-    .bind(id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let locked = lock_named(conn, project_id, wanted, &[owner]).await?;
     if locked.is_empty() {
         return Ok(());
     }
@@ -183,18 +235,18 @@ pub async fn sync_refs(
     )
     .bind(table)
     .bind(id)
-    .bind(&wanted)
+    .bind(wanted)
     .execute(&mut *conn)
     .await?;
     let new: Vec<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM attachments a
           WHERE a.id = ANY($1) AND a.id = ANY($7) AND a.project_id = $2 AND a.state = 'ready'
-            AND ($3 OR a.uploaded_by = $4 OR ",
+            AND ($3 OR (a.uploaded_by = $4 AND a.id <> ALL($8)) OR ",
         live_ref!("$4"),
         ") AND NOT EXISTS (SELECT 1 FROM attachment_refs own WHERE own.attachment_id = a.id
                               AND own.owner_table = $5 AND own.owner_id = $6)"
     ))
-    .bind(&wanted)
+    .bind(wanted)
     .bind(project_id)
     .bind(by == By::Import)
     .bind(match by {
@@ -204,6 +256,7 @@ pub async fn sync_refs(
     .bind(table)
     .bind(id)
     .bind(&locked)
+    .bind(seen)
     .fetch_all(&mut *conn)
     .await?;
     if new.is_empty() {
@@ -298,6 +351,8 @@ mod tests {
             format!("{PATH}é{a}"),
             format!("{PATH}{}é", &a.to_string()[..35]),
             PATH.to_owned(),
+            // Sealed with the address it is part of.
+            format!("{PATH}{a}@example.com ::file[x]{{ref={a}@example.com}}"),
             // Only on the line of the block.
             format!("ref={a}"),
             format!("::file[x]\n{{ref={a}}}"),

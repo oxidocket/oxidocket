@@ -46,7 +46,7 @@ impl GiveUp {
             }
             Self::Edit => {
                 let (owner, by) = (Owner::Comment(comment), By::User(t.member.id));
-                attachments::sync_refs(conn, t.id().parse().unwrap(), owner, by, &[""])
+                attachments::sync_refs(conn, t.id().parse().unwrap(), owner, by, &[], "")
                     .await
                     .unwrap();
             }
@@ -101,7 +101,7 @@ async fn a_project_goes_while_a_text_refers_to_its_files(pool: PgPool) {
     let mut tx = app.db().begin().await.unwrap();
     let by = By::User(t.member.id);
     let owner = Owner::Comment(Uuid::now_v7());
-    attachments::sync_refs(&mut tx, project, owner, by, &[&link(low)])
+    attachments::sync_refs(&mut tx, project, owner, by, &[], &link(low))
         .await
         .unwrap();
     let deletion = async {
@@ -113,7 +113,7 @@ async fn a_project_goes_while_a_text_refers_to_its_files(pool: PgPool) {
     let rest = async {
         app.someone_waits_for_a_lock().await;
         let owner = Owner::Comment(Uuid::now_v7());
-        attachments::sync_refs(&mut tx, project, owner, by, &[&link(high)])
+        attachments::sync_refs(&mut tx, project, owner, by, &[], &link(high))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -290,9 +290,16 @@ impl Moving {
         }
         let key = &app.state.config.secret_key;
         let pages = [id(&self.page)];
-        let moved = attachments::moves::with_pages(conn, key, self.target, &pages, 1 << 30)
-            .await
-            .unwrap();
+        let moved = attachments::moves::with_pages(
+            conn,
+            key,
+            self.t.admin.id,
+            self.target,
+            &pages,
+            1 << 30,
+        )
+        .await
+        .unwrap();
         assert_eq!((moved.files, moved.copied), (1, 0));
     }
 
@@ -316,7 +323,7 @@ async fn a_move_sees_a_reference_that_was_just_written(pool: PgPool) {
     let mut tx = app.db().begin().await.unwrap();
     let source: Uuid = m.t.id().parse().unwrap();
     let by = By::User(m.t.member.id);
-    attachments::sync_refs(&mut tx, source, Owner::Comment(on), by, &[&link(m.file)])
+    attachments::sync_refs(&mut tx, source, Owner::Comment(on), by, &[], &link(m.file))
         .await
         .unwrap();
     let rest = async {
@@ -327,6 +334,71 @@ async fn a_move_sees_a_reference_that_was_just_written(pool: PgPool) {
     res.assert_status(200);
     assert_eq!(m.is_in(&app).await, source);
     assert_eq!(count(app.db(), "attachments").await, 2);
+    drop(app);
+    own.close().await;
+}
+
+/// The files of an issue's comments and of its description are locked at once,
+/// by id: with the newer file in the description, a deletion that took those of
+/// the comments first or last would meet the move halfway.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_issue_is_deleted_while_a_page_with_its_files_moves(pool: PgPool) {
+    let own = own_pool(pool).await;
+    let app = TestApp::new(own.clone());
+    let m = moving(&app).await;
+    let member = &m.t.member;
+    let mut files = [
+        upload(&app, member, "OLD").await,
+        upload(&app, member, "OLD").await,
+    ];
+    files.sort_unstable();
+    let [older, newer] = files;
+    for (in_comment, in_description, deletion_first) in [
+        (older, newer, false),
+        (newer, older, false),
+        (older, newer, true),
+        (newer, older, true),
+    ] {
+        let both = format!("{} {}", link(older), link(newer));
+        let page = page(&app, member, "OLD", &Value::Null, &both).await;
+        let description = json!({ "summary": "s", "description": link(in_description) });
+        let issue = work_support::create_issue(&app, member, "OLD", description).await;
+        comment(&app, member, &issue, &link(in_comment)).await;
+        let path = format!("/api/v1/issues/{}", issue["key"].as_str().unwrap());
+        // Someone has the older file, so that both have to wait for it.
+        let mut tx = app.db().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM attachments WHERE id = $1 FOR UPDATE")
+            .bind(older)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let moves = async {
+            if deletion_first {
+                app.waiting_for_a_lock(1).await;
+            }
+            m.send(&app, &page, "NEW").await
+        };
+        let deletes = async {
+            if !deletion_first {
+                app.waiting_for_a_lock(1).await;
+            }
+            app.delete(&path).token(&m.t.admin).send().await
+        };
+        let rest = async {
+            app.waiting_for_a_lock(2).await;
+            tx.commit().await.unwrap();
+        };
+        let (moved, deleted, ()) = tokio::join!(moves, deletes, rest);
+        moved.assert_status(200);
+        deleted.assert_status(204);
+        // The next round needs the files in the old project.
+        sqlx::query("UPDATE attachments SET project_id = $1::uuid WHERE id = ANY($2)")
+            .bind(m.t.id())
+            .bind(files.as_slice())
+            .execute(app.db())
+            .await
+            .unwrap();
+    }
     drop(app);
     own.close().await;
 }
@@ -455,6 +527,12 @@ async fn moves_saves_uploads_and_deletions_do_not_deadlock(pool: PgPool) {
                 .json(json!({ "version": p["version"], "body": format!("{all}{all}") }))
                 .send()
         };
+        let task = json!({ "summary": "s", "description": link(files[1]) });
+        let task = work_support::create_issue(&app, admin, from, task).await;
+        for file in &files {
+            comment(&app, admin, &task, &link(*file)).await;
+        }
+        let task_path = format!("/api/v1/issues/{}", task["key"].as_str().unwrap());
         let results = tokio::join!(
             m.send(&app, &one, to),
             m.send(&app, &back, from),
@@ -469,6 +547,7 @@ async fn moves_saves_uploads_and_deletions_do_not_deadlock(pool: PgPool) {
             app.delete(&format!("/api/v1/attachments/{}", files[2]))
                 .token(admin)
                 .send(),
+            app.delete(&task_path).token(admin).send(),
             async {
                 tokio::join!(
                     comment(&app, admin, &issues[round % 2], &all),
@@ -477,8 +556,8 @@ async fn moves_saves_uploads_and_deletions_do_not_deadlock(pool: PgPool) {
                 )
             },
         );
-        let (a, b, c, d, e, f, g, _) = results;
-        for res in [&a, &b, &d, &e] {
+        let (a, b, c, d, e, f, g, h, _) = results;
+        for res in [&a, &b, &d, &e, &h] {
             assert!(res.status.is_success(), "{}", res.text());
         }
         for res in [&c, &f, &g] {

@@ -158,7 +158,14 @@ async fn update_page(
 ) -> ApiResult<Response> {
     let (mut tx, p) = access::begin(&state.db, user.id, &page, ProjectRole::Member, None).await?;
     p.ensure_live()?;
-    let edited = store::update(&mut writer(&state, &mut tx, &user), user.id, p.id, body).await?;
+    let edited = store::update(
+        &mut writer(&state, &mut tx, &user),
+        user.id,
+        p.id,
+        body,
+        false,
+    )
+    .await?;
     Ok(match edited {
         Edited::Saved(page) => {
             tx.commit().await?;

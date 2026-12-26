@@ -1238,7 +1238,7 @@ async fn a_file_used_again_during_its_cleanup_is_kept(pool: PgPool) {
     let mut saving = app.db().begin().await.unwrap();
     let owner = attachments::Owner::Comment(Uuid::now_v7());
     let by = attachments::By::User(t.member.id);
-    attachments::sync_refs(&mut saving, project, owner, by, &[&image(&file)])
+    attachments::sync_refs(&mut saving, project, owner, by, &[], &image(&file))
         .await
         .unwrap();
     let saved = async {
@@ -1352,7 +1352,7 @@ async fn deleting_an_unused_file_spares_one_that_is_used_by_now(pool: PgPool) {
         let issue = work_support::issue(&app, uploader, "NOW", "x").await;
         let owner = attachments::Owner::Issue(id(&issue).parse().unwrap());
         let by = attachments::By::User(uploader.id);
-        attachments::sync_refs(&mut saving, project, owner, by, &[&image(&file)])
+        attachments::sync_refs(&mut saving, project, owner, by, &[], &image(&file))
             .await
             .unwrap();
         let saved = async {

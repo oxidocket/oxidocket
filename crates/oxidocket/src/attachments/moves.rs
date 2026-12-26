@@ -15,7 +15,7 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{name::NAME, store};
+use super::{Owner, live_ref, name::NAME, store};
 use crate::{
     crypto::SecretKey,
     error::{ApiError, ApiResult},
@@ -24,7 +24,7 @@ use crate::{
 /// The most text, in bytes, that one move searches for the ids of copied
 /// files. A text counts once for each of them it refers to. Both projects wait
 /// meanwhile.
-pub const MAX_REWRITE: i64 = 256 << 20;
+pub const MAX_REWRITE: i64 = 32 << 20;
 
 /// What became of the files.
 #[derive(Debug, Default)]
@@ -37,23 +37,70 @@ pub struct Moved {
     pub rewritten: Vec<Uuid>,
 }
 
-/// SQL: the references of the pages `$1` and of their versions, and the length
-/// of the text each is in.
-macro_rules! moved_refs {
-    () => {
-        "SELECT r.attachment_id, octet_length(g.body) AS bytes
-           FROM pages g JOIN attachment_refs r ON r.owner_table = 'pages' AND r.owner_id = g.id
-          WHERE g.id = ANY($1)
-         UNION ALL
-         SELECT r.attachment_id, octet_length(v.body)
-           FROM page_versions v
-           JOIN attachment_refs r ON r.owner_table = 'page_versions' AND r.owner_id = v.id
-          WHERE v.page_id = ANY($1)"
+/// SQL: what the pages `$1` and their versions have in a table with an owner
+/// (the references, or the mentions), and the length of the text each is in.
+macro_rules! of_pages {
+    ($table:literal) => {
+        concat!(
+            "SELECT r.*, octet_length(g.body) AS bytes
+               FROM pages g JOIN ",
+            $table,
+            " r ON r.owner_table = 'pages' AND r.owner_id = g.id
+              WHERE g.id = ANY($1)
+             UNION ALL
+             SELECT r.*, octet_length(v.body)
+               FROM page_versions v JOIN ",
+            $table,
+            " r ON r.owner_table = 'page_versions' AND r.owner_id = v.id
+              WHERE v.page_id = ANY($1)"
+        )
     };
 }
 
+/// Lock the files of pages that are about to be deleted with their versions,
+/// all at once and by id: see the lock order.
+pub async fn lock_files_of(conn: &mut PgConnection, pages: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(concat!(
+        "SELECT 1 FROM attachments WHERE id IN (SELECT attachment_id FROM (",
+        of_pages!("attachment_refs"),
+        ") r) ORDER BY id FOR KEY SHARE"
+    ))
+    .bind(pages)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Note which of the files that a text names it does not refer to.
+pub(super) async fn note_mentions(
+    conn: &mut PgConnection,
+    owner: Owner,
+    named: &[Uuid],
+) -> sqlx::Result<()> {
+    let (table, id) = owner.parts();
+    sqlx::query(
+        "WITH named AS (
+             SELECT a.id FROM attachments a WHERE a.id = ANY($3) AND NOT EXISTS (
+                 SELECT 1 FROM attachment_refs r
+                  WHERE r.attachment_id = a.id AND r.owner_table = $1 AND r.owner_id = $2)),
+         gone AS (
+             DELETE FROM attachment_mentions WHERE owner_table = $1 AND owner_id = $2
+                AND attachment_id NOT IN (SELECT id FROM named))
+         INSERT INTO attachment_mentions (owner_table, owner_id, attachment_id)
+         SELECT $1, $2, id FROM named ON CONFLICT DO NOTHING",
+    )
+    .bind(table)
+    .bind(id)
+    .bind(named)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Bring the files of `pages` to the project `target`, whose files may take
-/// `quota` bytes. The caller holds the locks of both projects and has not
+/// `quota` bytes. A file that is there already, and that a page only names,
+/// becomes a reference if `mover` can read it: through another reference, not as
+/// its uploader, because someone else may have written the id. The caller holds the locks of both projects and has not
 /// changed the pages yet: files are locked before the pages here, as
 /// everything that waits for a page has to wait for its project first.
 ///
@@ -61,6 +108,7 @@ macro_rules! moved_refs {
 pub async fn with_pages(
     conn: &mut PgConnection,
     key: &SecretKey,
+    mover: Uuid,
     target: Uuid,
     pages: &[Uuid],
     quota: u64,
@@ -76,22 +124,26 @@ pub async fn with_pages(
     // at next stays true.
     sqlx::query(concat!(
         "SELECT 1 FROM attachments WHERE id IN (SELECT attachment_id FROM (",
-        moved_refs!(),
-        ") r) ORDER BY id FOR UPDATE"
+        of_pages!("attachment_refs"),
+        ") r) OR (project_id = $2 AND id IN (SELECT attachment_id FROM (",
+        of_pages!("attachment_mentions"),
+        ") m)) ORDER BY id FOR UPDATE"
     ))
     .bind(pages)
+    .bind(target)
     .execute(&mut *conn)
     .await?;
     let files: Vec<File> = sqlx::query_as(concat!(
         "SELECT a.id, a.name_ct, m.text_bytes,
                 (SELECT count(*) FROM attachment_refs r WHERE r.attachment_id = a.id) > m.refs AS is_shared
            FROM (SELECT attachment_id, count(*) AS refs, sum(bytes)::bigint AS text_bytes FROM (",
-        moved_refs!(),
+        of_pages!("attachment_refs"),
         ") r GROUP BY attachment_id) m JOIN attachments a ON a.id = m.attachment_id"
     ))
     .bind(pages)
     .fetch_all(&mut *conn)
     .await?;
+    refer_to_mentioned(conn, mover, target, pages).await?;
     if files.is_empty() {
         return Ok(Moved::default());
     }
@@ -150,11 +202,52 @@ pub async fn with_pages(
     })
 }
 
+/// Let `pages` and their versions refer to the files of `target` that they
+/// name, if `mover` can read them.
+async fn refer_to_mentioned(
+    conn: &mut PgConnection,
+    mover: Uuid,
+    target: Uuid,
+    pages: &[Uuid],
+) -> ApiResult<()> {
+    let readable: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT a.id FROM attachments a
+          WHERE a.project_id = $2 AND a.state = 'ready' AND a.id IN (SELECT attachment_id FROM (",
+        of_pages!("attachment_mentions"),
+        ") m) AND ",
+        live_ref!("$3")
+    ))
+    .bind(pages)
+    .bind(target)
+    .bind(mover)
+    .fetch_all(&mut *conn)
+    .await?;
+    if readable.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(concat!(
+        "WITH found AS (SELECT owner_table, owner_id, attachment_id FROM (",
+        of_pages!("attachment_mentions"),
+        ") m WHERE attachment_id = ANY($2)),
+         noted AS (
+             DELETE FROM attachment_mentions m USING found f
+              WHERE (m.owner_table, m.owner_id, m.attachment_id)
+                    = (f.owner_table, f.owner_id, f.attachment_id))
+         INSERT INTO attachment_refs (attachment_id, owner_table, owner_id)
+         SELECT attachment_id, owner_table, owner_id FROM found ON CONFLICT DO NOTHING"
+    ))
+    .bind(pages)
+    .bind(&readable)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Let `pages` and their versions refer to `copies` instead of the files `old`
 /// at the same places. Returns the pages whose current text changed.
 ///
-/// Every occurrence of an id counts, so this cannot miss one that
-/// `sync_refs` found. All ids are equally long: the texts take the space they
+/// Every occurrence of an id outside sealed addresses counts, so this
+/// cannot miss one that `sync_refs` found. All ids are equally long: the texts take the space they
 /// took.
 ///
 /// The version of a changed page goes up, so an edit that someone started

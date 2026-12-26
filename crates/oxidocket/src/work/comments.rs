@@ -150,13 +150,14 @@ async fn sync_refs(
     project_id: Uuid,
     id: Uuid,
     author: Uuid,
+    before: Option<&str>,
     body: &str,
 ) -> sqlx::Result<()> {
     let (owner, by) = (
         attachments::Owner::Comment(id),
         attachments::By::User(author),
     );
-    attachments::sync_refs(conn, project_id, owner, by, &[body]).await
+    attachments::sync_refs(conn, project_id, owner, by, before.as_slice(), body).await
 }
 
 fn validate(body: &str) -> ApiResult<String> {
@@ -193,7 +194,7 @@ pub async fn create(
         .bind(&stored)
         .execute(&mut *conn)
         .await?;
-    sync_refs(conn, project_id, id, actor, &body).await?;
+    sync_refs(conn, project_id, id, actor, None, &body).await?;
     sqlx::query("UPDATE issues SET updated_at = now() WHERE id = $1")
         .bind(issue_id)
         .execute(&mut *conn)
@@ -304,7 +305,7 @@ pub async fn update(
     .bind(&stored)
     .execute(&mut *conn)
     .await?;
-    sync_refs(conn, project_id, id, actor, &body).await?;
+    sync_refs(conn, project_id, id, actor, Some(&before), &body).await?;
     crate::notifications::comment_written(
         conn,
         key,

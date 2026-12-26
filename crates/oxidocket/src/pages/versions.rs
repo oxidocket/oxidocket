@@ -158,7 +158,7 @@ pub async fn restore(
         body: Some(old.body),
         slug: None,
     };
-    match store::update(w, user, page_id, patch).await? {
+    match store::update(w, user, page_id, patch, true).await? {
         Edited::Saved(page) | Edited::Stale(page) => Ok(page),
     }
 }

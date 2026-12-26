@@ -3,6 +3,7 @@
 //! Move a page with everything below it: among its siblings, below another
 //! page, or to another project.
 
+use anyhow::Context as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -102,7 +103,10 @@ pub async fn move_page(
     let mut files = files::Moved::default();
     if leaves {
         // Before the pages are touched: see the lock order.
-        files = files::with_pages(w.conn, w.secret, target.id, &ids, file_quota).await?;
+        files = {
+            let mover = w.actor.context("a person moves a page")?;
+            files::with_pages(w.conn, w.secret, mover, target.id, &ids, file_quota).await?
+        };
         tree::leave_behind(w, source.id, page.id, &ids, old_parent).await?;
     }
     tree::defer_ranks(w.conn).await?;

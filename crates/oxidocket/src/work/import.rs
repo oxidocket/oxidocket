@@ -483,7 +483,7 @@ pub async fn comment_refs(
         .fetch_one(&mut *conn)
         .await?;
     let owner = attachments::Owner::Comment(id);
-    attachments::sync_refs(conn, project_id, owner, attachments::By::Import, &[body]).await
+    attachments::sync_refs(conn, project_id, owner, attachments::By::Import, &[], body).await
 }
 
 /// One field change, as recorded by `history::record_changes`.

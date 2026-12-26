@@ -197,6 +197,78 @@ async fn a_page_gives_no_access_to_a_file_its_writer_cannot_read(pool: PgPool) {
     assert!(!reads(&app, &t.member, theirs).await);
 }
 
+/// A project admin sees the ids of other people's unused files, and writes one
+/// into a text that its uploader saves next. That gives no access to the file.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_id_that_someone_else_wrote_is_not_its_uploaders(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = team(&app, "PLT").await;
+    let private = upload(&app, &t.member, "PLT").await;
+    let planted = format!("typpo {}", link(private));
+    let fixed = format!("typo {}", link(private));
+    let still_private = async |what: &str| {
+        assert_eq!(count(app.db(), "attachment_refs").await, 0, "{what}");
+        assert!(!reads(&app, &t.admin, private).await, "{what}");
+        assert!(reads(&app, &t.member, private).await, "{what}");
+    };
+
+    let mut p = page(&app, &t.member, "PLT", &Value::Null, "mine").await;
+    p = edit(&app, &t.admin, &p, &planted).await;
+    still_private("planted").await;
+    // A conflict that the uploader resolves with the text of the other one.
+    let path = format!("/pages/{}", id(&p));
+    let stale = json!({ "version": 1, "body": "mine, too" });
+    let conflict = send(&app, &t.member, Method::PATCH, &path, stale).await;
+    conflict.assert_status(409);
+    let taken = format!(
+        "{} mine, too",
+        conflict.json["current"]["body"].as_str().unwrap()
+    );
+    p = edit(&app, &t.member, &p, &taken).await;
+    still_private("taken over").await;
+    let title = json!({ "version": p["version"], "title": "new" });
+    p = done(&app, &t.member, Method::PATCH, &path, title)
+        .await
+        .json;
+    still_private("title").await;
+    p = edit(&app, &t.member, &p, &fixed).await;
+    still_private("page").await;
+    edit(&app, &t.member, &p, "without").await;
+    let restore = format!("{path}/versions/2/restore");
+    p = done(&app, &t.member, Method::POST, &restore, Value::Null)
+        .await
+        .json;
+    still_private("restored").await;
+
+    let task = issue(&app, &t.member, "PLT", "x").await;
+    let task_path = format!("/issues/{}", task["key"].as_str().unwrap());
+    let own_comment = comment(&app, &t.member, &task, "mine").await;
+    let comment_path = format!("{task_path}/comments/{own_comment}");
+    for (path, field) in [(&task_path, "description"), (&comment_path, "body")] {
+        for (user, text) in [(&t.admin, &planted), (&t.member, &fixed)] {
+            done(&app, user, Method::PATCH, path, json!({ field: text })).await;
+        }
+        still_private(field).await;
+    }
+    let bulk = json!({ "issues": [task["id"]], "changes": { "description": planted } });
+    done(
+        &app,
+        &t.member,
+        Method::POST,
+        "/projects/PLT/issues/bulk-update",
+        bulk,
+    )
+    .await;
+    still_private("bulk").await;
+
+    // Written by the uploader, it counts, and then for others who save it.
+    p = edit(&app, &t.member, &p, "").await;
+    p = edit(&app, &t.member, &p, &fixed).await;
+    assert!(reads(&app, &t.viewer, private).await);
+    edit(&app, &t.admin, &p, &planted).await;
+    assert_eq!(count(app.db(), "attachment_refs").await, 3);
+}
+
 /// What an old version shows is there when it is restored, by anyone.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn a_restored_version_has_its_files(pool: PgPool) {
@@ -489,6 +561,13 @@ async fn a_moved_page_takes_its_files_and_copies_shared_ones(pool: PgPool) {
             .bytes
     };
     assert_eq!(content(issue_copy).await, vec![b'c'; 12]);
+    // It does not count against what its uploader may have unused.
+    let unused = "attachments WHERE NOT was_used";
+    assert_eq!(
+        count(app.db(), unused).await,
+        1,
+        "the one that no text ever used"
+    );
 
     // The log of both projects says how many, not which.
     let logged: Vec<Value> =
@@ -555,6 +634,88 @@ async fn a_move_announces_a_changed_text(pool: PgPool) {
     }
     drop(app);
     own.close().await;
+}
+
+/// A text that was copied from another project names files that are there. When
+/// the page moves there it uses them, as far as the person who moves it reads
+/// them through something else.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn a_moved_page_refers_to_files_it_named_before(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let shown = upload(&app, &t.admin, "NEW").await;
+    // Someone may have written the id of a private file for its uploader to move.
+    let private = upload(&app, &t.admin, "NEW").await;
+    let text = format!("{} {}", link(shown), link(private));
+    let there = page(&app, &t.admin, "NEW", &Value::Null, &link(shown)).await;
+    let p = page(&app, &t.member, "OLD", &Value::Null, &text).await;
+    let p = edit(&app, &t.member, &p, &format!("{text}.")).await;
+    let refs = "attachment_refs";
+    assert_eq!(count(app.db(), refs).await, 2, "of the page that is there");
+    let moved = move_to(&app, &t.admin, &p, "NEW").await;
+    moved.assert_status(200);
+    assert_eq!(
+        moved.json["version"], p["version"],
+        "its text did not change"
+    );
+    assert_eq!(count(app.db(), refs).await, 2 + 3);
+    trash(&app, &t.admin, &there).await;
+    let path = format!("/pages/{}?permanent=true", id(&there));
+    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    clean_up(&app).await;
+    assert_eq!(count(app.db(), "attachments").await, 1);
+    assert!(reads(&app, &t.admin, shown).await);
+    // The notes go with the page, and with the names in it.
+    let notes = "attachment_mentions";
+    assert_eq!(count(app.db(), notes).await, 3);
+    let last = edit(&app, &t.admin, &moved.json, "").await;
+    assert_eq!(count(app.db(), notes).await, 2);
+    let restore = format!("/pages/{}/versions/1/restore", id(&last));
+    done(&app, &t.admin, Method::POST, &restore, Value::Null).await;
+    assert_eq!(count(app.db(), notes).await, 4);
+    trash(&app, &t.admin, &last).await;
+    let path = format!("/pages/{}?permanent=true", id(&last));
+    done(&app, &t.admin, Method::DELETE, &path, Value::Null).await;
+    assert_eq!(count(app.db(), notes).await, 0);
+}
+
+/// An id that is part of an address is sealed with it: it is no reference, so
+/// a move has nothing to replace there.
+#[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
+async fn an_id_in_an_address_is_no_reference(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let t = two_projects(&app).await;
+    let file = upload(&app, &t.member, "OLD").await;
+    let address =
+        format!("/api/v1/attachments/{file}@example.com ::file[x]{{ref={file}@example.com}}");
+    page(&app, &t.member, "OLD", &Value::Null, &link(file)).await;
+    let only = page(&app, &t.member, "OLD", &Value::Null, &address).await;
+    assert_eq!(count(app.db(), "attachment_refs").await, 2);
+    let both = format!("{address} {}", link(file));
+    let both = page(&app, &t.member, "OLD", &Value::Null, &both).await;
+    let moved = move_to(&app, &t.admin, &only, "NEW").await;
+    moved.assert_status(200);
+    assert_eq!(
+        (&moved.json["body"], &moved.json["version"]),
+        (&json!(address), &json!(1))
+    );
+    let moved = move_to(&app, &t.admin, &both, "NEW").await;
+    let copy = copy_of(&app, file).await;
+    assert_eq!(
+        moved.json["body"],
+        json!(format!("{address} {}", link(copy)))
+    );
+    // The next save finds the same reference in it.
+    edit(
+        &app,
+        &t.admin,
+        &moved.json,
+        &format!("{}.", moved.json["body"].as_str().unwrap()),
+    )
+    .await;
+    let of_copy =
+        format!("attachment_refs WHERE attachment_id = '{copy}' AND owner_table = 'pages'");
+    assert_eq!(count(app.db(), &of_copy).await, 1);
 }
 
 /// Within its project a page keeps its files, whoever else uses them.
@@ -653,7 +814,9 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
 
     // Text of about the limit, then more.
     let top = page(&app, &t.member, "OLD", &Value::Null, &link(shared)).await;
-    let text = format!("{} {}", "lorem ipsum ä ".repeat(14_000), link(shared));
+    // Nothing that compresses.
+    let noise: String = (0..5_000).map(|_| Uuid::new_v4().to_string()).collect();
+    let text = format!("ä {noise} {}", link(shared));
     let n = i32::try_from(MAX_REWRITE / i64::try_from(text.len()).unwrap()).unwrap() - 1;
     old_versions(&app, id(&top), n, &[shared]).await;
     sqlx::query("UPDATE page_versions SET body = $1 WHERE body = 'text'")
@@ -675,7 +838,7 @@ async fn a_move_with_many_files_and_versions_is_quick_or_refused(pool: PgPool) {
     move_to(&app, &t.admin, &top, "NEW")
         .await
         .assert_status(200);
-    assert!(start.elapsed() < 4 * LIMIT, "{:?}", start.elapsed());
+    assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
     let left = format!(
         "page_versions v JOIN pages g ON g.id = v.page_id
                          WHERE g.id = '{}' AND v.body LIKE '%{shared}%'",

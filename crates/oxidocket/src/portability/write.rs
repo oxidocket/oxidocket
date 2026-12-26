@@ -625,7 +625,7 @@ impl<'a> Writer<'a> {
                 .await?;
             for (_, _, project, issue, _, _) in &checked {
                 let (owner, by) = (Owner::Issue(issue.id), By::Import);
-                sync_refs(self.conn, *project, owner, by, &[&issue.description]).await?;
+                sync_refs(self.conn, *project, owner, by, &[], &issue.description).await?;
             }
             Ok(())
         }

@@ -89,6 +89,25 @@ CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON issues
 CREATE TRIGGER attachment_refs_owned_delete AFTER DELETE ON comments
     REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION attachment_refs_delete_owned();
 
+-- An issue goes with its comments, whose references are released first. So the
+-- files of all of them are locked before, at once and by id: someone who locks
+-- several files (a page that moves) must never meet the deletion halfway. The
+-- comments are locked first, so that none gets another reference meanwhile.
+CREATE FUNCTION attachments_lock_of_issue() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM 1 FROM comments WHERE issue_id = OLD.id ORDER BY id FOR UPDATE;
+    PERFORM 1 FROM attachments
+      WHERE id IN (SELECT attachment_id FROM attachment_refs
+                    WHERE (owner_table = 'issues' AND owner_id = OLD.id)
+                       OR (owner_table = 'comments' AND owner_id IN (
+                              SELECT id FROM comments WHERE issue_id = OLD.id)))
+      ORDER BY id FOR KEY SHARE;
+    RETURN OLD;
+END
+$$;
+CREATE TRIGGER attachments_lock BEFORE DELETE ON issues
+    FOR EACH ROW EXECUTE FUNCTION attachments_lock_of_issue();
+
 -- A project's files go with it, by id: the order in which texts lock them.
 CREATE FUNCTION attachments_lock_of_project() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

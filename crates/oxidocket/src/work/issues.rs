@@ -583,7 +583,7 @@ pub(super) async fn insert_record(
     .await
     .map_err(reference_error)?;
     let owner = attachments::Owner::Issue(r.id);
-    attachments::sync_refs(conn, r.project_id, owner, by, &[&r.description]).await?;
+    attachments::sync_refs(conn, r.project_id, owner, by, &[], &r.description).await?;
     Ok(())
 }
 
@@ -1155,7 +1155,16 @@ pub async fn apply(
             attachments::Owner::Issue(issue_id),
             attachments::By::User(actor),
         );
-        attachments::sync_refs(conn, before.project_id, owner, by, &[&v.description]).await?;
+        let said = before.description.as_deref();
+        attachments::sync_refs(
+            conn,
+            before.project_id,
+            owner,
+            by,
+            said.as_slice(),
+            &v.description,
+        )
+        .await?;
     }
     if let Some(p) = placement {
         place(conn, events, before.project_id, issue_id, p).await?;
@@ -1200,6 +1209,22 @@ pub async fn bulk_update(
     }
     // Project before issue rows, as everywhere else (see `update`).
     lock_project(conn, project_id).await?;
+    if let Some(description) = &changes.description {
+        // All rows, then all files, as for a single issue.
+        sqlx::query(
+            "SELECT 1 FROM issues WHERE id = ANY($1) AND project_id = $2
+              ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(issue_ids)
+        .bind(project_id)
+        .execute(&mut *conn)
+        .await?;
+        let owners: Vec<_> = issue_ids
+            .iter()
+            .map(|id| attachments::Owner::Issue(*id))
+            .collect();
+        attachments::lock_files(conn, project_id, description, &owners).await?;
+    }
     let mut out = Vec::with_capacity(issue_ids.len());
     for id in issue_ids {
         let current = get(&mut *conn, secret, *id).await?;
