@@ -11,7 +11,7 @@ import { keepPlace } from '../lib/keepPlace.js';
 import { linkedAddresses } from '../lib/bareLinks.js';
 import { el, issueInWords, issueNow, pageIcon, pageInWords, refTitle, statusClass } from '../lib/referenceChips.js';
 import { findIssueKeys, isAddressOf, pageInHref } from '../lib/references.js';
-import { stripBidi } from '../lib/text.js';
+import { cleanTitle } from '../lib/text.js';
 import { placeOf } from '../pages/cards.js';
 import { issueRef, pageRef, showRefs } from '../state/references.svelte.js';
 
@@ -82,7 +82,7 @@ function decorate(doc, all, typing) {
     } else {
       const card = pageRef(f.id);
       if (!card) continue;
-      const title = refTitle(stripBidi(card.title));
+      const title = refTitle(cleanTitle(card.title));
       shown.push(Decoration.inline(f.from, f.to, { class: 'ref-page', title: pageInWords(card, placeOf) }));
       if (!f.plain || f.heading) continue;
       shown.push(beside(f.from, `page ${f.id}`, pageIcon, -1));

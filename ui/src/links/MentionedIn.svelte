@@ -12,7 +12,7 @@
   import { api } from '../lib/api.js';
   import { withMore } from '../lib/lists.js';
   import { shouldIntercept } from '../lib/router.js';
-  import { stripBidi } from '../lib/text.js';
+  import { cleanTitle } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
   import { onAccessLost } from '../state/access.svelte.js';
   import { live } from '../state/live.svelte.js';
@@ -118,7 +118,7 @@
             <a href="/issues/{encodeURIComponent(ticket.key)}" onclick={(e) => openTicket(e, ticket.key)}>
               <Icon name="ticket" size={16} />
               <span class="mono key">{ticket.key}</span>
-              <span class="title" dir="auto">{stripBidi(ticket.summary)}</span>
+              <span class="title" dir="auto">{cleanTitle(ticket.summary)}</span>
               <Lozenge category={ticket.status.category} dotColor={ticket.status.color}>{ticket.status.name}</Lozenge>
             </a>
           {/if}

@@ -661,7 +661,7 @@ pub async fn create(
     new: NewIssue,
 ) -> ApiResult<Issue> {
     let mut errors = FieldErrors::default();
-    let summary = errors.text("summary", &new.summary, 1, 255);
+    let summary = errors.title("summary", &new.summary, 255);
     check_description(&mut errors, &new.description);
     let labels = normalize_labels(&mut errors, "labels", &new.labels);
     check_estimate(&mut errors, new.estimate);
@@ -878,7 +878,7 @@ struct Values {
 fn apply_plain(errors: &mut FieldErrors, before: &Issue, changes: &IssueChanges) -> Values {
     let summary = changes.summary.as_deref().map_or_else(
         || before.summary.clone(),
-        |s| errors.text("summary", s, 1, 255),
+        |s| errors.title("summary", s, 255),
     );
     let description = changes.description.as_deref().map_or_else(
         || before.description.clone().unwrap_or_default(),

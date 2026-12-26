@@ -5,7 +5,7 @@
   import Avatar from '../components/Avatar.svelte';
   import Icon from '../components/Icon.svelte';
   import Lozenge from '../components/Lozenge.svelte';
-  import { stripBidi } from '../lib/text.js';
+  import { cleanTitle } from '../lib/text.js';
   import { placeOf, titleOf } from '../pages/cards.js';
 
   /** `style`: where it stands, next to the caret or under the field.
@@ -40,7 +40,7 @@
         {:else}
           <Icon name="ticket" size={16} />
           <span class="key">{item.issue.key}</span>
-          <span class="name">{stripBidi(item.issue.summary)}</span>
+          <span class="name">{cleanTitle(item.issue.summary)}</span>
           {#if item.issue.status}<Lozenge category={item.issue.status.category} dot={false}>{item.issue.status.name}</Lozenge>{/if}
         {/if}
       </li>

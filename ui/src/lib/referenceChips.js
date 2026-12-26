@@ -9,7 +9,7 @@
 // what was written, and `asWritten` gives that for a copy.
 import { icons } from '../components/icons.js';
 import { findIssueKeys, isAddressOf, pageInHref } from './references.js';
-import { stripBidi } from './text.js';
+import { cleanTitle } from './text.js';
 
 /** Longer titles are cut; the whole one is in the tooltip. */
 const MOST = 80;
@@ -38,10 +38,10 @@ export const refTitle = (title) => {
 const STATUS = { todo: 'todo', in_progress: 'doing', done: 'done' };
 export const statusClass = (issue) => `is-${STATUS[issue.status.category] ?? 'todo'}`;
 /** What a tooltip says about an issue. */
-export const issueInWords = (issue) => `${issue.key} ${stripBidi(issue.summary)} (${issue.status.name})`;
+export const issueInWords = (issue) => `${issue.key} ${cleanTitle(issue.summary)} (${issue.status.name})`;
 
 /** What a chip says after the key. */
-export const issueNow = (issue) => [el('span', 'ref-title', refTitle(stripBidi(issue.summary))), ' ', el('span', 'ref-status', issue.status.name)];
+export const issueNow = (issue) => [el('span', 'ref-title', refTitle(cleanTitle(issue.summary))), ' ', el('span', 'ref-status', issue.status.name)];
 
 /** An issue key as a link; with its title unless the words around it must stay. */
 function issueChip(written, issue, bare) {
@@ -93,7 +93,7 @@ class Prose {
 }
 
 /** What a tooltip says about a page. */
-export const pageInWords = (card, place) => `${stripBidi(card.title)} (${place(card)})`;
+export const pageInWords = (card, place) => `${cleanTitle(card.title)} (${place(card)})`;
 
 /** A link to a page. */
 class PageLink {
@@ -126,7 +126,7 @@ class PageLink {
       }
       a.dataset.page = this.id;
       if (this.address) a.dataset.written = this.address;
-      const inside = this.address ? [refTitle(stripBidi(card.title))] : this.#before.inside;
+      const inside = this.address ? [refTitle(cleanTitle(card.title))] : this.#before.inside;
       a.replaceChildren(...(this.icon ? [pageIcon()] : []), el('span', 'ref-title', ...inside));
       const [[, title]] = this.#before.attrs;
       if (title) a.dataset.title = title;

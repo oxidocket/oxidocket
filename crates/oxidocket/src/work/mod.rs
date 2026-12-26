@@ -35,6 +35,32 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
+/// `title` without characters that nobody sees and that make it read as
+/// something else, or as the same as another; empty when nothing is left to
+/// see. The joiners stay: some languages and emoji need them. The UI has the
+/// same rule (`cleanTitle` in ui/src/lib/text.js); tests/fixtures/titles.json
+/// holds the vectors for both.
+fn clean_title(title: &str) -> String {
+    let shown: String = title.chars().filter(|&c| !is_hidden(c)).collect();
+    if shown.chars().all(is_blank) {
+        return String::new();
+    }
+    shown.trim().to_owned()
+}
+
+/// Soft hyphens, zero-width spaces, directional controls, byte order marks and tags.
+const fn is_hidden(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Spaces, and letters and marks that look like one or like nothing.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+            | '\u{200C}' | '\u{200D}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{E0100}'..='\u{E01EF}')
+}
+
 /// Collects field validation errors and turns them into a 422.
 #[derive(Debug, Default)]
 pub struct FieldErrors(BTreeMap<String, Vec<String>>);
@@ -72,6 +98,12 @@ impl FieldErrors {
             self.add(field, format!("must be at most {max} characters"));
         }
         v.to_owned()
+    }
+
+    /// A title (of an issue or a page): one that a reader can see, without
+    /// hidden characters. See [`clean_title`].
+    pub fn title(&mut self, field: &str, value: &str, max: usize) -> String {
+        self.text(field, &clean_title(value), 1, max)
     }
 
     /// `#rrggbb` colours.
@@ -182,4 +214,29 @@ pub async fn lock_project(conn: &mut PgConnection, project_id: Uuid) -> ApiResul
         .await?
         .ok_or_else(|| ApiError::not_found("project"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldErrors, clean_title};
+
+    /// The vectors that the UI tests, too (ui/src/lib/text.test.js).
+    #[test]
+    fn titles() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/titles.json")).unwrap();
+        for case in cases {
+            let title = case["title"].as_str().unwrap();
+            assert_eq!(clean_title(title), case["clean"], "{title:?}");
+        }
+    }
+
+    #[test]
+    fn a_title_that_nobody_can_see_is_none() {
+        let mut errors = FieldErrors::default();
+        assert_eq!(errors.title("title", " a\u{200B}b ", 2), "ab");
+        assert!(errors.0.is_empty());
+        errors.title("title", "\u{2800}\u{200E}", 5);
+        assert_eq!(errors.0["title"], ["is required"]);
+    }
 }
