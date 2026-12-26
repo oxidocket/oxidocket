@@ -88,7 +88,7 @@
 
 <svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} />
 
-<div class="leaf" role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
+<div class="leaf" class:drawn role="group" aria-label="Page {index + 1} of {count}" bind:this={paper} style:width="{size.width}px" style:height="{size.height}px">
   {#if failed}<p class="failed">This page cannot be shown.</p>{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions (only for selecting text with a pointer) -->
   <div class="text" class:selecting onpointerdown={() => (selecting = true)} style:--total-scale-factor={page ? (size.width / page.size.width) * page.unit : 1}>
@@ -111,6 +111,10 @@
     background: #fff;
     color-scheme: only light;
     box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08), 0 1px 4px rgb(0 0 0 / 0.18);
+  }
+  /* Else it shines through at the edges of a dark page. */
+  .drawn {
+    background: none;
   }
   .leaf > :global(canvas) {
     display: block;
