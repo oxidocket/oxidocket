@@ -41,12 +41,29 @@ use crate::{
 /// same rule (`cleanTitle` in ui/src/lib/text.js); tests/fixtures/titles.json
 /// holds the vectors for both.
 fn clean_title(title: &str) -> String {
-    let shown: String = title.chars().filter(|&c| !is_hidden(c)).collect();
+    let mut shown = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(c) = rest.chars().next() {
+        let flag = FLAGS.iter().find(|flag| rest.starts_with(**flag));
+        let (now, later) = rest.split_at(flag.map_or(c.len_utf8(), |flag| flag.len()));
+        if flag.is_some() || !is_hidden(c) {
+            shown.push_str(now);
+        }
+        rest = later;
+    }
     if shown.chars().all(is_blank) {
         return String::new();
     }
     shown.trim().to_owned()
 }
+
+/// England, Scotland and Wales: a black flag, and tags that say which. Only
+/// these: other tags could hide any text.
+const FLAGS: [&str; 3] = [
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+];
 
 /// Soft hyphens, zero-width spaces, directional controls, byte order marks and tags.
 const fn is_hidden(c: char) -> bool {
