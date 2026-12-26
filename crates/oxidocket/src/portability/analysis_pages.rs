@@ -94,6 +94,31 @@ impl Analyzer {
         ));
     }
 
+    /// How many pages a project or space has, and what its files take.
+    fn sizes(&mut self, id: Uuid) -> Option<(&mut u64, &mut i64)> {
+        let projects = (self.projects.iter_mut())
+            .map(|p| (p.record.id, &mut p.pages, &mut p.attachment_bytes));
+        let spaces =
+            (self.spaces.iter_mut()).map(|s| (s.id, &mut s.pages, &mut s.attachment_bytes));
+        projects
+            .chain(spaces)
+            .find(|(of, ..)| *of == id)
+            .map(|(_, pages, bytes)| (pages, bytes))
+    }
+
+    /// Every project and space, what to call it, and how many pages it has.
+    fn with_pages(&self) -> impl Iterator<Item = (Uuid, String, u64)> {
+        let projects = (self.projects.iter()).map(|p| {
+            let name = format!("project {}", super::format::clip(&p.record.key));
+            (p.record.id, name, p.pages)
+        });
+        projects.chain(
+            self.spaces
+                .iter()
+                .map(|s| (s.id, "the space".to_owned(), s.pages)),
+        )
+    }
+
     pub(super) fn attachment(&mut self, at: At, a: &AttachmentRecord) {
         let rec = format!("file {}", a.id);
         self.unique_id(at, &rec, a.id);
@@ -111,8 +136,8 @@ impl Analyzer {
         if a.name.contains('\0') || a.name.chars().count() > 1000 {
             self.bad_field(at, &rec, "name", "is not a valid file name");
         }
-        if let Some(p) = (self.projects.iter_mut()).find(|p| p.record.id == a.project_id) {
-            p.attachment_bytes = p.attachment_bytes.saturating_add(a.size_bytes);
+        if let Some((_, bytes)) = self.sizes(a.project_id) {
+            *bytes = bytes.saturating_add(a.size_bytes);
         }
         self.files.all.insert(a.id, a.project_id);
         self.files.unused.insert(a.id, a.project_id);
@@ -241,8 +266,8 @@ impl Analyzer {
         if !self.project_ref(at, &rec, p.project_id) {
             return;
         }
-        if let Some(s) = (self.projects.iter_mut()).find(|s| s.record.id == p.project_id) {
-            s.pages += 1;
+        if let Some((pages, _)) = self.sizes(p.project_id) {
+            *pages += 1;
         }
         if !paths::is_short_id(&p.short_id) {
             self.bad_field(at, &rec, "short_id", "is not a short id");
@@ -324,15 +349,12 @@ impl Analyzer {
         }
         problems.sort_unstable();
         let most = u64::try_from(pages::MAX_PAGES).unwrap_or(u64::MAX);
-        let full = self.projects.iter().filter(|p| p.pages > most);
-        let full: Vec<Finding> = full
-            .map(|p| {
+        let full: Vec<Finding> = (self.with_pages())
+            .filter(|(.., pages)| *pages > most)
+            .map(|(_, name, _)| {
                 Finding::new(
                     "too_many_pages",
-                    format!(
-                        "pages.ndjson: project {} has more than {most} pages",
-                        super::format::clip(&p.record.key)
-                    ),
+                    format!("pages.ndjson: {name} has more than {most} pages"),
                 )
             })
             .collect();
@@ -412,20 +434,16 @@ impl Analyzer {
                 "is not in page_versions.ndjson",
             ));
         }
-        let too_much: Vec<String> = (self.projects.iter())
-            .filter(|p| {
-                self.pages
-                    .text
-                    .get(&p.record.id)
-                    .is_some_and(|b| *b > pages::MAX_TEXT)
-            })
-            .map(|p| super::format::clip(&p.record.key))
+        let text = &self.pages.text;
+        let too_much: Vec<String> = (self.with_pages())
+            .filter(|(id, ..)| text.get(id).is_some_and(|b| *b > pages::MAX_TEXT))
+            .map(|(_, name, _)| name)
             .collect();
-        for key in too_much {
+        for name in too_much {
             self.error(Finding::new(
                 "too_much_text",
                 format!(
-                    "page_versions.ndjson: the pages of project {key} and their versions take more than {} GiB",
+                    "page_versions.ndjson: the pages of {name} and their versions take more than {} GiB",
                     pages::MAX_TEXT >> 30
                 ),
             ));

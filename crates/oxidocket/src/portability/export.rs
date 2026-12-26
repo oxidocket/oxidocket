@@ -28,9 +28,10 @@ use super::{
         FilterStarRecord, HistoryRecord, Includes, IssueRecord, IssueTypeRecord, LinkRecord,
         MANIFEST, MemberRecord, NotificationSettingsRecord, PageRecord, PageVersionRecord,
         ProjectRecord, ProviderRecord, SavedFilterRecord, Scope, ScopeKind, SettingsRecord,
-        StatusRecord, TransitionRecord, UserRecord, WatcherRecord, Weight,
+        SpaceRecord, StatusRecord, TransitionRecord, UserRecord, WatcherRecord, Weight,
     },
     io_err,
+    sealed::{self, Sealer},
     store::{self, NewArchive},
 };
 use crate::{
@@ -39,9 +40,10 @@ use crate::{
     attachments,
     crypto::SecretKey,
     error::{ApiError, ApiResult},
-    pi,
+    pi, spaces,
     state::AppState,
     users,
+    work::projects::Visibility,
 };
 
 /// The export job's payload (ids and flags only: it is shown to the requester).
@@ -51,6 +53,9 @@ pub struct ExportJob {
     /// Project scope: the projects exported together.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_ids: Vec<Uuid>,
+    /// Space scope: the personal space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<Uuid>,
     /// User emails (project scope: a matching hint for the importer).
     pub include_emails: bool,
     /// Password hashes (instance scope, explicit admin opt-in).
@@ -74,6 +79,9 @@ struct UserRow {
     last_login_at: Option<DateTime<Utc>>,
     password_hash: Option<String>,
 }
+
+const USER_COLUMNS: &str = "id, username_ct, display_name_ct, email_ct, avatar_url_ct, auth_source,
+    external_id_ct, is_admin, is_active, preferences, created_at, updated_at, last_login_at, password_hash";
 
 impl UserRow {
     /// The archive carries the address in plaintext (users own their data; the
@@ -119,6 +127,29 @@ impl UserRow {
                 password_hash: self.password_hash.filter(|_| req.include_password_hashes),
             }),
         })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SpaceRow {
+    id: Uuid,
+    name_ct: Option<Vec<u8>>,
+    owner_id: Option<Uuid>,
+    visibility: Visibility,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl SpaceRow {
+    fn into_record(self, key: &SecretKey) -> SpaceRecord {
+        SpaceRecord {
+            id: self.id,
+            name: spaces::open_name(key, self.id, self.name_ct.as_deref()),
+            owner_id: self.owner_id,
+            visibility: self.visibility,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 
@@ -206,7 +237,8 @@ fn referenced_users_sql() -> String {
     format!(
         "SELECT coalesce(array_agg(DISTINCT u), '{{}}') FROM (
              SELECT lead_id AS u FROM projects WHERE id = ANY($1)
-             UNION ALL SELECT created_by FROM projects WHERE id = ANY($1)
+             UNION ALL SELECT created_by FROM projects WHERE id = ANY($1) AND kind = 'team'
+             UNION ALL SELECT owner_id FROM projects WHERE id = ANY($1)
              UNION ALL SELECT user_id FROM project_members WHERE project_id = ANY($1)
              UNION ALL SELECT assignee_id FROM issues WHERE project_id = ANY($1)
              UNION ALL SELECT reporter_id FROM issues WHERE project_id = ANY($1)
@@ -251,6 +283,14 @@ impl Sink {
     }
 }
 
+fn encode<T: Serialize>(rows: &[T]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for row in rows {
+        super::format::line(row, &mut buf);
+    }
+    buf
+}
+
 /// The output side of a pass: the sink and (pass 2) the chunk writer.
 struct Out<'a> {
     write: Option<&'a mut PgConnection>,
@@ -258,6 +298,8 @@ struct Out<'a> {
     archive_id: Uuid,
     seq: i32,
     sink: Option<Sink>,
+    /// While a personal space is written into a full-instance archive.
+    sealer: Option<Sealer>,
 }
 
 impl Out<'_> {
@@ -270,16 +312,18 @@ impl Out<'_> {
             .sink
             .take()
             .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no sink")))?;
-        let (sink, chunks) = blocking(move || {
-            let mut buf = Vec::new();
-            for row in &rows {
-                super::format::line(row, &mut buf);
+        let mut sealer = self.sealer.take();
+        let (sink, sealer, chunks) = blocking(move || {
+            let mut buf = encode(&rows);
+            if let Some(sealer) = &mut sealer {
+                buf = encode(&sealer.write(&buf));
             }
             let chunks = sink.write(&buf).map_err(io_err)?;
-            Ok((sink, chunks))
+            Ok((sink, sealer, chunks))
         })
         .await?;
         self.sink = Some(sink);
+        self.sealer = sealer;
         self.store(chunks).await
     }
 
@@ -394,6 +438,8 @@ struct Plan<'a> {
     key: &'a SecretKey,
     projects: Vec<Uuid>,
     users: Vec<Uuid>,
+    /// Full-instance scope: the personal spaces and their owners.
+    spaces: Vec<(Uuid, Option<Uuid>)>,
     /// Boards and sprints of the exported projects (read once, in the
     /// agile team's canonical order).
     agile: AgileData,
@@ -411,10 +457,8 @@ async fn entity(
     let ids = Some(p.projects.as_slice());
     match e {
         Entity::Users => {
-            let sql = "SELECT id, username_ct, display_name_ct, email_ct, avatar_url_ct, auth_source, external_id_ct, is_admin,
-                        is_active, preferences, created_at, updated_at, last_login_at, password_hash
-                   FROM users WHERE id = ANY($1) ORDER BY id";
-            rows_try(read, sql.to_owned(), Some(&p.users), out, |r: UserRow| {
+            let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = ANY($1) ORDER BY id");
+            rows_try(read, sql, Some(&p.users), out, |r: UserRow| {
                 r.into_record(p.req, p.key)
             })
             .await
@@ -444,12 +488,31 @@ async fn entity(
             )
             .await
         }
-        Entity::Settings | Entity::Providers | Entity::NotificationSettings => Ok(()),
+        Entity::SealedSpaces if instance => {
+            for (space, owner) in &p.spaces {
+                sealed_space(read, out, p, *space, *owner).await?;
+            }
+            Ok(())
+        }
+        Entity::Settings
+        | Entity::Providers
+        | Entity::NotificationSettings
+        | Entity::SealedSpaces => Ok(()),
+        Entity::Spaces if instance => Ok(()),
+        Entity::Spaces => {
+            let sql = "SELECT p.id, n.name_ct, p.owner_id, p.visibility, p.created_at, p.updated_at
+                         FROM projects p LEFT JOIN space_names n ON n.project_id = p.id
+                        WHERE p.id = ANY($1) AND p.kind = 'personal'";
+            rows(read, sql.to_owned(), ids, out, |r: SpaceRow| {
+                r.into_record(p.key)
+            })
+            .await
+        }
         Entity::Projects => {
             let sql = format!(
                 "SELECT id, key, name, description, lead_id, visibility, color, icon, is_archived,
                         transitions_restricted, tickets_enabled, pages_enabled, issue_seq, created_by, created_at, updated_at, {}
-                   FROM projects WHERE id = ANY($1) ORDER BY key COLLATE \"C\"",
+                   FROM projects WHERE id = ANY($1) AND kind = 'team' ORDER BY key COLLATE \"C\"",
                 tokens("projects", "projects.id", &["description"])
             );
             rows(read, sql, ids, out, |r: Tokenised<ProjectRecord>| {
@@ -613,6 +676,55 @@ async fn entity(
     }
 }
 
+/// One personal space of a full-instance archive: the records of its owner's
+/// archive, sealed (see [`sealed`]).
+async fn sealed_space(
+    read: &mut PgConnection,
+    out: &mut Out<'_>,
+    p: &Plan<'_>,
+    space: Uuid,
+    owner: Option<Uuid>,
+) -> ApiResult<()> {
+    // Those who can read it, as they are in the archive.
+    let readers: Vec<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS} FROM users
+          WHERE id = $2 OR id IN (SELECT user_id FROM project_members WHERE project_id = $1)"
+    )))
+    .bind(space)
+    .bind(owner)
+    .fetch_all(&mut *read)
+    .await?;
+    let mut people = BTreeMap::new();
+    for r in readers {
+        let user = r.into_record(p.req, p.key)?;
+        people.insert(user.id, sealed::person_digest(&user));
+    }
+    let own = ExportJob {
+        scope: ScopeKind::Space,
+        project_ids: Vec::new(),
+        space_id: Some(space),
+        include_emails: false,
+        include_password_hashes: false,
+    };
+    let plan = Plan {
+        req: &own,
+        key: p.key,
+        projects: vec![space],
+        users: Vec::new(),
+        spaces: Vec::new(),
+        agile: AgileData::default(),
+    };
+    out.sealer = Some(Sealer::new(p.key, space, owner, &people));
+    for e in Entity::ALL.iter().filter(|e| e.in_a_space()) {
+        if let Some(sealer) = &mut out.sealer {
+            sealer.file(*e);
+        }
+        Box::pin(entity(read, out, *e, &plan)).await?;
+    }
+    let last = out.sealer.take().map(Sealer::finish);
+    out.flush(last.into_iter().collect()).await
+}
+
 /// Saved filters in scope: all of them, or those shared with the projects.
 fn filters_where(instance: bool) -> &'static str {
     if instance {
@@ -635,7 +747,7 @@ async fn cached<T: Clone + Serialize + Send + 'static>(
 
 pub fn filename(scope: &Scope, at: DateTime<Utc>) -> String {
     let name = match scope.project_keys.as_slice() {
-        [] => "instance".to_owned(),
+        [] => scope.kind.as_str().to_owned(),
         [one] => one.to_lowercase(),
         [first, rest @ ..] => format!("{}-and-{}-more", first.to_lowercase(), rest.len()),
     };
@@ -715,7 +827,25 @@ pub async fn run(
     if !instance && projects.len() != req.project_ids.len() {
         return Err(ApiError::not_found("project"));
     }
-    let project_ids: Vec<Uuid> = projects.iter().map(|p| p.0).collect();
+    // All of them, or the one that its owner asked for, if it still is theirs.
+    let spaces: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, owner_id FROM projects
+          WHERE kind = 'personal' AND ($1 OR (id = $2 AND owner_id = $3)) ORDER BY id",
+    )
+    .bind(instance)
+    .bind(req.space_id)
+    .bind(requester)
+    .fetch_all(&mut *read)
+    .await?;
+    let own_space = req.scope == ScopeKind::Space;
+    if own_space && spaces.is_empty() {
+        return Err(ApiError::not_found("space"));
+    }
+    let project_ids: Vec<Uuid> = if own_space {
+        spaces.iter().map(|s| s.0).collect()
+    } else {
+        projects.iter().map(|p| p.0).collect()
+    };
     let users: Vec<Uuid> = if instance {
         sqlx::query_scalar("SELECT coalesce(array_agg(id), '{}') FROM users")
             .fetch_one(&mut *read)
@@ -747,6 +877,7 @@ pub async fn run(
         key: &state.config.secret_key,
         projects: project_ids.clone(),
         users,
+        spaces,
         agile,
     };
     #[allow(clippy::cast_precision_loss)] // progress only
@@ -765,6 +896,7 @@ pub async fn run(
             write: None,
             archive_id,
             seq: 0,
+            sealer: None,
             sink: Some(Sink::Measure(MemberStats::default())),
         };
         entity(&mut read, &mut out, *e, &plan).await?;
@@ -789,13 +921,14 @@ pub async fn run(
         password_hashes: req.include_password_hashes && instance,
     };
     let created_at = Utc::now();
-    let manifest = codec::manifest(
+    let mut manifest = codec::manifest(
         scope.clone(),
         includes,
         created_at,
         counts.clone(),
         entries.clone(),
     );
+    manifest.spaces_key = instance.then(|| sealed::key_id(&state.config.secret_key));
 
     // Pass 2: write the archive.
     let mut write = sqlx::Connection::begin(&mut *write_conn).await?;
@@ -834,6 +967,7 @@ pub async fn run(
             write: Some(&mut write),
             archive_id,
             seq,
+            sealer: None,
             sink: Some(Sink::Pack(packer)),
         };
         entity(&mut read, &mut out, *e, &plan).await?;
@@ -854,6 +988,7 @@ pub async fn run(
         write: Some(&mut write),
         archive_id,
         seq,
+        sealer: None,
         sink: None,
     };
     out.store(chunks).await?;
@@ -870,6 +1005,8 @@ pub async fn run(
         }));
     }
     warnings.extend(import_warnings(&entries, too_compact));
+    // Administrators can read the results of jobs.
+    let counts = (!own_space).then_some(counts);
     Ok(json!({
         "archive_id": stored.id,
         "filename": stored.filename,

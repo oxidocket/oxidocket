@@ -28,11 +28,11 @@ use super::{
     Heartbeat,
     analysis::Analysis,
     codec::{self, At},
-    format::{FormatError, clip},
+    format::{FormatError, ScopeKind, clip},
     limits_for,
     plan::{self, Failure, ImportOptions, Upload},
     store,
-    write::{Forward, InFlight, Writer},
+    write::{Forward, Import, InFlight, Writer},
 };
 use crate::{
     audit,
@@ -198,7 +198,12 @@ pub async fn apply(
     );
     let cause = source.cause();
     let limits = limits_for(&stored.source);
-    let mut forward = Forward::new(tx_records);
+    let mut forward = Forward::new(
+        tx_records,
+        &state.config.secret_key,
+        plan.scope,
+        res.spaces.clone(),
+    );
     let reader =
         tokio::task::spawn_blocking(move || codec::read(source, &limits, &mut forward).map(|_| ()));
     let total = analysis.counts.values().sum::<u64>().max(1);
@@ -214,8 +219,11 @@ pub async fn apply(
         &state.events,
         &state.config.secret_key,
         &res,
-        plan.scope,
-        stored.created_by,
+        Import {
+            id: import_id,
+            scope: plan.scope,
+            by: stored.created_by,
+        },
         mentions,
     );
     let mut done = 0u64;
@@ -244,10 +252,14 @@ pub async fn apply(
         .collect();
     let user_map: BTreeMap<String, Uuid> =
         res.users.iter().map(|(a, l)| (a.to_string(), *l)).collect();
-    let warnings: Vec<Value> = plan
-        .warnings
-        .iter()
-        .map(|w| json!({ "code": w.code, "message": w.message }))
+    // They name people.
+    let warnings: Vec<Value> = (plan.warnings.iter().enumerate())
+        .map(|(n, w)| {
+            let at = sealed_json::path(&sealed_json::path("warnings", n), "message");
+            let key = &state.config.secret_key;
+            let message = sealed_json::seal(key, RESULT_DOMAIN, import_id, &at, &w.message);
+            json!({ "code": w.code, "message": message })
+        })
         .collect();
     // Every account created, under the username it got here (another one
     // when the archive's was taken: `archive_username` differs then).
@@ -271,6 +283,7 @@ pub async fn apply(
         "import_id": import_id,
         "counts": analysis.counts,
         "projects": projects,
+        "spaces": res.spaces.len(),
         "user_map": user_map,
         "users_created": users_created,
         "ids_regenerated": regenerated,
@@ -321,7 +334,9 @@ pub async fn apply(
             data: json!({
                 "scope": plan.scope.as_str(),
                 "source": stored.source,
-                "counts": analysis.counts,
+                // What is in someone's space is not for the log.
+                "counts": (plan.scope != ScopeKind::Space).then_some(&analysis.counts),
+                "spaces": res.spaces.len(),
                 // Imports can create accounts (and administrators): name them.
                 "users_created": created,
                 "entry": entry,

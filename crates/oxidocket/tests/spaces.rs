@@ -773,7 +773,7 @@ async fn new_accounts_cannot_have_the_name_of_a_space(pool: PgPool) {
 }
 
 /// People who arrive with an archive get another username if a space has theirs,
-/// and spaces are not in archives of projects.
+/// and spaces are not in archives of projects, nor open in those of instances.
 #[sqlx::test(migrator = "oxidocket::db::MIGRATOR")]
 async fn imported_people_get_free_names(pool: PgPool) {
     let a = TestApp::new(pool.clone());
@@ -811,7 +811,9 @@ async fn imported_people_get_free_names(pool: PgPool) {
     for (name, data) in &archived {
         let data = String::from_utf8_lossy(data);
         for hidden in [id(&s), id(&p), SENTINEL, "ada@example.com", "ticket 7"] {
-            assert!(!data.contains(hidden), "{hidden} in {name}");
+            // Which spaces there are is on the administrators' list.
+            let known = hidden == id(&s) && name == "sealed_spaces.ndjson";
+            assert!(known || !data.contains(hidden), "{hidden} in {name}");
         }
     }
     let (c, name) = fresh_instance(&pool).await;

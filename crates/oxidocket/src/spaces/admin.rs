@@ -234,7 +234,7 @@ pub async fn reassign(
         .await?;
     end_access(w.conn, id, None).await?;
     if named_after_a_person(w.conn, id).await? {
-        rename_after(w, id, new_owner).await?;
+        rename_after(w, id, Some(new_owner)).await?;
     }
     if let Some(old_owner) = old_owner {
         notifications::space_reassigned(w.conn, w.events, old_owner, viewer, id).await?;
@@ -256,9 +256,17 @@ async fn named_after_a_person(conn: &mut PgConnection, id: Uuid) -> ApiResult<bo
 }
 
 /// Name a space after its new owner: their username, or the first of
-/// `<username>-2`, `<username>-3`, ... that they can have.
-async fn rename_after(w: &mut Writer<'_>, id: Uuid, owner: Uuid) -> ApiResult<()> {
-    let username = users::get(&mut *w.conn, w.secret, owner).await?.username;
+/// `<username>-2`, `<username>-3`, ... that they can have. Without an owner it
+/// is `space-2`, `space-3`, ... (`space` is reserved).
+pub(super) async fn rename_after(
+    w: &mut Writer<'_>,
+    id: Uuid,
+    owner: Option<Uuid>,
+) -> ApiResult<()> {
+    let username = match owner {
+        Some(owner) => users::get(&mut *w.conn, w.secret, owner).await?.username,
+        None => "space".to_owned(),
+    };
     let stem: String = username.chars().take(users::MAX_USERNAME - 4).collect();
     let numbered = (2..1000).map(|n| format!("{stem}-{n}"));
     for name in std::iter::once(username).chain(numbered) {

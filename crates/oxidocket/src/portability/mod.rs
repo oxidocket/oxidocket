@@ -24,6 +24,7 @@
 
 pub mod analysis;
 mod analysis_pages;
+pub mod analysis_spaces;
 pub mod apply;
 pub mod codec;
 pub mod export;
@@ -31,6 +32,8 @@ pub mod format;
 pub mod jira;
 pub mod oql;
 pub mod plan;
+mod plan_spaces;
+pub mod sealed;
 pub mod staged;
 pub mod store;
 pub mod text;

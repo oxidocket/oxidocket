@@ -110,13 +110,13 @@ pub async fn unavailable<'e>(
     .await
 }
 
-/// Give the space of `owner` a name, and hold the one it had. False if the name
+/// Give the space of `owner` (`None`: of nobody) a name, and hold the one it had. False if the name
 /// is not for them.
 pub(super) async fn set(
     conn: &mut PgConnection,
     key: &SecretKey,
     space: Uuid,
-    owner: Uuid,
+    owner: Option<Uuid>,
     name: &str,
 ) -> ApiResult<bool> {
     let index = username_index(key, name);
@@ -137,7 +137,7 @@ pub(super) async fn set(
 async fn release(
     conn: &mut PgConnection,
     space: Uuid,
-    owner: Uuid,
+    owner: Option<Uuid>,
     keep: Option<&[u8]>,
 ) -> ApiResult<()> {
     sqlx::query("SELECT release_space_name($1, $2, $3)")

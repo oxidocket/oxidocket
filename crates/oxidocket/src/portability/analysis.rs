@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     analysis_pages::{Files, Pages},
+    analysis_spaces::{Sealed, SpaceSummary},
     codec::{At, Visitor},
     format::{
         Entity, FormatError, Manifest, ProjectRecord, ProviderRecord, Record, ScopeKind,
@@ -24,6 +25,7 @@ use super::{
     },
 };
 use crate::{
+    crypto::SecretKey,
     error::ApiError,
     work::{
         import::{
@@ -122,6 +124,8 @@ pub struct Analysis {
     pub manifest: Manifest,
     pub users: Vec<UserSummary>,
     pub projects: Vec<ProjectSummary>,
+    #[serde(default)]
+    pub spaces: Vec<SpaceSummary>,
     pub providers: Vec<ProviderRecord>,
     /// Instance settings are included (instance archives).
     pub settings: Option<super::format::SettingsRecord>,
@@ -161,12 +165,15 @@ struct IssueIdx {
 
 /// The [`Visitor`] that builds an [`Analysis`].
 pub struct Analyzer {
-    expected: ScopeKind,
-    manifest: Option<Manifest>,
+    pub(super) expected: ScopeKind,
+    pub(super) key: SecretKey,
+    pub(super) manifest: Option<Manifest>,
     users: Vec<UserSummary>,
-    user_ids: HashSet<Uuid>,
+    pub(super) user_ids: HashSet<Uuid>,
     pub(super) projects: Vec<ProjectSummary>,
-    project_keys: HashMap<Uuid, String>,
+    pub(super) spaces: Vec<SpaceSummary>,
+    pub(super) sealed: Sealed,
+    pub(super) project_keys: HashMap<Uuid, String>,
     providers: Vec<ProviderRecord>,
     settings: Option<super::format::SettingsRecord>,
     types: HashMap<Uuid, (Uuid, i16)>,
@@ -179,7 +186,7 @@ pub struct Analyzer {
     links: HashSet<(Uuid, Uuid, super::format::LinkKind)>,
     watchers: HashSet<(Uuid, Uuid)>,
     counts: BTreeMap<String, u64>,
-    errors: Vec<Finding>,
+    pub(super) errors: Vec<Finding>,
     suppressed: u64,
     warnings: Vec<Finding>,
     boards: HashMap<Uuid, Uuid>,
@@ -191,13 +198,16 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
-    pub fn new(expected: ScopeKind) -> Self {
+    pub fn new(expected: ScopeKind, key: &SecretKey) -> Self {
         Self {
             expected,
+            key: key.clone(),
             manifest: None,
             users: Vec::new(),
             user_ids: HashSet::new(),
             projects: Vec::new(),
+            spaces: Vec::new(),
+            sealed: Sealed::default(),
             project_keys: HashMap::new(),
             providers: Vec::new(),
             settings: None,
@@ -364,7 +374,7 @@ impl Analyzer {
     }
 
     #[allow(clippy::too_many_lines)] // one arm per entity type
-    fn check(&mut self, at: At, record: Record) {
+    pub(super) fn check(&mut self, at: At, record: Record) {
         *self
             .counts
             .entry(at.entity.count_key().to_owned())
@@ -374,6 +384,9 @@ impl Analyzer {
                 let name = u.username.clone();
                 self.unique_id(at, &name, u.id);
                 self.user_ids.insert(u.id);
+                if self.expected == ScopeKind::Instance {
+                    self.sealed.note(&u);
+                }
                 let has_password = u
                     .account
                     .as_ref()
@@ -457,6 +470,8 @@ impl Analyzer {
                     status_ids: Vec::new(),
                 });
             }
+            Record::Spaces(s) => self.space(at, s),
+            Record::SealedSpaces(b) => self.sealed_space(&b),
             Record::Members(m) => {
                 let rec = format!(
                     "member {} of {}",
@@ -467,6 +482,7 @@ impl Analyzer {
                 );
                 self.project_ref(at, &rec, m.project_id);
                 self.user_ref(at, &rec, "user_id", Some(m.user_id));
+                self.space_member(at, &rec, &m);
             }
             Record::IssueTypes(t) => {
                 let rec = t.name.clone();
@@ -932,12 +948,19 @@ impl Analyzer {
     }
 
     pub fn finish(mut self) -> Result<Analysis, FormatError> {
+        self.finish_sealed();
         let manifest = self
             .manifest
             .take()
             .ok_or_else(|| FormatError::new("the archive has no manifest.json"))?;
         if self.expected == ScopeKind::Project && self.projects.is_empty() {
             self.error(Finding::new("no_projects", "the archive holds no project"));
+        }
+        if self.expected == ScopeKind::Space && self.spaces.is_empty() {
+            self.error(Finding::new(
+                "no_space",
+                "the archive holds no personal space",
+            ));
         }
         self.finish_pages();
         self.finish_files();
@@ -950,6 +973,7 @@ impl Analyzer {
             manifest,
             users: self.users,
             projects: self.projects,
+            spaces: self.spaces,
             providers: self.providers,
             settings: self.settings,
             counts: self.counts,
@@ -1006,11 +1030,18 @@ pub fn issue_import(i: &super::format::IssueRecord) -> ImportedIssue {
 
 impl Visitor for Analyzer {
     fn manifest(&mut self, m: &Manifest) -> Result<(), FormatError> {
+        // Both are uploaded in the same place.
+        if m.scope.kind == ScopeKind::Space && self.expected == ScopeKind::Project {
+            self.expected = ScopeKind::Space;
+        }
         // Refuse the wrong kind of archive at once, before reading the rest.
         if m.scope.kind != self.expected {
             return Err(FormatError::new(match self.expected {
-                ScopeKind::Project => {
+                ScopeKind::Project | ScopeKind::Space => {
                     "this is a full-instance archive: import it with POST /admin/import"
+                }
+                ScopeKind::Instance if m.scope.kind == ScopeKind::Space => {
+                    "this is the archive of a personal space: import it with POST /projects/import"
                 }
                 ScopeKind::Instance => {
                     "this is a project archive: import it with POST /projects/import"
@@ -1022,11 +1053,7 @@ impl Visitor for Analyzer {
     }
 
     fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
-        if self.expected == ScopeKind::Project
-            && let Some(what) = super::format::instance_only(&record)
-        {
-            return Err(super::format::scope_error(at.file(), at.line, what));
-        }
+        super::format::check_scope(self.expected, at.file(), at.line, &record)?;
         self.check(at, record);
         Ok(())
     }

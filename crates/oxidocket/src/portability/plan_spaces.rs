@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Which personal spaces of an archive are imported, and for whom.
+//!
+//! A space of a full-instance archive goes back to its owner or to nobody: only
+//! to the account with the same id. An administrator who maps the owner to
+//! someone else, or whose archive holds a space that is here already, gets a
+//! warning and not the space. Giving one away is what
+//! `POST /admin/spaces/{id}/owner` is for, with its rules and its notice.
+//!
+//! The archive that an owner made of their own space is not sealed, so whoever
+//! has it can read it anyway. It goes to the account that its owner is matched
+//! with, unless the owner's own account is here.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+use sqlx::PgConnection;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{
+    analysis::{Analysis, Finding},
+    analysis_spaces::{SpaceProblem, SpaceSummary},
+    format::{ScopeKind, clip},
+    plan::{Resolution, UserPlan},
+};
+use crate::{crypto::SecretKey, error::ApiResult, spaces};
+
+/// A personal space of the archive. Not its name, or what it holds.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SpacePlan {
+    /// The username of its owner in the archive. `null`: its owner's account was
+    /// deleted.
+    pub owner: Option<String>,
+    /// `false`: it is left out. A warning says why.
+    pub imported: bool,
+}
+
+/// What is here already.
+struct Here {
+    /// Those of the archive's spaces whose id is in use.
+    ids: HashSet<Uuid>,
+    /// Owner -> their space.
+    owners: HashMap<Uuid, Uuid>,
+    /// Those of the archive's owners who have an account here, by id.
+    accounts: HashSet<Uuid>,
+}
+
+async fn here(conn: &mut PgConnection, analysis: &Analysis, res: &Resolution) -> ApiResult<Here> {
+    let ids: Vec<Uuid> = analysis.spaces.iter().map(|s| s.id).collect();
+    let owners: Vec<Uuid> = analysis.spaces.iter().filter_map(|s| s.owner_id).collect();
+    let locals: Vec<Uuid> = owners
+        .iter()
+        .filter_map(|o| res.users.get(o).copied())
+        .collect();
+    let taken: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+    let have: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT owner_id, id FROM projects WHERE owner_id = ANY($1)")
+            .bind(&locals)
+            .fetch_all(&mut *conn)
+            .await?;
+    let accounts: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1)")
+        .bind(&owners)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(Here {
+        ids: taken.into_iter().collect(),
+        owners: have.into_iter().collect(),
+        accounts: accounts.into_iter().collect(),
+    })
+}
+
+pub(super) async fn plan_spaces(
+    conn: &mut PgConnection,
+    key: &SecretKey,
+    analysis: &Analysis,
+    users: &[UserPlan],
+    res: &mut Resolution,
+    errors: &mut Vec<Finding>,
+    warnings: &mut Vec<Finding>,
+) -> ApiResult<Vec<SpacePlan>> {
+    if analysis.spaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut here = here(conn, analysis, res).await?;
+    let instance = analysis.manifest.scope.kind == ScopeKind::Instance;
+    let named: HashMap<Uuid, &UserPlan> = users.iter().map(|u| (u.archive_id, u)).collect();
+    let mut plans = Vec::with_capacity(analysis.spaces.len());
+    let mut unshared = false;
+    for s in &analysis.spaces {
+        let owner = s.owner_id.and_then(|o| named.get(&o).copied());
+        let whose = owner.map_or_else(
+            || "a personal space without an owner".to_owned(),
+            |u| format!("the personal space of {}", clip(&u.username)),
+        );
+        let refused = if instance {
+            refuse_restore(s, res, &here)
+        } else {
+            refuse_own(conn, s, res, &here).await?
+        };
+        let imported = refused.is_none();
+        if let Some((code, why)) = refused {
+            let finding = Finding::new(code, format!("{whose} {why}"));
+            if instance {
+                &mut *warnings
+            } else {
+                &mut *errors
+            }
+            .push(finding);
+        } else {
+            let local = s.owner_id.and_then(|o| res.users.get(&o).copied());
+            if let Some(local) = local {
+                here.owners.insert(local, s.id);
+            }
+            // Only the owner's own archive can be a copy.
+            if here.ids.contains(&s.id) {
+                res.remap.insert(s.id);
+            }
+            res.spaces.insert(s.id);
+            let keeps = |m: &&Uuid| res.users.get(*m) == Some(*m);
+            unshared |= instance && !s.members.iter().all(|m| keeps(&m));
+            let name = s
+                .record
+                .as_ref()
+                .map(|r| r.name.as_str())
+                .unwrap_or_default();
+            if !spaces::import::name_is_free(conn, key, name, local).await? {
+                warnings.push(Finding::new(
+                    "space_renamed",
+                    format!("{whose} gets another name, because its own is not free here"),
+                ));
+            }
+            if !instance && owner.is_some_and(UserPlan::is_new_and_inactive) {
+                warnings.push(Finding::new(
+                    "space_owner_inactive",
+                    format!("{whose} goes to a new account that nobody can sign on to yet: activate it, or map its owner to an existing account with user_mapping"),
+                ));
+            }
+        }
+        plans.push(SpacePlan {
+            owner: owner.map(|u| u.username.clone()),
+            imported,
+        });
+    }
+    if unshared {
+        warnings.push(Finding::new(
+            "space_unshared",
+            "some people have another account here than in the archive: personal spaces that others shared with them are not shared with them any more",
+        ));
+    }
+    Ok(plans)
+}
+
+/// Why a space of a full-instance archive is left out.
+fn refuse_restore(
+    s: &SpaceSummary,
+    res: &Resolution,
+    here: &Here,
+) -> Option<(&'static str, &'static str)> {
+    match s.problem {
+        Some(SpaceProblem::OtherKey) => {
+            return Some((
+                "space_other_key",
+                "is left out: it is sealed with the secret key of the instance that it comes from (OXIDOCKET_SECRET_KEY), and this one has another. Import the archive into an instance with the same key, or let the owner export the space",
+            ));
+        }
+        Some(SpaceProblem::Damaged) => {
+            return Some((
+                "space_damaged",
+                "is left out: it, or the account of someone who can read it, was changed since the export",
+            ));
+        }
+        None => {}
+    }
+    if here.ids.contains(&s.id) {
+        return Some(("space_exists", "is left out: it is here already"));
+    }
+    let owner = s.owner_id?;
+    if res.users.get(&owner) != Some(&owner) {
+        return Some((
+            "space_owner_differs",
+            "is left out: a personal space goes back to the same account only, and its owner has another one here. Map the owner to \"create\" with user_mapping, or let them export the space themselves",
+        ));
+    }
+    if here.owners.contains_key(&owner) {
+        return Some((
+            "space_owner_has_one",
+            "is left out: its owner has another one here",
+        ));
+    }
+    None
+}
+
+/// Why the archive that an owner made of their own space cannot be imported.
+async fn refuse_own(
+    conn: &mut PgConnection,
+    s: &SpaceSummary,
+    res: &Resolution,
+    here: &Here,
+) -> ApiResult<Option<(&'static str, &'static str)>> {
+    if !spaces::is_on(conn).await? {
+        return Ok(Some((
+            "personal_spaces_off",
+            "cannot be imported: personal spaces are switched off on this instance",
+        )));
+    }
+    let Some(owner) = s.owner_id else {
+        return Ok(Some(("space_without_owner", "cannot be imported")));
+    };
+    let Some(local) = res.users.get(&owner) else {
+        // Its owner needs a decision first, which is an error of its own.
+        return Ok(Some((
+            "space_owner_differs",
+            "cannot be imported before it is clear who its owner is here",
+        )));
+    };
+    if here.accounts.contains(&owner) && *local != owner {
+        return Ok(Some((
+            "space_owner_differs",
+            "cannot go to someone else: its owner has an account here",
+        )));
+    }
+    if here.owners.contains_key(local) {
+        return Ok(Some((
+            "space_owner_has_one",
+            "cannot be imported: the account that would get it has a personal space",
+        )));
+    }
+    Ok(None)
+}

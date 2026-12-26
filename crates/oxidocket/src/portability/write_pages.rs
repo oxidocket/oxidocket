@@ -19,7 +19,7 @@ use super::{
 use crate::{
     attachments::{
         self,
-        import::{ImportedFile, drop_unused, insert_files, put_chunk},
+        import::{ImportedFile, drop_unused, insert_files, put_chunk, share_kind},
     },
     chunks::Chunker,
     pages::{
@@ -44,6 +44,10 @@ pub(super) struct Contents {
     /// The files and contents that were written, by their ids here.
     file_ids: Vec<Uuid>,
     content_ids: HashSet<Uuid>,
+    /// Archive content id -> its size and hash.
+    known: HashMap<Uuid, (i64, String)>,
+    /// The contents that have their bytes.
+    written: HashSet<Uuid>,
     /// The contents that need their bytes. `None` until those come.
     wanted: Option<HashSet<Uuid>>,
     /// The content that is being written.
@@ -87,7 +91,17 @@ impl Writer<'_> {
             if taken.contains(&a.id) && !copy {
                 self.regenerated += 1;
             }
-            // Files of this import share a content, but not with older ones.
+            // The files of an archive share a content, but not with older ones.
+            // Those of a sealed space can only have the same one as a project if
+            // it is the same: the project's could have been changed.
+            let is = (a.size_bytes, a.sha256.to_ascii_lowercase());
+            let known = (self.contents.known)
+                .entry(a.content_id)
+                .or_insert_with(|| is.clone());
+            if *known != is {
+                *known = is;
+                self.ids.fresh(a.content_id);
+            }
             let content_id = if let Some(new) = self.ids.changed(a.content_id) {
                 new
             } else if self.contents.content_ids.contains(&a.content_id) {
@@ -231,7 +245,9 @@ impl Writer<'_> {
     /// the space that the pages of each project take.
     async fn finish_texts(&mut self) -> Result<(), ApplyError> {
         let contents: Vec<Uuid> = self.contents.content_ids.iter().copied().collect();
-        let wanted = drop_unused(self.conn, &self.contents.file_ids, &contents).await?;
+        let mut wanted = drop_unused(self.conn, &self.contents.file_ids, &contents).await?;
+        wanted.retain(|c| !self.contents.written.contains(c));
+        share_kind(self.conn, &self.contents.file_ids).await?;
         self.contents.wanted = Some(wanted);
         let projects: HashSet<Uuid> = self.contents.current.values().map(|c| c.0).collect();
         for project in projects {
@@ -254,6 +270,7 @@ impl Writer<'_> {
         if !wanted.is_some_and(|w| w.contains(&content)) {
             return Ok(());
         }
+        self.contents.written.insert(content);
         let Some((_, chunker)) = self.contents.writing.as_mut() else {
             return Ok(());
         };
@@ -281,5 +298,16 @@ impl Writer<'_> {
             self.finish_texts().await?;
         }
         self.end_file_data().await
+    }
+
+    /// Everything before is written, and a personal space begins. Its files and
+    /// pages come after the texts and files of the projects.
+    pub(super) async fn begin_space(&mut self) -> Result<(), ApplyError> {
+        self.flush().await?;
+        self.finish_contents().await?;
+        self.contents.current.clear();
+        self.contents.file_ids.clear();
+        self.contents.wanted = None;
+        Ok(())
     }
 }

@@ -88,6 +88,19 @@ pub async fn drop_unused(
     Ok(left.into_iter().collect())
 }
 
+/// Imported `files` whose bytes are here already, for other files of the same
+/// import: they are of the same kind.
+pub async fn share_kind(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE attachments a SET media_type = b.media_type FROM attachments b
+          WHERE a.id = ANY($1) AND b.content_id = a.content_id AND b.id <> ALL($1)",
+    )
+    .bind(files)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Store the chunk `seq` of a content. The first says what kind of file it is.
 pub async fn put_chunk(
     conn: &mut PgConnection,

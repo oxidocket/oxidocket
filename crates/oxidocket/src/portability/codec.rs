@@ -648,6 +648,7 @@ pub fn manifest(
         scope,
         created_at,
         includes,
+        spaces_key: None,
         counts,
         files,
     }

@@ -191,6 +191,35 @@ pub struct TransitionRecord {
     pub to_status_id: Uuid,
 }
 
+/// A personal space (`project_id` of its members, files and pages is its id).
+/// Plain only in the archive that its owner asked for; in a full-instance
+/// archive it is sealed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub owner_id: Option<Uuid>,
+    pub visibility: Visibility,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A piece of a personal space in a full-instance archive (see
+/// [`sealed`](super::sealed)): at most 1 MiB, sealed, in base64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedSpaceRecord {
+    pub space_id: Uuid,
+    pub owner_id: Option<Uuid>,
+    /// From 0, without gaps.
+    pub seq: i32,
+    /// Nothing of the space comes after this one.
+    pub last: bool,
+    #[serde(with = "base64_bytes")]
+    pub data: Vec<u8>,
+}
+
 /// A file that a text of its project refers to. Its media type is not here: it
 /// is found from the bytes again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -465,6 +494,7 @@ define_entities! {
     Settings, settings, SettingsRecord, "instance_settings.ndjson";
     Providers, providers, ProviderRecord, "auth_providers.ndjson";
     Projects, projects, ProjectRecord, "projects.ndjson";
+    Spaces, spaces, SpaceRecord, "spaces.ndjson";
     Members, members, MemberRecord, "members.ndjson";
     IssueTypes, issue_types, IssueTypeRecord, "issue_types.ndjson";
     Statuses, statuses, StatusRecord, "statuses.ndjson";
@@ -486,24 +516,44 @@ define_entities! {
     NotificationSettings, notification_settings, NotificationSettingsRecord, "notification_settings.ndjson";
     PageVersions, page_versions, PageVersionRecord, "page_versions.ndjson";
     AttachmentData, attachment_data, AttachmentDataRecord, "attachment_data.ndjson";
+    SealedSpaces, sealed_spaces, SealedSpaceRecord, "sealed_spaces.ndjson";
 }
 
 impl Entity {
     /// Files written only to instance archives (project archives leave them
     /// out entirely, so readers that predate them see nothing new).
     pub fn instance_only_file(self) -> bool {
-        matches!(self, Self::NotificationSettings)
+        matches!(self, Self::NotificationSettings | Self::SealedSpaces)
+    }
+
+    /// What a personal space consists of.
+    pub fn in_a_space(self) -> bool {
+        matches!(
+            self,
+            Self::Spaces
+                | Self::Members
+                | Self::Attachments
+                | Self::Pages
+                | Self::PageVersions
+                | Self::AttachmentData
+        )
     }
 
     /// Mostly text or bytes that may well repeat, in few and long records:
     /// that they compress a lot does not make an archive suspicious.
     pub fn is_bulk(self) -> bool {
-        matches!(self, Self::PageVersions | Self::AttachmentData)
+        matches!(
+            self,
+            Self::PageVersions | Self::AttachmentData | Self::SealedSpaces
+        )
     }
 
     /// The check of an archive keeps something of each record.
     pub fn is_remembered(self) -> bool {
-        !matches!(self, Self::History | Self::AttachmentData)
+        !matches!(
+            self,
+            Self::History | Self::AttachmentData | Self::SealedSpaces
+        )
     }
 }
 
@@ -560,6 +610,12 @@ impl Weight for AttachmentDataRecord {
     }
 }
 
+impl Weight for SealedSpaceRecord {
+    fn weight(&self) -> usize {
+        ROW_WEIGHT + self.data.len() * 3
+    }
+}
+
 impl Weight for HistoryRecord {
     fn weight(&self) -> usize {
         ROW_WEIGHT
@@ -582,6 +638,7 @@ small_records!(
     UserRecord,
     ProviderRecord,
     ProjectRecord,
+    SpaceRecord,
     MemberRecord,
     IssueTypeRecord,
     StatusRecord,
@@ -641,6 +698,8 @@ impl Dataset {
         self.users.sort_by_key(|u| u.id);
         self.providers.sort_by_key(|p| p.id);
         self.projects.sort_by(|a, b| a.key.cmp(&b.key));
+        self.spaces.sort_by_key(|s| s.id);
+        self.sealed_spaces.sort_by_key(|b| (b.space_id, b.seq));
         self.members.sort_by_key(|m| (m.project_id, m.user_id));
         self.issue_types
             .sort_by_key(|t| (t.project_id, t.position, t.id));
@@ -685,9 +744,8 @@ impl Dataset {
 /// What a record carries that only a full-instance archive may contain:
 /// instance settings, SSO providers, account state and sign-in identities,
 /// saved filters that are not shared with a project, and notification
-/// settings. A project archive
-/// with any of these is refused, on upload and again at apply.
-pub fn instance_only(record: &Record) -> Option<&'static str> {
+/// settings.
+fn instance_only(record: &Record) -> Option<&'static str> {
     match record {
         Record::Settings(_) => Some("instance settings"),
         Record::Providers(_) => Some("single sign-on providers"),
@@ -706,12 +764,44 @@ pub fn instance_only(record: &Record) -> Option<&'static str> {
     }
 }
 
-/// The refusal for [`instance_only`] data in a project archive.
-pub fn scope_error(file: &str, line: u64, what: &str) -> FormatError {
-    FormatError::new(format!(
+/// Refuse a record that an archive of this scope cannot have, on upload and
+/// again at apply: a project archive never touches instance-wide data, that of a
+/// space nothing else, and spaces are never plain in a full-instance archive.
+pub fn check_scope(
+    scope: ScopeKind,
+    file: &str,
+    line: u64,
+    record: &Record,
+) -> Result<(), FormatError> {
+    if scope == ScopeKind::Instance {
+        return match record {
+            Record::Spaces(_) => Err(FormatError::new(format!(
+                "{file} line {line}: personal spaces in a full-instance archive must be sealed"
+            ))),
+            _ => Ok(()),
+        };
+    }
+    let entity = record.entity();
+    let what = match instance_only(record) {
+        Some(what) => what,
+        None if entity == Entity::SealedSpaces => "sealed personal spaces",
+        None if scope == ScopeKind::Project && entity == Entity::Spaces => {
+            return Err(FormatError::new(format!(
+                "{file} line {line}: a project archive cannot have personal spaces"
+            )));
+        }
+        None if scope == ScopeKind::Space && !(entity.in_a_space() || entity == Entity::Users) => {
+            return Err(FormatError::new(format!(
+                "{file} line {line}: the archive of a personal space cannot have this"
+            )));
+        }
+        None => return Ok(()),
+    };
+    Err(FormatError::new(format!(
         "{file} line {line}: {what} can only come from a full-instance archive \
-         (POST /admin/import); this project archive was refused"
-    ))
+         (POST /admin/import); this {} archive was refused",
+        scope.as_str()
+    )))
 }
 
 /// Whether a JSON line, once decoded, holds a NUL character (which Postgres
@@ -762,6 +852,8 @@ pub fn without_nul(v: &mut Value) {
 #[serde(rename_all = "snake_case")]
 pub enum ScopeKind {
     Project,
+    /// A personal space, for its owner.
+    Space,
     Instance,
 }
 
@@ -769,15 +861,16 @@ impl ScopeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Project => "project",
+            Self::Space => "space",
             Self::Instance => "instance",
         }
     }
 
     pub fn parse(s: &str) -> Self {
-        if s == "instance" {
-            Self::Instance
-        } else {
-            Self::Project
+        match s {
+            "instance" => Self::Instance,
+            "space" => Self::Space,
+            _ => Self::Project,
         }
     }
 }
@@ -818,6 +911,10 @@ pub struct Manifest {
     pub scope: Scope,
     pub created_at: DateTime<Utc>,
     pub includes: Includes,
+    /// Full-instance archives: names the key that personal spaces are sealed
+    /// with. Only an instance with the same secret key can open them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spaces_key: Option<String>,
     /// Records per entity type.
     pub counts: BTreeMap<String, u64>,
     /// Every other member of the archive, with its size and SHA-256 (hex).

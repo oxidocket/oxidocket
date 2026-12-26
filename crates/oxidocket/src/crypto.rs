@@ -38,13 +38,38 @@ impl SecretKey {
         XChaCha20Poly1305::new(&self.0.into())
     }
 
+    /// A key for one purpose only: what it seals does not open with the
+    /// instance key, or with that of another purpose.
+    #[must_use]
+    pub fn derive(&self, purpose: &str) -> Self {
+        Self(self.mac(&format!("derived key: {purpose}"), b""))
+    }
+
     /// Encrypt `plaintext`, binding it to `aad`.
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let nonce = XNonce::generate();
+        self.seal_with(&XNonce::generate(), aad, plaintext)
+    }
+
+    /// [`seal`](Self::seal), but the same `aad` and `plaintext` always give the
+    /// same bytes: the nonce is a MAC of both, so it repeats only when
+    /// everything does. That two values are equal can then be seen, so `aad`
+    /// must name the one place that a value is for.
+    pub fn seal_repeatably(&self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(8 + aad.len() + plaintext.len());
+        msg.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+        msg.extend_from_slice(aad);
+        msg.extend_from_slice(plaintext);
+        let mac = self.mac("nonce", &msg);
+        let mut nonce = [0; NONCE_LEN];
+        nonce.copy_from_slice(&mac[..NONCE_LEN]);
+        self.seal_with(&nonce.into(), aad, plaintext)
+    }
+
+    fn seal_with(&self, nonce: &XNonce, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
         let ct = self
             .cipher()
             .encrypt(
-                &nonce,
+                nonce,
                 Payload {
                     msg: plaintext,
                     aad,
@@ -53,7 +78,7 @@ impl SecretKey {
             .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers");
         let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
         out.push(VERSION);
-        out.extend_from_slice(&nonce);
+        out.extend_from_slice(nonce);
         out.extend_from_slice(&ct);
         out
     }
@@ -185,6 +210,28 @@ mod tests {
         let b = key(1).seal(b"row", b"super-secret-value");
         assert_ne!(a, b, "random nonce per message");
         assert!(!a.windows(6).any(|w| w == b"secret"));
+    }
+
+    #[test]
+    fn repeatable_seals_differ_in_everything_unless_all_is_equal() {
+        let seal = |k: &SecretKey, aad: &[u8], text: &[u8]| k.seal_repeatably(aad, text);
+        let k = key(1).derive("a");
+        let sealed = seal(&k, b"row-1", b"hunter2");
+        assert_eq!(sealed, seal(&k, b"row-1", b"hunter2"));
+        assert_eq!(k.open(b"row-1", &sealed).unwrap(), b"hunter2");
+        let nonce = |s: &[u8]| s[1..=NONCE_LEN].to_vec();
+        for other in [
+            seal(&k, b"row-2", b"hunter2"),
+            seal(&k, b"row-1", b"hunter3"),
+            // Not the same as moving a byte from one to the other.
+            seal(&k, b"row-1h", b"unter2"),
+            seal(&key(1).derive("b"), b"row-1", b"hunter2"),
+            seal(&key(2).derive("a"), b"row-1", b"hunter2"),
+        ] {
+            assert_ne!(nonce(&sealed), nonce(&other));
+        }
+        assert!(key(1).open(b"row-1", &sealed).is_err(), "a key of its own");
+        assert!(key(1).derive("b").open(b"row-1", &sealed).is_err());
     }
 
     #[test]

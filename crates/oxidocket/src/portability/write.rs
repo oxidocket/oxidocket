@@ -25,11 +25,12 @@ use super::{
     apply::ApplyError,
     codec::{At, Visitor},
     format::{
-        Entity, FilterStarRecord, FormatError, LinkKind, Manifest, Record, SavedFilterRecord,
-        ScopeKind, UserRecord, clip, instance_only, scope_error,
+        Entity, FilterStarRecord, FormatError, LinkKind, Manifest, MemberRecord, Record,
+        SavedFilterRecord, ScopeKind, SealedSpaceRecord, UserRecord, check_scope, clip,
     },
     oql::rekey_oql,
     plan::Resolution,
+    sealed::{Opener, person_digest},
     text::{rekey_references, rewrite_mentions},
     write_pages::Contents,
 };
@@ -43,6 +44,7 @@ use crate::{
     error::{ApiError, ApiResult},
     pages::import::ImportedVersion,
     pi,
+    spaces::{self, import::ImportedSpace},
     text_links::{self, Source},
     work::{
         import::{
@@ -94,7 +96,7 @@ impl IdMap {
         }
     }
     /// A new id for a record whose id already exists here.
-    fn fresh(&mut self, id: Uuid) {
+    pub(super) fn fresh(&mut self, id: Uuid) {
         self.map.insert(id, Uuid::now_v7());
     }
 }
@@ -193,6 +195,14 @@ impl Pending {
     }
 }
 
+/// Which import it is, of what, and who started it.
+#[derive(Debug, Clone, Copy)]
+pub struct Import {
+    pub id: Uuid,
+    pub scope: ScopeKind,
+    pub by: Uuid,
+}
+
 /// Inserts records as they arrive, in file order.
 pub struct Writer<'a> {
     pub(super) conn: &'a mut PgConnection,
@@ -200,8 +210,7 @@ pub struct Writer<'a> {
     /// Seals imported email addresses for their new rows.
     pub(super) key: &'a SecretKey,
     pub(super) res: &'a Resolution,
-    scope: ScopeKind,
-    actor: Uuid,
+    import: Import,
     pub ids: IdMap,
     pub(super) renamed: Vec<(String, String)>,
     issue_seq: HashMap<Uuid, i64>,
@@ -210,6 +219,8 @@ pub struct Writer<'a> {
     parents: Vec<(Uuid, Uuid)>,
     issues_done: bool,
     members: HashMap<(Uuid, Uuid), ProjectRole>,
+    /// The personal space that is being written, and its owner here.
+    space_owner: Option<(Uuid, Option<Uuid>)>,
     /// Archive project id -> key here.
     pub keys: HashMap<Uuid, String>,
     /// Jira imports: `@archive_name` -> `@local_name`.
@@ -231,8 +242,7 @@ impl<'a> Writer<'a> {
         events: &'a Events,
         key: &'a SecretKey,
         res: &'a Resolution,
-        scope: ScopeKind,
-        actor: Uuid,
+        import: Import,
         mentions: Vec<(String, String)>,
     ) -> Self {
         Self {
@@ -240,8 +250,7 @@ impl<'a> Writer<'a> {
             events,
             key,
             res,
-            scope,
-            actor,
+            import,
             ids: IdMap::default(),
             renamed: Vec::new(),
             issue_seq: HashMap::new(),
@@ -249,6 +258,7 @@ impl<'a> Writer<'a> {
             parents: Vec::new(),
             issues_done: false,
             members: HashMap::new(),
+            space_owner: None,
             keys: HashMap::new(),
             mentions,
             pending: Pending::default(),
@@ -264,12 +274,8 @@ impl<'a> Writer<'a> {
     /// Write one record (or queue it for its batch).
     #[allow(clippy::too_many_lines)] // one arm for each kind of record
     pub async fn record(&mut self, at: At, record: Record) -> Result<(), ApplyError> {
-        // Checked again here, whatever the dry run said: a project archive
-        // never touches instance-wide data.
-        if self.scope == ScopeKind::Project
-            && let Some(what) = instance_only(&record)
-        {
-            return Err(ApiError::from(scope_error(at.file(), at.line, what)).into());
+        if at.entity == Entity::Spaces {
+            self.begin_space().await?;
         }
         // What comes later is written with the ids that these get.
         if at.entity > Entity::Attachments {
@@ -410,15 +416,31 @@ impl<'a> Writer<'a> {
         self.rewrite_ids(&text)
     }
 
+    /// Whether the archive's member of a personal space becomes one here: its
+    /// owner is none, and a full-instance archive does not share a space with
+    /// another account than its owner chose.
+    fn may_share(&self, m: &MemberRecord) -> bool {
+        let Some((_, owner)) = self.space_owner.filter(|(id, _)| *id == m.project_id) else {
+            return true;
+        };
+        let local = user(self.res, m.user_id);
+        owner != Some(local) && (self.import.scope != ScopeKind::Instance || local == m.user_id)
+    }
+
     /// Records written one by one (few of them).
     #[allow(clippy::too_many_lines)] // one arm per entity type
     async fn single(&mut self, record: Record) -> ApiResult<()> {
+        if let Record::Members(m) = &record
+            && !self.may_share(m)
+        {
+            return Ok(());
+        }
         let conn = &mut *self.conn;
         match record {
             Record::Users(u) => {
                 if let Some(id) = self.res.creates.get(&u.id) {
                     let name = self.res.usernames.get(&u.id).unwrap_or(&u.username);
-                    insert_user(conn, self.key, &u, *id, name, self.scope).await?;
+                    insert_user(conn, self.key, &u, *id, name, self.import.scope).await?;
                 }
             }
             Record::Settings(s) => {
@@ -427,7 +449,7 @@ impl<'a> Writer<'a> {
                     self.events,
                     &s.settings,
                     s.local_login_enabled,
-                    self.actor,
+                    self.import.by,
                 )
                 .await?;
             }
@@ -491,6 +513,27 @@ impl<'a> Writer<'a> {
                 imported.lead_id = user_opt(self.res, p.lead_id);
                 imported.created_by = user_opt(self.res, p.created_by);
                 import::insert_project(conn, self.key, imported).await?;
+            }
+            Record::Spaces(s) => {
+                let copy = self.res.remap.contains(&s.id);
+                if copy {
+                    self.ids.projects.insert(s.id);
+                }
+                let space = ImportedSpace {
+                    id: self.ids.own(copy, s.id),
+                    owner: user_opt(self.res, s.owner_id),
+                    name: s.name,
+                    visibility: s.visibility,
+                    created_at: s.created_at,
+                    updated_at: s.updated_at,
+                };
+                self.space_owner = Some((s.id, space.owner));
+                let mut w = spaces::Writer {
+                    conn,
+                    events: self.events,
+                    secret: self.key,
+                };
+                spaces::import::insert(&mut w, self.import.by, self.import.id, space).await?;
             }
             Record::Members(m) => {
                 // Two archive users merged into one account keep the higher role.
@@ -561,7 +604,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Write every queued batch.
-    async fn flush(&mut self) -> Result<(), ApplyError> {
+    pub(super) async fn flush(&mut self) -> Result<(), ApplyError> {
         if self.pending.len() == 0 {
             return Ok(());
         }
@@ -1309,24 +1352,36 @@ pub struct Forward {
     tx: tokio::sync::mpsc::Sender<InFlight>,
     budget: std::sync::Arc<tokio::sync::Semaphore>,
     runtime: tokio::runtime::Handle,
+    key: SecretKey,
+    scope: ScopeKind,
+    /// The spaces to import: the others are skipped.
+    spaces: HashSet<Uuid>,
+    /// The digests of the accounts in the archive.
+    people: HashMap<Uuid, String>,
+    opener: Option<Opener>,
 }
 
 impl Forward {
     /// Call from the runtime; use the visitor on a blocking thread.
-    pub fn new(tx: tokio::sync::mpsc::Sender<InFlight>) -> Self {
+    pub fn new(
+        tx: tokio::sync::mpsc::Sender<InFlight>,
+        key: &SecretKey,
+        scope: ScopeKind,
+        spaces: HashSet<Uuid>,
+    ) -> Self {
         Self {
             tx,
             budget: std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT_BYTES >> 10)),
             runtime: tokio::runtime::Handle::current(),
+            key: key.clone(),
+            scope,
+            spaces,
+            people: HashMap::new(),
+            opener: None,
         }
     }
-}
 
-impl Visitor for Forward {
-    fn manifest(&mut self, _: &Manifest) -> Result<(), FormatError> {
-        Ok(())
-    }
-    fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
+    fn send(&self, at: At, record: Record) -> Result<(), FormatError> {
         let stopped = || FormatError::new("the import stopped");
         #[allow(clippy::cast_possible_truncation)] // at most IN_FLIGHT_BYTES >> 10
         let kib = (record.weight() >> 10).clamp(1, IN_FLIGHT_BYTES >> 10) as u32;
@@ -1338,6 +1393,39 @@ impl Visitor for Forward {
             .blocking_send((at, record, permit))
             .map_err(|_| stopped())
     }
+
+    /// Pass on what is in a block of a sealed space.
+    fn open(&mut self, b: &SealedSpaceRecord) -> Result<(), FormatError> {
+        let mut opener = (self.opener.take())
+            .filter(|o| o.is_for(b))
+            .unwrap_or_else(|| Opener::new(&self.key, b));
+        opener.open(b, &self.people, &mut |at, record| {
+            check_scope(ScopeKind::Space, at.file(), at.line, &record)?;
+            self.send(at, record)
+        })?;
+        self.opener = Some(opener);
+        Ok(())
+    }
+}
+
+impl Visitor for Forward {
+    fn manifest(&mut self, _: &Manifest) -> Result<(), FormatError> {
+        Ok(())
+    }
+    fn record(&mut self, at: At, record: Record) -> Result<(), FormatError> {
+        // Checked again here, whatever the dry run said.
+        check_scope(self.scope, at.file(), at.line, &record)?;
+        match record {
+            Record::SealedSpaces(b) if self.spaces.contains(&b.space_id) => self.open(&b),
+            Record::SealedSpaces(_) => Ok(()),
+            record => {
+                if let Record::Users(u) = &record {
+                    self.people.insert(u.id, person_digest(u));
+                }
+                self.send(at, record)
+            }
+        }
+    }
 }
 
 /// A short reference to a record, for failure messages.
@@ -1347,6 +1435,7 @@ fn reference(record: &Record, keys: &HashMap<Uuid, String>) -> String {
         Record::Settings(_) => "settings".into(),
         Record::Providers(p) => p.name.clone(),
         Record::Projects(p) => p.key.clone(),
+        Record::Spaces(_) | Record::SealedSpaces(_) => "personal space".into(),
         Record::Members(m) => format!("member {}", m.user_id),
         Record::IssueTypes(t) => t.name.clone(),
         Record::Statuses(s) => s.name.clone(),
